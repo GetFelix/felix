@@ -2,61 +2,59 @@
 title: "System Design"
 ---
 
-How the whole system fits together: the design goals, the pieces, and the paths a publish, a subscribe, and a cache request take through them.
+How the whole system fits together: the design goals, the pieces, and the paths a publish, a subscribe and a cache request take through them.
 
 ## Design Principles
 
 ### 1. One Core Log, Many Semantics
 
-Internally, Felix is built around a single append-only log abstraction. Different external semantics are projections over this core:
+Felix is built around a single append-only log. The different semantics you see from outside are projections over that core:
 
-- **Streams (Pub/Sub):** read the log forward, one cursor per subscription
-- **Caches:** read the log through an index of key to latest offset, rebuilt from the log itself
-- **Queues:** read the log through a cursor shared by a consumer group, with acknowledgements and bounded redelivery
+- Streams (pub/sub): read the log forward, one cursor per subscription
+- Caches: read the log through an index of key to latest offset, rebuilt from the log itself
+- Queues: read the log through a cursor shared by a consumer group, with acknowledgements and bounded redelivery
 
-All three are built. What each one stores, keeps in memory, and rebuilds from the log, along with the test behind each claim, is in [Projections](/architecture/projections/). Trust that page where this one is vaguer.
+All three are built. [Projections](/architecture/projections/) covers what each one stores, keeps in memory and rebuilds from the log, with the test behind each claim. Trust that page where this one is vaguer.
 
-This reduces operational complexity and consistency bugs compared to running Kafka, Redis, and a queueing system side-by-side. It is also the project's central bet, so the claims are tied to tests: `scripts/check_doc_evidence.py` fails the docs build if a cited test no longer exists.
+This means fewer moving parts and fewer consistency bugs than running Kafka, Redis and a queueing system side by side. It is also the project's central bet, so the claims are tied to tests: `scripts/check_doc_evidence.py` fails the docs build if a cited test no longer exists.
 
 ### 2. Low-Latency First
 
-Felix prioritizes predictable low latency over maximum batch throughput:
+Felix favors predictable low latency over maximum batch throughput:
 
-- **QUIC transport:** Multiplexed, encrypted, congestion-aware
-- **Optional ephemeral streams:** No disk on hot path
-- **Aggressive backpressure:** Bounded memory everywhere
-- **Leader-based writes:** Tunable acknowledgement policies
+- QUIC transport: multiplexed, encrypted, congestion-aware
+- Optional ephemeral streams: no disk on the hot path
+- Aggressive backpressure: bounded memory everywhere
+- Leader-based writes: tunable acknowledgement policies
 
 ### 3. Kubernetes-Native
 
-Felix assumes Kubernetes for process lifecycle, identity (ServiceAccounts), networking and service discovery. Felix does **not** reimplement scheduling. Broker membership is Felix's own: brokers register with the control plane and heartbeat, and a broker unheard for `FELIX_NODE_EXPIRY_TIMEOUT_MS` (15 s by default) is marked down and its shards are placed elsewhere.
+Felix assumes Kubernetes for process lifecycle, identity (ServiceAccounts), networking and service discovery. Felix does not reimplement scheduling. Broker membership is Felix's own: brokers register with the control plane and heartbeat, and a broker unheard for `FELIX_NODE_EXPIRY_TIMEOUT_MS` (15 s by default) is marked down and its shards are placed elsewhere.
 
 ## System Architecture
 
 ![Clients connect to any broker over QUIC. Brokers are peers that forward requests for shards they do not own and replicate the ones they lead. A control plane places shards by rendezvous hashing, and brokers watch its assignment feed. Inside a shard, one append-only log is read as a stream by offset and as a cache through a key index.](/diagrams/architecture.svg)
 
-Three things carry most of the design.
+Three ideas carry most of the design.
 
-**Any broker accepts any request.** A client connects to whichever broker it can reach and asks it for the topology. If that broker does not lead the shard the request belongs to, it forwards the request to the broker that does and relays the answer. The client never has to find the right broker first, and talks to only one broker per request.
+Any broker accepts any request. A client connects to whichever broker it can reach and asks it for the topology. If that broker does not lead the shard the request belongs to, it forwards the request to the broker that does and relays the answer. The client does not need to find the right broker first, and it talks to only one broker per request.
 
-**Ownership comes from the control plane, and only from there.** Every shard of every stream and cache has exactly one leader, chosen by rendezvous hashing over the live nodes, and its followers are spread across the zones brokers register (`FELIX_NODE_ZONE`) wherever a broker in a missing zone has room. Brokers watch the assignment feed (a snapshot, then a change stream) and never negotiate ownership among themselves. When a shard has to move, because its broker is draining or leads more than its share, the control plane stages the destination as a replica, fences the leader once the copy is level, and only then names the destination, so a shard is never served by a broker that has not seen its log (see [Adding, draining and removing brokers](/deployment/scaling/)).
+Ownership comes from the control plane, and only from there. Every shard of every stream and cache has exactly one leader, chosen by rendezvous hashing over the live nodes, and its followers are spread across the zones brokers register (`FELIX_NODE_ZONE`) wherever a broker in a missing zone has room. Brokers watch the assignment feed (a snapshot, then a change stream) and never negotiate ownership among themselves. When a shard has to move, because its broker is draining or leads more than its share, the control plane stages the destination as a replica, fences the leader once the copy is level, and only then names the destination, so a shard is never served by a broker that has not seen its log (see [Adding, draining and removing brokers](/deployment/scaling/)).
 
-**Brokers agree among themselves only when the control plane cannot name a leader.** Placement is deterministic over the rows it reads, and control-plane instances do not coordinate a shared snapshot: every assignment write is conditional on the generation and placement token it was planned from, so a write planned from stale reads is refused. With replica elections turned on, when the control plane is down and a leader dies, the shard's replicas run a Paxos-style election and fence: they exchange durable ballots over generations, and a new leader serves only after a majority has promised it (see [Failover without the control plane](/deployment/failover-without-control-plane/)). Durability across a leader change comes from log shipping, leader leases, and the fence a promoted stream leader takes on a majority of its replicas before it serves. Per-shard Raft was considered and rejected, for reasons set out in [`docs/replication-design.md`](https://github.com/GetFelix/felix/blob/main/docs/replication-design.md).
+Brokers agree among themselves only when the control plane cannot name a leader. Placement is deterministic over the rows it reads, and control-plane instances do not coordinate a shared snapshot: every assignment write is conditional on the generation and placement token it was planned from, so a write planned from stale reads is refused. Every shard is a Raft group of its copies (openraft), so when the control plane is down and a leader dies, the followers elect a new leader themselves (see [While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down)). A candidate whose log is behind a voter's is refused, so any majority that elects a later leader includes a copy of every record a majority had written, and a new leader serves only once the first entry of its term has committed ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Write fence, leases and read bound under Raft").
 
-That rejection is specific to *replicating records*. Making the control plane's own metadata highly available is a separate problem, and Raft is the answer there: the instances embed a Raft group and hold the metadata themselves, with no external database. See [Metadata Raft](/architecture/metadata-raft/).
+The control plane's own metadata is a separate Raft group: the instances embed it and hold the metadata themselves, with no external database. See [Metadata Raft](/architecture/metadata-raft/).
 
-The control plane is off the data path for reads, subscribes, and `Leader` publishes: brokers read it in the background and serve from what they already hold.
-
-A **`Quorum`** publish is the exception. It is released by the shard's quorum mark, and the leader sends its replica report to the control plane *before* moving that mark and waits for the answer. Otherwise a leader could tell a client its record is on a majority while the control plane still knows nothing about which replica holds it, and a leader dying in that window is replaced by whichever replica scores highest, possibly the one without the record. So a quorum acknowledgement costs one control-plane round trip, and an unreachable control plane stalls `Quorum` publishes rather than acknowledging on a report that never landed. Once the fleet finalizes `majority_ack`, a `Quorum` stream drops that round trip: the followers' answers at the leader's generation decide the acknowledgement, the report goes out behind the mark for placement only, and every promoted leader fences a majority before it serves, which is what keeps an acknowledged record without the report.
+The control plane is off the data path: brokers read it in the background and serve from what they already hold, and no publish waits on it. A `Quorum` publish is acknowledged once the shard's commit index has passed it, on the followers' answers and without asking the control plane anything ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Acknowledging a write").
 
 ### Control plane
 
-Serves metadata over REST, backed by a Raft group across the instances, or by
-an in-memory store. It owns tenants, namespaces, streams, caches, the node catalog, and shard assignments, and it runs placement on a timer. Brokers seed from it at startup and gate readiness on that seeding, so a broker does not accept traffic for streams it does not yet know about.
+The control plane serves metadata over REST, backed by a Raft group across the instances or by
+an in-memory store. It owns tenants, namespaces, streams, caches, the node catalog and shard assignments, and it runs placement on a timer. Brokers seed from it at startup and gate readiness on that seeding, so a broker does not accept traffic for streams it does not yet know about.
 
 ### Data plane
 
-Brokers serve clients over QUIC and reach each other over a separate QUIC endpoint with its own protocol. Each one leads some shards, replicates the ones it leads to followers, forwards what it does not lead, and refuses what it cannot route. A request served locally by a broker that does not own it is the divergence the ownership check exists to prevent.
+Brokers serve clients over QUIC and reach each other over a separate QUIC endpoint with its own protocol. Each one leads some shards, replicates the ones it leads to followers, forwards what it does not lead, and refuses what it cannot route. The ownership check exists to stop a broker from serving a request locally for a shard it does not own.
 
 A broker can also run a Kafka listener beside its QUIC one. It is a second front
 door onto the same shards: a Kafka produce goes through
@@ -105,7 +103,7 @@ Properties of this flow:
 - Publishers use bidirectional control streams for publish requests
 - Subscribers get dedicated unidirectional event streams
 - Fanout happens independently per subscriber (isolation)
-- Batching is time and count-bounded for throughput optimization
+- Batching is bounded by time and count, to raise throughput
 
 ### Cache Flow
 
@@ -132,9 +130,9 @@ sequenceDiagram
 
 Properties of this flow:
 
-- Connection pooling reduces handshake overhead
-- Request multiplexing over long-lived streams
-- Request IDs for request/response matching
+- Connection pooling cuts handshake overhead
+- Requests are multiplexed over long-lived streams
+- Request IDs match responses to requests
 - Sub-millisecond latency at moderate concurrency
 
 ### Cross-Broker Routing
@@ -166,25 +164,25 @@ were created with.
 
 The `generation` the ingress broker resolved against travels with the request.
 The owner compares it against its own and answers a mismatch explicitly in either
-direction, so a stale view is a typed answer rather than a write to a shard
-somebody has already been given. Once streams and caches have incarnations, the
+direction, so a stale view gets a typed answer instead of a write to a shard
+somebody else already owns. Once streams and caches have incarnations, the
 request also names the incarnation its route was for, and the owner refuses one
 routed by a deleted stream's assignment even at the same generation.
 
 ## Storage Architecture
 
-Storage is selected per stream. A stream registered with `durable: false` (the
+You choose storage per stream. A stream registered with `durable: false` (the
 default) stays in memory; `durable: true` writes every publish
 to disk before it is fanned out or acknowledged.
 
 ### Ephemeral (default)
 
-- **In-memory only:** No disk writes on hot path
-- **Bounded buffers:** Ring buffers with fixed capacity
-- **TTL support:** Lazy expiration on access
-- **No persistence:** Data lost on restart
+- In-memory only: no disk writes on the hot path
+- Bounded buffers: ring buffers with fixed capacity
+- TTL support: lazy expiration on access
+- No persistence: data is lost on restart
 
-**Use cases:**
+Use cases:
 
 - Latency-sensitive workloads that can lose data on restart
 - Development and testing
@@ -193,19 +191,19 @@ to disk before it is fanned out or acknowledged.
 
 ### Durable (`durable: true`)
 
-- **Segmented append-only log:** versioned, checksummed segments per stream
+- Segmented append-only log: versioned, checksummed segments per stream
   shard, with sparse offset indexes. This is not a write-ahead log: the log *is*
   the data, not a journal protecting another structure.
-- **Configurable fsync:** `none`, `periodic { interval }`, or `on_commit`, which
+- Configurable fsync: `none`, `periodic { interval }`, or `on_commit`, which
   acknowledges only after the record is on the device
-- **Crash recovery:** a provably incomplete tail is repaired; anything else
+- Crash recovery: a provably incomplete tail is repaired; anything else
   fails startup loudly rather than discarding acknowledged records
-- **Historical replay:** paged reads from disk by offset
+- Historical replay: paged reads from disk by offset
 
 Retention is implemented and off by default: set a stream's `retention`, or
 `FELIX_DURABLE_RETENTION_BYTES` or `FELIX_DURABLE_RETENTION_SECONDS` for every
-stream that sets none, and the oldest segments are discarded, with a resume below the oldest retained offset
-answered by a typed error rather than a silent restart at the tail. Unset,
+stream that sets none, and the oldest segments are discarded. A resume below the oldest retained offset
+gets a typed error, not a silent restart at the tail. Unset,
 nothing deletes segments and a log grows without bound.
 
 Tiered storage is partial ([#172](https://github.com/GetFelix/felix/issues/172)):
@@ -217,7 +215,7 @@ records, and a stream log never rewrites a record at all.
 
 See [Durable Storage](/architecture/durable-storage/).
 
-**Use cases:**
+Use cases:
 
 - Production event streaming
 - Critical message delivery
@@ -227,72 +225,68 @@ See [Durable Storage](/architecture/durable-storage/).
 
 ### Single node
 
-- **Delivery:** At-most-once for a plain subscription; at-least-once through a
+- Delivery: at-most-once for a plain subscription; at-least-once through a
   consumer group, which redelivers anything not acknowledged before its
   visibility timeout
-- **Ordering:** Per-stream ordering preserved per subscriber. For a durable
+- Ordering: per-stream ordering preserved per subscriber. For a durable
   stream, the order on disk is authoritative and cursor replay and live
   delivery both follow it.
-- **Durability:** Per stream. Ephemeral by default; `durable: true` persists
+- Durability: per stream. Ephemeral by default; `durable: true` persists
   every publish before acknowledging it.
 
 ### Clustered
 
 Consistency is declared per stream:
 
-- **`Leader`:** the leader acknowledges once the record is durable locally. Lowest
+- `Leader`: the leader acknowledges once the record is durable locally. Lowest
   latency, and the default.
-- **`Quorum`:** the leader waits until a majority of the shard's replicas (itself
+- `Quorum`: the leader waits until a majority of the shard's replicas (itself
   included) hold the record. A record acknowledged this way survives the loss of
   its leader.
 
-A leader serves only while it holds a lease on the shards it leads, so a broker
-that has been superseded stops acknowledging rather than discovering the fact
-later.
+A broker admits writes to the shards it leads only while it holds a lease from
+the control plane, so a broker that has been superseded stops acknowledging
+instead of finding out later.
 
 ![A lease on one time axis. Broker A may accept writes only until its lease expiry minus epsilon, by its own monotonic clock. The control plane may not grant the next generation to another broker until the expiry plus a margin. The gap between them is a safety interval in which no broker is leader. Below, a write admitted while the lease was valid is delayed past expiry, and the commit-time re-check refuses it.](/diagrams/leader-lease.svg)
 
-The leader stops **ε early** by its own clock; the control plane waits out a
-**margin** on top of the full lease before handing the shard to anyone else. The
+The leader stops ε early by its own clock; the control plane waits out a
+margin on top of the full lease before handing the shard to anyone else. The
 gap between those two instants is a safety interval in which no broker believes
-it is leader. That is why this works without the two clocks ever agreeing:
+it is leader. This works without the two clocks ever agreeing, because
 each only has to measure its own elapsed time. Each side keeps a quarter of the
 lease (`FELIX_NODE_REGRANT_MARGIN_MS` is the control plane's, and cannot be set
 lower), and the control plane measures the silence on its own monotonic clock,
 so a wall-clock step cannot shorten it.
 
 The lease is checked twice, on admission and again immediately before the record
-is committed. The second check matters because a full ingress queue, a slow
+is committed. The second check is needed because a full ingress queue, a slow
 fsync or a stopped VM can take arbitrarily long, and a lease that was valid when
-the request arrived may have expired by the time the bytes reach the disk. On failover, only a replica that actually holds the log is promoted: a
-shard whose leader is gone and whose replicas are behind is left unavailable
-rather than reopened empty, because a silently empty shard *is* the data loss.
-Once the fleet has finalized `generation_start`, every new leader of a durable
-stream shard or a cache shard, promoted or moved in, writes a generation-start record before it
-serves and counts a majority toward its quorum mark only from there, so it never acknowledges an
-inherited record that a later promotion could replace (Raft's Figure 8). Once
-it has also finalized `majority_ack`, a `Quorum` stream's writes need no lease
-at all: admission, commit and acknowledgement go by the followers' answers,
-and with `fenced_caches` too so do a `Quorum` cache's puts and counter adds,
-whose promoted shards fence their cache and counter logs before they serve.
-Only `Leader` streams and caches, and reads, still stop when the lease lapses.
-With `lease_free_reads` finalized as well, `Quorum` cache reads confirm
-leadership read-index style instead: one round of fences at the leader's own
-generation, answered by a majority after the read took its value. Readers of a
-replicated `Quorum` shard (subscriptions, replay, Kafka fetches, cache watches)
-then keep going through a lapsed lease and end only once the broker learns it
-was replaced or loses its majority, and consumer-group writes are confirmed by
-the same round before they are acknowledged. The round
-vouches for leadership, not for the value, so a cache write the leader's
-storage refuses is answered as an error rather than acknowledged. A broker
-started with `FELIX_QUORUM_READS=lease` keeps its reads on the lease.
+the request arrived may have expired by the time the bytes reach the disk.
 
-**Delivery guarantees:**
+A `Leader` write is acknowledged from the leader's own log while its Raft
+leader lease holds, and as a `Quorum` write when it does not, so what a lost
+leader acknowledged alone on its lease is lost. A `Quorum` write is
+acknowledged when the commit index passes it: a record a majority has written
+in the leader's term survives a change of leader ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md),
+"Acknowledging a write").
 
-- **At-most-once:** a plain subscription, best-effort with no retries
-- **At-least-once:** a consumer group, which redelivers until acknowledged and
+Reads go up to the commit index at every consistency level. That covers
+subscriptions, replay, Kafka fetches and cache watches. A cache get, a counter
+get and a cache watch also confirm leadership first, with a read-index round:
+the leader asks a majority whether it still leads after the read began, and the
+read takes its value after the answer, so it is linearizable without relying
+on clocks. A consumer-group poll and an atomic-commit state read use the same
+round. Only a shard with no Raft group, an in-memory stream or cache, checks
+the broker's control-plane lease on a read
+([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads").
+
+Delivery guarantees:
+
+- At-most-once: a plain subscription, best-effort with no retries
+- At-least-once: a consumer group, which redelivers until acknowledged and
   then dead-letters; or a durable stream replayed from a checkpointed offset
-- **Exactly-once:** not implemented, and not planned. See
+- Exactly-once: not implemented, and not planned. See
   [Semantics](/architecture/semantics/)
 
 ## Regions
@@ -301,27 +295,27 @@ A stream created with a `region` is placed only on brokers in that region, or in
 
 The control plane applies this at placement, rebalancing, drains, failover and operator moves. A broker reports its region with `FELIX_REGION_ID`.
 
-The limits are: Felix has no bridge agent, no per-region encryption boundary, no audit log of cross-region movement and no metadata-level isolation, so do not make a compliance claim from it. The target design is in [`docs/design.md`](https://github.com/GetFelix/felix/blob/main/docs/design.md).
+The limits: Felix has no bridge agent, no per-region encryption boundary, no audit log of cross-region movement and no metadata-level isolation, so do not make a compliance claim from it. The target design is in [`docs/design.md`](https://github.com/GetFelix/felix/blob/main/docs/design.md).
 
 ## Scalability Considerations
 
 ### Vertical Scaling (Single-Node)
 
-- **CPU:** More cores for parallel stream processing
-- **Memory:** Larger buffers and cache capacity
-- **Network:** Higher bandwidth for fanout
-- **Measured:** hundreds of thousands to millions of msg/s on a single node,
+- CPU: more cores for parallel stream processing
+- Memory: larger buffers and cache capacity
+- Network: higher bandwidth for fanout
+- Measured: hundreds of thousands to millions of msg/s on a single node,
   depending on payload size and fanout. See
   [Benchmarks](/features/benchmarks/) for measured figures
 
 ### Horizontal Scaling (Multi-Node)
 
-- **Sharding:** Partition streams across brokers
-- **Connection pooling:** Reuse connections across shards
-- **Control plane:** REST over Raft or memory; scale by adding
+- Sharding: partition streams across brokers
+- Connection pooling: reuse connections across shards
+- Control plane: REST over Raft or memory; scale by adding
   instances, since placement writes are conditional and need no agreement
   between them. On the Raft backend they hold the metadata themselves
-- **Data plane:** many broker nodes for capacity
+- Data plane: many broker nodes for capacity
 
 No cluster-level throughput figure is claimed here: the published benchmarks are
 single-node, and a multi-node number measured on one machine would say more

@@ -5,20 +5,27 @@ mod cache_routing;
 mod cancelled_producer;
 mod conditional_outcome;
 mod connections;
+mod dead_leader_dial;
 mod decisions;
+mod deposed_resume;
 mod error_codes;
 mod explicit_shard;
+mod hand_over;
 mod head_trim;
 mod identity;
 mod keyed_producer;
+mod lost_hello;
 mod not_leader_retry;
+mod not_ready_rotation;
 mod offsets;
 mod policy_bounds;
 mod reconnect;
 mod record_headers;
 mod reresolve;
 mod sharded_deleted;
+mod sharded_entry_loss;
 mod sharded_lag;
+mod sharded_resume;
 mod stale_width;
 mod stub_broker;
 mod timeouts;
@@ -130,7 +137,7 @@ fn transient_failures_are_retried() {
     for message in [
         "connection lost",
         "publish commit timeout",
-        "the batch is durable here but did not reach a majority within 5s",
+        "the batch did not reach a majority within 5s",
         "shard leadership moved before the batch could reach a quorum",
         "no peer transport: this broker cannot forward to broker-2",
         "stream orders cannot be subscribed to right now: owner unavailable",

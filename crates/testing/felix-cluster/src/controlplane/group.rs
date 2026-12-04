@@ -390,6 +390,7 @@ impl Group {
                         felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
                     bootstrap_enabled: false,
                     bootstrap_tokens: Vec::new(),
+                    operator_token_digests: Vec::new(),
                     node_liveness: setup.liveness.clone(),
                     readiness: Arc::new(
                         felix_controlplane_service::api::readiness::Readiness::new(Arc::new(
@@ -400,6 +401,7 @@ impl Group {
                     placement_wakes: Arc::clone(&setup.placement_wakes),
                     move_policy: Default::default(),
                     new_cluster: Default::default(),
+                    audit: felix_controlplane_service::audit::AuditSink::new(id.to_string()),
                 };
                 let api_listener = tokio::net::TcpListener::bind(api)
                     .await
@@ -790,13 +792,6 @@ impl State {
             .context("list assignments")?
         {
             stable.push(line("assignment", &assignment));
-        }
-        for report in store
-            .list_replica_reports()
-            .await
-            .context("list replica reports")?
-        {
-            volatile.push(line("report", &report));
         }
         tenants.sort();
         stable.sort();

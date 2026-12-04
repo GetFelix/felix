@@ -13,7 +13,9 @@ use tokio_util::task::TaskTracker;
 
 use super::client_error::ClientError;
 use super::handlers::publish::{PublishContext, build_tracked_publish_context};
-use super::preauth::{AUTH_TIMEOUT_CLOSE_CODE, ConnectionLimit, auth_timeout};
+use super::preauth::{
+    AUTH_TIMEOUT_CLOSE_CODE, CREDENTIAL_EXPIRED_CLOSE_CODE, ConnectionLimit, auth_timeout,
+};
 use super::streams::{handle_stream, handle_uni_stream};
 use crate::config::BrokerConfig;
 use crate::observability::timings;
@@ -180,8 +182,6 @@ pub struct ClusterContext {
     /// Where a client may connect, for answering `Topology`. `None` on a broker
     /// with no cluster behind it, which then advertises no such feature.
     pub client_endpoints: Option<Arc<crate::cluster::client_endpoints::ClientEndpoints>>,
-    /// What replication last knew of each shard led here, for `shard_inspect`.
-    pub shard_status: Option<Arc<felix_replication::status::ShardStatusBoard>>,
 }
 
 /// How loudly to report a connection ending with `err`.
@@ -293,6 +293,14 @@ pub(crate) async fn handle_connection_with_shutdown(
     let preauth = Arc::clone(&publish_ctx.preauth);
     let auth_deadline = auth_timeout(&config).map(|timeout| tokio::time::Instant::now() + timeout);
     let mut awaiting_auth = auth_deadline.is_some();
+    // The handshake checked the client certificate once; the connection must
+    // not outlive it. Each stream's credential also ends by then (`auth.rs`).
+    // A leaf that does not parse has no known end: close at once.
+    let cert_expiry = connection
+        .peer_certificates()
+        .and_then(|chain| auth.client_chain_close_at(&chain));
+    let cert_expired = felix_common::clock::sleep_until_unix_or_never(cert_expiry);
+    tokio::pin!(cert_expired);
     loop {
         // Accept both bidirectional control streams and uni-directional publish streams.
         tokio::select! {
@@ -353,6 +361,17 @@ pub(crate) async fn handle_connection_with_shutdown(
                     "closing client connection: not authenticated in time"
                 );
                 connection.close(AUTH_TIMEOUT_CLOSE_CODE.into(), b"authentication timeout");
+                streams.close();
+                return Ok(());
+            }
+            () = &mut cert_expired => {
+                metrics::counter!("felix_quic_credential_expired_total").increment(1);
+                tracing::info!(
+                    conn = connection.info().id.0,
+                    peer = %connection.info().peer_addr,
+                    "closing client connection: its client certificate expired"
+                );
+                connection.close(CREDENTIAL_EXPIRED_CLOSE_CODE.into(), b"credential expired");
                 streams.close();
                 return Ok(());
             }
@@ -491,13 +510,7 @@ async fn answer_draining(
 ) {
     let mut scratch = super::codec::FrameScratch::new();
     let first = super::codec::read_message_limited(&mut recv, max_frame_bytes, &mut scratch).await;
-    let asked = matches!(
-        first,
-        Ok(Some(felix_wire::Message::Auth {
-            client_features: Some(features),
-            ..
-        })) if felix_wire::supports_feature(features, felix_wire::FEATURE_ERROR_CODES)
-    );
+    let asked = matches!(first, Ok(Some(felix_wire::Message::Auth { .. })));
     if asked {
         let refusal = ClientError::draining("broker is shutting down; connect to another broker");
         if super::codec::write_message(&mut send, refusal.into_message())

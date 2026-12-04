@@ -85,6 +85,7 @@ impl Cluster {
             ),
             bootstrap_enabled: false,
             bootstrap_tokens: Vec::new(),
+            operator_token_digests: Vec::new(),
             node_liveness: LIVENESS,
             readiness: std::sync::Arc::new(
                 felix_controlplane_service::api::readiness::Readiness::new(std::sync::Arc::new(
@@ -95,6 +96,7 @@ impl Cluster {
             placement_wakes: Default::default(),
             move_policy: Default::default(),
             new_cluster: Default::default(),
+            audit: Default::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -163,6 +165,7 @@ fn config(node_id: &str, port: u16) -> MembershipConfig {
         region: "us-west-2".to_string(),
         zone: None,
         internal: false,
+        durable_storage: true,
         region_bridges: Vec::new(),
         features: Default::default(),
     }
@@ -307,7 +310,6 @@ async fn heartbeats_keep_a_broker_live_past_its_expiry_window() {
     let serving = CancellationToken::new();
     serving.cancel();
     let shutdown = CancellationToken::new();
-    let incarnation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let task = membership::spawn(
         cluster.link(),
@@ -319,8 +321,6 @@ async fn heartbeats_keep_a_broker_live_past_its_expiry_window() {
             Duration::from_secs(30),
         )),
         std::sync::Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        std::sync::Arc::default(),
-        std::sync::Arc::clone(&incarnation),
         tokio::sync::watch::channel(None).0,
         None,
         None,
@@ -350,12 +350,6 @@ async fn heartbeats_keep_a_broker_live_past_its_expiry_window() {
 
     assert_eq!(cluster.lifecycle("broker-a").await, NodeLifecycle::Live);
     assert_eq!(task.consecutive_failures.load(Ordering::Acquire), 0);
-    // What the replica reports carry, so `by_round` is kept from this process.
-    let registered = cluster.store.get_node("broker-a").await.expect("node");
-    assert_eq!(
-        incarnation.load(Ordering::Acquire),
-        registered.status.incarnation
-    );
 
     shutdown.cancel();
     let _ = task.handle.await;

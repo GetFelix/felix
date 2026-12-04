@@ -17,9 +17,9 @@ use crate::model::{
     Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, ConsistencyLevel,
     DeliveryGuarantee, MoveReason, Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey,
     Node, NodeCapacity, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, NodeSpec,
-    NodeStatus, ReplicaReport, RetentionPolicy, ShardAssignment, ShardAssignmentChange,
-    ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, Stream, StreamChange, StreamChangeOp,
-    StreamKey, StreamKind, StreamPatchRequest, StreamRouting, Tenant, TenantChange, TenantChangeOp,
+    NodeStatus, RetentionPolicy, ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp,
+    ShardKey, ShardKind, ShardState, Stream, StreamChange, StreamChangeOp, StreamKey, StreamKind,
+    StreamPatchRequest, StreamRouting, Tenant, TenantChange, TenantChangeOp,
 };
 use crate::store::export::{ExportedLog, ExportedState};
 use crate::store::raft::command::{HeartbeatSeen, METADATA_VERSION, MetaCommand, NodeIncarnation};
@@ -208,6 +208,7 @@ fn assignment() -> ShardAssignment {
             report: Some(seal_report()),
         }),
         raft_copy_ids: any_map(1),
+        raft_target_counter: 4,
         raft_target: Some(crate::model::RaftTarget {
             counter: 1,
             members: any_map(1),
@@ -219,6 +220,16 @@ fn assignment() -> ShardAssignment {
             index: 1,
             term: 1,
         }),
+        raft_formed: Some(crate::model::RaftFormed {
+            incarnation: 1,
+            epoch: 1,
+        }),
+        raft_voters: Some(crate::model::RaftVoters {
+            incarnation: 1,
+            epoch: 1,
+            index: 1,
+            members: any_map(1),
+        }),
         raft_ordered: Some(crate::model::RaftOrdered {
             incarnation: 1,
             epoch: 1,
@@ -228,6 +239,43 @@ fn assignment() -> ShardAssignment {
             }],
             lost: true,
         }),
+        raft_seed: Some(crate::model::RaftSeed {
+            incarnation: 1,
+            epoch: 1,
+            members: any_map(1),
+            starts: any_map(wire_start()),
+        }),
+        raft_bases: Some(crate::model::RaftBases {
+            incarnation: 1,
+            bases: vec![crate::model::RaftEpochBase {
+                base_last: Some(crate::model::RaftLogId {
+                    index: 1,
+                    epoch: 1,
+                    term: 1,
+                }),
+                first_index: 1,
+            }],
+        }),
+        raft_leader: Some(crate::model::RaftLeader {
+            incarnation: 1,
+            epoch: 1,
+            term: 1,
+            node: s("leader"),
+        }),
+    }
+}
+
+fn wire_start() -> felix_storage::raft_copy::WireStart {
+    felix_storage::raft_copy::WireStart {
+        voter: Some(1),
+        kept: Some(s("kept")),
+        floor: Some(felix_storage::raft_copy::WireFloor {
+            offset: 1,
+            floor: 1,
+            headers: vec![1],
+        }),
+        needs_accept_loss: true,
+        accepted: true,
     }
 }
 
@@ -248,39 +296,6 @@ fn seal_report() -> crate::model::SealReport {
     }
 }
 
-fn report() -> ReplicaReport {
-    ReplicaReport {
-        given_up: true,
-        key: shard_key(),
-        generation: 1,
-        caught_up: BTreeSet::from([s("c")]),
-        offsets: any_map(1),
-        reported_at_millis: 1,
-        drained: true,
-        leader_offset: Some(1),
-        halted: any_map(crate::model::HaltedCopy {
-            reason: s("diverged"),
-            generation: 1,
-            since_millis: 1,
-        }),
-        counter_offsets: any_map(1),
-        stream_incarnation: Some(1),
-        by_round: true,
-        leader_incarnation: Some(1),
-        leader: Some(s("n")),
-        node_incarnations: any_map(1),
-        follower_storage: any_map(s("0123456789abcdef0123456789abcdef")),
-        inherited_storage: any_map(s("0123456789abcdef0123456789abcdef")),
-        joint_start_acked: Some(1),
-        refused: Some(felix_common::membership::RefusedGeneration {
-            generation: 1,
-            promised_to: s("b"),
-            ballot: 2,
-        }),
-        holds_start: BTreeSet::from([s("c")]),
-    }
-}
-
 fn jwks() -> jsonwebtoken::jwk::JwkSet {
     serde_json::from_value(serde_json::json!({"keys": [
         {"kty": "EC", "kid": "e", "alg": "ES256", "use": "sig", "crv": "P-256", "x": "AA", "y": "AA"},
@@ -298,6 +313,7 @@ fn issuer() -> IdpIssuerConfig {
         jwks: Some(jwks()),
         single_use_jti: true,
         max_token_lifetime_seconds: Some(120),
+        refresh_ttl_seconds: Some(300),
         claim_mappings: ClaimMappings {
             subject_claim: s("sub"),
             groups_claim: Some(s("groups")),
@@ -359,6 +375,7 @@ fn refresh_token() -> RefreshToken {
             at_secs: 1,
             successor_id: s("n"),
         }),
+        chain_expires_at_secs: Some(2),
     }
 }
 
@@ -384,10 +401,51 @@ fn log<T>(item: T) -> ExportedLog<T> {
     }
 }
 
+/// An audit entry with every optional field set.
+fn audit_entry() -> crate::audit::AuditEntry {
+    crate::audit::AuditEntry {
+        at_ms: 1,
+        member: s("1"),
+        listener: s("api"),
+        peer: Some(s("127.0.0.1:1")),
+        method: s("POST"),
+        route: s("/v1/tenants/{tenant_id}"),
+        path: s("/v1/tenants/t"),
+        tenant: Some(s("t")),
+        subject: Some(s("p")),
+        actor: Some(s("g")),
+        cert_sha256: Some(s("00")),
+        credential: s("felix_token"),
+        status: 403,
+        refusal: Some(s("forbidden")),
+        suppressed: 1,
+    }
+}
+
 fn exported() -> ExportedState {
+    let mut audit = crate::audit::AuditLog::default();
+    audit.append(vec![audit_entry()]);
     ExportedState {
+        audit,
         deleted_stream_names: vec![stream_key()],
         deleted_cache_names: vec![cache_key()],
+        issued_targets: vec![crate::model::IssuedTargets {
+            key: shard_key(),
+            incarnation: 2,
+            sets: vec![[s("a"), s("b")].into()],
+        }],
+        stream_fences: vec![crate::model::StreamDeleteFence {
+            kind: ShardKind::Stream,
+            tenant_id: s("t"),
+            namespace: s("n"),
+            stream: s("s"),
+            incarnation: 2,
+            shards: vec![crate::model::FencedShard {
+                shard: 0,
+                voter_sets: vec![[s("a"), s("b")].into()],
+            }],
+            stopped: [s("a")].into(),
+        }],
         cluster_identity: Some(crate::store::identity::ClusterIdentity {
             group_id: s("g"),
             shard_engine: s("hybrid"),
@@ -456,13 +514,21 @@ fn exported() -> ExportedState {
             node_id: s("b"),
             storage_id: s("s"),
         }],
-        replica_reports: vec![report()],
         principal_revocations: vec![crate::auth::revocation::PrincipalRevocation {
             seq: 1,
             tenant_id: s("t"),
             principal_id: s("p"),
             revoked_at: 1,
+            assertions_revoked_at: Some(1),
         }],
+        used_jtis: crate::auth::jti::UsedJtiState {
+            horizon: 1,
+            records: vec![crate::auth::jti::UsedJti {
+                issuer: s("i"),
+                jti: s("j"),
+                until: 1,
+            }],
+        },
         stream_tombstones: vec![crate::model::StreamTombstone {
             tenant_id: s("t"),
             namespace: s("n"),
@@ -500,6 +566,7 @@ fn commands() -> Vec<MetaCommand> {
             tenant_id: s("t"),
             take_shards: true,
             incarnations: true,
+            fence: true,
         },
         MetaCommand::CreateNamespace {
             namespace: namespace(),
@@ -510,6 +577,7 @@ fn commands() -> Vec<MetaCommand> {
             key: namespace_key(),
             take_shards: true,
             incarnations: true,
+            fence: true,
         },
         MetaCommand::CreateStream {
             needs_identity: true,
@@ -528,6 +596,7 @@ fn commands() -> Vec<MetaCommand> {
             key: stream_key(),
             take_reports: true,
             incarnations: true,
+            fence: true,
         },
         MetaCommand::CreateCache {
             needs_identity: true,
@@ -543,6 +612,7 @@ fn commands() -> Vec<MetaCommand> {
         },
         MetaCommand::DeleteCache {
             names: true,
+            fence: true,
             unassign: true,
             key: cache_key(),
             take_reports: true,
@@ -573,6 +643,8 @@ fn commands() -> Vec<MetaCommand> {
             seq_generation: true,
             assignment: assignment(),
             start_placed: true,
+            hold_unformed: true,
+            keep_counter: true,
         },
         MetaCommand::PutShardAssignmentIf {
             seq_generation: true,
@@ -587,26 +659,11 @@ fn commands() -> Vec<MetaCommand> {
             at_least: 3,
             record_previous: true,
             start_placed: true,
-        },
-        MetaCommand::AdoptElectedLeader {
-            key: shard_key(),
-            expected_generation: 1,
-            elected: crate::model::ElectedLeader {
-                leader: s("b"),
-                generation: 2,
-                replicas: vec![s("c")],
-                set_generation: 1,
-            },
-            elected_set: true,
-            own_leader_set: true,
+            hold_unformed: true,
+            keep_counter: true,
         },
         MetaCommand::TakePlacementLease { holder: s("h") },
         MetaCommand::DeleteShardAssignment { key: shard_key() },
-        MetaCommand::RecordReplicaReport {
-            report: report(),
-            leader: Some(s("b")),
-            readmit: true,
-        },
         MetaCommand::SetMovesPaused { paused: true },
         MetaCommand::RecordClusterIdentity {
             group_id: s("g"),
@@ -628,8 +685,70 @@ fn commands() -> Vec<MetaCommand> {
             copy_id: 1,
             keep_ordered: true,
             shard_incarnation: Some(1),
+            hold_target: true,
+            group_epoch: Some(1),
+            keep_seed: true,
         },
         MetaCommand::DeclareNodeDead { node_id: s("b") },
+        MetaCommand::RecordAudit {
+            entries: vec![audit_entry()],
+        },
+        MetaCommand::StartReformedEpoch {
+            key: shard_key(),
+            start: crate::model::ReformEpochStart {
+                incarnation: 1,
+                expected_epoch: 1,
+                planned_floor: Some(1),
+                base: crate::model::RaftEpochBase {
+                    base_last: Some(crate::model::RaftLogId {
+                        index: 1,
+                        epoch: 1,
+                        term: 1,
+                    }),
+                    first_index: 2,
+                },
+                voters: any_map(1),
+                dead: BTreeSet::from([s("b")]),
+                starts: any_map(wire_start()),
+            },
+        },
+        MetaCommand::StartAloneEpoch {
+            key: shard_key(),
+            node_id: s("b"),
+            start: crate::model::ReformEpochStart {
+                incarnation: 1,
+                expected_epoch: 1,
+                planned_floor: Some(1),
+                base: crate::model::RaftEpochBase {
+                    base_last: Some(crate::model::RaftLogId {
+                        index: 1,
+                        epoch: 1,
+                        term: 1,
+                    }),
+                    first_index: 2,
+                },
+                voters: any_map(1),
+                dead: BTreeSet::from([s("b")]),
+                starts: any_map(wire_start()),
+            },
+        },
+        MetaCommand::RecordStreamStopped {
+            node_id: s("b"),
+            kind: ShardKind::Cache,
+            key: stream_key(),
+            incarnation: 2,
+        },
+        MetaCommand::AbandonRaftEpoch {
+            key: shard_key(),
+            start: crate::model::AbandonEpochStart {
+                incarnation: 1,
+                expected_epoch: 1,
+                expected_generation: 1,
+                leader: s("b"),
+                planned_at_millis: 1,
+                offset_gap: 1,
+            },
+        },
         MetaCommand::RecordRaftFloors {
             node_id: s("b"),
             floors: vec![crate::model::RaftFloorReport {
@@ -638,7 +757,11 @@ fn commands() -> Vec<MetaCommand> {
                 epoch: 1,
                 index: 1,
                 term: 1,
+                voters: Some(any_map(1)),
             }],
+            mark_formed: true,
+            vouched_voters: true,
+            note_leader: true,
         },
         MetaCommand::SealShard {
             key: shard_key(),
@@ -755,7 +878,12 @@ fn commands() -> Vec<MetaCommand> {
             }],
         },
         MetaCommand::RegisterNodeInFleet { node: node() },
-        MetaCommand::FinalizeFleetFeature { feature: s("f") },
+        MetaCommand::FinalizeFleetFeature {
+            feature: s("f"),
+            hold_unformed: true,
+            hold_formed: true,
+            keep_counter: true,
+        },
         MetaCommand::CreateResources {
             needs_identity: true,
             names: true,
@@ -767,6 +895,7 @@ fn commands() -> Vec<MetaCommand> {
             tenant_id: s("t"),
             principal_ids: vec![s("p")],
             revoked_at: 1,
+            assertions: true,
         },
         MetaCommand::ChangeAuthAndRevoke {
             tenant_id: s("t"),
@@ -806,6 +935,12 @@ fn commands() -> Vec<MetaCommand> {
             now_secs: 1,
             next: refresh_token(),
         },
+        MetaCommand::ClaimJti {
+            issuer: s("i"),
+            jti: s("j"),
+            until: 1,
+            now_secs: 1,
+        },
     ]
 }
 
@@ -830,10 +965,8 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::PutShardAssignment { .. } => "put_shard_assignment",
         MetaCommand::PutShardAssignmentIf { .. } => "put_shard_assignment_if",
         MetaCommand::PutShardAssignmentFenced { .. } => "put_shard_assignment_fenced",
-        MetaCommand::AdoptElectedLeader { .. } => "adopt_elected_leader",
         MetaCommand::TakePlacementLease { .. } => "take_placement_lease",
         MetaCommand::DeleteShardAssignment { .. } => "delete_shard_assignment",
-        MetaCommand::RecordReplicaReport { .. } => "record_replica_report",
         MetaCommand::SetMovesPaused { .. } => "set_moves_paused",
         MetaCommand::RecordClusterIdentity { .. } => "record_cluster_identity",
         MetaCommand::RecordRootSequence { .. } => "record_root_sequence",
@@ -841,6 +974,11 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::RecordRaftCopyId { .. } => "record_raft_copy_id",
         MetaCommand::RecordRaftFloors { .. } => "record_raft_floors",
         MetaCommand::DeclareNodeDead { .. } => "declare_node_dead",
+        MetaCommand::RecordAudit { .. } => "record_audit",
+        MetaCommand::StartReformedEpoch { .. } => "start_reformed_epoch",
+        MetaCommand::StartAloneEpoch { .. } => "start_alone_epoch",
+        MetaCommand::AbandonRaftEpoch { .. } => "abandon_raft_epoch",
+        MetaCommand::RecordStreamStopped { .. } => "record_stream_stopped",
         MetaCommand::SealShard { .. } => "seal_shard",
         MetaCommand::AcceptSealReport { .. } => "accept_seal_report",
         MetaCommand::GiveUpSeal { .. } => "give_up_seal",
@@ -874,6 +1012,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::RevokePrincipals { .. } => "revoke_principals",
         MetaCommand::ChangeAuthAndRevoke { .. } => "change_auth_and_revoke",
         MetaCommand::RotateRefreshToken { .. } => "rotate_refresh_token",
+        MetaCommand::ClaimJti { .. } => "claim_jti",
     }
 }
 
@@ -985,6 +1124,29 @@ fn a_command_needs_the_level_of_its_newest_field() {
     }
 }
 
+/// No live command serializes under a reserved op.
+#[test]
+fn no_command_uses_a_reserved_op() {
+    for command in commands() {
+        let op = op_of(&command);
+        assert!(
+            !crate::store::raft::command::RESERVED_OPS.contains(&op),
+            "{op} is reserved"
+        );
+        let value = serde_json::to_value(&command).expect("serializes");
+        assert_eq!(value["op"], op, "the sample's op is its serialized one");
+    }
+    let table = parse(TABLE);
+    for op in crate::store::raft::command::RESERVED_OPS {
+        assert!(
+            !table
+                .keys()
+                .any(|path| path == op || path.starts_with(&format!("{op}."))),
+            "{op} is reserved but fields.txt lists it"
+        );
+    }
+}
+
 /// Every path the table lists for an op is carried by some sample, so a
 /// field's level is checked against a command that really serializes it.
 #[test]
@@ -1074,6 +1236,7 @@ fn a_command_at_its_defaults_needs_only_its_variant() {
     let mut token = refresh_token();
     token.narrowing = None;
     token.rotated = None;
+    token.chain_expires_at_secs = None;
     assert_eq!(MetaCommand::InsertRefreshToken { token }.version(), 0);
 }
 
@@ -1112,4 +1275,163 @@ fn a_dropped_field_is_named_and_an_empty_one_is_not() {
         [s(".list[].extra"), s(".stream.routing")]
     );
     assert!(dropped_fields(&decoded, &decoded).is_empty());
+}
+
+/// Every `const NAME_LEVEL: <ty> = N;` declared anywhere under `store/`,
+/// including values rustfmt wrapped onto the next line.
+fn declared_levels() -> Vec<(String, u16)> {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read store dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).expect("read source");
+        let words: Vec<&str> = source.split_whitespace().collect();
+        for at in 0..words.len() {
+            if words[at] != "const" {
+                continue;
+            }
+            // `const NAME_LEVEL: ty = N;` split on whitespace: NAME_LEVEL:, ty, =, N;
+            let Some(name) = words.get(at + 1).and_then(|w| w.strip_suffix(':')) else {
+                continue;
+            };
+            if !name.ends_with("_LEVEL") || words.get(at + 3) != Some(&"=") {
+                continue;
+            }
+            let value = words.get(at + 4).map(|v| v.trim_end_matches(';'));
+            let level = value
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("{name} in {} is not a literal level", file.display()));
+            found.push((name.to_string(), level));
+        }
+    }
+    found
+}
+
+/// Two features that each take the next level merge cleanly (the version
+/// line is identical), so only a check on main sees the clash.
+#[test]
+fn no_two_features_claim_one_level() {
+    let mut owner: BTreeMap<u16, String> = BTreeMap::new();
+    for (name, level) in declared_levels() {
+        if let Some(other) = owner.insert(level, name.clone()) {
+            panic!(
+                "{other} and {name} both claim metadata level {level}; \
+                 give the newer feature the next free level and raise METADATA_VERSION"
+            );
+        }
+    }
+    assert!(owner.len() > 30, "the scan found too few level constants");
+    let top = *owner.keys().max().expect("levels");
+    assert!(
+        top <= METADATA_VERSION,
+        "{} is at level {top}, above METADATA_VERSION {METADATA_VERSION}",
+        owner[&top]
+    );
+}
+
+/// From level 11 on, a level is one feature, so the design doc's level
+/// table names each level once.
+#[test]
+fn the_level_table_names_one_feature_per_level() {
+    let doc = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/metadata-raft-design.md"
+    ));
+    let mut rows: BTreeMap<u16, String> = BTreeMap::new();
+    let mut in_table = false;
+    for line in doc.lines() {
+        if line.starts_with("| Field | Level |") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if !line.starts_with('|') {
+            break;
+        }
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        let Some(level) = cells.get(2).and_then(|cell| cell.parse::<u16>().ok()) else {
+            continue;
+        };
+        if level < 11 {
+            continue;
+        }
+        if let Some(other) = rows.insert(level, cells[1].to_string()) {
+            panic!(
+                "docs/metadata-raft-design.md lists level {level} for two features: \
+                 {other} and {}",
+                cells[1]
+            );
+        }
+    }
+    assert!(
+        rows.contains_key(&METADATA_VERSION),
+        "no row for METADATA_VERSION"
+    );
+}
+
+/// **An issuer record from before `refresh_ttl_seconds` reads back
+/// unchanged** (#3600): the field defaults to absent, which keeps the global
+/// refresh TTL, and is not written back out, so the upsert keeps its old
+/// level and an older member reads the same bytes. Setting it, to 0
+/// included, needs level 59.
+#[test]
+fn an_issuer_record_without_a_refresh_ttl_is_unchanged() {
+    let old = serde_json::json!({
+        "issuer": "https://idp",
+        "audiences": ["a"],
+        "discovery_url": null,
+        "jwks_url": "https://idp/j",
+        "single_use_jti": true,
+        "max_token_lifetime_seconds": 120,
+        "claim_mappings": {"subject_claim": "sub", "groups_claim": null},
+    });
+    let issuer: IdpIssuerConfig = serde_json::from_value(old.clone()).expect("old record");
+    assert_eq!(issuer.refresh_ttl_seconds, None);
+    assert_eq!(serde_json::to_value(&issuer).expect("serializes"), old);
+    let upsert = |issuer| MetaCommand::UpsertIdpIssuer {
+        tenant_id: s("t"),
+        issuer,
+    };
+    assert_eq!(upsert(issuer.clone()).version(), 43);
+    for ttl in [0, 60] {
+        let mut set = issuer.clone();
+        set.refresh_ttl_seconds = Some(ttl);
+        assert_eq!(upsert(set).version(), 59, "refresh_ttl_seconds {ttl}");
+    }
+}
+
+/// **A refresh record from before `chain_expires_at_secs` reads back
+/// unchanged** (#3600), as a sliding chain, and a write that leaves it unset
+/// keeps its old level. A fixed end needs level 59.
+#[test]
+fn a_refresh_record_without_a_chain_end_is_unchanged() {
+    let mut token = refresh_token();
+    token.narrowing = None;
+    token.rotated = None;
+    token.chain_expires_at_secs = None;
+    let old = serde_json::to_value(&token).expect("serializes");
+    assert!(old.get("chain_expires_at_secs").is_none(), "{old}");
+    let read: RefreshToken = serde_json::from_value(old.clone()).expect("old record");
+    assert_eq!(read.chain_expires_at_secs, None);
+    assert_eq!(serde_json::to_value(&read).expect("serializes"), old);
+    token.chain_expires_at_secs = Some(5);
+    assert_eq!(
+        MetaCommand::InsertRefreshToken { token }.version(),
+        crate::store::raft::command::CHAIN_END_LEVEL
+    );
 }

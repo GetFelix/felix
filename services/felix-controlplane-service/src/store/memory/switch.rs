@@ -53,6 +53,8 @@ async fn rewrite(
         0,
         false,
         false,
+        // The current set again, which a held set allows.
+        super::SetHold::NONE,
         switch,
     )
     .await
@@ -118,6 +120,15 @@ pub(super) async fn accept_seal_report(
     Ok(AssignmentWrite::Written(stored))
 }
 
+/// Which rules a floor entry applies, by the metadata level it was
+/// proposed at ([`record_raft_floors`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloorRules {
+    pub(crate) mark_formed: bool,
+    pub(crate) vouched_voters: bool,
+    pub(crate) note_leader: bool,
+}
+
 /// What a copy id report carries from level 41: the stream or cache
 /// incarnation of the copy's group, and whether the cluster runs durable
 /// shards on Raft.
@@ -140,6 +151,9 @@ pub(super) async fn record_raft_copy_id(
     copy_id: u64,
     keep_ordered: bool,
     native: Option<NativeShard>,
+    hold_formed: bool,
+    group_epoch: Option<u64>,
+    epochs: bool,
 ) -> StoreResult<bool> {
     // The stream or cache the shard belongs to, read before the locks below,
     // which no stream or cache write takes. A stream's durability never
@@ -237,6 +251,17 @@ pub(super) async fn record_raft_copy_id(
             "the report is not from {node_id}'s registered process"
         )));
     }
+    // A copy reports the epoch it runs, so a stale view of an earlier
+    // epoch, such as a directory restored from an old backup, never names
+    // the current group's member (#2882). A report without one is from a
+    // broker that predates re-forms and is only taken at epoch 0.
+    let epoch = existing.placed.as_ref().map_or(0, |placed| placed.epoch);
+    if epochs && group_epoch.unwrap_or(0) != epoch {
+        return Err(StoreError::Conflict(format!(
+            "the report is for group epoch {}, the shard is at {epoch}",
+            group_epoch.unwrap_or(0)
+        )));
+    }
     if existing.raft_copy_ids.get(node_id) == Some(&copy_id) {
         return Ok(false);
     }
@@ -246,12 +271,15 @@ pub(super) async fn record_raft_copy_id(
     }
     stored.raft_copy_ids.insert(node_id.to_string(), copy_id);
     let moved = stored
-        .settle_raft_target()
+        .settle_raft_target(hold_formed)
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
     // In the same write as the target, so the list holds it before any
     // broker can read it.
     if moved {
         stored.order_raft_target(keep_ordered);
+        if epochs {
+            stored.seed_from_first_target();
+        }
     }
     if moved && !super::all_registered_acked(&nodes, &placement) {
         return Err(StoreError::Conflict(
@@ -273,11 +301,29 @@ pub(super) async fn record_raft_copy_id(
 /// A raise is written in place and records no change: leaders report every
 /// second, and a change per report would push placement's changes out of the
 /// feed's window. Nothing that watches the feed reads the floor.
+///
+/// `mark_formed`: a report from a broker the stored target names also marks
+/// the group formed, also in place; false for a Raft entry proposed below
+/// the level that knows the mark.
+///
+/// `vouched_voters`: voters count only from a reporter
+/// [`crate::model::ShardAssignment::may_report_voters`] admits, whatever
+/// the floor did with the report (#2909); false below level 48.
+///
+/// `note_leader`: each report also records its reporter as the broker the
+/// group elected ([`crate::model::ShardAssignment::note_raft_leader`]), in
+/// place like the floor; false below level 52.
 pub(super) async fn record_raft_floors(
     store: &InMemoryStore,
     node_id: &str,
     floors: &[crate::model::RaftFloorReport],
+    rules: FloorRules,
 ) -> u32 {
+    let FloorRules {
+        mark_formed,
+        vouched_voters,
+        note_leader,
+    } = rules;
     let mut state = store.shards.write().await;
     let mut raised = 0;
     for report in floors {
@@ -290,7 +336,51 @@ pub(super) async fn record_raft_floors(
             );
             continue;
         };
-        match record.raise_raft_floor(report) {
+        // Only a leader reports, so a member of the target leads a group at
+        // this incarnation and epoch. Before the floor, which a shard started
+        // on Raft does not keep.
+        let in_target = record
+            .raft_target
+            .as_ref()
+            .is_some_and(|target| target.members.contains_key(node_id));
+        if mark_formed && in_target {
+            record.mark_raft_formed(report.incarnation, report.epoch);
+        }
+        // A set change clears the target until the new one is stored, and
+        // the voters may be what lets it be stored, so meanwhile a voter
+        // already kept may report.
+        let may_report = match &report.voters {
+            Some(voters) if vouched_voters => record.may_report_voters(node_id, voters),
+            Some(voters) => {
+                voters.contains_key(node_id)
+                    && (in_target
+                        || (record.raft_target.is_none()
+                            && record
+                                .raft_voters
+                                .as_ref()
+                                .is_some_and(|held| held.members.contains_key(node_id))))
+            }
+            None => false,
+        };
+        if note_leader {
+            record.note_raft_leader(node_id, report);
+        }
+        let floor = record.raise_raft_floor(report);
+        // Only a proposer at level 46 leaves voters in. Below 48 they count
+        // only in a report the floor took; from 48 the reporter gate alone
+        // decides, since any broker can push the floor past honest reports.
+        let taken = vouched_voters
+            || matches!(
+                floor,
+                Ok(_) | Err(crate::model::RaftFloorError::NotSwitched)
+            );
+        if may_report
+            && taken
+            && let Some(voters) = &report.voters
+        {
+            record.note_raft_voters(report, voters, !vouched_voters);
+        }
+        match floor {
             Ok(true) => raised += 1,
             Ok(false) => {}
             // Brokers report cache groups too, every second, so a shard
@@ -300,6 +390,15 @@ pub(super) async fn record_raft_floors(
                 name = %report.key.stream,
                 shard = report.key.shard,
                 "skipped a Raft floor report for a shard not on Raft",
+            ),
+            // A leader cut off before a re-form reports its old epoch again
+            // on every refresh; the floor check already shuts it out.
+            Err(err @ crate::model::RaftFloorError::OtherEpoch { .. }) => tracing::debug!(
+                node_id,
+                name = %report.key.stream,
+                shard = report.key.shard,
+                error = %err,
+                "skipped a Raft floor report from another reform epoch",
             ),
             Err(err) => tracing::warn!(
                 node_id,
@@ -313,12 +412,146 @@ pub(super) async fn record_raft_floors(
     raised
 }
 
+/// [`crate::store::ControlPlaneStore::start_reformed_epoch`]. Decided from
+/// the record and the command alone, so every member writes the same epoch.
+pub(super) async fn start_reformed_epoch(
+    store: &InMemoryStore,
+    key: &ShardKey,
+    start: &crate::model::ReformEpochStart,
+) -> StoreResult<crate::model::ShardAssignment> {
+    let mut state = store.shards.write().await;
+    let Some(existing) = state.records.get(key) else {
+        return Err(StoreError::NotFound("shard assignment".into()));
+    };
+    let mut stored = existing.clone();
+    stored
+        .start_reform(start)
+        .map_err(|err| StoreError::Conflict(err.to_string()))?;
+    // In place, like a copy id: the generation of a switched shard is the
+    // base its voters started from.
+    state.records.insert(key.clone(), stored.clone());
+    state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
+    Ok(stored)
+}
+
+/// [`crate::store::ControlPlaneStore::start_alone_epoch`]. The aloneness
+/// checks and the epoch compare and swap are one decision under the shard
+/// lock, so a placement write cannot land between them. A request already
+/// written answers the record without a second write.
+pub(super) async fn start_alone_epoch(
+    store: &InMemoryStore,
+    key: &ShardKey,
+    node_id: &str,
+    start: &crate::model::ReformEpochStart,
+) -> StoreResult<crate::model::ShardAssignment> {
+    // The stream or cache, read before the locks below, as in
+    // `record_raft_copy_id`. A recreated one has another incarnation.
+    let owner = match key.kind {
+        ShardKind::Stream => store
+            .streams
+            .read()
+            .await
+            .get(&crate::model::StreamKey {
+                tenant_id: key.tenant_id.clone(),
+                namespace: key.namespace.clone(),
+                stream: key.stream.clone(),
+            })
+            .map(|stream| (stream.incarnation, stream.replication_factor)),
+        ShardKind::Cache => store
+            .caches
+            .read()
+            .await
+            .get(&crate::model::CacheKey {
+                tenant_id: key.tenant_id.clone(),
+                namespace: key.namespace.clone(),
+                cache: key.stream.clone(),
+            })
+            .map(|cache| (cache.incarnation, cache.replication_factor)),
+    };
+    let nodes = store.nodes.read().await;
+    let mut state = store.shards.write().await;
+    let Some(existing) = state.records.get(key) else {
+        return Err(StoreError::NotFound("shard assignment".into()));
+    };
+    let facts = crate::model::AloneFacts {
+        replication_factor: owner
+            .filter(|(incarnation, _)| *incarnation == existing.incarnation)
+            .map(|(_, factor)| factor),
+        declared_dead: nodes.dead.iter().any(|dead| dead.node_id == node_id),
+    };
+    let mut stored = existing.clone();
+    let written = stored
+        .start_alone(node_id, facts, start)
+        .map_err(|err| StoreError::Conflict(err.to_string()))?;
+    if written {
+        state.records.insert(key.clone(), stored.clone());
+        state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
+    }
+    Ok(stored)
+}
+
+/// [`crate::store::ControlPlaneStore::abandon_raft_epoch`]. Decided from the
+/// store's records and the command alone, so every member writes the same
+/// epoch.
+pub(super) async fn abandon_raft_epoch(
+    store: &InMemoryStore,
+    key: &ShardKey,
+    start: &crate::model::AbandonEpochStart,
+) -> StoreResult<crate::model::ShardAssignment> {
+    // Nodes, then shards, as a node delete takes them. The dead set is read
+    // under the same locks as the write, so the check and the write are one
+    // step even if the operator's read is older.
+    let nodes = store.nodes.read().await;
+    let dead = nodes.dead_node_ids();
+    let mut state = store.shards.write().await;
+    let Some(existing) = state.records.get(key) else {
+        return Err(StoreError::NotFound("shard assignment".into()));
+    };
+    if existing.abandoned_by(start) {
+        return Ok(existing.clone());
+    }
+    let stored = existing
+        .abandon_epoch(start, &dead)
+        .map_err(|err| StoreError::Conflict(err.to_string()))?;
+    state.records.insert(key.clone(), stored.clone());
+    state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
+    Ok(stored)
+}
+
 /// Only the node a seal was ordered from reports it or gives it up.
 pub(super) fn not_sealer(node: &str) -> StoreError {
     StoreError::Conflict(format!("the seal was not ordered from {node}"))
 }
 
 impl InMemoryStore {
+    /// `StartReformedEpoch`.
+    pub(crate) async fn apply_start_reformed_epoch(
+        &self,
+        key: &ShardKey,
+        start: &crate::model::ReformEpochStart,
+    ) -> StoreResult<crate::model::ShardAssignment> {
+        start_reformed_epoch(self, key, start).await
+    }
+
+    /// `StartAloneEpoch`.
+    pub(crate) async fn apply_start_alone_epoch(
+        &self,
+        key: &ShardKey,
+        node_id: &str,
+        start: &crate::model::ReformEpochStart,
+    ) -> StoreResult<crate::model::ShardAssignment> {
+        start_alone_epoch(self, key, node_id, start).await
+    }
+
+    /// `AbandonRaftEpoch`.
+    pub(crate) async fn apply_abandon_raft_epoch(
+        &self,
+        key: &ShardKey,
+        start: &crate::model::AbandonEpochStart,
+    ) -> StoreResult<crate::model::ShardAssignment> {
+        abandon_raft_epoch(self, key, start).await
+    }
+
     pub(crate) async fn apply_seal_shard(
         &self,
         key: &ShardKey,
@@ -338,6 +571,9 @@ impl InMemoryStore {
         keep_ordered: bool,
         shard_incarnation: Option<u64>,
         in_group: bool,
+        hold_formed: bool,
+        group_epoch: Option<u64>,
+        epochs: bool,
     ) -> StoreResult<bool> {
         // A group decides the engine from its recorded identity alone, so
         // every member applies the same; one with none recorded holds no
@@ -359,6 +595,9 @@ impl InMemoryStore {
             copy_id,
             keep_ordered,
             native,
+            hold_formed,
+            group_epoch,
+            epochs,
         )
         .await
     }
@@ -367,8 +606,9 @@ impl InMemoryStore {
         &self,
         node_id: &str,
         floors: &[crate::model::RaftFloorReport],
+        rules: FloorRules,
     ) -> u32 {
-        record_raft_floors(self, node_id, floors).await
+        record_raft_floors(self, node_id, floors, rules).await
     }
 
     pub(crate) async fn apply_accept_seal_report(

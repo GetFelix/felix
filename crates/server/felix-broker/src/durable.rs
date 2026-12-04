@@ -27,7 +27,7 @@ use bytes::Bytes;
 use felix_storage::disk_log::{DiskLog, PendingAppend, ProducerSequence, UnfinishedBatch};
 use felix_storage::log::{
     AppendOnlyLog, AppendRecord, AppendResult, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
-    ReadRange, RecordMark, ShardKey,
+    ReadRange, RecordMark, ShardKey, conditional,
 };
 use felix_storage::{CommitSequencer, CommitTurn, DiskLogProvider};
 
@@ -66,11 +66,6 @@ impl DurableStorage {
 
     pub fn root(&self) -> &std::path::Path {
         self.provider.root()
-    }
-
-    /// See `Broker::record_generations_when`.
-    pub(crate) fn record_generations_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
-        self.provider.record_generations_when(gate);
     }
 
     /// Bound one stream's logs by `retention`, open and future, with the
@@ -273,6 +268,28 @@ impl DurableStorage {
         };
         self.provider
             .claim_for_raft(&key, incarnation)
+            .map_err(BrokerError::from)
+    }
+
+    /// Where a Raft member of this shard at `incarnation` keeps its copy,
+    /// for a re-form survey to read. Marks and creates nothing. See
+    /// `DiskLogProvider::raft_dir`.
+    pub fn raft_dir(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+        incarnation: u64,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let key = ShardKey {
+            tenant: tenant.to_string(),
+            namespace: namespace.to_string(),
+            stream: stream.to_string(),
+            shard,
+        };
+        self.provider
+            .raft_dir(&key, incarnation)
             .map_err(BrokerError::from)
     }
 
@@ -740,9 +757,30 @@ impl StreamLog {
     /// and a page can be empty below the tail: carry on from
     /// [`ReadPage::next`]. Replication, which must not have gaps, uses
     /// [`Self::read_replicated_from`].
+    ///
+    /// The pieces of a cut conditional batch are gaps too, and a page stops
+    /// before an undecided batch at the tail, with `next` at its first
+    /// piece. The tail is a safe end for that: every client reader also
+    /// stops at its read bound, which never sits inside a batch, so a batch
+    /// below it that looks whole is whole and committed. See
+    /// `log::conditional`.
     pub async fn read_log_from(&self, start: Offset, max_bytes: usize) -> Result<ReadPage> {
-        self.log
-            .read_range(ReadRange { start, max_bytes })
+        let range = ReadRange { start, max_bytes };
+        let page = self
+            .log
+            .read_range(range.clone())
+            .await
+            .map_err(read_error)?;
+        // Only a Raft log holds pieces, and only a page with one needs the
+        // rule, which may read past it.
+        if !page
+            .records
+            .iter()
+            .any(|record| matches!(record.mark, RecordMark::CondPiece(_)))
+        {
+            return Ok(page);
+        }
+        conditional::read_range(&self.log, range, u64::MAX)
             .await
             .map_err(read_error)
     }
@@ -764,7 +802,9 @@ impl StreamLog {
 
     /// Just past the last client record below `tail`, stepping back over the
     /// records that are not data the log ends with, but never below
-    /// `floor`.
+    /// `floor`. A conditional piece that is not its batch's last is stepped
+    /// over too: what follows it here is not its next piece, so its batch
+    /// is cut, or it ends the log and is undecided.
     ///
     /// Those records hold offsets no reader is ever handed, so a reader
     /// waiting to reach `tail` itself would wait for an event that never
@@ -775,7 +815,7 @@ impl StreamLog {
         while end > floor {
             let records = self.read_replicated_from(end - 1, 1).await?;
             match records.first() {
-                Some(record) if record.offset == end - 1 && !record.mark.is_data() => {
+                Some(record) if record.offset == end - 1 && !holds_event(record.mark) => {
                     end -= 1;
                 }
                 _ => break,
@@ -784,16 +824,16 @@ impl StreamLog {
         Ok(end)
     }
 
-    /// See `DiskLog::append_v9_for_tests`. Not an API.
+    /// See `DiskLog::append_at_generation_for_tests`. Not an API.
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     #[doc(hidden)]
-    pub async fn append_v9_for_tests(
+    pub async fn append_at_generation_for_tests(
         &self,
         records: &[AppendRecord],
         generation: u64,
     ) -> Result<AppendResult> {
         self.log
-            .append_v9_for_tests(records, generation)
+            .append_at_generation_for_tests(records, generation)
             .await
             .map_err(BrokerError::from)
     }
@@ -832,6 +872,32 @@ impl StreamLog {
     /// see. `None` while the log is healthy.
     pub fn poisoned_read_end(&self) -> Option<Offset> {
         self.log.is_poisoned().then(|| self.durable_offset())
+    }
+
+    /// Whether `offset` is known to hold nothing a consumer group ever hands
+    /// out: a group entry, a generation start, a trim record or a piece of a
+    /// cut batch. False for a data record, and whenever the log cannot say:
+    /// at or past the tail, past a poisoned flush, below the base, or an
+    /// undecided batch. Classified with the same raw read a group poll uses
+    /// to skip such offsets, so a settle for one can be refused.
+    pub async fn holds_no_client_record(&self, offset: Offset) -> Result<bool> {
+        let end = self
+            .tail_offset()
+            .await?
+            .min(self.poisoned_read_end().unwrap_or(Offset::MAX));
+        if offset >= end || offset < self.readable_base() {
+            return Ok(false);
+        }
+        let page = match self.read_log_from(offset, 1).await {
+            Ok(page) => page,
+            Err(BrokerError::CursorTooOld { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(match page.records.first() {
+            Some(record) if record.offset == offset => !record.mark.is_data(),
+            // The read passed over `offset` without returning it.
+            _ => page.next > offset,
+        })
     }
 
     /// How far below `tail` a reader may go and see only records that will
@@ -912,67 +978,10 @@ impl StreamLog {
             .map_err(BrokerError::from)
     }
 
-    /// [`StreamLog::record_generation`], with the write, when there is one,
-    /// on the blocking pool: it fsyncs a file and a directory.
-    pub async fn record_generation_off_runtime(
-        &self,
-        generation: u64,
-        start_offset: Offset,
-    ) -> Result<bool> {
-        if !self.log.records_generation(generation, start_offset) {
-            return self.record_generation(generation, start_offset);
-        }
-        let log = self.clone();
-        match felix_common::blocking::spawn(move || log.record_generation(generation, start_offset))
-            .await
-        {
-            Ok(recorded) => recorded,
-            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-            Err(_) => Err(BrokerError::Storage("the runtime is shutting down".into())),
-        }
-    }
-
-    /// Label the records from `from` on with the generations that wrote them.
-    /// See `DiskLog::label_generations`.
-    pub fn label_generations(
-        &self,
-        from: Offset,
-        generations: &[felix_storage::log::Epoch],
-    ) -> Result<()> {
-        self.log
-            .label_generations(from, generations)
-            .map_err(BrokerError::from)
-    }
-
-    /// [`StreamLog::label_generations`], with the write, when there is one,
-    /// on the blocking pool: it fsyncs a file and a directory.
-    pub async fn label_generations_off_runtime(
-        &self,
-        from: Offset,
-        generations: Vec<felix_storage::log::Epoch>,
-    ) -> Result<()> {
-        if !self.log.relabels(from, &generations) {
-            return self.label_generations(from, &generations);
-        }
-        let log = self.clone();
-        match felix_common::blocking::spawn(move || log.label_generations(from, &generations)).await
-        {
-            Ok(labelled) => labelled,
-            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-            Err(_) => Err(BrokerError::Storage("the runtime is shutting down".into())),
-        }
-    }
-
     /// Note that this broker leads the log at `generation`. See
     /// `DiskLog::lead_at`.
     pub fn lead_at(&self, generation: u64) {
         self.log.lead_at(generation);
-    }
-
-    /// Whether the log stamps records with their writer's generation, or may
-    /// soon. See `DiskLog::stamps_generations`.
-    pub fn stamps_generations(&self) -> bool {
-        self.log.stamps_generations()
     }
 
     /// The highest generation a leader of this shard was accepted at here.
@@ -994,108 +1003,6 @@ impl StreamLog {
     ) -> Result<felix_storage::disk_log::GenerationCheck> {
         self.log
             .accept_generation(generation, leader)
-            .await
-            .map_err(BrokerError::from)
-    }
-
-    /// Accept `leader` at `generation` only while the kept set is still
-    /// `kept`; `None`, with nothing written, when it moved. See
-    /// `DiskLog::accept_generation_on_set`.
-    pub async fn accept_generation_on_set(
-        &self,
-        generation: u64,
-        leader: &str,
-        kept: felix_storage::disk_log::ReplicaSet,
-    ) -> Result<Option<felix_storage::disk_log::GenerationCheck>> {
-        self.log
-            .accept_generation_on_set(generation, leader, kept)
-            .await
-            .map_err(BrokerError::from)
-    }
-
-    /// Give up the accepted generation, so no leader is accepted at it here
-    /// again. See `DiskLog::give_up_generation`.
-    pub async fn give_up_generation(&self) -> Result<u64> {
-        self.log
-            .give_up_generation()
-            .await
-            .map_err(BrokerError::from)
-    }
-
-    /// The generation of the replica set this copy counts, zero for none.
-    pub fn set_generation(&self) -> u64 {
-        self.log.set_generation()
-    }
-
-    /// The replica set this copy counts, if it has kept one.
-    pub fn replica_set(&self) -> Option<felix_storage::disk_log::ReplicaSet> {
-        self.log.replica_set()
-    }
-
-    /// Count `set` if it is newer than the one kept; a raised set is on disk
-    /// on return. Persist the ballot first. See `DiskLog::accept_set`.
-    pub async fn accept_set(
-        &self,
-        set: felix_storage::disk_log::ReplicaSet,
-    ) -> Result<felix_storage::disk_log::SetCheck> {
-        self.log.accept_set(set).await.map_err(BrokerError::from)
-    }
-
-    /// [`Self::accept_set`] keeping earlier sets, once `joint_fence` is
-    /// finalized. See `DiskLog::accept_set_keeping_earlier`.
-    pub async fn accept_set_keeping_earlier(
-        &self,
-        set: felix_storage::disk_log::ReplicaSet,
-    ) -> Result<felix_storage::disk_log::SetCheck> {
-        self.log
-            .accept_set_keeping_earlier(set)
-            .await
-            .map_err(BrokerError::from)
-    }
-
-    /// Count `set`, sent by `leader` at `generation`, unless this copy
-    /// accepted a newer generation or another leader at that one: then the
-    /// ballot's answer, and nothing written. See `DiskLog::accept_set_from`.
-    pub async fn accept_set_from(
-        &self,
-        set: felix_storage::disk_log::ReplicaSet,
-        keep_earlier: bool,
-        generation: u64,
-        leader: Option<&str>,
-    ) -> Result<
-        std::result::Result<
-            felix_storage::disk_log::SetCheck,
-            felix_storage::disk_log::GenerationCheck,
-        >,
-    > {
-        self.log
-            .accept_set_from(set, keep_earlier, generation, leader)
-            .await
-            .map_err(BrokerError::from)
-    }
-
-    /// Whether this log holds a record written at `generation`. See
-    /// `DiskLog::holds_records_of`.
-    pub fn holds_records_of(&self, generation: u64) -> bool {
-        self.log.holds_records_of(generation)
-    }
-
-    /// Whether the kept set lists `node` as a learner. See
-    /// `DiskLog::member_is_learner`.
-    pub fn member_is_learner(&self, node: &str) -> Option<bool> {
-        self.log.member_is_learner(node)
-    }
-
-    /// Whether the kept set marks `node` wiped. See `DiskLog::member_is_wiped`.
-    pub fn member_is_wiped(&self, node: &str) -> bool {
-        self.log.member_is_wiped(node)
-    }
-
-    /// Count `node` as a voter in the kept set, and with `settled` drop its
-    /// wiped mark. See `DiskLog::admit_member`.
-    pub async fn admit_member(&self, node: &str, settled: bool) -> Result<bool> {
-        self.log
-            .admit_member(node, settled)
             .await
             .map_err(BrokerError::from)
     }
@@ -1267,6 +1174,15 @@ pub fn append_time_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+/// Whether a record at the end of a log may be a client record, for
+/// [`StreamLog::event_end`]: data, and not a piece whose batch goes on.
+fn holds_event(mark: RecordMark) -> bool {
+    match mark {
+        RecordMark::CondPiece(piece) => piece.is_last(),
+        mark => mark.is_data(),
+    }
 }
 
 fn read_error(err: felix_storage::StorageError) -> BrokerError {

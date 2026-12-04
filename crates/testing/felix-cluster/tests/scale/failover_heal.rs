@@ -2,15 +2,8 @@
 //! down, and still once it is back.
 //!
 //! felixd's scale run found both broken with many shards on one leader (#1805,
-//! #1914): the shards the control plane re-placed never served during the
-//! outage, and with `replica_election` they did not heal after the restart
-//! either. Each test kills the broker leading a third of the streams while a
+//! #1914). Each test kills the broker leading a third of the streams while a
 //! client keeps publishing to every one of them, then restarts it.
-//!
-//! The control plane takes a deployment's time to mark the broker down, so
-//! with election the replicas stand while it waits, and more shards stand
-//! than can at once: some standings are given up and their ballots outrun the
-//! generation the control plane re-places at, as in felixd's run.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,21 +31,14 @@ const PUBLISH_BOUND: Duration = Duration::from_secs(8);
 /// How long after the restart every shard must be serving.
 const RESTART_BOUND: Duration = Duration::from_secs(45);
 
-/// **With `replica_election`, every shard the killed broker led serves again,
-/// during the outage and after the restart.**
-#[serial]
-#[ignore = "dispatch: scale-nightly.yml, variant failover"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_election_every_shard_of_a_killed_leader_serves_again() {
-    run(true).await;
-}
-
-/// **Without election, the control plane's placement alone does the same.**
+/// **Every shard the killed broker led serves again, during the outage and
+/// after the restart.** The groups elect their own leaders, with no flag or
+/// fleet feature.
 #[serial]
 #[ignore = "dispatch: scale-nightly.yml, variant failover"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_election_every_shard_of_a_killed_leader_serves_again() {
-    run(false).await;
+    run().await;
 }
 
 fn stream_count() -> usize {
@@ -62,12 +48,8 @@ fn stream_count() -> usize {
         .unwrap_or(300)
 }
 
-async fn run(election: bool) {
+async fn run() {
     let streams: Vec<String> = (0..stream_count()).map(|i| format!("wl-{i:04}")).collect();
-    let mut broker_env = Vec::new();
-    if election {
-        broker_env.push(("FELIX_INTERNAL_ELECTION".to_string(), "true".to_string()));
-    }
     let mut cluster = Cluster::start(ClusterConfig {
         nodes: 3,
         streams: streams
@@ -75,24 +57,12 @@ async fn run(election: bool) {
             .map(|name| StreamSpec::quorum(name.clone(), 1, 3))
             .collect(),
         sync_interval_ms: 1_000,
-        broker_env,
         node_expiry: NODE_EXPIRY,
         inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
         ..Default::default()
     })
     .await
     .expect("start cluster");
-    let mut features = vec!["majority_ack", "lease_free_reads"];
-    if election {
-        features.push("replica_election");
-    }
-    cluster
-        .finalize_fleet_features(
-            &features,
-            felix_cluster::wait::budget(Duration::from_secs(30)),
-        )
-        .await
-        .expect("finalize fleet features");
     cluster.run_placement(Duration::from_secs(1));
 
     let client = Arc::new(
@@ -128,23 +98,14 @@ async fn run(election: bool) {
     .await
     .expect("every stream serves before the kill");
 
-    let owners = cluster.shard_assignments().await.expect("assignments");
-    let mut led: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for name in &streams {
-        let key = format!("{}/{}/{name}/0", cluster.tenant_id, cluster.namespace);
-        let owner = owners
-            .get(&key)
-            .map(|a| a.leader.clone())
-            .expect("assigned");
-        led.entry(owner).or_default().push(name.clone());
-    }
+    let led = raft_leaders(&cluster, &streams).await;
     let (victim, victims) = led
         .iter()
         .max_by_key(|(_, names)| names.len())
         .map(|(id, names)| (id.clone(), names.clone()))
         .expect("a leader");
     eprintln!(
-        "failover heal: {} streams, {victim} leads {}; election {election}",
+        "failover heal: {} streams, {victim} leads {}",
         streams.len(),
         victims.len()
     );
@@ -183,6 +144,28 @@ async fn run(election: bool) {
     }
     cluster.shutdown().await;
     assert!(problems.is_empty(), "{}", problems.join("; "));
+}
+
+/// The streams each broker leads, by the members' own reports. Placement
+/// names a Raft group's leader but the group elects it, so the broker to kill
+/// is the one the groups chose.
+async fn raft_leaders(cluster: &Cluster, streams: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut led: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in streams {
+        let mut leader: Option<(u64, String)> = None;
+        for node in cluster.node_ids() {
+            if let Some(member) = cluster.raft_member(&node, name).await
+                && member.role == "leader"
+                && leader.as_ref().is_none_or(|(term, _)| member.term > *term)
+            {
+                leader = Some((member.term, node));
+            }
+        }
+        if let Some((_, node)) = leader {
+            led.entry(node).or_default().push(name.clone());
+        }
+    }
+    led
 }
 
 /// The streams in `names` that took no publish within `bound` of `since`.

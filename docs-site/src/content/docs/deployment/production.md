@@ -89,8 +89,8 @@ Leave room for three things the formula leaves out:
 - **A Quorum follower that is down.** Retention keeps records a majority has
   not acknowledged, so a shard grows past its bound until the follower returns.
 - **Copies in flight.** A move, a restore or a drain copies a whole shard log
-  to another broker. `FELIX_SHARD_MOVES_MAX_CONCURRENT` (1) bounds how many run
-  at once; keep that much free space on every broker.
+  to another broker. Placement starts a bounded number per pass; keep free
+  space for a few shard logs on every broker.
 - **Failing offload.** With `FELIX_DURABLE_OFFLOAD_DIR`, retention cannot delete
   a segment until its archived copy is read back. `felix_storage_offload_held_bytes`
   is the space this is costing. See
@@ -197,7 +197,7 @@ the machine still up, keeps the id. On macOS it does not.
 | | `Leader` (default) | `Quorum` |
 | --- | --- | --- |
 | Acknowledged once | The leader has it | A majority of the shard's replicas, the leader included, has it |
-| Leader dies | A follower is promoted only if the leader's last replica report showed it caught up, and what the leader acknowledged after that report is lost (`felix_broker_replication_lag_records` is the window). With no follower reported caught up, the shard is unavailable until the old leader returns with its disk. | A follower holding every acknowledged record is promoted. |
+| Leader dies | A follower is promoted only if the leader's last replica report showed it caught up, and what the leader acknowledged after that report is lost. With no follower reported caught up, the shard is unavailable until the old leader returns with its disk. | A follower holding every acknowledged record is promoted. |
 | Cost | Lowest latency | A replication round trip per commit. A wait past `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` (5 s) is refused. |
 | Failure shows up as | Failover time, and records lost past the leader's last report | Publish time |
 
@@ -209,8 +209,8 @@ still be present, so check before you retry if a duplicate matters.
 ### Replication factor and zones
 
 Quorum is a majority of the replication factor (RF). RF 3 tolerates one broker
-down and keeps writing; RF 5 tolerates two. RF 2 gains availability from
-nothing on `Quorum`, since its majority is both copies. RF 1 is a single copy
+down and keeps writing; RF 5 tolerates two. RF 2 adds no availability
+on `Quorum`, since its majority is both copies. RF 1 is a single copy
 whose disk is the only one: a lost volume loses the shard.
 
 Set `FELIX_NODE_ZONE` on every broker (the chart does this per StatefulSet with
@@ -238,15 +238,16 @@ write and can lose an acknowledged record on a crash; leave it unset.
 
 ## Hardening checklist
 
-Work through this before exposing a cluster. Each line names the setting and
-points at where it is explained.
+Work through this before exposing a cluster. The security items are covered in
+more depth, with rotation and monitoring, in
+[Hardening a deployment](/security/hardening/).
 
 **Transport**
 
 - [ ] A real broker certificate: `FELIX_TLS_CERT` and `FELIX_TLS_KEY`, with
       `FELIX_TLS_REQUIRE_CERT=true` so a broker without one refuses to start. The
       default is a self-signed certificate regenerated at every start.
-      [Transport security](/features/security/#transport-security)
+      [Transport security](/security/#transport-security)
 - [ ] `FELIX_TLS_REQUIRE_ALPN=true`. Add `FELIX_TLS_CLIENT_CA` for client
       certificates only if every client can present one; the Python,
       TypeScript, C and C# clients cannot yet.
@@ -260,25 +261,26 @@ points at where it is explained.
       `FELIX_CONTROLPLANE_TLS_CLIENT_CA` on the control plane and
       `FELIX_CONTROLPLANE_CLIENT_CERT` and `_KEY` on every broker, gateway and
       admin host, and probe the metrics port's `/ready` and `/live`.
-- [ ] Under the Raft backend, `FELIX_RAFT_TLS_*` and a strong
-      `FELIX_RAFT_PEER_TOKEN`.
+- [ ] Under the Raft backend, `FELIX_RAFT_TLS_*`, with each member's
+      certificate carrying its own `felix:principal:raft-member:<cluster_id>:<member_id>`
+      URI SAN. A shared `FELIX_RAFT_PEER_TOKEN` alone is an insecure fallback.
 
 **Identity and access**
 
 - [ ] Per-tenant identity providers registered with explicit audiences, and
       `oidc_allowed_algorithms` narrowed to what your provider signs with.
-      [Authentication](/features/security/#authentication-and-authorization)
+      [Authentication](/security/authentication/)
 - [ ] Bootstrap used once, then `FELIX_BOOTSTRAP_ENABLED` turned off. While it is
       on, bind it to loopback and put mTLS on it (`FELIX_BOOTSTRAP_TLS_*`).
       `FELIX_BOOTSTRAP_DEV_TOKENS` is never set outside a local stack.
-      [Bootstrap](/features/security/#bootstrap-mode-day-0)
+      [Bootstrap](/security/authentication/#bootstrap-mode-day-0)
 - [ ] RBAC with least privilege: publishers get `stream.publish` on their
       streams, readers get `stream.subscribe`, and `tenant.manage` goes to
       few people.
-      [RBAC](/features/security/#rbac-model-casbin)
+      [RBAC](/security/authentication/#rbac-model-casbin)
 - [ ] Revocation works end to end: alert on a stale revocation feed (the
       shipped alerts do), and know that a revoked token ends its open streams.
-      [Revocation](/features/security/#revocation)
+      [Revocation](/security/authentication/#revocation)
 
 **Network exposure**
 

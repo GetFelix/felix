@@ -77,6 +77,13 @@ fn assigned(key: ShardKey, replicas: &[&str]) -> ShardAssignment {
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     }
 }
 
@@ -152,6 +159,38 @@ async fn the_feed_s_wake_is_handed_to_the_engine_behind() {
         fn wake_with(&self, wake: Arc<tokio::sync::Notify>) {
             let _ = self.0.set(wake);
         }
+
+        fn serves_reads(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn holds(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn leads_unheard(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn backup_members(&self) -> Vec<crate::shards::routing::BackupMember> {
+            Vec::new()
+        }
+
+        fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
+
+        fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
+
+        fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+
+        fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
+            None
+        }
     }
     let inner = Arc::new(Woken::default());
     let check = check_over(true, &[], Some(Arc::clone(&inner) as Arc<dyn EngineShards>)).await;
@@ -217,7 +256,7 @@ async fn a_hybrid_broker_refuses_a_shard_shared_with_a_raft_broker() {
     assert_eq!(pass(&check).await, ["scratch"]);
     let why = refusal(&check, "orders").expect("refused");
     assert!(why.contains("hybrid here, raft on broker-b"), "{why}");
-    assert!(why.contains("FELIX_SHARD_ENGINE"), "{why}");
+    assert!(why.contains("must be upgraded"), "{why}");
     assert_eq!(refusal(&check, "scratch"), None);
 }
 

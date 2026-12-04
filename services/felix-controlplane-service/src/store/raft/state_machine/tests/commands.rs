@@ -157,6 +157,13 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
     // A populated source, exported through the traits, sequence heads carried, windows empty.
     let source = machine();
     run_script(&source).await;
+    let claim = |jti: &str| MetaCommand::ClaimJti {
+        issuer: "https://idp.invalid".to_string(),
+        jti: jti.to_string(),
+        until: 2_000,
+        now_secs: 1_000,
+    };
+    source.dispatch(claim("used")).await.expect("claim");
     let exported = crate::store::export::export_state_from(
         source.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
     )
@@ -181,6 +188,18 @@ async fn an_import_replaces_everything_and_respects_the_guard() {
         })
         .await
         .expect("import into unused store");
+    // The record of used `jti` values comes along, or a token used against
+    // the source would exchange again.
+    let replay = fresh.dispatch(claim("used")).await.expect("claim");
+    assert!(
+        matches!(
+            replay,
+            MetaResponse::JtiClaim {
+                claim: crate::auth::jti::JtiClaim::Replayed
+            }
+        ),
+        "{replay:?}"
+    );
     assert_eq!(
         serde_json::to_vec(
             &fresh
@@ -489,7 +508,7 @@ async fn a_field_this_build_does_not_know_is_refused_not_dropped() {
 /// of skipping that broker's disk.
 #[tokio::test]
 async fn an_import_forgets_the_brokers_placed_in_each_epoch() {
-    let source = machine_with_reported_shards().await;
+    let source = machine_with_shards().await;
     let assignment = shard_assignment("t1", "ns", "orders", "broker-0");
     source
         .dispatch(MetaCommand::DeleteShardAssignment {
@@ -502,6 +521,8 @@ async fn an_import_forgets_the_brokers_placed_in_each_epoch() {
             seq_generation: false,
             assignment,
             start_placed: true,
+            hold_unformed: false,
+            keep_counter: false,
         })
         .await
         .expect("assign");
@@ -609,6 +630,8 @@ async fn a_shard_first_assigned_after_an_import_starts_no_record() {
             seq_generation: false,
             assignment,
             start_placed: true,
+            hold_unformed: false,
+            keep_counter: false,
         }
     };
     for (name, kind, started) in [
@@ -643,7 +666,7 @@ async fn a_shard_first_assigned_after_an_import_starts_no_record() {
     assert!(assignment.placed.is_none());
 }
 
-async fn machine_with_reported_shards() -> MetadataStateMachine {
+async fn machine_with_shards() -> MetadataStateMachine {
     let machine = machine();
     let setup = [
         MetaCommand::CreateTenant {
@@ -677,45 +700,32 @@ async fn machine_with_reported_shards() -> MetadataStateMachine {
     ] {
         let mut assignment = shard_assignment("t1", "ns", "orders", "broker-0");
         assignment.key.kind = kind;
-        let mut report = replica_report("t1", "ns", "orders", 1_000);
-        report.key.kind = kind;
         machine
             .dispatch(MetaCommand::PutShardAssignment {
                 seq_generation: false,
                 assignment,
                 start_placed: false,
+                hold_unformed: false,
+                keep_counter: false,
             })
             .await
             .expect("assign");
-        machine
-            .dispatch(MetaCommand::RecordReplicaReport {
-                report,
-                leader: None,
-                readmit: false,
-            })
-            .await
-            .expect("report");
     }
     machine
 }
 
-/// How many shard assignments and replica reports `t1/ns/orders` has left.
-async fn shards_left(machine: &MetadataStateMachine) -> (usize, usize) {
+/// How many shard assignments `t1/ns/orders` has left.
+async fn shards_left(machine: &MetadataStateMachine) -> usize {
     let store = machine.store();
     let of_it = |key: &crate::model::ShardKey| key.tenant_id == "t1" && key.stream == "orders";
     let assignments = store.list_shard_assignments().await.expect("assignments");
-    let reports = store.list_replica_reports().await.expect("reports");
-    (
-        assignments.iter().filter(|a| of_it(&a.key)).count(),
-        reports.iter().filter(|r| of_it(&r.key)).count(),
-    )
+    assignments.iter().filter(|a| of_it(&a.key)).count()
 }
 
 /// A delete entry without its level-10 flag applies as a member before that
 /// level applies it, so a mixed group stays identical: a namespace or tenant
-/// cascade leaves the shards' assignments and reports, and a stream or cache
-/// delete takes its assignments and leaves its reports. With the flag, every
-/// delete takes both.
+/// cascade leaves the shards' assignments, and a stream or cache delete takes
+/// them. With the flag, every delete takes them.
 #[tokio::test]
 async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
     let ns_key = || NamespaceKey {
@@ -730,6 +740,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 tenant_id: "t1".to_string(),
                 take_shards: take,
                 incarnations: false,
+                fence: false,
             }],
             vec![MetaCommand::DeleteNamespace {
                 names: false,
@@ -737,10 +748,12 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 key: ns_key(),
                 take_shards: take,
                 incarnations: false,
+                fence: false,
             }],
             vec![
                 MetaCommand::DeleteStream {
                     names: false,
+                    fence: false,
                     unassign: false,
                     key: StreamKey {
                         tenant_id: "t1".to_string(),
@@ -752,6 +765,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 },
                 MetaCommand::DeleteCache {
                     names: false,
+                    fence: false,
                     unassign: false,
                     key: crate::model::CacheKey {
                         tenant_id: "t1".to_string(),
@@ -764,9 +778,9 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
             ],
         ]
     };
-    let legacy_left = [(2, 2), (2, 2), (0, 2)];
+    let legacy_left = [2, 2, 0];
     for (commands, left) in deletes(false).into_iter().zip(legacy_left) {
-        let machine = machine_with_reported_shards().await;
+        let machine = machine_with_shards().await;
         let what = format!("{commands:?}");
         for command in commands {
             machine.dispatch(command).await.expect("delete");
@@ -774,12 +788,12 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
         assert_eq!(shards_left(&machine).await, left, "{what}");
     }
     for commands in deletes(true) {
-        let machine = machine_with_reported_shards().await;
+        let machine = machine_with_shards().await;
         let what = format!("{commands:?}");
         for command in commands {
             machine.dispatch(command).await.expect("delete");
         }
-        assert_eq!(shards_left(&machine).await, (0, 0), "{what}");
+        assert_eq!(shards_left(&machine).await, 0, "{what}");
     }
 }
 
@@ -787,7 +801,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
 /// refuses an entry carrying one rather than applying the delete without it.
 #[tokio::test]
 async fn an_unknown_flag_on_a_delete_is_refused() {
-    let machine = machine_with_reported_shards().await;
+    let machine = machine_with_shards().await;
     let before = crate::raft::AppStateMachine::snapshot(&machine).await;
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&encode_command(&MetaCommand::DeleteTenant {
@@ -796,6 +810,7 @@ async fn an_unknown_flag_on_a_delete_is_refused() {
             tenant_id: "t1".to_string(),
             take_shards: false,
             incarnations: false,
+            fence: false,
         }))
         .expect("json");
     envelope["take_everything"] = serde_json::json!(true);
@@ -820,7 +835,7 @@ async fn an_unknown_flag_on_a_delete_is_refused() {
 #[tokio::test]
 async fn a_consistency_change_fences_placement_only_when_its_entry_says_so() {
     for fence in [false, true] {
-        let machine = machine_with_reported_shards().await;
+        let machine = machine_with_shards().await;
         let before = machine.store().placement_token().await.expect("token");
         machine
             .dispatch(MetaCommand::PatchStream {
@@ -844,4 +859,106 @@ async fn a_consistency_change_fences_placement_only_when_its_entry_says_so() {
         let after = machine.store().placement_token().await.expect("token");
         assert_eq!(after, before + u64::from(fence), "fence: {fence}");
     }
+}
+
+fn audit_entry(path: &str) -> crate::audit::AuditEntry {
+    crate::audit::AuditEntry {
+        at_ms: 1,
+        member: "1".to_string(),
+        listener: "api".to_string(),
+        peer: None,
+        method: "POST".to_string(),
+        route: path.to_string(),
+        path: path.to_string(),
+        tenant: None,
+        subject: None,
+        actor: None,
+        cert_sha256: None,
+        credential: "none".to_string(),
+        status: 204,
+        refusal: None,
+        suppressed: 0,
+    }
+}
+
+/// An import replaces the store but never the group's audit records, so an
+/// operator cannot erase them with an export that has none, or other ones.
+/// Applying a record marks level 49 as used, so a member rolled back below it
+/// refuses the snapshot rather than dropping the records.
+#[tokio::test]
+async fn an_import_keeps_the_audit_records() {
+    let machine = machine();
+    let response = machine
+        .apply(&encode_command(&MetaCommand::RecordAudit {
+            entries: vec![audit_entry("/v1/kept")],
+        }))
+        .await;
+    assert!(decode_result(&response).expect("result").is_ok());
+    assert_eq!(machine.levels_used(), 49);
+
+    let source = machine_with(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    });
+    source
+        .dispatch(MetaCommand::RecordAudit {
+            entries: vec![audit_entry("/v1/forged"), audit_entry("/v1/forged")],
+        })
+        .await
+        .expect("record");
+    let exported = crate::store::export::export_state_from(
+        source.store().as_ref() as &(dyn crate::store::ControlPlaneAuthStore + Send + Sync)
+    )
+    .await
+    .expect("export");
+    machine
+        .dispatch(MetaCommand::ImportState {
+            state: Box::new(exported),
+            overwrite: true,
+            mark_unplaced: false,
+            raise_incarnation: false,
+            lose_ordered: false,
+        })
+        .await
+        .expect("import");
+    let page = machine.store().audit_records(0, 10).await.expect("records");
+    assert_eq!(page.last_seq, 1);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].entry.route, "/v1/kept");
+}
+
+/// **The record of used `jti` values survives a snapshot and restore**
+/// (#2844). A member that installs a snapshot refuses the same replays as
+/// the member that took it, and keeps the same horizon, so a claim the
+/// leader would refuse as behind it is refused there too.
+#[tokio::test]
+async fn used_jtis_survive_a_snapshot_and_restore() {
+    use crate::auth::jti::JtiClaim;
+    let claim = |jti: &str, until: i64, now_secs: i64| MetaCommand::ClaimJti {
+        issuer: "https://idp.invalid".to_string(),
+        jti: jti.to_string(),
+        until,
+        now_secs,
+    };
+    let answer = |response: MetaResponse| match response {
+        MetaResponse::JtiClaim { claim } => claim,
+        other => panic!("a claim answers with its outcome: {other:?}"),
+    };
+    let original = machine();
+    let first = original.dispatch(claim("a", 2_000, 1_000)).await;
+    assert_eq!(answer(first.expect("claim")), JtiClaim::Claimed);
+    let later = original.dispatch(claim("b", 2_000, 1_200)).await;
+    assert_eq!(answer(later.expect("claim")), JtiClaim::Claimed);
+
+    let snapshot = crate::raft::AppStateMachine::snapshot(&original).await;
+    let installed = machine();
+    crate::raft::AppStateMachine::restore(&installed, &snapshot).await;
+    let replay = installed.dispatch(claim("a", 2_000, 1_300)).await;
+    assert_eq!(answer(replay.expect("claim")), JtiClaim::Replayed);
+    // The horizon came along too: a token whose last second is behind it is
+    // refused even though the record holds no entry for it.
+    let behind = installed.dispatch(claim("c", 1_100, 1_000)).await;
+    assert_eq!(answer(behind.expect("claim")), JtiClaim::Expired);
+    let fresh = installed.dispatch(claim("d", 2_000, 1_300)).await;
+    assert_eq!(answer(fresh.expect("claim")), JtiClaim::Claimed);
 }

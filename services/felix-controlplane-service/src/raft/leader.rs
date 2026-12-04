@@ -7,6 +7,7 @@
 //! reaching a follower is forwarded to the leader over the peer listener, the
 //! same way a proposal is. Requests stay opaque bytes here, like commands.
 use openraft::async_runtime::WatchReceiver;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -86,8 +87,15 @@ impl RaftHandle {
                         tokio::time::sleep(RETRY_DELAY.min(remaining)).await;
                         continue;
                     };
-                    let sent = self
-                        .forward
+                    let client = match self.forward.to(leader) {
+                        Ok(client) => client,
+                        Err(err) => {
+                            last = err.context("build the client for the raft leader");
+                            tokio::time::sleep(RETRY_DELAY.min(remaining)).await;
+                            continue;
+                        }
+                    };
+                    let sent = client
                         .post(format!("{base}{}", super::peer_route(LEADER_ROUTE)))
                         .timeout(remaining.min(ATTEMPT_CAP))
                         .body(request.clone())
@@ -127,9 +135,71 @@ impl RaftHandle {
             .unwrap_or(false)
     }
 
+    /// Whether this member leads in `term` and has applied the blank entry
+    /// that opened it, so its applied state, the join floor included, holds
+    /// everything earlier terms committed. Only the first call of a term
+    /// pays for the read-index; see `docs/metadata-raft-design.md`
+    /// ("Liveness is leader soft state").
+    pub(crate) async fn await_own_blank(&self, term: u64, within: Duration) -> bool {
+        if self.blank_applied.load(Ordering::Acquire) == term {
+            return true;
+        }
+        // A read-index from a later term proves nothing about this one.
+        if !self.confirm_leadership_within(within).await || self.current_term() != term {
+            return false;
+        }
+        self.blank_applied.fetch_max(term, Ordering::AcqRel);
+        true
+    }
+
+    /// The level proposals are settled at: the group's level with members
+    /// that have not answered counted at the join floor. On the leader the
+    /// floor is read behind a fresh read-index, so a write is not settled
+    /// below any level the log committed, this term's included. These
+    /// writes are rare, so each pays one. [`super::NoQuorum`], which callers
+    /// retry, if it cannot confirm that `within`.
+    pub(crate) async fn proposal_level(&self, within: Duration) -> Result<u16, super::NoQuorum> {
+        if self.is_leader() {
+            return Ok(self.leader_level(within).await?.1);
+        }
+        Ok(self
+            .cluster_version_with_unknown_at(self.app.join_floor())
+            .await)
+    }
+
+    /// [`Self::proposal_level`] as this member leads, with the term a fresh
+    /// read-index confirmed it in, or [`super::NoQuorum`] if it cannot
+    /// confirm that `within`.
+    pub(crate) async fn leader_level(
+        &self,
+        within: Duration,
+    ) -> Result<(u64, u16), super::NoQuorum> {
+        let term = self.current_term();
+        // A read-index from a later term proves nothing about this one.
+        if !self.confirm_leadership_within(within).await || self.current_term() != term {
+            return Err(super::NoQuorum::new(
+                within,
+                &anyhow::anyhow!("no quorum confirmed this term's leader"),
+            ));
+        }
+        let level = self
+            .cluster_version_with_unknown_at(self.app.join_floor())
+            .await;
+        Ok((term, level))
+    }
+
+    /// The level off the leader, when this member's own join floor does not
+    /// decide it. `None` when a member that never answered is counted at
+    /// that floor and it is below what the others answered: the floor may
+    /// lag the log, so only the leader's confirmed level can settle it.
+    pub(crate) async fn level_without_own_floor(&self) -> Option<u16> {
+        self.level_unless_unknown_decides(self.app.join_floor())
+            .await
+    }
+
     /// The leader this member knows of, with the address its membership
     /// records for it.
-    pub(super) fn known_leader(&self) -> (Option<NodeId>, Option<String>) {
+    pub(crate) fn known_leader(&self) -> (Option<NodeId>, Option<String>) {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
         let leader = metrics.current_leader;
@@ -152,6 +222,39 @@ impl RaftHandle {
     /// once [`RaftHandle::shutdown`] has been called.
     pub fn is_leader(&self) -> bool {
         !self.is_stopped() && self.raft.metrics().borrow_watched().current_leader == Some(self.id)
+    }
+
+    /// Step down by granting `to` the next term's vote, as this leader's own
+    /// transfer would authorize. A lone member then wins the term after.
+    /// False if the vote was refused.
+    #[cfg(test)]
+    pub(crate) async fn give_up_term(&self, to: NodeId) -> bool {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let last = metrics
+            .last_log_index
+            .map(|index| super::types::test_log_id(metrics.current_term, index));
+        let next = super::types::Vote {
+            leader_id: super::types::LeaderId {
+                term: metrics.current_term + 1,
+                voted_for: to,
+            },
+            committed: false,
+        };
+        let mut rpc = openraft::raft::VoteRequest::new(next, last);
+        // Without it a leader whose quorum still acks refuses any vote.
+        rpc.leadership_transfer_from = Some(metrics.vote);
+        // Refused when the metrics lag a term this member just won.
+        self.raft.vote(rpc).await.expect("vote").vote_granted
+    }
+
+    /// Campaign now, as an election timeout would.
+    #[cfg(test)]
+    pub(crate) async fn campaign(&self) {
+        self.raft
+            .trigger()
+            .elect(false)
+            .await
+            .expect("trigger an election");
     }
 
     pub(crate) fn is_stopped(&self) -> bool {

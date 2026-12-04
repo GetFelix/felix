@@ -17,20 +17,20 @@ Felix from source.
 ## System Requirements
 
 - **Operating System:** Linux, macOS, or Windows (WSL2 recommended)
-- **Rust:** 1.97 or later (the repo pins 1.99.1, and rustup fetches it)
+- **Rust:** 1.97 or later (the repo pins 1.100.0, and rustup fetches it)
 - **Memory:** 4 GB minimum, 8 GB recommended for development
 - **Disk:** 2 GB for build artifacts
 - **Network:** For QUIC, ensure UDP traffic is allowed on your firewall
 
 ## Install Rust
 
-Felix needs Rust 1.97 or later. The repository pins 1.99.1 in `rust-toolchain.toml`, and rustup fetches that version the first time you build. Install using [rustup](https://rustup.rs/):
+Felix needs Rust 1.97 or later. The repository pins 1.100.0 in `rust-toolchain.toml`, and rustup fetches that version the first time you build. Install using [rustup](https://rustup.rs/):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Follow the prompts to complete installation. Then verify:
+Follow the prompts, then check the install:
 
 ```bash
 rustc --version
@@ -74,7 +74,7 @@ cargo build --workspace --release
 Binaries will be in `target/release/`.
 
 :::caution[Performance Difference]
-Release builds are **significantly faster** than debug builds. Always use `--release` for any performance testing or benchmarking.
+Release builds are much faster than debug builds. Use `--release` for any performance testing or benchmarking.
 :::
 ### Build Specific Crates
 
@@ -94,7 +94,7 @@ cargo build -p felix-client --release
 
 ### Run Tests
 
-Verify everything is working:
+Check that everything works:
 
 ```bash
 task test
@@ -113,7 +113,7 @@ cargo test --workspace
 
 ### Run the Conformance Suite
 
-Felix includes a wire protocol conformance runner to validate correct framing and message encoding:
+Felix includes a wire protocol conformance runner that checks framing and message encoding:
 
 ```bash
 cargo run -p felix-conformance
@@ -164,7 +164,7 @@ publish and subscribe against it; running brokers yourself is covered there too.
 
 ### Run a Demo
 
-Verify end-to-end functionality with a self-contained demo (no separate broker required):
+This self-contained demo runs end to end with no separate broker:
 
 ```bash
 cargo run --release -p felix-broker-service --features demo --bin pubsub-demo-simple
@@ -280,7 +280,7 @@ Native Windows support is not currently tested.
 
 Each release signs its `SHA256SUMS` with Sigstore and attaches the signature as
 `SHA256SUMS.sigstore.json`. Download both next to the archive, then check the
-signature and the archive. Replace `<tag>` with the release tag, such as `v0.7.2`.
+signature and the archive. Replace `<tag>` with the release tag, such as `v0.7.3`.
 
 ```bash
 cosign verify-blob \
@@ -293,6 +293,9 @@ sha256sum -c SHA256SUMS
 
 The signature is keyless: the certificate names the release workflow run, so
 there is no key to fetch. Releases before this was added have no bundle.
+
+To check that the x86_64 archive matches the source, see
+[Reproduce a release](/security/reproducible-builds/).
 
 ## Docker (Alternative)
 
@@ -307,7 +310,7 @@ runs that stack with one command. For a local cluster built from source,
 `felix-cluster up` is quicker. The broker binds up to four client ports from `5000`,
 so publish the whole range, as the compose file does.
 
-Each release publishes the full version (`0.7.2`). A release without a
+Each release publishes the full version (`0.7.3`). A release without a
 pre-release suffix also publishes the minor series (`0.7`) and `latest`. Use a
 full version tag in anything you keep; the other two move. Images are
 signed by digest. See [Kubernetes](/deployment/kubernetes/) for the

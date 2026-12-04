@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use felix_controlplane_service::auth::jti::JtiClaim;
 use felix_controlplane_service::model::{
     Node, NodeCapacity, NodeLifecycle, NodeSpec, NodeStatus, Tenant,
 };
@@ -22,7 +23,7 @@ use felix_controlplane_service::store::identity::GroupIdentity;
 use felix_controlplane_service::store::memory::InMemoryStore;
 use felix_controlplane_service::store::raft::RaftStore;
 use felix_controlplane_service::store::raft::state_machine::MetadataStateMachine;
-use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
+use felix_controlplane_service::store::{AuthStore, ControlPlaneStore, StoreConfig};
 
 struct TestNode {
     handle: RaftHandle,
@@ -461,5 +462,326 @@ fn peer_security() -> felix_controlplane_service::raft::PeerSecurity {
         previous_token: None,
         next_token: None,
         tls: None,
+    }
+}
+
+/// **A delete served by a follower reads its fence from the leader**
+/// (#3433). The follower forwards the delete, which the leader applies
+/// first; read locally, a follower that has not applied it yet sees no
+/// fence and would answer the delete as done while the old groups still
+/// acknowledge writes. Here the follower is cut off from the leader's
+/// appends, so it never applies the delete at all.
+#[tokio::test]
+#[serial_test::serial(raft_cluster)]
+async fn a_follower_answering_a_delete_reads_the_leaders_fence() {
+    use felix_controlplane_service::model::{
+        ConsistencyLevel, DeliveryGuarantee, Namespace, RetentionPolicy, ShardAssignment, ShardKey,
+        ShardKind, ShardState, Stream, StreamKey, StreamKind,
+    };
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        nodes.push(start_node((i + 1) as NodeId, dir.path()).await);
+    }
+    let members: BTreeMap<NodeId, String> = nodes
+        .iter()
+        .map(|n| (n.handle.status().id, n.addr.to_string()))
+        .collect();
+    nodes[0]
+        .handle
+        .initialize(members)
+        .await
+        .expect("initialize");
+    wait_for_leader(&nodes).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    for node in &nodes {
+        drop(
+            node.store
+                .spawn_identity_recorder("raft".to_string(), shutdown.clone()),
+        );
+    }
+    let leader_id = nodes
+        .iter()
+        .find_map(|n| n.handle.status().leader)
+        .expect("leader");
+    let leader = nodes
+        .iter()
+        .find(|n| n.handle.status().id == leader_id)
+        .expect("leader node");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !matches!(
+        leader.store.group_identity().await.expect("identity"),
+        GroupIdentity::Recorded(_)
+    ) {
+        assert!(Instant::now() < deadline, "no identity recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let store = &leader.store;
+    store
+        .create_tenant(Tenant {
+            tenant_id: "t1".to_string(),
+            display_name: "T1".to_string(),
+        })
+        .await
+        .expect("tenant");
+    store
+        .create_namespace(Namespace {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            display_name: "ns".to_string(),
+        })
+        .await
+        .expect("namespace");
+    let stream = store
+        .create_stream(Stream {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            stream: "orders".to_string(),
+            kind: StreamKind::Stream,
+            shards: 1,
+            replication_factor: 1,
+            retention: RetentionPolicy {
+                max_age_seconds: None,
+                max_size_bytes: None,
+            },
+            consistency: ConsistencyLevel::Leader,
+            delivery: DeliveryGuarantee::AtLeastOnce,
+            durable: true,
+            region: None,
+            routing: Default::default(),
+            incarnation: 0,
+            mount: None,
+        })
+        .await
+        .expect("stream");
+    store.register_node(node_named("b1")).await.expect("node");
+    store
+        .put_shard_assignment(ShardAssignment {
+            key: ShardKey {
+                tenant_id: "t1".to_string(),
+                namespace: "ns".to_string(),
+                stream: "orders".to_string(),
+                shard: 0,
+                kind: ShardKind::Stream,
+            },
+            leader: "b1".to_string(),
+            replicas: Vec::new(),
+            generation: 0,
+            state: ShardState::Assigning,
+            successor: None,
+            joining: None,
+            move_started_at_millis: None,
+            move_reason: None,
+            incarnation: stream.incarnation,
+            fence_storage_ids: Default::default(),
+            member_storage_ids: Default::default(),
+            learners: Default::default(),
+            pending_set: None,
+            previous_generation: None,
+            readmitted: Default::default(),
+            placed: None,
+            switch: None,
+            raft_copy_ids: Default::default(),
+            raft_target_counter: 0,
+            raft_target: None,
+            raft_floor: None,
+            raft_formed: None,
+            raft_voters: None,
+            raft_seed: None,
+            raft_bases: None,
+            raft_leader: None,
+            raft_ordered: None,
+        })
+        .await
+        .expect("assignment");
+    // Its broker names its copy, so a target is stored and a group can
+    // have formed: a shard that never had one has nothing to fence.
+    let b1 = store.get_node("b1").await.expect("b1").status;
+    store
+        .record_raft_copy_id(
+            &ShardKey {
+                tenant_id: "t1".to_string(),
+                namespace: "ns".to_string(),
+                stream: "orders".to_string(),
+                shard: 0,
+                kind: ShardKind::Stream,
+            },
+            "b1",
+            b1.registered_at_millis,
+            b1.incarnation,
+            1,
+            Some(stream.incarnation),
+            None,
+        )
+        .await
+        .expect("copy id");
+
+    let follower = nodes
+        .iter()
+        .find(|n| n.handle.status().id != leader_id)
+        .expect("follower");
+    let key = StreamKey {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while follower.store.get_stream(&key).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the follower never applied the stream"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // From here the leader's appends no longer reach the follower.
+    follower.server.abort();
+
+    follower
+        .store
+        .delete_stream(&key)
+        .await
+        .expect("delete through the follower");
+    assert!(
+        follower
+            .store
+            .stream_delete_fences()
+            .await
+            .expect("local fences")
+            .is_empty(),
+        "the follower applied the delete, so this case shows nothing"
+    );
+    let confirmed = follower
+        .store
+        .confirmed_delete_fences()
+        .await
+        .expect("the leader's fences");
+    assert_eq!(confirmed.len(), 1, "{confirmed:?}");
+    assert_eq!(confirmed[0].key(), key);
+
+    shutdown.cancel();
+    for node in &nodes {
+        let _ = node.handle.shutdown().await;
+        node.server.abort();
+    }
+}
+
+/// Starts a three-member group and waits for its leader.
+async fn start_group(dirs: &[tempfile::TempDir]) -> Vec<TestNode> {
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        nodes.push(start_node((i + 1) as NodeId, dir.path()).await);
+    }
+    let members: BTreeMap<NodeId, String> = nodes
+        .iter()
+        .map(|n| (n.handle.status().id, n.addr.to_string()))
+        .collect();
+    nodes[0]
+        .handle
+        .initialize(members)
+        .await
+        .expect("initialize");
+    wait_for_leader(&nodes).await;
+    nodes
+}
+
+const IDP: &str = "https://idp.invalid";
+
+async fn claim(node: &TestNode, jti: &str) -> JtiClaim {
+    let now = chrono::Utc::now().timestamp();
+    node.store
+        .claim_jti(IDP, jti, now, now + 120, now)
+        .await
+        .expect("the claim commits")
+}
+
+/// **A single-use token is accepted once across the group** (#2844). A
+/// replay sent to another member is refused, whichever member took the
+/// first exchange, and of two exchanges of one token racing on two
+/// members exactly one wins: the log orders them and the first to apply
+/// takes the `jti`.
+#[tokio::test]
+#[serial_test::serial(raft_cluster)]
+async fn a_single_use_token_is_accepted_once_across_members() {
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let nodes = start_group(&dirs).await;
+
+    assert_eq!(claim(&nodes[0], "a").await, JtiClaim::Claimed);
+    // Straight away, on every other member: nothing waits for it to apply
+    // there first, so this is the replay a per-member record lets through.
+    for node in &nodes[1..] {
+        assert_eq!(claim(node, "a").await, JtiClaim::Replayed);
+    }
+
+    for round in 0..5 {
+        let jti = format!("race-{round}");
+        let (left, right) = tokio::join!(claim(&nodes[1], &jti), claim(&nodes[2], &jti));
+        let won = [left, right]
+            .iter()
+            .filter(|claim| **claim == JtiClaim::Claimed)
+            .count();
+        assert_eq!(won, 1, "round {round}: {left:?} and {right:?}");
+    }
+
+    for node in &nodes {
+        let _ = node.handle.shutdown().await;
+        node.server.abort();
+    }
+}
+
+/// **A leader change keeps the record** (#2844). Routing every exchange to
+/// the leader would not: a new leader would know nothing of the `jti`
+/// values the old one accepted. The record is replicated state, so the new
+/// leader refuses the replay.
+#[tokio::test]
+#[serial_test::serial(raft_cluster)]
+async fn a_single_use_token_is_refused_after_a_leader_change() {
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("tempdir"))
+        .collect();
+    let nodes = start_group(&dirs).await;
+    let leader_id = nodes
+        .iter()
+        .find_map(|n| n.handle.status().leader)
+        .expect("leader");
+    let leader = nodes
+        .iter()
+        .position(|n| n.handle.status().id == leader_id)
+        .expect("leader position");
+    assert_eq!(claim(&nodes[leader], "a").await, JtiClaim::Claimed);
+
+    let _ = nodes[leader].handle.shutdown().await;
+    nodes[leader].server.abort();
+    let survivors: Vec<&TestNode> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != leader)
+        .map(|(_, node)| node)
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let new_leader = loop {
+        let elected = survivors.iter().find(|node| {
+            let status = node.handle.status();
+            status.leader == Some(status.id)
+        });
+        if let Some(node) = elected {
+            break *node;
+        }
+        assert!(Instant::now() < deadline, "no new leader elected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_ne!(new_leader.handle.status().id, leader_id);
+    assert_eq!(claim(new_leader, "a").await, JtiClaim::Replayed);
+    for node in survivors {
+        assert_eq!(claim(node, "a").await, JtiClaim::Replayed);
+    }
+
+    for node in &nodes {
+        let _ = node.handle.shutdown().await;
+        node.server.abort();
     }
 }

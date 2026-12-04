@@ -1,6 +1,8 @@
 //! Copy identity: the mark log, the gate, the judge, and the Raft log's
 //! hooks that keep the marks.
 
+mod alone;
+mod fresh_epoch;
 mod gate;
 mod judge;
 mod marks;
@@ -8,9 +10,11 @@ mod placement_ack;
 mod reclaim;
 mod reform;
 mod report;
+mod restore;
 mod start;
 mod stop;
 mod vouch;
+mod wire;
 
 use std::io;
 use std::path::{Path, PathBuf};

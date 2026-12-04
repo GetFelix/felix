@@ -114,7 +114,7 @@ async fn membership_and_counter_records_stay_out_of_the_ring() {
             headers: None,
         })
         .collect();
-        log.append_v9_for_tests(&records, 1)
+        log.append_at_generation_for_tests(&records, 1)
             .await
             .expect("v9 append");
         storage.shutdown().await.expect("shutdown");
@@ -152,7 +152,7 @@ mod engine_log {
     use crate::durable::StreamLog;
     use crate::{
         Broker, BrokerError, LogDelivery, ProposalCommitted, ProposalFailed, ReadBound, ReadBounds,
-        SequenceReuse, StreamHandle, StreamMetadata,
+        SequenceReuse, StartPosition, StreamHandle, StreamMetadata,
     };
 
     #[derive(Debug)]
@@ -209,6 +209,39 @@ mod engine_log {
         (broker, bounds)
     }
 
+    /// Await `work`, which waits on the log's append thread, with a paused
+    /// clock held still. Tokio cannot see that thread, so a runtime waiting
+    /// on it looks idle and auto-advance fires whatever timer is next, such
+    /// as a reader's 5 s deadline (#3604). A blocking task in flight stops
+    /// auto-advance.
+    async fn clock_held<T>(work: impl std::future::Future<Output = T>) -> T {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || {
+            let _ = wait.recv();
+        });
+        let out = work.await;
+        drop(done);
+        held.await.expect("held");
+        out
+    }
+
+    /// **A wait on a thread tokio cannot see does not run a paused clock
+    /// past a deadline (#3604).** The reply comes after 20 ms of real time,
+    /// before a 5 s timer that auto-advance alone would fire first.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_clock_waits_for_an_untracked_thread() {
+        let (reply, replied) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = reply.send(());
+        });
+        tokio::select! {
+            biased;
+            replied = clock_held(replied) => replied.expect("replied"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the clock ran on"),
+        }
+    }
+
     /// The engine's log with `records` entries written, committed or not.
     async fn engine_log(dir: &std::path::Path, records: usize) -> StreamLog {
         let log = StreamLog::from_log(DiskLog::open(dir, "orders", config()).expect("log"));
@@ -217,8 +250,7 @@ mod engine_log {
         }
         let payloads: Vec<Bytes> = (0..records).map(|n| Bytes::from(n.to_string())).collect();
         let order = Arc::new(CommitSequencer::new(0));
-        let (pending, _turn) = log
-            .begin_append(&payloads, &[], None, 1, &order)
+        let (pending, _turn) = clock_held(log.begin_append(&payloads, &[], None, 1, &order))
             .await
             .expect("append");
         log.commit(&pending).await.expect("commit");
@@ -343,6 +375,82 @@ mod engine_log {
         assert_eq!(log.tail_offset().await.expect("tail"), 2, "nothing written");
     }
 
+    /// **On a shard bounded by its commit, a subscription's live offset is
+    /// the committed tail, not the raw tail (#3129).** Records past the
+    /// commit reach the subscriber live once they commit, so a `Latest`
+    /// join reports `live_offset == start_offset`, and nothing below the
+    /// live offset arrives as a live event.
+    #[tokio::test]
+    async fn live_offset_stops_at_the_commit_not_the_raw_tail() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 5).await;
+        let (broker, bound) = broker(ReadBound::Committed(3)).await;
+        let handle = open(&broker, &log).await;
+        handle.deliver_from_log().await.expect("pass");
+
+        let join = |start| {
+            let broker = &broker;
+            async move {
+                let resumed = broker
+                    .subscribe_from("t1", "ns", "orders", 0, start)
+                    .await
+                    .expect("subscribe");
+                (resumed.join.expect("durable join"), resumed.subscription)
+            }
+        };
+        let (latest, subscription) = join(StartPosition::Latest).await;
+        assert_eq!((latest.start_offset, latest.live_offset), (3, 3));
+        let (earliest, _) = join(StartPosition::Earliest).await;
+        assert_eq!((earliest.start_offset, earliest.live_offset), (0, 3));
+        // Past the commit but inside the log: never below the start.
+        let (ahead, _) = join(StartPosition::Offset(4)).await;
+        assert_eq!((ahead.start_offset, ahead.live_offset), (4, 4));
+        // A bounded read reaches only as far as the commit without a subscriber.
+        let to = |end| broker.history_to("t1", "ns", "orders", 0, StartPosition::Earliest, end);
+        assert_eq!(
+            to(3).await.expect("history").map(|j| j.live_offset),
+            Some(3)
+        );
+        assert_eq!(to(5).await.expect("history"), None);
+
+        let (mut receiver, _guard) = subscription.into_parts();
+        *bound.0.lock() = ReadBound::Committed(5);
+        handle.deliver_from_log().await.expect("pass");
+        let (first, _, delivered) = batch(&mut receiver).await;
+        assert!(
+            first >= latest.live_offset,
+            "{first} arrived live below {latest:?}"
+        );
+        assert_eq!((first, delivered), (3, payloads(&["3", "4"])));
+    }
+
+    /// **A shard still settling refuses every join, not only `Latest`.**
+    /// It knows nothing committed yet, so a live offset at the raw tail
+    /// would count uncommitted records as already written (#3129).
+    #[tokio::test]
+    async fn a_settling_shard_refuses_every_join() {
+        use crate::error::{BrokerError, NotReadable};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 5).await;
+        let (broker, _) = broker(ReadBound::Settling).await;
+        let _handle = open(&broker, &log).await;
+        for start in [
+            StartPosition::Latest,
+            StartPosition::Earliest,
+            StartPosition::Offset(2),
+        ] {
+            match broker.subscribe_from("t1", "ns", "orders", 0, start).await {
+                Err(BrokerError::NotReadable {
+                    reason: NotReadable::Settling,
+                    ..
+                }) => {}
+                Err(err) => panic!("{start:?}: {err}"),
+                Ok(_) => panic!("{start:?} joined a settling shard"),
+            }
+        }
+    }
+
     /// **What it holds survives this broker being deposed.** A batch joins
     /// the hold only after its engine committed it, so the hybrid's "drop
     /// what is held" would lose a committed record from live delivery.
@@ -421,8 +529,7 @@ mod engine_log {
             .collect();
         let tail = log.tail_offset().await.expect("tail");
         let order = Arc::new(CommitSequencer::new(tail));
-        let (pending, _turn) = log
-            .begin_append(&payloads, &[], None, at, &order)
+        let (pending, _turn) = clock_held(log.begin_append(&payloads, &[], None, at, &order))
             .await
             .expect("append");
         log.commit(&pending).await.expect("commit");
@@ -550,16 +657,15 @@ mod engine_log {
             ),
             (&["c"][..], &two, None),
         ] {
-            let (pending, _turn) = log
-                .begin_append(
-                    &payloads(records),
-                    &vec![Some(publisher.clone()); records.len()],
-                    headers.as_deref(),
-                    1,
-                    &order,
-                )
-                .await
-                .expect("append");
+            let (pending, _turn) = clock_held(log.begin_append(
+                &payloads(records),
+                &vec![Some(publisher.clone()); records.len()],
+                headers.as_deref(),
+                1,
+                &order,
+            ))
+            .await
+            .expect("append");
             log.commit(&pending).await.expect("commit");
         }
 
@@ -785,6 +891,7 @@ mod engine_log {
                     Err::<ProposalCommitted, _>(ProposalFailed {
                         error: (),
                         written_end: Some(1),
+                        refused: false,
                     })
                 },
             )
@@ -830,6 +937,7 @@ mod engine_log {
                     Err::<ProposalCommitted, _>(ProposalFailed {
                         error: (),
                         written_end: Some(1),
+                        refused: false,
                     })
                 },
             )
@@ -872,6 +980,159 @@ mod engine_log {
         quiet(&mut receiver).await;
     }
 
+    /// **A publisher answered on a Raft leader can read its record from its
+    /// offset at once.** The answer comes before the batch reaches the ring,
+    /// so a reader starting there joins live and is handed the batch by its
+    /// release; one starting after the release finds it in the ring.
+    #[tokio::test]
+    async fn a_publisher_reads_its_record_right_after_the_answer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        assert!(
+            broker
+                .lead_from_tail("t1", "ns", "orders", 0)
+                .await
+                .expect("lead")
+        );
+        append(&log, &["a"], 7).await;
+        *bound.0.lock() = ReadBound::Committed(1);
+        // Holds the release before the ring, so the read lands in between.
+        handle.state.stall_release.set(true);
+        let proposed = broker
+            .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
+                Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    end: 1,
+                    skipped_before: 0,
+                })
+            })
+            .expect("handed over");
+        let outcome = proposed.complete().await.expect("committed");
+        assert_eq!(outcome.offsets, Some((0, 0)));
+        assert_eq!(handle.tail_seq(), 0, "answered before the ring");
+
+        let early = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+            .await
+            .expect("subscribe at the answered offset");
+        assert!(early.history.is_none() && early.backlog.is_empty());
+        assert_eq!(early.backlog_start, 0);
+        let (mut receiver, _guard) = early.subscription.into_parts();
+        handle.state.stall_release.set(false);
+        assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
+        settled(&handle).await;
+        quiet(&mut receiver).await;
+
+        let late = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+            .await
+            .expect("subscribe after the release");
+        assert!(late.history.is_none());
+        let backlog: Vec<_> = late
+            .backlog
+            .iter()
+            .map(|record| (record.offset, record.payload.clone()))
+            .collect();
+        assert_eq!(backlog, vec![(0, Bytes::from_static(b"a"))]);
+    }
+
+    /// **A reader registered right after a `complete_then` answer, before
+    /// the release that same task runs, gets the batch live.** The answer
+    /// comes before the ring append, so the registration lands under it.
+    #[tokio::test]
+    async fn a_reader_registered_at_the_answer_gets_the_batch_live() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        assert!(
+            broker
+                .lead_from_tail("t1", "ns", "orders", 0)
+                .await
+                .expect("lead")
+        );
+        append(&log, &["a"], 7).await;
+        *bound.0.lock() = ReadBound::Committed(1);
+        let proposed = broker
+            .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
+                Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    end: 1,
+                    skipped_before: 0,
+                })
+            })
+            .expect("handed over");
+        let mut joined = None;
+        proposed
+            .complete_then(|outcome| {
+                assert_eq!(outcome.expect("committed").offsets, Some((0, 0)));
+                assert_eq!(handle.tail_seq(), 0, "answered before the ring");
+                // Where `subscribe_from` registers a reader of offset 0.
+                joined = Some(handle.state.register_clamped(0, None));
+            })
+            .await;
+        let (backlog, backlog_start, _, mut receiver) = joined.expect("answered");
+        assert!(backlog.is_empty());
+        assert_eq!(backlog_start, 0);
+        assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
+        quiet(&mut receiver).await;
+    }
+
+    /// **A pass over the log on a deposed leader waits while a batch it
+    /// answered is still in the hold, and then delivers it once.** The batch
+    /// left the order when it joined the hold. Read while the hold is busy,
+    /// the pass would deliver the batch and its release would too.
+    #[tokio::test]
+    async fn a_pass_waits_for_a_busy_hold_then_delivers_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        assert!(
+            broker
+                .lead_from_tail("t1", "ns", "orders", 0)
+                .await
+                .expect("lead")
+        );
+        append(&log, &["a"], 7).await;
+        *bound.0.lock() = ReadBound::Committed(1);
+        handle.state.stall_release.set(true);
+        let proposed = broker
+            .propose_publish(&handle, payloads(&["a"]), Duration::MAX, |_| async {
+                Ok::<_, ProposalFailed<()>>(ProposalCommitted {
+                    end: 1,
+                    skipped_before: 0,
+                })
+            })
+            .expect("handed over");
+        proposed.complete().await.expect("committed");
+        for _ in 0..500 {
+            if handle.state.stall_release.holds() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handle.state.stall_release.holds(), "no release to hold");
+        assert!(handle.state.proposals.is_idle());
+        assert!(handle.state.held.is_busy());
+
+        broker.follow_engine_log("t1", "ns", "orders", 0).await;
+        let (mut receiver, _guard) = {
+            let subscription = broker
+                .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(0))
+                .await;
+            subscription.expect("subscribe").subscription.into_parts()
+        };
+        let pass = handle.deliver_from_log().await.expect("pass");
+        assert_eq!(pass, LogDelivery::Waiting, "read in under the hold");
+        handle.state.stall_release.set(false);
+        settled(&handle).await;
+        let pass = handle.deliver_from_log().await.expect("pass");
+        assert_eq!(pass, LogDelivery::CaughtUp);
+        assert_eq!(batch(&mut receiver).await, (0, 0, payloads(&["a"])));
+        quiet(&mut receiver).await;
+    }
+
     /// **A committed batch released as its term is deposed is not appended
     /// above offsets a reader who joined after the deposal still needs.**
     /// Whether the broker still leads is decided with the append, under the
@@ -906,6 +1167,7 @@ mod engine_log {
                     Err::<ProposalCommitted, _>(ProposalFailed {
                         error: (),
                         written_end: Some(1),
+                        refused: false,
                     })
                 },
             )
@@ -1353,5 +1615,450 @@ mod engine_log {
         *bound.0.lock() = ReadBound::Committed(4);
         handle.deliver_from_log().await.expect("pass");
         assert_eq!(batch(&mut receiver).await, (3, 0, payloads(&["3"])));
+    }
+
+    /// Append record `n` (payload `n`) as a publish of its own, as the engine would.
+    async fn append_numbered(log: &StreamLog, n: u64) {
+        let order = Arc::new(CommitSequencer::new(n));
+        let (pending, _turn) =
+            clock_held(log.begin_append(&[Bytes::from(n.to_string())], &[], None, n + 1, &order))
+                .await
+                .expect("append");
+        log.commit(&pending).await.expect("commit");
+    }
+
+    /// **A follower with no subscriber reads nothing back per commit
+    /// (#3223).** The pass moves the sequence to the bound instead; with a
+    /// subscriber it reads once per commit, as before.
+    #[tokio::test]
+    async fn a_follower_with_no_subscriber_reads_nothing_back() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        let reads = || {
+            handle
+                .state
+                .pass_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        for n in 0..5 {
+            append_numbered(&log, n).await;
+            *bound.0.lock() = ReadBound::Committed(n + 1);
+            handle.deliver_from_log().await.expect("pass");
+            assert_eq!(handle.tail_seq(), n + 1);
+        }
+        assert_eq!(reads(), 0, "log reads for five commits with no subscriber");
+
+        let (mut receiver, _guard) = {
+            let subscription = broker.subscribe("t1", "ns", "orders", 0).await;
+            subscription.expect("subscribe").into_parts()
+        };
+        for n in 5..8 {
+            append_numbered(&log, n).await;
+            *bound.0.lock() = ReadBound::Committed(n + 1);
+            handle.deliver_from_log().await.expect("pass");
+            assert_eq!(
+                batch(&mut receiver).await,
+                (n, 0, vec![Bytes::from(n.to_string())])
+            );
+        }
+        assert_eq!(reads(), 3, "one read per commit with a subscriber");
+    }
+
+    /// **A subscriber joining a follower while commits keep advancing gets
+    /// every offset once, in order (#3223).** Below where it joins is read
+    /// from the log, above it arrives live; a jump of the unwatched ring must
+    /// leave no offset between the two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscriber_joining_mid_stream_gets_every_offset_once() {
+        const RECORDS: u64 = 300;
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+
+        let writer = {
+            let (log, bound, handle) = (log.clone(), Arc::clone(&bound), handle.clone());
+            tokio::spawn(async move {
+                for n in 0..RECORDS {
+                    append_numbered(&log, n).await;
+                    *bound.0.lock() = ReadBound::Committed(n + 1);
+                    handle.deliver_from_log().await.expect("pass");
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        while handle.tail_seq() < RECORDS / 3 {
+            tokio::task::yield_now().await;
+        }
+        let resumed = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Earliest)
+            .await
+            .expect("subscribe");
+
+        let mut seen: Vec<(u64, Bytes)> = Vec::new();
+        if let Some(history) = &resumed.history {
+            let mut next = history.from_offset;
+            while next < history.until_offset {
+                let page = broker
+                    .read_committed("t1", "ns", "orders", 0, next, 1 << 20)
+                    .await
+                    .expect("history");
+                for record in page.into_iter().filter(|r| r.offset < history.until_offset) {
+                    next = record.offset + 1;
+                    seen.push((record.offset, record.payload));
+                }
+            }
+        }
+        seen.extend(
+            resumed
+                .backlog
+                .iter()
+                .map(|record| (record.offset, record.payload.clone())),
+        );
+        let (mut receiver, _guard) = resumed.subscription.into_parts();
+        while seen.last().map_or(0, |(offset, _)| offset + 1) < RECORDS {
+            let (first, _, delivered) = batch(&mut receiver).await;
+            seen.extend((first..).zip(delivered));
+        }
+        writer.await.expect("writer");
+
+        let expected: Vec<(u64, Bytes)> = (0..RECORDS)
+            .map(|n| (n, Bytes::from(n.to_string())))
+            .collect();
+        assert_eq!(seen, expected);
+        assert!(
+            resumed.backlog_start > 0,
+            "joined at the start, not mid-stream"
+        );
+    }
+
+    /// **A follower that moved past a generation-start record with nobody
+    /// subscribed still reports it as skipped (#3223).** A subscriber joins
+    /// below the record, so the next event must say it skipped it, or the
+    /// record reads as a drop. The same holds for the run a member that
+    /// leads next reports.
+    #[tokio::test]
+    async fn a_jump_past_a_generation_start_still_reports_it_skipped() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        append(&log, &["a"], 1).await;
+        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        *bound.0.lock() = ReadBound::Committed(2);
+        handle.deliver_from_log().await.expect("pass");
+
+        let resumed = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Latest)
+            .await
+            .expect("subscribe");
+        assert_eq!(resumed.join.expect("durable join").start_offset, 1);
+        let (mut receiver, _guard) = resumed.subscription.into_parts();
+        append(&log, &["b"], 3).await;
+        *bound.0.lock() = ReadBound::Committed(3);
+        handle.deliver_from_log().await.expect("pass");
+        assert_eq!(batch(&mut receiver).await, (2, 1, payloads(&["b"])));
+    }
+
+    /// **A pass after a jump that finds only entries holding no record still
+    /// leaves the count to the next batch (#3412).** At a leader change the
+    /// bound can cover the new term's blank before its first record. That
+    /// pass delivers nothing, and the batch after it must count the offsets
+    /// below the jump as well as the blank, or the reader sees a gap nobody
+    /// told it of.
+    #[tokio::test]
+    async fn a_jump_counts_its_run_past_a_pass_that_delivered_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        append(&log, &["a"], 1).await;
+        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        *bound.0.lock() = ReadBound::Committed(2);
+        handle.deliver_from_log().await.expect("pass");
+
+        let resumed = broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Latest)
+            .await
+            .expect("subscribe");
+        assert_eq!(resumed.join.expect("durable join").start_offset, 1);
+        let (mut receiver, _guard) = resumed.subscription.into_parts();
+        assert_eq!(log.append_generation_start(3).await.expect("marker"), 2);
+        *bound.0.lock() = ReadBound::Committed(3);
+        handle.deliver_from_log().await.expect("pass");
+        quiet(&mut receiver).await;
+
+        append(&log, &["b"], 4).await;
+        *bound.0.lock() = ReadBound::Committed(4);
+        handle.deliver_from_log().await.expect("pass");
+        assert_eq!(batch(&mut receiver).await, (3, 2, payloads(&["b"])));
+    }
+
+    /// [`a_jump_past_a_generation_start_still_reports_it_skipped`] for the
+    /// member that leads next: its first publish reports the run.
+    #[tokio::test]
+    async fn leading_after_a_jump_reports_the_generation_start_run() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = engine_log(dir.path(), 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        append(&log, &["a"], 1).await;
+        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        *bound.0.lock() = ReadBound::Committed(2);
+        handle.deliver_from_log().await.expect("pass");
+
+        let led = broker
+            .lead_from_tail("t1", "ns", "orders", 0)
+            .await
+            .expect("lead");
+        assert!(led);
+        assert_eq!(handle.tail_seq(), 2);
+        assert_eq!(
+            handle.state.log_state.lock().generation_start_run,
+            Some((2, 1))
+        );
+    }
+
+    /// A follower holding `records` committed publishes of one record each,
+    /// and a subscriber of it from offset 0 per entry of `queues`, holding
+    /// that many batches.
+    async fn backlog_for(
+        dir: &std::path::Path,
+        records: u64,
+        queues: &[usize],
+    ) -> (
+        Broker,
+        StreamHandle,
+        StreamLog,
+        Arc<Bound>,
+        Vec<crate::Subscription>,
+    ) {
+        let log = engine_log(dir, 0).await;
+        let (broker, bound) = broker(ReadBound::Committed(0)).await;
+        let handle = open(&broker, &log).await;
+        let mut subscriptions = Vec::new();
+        for queue in queues {
+            subscriptions.push(
+                broker
+                    .subscribe_sized("t1", "ns", "orders", 0, Some(*queue))
+                    .await
+                    .expect("subscribe"),
+            );
+        }
+        for n in 0..records {
+            append_numbered(&log, n).await;
+        }
+        *bound.0.lock() = ReadBound::Committed(records);
+        (broker, handle, log, bound, subscriptions)
+    }
+
+    /// [`backlog_for`] with one subscriber.
+    async fn backlog(
+        dir: &std::path::Path,
+        records: u64,
+        queue: usize,
+    ) -> (
+        Broker,
+        StreamHandle,
+        StreamLog,
+        Arc<Bound>,
+        crate::Subscription,
+    ) {
+        let (broker, handle, log, bound, mut subscriptions) =
+            backlog_for(dir, records, &[queue]).await;
+        (broker, handle, log, bound, subscriptions.remove(0))
+    }
+
+    /// Read batches off `receiver` until offset `until`, taking `pause`
+    /// between them, and return every offset seen with its payload.
+    fn drain(
+        mut receiver: crate::SubscriptionReceiver,
+        until: u64,
+        pause: Duration,
+    ) -> tokio::task::JoinHandle<(crate::SubscriptionReceiver, Vec<(u64, Bytes)>)> {
+        tokio::spawn(async move {
+            let mut seen: Vec<(u64, Bytes)> = Vec::new();
+            while seen.last().map_or(0, |(offset, _)| offset + 1) < until {
+                let (first, _, delivered) = batch(&mut receiver).await;
+                seen.extend((first..).zip(delivered));
+                tokio::time::sleep(pause).await;
+            }
+            (receiver, seen)
+        })
+    }
+
+    fn numbered(range: std::ops::Range<u64>) -> Vec<(u64, Bytes)> {
+        range.map(|n| (n, Bytes::from(n.to_string()))).collect()
+    }
+
+    /// Whether every subscriber of `handle` is served by the pass.
+    fn all_on_the_pass(handle: &StreamHandle) -> bool {
+        handle
+            .state
+            .subscribers
+            .lock()
+            .senders
+            .values()
+            .all(|registered| !registered.catch_up.catching_up())
+    }
+
+    /// **A follower catching up gives a reader that keeps up every record
+    /// (#2946).** The pass hands over everything the member applied at once.
+    /// Dropped at the first full queue, a reader that drains faster than the
+    /// stream grows would lose records to the follower's own lag. It reads
+    /// them from the log instead, and the pass does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_catching_up_gives_a_reader_that_keeps_up_every_record() {
+        const RECORDS: u64 = 40;
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, _log, _bound, subscription) = backlog(dir.path(), RECORDS, 4).await;
+        let (receiver, guard) = subscription.into_parts();
+        let started = tokio::time::Instant::now();
+        handle.deliver_from_log().await.expect("pass");
+        assert_eq!(started.elapsed(), Duration::ZERO, "the pass waited");
+        let reader = drain(receiver, RECORDS, Duration::from_millis(5));
+        let (_receiver, seen) = reader.await.expect("reader");
+        assert_eq!(seen, numbered(0..RECORDS));
+        let drops = guard.drop_account().expect("subscribed");
+        assert_eq!(drops.resume_from(), None);
+        assert!(all_on_the_pass(&handle), "back on the pass at the tail");
+    }
+
+    /// **A stuck subscriber does not delay another subscriber of a follower
+    /// at all (#2946).** The pass never waits on a full queue: the stuck
+    /// one catches up from the log on its own task, and gets every record
+    /// once it drains.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_subscriber_does_not_delay_another() {
+        const RECORDS: u64 = 10;
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, _log, _bound, mut subscriptions) =
+            backlog_for(dir.path(), RECORDS, &[1, 64]).await;
+        let live = subscriptions.pop().expect("live");
+        let stuck = subscriptions.pop().expect("stuck");
+        let (stuck, stuck_guard) = stuck.into_parts();
+        let (mut live, _live_guard) = live.into_parts();
+
+        let started = tokio::time::Instant::now();
+        handle.deliver_from_log().await.expect("pass");
+        assert_eq!(started.elapsed(), Duration::ZERO, "the pass waited");
+        let mut queued = Vec::new();
+        while let Ok(envelope) = live.try_recv() {
+            let base = envelope.base_offset().expect("an offset");
+            queued.extend(base..base + envelope.len() as u64);
+        }
+        assert_eq!(
+            queued,
+            (0..RECORDS).collect::<Vec<_>>(),
+            "all queued at once"
+        );
+
+        let (_stuck, seen) = drain(stuck, RECORDS, Duration::ZERO).await.expect("reader");
+        assert_eq!(seen, numbered(0..RECORDS));
+        let drops = stuck_guard.drop_account().expect("subscribed");
+        assert_eq!(drops.resume_from(), None);
+    }
+
+    /// **A subscriber rejoining the pass while a batch is between its ring
+    /// append and its offer gets that batch once (#2946).** The catch-up
+    /// reads the batch from the log and rejoins above it; the pass then
+    /// skips it for that subscriber. Publishes before, during and after the
+    /// switch all arrive once and in order.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_switching_back_to_the_pass_sees_each_offset_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, log, bound, subscription) = backlog(dir.path(), 10, 2).await;
+        let (receiver, guard) = subscription.into_parts();
+        let state = Arc::clone(&handle.state);
+
+        // The pass queues 0 and 1, and the subscriber leaves it at 2.
+        state.stall_catch_up.set(true);
+        handle.deliver_from_log().await.expect("pass");
+        assert!(!all_on_the_pass(&handle), "catching up");
+        let reader = drain(receiver, 13, Duration::from_millis(1));
+
+        // Record 10 reaches the ring; the pass stops before offering it.
+        append_numbered(&log, 10).await;
+        *bound.0.lock() = ReadBound::Committed(11);
+        state.stall_pass_offer.set(true);
+        let pass = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.deliver_from_log().await.expect("pass") }
+        });
+        while !state.stall_pass_offer.holds() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.tail_seq(), 11);
+
+        // The catch-up reads 2..=10 from the log and rejoins above 10.
+        state.stall_catch_up.set(false);
+        while !all_on_the_pass(&handle) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        state.stall_pass_offer.set(false);
+        pass.await.expect("pass");
+
+        // Live again.
+        for n in 11..13 {
+            append_numbered(&log, n).await;
+            *bound.0.lock() = ReadBound::Committed(n + 1);
+            handle.deliver_from_log().await.expect("pass");
+        }
+        let (mut receiver, seen) = reader.await.expect("reader");
+        assert_eq!(seen, numbered(0..13));
+        quiet(&mut receiver).await;
+        let drops = guard.drop_account().expect("subscribed");
+        assert_eq!(drops.resume_from(), None);
+    }
+
+    /// **A subscriber that takes nothing for the catch-up's bound ends where
+    /// it stopped (#2946).** Not before: until then it is only behind. Its
+    /// reader gets what was queued and is told to resume from the first
+    /// offset it was not given.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_stuck_past_its_bound_ends_where_it_stopped() {
+        // `CATCH_UP_STALL`.
+        const BOUND: Duration = Duration::from_secs(5);
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, _log, _bound, subscription) = backlog(dir.path(), 10, 2).await;
+        let (mut receiver, guard) = subscription.into_parts();
+        receiver.end_on_lag();
+        let drops = guard.drop_account().expect("subscribed");
+
+        handle.deliver_from_log().await.expect("pass");
+        tokio::time::sleep(BOUND - Duration::from_millis(1)).await;
+        assert_eq!(drops.resume_from(), None, "lagged before its bound");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(drops.resume_from(), Some(2));
+
+        assert_eq!(batch(&mut receiver).await.0, 0);
+        assert_eq!(batch(&mut receiver).await.0, 1);
+        assert!(receiver.recv().await.is_none(), "ended at the drop");
+        assert_eq!(receiver.lag_ended(), Some(2));
+    }
+
+    /// **A subscriber that moves while catching up resumes where its
+    /// catch-up stood, not at the stream's tail (#2946).** It was queued
+    /// nothing from there up, so resuming at the tail would skip it.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_during_a_catch_up_resumes_where_it_stood() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, _log, _bound, subscription) = backlog(dir.path(), 10, 2).await;
+        let (mut receiver, _guard) = subscription.into_parts();
+        receiver.end_on_lag();
+        handle.state.stall_catch_up.set(true);
+        handle.deliver_from_log().await.expect("pass");
+
+        handle
+            .state
+            .end_subscribers(Some(crate::handoff::Ending::Moved(Default::default())));
+        handle.state.stall_catch_up.set(false);
+        assert_eq!(batch(&mut receiver).await.0, 0);
+        assert_eq!(batch(&mut receiver).await.0, 1);
+        assert!(receiver.recv().await.is_none(), "ended");
+        assert_eq!(receiver.lag_ended(), Some(2), "resumes where it stood");
     }
 }

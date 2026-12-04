@@ -44,7 +44,8 @@ produce, and a transactional producer. A three-broker cluster test in
 partition of a topic whose shards are led by different brokers, and follows a
 shard move. `crates/testing/felix-cluster/tests/failures/kafka_produce.rs`
 re-sends an idempotent producer's batches to a promoted leader and to a move's
-destination.
+destination, and checks that Fetch and ListOffsets return the same records at
+the same offsets after the leader changes. It runs against Raft shards, with `FELIX_TEST_RAFT_SHARDS=1`.
 
 > `kcat_consumes_every_partition_from_the_beginning_and_from_an_offset`,
 > `kcat_receives_a_record_published_while_its_fetch_waits`,
@@ -56,7 +57,9 @@ destination.
 > `kcat_produces_idempotently`,
 > `kcat_produces_keyed_records_and_the_value_is_kept`,
 > `kcat_transactional_producer_is_refused_readably`,
-> `an_idempotent_kafka_producer_lands_each_record_once_through_failover_and_a_move`.
+> `an_idempotent_kafka_producer_lands_each_record_once_through_failover_and_a_move`,
+> `kafka_fetch_and_list_offsets_hold_through_a_failover`,
+> `kafka_fetch_and_list_offsets_hold_through_a_failover`.
 
 ## What does not work
 
@@ -209,6 +212,28 @@ the new leader. Offsets are the log's, and the new leader holds the same log, so
 the consumer resumes at the offset it asked for. Nothing is skipped or repeated;
 the client sees a short pause.
 
+A fetch already long-polling on the old broker asks placement again each time
+it wakes, so it gets the same answer at its next wake-up (at the latest when
+`max_wait_ms` runs out), with no records read after the broker stopped leading.
+The commit point alone would not refuse it, since a Raft follower still has one.
+
+> `crates/server/felix-kafka/src/api/tests/fetch.rs`,
+> `a_parked_fetch_is_refused_once_this_broker_stops_leading`.
+
+On a Raft shard the leader Metadata names is the one the group elected, which
+may not be the one placement names (a group just formed, a failover with a
+voter down). A broker whose member follows a leader names that leader, even one
+in a region it does not forward to or one it has no peer address for: the
+client connects to it itself. A broker with no member of the group, or whose
+member knows no leader yet, names the broker it would forward to (placement's
+leader, or a reported voter); that broker answers `NOT_LEADER_OR_FOLLOWER` if
+it does not lead, and its own Metadata names the elected leader.
+
+> `services/felix-broker-service/src/shards/routing/tests.rs`,
+> `kafka_metadata_names_the_elected_leader_a_forward_cannot_reach`;
+> `services/felix-broker-service/src/shards/raft/tests.rs`,
+> `a_request_off_the_leader_is_routed_to_it`.
+
 ```mermaid
 sequenceDiagram
     participant C as Kafka consumer
@@ -320,7 +345,7 @@ goes away, never holds up other writers on the partition or a shard move.
 On a Raft shard an idempotent producer's records for a partition go to the
 group as one proposal, under one turn of the producer, so a request costs one
 round through the group, not one per record. Each record is still stored as a
-batch of its own at its own sequence, as on the hybrid, so a leader change that
+batch of its own at its own sequence, so a leader change that
 cuts the request partway leaves whole records, and the re-send writes only the
 rest.
 
@@ -328,8 +353,7 @@ An idempotent producer's batches keep their order through this. A batch is
 checked against the records the log holds or has claimed, so the next one is
 not refused as a gap while the one before it commits. When a batch fails after
 it was claimed, the ones claimed behind it cannot commit ahead of it: on a Raft
-shard a later entry never commits without the ones before it, and on the
-hybrid a failed flush poisons the log. The producer re-sends them, and the log
+shard a later entry never commits without the ones before it. The producer re-sends them, and the log
 answers whatever it already holds as a duplicate.
 
 ### Keys, headers and timestamps
@@ -341,10 +365,8 @@ them. A record with neither has no block, so its bytes are what they always
 were. The key still picks the partition on the producer's side too, so records
 with the same key land on the same shard in order.
 
-The variable is off by default because the first stored block moves the logs to
-storage format v8, which an older build refuses to open, and nearly every Kafka
-producer sends keys. Turning it on is that one-way step, so it is never a side
-effect of enabling the listener. Off, the key and headers are dropped and
+The variable is off by default because nearly every Kafka producer sends keys,
+so storing them is never a side effect of enabling the listener. Off, the key and headers are dropped and
 counted, as they were before the option existed.
 
 A few rules come from Felix's record model:
@@ -369,7 +391,7 @@ interceptors, for one) keep working. Dropped ones are counted in
 `felix_kafka_produce_dropped_total{field}`; a `felix.` name is not looked at
 while they are dropped.
 
-A partition on per-shard Raft (`FELIX_SHARD_ENGINE=raft`) stores them once the
+A partition on per-shard Raft (the only engine) stores them once the
 fleet has also finalized `raft_record_headers`. Until then, with the listener
 opted in and the broker accepting headers, a produce whose records carry a key
 or headers is refused with `INVALID_RECORD`, nothing written and no quota
@@ -530,7 +552,7 @@ All of these are read by the broker. The listener is off unless
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace for topic names without a dot. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Connections served at once. Extra ones are closed on arrival. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Connections one source IP may hold, checked before the total. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them. The first stored one moves the logs to storage format v8, which an older build refuses to open, so this is the one-way step (see [Upgrades](https://docs.getfelix.dev/deployment/upgrades/#record_headers)). Also needs the broker to accept record headers. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (see [Upgrades](https://docs.getfelix.dev/deployment/upgrades/#record_headers)). Also needs the broker to accept record headers. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a connection has to finish SASL before it is closed. Until then each request is capped at 64 KiB, which is far more than `ApiVersions` and the SASL exchange need. |
 
 With TLS on, the listener serves the same certificate the QUIC listeners do:

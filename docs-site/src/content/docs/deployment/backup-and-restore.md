@@ -14,13 +14,17 @@ brokers keep running, are cut back to the point on restore.
 
 - **Nothing acknowledged before the barrier is missing.** The barrier instant
   is recorded first, and every offset is read after it. A record acknowledged
-  before the barrier was committed before the barrier, so it is below the
-  committed offset read for its shard.
+  before the barrier is below the offset read for its shard.
 - **Nothing uncommitted is included.** Each offset is the shard's committed
   offset on its leader: for a `Quorum` stream or cache, the quorum mark (and
   never past what the leader itself has made durable); for everything else,
   what the leader has acknowledged, which under
   `FELIX_DURABLE_FSYNC_MODE=on_commit` stops at the last synced record.
+  A Raft shard's offset is one past the last record its leader
+  acknowledged. That can be past its commit for a moment: a `Quorum` stream
+  under a periodic fsync answers once a majority has written a record, and
+  a `Leader` stream answers on the leader's lease. Such a record is in the
+  point, since leaving it out would lose an acknowledged write.
 - **Every shard is at its leader's copy, at one generation.** The assignments
   are read again after the offsets. If any leader or generation changed while
   offsets were being read, the whole collection starts over; after five tries
@@ -28,6 +32,20 @@ brokers keep running, are cut back to the point on restore.
   replaced. A shard its leader cannot vouch for yet (just taken, lease lapsed)
   is asked about again a few times, and then the command fails naming it. A
   partial point is not a point.
+- **A Raft shard is read on its elected leader.** Every broker is asked each
+  round, and a shard is read as a Raft one when any broker lists a member
+  of it. That is decided again every round, so a shard whose members are
+  not listed yet is asked about again rather than read on the broker
+  placement names, which need not lead it.
+- **A Raft shard needs a majority of its brokers reachable.** Its point is
+  taken only when most of the brokers that vote in its group answered in
+  the same round, and while a membership change is in progress, most of the
+  old set and most of the new one. A broker that has lost its leadership
+  without hearing so yet cannot then pass for the leader, because one of
+  the brokers that answered has already seen the newer leader. A broker
+  that only copies the log and does not vote counts for nothing. Short of
+  a majority the shard is asked about again a few times, and then the
+  command fails naming it. A single-broker shard needs only that broker.
 
 "Acknowledged" means what the ack promised. A durable `Leader` publish is acknowledged
 after the write unless the broker runs with `FELIX_ACK_ON_COMMIT=0`, so with
@@ -57,7 +75,9 @@ any log. See
   first, right after taking the point; if a restore refuses one, take a new
   point and copy again.
 - **Brokers with no cluster** have no assignments, so there is nothing to take
-  a point of. Stop a single broker and copy its data directory instead.
+  a point of. Stop a single broker and copy its data directory instead, and
+  restore it as described under
+  [Restoring a standalone broker](#restoring-a-standalone-broker).
 
 ## Taking a backup
 
@@ -120,147 +140,246 @@ any log. See
    `metadata_version` is the assignment change sequence the point was read
    against.
 
+A broker still running when the control plane's metadata is restored needs
+no restart, even if it registered after the backup was taken. Its next
+heartbeat answer asks it to register again, and it does without giving up
+its lease. A broker that is draining is not asked while the drain lasts.
+
 ## Restoring
 
-:::caution[Never touch one shard directory]
-Do not delete, empty, move or restore a single shard directory under a broker's
-data directory. To recover a broker's storage, stop the broker and replace or
-wipe its whole data directory. The broker keeps its storage id, its copy trust
-and its kept ballots in the data directory root, so if only a shard directory
-changes, it still reports that shard's copy as kept and trusted, and a
-promotion can count an empty copy and lose an acknowledged write. A new
-whole data directory gets a new storage id, which the readmission rules handle.
-Version 0.8 removes the hazard ([#2376](https://github.com/GetFelix/felix/issues/2376)).
-Under the Raft engine a shard directory put back to an older state is detected
-and its copy replaced, except one put back to a state from the last second with no
-election since. That window is longer while the mark writer is backed up, up to
-about six seconds: past five, writes on that data directory wait until the marks
-are written again.
-A whole data directory put back in the same run to such a state is not detected
-either. Keep to whole data directories there too, and restore them only while
-the broker is stopped.
+On the default engine, stop the broker, put its copied shard directories under
+`FELIX_DURABLE_STORAGE_DIR`, run `felixctl data restore-point --point FILE
+--node <broker>` on it, and start it. Each log is cut back to the point and the
+directory gets a new storage id. A Raft cluster takes the steps under
+[Restoring a Raft cluster](#restoring-a-raft-cluster).
+
+:::note[Offsets past the point on Raft]
+The re-form a Raft restore runs, `felixctl raft reform plan --restore-point
+FILE`, starts each shard's next epoch at the larger of the point's end and 2^14
+offsets for every millisecond of the control plane's clock at plan time plus
+an offset gap (2^40 by default and at most, `--offset-gap N` to choose
+another, below 2^32 only with `--accept-short-gap`). The point's own clock is
+not used. Records acknowledged after the point are lost with the restore, but
+their offsets are not given out again, also when you restore from the same or
+an older point a second time, as long as a shard has acknowledged at most
+2^13 offsets per millisecond on average since the last restore and the
+control-plane clocks agree within about four minutes. A shard restored again
+within about four and a half minutes of its last restore is blocked until
+the line has moved far enough past it; with a smaller gap than that restore
+used, the wait is longer. A plan whose clock puts that line below the point's
+end is refused unless you pass `--accept-short-gap`. A reader that kept an
+offset past the point can tell from it that the record is gone, and new
+records never take it. The gap is a header in the next segment, not disk
+space.
 :::
 
-1. **Stop every broker.**
-2. **Restore the control plane's metadata** from the backup taken at or after
-   the point, and start the control plane.
-3. **Put each leader's copies back** under that broker's
-   `FELIX_DURABLE_STORAGE_DIR`, at the same paths.
-4. **Cut them back to the point**, on each of those brokers, with its normal
-   configuration and the broker still stopped. `felixctl data restore-point`
-   runs the `felix-broker restore-point` installed on that host; on a host or
-   image without `felixctl`, `felix-broker restore-point` takes the same
-   arguments.
+### Restoring a Raft cluster
+
+A Raft shard has no leader to copy back into. The restore cuts the leader's
+copy at the point, wipes every other copy, and re-forms each group from the
+cut copy, with `felixctl raft reform` and the point. Anything acknowledged
+after the point is gone, and its offsets are not given out again (see the
+offset gap above). Run these in order.
+
+1. **Stop every broker, and restore the control plane's metadata** from the
+   backup taken at or after the point.
+
+2. **Put back only the leaders' copies.** On each broker, start from an empty
+   `FELIX_DURABLE_STORAGE_DIR`, and copy in the shard directories the
+   manifest names that broker as `leader` of, from the backup in step 2 of
+   [Taking a backup](#taking-a-backup). A broker that led nothing in the
+   point stays empty. These empty copies come back as learners of the
+   re-formed group. A cache shard's learner catches up from the leader's
+   snapshot and becomes a voter again. A stream shard's learner first pulls
+   the records below the re-form's gap from the leader's copy, then takes the
+   snapshot and becomes a voter. Until then the shard serves and takes
+   writes on its one cut copy and shows as under-replicated.
+
+3. **Cut each leader's copy to the point**, on the broker that holds it, with
+   the broker stopped. `--node` takes the broker's own id from the manifest.
 
    ```bash
    felixctl data restore-point --point nightly-2026-09-27.backup-point.json --node broker-1
    ```
 
+   The output looks like this (illustrative, not captured from a run; the
+   numbers are made up):
+
    ```text
-   new storage id 6f1c0a9e2b7d4c3f8a5e1d0b9c2f4a7e
-   t1/ns/orders/0 Stream: 918790 -> 918233
-   t1/ns/orders/0 GroupCursors: 12 -> 12
-   restored 2 logs to point "nightly-2026-09-27"; start this broker, and start its followers without these shards' directories once restore-point has run on them too
+   new storage id 7d1c0e5a...
+   t1/ns/orders/0 Stream (raft): -> 918233
+   restored 1 logs to point "nightly-2026-09-27"; start this broker, ...
    ```
 
-   It cuts each log the point names for that node back to its offset, lowering
-   the log's commit offset to match: a restore goes back in time on purpose,
-   which ordinary truncation refuses to do. A copy that ends before the point,
-   or begins after it, is refused rather than padded or emptied. Running it
-   twice is harmless. Without `--node` it restores every shard in the point
-   whose directory is present.
+   The line marked `(raft)` is a Raft copy cut at the point. The command
+   refuses, and writes nothing to that copy, when the copy holds a snapshot,
+   a purge or a floor at or past the point: a copy taken after the point
+   moved on cannot be cut back. It also refuses when the record below the
+   point was written in another term than the point records: the leader
+   lost a `Leader` write and a newer leader wrote over it before the copy.
+   Take a new point and copy again.
 
-   Before cutting anything it gives the broker's data directory a new storage
-   id, so peers stop trusting what it acknowledged before the restore.
+4. **Start every broker.** The Raft shards stay "not ready" and wait for a
+   re-form; nothing is lost by waiting.
 
-   It also sets each stream's incarnation on this broker back to the one the
-   point names, so the broker takes the restored catalog's streams even if it
-   had registered, or seen deleted, a later incarnation after the point. It
-   deletes nothing; directories of streams created after the point stay until
-   a later delete of the name covers them. Run it on every broker for that
-   reason, including those that lead nothing in the point.
-5. **Remove the followers' copies** of those shards from every other broker.
-   A follower that kept its own copy holds records past the point; one that
-   starts without the directory rebuilds it from the restored leader. Removing
-   the directories is enough only because step 4 gave every broker a new
-   storage id; a missing shard directory on its own is not detected. Empty the
-   whole `FELIX_DURABLE_STORAGE_DIR` of any broker step 4 did not run on.
-6. **Start the brokers.**
+5. **Plan the re-form from the point.** This reads each broker and changes
+   nothing.
 
-A data directory put back any other way, by rsync, from a volume snapshot, or
-copied from another broker, keeps its old storage id, and peers would go on
-trusting what it acknowledged before. A broker in a cluster gives such a
-directory a new id on its own when the node has registered with the control
-plane since the copy was taken: the copy recorded an older node incarnation
-than the control plane holds. A restart, or a re-registration after the
-control plane marked the broker down, between the copy and the restore is
-enough.
+   ```bash
+   felixctl raft reform plan --restore-point nightly-2026-09-27.backup-point.json
+   ```
 
-Deleting `<FELIX_DURABLE_STORAGE_DIR>/storage-id` before starting that broker
-is still required in every other case:
+   Illustrative output, not captured from a run:
 
-- The copy was taken during the broker's last run and nothing registered it
-  since. It recorded the incarnation the control plane still holds, so the
-  broker cannot tell it from the directory it replaces.
-- The broker runs without cluster membership, so there is no registration to
-  compare.
-- The control plane was restored too, so its incarnations went back.
-- The node was deleted from the control plane after the copy was taken. It
-  registers again from incarnation 0.
+   ```text
+   plan 3f2a9c (all): done; 1 to re-form, 0 blocked, 0 left alone
+   restore from backup point nightly-2026-09-27: no offset below the point plus 1099511627776 is given out
+   SHARD           EPOCH  STATE   SOURCE    VOTERS    NOTE
+   t1/ns/orders/0  0      reform  broker-1  broker-1  MAY LOSE ACKNOWLEDGED RECORDS: ...
+   1 of these could lose acknowledged records; applying them will need --accept-loss
+   ```
 
-Deleting the file is always safe. It costs one full copy of each shard the
-broker follows. When in doubt, delete it.
+   The cut copy is the only voter: the wiped copies hold nothing the plan can
+   vouch for, so they start as learners.
 
-`felix-broker rotate-storage-id` does the same with the broker stopped. It
-gives the directory a new storage id and starts its per-shard Raft marks
-over, so every copy on it, Raft members included, starts as a new one:
+   A shard is `blocked`, with the reason, if the point does not name it, names
+   another incarnation of it, or no restored copy ends at the point. Fix the
+   cause (usually a missing or uncut leader copy) and plan again.
+   The new epoch starts at 2^14 offsets per millisecond of the control
+   plane's clock at plan time, plus a gap (`--offset-gap N`, 2^40 by
+   default). That keeps a later restore, from this backup or an older one,
+   past every offset an earlier restore gave out, as long as a shard stays
+   under 8 offsets per microsecond and the control-plane clocks agree within
+   about four minutes. A shard whose last epoch began less than about four
+   and a half minutes before the plan is `blocked` until the line clears it;
+   plan again then. The point's own time comes from the
+   machine that took it and is only shown. A plan made before another plan
+   that already restored the shard is refused as `stale`; use the plan that
+   won, or plan again once the control plane's clock is past its time.
 
-```bash
-felix-broker rotate-storage-id --dir /var/lib/felix
-```
+6. **Apply it.** The plan says it may lose records, because the wiped copies'
+   votes are unknown, and what it loses is what was acknowledged after the
+   point. Name each shard to accept that.
 
-```text
-/var/lib/felix: storage id 3f2a6c0e9b1d4e7a8c5f2b0d6e1ac901 -> 8b17d2e4a6c84f0b9e3d5a7c1f2b04de
-```
+   ```bash
+   felixctl raft reform apply 3f2a9c --accept-loss t1/ns/orders/0
+   felixctl raft reform apply 3f2a9c --accept-loss cache:t1/ns/sessions/0
+   ```
 
-Without `--dir` it uses `FELIX_DURABLE_STORAGE_DIR`. Deleting `storage-id`
-has the same effect. Per-shard Raft is not released yet; when it is, this is
-the supported way to restore a snapshot taken while the broker ran. The
-check on a Raft data root compares it with the last root sequence the
-control plane heard from the broker, and a snapshot newer than that value,
-as one taken while the control plane was down can be, passes that check. So
-does a snapshot put back in the same run from within the last second, or up to
-about six seconds while the mark writer is backed up, with no election since.
+   It prints each shard as `started` once its group has formed.
 
-With `FELIX_START_WITHOUT_CONTROLPLANE` on, a broker that starts while the
-control plane is down runs from the control-plane view in its data directory
-only if a file the last start on that machine left in `/dev/shm` names the
-directory as that start left it. A copy put back from before that start does
-not match, so a restored broker waits for the control plane and gets the
-check above. A copy taken during the broker's last run and put back before
-its next start does match, just as it passes the control plane's check, so
-delete `storage-id` or use `felix-broker restore-point` in every case. See [Starting while the control plane is down](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#starting-while-the-control-plane-is-down) for what a start
-from the view does.
+7. **Verify.**
 
-Stopping every broker is also what makes generations safe across a restore.
-The restored control plane hands out change sequence numbers, and so first
-generations of new incarnated streams, it had already used before the
-restore. A broker that kept running would still hold quorum marks and
-follower positions under those generations; one that restarts holds none.
-The restore also rewinds node incarnations and replica reports together, so
-an old report could let placement replace a broker that kept running while
-it still serves on its lease.
+   ```bash
+   felixctl raft reform plan
+   ```
 
-Restoring the control plane's metadata raises its placement incarnation
-above both the one it replaces and the backup's, so restoring the same
-backup twice, or an older one, never brings back a placement decision made
-before. Brokers acknowledge the new incarnation through their heartbeats.
+   Every shard reads `left_alone`: each has a leader again. Then read a shard
+   back:
 
-If a broker kept running through a restore of a backup taken before that
-broker last started, restart it. The restore put back an older registration
-for it, so the control plane does not count that broker's acknowledgements,
-and no placement change that waits for every broker goes out until it
-registers again.
+   ```bash
+   felixctl sub orders --shard 0 --from earliest --format offsets --count 5
+   felixctl cache get sessions some-key
+   ```
+
+   A stream returns the records the point held, and the first record
+   published after the restore arrives at an offset at least the point plus
+   the gap. A cache returns its restored values.
+
+:::caution[Never touch one shard directory]
+Do not delete, empty, move or restore a single shard directory under a broker's
+data directory. To recover a broker's storage, stop the broker and replace or
+wipe its whole data directory. Raft detects a
+shard directory put back to an older state, except one put back to a state
+from the last second with no election since. That window is longer while the
+mark writer is backed up, up to about six seconds. A whole data directory put
+back in the same run to such a state is not detected either, so restore whole
+data directories only while the broker is stopped.
+:::
+
+## Restoring a standalone broker
+
+A broker with no `FELIX_NODE_ID` keeps everything in its one data directory,
+so its backup is a copy of that directory, taken with the broker stopped. A
+copy taken while it runs is not a consistent point: its files are copied at
+different moments, and copying takes no lock, so nothing refuses it.
+
+1. Stop the broker.
+2. Replace its whole `FELIX_DURABLE_STORAGE_DIR` with the copy.
+3. Run the restore tool on it, with the broker still stopped. This step is
+   required: a copy put back without it is not detected, and the broker can
+   hand out again offsets it already handed out. `felix-broker restore-point`
+   counts too, but a standalone broker has no backup point to give it.
+
+   ```bash
+   felix-broker rotate-storage-id --dir /var/lib/felix
+   ```
+
+   Both tools lock the data directory, as a running broker does, so either
+   one refuses to run while a broker still holds it, with an error naming
+   the directory.
+
+4. Start the broker.
+
+Each stream and cache shard starts again from the records in the copy.
+Anything acknowledged after the copy was taken is gone, and so are its
+offsets: the first record published after the restore gets an offset of at
+least 2^14 per millisecond of the broker's clock plus 2^40. A consumer that
+kept an offset from after the copy finds no record there, and no new record
+ever takes it. This holds under every fsync mode, as long as a shard
+averaged at most 2^13 offsets per millisecond since its last restore and the
+broker's clock has not gone back between the two restores.
+
+A shard whose copy holds an epoch that began less than about 4.4 minutes of
+clock before the restore waits until that time has passed, then starts by
+itself; the log says how long. A much longer wait means the clock is behind
+the one that started that epoch. The broker sees only epochs in the restored
+copy: a backup taken before the last restore knows nothing of that restore's
+epoch, so nothing checks it. If the clock was set back, fix it, or wait
+until it is past the time of the last restore, before starting the broker.
+
+:::caution[Always run the tool]
+Step 3 is what tells the broker the directory was put back. Nothing inside
+the directory can show that on its own, so a copy started without it, a
+rolled-back volume snapshot or a restored VM included, hands out again the
+offsets it handed out after the copy was taken. A reader that stored one of
+them then reads a different record there.
+
+If the tool stops part way, it leaves `restore-pending` in the directory and
+the broker refuses to start until you run the tool again. Deleting
+`storage-id` by hand is not the same: it records no restore, and the
+broker's shards stay closed.
+:::
+
+## Rebuilding one broker's copy
+
+This works today, as long as every shard the broker holds has other healthy
+copies.
+
+1. Stop the broker.
+2. Replace its whole data directory (`FELIX_DURABLE_STORAGE_DIR`) with an empty
+   one, or with a copy from a backup. If you put a copy back, delete
+   `<FELIX_DURABLE_STORAGE_DIR>/storage-id` first, or run
+   `felix-broker rotate-storage-id --dir /var/lib/felix` with the broker
+   stopped, so the directory gets a new storage id.
+3. Start the broker.
+
+Each shard's copy on that broker comes back with a new copy id. A member with
+a new id has never voted, so it joins its group as a learner and catches up
+from the leader, and the group's membership change then removes the old
+member. See "Group and member identity" in
+[per-shard Raft](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md#group-and-member-identity).
+This costs one full copy of each shard the broker holds.
+
+It does not recover a shard that lost its majority, and it does not work if
+every copy of a shard is rebuilt this way: for that, restore from a backup point as described above.
+
+## What to keep
+
+Keep taking backup points and copying the leaders' shard directories as
+described above, and keep the metadata backups. `felixctl backup-point` and the
+live copies change nothing on the cluster, and the Raft restore above is the
+way back from them.
 
 ## See also
 

@@ -15,11 +15,11 @@ use bytes::Bytes;
 use felix_storage::log::FsyncMode;
 use felix_storage::raft_log::{LogPoint, LogPositions, WrittenAt, WrittenToken};
 use felix_storage::waiters::Waiters;
-use futures::stream::{BoxStream, FuturesUnordered};
-use futures::{Future, StreamExt};
+use futures::Future;
 use openraft::error::{ClientWriteError, Fatal, ForwardReason};
-use openraft::raft::{WriteOption, WriteResult};
+use openraft::raft::{ClientWriteResult, WriteOption};
 use openraft::{Raft, ServerState};
+use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +27,7 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
-use super::types::{Command, ProducerMark, ShardTypes};
+use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
 
@@ -60,6 +60,18 @@ impl AckAt {
             FsyncMode::Periodic { .. } | FsyncMode::None => Self::Written,
         }
     }
+}
+
+/// What wakes a publisher waiting for its batch to be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// The log's write of the batch, as soon as it is on this leader's log.
+    Written,
+    /// openraft's answer at the apply, for a publisher that waits for the
+    /// commit anyway: one wake instead of two. If this member stops
+    /// leading or stops before the answer, the publisher is told what the
+    /// write says, as with [`Self::Written`].
+    Applied,
 }
 
 /// When [`super::RaftEngine::publish`] answers the publisher. Subscribers
@@ -155,8 +167,7 @@ const EMPTY: &str = "the batch held no record";
 const WRONG_KIND: &str = "the shard's group does not take this kind of write";
 const NOT_THE_REST: &str =
     "the records are not the rest of the producer's batch, so nothing was written";
-const CONDITIONAL_SHAPE: &str =
-    "a conditional publish on Raft is one record of no producer's batch, so nothing was written";
+const CONDITIONAL_SHAPE: &str = "a conditional publish or a trim cannot carry a producer, and a trim or a commit is one record, so nothing was written";
 
 pub(crate) fn lost(detail: &'static str) -> CommitError {
     CommitError::LeadershipLost {
@@ -193,6 +204,22 @@ impl Unacknowledged {
     pub(crate) fn refused_on_lease(&self) -> bool {
         self.written_end.is_none()
             && matches!(&self.error, CommitError::LeadershipLost { detail, .. } if *detail == LEASE_LAPSED)
+    }
+
+    /// The error a publisher is told. A refusal openraft made before it
+    /// appended any of the batch, with no record of it known written,
+    /// becomes [`CommitError::NotAppended`]: a lapsed lease, or a term the
+    /// batch was not admitted at. Anything else may have been appended.
+    pub(crate) fn told(self) -> CommitError {
+        match self.error {
+            CommitError::LeadershipLost { what, detail }
+                if self.written_end.is_none()
+                    && (detail == LEASE_LAPSED || detail == OTHER_TERM) =>
+            {
+                CommitError::NotAppended { what, detail }
+            }
+            error => error,
+        }
     }
 
     /// The batch is known to be written up to `end`, whatever else was said.
@@ -261,7 +288,7 @@ impl Unstamped {
             CacheCommand::Delete { key, .. }
             | CacheCommand::Expire { key, .. }
             | CacheCommand::Add { key, .. } => key.len(),
-            CacheCommand::Retire { .. } => 0,
+            CacheCommand::Retire { .. } | CacheCommand::Watched => 0,
         }
     }
 
@@ -307,6 +334,28 @@ pub(crate) struct Gate {
     pub(crate) stamped: AtomicU64,
     /// Answer every group write as not known to be written.
     pub(crate) unknown_groups: std::sync::atomic::AtomicBool,
+    /// Times the shard's publish task has been polled: one per wake.
+    pub(crate) polls: AtomicU64,
+}
+
+/// The publish task, counting its polls into [`Gate::polls`].
+#[cfg(test)]
+pub(crate) struct Polled<F> {
+    pub(crate) run: std::pin::Pin<Box<F>>,
+    pub(crate) gate: Arc<Gate>,
+}
+
+#[cfg(test)]
+impl<F: Future> Future for Polled<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.gate.polls.fetch_add(1, Ordering::Relaxed);
+        self.run.as_mut().poll(cx)
+    }
 }
 
 /// A write this member cannot say whether it appended.
@@ -352,6 +401,7 @@ pub(crate) struct Proposal {
 /// The publisher's side of a queued batch. `W` is a token's future.
 pub(crate) struct Waiting<W = WrittenAt> {
     pub(super) ack: AckAt,
+    pub(super) heard: Heard,
     pub(super) records: u64,
     /// `None` for a batch of one record, where `last` is also the first.
     pub(super) first: Option<W>,
@@ -380,12 +430,19 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
     if count == 0 {
         return Err(lost(EMPTY));
     }
-    // One entry, so its index alone says whether it landed where expected.
-    // A trim with no expected offset is retention's: its floor is at or
-    // below the tail it was proposed at, so below any index it can take.
-    if (expected.is_some() || trim.is_some()) && (count != 1 || producer.is_some()) {
+    // A trim is one entry, so its index alone says whether it landed where
+    // expected. A trim with no expected offset is retention's: its floor is
+    // at or below the tail it was proposed at, so below any index it can
+    // take. A conditional batch of several records is one run of entries,
+    // each naming its place, so all land at their offsets or none do.
+    if (expected.is_some() || trim.is_some()) && producer.is_some() || trim.is_some() && count != 1
+    {
         return Err(lost(CONDITIONAL_SHAPE));
     }
+    let cond_len = match expected {
+        Some(_) if count > 1 => Some(u32::try_from(count).map_err(|_| lost(CONDITIONAL_SHAPE))?),
+        _ => None,
+    };
     // A commit is one record, so it lands whole or not at all.
     if commit && (count != 1 || producer.is_some() || trim.is_some()) {
         return Err(lost(CONDITIONAL_SHAPE));
@@ -426,10 +483,17 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
         }),
     };
     let mut bytes = 0;
+    // Each record stores the publisher; the last takes it, so a batch of
+    // one copies nothing.
+    let mut publisher = publisher;
     let commands = records
         .into_iter()
         .zip(0u32..)
         .map(|(record, index)| {
+            let publisher = match index as usize + 1 == count {
+                true => publisher.take(),
+                false => publisher.clone(),
+            };
             bytes += record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len);
             Command {
                 timestamp_micros: record.timestamp_micros,
@@ -448,37 +512,47 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
                 trim,
                 commit,
                 group: false,
-                publisher: publisher.clone(),
+                publisher,
                 headers: record.headers.map(Box::new),
                 written: None,
+                cond: cond_len.map(|len| CondPlace {
+                    position: index,
+                    len,
+                }),
             }
         })
         .collect();
     queued(commands, Vec::new(), term, bytes, ack)
 }
 
-/// The same for one consumer-group write: one entry, its payload the
+/// The same for consumer-group writes: one entry each, its payload the
 /// encoded [`felix_broker::GroupEntry`], stored with the log's group mark.
-/// Acknowledged once written; its caller waits for the apply.
+/// They are one write, so openraft appends all of them at consecutive
+/// indexes or none. Acknowledged once written; the caller waits for the
+/// apply.
 pub(crate) fn split_group(
-    entry: Bytes,
+    entries: Vec<Bytes>,
     timestamp_micros: u64,
     term: u64,
 ) -> Result<(Proposal, Waiting), CommitError> {
-    let bytes = entry.len();
-    let command = Command {
-        timestamp_micros,
-        payload: entry,
-        producer: None,
-        expected: None,
-        trim: None,
-        commit: false,
-        group: true,
-        publisher: None,
-        headers: None,
-        written: None,
-    };
-    queued(vec![command], Vec::new(), Some(term), bytes, AckAt::Written)
+    let bytes = entries.iter().map(Bytes::len).sum();
+    let commands = entries
+        .into_iter()
+        .map(|payload| Command {
+            timestamp_micros,
+            payload,
+            producer: None,
+            expected: None,
+            trim: None,
+            commit: false,
+            group: true,
+            publisher: None,
+            headers: None,
+            written: None,
+            cond: None,
+        })
+        .collect();
+    queued(commands, Vec::new(), Some(term), bytes, AckAt::Written)
 }
 
 /// The same for a cache shard's writes. Each is one entry, and the batch
@@ -497,6 +571,7 @@ pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting),
             publisher: None,
             headers: None,
             written: None,
+            cond: None,
         })
         .collect();
     queued(commands, writes, None, 0, AckAt::Written)
@@ -546,6 +621,7 @@ fn queued(
         },
         Waiting {
             ack,
+            heard: Heard::Written,
             records: count as u64,
             first,
             last,
@@ -606,7 +682,9 @@ pub(super) fn drain(
 /// the drain bounds, so batches that arrive while an append runs share
 /// the next one. The task does not wait for a
 /// call's entries to commit before it makes the next: openraft takes calls
-/// in the order they are made.
+/// in the order they are made. It does not hand on answers either: each
+/// batch is answered by its [`Respond`]ers, on the task that applies it, so
+/// a drain wakes this task once.
 pub(crate) async fn run(
     raft: Raft<ShardTypes, Machine>,
     pace: Arc<Pace>,
@@ -616,7 +694,6 @@ pub(crate) async fn run(
     lease: Lease,
     mut stamper: Option<Stamper>,
 ) {
-    let mut answering = FuturesUnordered::new();
     let mut held = None;
     loop {
         let first = match held.take() {
@@ -624,7 +701,6 @@ pub(crate) async fn run(
             None => tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                Some(()) = answering.next(), if !answering.is_empty() => continue,
                 next = queue.recv() => match next {
                     Some(proposal) => proposal,
                     None => return,
@@ -657,7 +733,10 @@ pub(crate) async fn run(
         if leads(&raft) {
             pace.wrote();
         }
-        if alongside(lease.renew(&raft), &mut answering, &stop)
+        // The renewal and the write are boxed: inline they are most of this
+        // future, which every group keeps for its life, idle or not. One
+        // allocation per drained batch is the price.
+        if until_stopped(Box::pin(lease.renew(&raft)), &stop)
             .await
             .is_none()
         {
@@ -682,24 +761,25 @@ pub(crate) async fn run(
             drop(stamper.gate.shut.lock().await);
         }
         calls.fetch_add(1, Ordering::Relaxed);
-        let sent = alongside(write(&raft, commands, term), &mut answering, &stop).await;
-        let Some(sent) = sent else {
+        let responders = respond(answers, term.is_some());
+        // A write cut short by `stop` drops its responders, which answer
+        // their batches as stopped.
+        let Some(sent) =
+            until_stopped(Box::pin(write(&raft, commands, responders, term)), &stop).await
+        else {
             return;
         };
         felix_storage::hops::mark(felix_storage::hops::Stage::Proposed);
-        match sent {
-            Ok(results) => answering.push(answer(results, answers, term.is_some())),
-            Err(fatal) => {
-                tracing::warn!(error = %fatal, "a stopped Raft group took no write");
-                for (_, to) in answers {
-                    let _ = to.send(Err(stopped().into()));
-                }
-            }
+        if let Err(fatal) = sent {
+            // openraft dropped the call, and with it the responders, which
+            // answer every batch as stopped.
+            tracing::warn!(error = %fatal, "a stopped Raft group took no write");
         }
     }
 }
 
-/// Hand `commands` to openraft, in order, as one write. With a term, the
+/// Hand `commands` to openraft, in order, as one write, each with the
+/// responder at its place. With a term, the
 /// write is appended only if this member still leads that term, which
 /// openraft checks as it appends: what was stamped or admitted at one term
 /// never lands in another. openraft admits or refuses the write whole, for
@@ -707,32 +787,24 @@ pub(crate) async fn run(
 pub(super) async fn write(
     raft: &Raft<ShardTypes, Machine>,
     commands: Vec<Command>,
+    responders: Vec<Respond<ClientWriteResult<ShardTypes>>>,
     term: Option<u64>,
-) -> Result<BoxStream<'static, Result<WriteResult<ShardTypes>, Fatal<ShardTypes>>>, Fatal<ShardTypes>>
-{
+) -> Result<(), Fatal<ShardTypes>> {
+    debug_assert_eq!(commands.len(), responders.len());
     let option = match term {
         Some(term) => WriteOption::expect_leader(term),
         None => WriteOption::default(),
     };
-    raft.client_write_many(commands, option).await
+    let writes = commands.into_iter().zip(responders.into_iter().map(Some));
+    raft.write_many(writes).with_option(option).await
 }
 
-/// Run `work` until it ends or `stop`, and meanwhile hand on the answers of
-/// calls already made. A publisher whose call openraft has answered is not
-/// held for the next call's lease renewal, which can take a whole lease.
-async fn alongside<T>(
-    work: impl Future<Output = T>,
-    answering: &mut FuturesUnordered<impl Future<Output = ()>>,
-    stop: &CancellationToken,
-) -> Option<T> {
-    let mut work = std::pin::pin!(work);
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => return None,
-            done = &mut work => return Some(done),
-            Some(()) = answering.next(), if !answering.is_empty() => {}
-        }
+/// Run `work` until it ends, or return `None` on `stop`.
+async fn until_stopped<T>(work: impl Future<Output = T>, stop: &CancellationToken) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        done = work => Some(done),
     }
 }
 
@@ -801,72 +873,205 @@ fn leads(raft: &Raft<ShardTypes, Machine>) -> bool {
     raft.metrics().borrow_watched().state == ServerState::Leader
 }
 
-/// Tell each batch of one call how openraft answered its records. The
-/// answers come in the order the records went in. `bound` says the call
-/// named a term.
-pub(super) async fn answer(
-    results: BoxStream<'static, Result<WriteResult<ShardTypes>, Fatal<ShardTypes>>>,
+/// One responder per record of a call, in order, each batch's tied to
+/// its answer. `bound` says the call names a term.
+pub(super) fn respond(
     answers: Vec<(usize, oneshot::Sender<Result<Span, Unacknowledged>>)>,
     bound: bool,
-) {
-    // A group that stops ends the stream early, and openraft's stream must
-    // not be polled past its end. The records left are answered as stopped.
-    let mut results = results.fuse();
+) -> Vec<Respond<ClientWriteResult<ShardTypes>>> {
+    let mut responders = Vec::with_capacity(answers.iter().map(|(records, _)| records).sum());
     for (records, to) in answers {
-        let mut span: Result<Option<Span>, CommitError> = Ok(None);
-        // One past the last record of the batch openraft applied.
-        let mut written_end = None;
-        for _ in 0..records {
-            let applied = match results.next().await {
-                Some(Ok(Ok(applied))) => Ok(LogPoint {
-                    term: **applied.log_id.committed_leader_id(),
-                    index: applied.log_id.index,
-                }),
-                // Refused before anything was appended: openraft answers
-                // an appended entry only when it is applied, or with
-                // `LogEntryDiscarded` when it is cut or purged, never on
-                // a step-down.
-                Some(Ok(Err(ClientWriteError::ForwardToLeader(forward)))) => {
-                    Err(lost(match forward.reason {
-                        ForwardReason::LeaseExpired => LEASE_LAPSED,
-                        _ if bound => OTHER_TERM,
-                        _ => NOT_LEADING,
-                    }))
-                }
-                Some(Ok(Err(_))) => Err(lost(DISCARDED)),
-                Some(Err(_)) | None => Err(stopped()),
-            };
-            if let Ok(at) = applied {
-                felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-                written_end = Some(at.index + 1);
-            }
-            span = match (span, applied) {
-                (Err(err), _) | (Ok(_), Err(err)) => Err(err),
-                (Ok(None), Ok(at)) => Ok(Some(Span {
-                    first: at,
-                    last: at,
-                })),
-                (Ok(Some(span)), Ok(at)) => Ok(Some(Span {
-                    first: span.first,
-                    last: at,
-                })),
-            };
+        // `queued` refuses an empty batch; one here would get no responder
+        // and be told it stopped.
+        debug_assert!(records > 0);
+        // A batch of one record is answered by that record's responder
+        // alone, with nothing shared to count the rest in.
+        if records == 1 {
+            responders.push(Respond {
+                tally: Tallied::One {
+                    bound,
+                    to: Some(to),
+                },
+                at: 0,
+                outcome: write_outcome,
+                done: false,
+            });
+            continue;
         }
-        // openraft admits a call whole, but a leader that stops before the
-        // call commits can leave the next leader only its start: the rest
-        // is discarded. Some of a batch is then in the log when the rest
-        // is not. No refusal's "nothing was written" holds for it, and the
-        // records that were applied are committed.
-        let span = match (span, written_end) {
-            (Ok(span), _) => span.ok_or_else(|| lost(EMPTY).into()),
-            (Err(_), Some(end)) => Err(Unacknowledged {
-                error: lost(IN_PART),
-                written_end: Some(end),
-            }),
-            (Err(err), None) => Err(err.into()),
+        let tally = Arc::new(Mutex::new(Tally {
+            entries: (0..records).map(|_| None).collect(),
+            left: records,
+            bound,
+            to: Some(to),
+        }));
+        responders.extend((0..records).map(|at| Respond {
+            tally: Tallied::Many(Arc::clone(&tally)),
+            at,
+            outcome: write_outcome,
+            done: false,
+        }));
+    }
+    responders
+}
+
+/// openraft's answer for one record of a call. It goes straight to the
+/// record's batch, on whatever task openraft answers on, which is the
+/// task that applies the entry. A responder dropped unanswered, as a
+/// stopped group drops them, answers its record as stopped.
+pub(crate) struct Respond<T> {
+    tally: Tallied,
+    /// The record's place in its batch.
+    at: usize,
+    /// What openraft's answer, or none, says of the record. Takes the
+    /// call's `bound`.
+    outcome: fn(Option<T>, bool) -> Result<LogPoint, CommitError>,
+    done: bool,
+}
+
+/// Where a record's answer goes.
+enum Tallied {
+    /// The only record of its batch: its answer is the batch's.
+    One {
+        bound: bool,
+        to: Option<oneshot::Sender<Result<Span, Unacknowledged>>>,
+    },
+    /// One of several, counted with the rest.
+    Many(Arc<Mutex<Tally>>),
+}
+
+impl<T> Respond<T> {
+    fn settle(&mut self, result: Option<T>) {
+        self.done = true;
+        match &mut self.tally {
+            Tallied::One { bound, to } => {
+                let applied = (self.outcome)(result, *bound);
+                if let Some(to) = to.take() {
+                    // The publisher may have stopped waiting.
+                    let _ = to.send(told(std::iter::once(applied)));
+                }
+            }
+            Tallied::Many(tally) => {
+                let mut tally = tally.lock();
+                let applied = (self.outcome)(result, tally.bound);
+                settle_write(&mut tally, self.at, applied);
+            }
+        }
+    }
+
+    /// Whether this record's answer is counted with others of its batch.
+    #[cfg(test)]
+    pub(super) fn shares_a_tally(&self) -> bool {
+        matches!(self.tally, Tallied::Many(_))
+    }
+}
+
+impl<T> openraft::raft::responder::Responder<ShardTypes, T> for Respond<T>
+where
+    T: Send + 'static,
+{
+    fn on_complete(mut self, result: T) {
+        self.settle(Some(result));
+    }
+}
+
+impl<T> Drop for Respond<T> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.settle(None);
+        }
+    }
+}
+
+/// What a batch's records have been answered so far.
+struct Tally {
+    entries: Vec<Option<Result<LogPoint, CommitError>>>,
+    left: usize,
+    bound: bool,
+    to: Option<oneshot::Sender<Result<Span, Unacknowledged>>>,
+}
+
+/// What openraft said of one record of a write call, or `None` for no
+/// answer. `bound` says the call named a term.
+fn write_outcome(
+    result: Option<ClientWriteResult<ShardTypes>>,
+    bound: bool,
+) -> Result<LogPoint, CommitError> {
+    match result {
+        Some(Ok(applied)) => {
+            felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
+            Ok(LogPoint {
+                term: **applied.log_id.committed_leader_id(),
+                index: applied.log_id.index,
+            })
+        }
+        // Refused before anything was appended: openraft answers an
+        // appended entry only when it is applied, or with
+        // `LogEntryDiscarded` when it is cut or purged, never on a
+        // step-down.
+        Some(Err(ClientWriteError::ForwardToLeader(forward))) => Err(lost(match forward.reason {
+            ForwardReason::LeaseExpired => LEASE_LAPSED,
+            _ if bound => OTHER_TERM,
+            _ => NOT_LEADING,
+        })),
+        Some(Err(_)) => Err(lost(DISCARDED)),
+        None => Err(stopped()),
+    }
+}
+
+/// Note one record's answer, and once every record of the batch has one,
+/// tell the batch.
+fn settle_write(tally: &mut Tally, at: usize, applied: Result<LogPoint, CommitError>) {
+    let Some(slot @ None) = tally.entries.get_mut(at) else {
+        return;
+    };
+    *slot = Some(applied);
+    tally.left -= 1;
+    if tally.left > 0 {
+        return;
+    }
+    let Some(to) = tally.to.take() else {
+        return;
+    };
+    let told = told(tally.entries.drain(..).flatten());
+    // The publisher may have stopped waiting.
+    let _ = to.send(told);
+}
+
+/// A batch's answer from its records', in the order they went in.
+fn told(
+    entries: impl Iterator<Item = Result<LogPoint, CommitError>>,
+) -> Result<Span, Unacknowledged> {
+    let mut span: Result<Option<Span>, CommitError> = Ok(None);
+    // One past the last record of the batch openraft applied.
+    let mut written_end = None;
+    for applied in entries {
+        if let Ok(at) = &applied {
+            written_end = Some(at.index + 1);
+        }
+        span = match (span, applied) {
+            (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+            (Ok(None), Ok(at)) => Ok(Some(Span {
+                first: at,
+                last: at,
+            })),
+            (Ok(Some(span)), Ok(at)) => Ok(Some(Span {
+                first: span.first,
+                last: at,
+            })),
         };
-        // The publisher may have stopped waiting.
-        let _ = to.send(span);
+    }
+    // openraft admits a call whole, but a leader that stops before the
+    // call commits can leave the next leader only its start: the rest
+    // is discarded. Some of a batch is then in the log when the rest
+    // is not. No refusal's "nothing was written" holds for it, and the
+    // records that were applied are committed.
+    match (span, written_end) {
+        (Ok(span), _) => span.ok_or_else(|| lost(EMPTY).into()),
+        (Err(_), Some(end)) => Err(Unacknowledged {
+            error: lost(IN_PART),
+            written_end: Some(end),
+        }),
+        (Err(err), None) => Err(err.into()),
     }
 }
 
@@ -916,6 +1121,7 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
 ) -> Result<Written, Unacknowledged> {
     let Waiting {
         ack,
+        heard,
         records,
         first,
         last,
@@ -929,6 +1135,15 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
         span.written(records)
             .map_err(|err| Unacknowledged::from(err).reaching(span.end()))
     };
+    if heard == Heard::Applied {
+        tokio::select! {
+            biased;
+            answered = &mut answer => return committed(answered),
+            // Answered below, from the write if it was seen.
+            _ = leading.lost(None) => {}
+            () = stop.cancelled() => {}
+        }
+    }
     let written = async {
         let last = last.await?;
         let first = match first {
@@ -949,7 +1164,7 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
     };
     let Some(span) = span else {
         // No append reported the batch: refused, dropped, or its append
-        // failed. openraft says which, and its task answers every batch.
+        // failed. openraft says which, through the batch's responders.
         return tokio::select! {
             biased;
             answered = &mut answer => committed(answered),

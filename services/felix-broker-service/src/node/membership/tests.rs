@@ -36,7 +36,7 @@ async fn a_standalone_broker_adopts_a_rewritten_token_file() {
 /// A cluster member whose control plane is at `base_url`, with the switch as
 /// given and a short startup wait.
 fn member(base_url: &str, start_without_controlplane: bool) -> BrokerConfig {
-    let features: std::collections::BTreeSet<String> = election_fleet().into_iter().collect();
+    let features: std::collections::BTreeSet<String> = release_fleet().into_iter().collect();
     BrokerConfig {
         controlplane_url: Some(base_url.to_string()),
         start_without_controlplane,
@@ -49,6 +49,7 @@ fn member(base_url: &str, start_without_controlplane: bool) -> BrokerConfig {
             region: "local".to_string(),
             zone: None,
             internal: false,
+            durable_storage: true,
             region_bridges: Vec::new(),
             features,
         }),
@@ -56,14 +57,11 @@ fn member(base_url: &str, start_without_controlplane: bool) -> BrokerConfig {
     }
 }
 
-fn election_fleet() -> Vec<String> {
-    let mut fleet: Vec<String> =
-        felix_common::fleet::prerequisites(felix_common::fleet::REPLICA_ELECTION.name())
-            .iter()
-            .map(|feature| feature.name().to_owned())
-            .collect();
-    fleet.push(felix_common::fleet::REPLICA_ELECTION.name().to_owned());
-    fleet
+/// What a release broker reports and a release fleet finalizes.
+fn release_fleet() -> Vec<String> {
+    crate::config::cluster_features(true, false, false)
+        .into_iter()
+        .collect()
 }
 
 /// A data directory that qualifies to start from its view.
@@ -75,7 +73,7 @@ fn qualifying_directory() -> tempfile::TempDir {
         node_id: "broker-a".to_string(),
         storage_id: id.to_hex(),
         incarnation: 4,
-        fleet: election_fleet(),
+        fleet: release_fleet(),
         routes: Vec::new(),
         nodes: Vec::new(),
         catalog: Default::default(),
@@ -279,85 +277,4 @@ async fn a_start_whose_run_rotated_the_id_waits_and_notes_a_replacement() {
     assert!(felix_storage::run_state::replaced(dir.path()).expect("marker"));
     let _ = stop.send(());
     let _ = handle.await;
-}
-
-/// **A passed deferred check tells the quorum marks the id is minted**
-/// (#2546): a start from the view learns it only then, and without it a lost
-/// copy with no recorded floor is never readmitted.
-#[test]
-fn a_passed_deferred_check_sets_the_minted_mark() {
-    use felix_storage::StorageId;
-    use felix_storage::run_state::{Binding, Rotation};
-    let (to, from) = (
-        StorageId::from_bytes([2; 16]),
-        StorageId::from_bytes([1; 16]),
-    );
-    let bound = Binding {
-        registered_at_millis: 70,
-        incarnation: 5,
-    };
-    let own_kept = super::super::storage::Kept {
-        promises: false,
-        ballots: true,
-        readmits: false,
-        minted: false,
-        rotation: Some(Rotation {
-            to,
-            from,
-            bound: Some(bound),
-        }),
-        deferred: true,
-    };
-    let marks = Arc::new(felix_replication::quorum::QuorumMarks::new());
-    let checked = CancellationToken::new();
-    let check = deferred_attest(&checked, own_kept, Arc::clone(&marks));
-    assert!(!marks.minted_storage());
-    let record = membership::Registered {
-        registered_at_millis: Some(70),
-        root_sequence: None,
-        incarnation: 5,
-        storage_id: Some(from.to_hex()),
-    };
-    (check.passed)(Some(&record));
-    assert!(marks.minted_storage());
-}
-
-/// **A start from the view attests its kept ballots once the restore check
-/// passes, and not before** (`CountsForgotten`, `TrustsRegistered`). Without
-/// this a copy that started while the control plane was down never counts
-/// toward an election, and with the leader gone nothing promotes.
-#[test]
-fn a_passed_deferred_check_attests_the_runs_kept_ballots() {
-    let attested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let checked = CancellationToken::new();
-    let own_kept = super::super::storage::Kept {
-        promises: false,
-        ballots: true,
-        readmits: false,
-        minted: false,
-        rotation: None,
-        deferred: true,
-    };
-    let check = deferred_check(&checked, own_kept, {
-        let attested = Arc::clone(&attested);
-        move |kept: super::super::storage::Kept| {
-            attested
-                .lock()
-                .expect("lock")
-                .push((kept.ballots, kept.readmits))
-        }
-    });
-    assert!(attested.lock().expect("lock").is_empty());
-    let record = membership::Registered {
-        registered_at_millis: None,
-        root_sequence: None,
-        incarnation: 5,
-        storage_id: Some("00ff".to_owned()),
-    };
-    (check.passed)(Some(&record));
-    assert_eq!(*attested.lock().expect("lock"), vec![(true, true)]);
-    assert!(
-        !checked.is_cancelled(),
-        "membership cancels it after the pass"
-    );
 }

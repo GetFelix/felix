@@ -7,6 +7,7 @@
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::Duration;
 
 use openraft::OptionalSend;
 use openraft::entry::{EntryPayload, RaftEntry};
@@ -14,31 +15,33 @@ use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
 use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf, VoteOf};
 use openraft::vote::{RaftLeaderId, RaftVote};
 
+use super::RaftStore;
 use super::codec::record_from_entry;
 use super::purged::Purged;
+use super::slow::WriteTimes;
 use super::{
     EntryCodec, LogPoint, LogReader, LogTypes, RaftLog, VoteTimer, generation_of, invalid, log_id,
     term_at, term_of_generation,
 };
-#[cfg(doc)]
+#[cfg(any(doc, test))]
 use crate::DiskLog;
 use crate::StorageError;
-use crate::disk_log::WriterAt;
-use crate::log::{
-    AppendOnlyLog, AppendRecord, Epoch, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy,
-};
+use crate::disk_log::{WriteClock, WriterAt};
+use crate::log::{AppendRecord, Epoch, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy};
 use crate::raft_copy::VoteMark;
-use crate::segment::{GENERATION_VERSION, SEGMENT_HEADER_LEN, record_header_len};
+use crate::segment::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 
-impl<C, K> RaftLogStorage<C> for RaftLog<C, K>
+impl<C, K, S: RaftStore> RaftLogStorage<C> for RaftLog<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
     K: EntryCodec<C>,
 {
-    type LogReader = LogReader<C, K>;
+    type LogReader = LogReader<C, K, S>;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<C>> {
+        let shared = &self.shared;
+        let _timed = shared.slow.time(shared.log.label(), "get_log_state");
         self.log_state().await
     }
 
@@ -51,6 +54,7 @@ where
     /// after the vote: a crash between the two leaves a vote above its mark,
     /// which passes and was never answered.
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> io::Result<()> {
+        let _timed = self.shared.slow.time(self.shared.log.label(), "save_vote");
         let leader_id = vote.leader_id();
         let generation = generation_of(leader_id.term())?;
         let leader = self.shared.codec.encode_node_id(leader_id.node_id());
@@ -90,6 +94,10 @@ where
     /// [`crate::disk_log::COMMIT_PERSIST_INTERVAL`]: after a crash the id
     /// read back may be older, never newer.
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> io::Result<()> {
+        let _timed = self
+            .shared
+            .slow
+            .time(self.shared.log.label(), "save_committed");
         match committed {
             None => Ok(()),
             Some(id) => self
@@ -143,6 +151,7 @@ where
     {
         crate::hops::mark(crate::hops::Stage::AppendBegin);
         let shared = &self.shared;
+        let mut timed = shared.slow.time(shared.log.label(), "append");
         // A batched log mark that stopped moving would let the log run ahead
         // of it without bound: the append waits while the mark is too far
         // behind, and fails once a mark write failed. Exact marks fail each
@@ -154,11 +163,8 @@ where
         let now = now_micros();
         // The log writes a batch into one segment whole, so the entries go
         // down in batches of about a segment each.
-        let batch_bytes = log
-            .config()
-            .segment_size_bytes
-            .saturating_sub(SEGMENT_HEADER_LEN);
-        let record_header = record_header_len(GENERATION_VERSION);
+        let batch_bytes = log.segment_size_bytes().saturating_sub(SEGMENT_HEADER_LEN);
+        let record_header = RECORD_HEADER_LEN;
         // Only an append larger than a segment fills `earlier`.
         let mut earlier: Vec<Batch> = Vec::new();
         let entries = entries.into_iter();
@@ -221,6 +227,14 @@ where
             return Ok(());
         }
         let first = earlier.first().map_or(batch.first, |batch| batch.first);
+        // openraft is shown no entry until the gap snapshot installs, and
+        // the install's purge runs before any later append.
+        if shared.bounds.lock().shown_from.is_some() {
+            return Err(invalid(format!(
+                "{}: an append at index {first} before a snapshot installed over the adopted base",
+                log.label()
+            )));
+        }
 
         let tail = match shared.hides() {
             Some(snapshots) => {
@@ -241,7 +255,27 @@ where
                         )));
                     }
                     if first > tail {
-                        log.reset_to(first).await.map_err(io_error)?;
+                        // A re-formed voter's base ends at the tail and its
+                        // epoch starts at `first`: the offsets between are the
+                        // re-form's gap, so the base stays readable below it.
+                        // Anything else between could be records the leader
+                        // folded into a snapshot, and the log starts afresh.
+                        // The epoch's own first append never starts afresh
+                        // over records: no snapshot below the first index
+                        // carries a stream's base, so that would drop it.
+                        match reform_gap(log.dir(), tail, first).await? {
+                            GapCheck::Gap => log.open_gap(first).await.map_err(io_error)?,
+                            GapCheck::Other(Some(first_index))
+                                if first <= first_index && log.base_offset() < tail =>
+                            {
+                                return Err(invalid(format!(
+                                    "{}: the epoch's first append at {first} finds the log \
+                                     ending at {tail}, not at its base's end",
+                                    log.label()
+                                )));
+                            }
+                            GapCheck::Other(_) => log.reset_to(first).await.map_err(io_error)?,
+                        }
                     }
                 }
                 tail
@@ -276,26 +310,30 @@ where
         // Read before the write: see `TailCache`.
         let cuts = log.cuts();
         let mut pending = None;
+        let write_began = std::time::Instant::now();
+        let clock = Arc::new(WriteClock::default());
+        let mut backed_off = Duration::ZERO;
         for mut batch in earlier.into_iter().chain([batch]) {
-            let (appended, records) = log
-                .append_pending_at_keeping(
-                    batch.first,
-                    std::mem::take(&mut batch.records),
-                    WrittenBy::Writers(batch.writers.clone()),
-                )
-                .await
-                .map_err(io_error)?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{}: an append at index {} does not continue the log, which ended at {tail}",
-                        log.label(),
-                        batch.first
-                    ))
-                })?;
+            let (appended, records) = write_until_taken(
+                log,
+                &shared.stopping,
+                &mut batch,
+                &clock,
+                &mut backed_off,
+            )
+            .await?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{}: an append at index {} does not continue the log, which ended at {tail}",
+                    log.label(),
+                    batch.first
+                ))
+            })?;
             batch.records = records;
             shared.tail.extend(cuts, batch.into_log_records());
             pending = Some(appended);
         }
+        timed.write(WriteTimes::of(write_began.elapsed(), &clock, backed_off));
         // Written, not yet on disk: the signal an acknowledgement that does
         // not wait for the fsync goes by.
         shared.positions.send_modify(|at| at.written = last);
@@ -315,16 +353,25 @@ where
             // covers them.
             callback.io_completed(Ok(()));
             // `flushed` still waits for the log's own fsync.
+            let mark = shared
+                .marking
+                .get()
+                .filter(|marking| marking.exact)
+                .zip(last)
+                .map(|(marking, last)| (marking.marks.clone(), last));
+            // With nothing to sync but the log, the sync that covers the
+            // append raises `flushed` itself. An exact mark, or a trim's
+            // sync, still needs the flush task to do it.
+            if mark.is_none()
+                && shared.synced.told
+                && let Some((target, last)) = log.sync_target(&pending).zip(last)
+            {
+                shared.raise_when_synced(target, last);
+                return Ok(());
+            }
             let positions = Arc::clone(shared);
             let raise = move |flushed: io::Result<()>| match flushed {
-                Ok(()) => positions.positions.send_modify(|at| {
-                    if at
-                        .flushed
-                        .is_none_or(|f| last.is_some_and(|last| last.index > f.index))
-                    {
-                        at.flushed = last;
-                    }
-                }),
+                Ok(()) => positions.raise_flushed(last),
                 // A close flushes everything itself, so a flush it beat to
                 // the log lost nothing.
                 Err(err) if closed(&err) => {}
@@ -335,12 +382,6 @@ where
                     "a written-commit flush or exact log mark failed ({err})"
                 )),
             };
-            let mark = shared
-                .marking
-                .get()
-                .filter(|marking| marking.exact)
-                .zip(last)
-                .map(|(marking, last)| (marking.marks.clone(), last));
             shared.flushes.push(log, pending, Box::new(raise), mark);
             return Ok(());
         }
@@ -365,14 +406,7 @@ where
             move |flushed: io::Result<()>| {
                 if flushed.is_ok() {
                     // An append behind this one may have flushed first.
-                    shared.positions.send_modify(|at| {
-                        if at
-                            .flushed
-                            .is_none_or(|f| last.is_some_and(|last| last.index > f.index))
-                        {
-                            at.flushed = last;
-                        }
-                    });
+                    shared.raise_flushed(last);
                 }
                 callback.io_completed(flushed);
             }
@@ -392,11 +426,7 @@ where
     /// caller is not describing this log.
     async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> io::Result<()> {
         let log = &self.shared.log;
-        // A flush still waiting on entries this cuts would never reach them
-        // and would report the append failed. Each one finishes first.
-        self.shared.drain_flushes().await?;
-        // Before the cut, so no read finds here an entry the log has lost.
-        self.shared.tail.clear();
+        let _timed = self.shared.slow.time(log.label(), "truncate_after");
         let first = self.shared.first_index();
         let kept = last_log_id.as_ref().map(|id| LogPoint {
             term: **id.committed_leader_id(),
@@ -442,6 +472,13 @@ where
         if keep >= log.tail_now() {
             return Ok(());
         }
+        // A flush still waiting on entries this cuts would never reach them
+        // and would report the append failed. Each one finishes first.
+        // openraft sends one write at a time, so no append lands between the
+        // check above and the cut.
+        self.shared.drain_flushes().await?;
+        // Before the cut, so no read finds here an entry the log has lost.
+        self.shared.tail.clear();
         // The mark comes down before the cut, so a crash after it leaves no
         // mark above the log. The batch stays off the shard until the
         // positions have come down too.
@@ -476,15 +513,32 @@ where
     async fn purge(&mut self, log_id: LogIdOf<C>) -> io::Result<()> {
         let shared = &self.shared;
         let log = &shared.log;
-        // A purge past the end drops entries a flush may still be waiting
-        // on, as a truncation does.
-        shared.drain_flushes().await?;
+        let _timed = shared.slow.time(log.label(), "purge");
         let index = log_id.index();
+        // A purge past the end drops entries a flush may still be waiting
+        // on, as a truncation does, and so may a hidden purge's admit. One
+        // inside the log unlinks only sealed segments below its id, and a
+        // flush still due on one of those syncs its open handle, so it does
+        // not wait behind the log's fsync (#3263).
+        if index.saturating_add(1) >= log.tail_now() || shared.hides().is_some() {
+            shared.drain_flushes().await?;
+        }
         let term = **log_id.committed_leader_id();
         let purged = Purged {
             index,
             generation: generation_of(term)?,
         };
+        if shared
+            .bounds
+            .lock()
+            .shown_from
+            .is_some_and(|end| index.saturating_add(1) < end)
+        {
+            return Err(invalid(format!(
+                "{}: asked to purge through index {index}, inside the adopted base",
+                log.label()
+            )));
+        }
         if let Some(snapshots) = shared.hides() {
             return shared.purge_hiding(snapshots, purged).await;
         }
@@ -515,11 +569,25 @@ where
             )));
         }
         shared.check_held(purged).await?;
-        shared.remove_through(purged).await
+        // A learner that pulled a re-formed group's base is then sent the
+        // snapshot at the gap's end, and openraft purges through it. The
+        // base stays below the purged id, as on a re-formed voter: the
+        // stream still serves it, and the epoch's first append opens the gap.
+        let tail = log.tail_now();
+        if index.saturating_add(1) >= tail
+            && log.base_offset() < tail
+            && matches!(
+                reform_gap(log.dir(), tail, index.saturating_add(1)).await?,
+                GapCheck::Gap
+            )
+        {
+            return shared.store_purged(purged).await;
+        }
+        shared.remove_through(purged, true).await
     }
 }
 
-impl<C, K> RaftLog<C, K>
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
@@ -592,9 +660,96 @@ impl Batch {
                     mark: record.mark,
                     publisher: record.publisher,
                     headers: record.headers,
-                    generation: Some(generation),
+                    generation,
                 }
             })
+    }
+}
+
+/// What an append past the tail finds against the copy's latest re-form.
+enum GapCheck {
+    /// `[tail, first)` is the gap the re-form left: the base ends at `tail`
+    /// and the epoch starts at `first`.
+    Gap,
+    /// Anything else, with the latest base's first index when there is one.
+    Other(Option<Offset>),
+}
+
+async fn reform_gap(dir: &std::path::Path, tail: Offset, first: Offset) -> io::Result<GapCheck> {
+    let dir = dir.to_path_buf();
+    let epoch = felix_common::blocking::spawn(move || crate::raft_copy::epoch_file::load(&dir))
+        .await
+        .map_err(io::Error::other)??;
+    Ok(match epoch.and_then(|epoch| epoch.bases.last().copied()) {
+        Some(base) if base.base_end() == tail && base.first_index == first => GapCheck::Gap,
+        base => GapCheck::Other(base.map(|base| base.first_index)),
+    })
+}
+
+/// How long an append keeps retrying a write the disk refused before it
+/// gives up and the member stops. A full disk usually frees up within that;
+/// past it, a stopped member is easier to see than one that hangs.
+const REFUSED_WRITE_RETRY: Duration = Duration::from_secs(60);
+
+/// Write `batch`, trying again while the disk refuses it, the log is still
+/// sound and the member is not stopping.
+///
+/// openraft stops a member for good on any append error, and a refused
+/// write is not worth that: the log cut the half-written batch off again,
+/// so nothing of it is on disk and nothing below it changed. A log the
+/// failure poisoned is another matter. Its state on disk is unknown, so its
+/// error goes to openraft and the member stops. A refused entry is never
+/// reported written while this waits, and the member answers nobody, so it
+/// counts toward no majority. Once the disk takes it, it is an entry like
+/// any other. A member being stopped gets the disk's error at once, since
+/// its stop waits for this append.
+///
+/// Each try's time on the append thread is added to `clock`, and each
+/// backoff to `backed_off`, so a slow append's warning says which it was.
+async fn write_until_taken<S: RaftStore>(
+    log: &S,
+    stopping: &tokio::sync::watch::Sender<bool>,
+    batch: &mut Batch,
+    clock: &Arc<WriteClock>,
+    backed_off: &mut Duration,
+) -> io::Result<Option<(S::Pending, Vec<AppendRecord>)>> {
+    let give_up = tokio::time::Instant::now() + REFUSED_WRITE_RETRY;
+    let mut backoff = Duration::from_millis(10);
+    let mut stop = stopping.subscribe();
+    loop {
+        let refused = match log
+            .append_pending_at_timed(
+                batch.first,
+                std::mem::take(&mut batch.records),
+                WrittenBy::Writers(batch.writers.clone()),
+                Some(clock),
+            )
+            .await
+        {
+            Ok(written) => return Ok(written),
+            Err(refused) => refused,
+        };
+        let retry = matches!(refused.error, StorageError::Io(_) | StorageError::Full(_))
+            && !log.is_poisoned()
+            && !*stop.borrow()
+            && tokio::time::Instant::now() < give_up;
+        match refused.records {
+            Some(records) if retry => batch.records = records,
+            _ => return Err(io_error(refused.error)),
+        }
+        tracing::warn!(
+            shard = %log.label(),
+            index = batch.first,
+            error = %refused.error,
+            "a Raft log write was refused; retrying"
+        );
+        let slept = tokio::time::Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            _ = stop.wait_for(|stopping| *stopping) => return Err(io_error(refused.error)),
+        }
+        *backed_off += slept.elapsed();
+        backoff = (backoff * 2).min(Duration::from_secs(1));
     }
 }
 
@@ -620,3 +775,6 @@ fn now_micros() -> u64 {
         .map(|since| since.as_micros().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests;

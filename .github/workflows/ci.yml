@@ -21,7 +21,7 @@ on:
         description: "Per-job timeout, in minutes (at most 360)"
         default: "60"
       tla_coverage:
-        description: "Non-empty prints how often each action fired (TLC -coverage); FelixShard.tla operator names also print their expression counts"
+        description: "Non-empty prints how often each action fired (TLC -coverage)"
         required: false
         default: ""
 
@@ -64,7 +64,6 @@ jobs:
       stress: ${{ steps.code.outputs.code == 'true' && github.event.pull_request.draft != true && (steps.affected.outputs.full == 'false' && steps.affected.outputs.stress || 'true') || 'false' }}
       # Empty means the whole workspace.
       test_packages: ${{ steps.affected.outputs.full == 'false' && steps.affected.outputs.test_packages || '' }}
-      test_lib_packages: ${{ steps.affected.outputs.full == 'false' && steps.affected.outputs.test_lib_packages || '' }}
     steps:
       # Whole tree: the job selection reads every crate's manifest.
       - uses: actions/checkout@v7
@@ -87,11 +86,12 @@ jobs:
 
       # The C# SDK binds the C ABI, which wraps the Rust client: the paths are felix-capi
       # and its workspace dependencies (from `cargo metadata`), plus what pins the build.
+      # Its fixture tests run against a real broker, so broker and fixture code count too.
       - id: dotnet
         uses: ./.github/actions/code-changed
         with:
           ignore: '.*'
-          keep: '^sdks/dotnet/|^docs-site/src/content/docs/(clients/(csharp\.md|resilient-clients\.mdx)|tutorials/)|^scripts/check_csharp_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+          keep: '^sdks/dotnet/|^docs-site/src/content/docs/(clients/(csharp\.md|resilient-clients\.mdx)|tutorials/)|^scripts/check_csharp_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|server|testing/felix-cluster|testing/felix-conformance)/|^services/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs
@@ -143,7 +143,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust Cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -371,7 +371,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Rust Cache
@@ -395,9 +395,10 @@ jobs:
           # install fails with "API rate limit exceeded" before any code runs.
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # A pull request's workspace tests run in coverage.yml, whose
-      # `Coverage ok` gates the merge; this job runs only what that run
-      # skips (Taskfile.yml, test:residual). Main runs both.
+      # A pull request runs the doctests and every lib and integration test
+      # target here, so a failure shows in minutes instead of after coverage.yml
+      # (about 90 minutes); that run stays the coverage measurement
+      # (Taskfile.yml, test:residual). Main runs the whole workspace.
       - name: Test
         if: github.event_name != 'pull_request'
         env:
@@ -406,18 +407,32 @@ jobs:
         run: task test:workspace
 
       # Narrowed to the affected crates when that is not the whole workspace.
-      - name: Test (what coverage does not run)
+      # felix-cluster has its own jobs.
+      - name: Test (doctests, lib and integration targets)
         if: github.event_name == 'pull_request'
         env:
           FELIX_TEST_TIMEOUT_SCALE: "3"
           PACKAGES: ${{ needs.changes.outputs.test_packages }}
-          LIB_PACKAGES: ${{ needs.changes.outputs.test_lib_packages }}
         run: |
           set -euo pipefail
           if [ -z "$PACKAGES" ]; then task test:residual; exit 0; fi
           # Same two commands as test:residual, on the affected crates.
           cargo test $PACKAGES --doc
-          if [ -n "$LIB_PACKAGES" ]; then cargo test $LIB_PACKAGES --lib; fi
+          cargo test $PACKAGES --lib --tests
+
+      # The io_uring tests skip where there is no ring; here there is one, and
+      # a skip would hide the flusher going untested.
+      - name: Storage flushes through io_uring
+        if: needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, 'felix-storage')
+        env:
+          FELIX_TEST_REQUIRE_IO_URING: "1"
+        run: cargo test -p felix-storage --lib -- uring
+
+      # The suite above runs groups on as many group threads as this runner's
+      # cores give, none under eight; this runs the other way.
+      - name: Raft groups with the other group thread count
+        if: needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, 'felix-replication')
+        run: task test:raft-other-group-threads
 
       # Failed 74 times in 640 under load, and never alone, before cache puts
       # staged on a task of their own.
@@ -425,8 +440,8 @@ jobs:
         if: needs.changes.outputs.stress == 'true'
         run: task test:stress
 
-  # Each simulator seed run twice must give the same run (Taskfile.yml,
-  # sim:determinism). Its own job: the check needs `--cfg tokio_unstable`, which
+  # Each Raft group seed run twice must give the same run, and the pinned
+  # seeds must pass (Taskfile.yml, sim:determinism). Its own job: the check needs `--cfg tokio_unstable`, which
   # changes every crate's build, so it cannot share the test job's target.
   sim:
     name: Simulator determinism
@@ -440,6 +455,7 @@ jobs:
     timeout-minutes: 35
     env:
       CARGO_TERM_COLOR: always
+      # Seeds the replay check runs twice each.
       FELIX_SIM_SEEDS: "20"
     steps:
       - name: Checkout
@@ -450,7 +466,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust Cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -467,12 +483,12 @@ jobs:
       - name: Same seed, same run
         run: task sim:determinism
 
-  # The felix-sim seed batch (tests/seeds.rs, ignored in the workspace tests).
-  # Non-blocking and left out of `ci-ok` until its known liveness stalls are
-  # fixed, so a seed that stalls does not fail the required gates. Built with
-  # `--cfg tokio_unstable`, which clock skew needs. The job's own cache key and
-  # warm slot keep that build apart, so it uses the plain target/ the cache
-  # saves. Half the seeds run with bounded skew.
+  # Batches of Raft group seeds (tests/raft_seeds.rs, ignored in the workspace
+  # tests). Non-blocking and left out of `ci-ok` until its known liveness
+  # stalls are fixed, so a seed that stalls does not fail the required gates.
+  # Built with `--cfg tokio_unstable`, which skewed timers need. The job's own
+  # cache key and warm slot keep that build apart, so it uses the plain
+  # target/ the cache saves. Half the seeds run with skewed timers.
   sim-seeds:
     needs: changes
     if: needs.changes.outputs.sim == 'true' && github.event_name != 'workflow_dispatch'
@@ -491,7 +507,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust Cache
         if: runner.environment == 'github-hosted'
@@ -505,27 +521,8 @@ jobs:
         with:
           slot: ci-sim-seeds-tokio-unstable
 
-      - name: Seeds
-        env:
-          FELIX_SIM_SEED_START: "1"
-          FELIX_SIM_SEEDS: "2"
-        run: cargo test -p felix-sim --test seeds -- --ignored --exact seeds --nocapture
-
-      - name: Seeds with bounded clock skew
-        if: ${{ !cancelled() }}
-        env:
-          FELIX_SIM_SEED_START: "3"
-          FELIX_SIM_SEEDS: "2"
-          FELIX_SIM_CLOCKS: bounded
-        run: cargo test -p felix-sim --test seeds -- --ignored --exact seeds --nocapture
-
       # Groups of the per-shard Raft engine (docs/simulation.md, "Raft groups").
-      # The pinned seeds and the replay check need the flag this job builds
-      # with, so the workspace tests skip them.
-      - name: Raft group pinned seeds and replay
-        if: ${{ !cancelled() }}
-        run: cargo test -p felix-sim --test raft_seeds -- --nocapture
-
+      # The pinned seeds and the plain replay check run in the `sim` job.
       - name: Raft group replay with skewed timers
         if: ${{ !cancelled() }}
         env:
@@ -571,7 +568,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Rust Cache
@@ -654,8 +651,8 @@ jobs:
 
   # Durable stream shards on Raft, across broker processes. The harness runs
   # the prebuilt broker beside the test binary, so this job builds it with the
-  # `raft` feature, which no other job's broker has. Not in `ci-ok`'s needs:
-  # it reports, and does not gate a merge yet.
+  # `raft` feature, which no other job's broker has. Required by `ci-ok`:
+  # Raft is the default engine, so a failure here is a real regression.
   cluster-raft:
     name: Cluster tests (Raft shards)
     needs: changes
@@ -675,23 +672,33 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust Cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build the broker with Raft shards
-        run: cargo build --locked -p felix-broker-service --bin felix-broker --features raft
+        run: cargo build --locked -p felix-broker-service --bin felix-broker --features raft,fault-injection
 
       - name: Test
         env:
           FELIX_TEST_TIMEOUT_SCALE: "3"
           FELIX_TEST_RAFT_SHARDS: "1"
+          FELIX_TEST_CLUSTER_LOG_DIR: ${{ runner.temp }}/cluster-logs
         # The Kafka and MQTT failover tests on Raft live beside their
         # default-engine twins in `failures`.
         run: |
           cargo test --locked -p felix-cluster --test raft_shards
           cargo test --locked -p felix-cluster --test failures -- on_a_raft_shard
+
+      # The failure output quotes only each broker's last lines.
+      - name: Upload the brokers' logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: raft-cluster-logs
+          path: ${{ runner.temp }}/cluster-logs
+          retention-days: 7
 
   # Lint and the repository checks, beside the tests rather than in front of
   # them.
@@ -711,7 +718,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Rust Cache
@@ -731,6 +738,12 @@ jobs:
 
       - name: Lint
         run: task lint
+
+      # Peer-partition injection is for the cluster harness. A broker built
+      # without debug assertions or `fault-injection`, as a release is, must
+      # not read FELIX_PEER_PARTITION_FILE.
+      - name: A release broker carries no fault injection
+        run: task check:no-fault-injection
 
       - name: cargo-deny
         run: task deny
@@ -871,7 +884,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -895,7 +908,7 @@ jobs:
       - name: Build the broker and cluster harness
         id: harness
         run: |
-          cargo build --locked -p felix-broker-service --bin felix-broker
+          cargo build --locked -p felix-broker-service --bin felix-broker --features fault-injection
           cargo build --locked -p felix-cluster --bin felix-cluster
 
       # Same installation the release job uses, so the two cannot drift.
@@ -970,7 +983,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -982,7 +995,7 @@ jobs:
       # The suite starts these.
       - name: Build the broker and cluster harness
         run: |
-          cargo build --locked -p felix-broker-service --bin felix-broker
+          cargo build --locked -p felix-broker-service --bin felix-broker --features fault-injection
           cargo build --locked -p felix-cluster --bin felix-cluster
 
       # No napi CLI: `napi build` is mostly a rename of this cdylib, and the
@@ -1054,7 +1067,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1119,7 +1132,7 @@ jobs:
       - name: Build the broker and cluster harness
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo build --locked -p felix-broker-service --bin felix-broker
+          cargo build --locked -p felix-broker-service --bin felix-broker --features fault-injection
           cargo build --locked -p felix-cluster --bin felix-cluster
 
       - name: Scenarios against the fixture
@@ -1217,7 +1230,6 @@ jobs:
       count: ${{ steps.plan.outputs.count }}
       shards: ${{ steps.plan.outputs.shards }}
       heavy: ${{ steps.plan.outputs.heavy }}
-      walk: ${{ steps.plan.outputs.walk }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -1237,7 +1249,6 @@ jobs:
               echo "count=30"
               echo "shards=$(jq -cn '[range(30)]')"
               echo "heavy=[]"
-              echo "walk=$([ "$EVENT" = push ] && echo true || echo false)"
             } | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -1245,17 +1256,13 @@ jobs:
           plan="$(scripts/check_tla.sh --affected HEAD^1)"
           echo "$plan"
           count="$(sed -n 's/^# shards: //p' <<<"$plan")"
-          walks="$(scripts/check_tla.sh --affected HEAD^1 --simulate)"
-          walk=false
-          if grep -qxE 'FelixShardFencedCrash(Unprobed|CountsUnnamed)' <<<"$walks"; then walk=true; fi
           {
             echo "configs=$(sed '/^#/d' <<<"$plan" | tr '\n' ' ')"
             echo "count=$count"
             echo "shards=$(jq -cn --argjson n "$count" '[range($n)]')"
             echo "heavy=$(TLA_CHANGED_BASE=HEAD^1 scripts/check_tla.sh --plan-heavy)"
-            echo "walk=$walk"
           } >>"$GITHUB_OUTPUT"
-          echo "shards: $count, walk: $walk"
+          echo "shards: $count"
 
   # A pull request checks its affected configurations of ten minutes or less,
   # plus the ones it changes up to 30 minutes (`formal-heavy` takes those
@@ -1364,48 +1371,6 @@ jobs:
       - name: Model-check
         run: scripts/check_tla.sh "${{ matrix.cfg }}"
 
-  # FelixShardFencedCrashUnprobed no longer finishes exhaustively in a hosted
-  # runner's six hours (#1584), so it is walked here instead, with its twin,
-  # at the nightly walks' budget (tla-walk.yml). Sampling, not proof. A pull
-  # request walks it only when the diff affects those configurations.
-  formal-walk:
-    needs: formal-plan
-    if: needs.formal-plan.outputs.walk == 'true'
-    name: TLA+ walk (unprobed crash)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Scratch disk for TLC
-        run: |
-          mkdir -p "$RUNNER_TEMP/tlc"
-          echo "TLC_SCRATCH_DIR=$RUNNER_TEMP/tlc" >> "$GITHUB_ENV"
-
-      - name: Walk
-        env:
-          TLA_SIM_MINUTES: "25"
-          TLA_DEPTH: "300"
-        run: scripts/check_tla.sh --simulate FelixShardFencedCrashUnprobed FelixShardFencedCrashCountsUnnamed
-
-      # TLC's whole output, with the seed and any trace.
-      - name: Upload the traces
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: tla-walk-unprobed-crash
-          path: target/tla/walk/
-          retention-days: 14
-
   # The decoders that parse input from outside the process, on a time budget.
   #
   # Separate from `test` because it needs nightly (libFuzzer links a runtime the
@@ -1488,7 +1453,7 @@ jobs:
   ci-ok:
     name: CI ok
     if: always()
-    needs: [changes, images, compose, test, sim, cluster, checks, docs-evidence, docs-site, chart, python, typescript, dotnet, spec-pairing, formal-plan, formal, formal-heavy, formal-walk, fuzz]
+    needs: [changes, images, compose, test, sim, cluster, cluster-raft, checks, docs-evidence, docs-site, chart, python, typescript, dotnet, spec-pairing, formal-plan, formal, formal-heavy, fuzz]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

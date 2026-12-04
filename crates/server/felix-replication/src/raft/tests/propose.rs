@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::network::Router;
 use super::super::propose::{
-    DRAIN_BYTES, DRAIN_RECORDS, Leading, Lost, Span, Unacknowledged, Waiting, acknowledged, drain,
-    split,
+    DRAIN_BYTES, DRAIN_RECORDS, Heard, Leading, Lost, Span, Unacknowledged, Waiting, acknowledged,
+    drain, respond, split,
 };
 use super::*;
 use crate::engine::{CommitError, Written};
@@ -53,7 +53,11 @@ fn admitted(term: u64, payloads: &[&'static [u8]]) -> Batch {
 
 /// A formed group with one committed record, and an engine on its leader.
 async fn led() -> (Cluster, MemberId, RaftEngine, u64) {
-    let mut cluster = Cluster::new(true);
+    led_with(timers()).await
+}
+
+async fn led_with(timers: RuntimeConfig) -> (Cluster, MemberId, RaftEngine, u64) {
+    let mut cluster = Cluster::with(timers, true);
     cluster.form(0).await;
     let committed = cluster.write(0, b"committed").await;
     cluster.committed_everywhere(0, committed).await;
@@ -85,16 +89,20 @@ fn lost(result: &Result<Written, CommitError>) -> &'static str {
     }
 }
 
-/// Perf item a. On one thread nothing else runs until the test waits, so
-/// the task finds every batch queued and makes one call for all of them.
+/// Perf item a. Batches queued while the publish task is not running are
+/// found together, and the task makes one call for all of them. The group's
+/// thread is held while they are queued.
 #[tokio::test]
 async fn batches_queued_together_go_to_openraft_in_one_call() {
     let (mut cluster, leader, engine, committed) = led().await;
     assert_eq!(status(&cluster, &leader).client_writes, 0);
+    let member = cluster.runtime(&leader.broker).group(&shard(0));
+    let held = hold_group_thread(&member.expect("group")).await;
 
     let queued: Vec<_> = (0..16)
         .map(|_| engine.propose(&shard(0), batch(&[b"one", b"two"], AckAt::Flushed)))
         .collect();
+    drop(held);
     let written = futures::future::join_all(queued).await;
 
     let term = status(&cluster, &leader).term;
@@ -104,6 +112,57 @@ async fn batches_queued_together_go_to_openraft_in_one_call() {
         assert_eq!(written, Ok(Written { end, generation }));
     }
     assert_eq!(status(&cluster, &leader).client_writes, 1);
+    cluster.stop().await;
+}
+
+/// **A drain wakes the publish task once.** openraft answers each batch
+/// where it applies it, so nothing wakes the task to hand answers on. With
+/// the group's thread held while they are queued, the task finds all 16
+/// batches, makes one call, and is not polled again until every batch has
+/// committed and been applied.
+/// Timers this long keep the lease fresh however slow the runner is, so
+/// no heartbeat wait adds a poll.
+#[tokio::test]
+async fn a_drain_wakes_the_publish_task_once() {
+    let long = RuntimeConfig {
+        election_min: Duration::from_secs(30),
+        election_max: Duration::from_secs(60),
+        lease: Duration::from_secs(45),
+        ..timers()
+    };
+    let (mut cluster, leader, engine, committed) = led_with(long).await;
+    let member = cluster.runtime(&leader.broker).group(&shard(0));
+    let member = member.expect("group");
+    let gate = Arc::clone(&member.gate);
+    let held = hold_group_thread(&member).await;
+
+    let queued: Vec<_> = (0..16)
+        .map(|_| engine.propose(&shard(0), batch(&[b"one", b"two"], AckAt::Flushed)))
+        .collect();
+    drop(held);
+    let written = futures::future::join_all(queued).await;
+    let end = committed + 1 + 32;
+    assert!(
+        written
+            .iter()
+            .all(|written| written.as_ref().is_ok_and(|w| w.end <= end))
+    );
+    cluster.committed_everywhere(0, end - 1).await;
+    // Wait until the count holds still for several ticks, so a late wake
+    // is counted and a settled task is not waited on for a fixed time.
+    let mut last = gate.polls.load(Relaxed);
+    let mut still = 0;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = gate.polls.load(Relaxed);
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+        if still >= 5 {
+            break;
+        }
+    }
+    assert_eq!(status(&cluster, &leader).client_writes, 1);
+    assert_eq!(gate.polls.load(Relaxed), 1, "polls of the publish task");
     cluster.stop().await;
 }
 
@@ -555,7 +614,7 @@ async fn a_token_does_not_leave_with_an_append() {
     let wire = Arc::new(Wire::default());
     let transport: Arc<dyn RaftTransport> = wire.clone();
     let lease = super::super::lease::Lease::new(timers().lease);
-    let reports = Arc::new(super::super::written::Reports::new(false));
+    let reports = Arc::new(super::super::written::Reports::new());
     let router = Router::new(
         transport,
         Arc::new(pace().0),
@@ -566,7 +625,9 @@ async fn a_token_does_not_leave_with_an_append() {
             Duration::from_millis(200),
         )),
         Arc::new(super::super::reach::Refusals::new(group(0))),
+        0,
         Arc::new(timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
     );
     let (token, written) = WrittenToken::channel();
     let command = Command {
@@ -578,6 +639,7 @@ async fn a_token_does_not_leave_with_an_append() {
         payload: Bytes::from_static(b"p"),
         producer: None,
         written: Some(token),
+        cond: None,
         headers: None,
         publisher: None,
     };
@@ -680,7 +742,7 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
     let wire = Arc::new(Gigabit::default());
     let transport: Arc<dyn RaftTransport> = wire.clone();
     let lease = super::super::lease::Lease::new(timers().lease);
-    let reports = Arc::new(super::super::written::Reports::new(false));
+    let reports = Arc::new(super::super::written::Reports::new());
     let router = Router::new(
         transport,
         Arc::new(pace().0),
@@ -691,7 +753,9 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
             Duration::from_millis(200),
         )),
         Arc::new(super::super::reach::Refusals::new(group(0))),
+        0,
         Arc::new(timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
     );
     // 240 ms on the link, past a 200 ms heartbeat.
     let command = Command {
@@ -703,6 +767,7 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
         payload: Bytes::from(vec![7u8; 30_000_000]),
         producer: None,
         written: None,
+        cond: None,
         headers: None,
         publisher: None,
     };
@@ -727,22 +792,15 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
     );
 }
 
-/// A group that stops while a call is unanswered ends openraft's stream
-/// with one error. Every batch of the call is told, and the stream is not
-/// read past its end, which would panic the shard's publish task.
-#[tokio::test]
-async fn a_call_cut_short_answers_every_batch_as_stopped() {
-    use futures::StreamExt;
-    use openraft::error::Fatal;
-    // As openraft builds it: one error, then the end, then a panic.
-    let results = futures::stream::unfold(Some(()), |more| async move {
-        more.map(|()| (Err(Fatal::<ShardTypes>::Stopped), None))
-    });
-    let (first, first_told) = oneshot::channel();
-    let (second, second_told) = oneshot::channel();
-    super::super::propose::answer(results.boxed(), vec![(2, first), (3, second)], false).await;
-    for told in [first_told, second_told] {
-        let told = told.await.expect("told");
+/// A group that stops while a call is unanswered drops its responders
+/// unanswered. Every batch of the call is told it stopped.
+#[test]
+fn a_call_cut_short_answers_every_batch_as_stopped() {
+    let (first, mut first_told) = oneshot::channel();
+    let (second, mut second_told) = oneshot::channel();
+    drop(respond(vec![(2, first), (3, second)], false));
+    for told in [first_told.try_recv(), second_told.try_recv()] {
+        let told = told.expect("told");
         assert!(
             matches!(
                 told,
@@ -756,32 +814,77 @@ async fn a_call_cut_short_answers_every_batch_as_stopped() {
     }
 }
 
+/// **A batch of one record is answered by its record's responder alone**,
+/// with no counter shared behind a lock: that is one lock and two
+/// allocations fewer for a lone publish. Its answer is the one a shared
+/// count of one would give, and a batch of several still shares one.
+#[tokio::test]
+async fn a_batch_of_one_record_shares_no_tally() {
+    use openraft::raft::ClientWriteResponse;
+    use openraft::raft::responder::Responder;
+    let (one, one_told) = oneshot::channel();
+    let (two, two_told) = oneshot::channel();
+    let (dropped, dropped_told) = oneshot::channel();
+    let responders = respond(vec![(1, one), (2, two), (1, dropped)], true);
+    let shared: Vec<bool> = responders.iter().map(|r| r.shares_a_tally()).collect();
+    assert_eq!(shared, [false, true, true, false]);
+    let applied = |index| {
+        Ok(ClientWriteResponse::<ShardTypes> {
+            log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
+            data: super::super::types::Applied,
+            membership: None,
+        })
+    };
+    let mut responders = responders.into_iter();
+    for index in 7..10 {
+        let responder = responders.next().expect("a responder");
+        responder.on_complete(applied(index));
+    }
+    drop(responders);
+    let at = |index| LogPoint { term: 3, index };
+    let span = |first, last| Span {
+        first: at(first),
+        last: at(last),
+    };
+    assert_eq!(one_told.await.expect("told"), Ok(span(7, 7)));
+    assert_eq!(two_told.await.expect("told"), Ok(span(8, 9)));
+    let told = dropped_told.await.expect("told");
+    assert!(
+        matches!(
+            told,
+            Err(Unacknowledged {
+                error: CommitError::LeadershipLost { detail, .. },
+                written_end: None,
+            }) if detail == "the shard's group stopped"
+        ),
+        "{told:?}"
+    );
+}
+
 /// A batch with a record written and a record not written is told so, not
 /// that nothing was written, and the batch behind it gets its own answer.
 #[tokio::test]
 async fn a_batch_written_in_part_is_told_so() {
-    use futures::StreamExt;
     use openraft::error::{ClientWriteError, ForwardToLeader};
     use openraft::raft::ClientWriteResponse;
+    use openraft::raft::responder::Responder;
     let applied = |index| {
         let applied = ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
             data: super::super::types::Applied,
             membership: None,
         };
-        Ok(Ok(applied.into()))
+        Ok(applied)
     };
-    let refused = || {
-        Ok(Err(ClientWriteError::ForwardToLeader(
-            ForwardToLeader::empty(),
-        )))
-    };
-    let results = futures::stream::iter([applied(7), refused(), refused(), applied(8)]);
+    let refused = || Err(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+    let results = [applied(7), refused(), refused(), applied(8)];
     let (first, first_told) = oneshot::channel();
     let (second, second_told) = oneshot::channel();
     let (third, third_told) = oneshot::channel();
     let answers = vec![(2, first), (1, second), (1, third)];
-    super::super::propose::answer(results.boxed(), answers, true).await;
+    for (responder, result) in respond(answers, true).into_iter().zip(results) {
+        responder.on_complete(result);
+    }
     let detail = |told: Result<Span, Unacknowledged>| match told {
         Err(Unacknowledged {
             error: CommitError::LeadershipLost { detail, .. },
@@ -819,8 +922,7 @@ pub(super) async fn cut_after_first(
     term: u64,
     payloads: &[&'static [u8]],
 ) -> Result<Span, Unacknowledged> {
-    use super::super::propose::{answer, write};
-    use futures::StreamExt;
+    use super::super::propose::write;
     let command = |payload: &&'static [u8]| Command {
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
@@ -832,14 +934,39 @@ pub(super) async fn cut_after_first(
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let (first, rest) = payloads.split_first().expect("a record");
-    let first = write(raft, vec![command(first)], Some(term)).await;
-    let rest = write(raft, rest.iter().map(command).collect(), Some(term + 1)).await;
-    let results = first.expect("sent").chain(rest.expect("sent"));
     let (to, told) = oneshot::channel();
-    answer(results.boxed(), vec![(payloads.len(), to)], true).await;
+    let mut responders = respond(vec![(payloads.len(), to)], true);
+    let others = responders.split_off(1);
+    let first = write(raft, vec![command(first)], responders, Some(term)).await;
+    first.expect("sent");
+    let rest = rest.iter().map(command).collect();
+    write(raft, rest, others, Some(term + 1))
+        .await
+        .expect("sent");
     told.await.expect("told")
+}
+
+/// Hand `commands` to openraft as the publish task does, each its own
+/// batch, and return where each batch's answer comes.
+pub(super) async fn write_each(
+    raft: &openraft::Raft<ShardTypes, super::super::machine::Machine>,
+    commands: Vec<Command>,
+    term: Option<u64>,
+) -> Vec<oneshot::Receiver<Result<Span, Unacknowledged>>> {
+    let (answers, told): (Vec<_>, Vec<_>) = commands
+        .iter()
+        .map(|_| {
+            let (to, told) = oneshot::channel();
+            ((1, to), told)
+        })
+        .unzip();
+    let responders = respond(answers, term.is_some());
+    let sent = super::super::propose::write(raft, commands, responders, term).await;
+    sent.expect("running");
+    told
 }
 
 /// **A batch cut part way is told how far it was written.** Its first
@@ -876,8 +1003,6 @@ async fn a_batch_cut_part_way_is_told_how_far_it_was_written() {
 /// where it was proposed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
-    use super::super::propose::write;
-    use futures::StreamExt;
     const RECORDS: u64 = 512;
     let (mut cluster, leader, _engine, _committed) = led().await;
     let term = status(&cluster, &leader).term;
@@ -894,6 +1019,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
 
     // The writers run only while the drain is handed over, which is when a
@@ -906,8 +1032,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
             let (raft, stop, sent) = (raft.clone(), Arc::clone(&stop), Arc::clone(&sent));
             tokio::spawn(async move {
                 while !stop.load(Relaxed) {
-                    let written = write(&raft, vec![command(b"other")], Some(term)).await;
-                    drop(written.expect("running"));
+                    drop(write_each(&raft, vec![command(b"other")], Some(term)).await);
                     sent.fetch_add(1, Relaxed);
                     tokio::task::yield_now().await;
                 }
@@ -918,19 +1043,16 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
         tokio::task::yield_now().await;
     }
     let ours = (0..RECORDS).map(|_| command(b"ours")).collect();
-    let results = write(&raft, ours, Some(term)).await.expect("running");
+    let told = write_each(&raft, ours, Some(term)).await;
     stop.store(true, Relaxed);
     for other in others {
         other.await.expect("writer");
     }
-    let indexes: Vec<u64> = results
-        .map(|result| match result {
-            Ok(Ok(applied)) => applied.log_id.index,
-            Ok(Err(err)) => panic!("not applied: {err}"),
-            Err(fatal) => panic!("not applied: {fatal}"),
-        })
-        .collect()
-        .await;
+    let mut indexes = Vec::new();
+    for told in told {
+        let span = told.await.expect("told").expect("applied");
+        indexes.push(span.first.index);
+    }
     assert_eq!(indexes.len() as u64, RECORDS);
     let gap = indexes.windows(2).find(|pair| pair[1] != pair[0] + 1);
     assert_eq!(gap, None, "another writer's record landed inside the drain");
@@ -1072,6 +1194,10 @@ fn at(term: u64, index: u64) -> LogPoint {
 
 /// A batch of three records, expected at indexes 5 to 7 of term 3.
 fn waiting(ack: AckAt) -> Signals {
+    waiting_on(ack, Heard::Written)
+}
+
+fn waiting_on(ack: AckAt, heard: Heard) -> Signals {
     let token = || {
         let (resolve, written) = oneshot::channel::<LogPoint>();
         let written: Token = Box::pin(async move { written.await.ok() });
@@ -1086,6 +1212,7 @@ fn waiting(ack: AckAt) -> Signals {
     let stop = CancellationToken::new();
     let waiting = Waiting {
         ack,
+        heard,
         records: 3,
         first: Some(first_at),
         last: last_at,
@@ -1176,6 +1303,37 @@ async fn a_committed_batch_is_acknowledged_whatever_its_log_says() {
         let _ = signals.answer.take().expect("once").send(Ok(applied));
         assert_eq!(signals.now(), Some(Ok(LANDED)), "{ack:?}");
     }
+}
+
+/// A publisher that waits for the commit anyway is woken by openraft's
+/// answer, not by the write before it.
+#[tokio::test]
+async fn a_publisher_heard_at_the_apply_is_not_woken_by_the_write() {
+    let mut signals = waiting_on(AckAt::Written, Heard::Applied);
+    signals.written(at(TERM, 5), at(TERM, 7));
+    assert_eq!(signals.now(), None);
+    let applied = Span {
+        first: at(TERM, 5),
+        last: at(TERM, 7),
+    };
+    let _ = signals.answer.take().expect("once").send(Ok(applied));
+    assert_eq!(signals.now(), Some(Ok(LANDED)));
+}
+
+/// Without an answer, a member that stops leading says what the write
+/// says, as a publisher woken by the write is told: written, so the
+/// commit wait goes on, or not known to be written.
+#[tokio::test]
+async fn a_publisher_heard_at_the_apply_falls_back_to_the_write() {
+    let mut written = waiting_on(AckAt::Written, Heard::Applied);
+    written.written(at(TERM, 5), at(TERM, 7));
+    written.leading.send_replace((false, TERM));
+    assert_eq!(written.now(), Some(Ok(LANDED)));
+
+    let mut unwritten = waiting_on(AckAt::Written, Heard::Applied);
+    unwritten.leading.send_replace((false, TERM));
+    let told = unwritten.reached().expect("answered").expect_err("not led");
+    assert_eq!(told.written_end, None);
 }
 
 /// openraft's refusal ends the wait while the token is still out, and
@@ -1316,4 +1474,41 @@ async fn a_batch_cut_in_the_middle_is_told_how_far_it_was_written() {
     let answer = signals.answer.take().expect("once");
     let _ = answer.send(Err(in_part(6)));
     assert_eq!(signals.reached(), Some(Err(in_part(6))));
+}
+
+/// Only a refusal openraft made before appending, with nothing of the batch
+/// known written, is told as not appended. A shape refusal stays what it
+/// was, and so does a refusal once part of the batch is known written.
+#[test]
+fn only_an_unappended_refusal_is_told_as_not_appended() {
+    use super::super::propose::{Unacknowledged, lost};
+
+    let told = |detail: &'static str, written_end: Option<u64>| {
+        Unacknowledged {
+            error: lost(detail),
+            written_end,
+        }
+        .told()
+    };
+    let lease = "no majority has answered this leader lately, so nothing was written";
+    let term =
+        "this broker does not lead the term the batch was admitted at, so nothing was written";
+    for detail in [lease, term] {
+        assert_eq!(
+            told(detail, None),
+            CommitError::NotAppended {
+                what: "write",
+                detail
+            }
+        );
+        assert_eq!(told(detail, Some(4)), lost(detail));
+    }
+    for detail in [
+        "the records are not the rest of the producer's batch, so nothing was written",
+        "a conditional publish or a trim cannot carry a producer, and a trim or a commit is one record, so nothing was written",
+        "the batch was written at a later term than it was admitted at",
+        "this broker does not lead the shard",
+    ] {
+        assert_eq!(told(detail, None), lost(detail));
+    }
 }

@@ -199,6 +199,95 @@ fn api_tls_is_both_paths_or_neither() {
     assert_eq!(tls.key_path, "/etc/felix/api/tls.key");
 }
 
+/// **A key without its certificate names the certificate as missing.**
+#[serial]
+#[test]
+fn api_tls_key_without_a_cert_names_the_cert() {
+    let _env = clear_felix_env();
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_KEY", "/etc/felix/api/tls.key");
+    }
+    let err = ControlPlaneConfig::from_env().expect_err("key without cert");
+    assert!(
+        err.to_string()
+            .contains("FELIX_CONTROLPLANE_TLS_CERT is not set"),
+        "{err}"
+    );
+}
+
+/// **Client certificates need a TLS listener and a token binding needs client
+/// certificates**: each half-configuration is refused rather than read as a
+/// control that checks nothing.
+#[serial]
+#[test]
+fn api_client_certs_need_tls_and_binding_needs_client_certs() {
+    let _env = clear_felix_env();
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_CLIENT_CA", "/etc/felix/api/ca.crt");
+    }
+    let err = ControlPlaneConfig::from_env().expect_err("ca without tls");
+    assert!(
+        err.to_string()
+            .contains("client certificates can only be verified"),
+        "{err}"
+    );
+
+    let _env = clear_felix_env();
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_CLIENT_CERT_BIND_SUBJECT", "true");
+    }
+    let err = ControlPlaneConfig::from_env().expect_err("bind without anything");
+    assert!(
+        err.to_string()
+            .contains("clients present no certificate to bind"),
+        "{err}"
+    );
+
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_CERT", "/etc/felix/api/tls.crt");
+        env::set_var("FELIX_CONTROLPLANE_TLS_KEY", "/etc/felix/api/tls.key");
+    }
+    let err = ControlPlaneConfig::from_env().expect_err("bind without a ca");
+    assert!(
+        err.to_string()
+            .contains("without FELIX_CONTROLPLANE_TLS_CLIENT_CA"),
+        "{err}"
+    );
+
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_CLIENT_CA", "/etc/felix/api/ca.crt");
+    }
+    let tls = ControlPlaneConfig::from_env()
+        .expect("complete")
+        .api_tls
+        .expect("api tls");
+    assert_eq!(tls.client_ca_path.as_deref(), Some("/etc/felix/api/ca.crt"));
+    assert!(tls.bind_subject);
+}
+
+/// **The binding switch takes booleans and refuses anything else.**
+#[serial]
+#[test]
+fn api_bind_subject_refuses_a_value_that_is_not_a_boolean() {
+    let _env = clear_felix_env();
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_CLIENT_CERT_BIND_SUBJECT", "strict");
+    }
+    let err = ControlPlaneConfig::from_env().expect_err("not a boolean");
+    assert!(err.to_string().contains("\"strict\""), "{err}");
+
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_TLS_CLIENT_CERT_BIND_SUBJECT", "no");
+    }
+    assert!(
+        ControlPlaneConfig::from_env()
+            .expect("off")
+            .api_tls
+            .is_none(),
+        "binding off with nothing else set is plain HTTP"
+    );
+}
+
 #[serial]
 #[test]
 fn api_ui_is_off_unless_asked_for_and_rejects_unknown_values() {
@@ -265,17 +354,28 @@ fn api_ui_path_must_not_shadow_the_api() {
 
 #[serial]
 #[test]
-fn the_shard_engine_defaults_to_hybrid_and_refuses_unknown_values() {
+fn the_shard_engine_is_raft_and_the_hybrid_is_refused() {
     let _env = clear_felix_env();
     let config = ControlPlaneConfig::from_env().expect("from_env");
-    assert_eq!(config.shard_engine, ShardEngine::Hybrid);
-
-    unsafe {
-        env::set_var("FELIX_SHARD_ENGINE", "raft");
-    }
-    let config = ControlPlaneConfig::from_env().expect("raft");
     assert_eq!(config.shard_engine, ShardEngine::Raft);
     assert_eq!(config.shard_engine.as_str(), "raft");
+
+    unsafe {
+        env::set_var("FELIX_SHARD_ENGINE", " Raft ");
+    }
+    let config = ControlPlaneConfig::from_env().expect("raft is accepted");
+    assert_eq!(config.shard_engine, ShardEngine::Raft);
+
+    // The hybrid is gone: asked for, the control plane does not start.
+    unsafe {
+        env::set_var("FELIX_SHARD_ENGINE", "hybrid");
+    }
+    let err = ControlPlaneConfig::from_env().expect_err("hybrid");
+    assert!(
+        err.to_string()
+            .contains("FELIX_SHARD_ENGINE=hybrid is refused"),
+        "{err}"
+    );
 
     unsafe {
         env::set_var("FELIX_SHARD_ENGINE", "paxos");
@@ -500,36 +600,12 @@ fn shard_move_pacing_comes_from_the_environment() {
     assert_eq!(defaults, crate::cluster::placement::MovePolicy::default());
 
     unsafe {
-        env::set_var("FELIX_SHARD_MOVES_MAX_CONCURRENT", "0");
-        env::set_var("FELIX_SHARD_MOVES_MAX_PER_NODE", "2");
-        env::set_var("FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS", "0");
-        env::set_var("FELIX_SHARD_MOVE_TIMEOUT_MS", "0");
-        env::set_var("FELIX_SHARD_RESTORE_STALL_MS", "0");
-        env::set_var("FELIX_SHARD_STUCK_LEADER_MS", "0");
-        env::set_var("FELIX_SHARD_PENDING_SET_TIMEOUT_MS", "0");
-        env::set_var("FELIX_SHARD_ELECTION_HOLD_MS", "0");
         env::set_var("FELIX_PLACEMENT_SETTLE_MS", "0");
     }
     let config = ControlPlaneConfig::from_env()
         .expect("from_env")
         .shard_moves;
     assert_eq!(config.settle_millis, None);
-    assert_eq!(config.max_concurrent, 0);
-    assert_eq!(config.max_per_node, Some(2));
-    assert_eq!(config.fence_max_lag_records, 0);
-    assert_eq!(config.timeout_millis, None);
-    assert_eq!(config.restore_stall_millis, None);
-    assert_eq!(config.stuck_leader_millis, None);
-    assert_eq!(config.pending_set_timeout_millis, None);
-    assert_eq!(config.election_hold_millis, None);
-
-    unsafe {
-        env::set_var("FELIX_SHARD_MOVES_MAX_PER_NODE", "0");
-    }
-    let config = ControlPlaneConfig::from_env()
-        .expect("from_env")
-        .shard_moves;
-    assert_eq!(config.max_per_node, None);
 
     unsafe {
         env::set_var("FELIX_PLACEMENT_SETTLE_MS", "2500");
@@ -769,11 +845,9 @@ change_retention_max_rows: 100000
 shutdown_drain_timeout_ms: 12000
 max_concurrent_shard_moves: 3
 max_shard_moves_per_node: 2
-shard_move_fence_max_lag_records: 500
 shard_move_timeout_ms: 60000
 shard_restore_after_ms: 90000
 shard_restore_stall_ms: 45000
-shard_stuck_leader_ms: 90000
 oidc_allowed_algorithms: ["ES256", "RS256"]
 node_liveness:
   heartbeat_interval_ms: 1100
@@ -812,13 +886,7 @@ bootstrap:
         assert_eq!(
             config.shard_moves,
             crate::cluster::placement::MovePolicy {
-                max_concurrent: 3,
-                max_per_node: Some(2),
-                fence_max_lag_records: 500,
-                timeout_millis: Some(60_000),
                 restore_after_millis: Some(90_000),
-                restore_stall_millis: Some(45_000),
-                stuck_leader_millis: Some(90_000),
                 paused: false,
                 ..Default::default()
             }
@@ -1036,5 +1104,19 @@ fn a_quoted_empty_cert_path_still_parses() {
             "tls:\n  cert_path: ''\n  key_path: k\n"
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn operator_token_digests_must_be_sha256_hex() {
+    use super::bootstrap::parse_operator_token_digests;
+    let digest = "ab".repeat(32);
+    let parsed = parse_operator_token_digests(&format!("{digest}, {digest}")).expect("two");
+    assert_eq!(parsed, vec![[0xab; 32], [0xab; 32]]);
+    assert!(parse_operator_token_digests("").expect("empty").is_empty());
+    assert!(parse_operator_token_digests("abcd").is_err(), "too short");
+    assert!(
+        parse_operator_token_digests(&"zz".repeat(32)).is_err(),
+        "not hex"
     );
 }

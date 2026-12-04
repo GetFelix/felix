@@ -13,6 +13,13 @@
 //! nobody was answered for it, and the open cuts it. One followed by a frame
 //! that decodes is damage, and the open fails. When the file is well past
 //! the size of the live marks it is rewritten whole through a temporary.
+//!
+//! The file is grown with zeros ahead of its frames, [`PADDING`] at a time,
+//! and frames are written over the zeros. A write that does not change the
+//! file's size or extents needs no journal commit, so most mark syncs are a
+//! data flush only and do not queue the segment flushes behind a commit.
+//! Zeros never decode as a frame, so the open reads them as the end, as it
+//! reads a torn write.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,7 +35,7 @@ use crate::raft_log::{LogPoint, LogPositions, state_file};
 use crate::run_state::witness;
 use crate::{StorageId, metrics_names};
 
-pub(crate) const FILE_NAME: &str = crate::run_state::copy_trust::RAFT_MARKS;
+pub(crate) const FILE_NAME: &str = crate::run_state::rotation::RAFT_MARKS;
 /// `"FLMK"`.
 const MAGIC: u32 = 0x464C_4D4B;
 const VERSION: u16 = 1;
@@ -46,6 +53,8 @@ const FLAG_COMMITTED: u8 = 2;
 const FLAG_LOG: u8 = 4;
 /// No rewrite below this size, so a small root never rewrites.
 const COMPACT_FLOOR: u64 = 1 << 20;
+/// How far ahead of its frames the file is grown with zeros.
+const PADDING: u64 = 64 << 10;
 /// How many batch intervals old the batched log marks may get before the
 /// batched shards' appends wait for them. A healthy mark write takes
 /// milliseconds; this rides out a slow disk's stalls of a few seconds while
@@ -69,9 +78,16 @@ struct Inner {
     sequence: AtomicU64,
     queue: parking_lot::Mutex<Queue>,
     writer: tokio::sync::Mutex<Writer>,
+    /// See [`MarkLog::run_on`].
+    runtime: parking_lot::Mutex<Option<tokio::runtime::Handle>>,
     /// Shards whose log mark is written in batches. Locked before `queue`.
     batched: parking_lot::Mutex<HashMap<Arc<str>, Source>>,
     batcher: AtomicBool,
+    /// The batch interval, once a batcher started, so a reopen restarts it.
+    batch_interval: parking_lot::Mutex<Option<Duration>>,
+    /// Counts reopens, under `failed`'s lock, so a batch that failed before
+    /// one does not stop the reopened log.
+    reopens: AtomicU64,
     /// Set once a write fails, for callers that cannot wait on the writer.
     failed: parking_lot::Mutex<Option<Arc<str>>>,
     /// True while the batched marks are too old to take another append.
@@ -79,6 +95,11 @@ struct Inner {
     compact_floor: AtomicU64,
     /// The root's vouched-unsynced marker was synced in this process.
     vouched: AtomicBool,
+    /// Held across the marker's write, so callers that arrive while it is
+    /// in flight wait for that one instead of each syncing their own.
+    vouching: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    vouch_writes: AtomicU64,
     #[cfg(any(test, feature = "fault-injection"))]
     fail_vouch: AtomicBool,
     /// Write-held by a test to stall the marker's sync.
@@ -88,6 +109,9 @@ struct Inner {
     stall: tokio::sync::RwLock<()>,
     #[cfg(test)]
     fail_next: AtomicBool,
+    /// Every write and reopen fails while set, as on a bad disk.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fail_writes: AtomicBool,
 }
 
 #[derive(Default)]
@@ -115,7 +139,10 @@ enum Update {
 
 struct Writer {
     file: Option<crate::fs::File>,
+    /// Where the frames end.
     len: u64,
+    /// The file's size: `len` and the zeros after it.
+    size: u64,
     compact_at: u64,
     /// How many writes have been taken from the queue.
     taken: u64,
@@ -123,9 +150,21 @@ struct Writer {
     /// failed.
     failed: Option<Arc<str>>,
     failed_from: Option<u64>,
+    /// The tickets each earlier failure answered with an error, closed by
+    /// the [`MarkLog::reopen`] that ended it.
+    failed_before: Vec<std::ops::Range<u64>>,
 }
 
 impl Writer {
+    /// Whether taken ticket `ticket` was answered with an error.
+    fn failed(&self, ticket: u64) -> bool {
+        self.failed_from.is_some_and(|from| ticket >= from)
+            || self
+                .failed_before
+                .iter()
+                .any(|range| range.contains(&ticket))
+    }
+
     fn failure(&self) -> io::Error {
         io::Error::other(
             self.failed
@@ -156,20 +195,24 @@ impl MarkLog {
             Some(bytes) => bytes,
             None => {
                 let header = encode_header(0);
-                state_file::store(root, FILE_NAME, &[&header])?;
+                under_id(root, storage_id, || {
+                    state_file::store_at(crate::io::IoSite::Mark, root, FILE_NAME, &[&header])
+                })?;
                 header.to_vec()
             }
         };
         let read = read(&bytes).map_err(|why| damaged(&path, &why))?;
-        let file = crate::fs::OpenOptions::new().append(true).open(&path)?;
-        if read.valid < bytes.len() {
+        let file = crate::fs::OpenOptions::new().write(true).open(&path)?;
+        let mut size = bytes.len() as u64;
+        if bytes[read.valid..].iter().any(|&byte| byte != 0) {
             tracing::warn!(
                 path = %path.display(),
                 cut = bytes.len() - read.valid,
                 "cut a torn write from the end of the mark log"
             );
             file.set_len(read.valid as u64)?;
-            crate::io::sync_all(&file)?;
+            crate::io::sync_all_at(crate::io::IoSite::Mark, &file)?;
+            size = read.valid as u64;
         }
         let len = read.valid as u64;
         Ok(Self {
@@ -183,17 +226,25 @@ impl MarkLog {
                 writer: tokio::sync::Mutex::new(Writer {
                     file: Some(file),
                     len,
+                    size,
                     compact_at: COMPACT_FLOOR.max(len.saturating_mul(4)),
                     taken: 0,
                     failed: None,
                     failed_from: None,
+                    failed_before: Vec::new(),
                 }),
+                runtime: parking_lot::Mutex::default(),
                 batched: parking_lot::Mutex::default(),
                 batcher: AtomicBool::new(false),
+                batch_interval: parking_lot::Mutex::default(),
+                reopens: AtomicU64::new(0),
                 failed: parking_lot::Mutex::default(),
                 held: watch::channel(false).0,
                 compact_floor: AtomicU64::new(COMPACT_FLOOR),
                 vouched: AtomicBool::new(false),
+                vouching: Arc::default(),
+                #[cfg(test)]
+                vouch_writes: AtomicU64::new(0),
                 #[cfg(any(test, feature = "fault-injection"))]
                 fail_vouch: AtomicBool::new(false),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -202,6 +253,8 @@ impl MarkLog {
                 stall: tokio::sync::RwLock::default(),
                 #[cfg(test)]
                 fail_next: AtomicBool::new(false),
+                #[cfg(any(test, feature = "fault-injection"))]
+                fail_writes: AtomicBool::new(false),
             }),
         })
     }
@@ -234,14 +287,57 @@ impl MarkLog {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         let _stalled = self.inner.stall_vouch.read().await;
+        // Every publish calls this until the first sync lands, and each
+        // sync is two full flushes that stall the device for everyone. The
+        // guard goes with the write, so a caller that gives up (the commit
+        // usually wins its race) does not let the next one start another.
+        // On the log's runtime, so a lock handed to a waiter is not held
+        // until that waiter's busy thread polls it.
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            crate::run_state::record_vouched_unsynced(&inner.root).map_err(io::Error::other)?;
-            inner.vouched.store(true, Ordering::Release);
-            Ok(())
+        self.spawn(async move {
+            let vouching = Arc::clone(&inner.vouching).lock_owned().await;
+            if inner.vouched.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            felix_common::blocking::spawn(move || {
+                let _vouching = vouching;
+                #[cfg(test)]
+                inner.vouch_writes.fetch_add(1, Ordering::Relaxed);
+                crate::run_state::record_vouched_unsynced(&inner.root).map_err(io::Error::other)?;
+                inner.vouched.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(io::Error::other)?
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Run this log's shared work on `runtime` from now on: each write
+    /// that answers every queued caller, the batcher and the vouch.
+    ///
+    /// Every member on the root waits on that work, so it must not run on
+    /// the thread of whichever member happened to ask for it. A Raft
+    /// broker passes its own runtime, so a member on a busy group thread
+    /// (stream groups opening in bulk) cannot hold the writer while its
+    /// thread is elsewhere and make a cache group's vote or log mark wait
+    /// for that thread (#3503). Without it the work runs on the caller's
+    /// runtime.
+    pub fn run_on(&self, runtime: tokio::runtime::Handle) {
+        *self.inner.runtime.lock() = Some(runtime);
+    }
+
+    fn spawn<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let runtime = self.inner.runtime.lock().clone();
+        match runtime {
+            Some(runtime) => runtime.spawn(work),
+            None => tokio::spawn(work),
+        }
     }
 
     /// Fail every later [`Self::vouch_unsynced`] that has to write, as a
@@ -262,6 +358,11 @@ impl MarkLog {
 
     pub(crate) fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vouch_writes(&self) -> u64 {
+        self.inner.vouch_writes.load(Ordering::Relaxed)
     }
 
     pub(crate) fn witness_dir(&self) -> Option<&Path> {
@@ -286,6 +387,95 @@ impl MarkLog {
             .lock()
             .as_deref()
             .map(|why| io::Error::other(why.to_string()))
+    }
+
+    /// Start the log again after a failed write, once the disk takes
+    /// writes: the file is rewritten whole, through a temporary, from the
+    /// marks as last synced, and later writes go to it. False if the log
+    /// had not failed.
+    ///
+    /// Nothing is read back from the failed file, and its failed write is
+    /// not tried again: after a failed fsync its pages may say anything. The
+    /// rewrite is a new file, synced before it replaces the old one. Every
+    /// write queued before this fails, as the failure answered it, so a
+    /// caller told of a failure is never later told its mark is synced.
+    /// Fails, and the log stays stopped, if the rewrite does.
+    pub async fn reopen(&self) -> io::Result<bool> {
+        let inner = &self.inner;
+        let mut writer = inner.writer.lock().await;
+        if writer.failed.is_none() && inner.failed.lock().is_none() {
+            return Ok(false);
+        }
+        #[cfg(any(test, feature = "fault-injection"))]
+        if inner.fail_writes.load(Ordering::Relaxed) {
+            return Err(io::Error::other("an injected write failure"));
+        }
+        let bytes = {
+            let live = inner.live.read();
+            let sequence = self.sequence();
+            let records: Vec<(&Arc<str>, &ShardMarks)> = live.iter().collect();
+            let mut bytes = encode_header(sequence).to_vec();
+            if !records.is_empty() {
+                bytes.extend(encode_frame(sequence, &records)?);
+            }
+            bytes
+        };
+        let root = inner.root.clone();
+        let len = bytes.len() as u64;
+        let id = self.storage_id();
+        let file = felix_common::blocking::spawn(move || {
+            under_id(&root, id, || {
+                state_file::store_through_faults(&root, FILE_NAME, &bytes)
+            })?;
+            crate::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(FILE_NAME))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        {
+            let mut queue = inner.queue.lock();
+            let dropped = queue.next;
+            queue.next += 1;
+            queue.named.clear();
+            queue.updates.clear();
+            let from = writer.failed_from.take().unwrap_or(dropped).min(dropped);
+            writer.failed_before.push(from..dropped + 1);
+            writer.taken = dropped + 1;
+        }
+        writer.file = Some(file);
+        writer.len = len;
+        writer.size = len;
+        writer.compact_at = inner
+            .compact_floor
+            .load(Ordering::Relaxed)
+            .max(len.saturating_mul(4));
+        let why = writer.failed.take();
+        {
+            let mut failed = inner.failed.lock();
+            *failed = None;
+            inner.reopens.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(writer);
+        tracing::warn!(
+            path = %inner.root.join(FILE_NAME).display(),
+            failed = why.as_deref().unwrap_or("the batched marks were not written"),
+            "reopened the mark log from its last synced marks"
+        );
+        self.hold_appends(false);
+        let interval = *inner.batch_interval.lock();
+        if let Some(interval) = interval {
+            self.start_batcher(interval);
+        }
+        Ok(true)
+    }
+
+    /// Fail every write and reopen while `failing`, as a disk that refuses
+    /// writes would. For tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn fail_writes(&self, failing: bool) {
+        self.inner.fail_writes.store(failing, Ordering::Relaxed);
     }
 
     /// Wait while the batched log marks are [`STALL_INTERVALS`] intervals
@@ -387,12 +577,13 @@ impl MarkLog {
     /// is written. The check runs once an interval, so a log runs at most
     /// about `STALL_INTERVALS + 1` intervals ahead of its mark.
     pub(crate) fn start_batcher(&self, interval: Duration) {
+        *self.inner.batch_interval.lock() = Some(interval);
         if self.inner.batcher.swap(true, Ordering::AcqRel) {
             return;
         }
         let weak: Weak<Inner> = Arc::downgrade(&self.inner);
         let limit = interval.saturating_mul(STALL_INTERVALS);
-        tokio::spawn(async move {
+        drop(self.spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The start of the last batch written: every position flushed
@@ -404,6 +595,7 @@ impl MarkLog {
                     return;
                 };
                 let log = MarkLog { inner };
+                let reopens = log.inner.reopens.load(Ordering::Acquire);
                 let started = tokio::time::Instant::now();
                 let batch = log.mark_batched();
                 tokio::pin!(batch);
@@ -443,14 +635,17 @@ impl MarkLog {
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "the batched log marks were not written");
-                        log.poison(&err);
+                        if !log.poison(&err, reopens) {
+                            // Failed before a reopen: the reopened log goes on.
+                            continue;
+                        }
                         // Held appends wake to the failure.
                         log.hold_appends(false);
                         return;
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Make the next write rewrite the file once it is this long. Tests use
@@ -597,7 +792,7 @@ impl MarkLog {
     /// file.
     async fn wait(&self, ticket: u64) -> io::Result<()> {
         let log = self.clone();
-        tokio::spawn(async move { log.take_and_write(ticket).await })
+        self.spawn(async move { log.take_and_write(ticket).await })
             .await
             .map_err(io::Error::other)?
     }
@@ -607,9 +802,10 @@ impl MarkLog {
         let mut writer = inner.writer.lock().await;
         if ticket < writer.taken {
             // Another caller wrote it.
-            return match writer.failed_from {
-                Some(failed) if ticket >= failed => Err(writer.failure()),
-                _ => Ok(()),
+            return if writer.failed(ticket) {
+                Err(writer.failure())
+            } else {
+                Ok(())
             };
         }
         if writer.failed.is_none() {
@@ -689,9 +885,39 @@ impl MarkLog {
         let witness_dir = inner.witness.clone();
         let id = self.storage_id();
         let frame_len = frame.len() as u64;
+        let at = writer.len;
+        let mut frame = frame;
+        if at + frame_len > writer.size {
+            // Grown in the same write and sync as the frame, so the size
+            // and extents the later in-place writes rely on are durable
+            // before any of them is answered.
+            let size = (at + frame_len + PADDING).next_multiple_of(PADDING);
+            frame.resize((size - at) as usize, 0);
+        }
+        let written_len = frame.len() as u64;
+        #[cfg(any(test, feature = "fault-injection"))]
+        let refused = inner.fail_writes.load(Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        let refused = false;
         let written = felix_common::blocking::spawn(move || {
-            let result =
-                crate::io::write_all(&file, &frame).and_then(|()| crate::io::sync_data(&file));
+            let result = if refused {
+                // Half the frame lands, as on a disk that fills mid-write.
+                io::Seek::seek(&mut &file, io::SeekFrom::Start(at))
+                    .and_then(|_| {
+                        io::Write::write_all(&mut &file, &frame[..frame_len as usize / 2])
+                    })
+                    .and_then(|()| Err(io::Error::other("an injected write failure")))
+            } else {
+                // Not held across the write: an append after the removal
+                // goes to the unlinked file and puts nothing back.
+                let step = || crate::disk_log::crash_point::reached(&root);
+                still_under(&root, id)
+                    .and_then(|()| step())
+                    .and_then(|()| io::Seek::seek(&mut &file, io::SeekFrom::Start(at)))
+                    .and_then(|_| crate::io::write_all_at(crate::io::IoSite::Mark, &file, &frame))
+                    .and_then(|()| step())
+                    .and_then(|()| crate::io::sync_data_at(crate::io::IoSite::Mark, &file))
+            };
             if result.is_ok() {
                 // After the sync and before any writer returns.
                 witness::record_sequence(&root, witness_dir.as_deref(), id, sequence);
@@ -709,6 +935,7 @@ impl MarkLog {
             return Err(self.fail(writer, err));
         }
         writer.len += frame_len;
+        writer.size = writer.size.max(at + written_len);
         inner.live.write().extend(changed);
         inner.sequence.store(sequence, Ordering::Release);
         if writer.len >= writer.compact_at {
@@ -735,10 +962,13 @@ impl MarkLog {
         // The old handle names a file the rename unlinks, so it is dropped
         // either way and a failure stops the log.
         writer.file = None;
+        let id = self.storage_id();
         let reopened = felix_common::blocking::spawn(move || {
-            state_file::store(&root, FILE_NAME, &[&bytes])?;
+            under_id(&root, id, || {
+                state_file::store_at(crate::io::IoSite::Mark, &root, FILE_NAME, &[&bytes])
+            })?;
             crate::fs::OpenOptions::new()
-                .append(true)
+                .write(true)
                 .open(root.join(FILE_NAME))
         })
         .await
@@ -748,6 +978,7 @@ impl MarkLog {
             Ok(file) => {
                 writer.file = Some(file);
                 writer.len = len;
+                writer.size = len;
                 writer.compact_at = inner
                     .compact_floor
                     .load(Ordering::Relaxed)
@@ -774,13 +1005,21 @@ impl MarkLog {
     }
 
     /// Fail the batched shards' appends with `err` at once, and every write
-    /// that takes the writer from now on.
-    fn poison(&self, err: &io::Error) {
+    /// that takes the writer from now on, and end the batcher, unless the
+    /// log was reopened since `reopens`. True if it stopped the log.
+    fn poison(&self, err: &io::Error, reopens: u64) -> bool {
         let message: Arc<str> = Arc::from(format!(
             "{}: the mark log stopped: {err}",
             self.inner.root.join(FILE_NAME).display()
         ));
-        self.inner.failed.lock().get_or_insert(message);
+        let mut failed = self.inner.failed.lock();
+        if self.inner.reopens.load(Ordering::Acquire) != reopens {
+            return false;
+        }
+        failed.get_or_insert(message);
+        // Under the lock, so a reopen after this starts another batcher.
+        self.inner.batcher.store(false, Ordering::Release);
+        true
     }
 }
 
@@ -843,6 +1082,28 @@ impl CopyMarks {
         self.submit(Update::Log(point)).await
     }
 
+    /// [`Self::log`], queued only while `copy` is open and refused with
+    /// `Closed` once it is not. A close waits for the queueing, so a reopen
+    /// of the copy, and any cut it makes, queues behind it: a set that
+    /// came after the cut could leave the mark above the log.
+    pub(crate) async fn log_while_open(
+        &self,
+        copy: &impl crate::raft_log::RaftStore,
+        point: Option<LogPoint>,
+    ) -> crate::Result<()> {
+        let queued = copy.write_while_open(|| {
+            self.log.enqueue(vec![Queued {
+                shard: Arc::clone(&self.shard),
+                copy: self.copy,
+                update: Update::Log(point),
+            }])
+        })?;
+        match queued {
+            Some(ticket) => self.log.wait(ticket).await.map_err(crate::StorageError::Io),
+            None => Ok(()),
+        }
+    }
+
     /// Raise the log mark to `point` if it is below it. `point` must be on
     /// disk. Synced before this returns.
     pub(crate) async fn raise_log(&self, point: Option<LogPoint>) -> io::Result<()> {
@@ -863,6 +1124,19 @@ impl CopyMarks {
     /// log.
     pub(crate) async fn lower_log(&self, point: Option<LogPoint>) -> io::Result<()> {
         self.submit(Update::LowerLog(point)).await
+    }
+
+    /// Stop the batch marking this copy's log. For a start, which replaces
+    /// a log no member has open. A batch that read the position before this
+    /// queued its mark already, so a later lowering lands after it.
+    pub(crate) fn forget_batched(&self) {
+        let mut sources = self.log.inner.batched.lock();
+        if sources
+            .get(&self.shard)
+            .is_some_and(|source| source.copy == self.copy)
+        {
+            sources.remove(&self.shard);
+        }
     }
 
     /// Have the batch write this shard's flushed position from `positions`
@@ -933,6 +1207,42 @@ fn is_noop(live: &HashMap<Arc<str>, ShardMarks>, queued: &Queued) -> bool {
     let current = live.get(&queued.shard);
     !matches!(queued.update, Update::Fresh)
         && apply(current, queued.copy, &queued.update).as_ref() == current
+}
+
+/// Run `write`, a write of the mark log under `root`, unless the root's
+/// storage id is no longer `id`. A rotation removes the mark log and may
+/// find one still open, as when the restore check of a start from the
+/// control-plane view answers after its members opened. A write after it
+/// would put marks back under an id that no copy outside the root names, and
+/// the restore gate would hold the root at the next reboot. Refused, the
+/// log stops, and so does every vote and append that waits on a mark.
+///
+/// Under the lock the rotation holds from the removal to the new id, so a
+/// write that replaces the file lands wholly before the removal or is
+/// refused.
+fn under_id(root: &Path, id: StorageId, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let _rotation = crate::run_state::ID_RECORDS.lock();
+    check_id(root, id)?;
+    write()
+}
+
+/// Fails once the root's storage id is no longer `id` ([`under_id`]).
+fn still_under(root: &Path, id: StorageId) -> io::Result<()> {
+    let _rotation = crate::run_state::ID_RECORDS.lock();
+    check_id(root, id)
+}
+
+fn check_id(root: &Path, id: StorageId) -> io::Result<()> {
+    // Only an id that reads as another one refuses: a root with none yet
+    // has not been rotated.
+    match crate::storage_identity::load(root) {
+        Ok(Some(found)) if found != id => Err(io::Error::other(format!(
+            "{}: the data root was given the storage id {found} while its mark log was open \
+             under {id}",
+            root.display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn encode_header(sequence: u64) -> [u8; HEADER_LEN] {
@@ -1095,6 +1405,59 @@ impl<'a> Cursor<'a> {
 
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
+/// The root sequence of the mark log under `root` that a rotation from `id`
+/// would set aside: the live log, or the one already set aside under `id`
+/// when a crash stopped that rotation part way. `None` without either, or
+/// for one that does not read, which is no evidence.
+pub(crate) fn sequence_before(root: &Path, id: StorageId) -> Option<u64> {
+    let before = crate::run_state::rotation::raft_marks_before(id);
+    let bytes = match state_file::load(root, FILE_NAME) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => state_file::load(root, &before).ok()??,
+        Err(_) => return None,
+    };
+    read(&bytes).ok().map(|read| read.sequence)
+}
+
+/// The marks a relaxed crash's rotation set aside under `root`, with the
+/// storage id they were written under. `None` when there are none, and
+/// when they do not read, so a copy minted under that id judges as any
+/// copy of another id does.
+pub(crate) fn marks_before(root: &Path) -> Option<(StorageId, HashMap<Arc<str>, ShardMarks>)> {
+    let prefix = crate::run_state::rotation::RAFT_MARKS_BEFORE;
+    let mut found = None;
+    for entry in crate::fs::read_dir(root).ok()? {
+        let name = entry.ok()?.file_name();
+        let Some(hex) = name.to_str().and_then(|name| name.strip_prefix(prefix)) else {
+            continue;
+        };
+        // A rotation keeps only one.
+        if found.is_some() {
+            return None;
+        }
+        found = Some(StorageId::from_hex(hex)?);
+    }
+    let id = found?;
+    let name = crate::run_state::rotation::raft_marks_before(id);
+    let read = match state_file::load(root, &name) {
+        Ok(Some(bytes)) => read(&bytes),
+        Ok(None) => return None,
+        Err(err) => Err(err.to_string()),
+    };
+    match read {
+        Ok(read) => Some((id, read.live)),
+        Err(why) => {
+            tracing::warn!(
+                path = %root.join(&name).display(),
+                why,
+                "could not read the mark log a rotation set aside; copies minted under its \
+                 storage id rotate as restores"
+            );
+            None
+        }
     }
 }
 

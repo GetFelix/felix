@@ -119,6 +119,15 @@ pub struct ForgottenCuts {
 }
 
 impl ForgottenCuts {
+    /// Cuts naming each `(producer, sequence)`, with no tombstones.
+    #[cfg(test)]
+    pub(crate) fn of(cuts: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        Self {
+            cuts: cuts.into_iter().collect(),
+            tombstones: HashMap::default(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cuts.is_empty() && self.tombstones.is_empty()
     }
@@ -470,6 +479,7 @@ impl ProducerState {
             }
             RecordMark::Piece(piece) => self.observe_piece(offset, piece, record),
             RecordMark::None
+            | RecordMark::CondPiece(_)
             | RecordMark::GenerationStart
             | RecordMark::Commit
             | RecordMark::Trim { .. }
@@ -932,18 +942,14 @@ fn bound_tombstones(tombstones: &mut HashMap<u64, Tombstone>) {
 // has_first u8, first u64 (zero when absent), held u32, next u64, pieces u8,
 // digest. A digest is present u8 then value u64 (zero when absent).
 //
-// Version 1 has no digest fields. Its batches read as having none, and a
-// re-send of one is answered the way it was before digests were kept.
-// Versions 1 to 4 have no evicted or carried cuts. Versions 1 to 3 have no forgotten cuts. Versions 1 and 2 have no cut batches. Their open batch is producer_id,
-// sequence, len, first u64, held u32, digest, and their held batches store
-// a length (u32) in place of `last` and `pieces`: every batch they describe
-// is one run with no pieces.
+// Only this version is read. An older one is ignored, like a damaged file,
+// and the state is rebuilt from the log.
 
 const SNAPSHOT_MAGIC: u32 = 0x464C_5053;
 const SNAPSHOT_VERSION: u16 = 5;
 pub(super) const SNAPSHOT_HEADER_LEN: usize = 24;
 
-pub(super) fn snapshot_file_name() -> &'static str {
+pub(crate) fn snapshot_file_name() -> &'static str {
     "producers"
 }
 
@@ -952,12 +958,6 @@ fn path_in(dir: &Path) -> PathBuf {
 }
 
 pub(super) fn encode(state: &ProducerState, as_of: Offset) -> Vec<u8> {
-    encode_as(state, as_of, SNAPSHOT_VERSION)
-}
-
-/// [`encode`] as `version` 4 or later wrote it, so a test can write an
-/// older file.
-pub(super) fn encode_as(state: &ProducerState, as_of: Offset, version: u16) -> Vec<u8> {
     let mut body = Vec::new();
     match &state.open {
         None => body.push(0),
@@ -975,18 +975,16 @@ pub(super) fn encode_as(state: &ProducerState, as_of: Offset, version: u16) -> V
         body.extend_from_slice(&id.to_be_bytes());
         body.extend_from_slice(&sequence.to_be_bytes());
     }
-    if version >= CARRIED_SINCE {
-        body.extend_from_slice(&(state.evicted.len() as u32).to_be_bytes());
-        for (id, (sequence, next)) in &state.evicted {
-            body.extend_from_slice(&id.to_be_bytes());
-            body.extend_from_slice(&sequence.to_be_bytes());
-            body.extend_from_slice(&next.to_be_bytes());
-        }
-        body.extend_from_slice(&(state.carried.len() as u32).to_be_bytes());
-        for (id, sequence) in &state.carried {
-            body.extend_from_slice(&id.to_be_bytes());
-            body.extend_from_slice(&sequence.to_be_bytes());
-        }
+    body.extend_from_slice(&(state.evicted.len() as u32).to_be_bytes());
+    for (id, (sequence, next)) in &state.evicted {
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(&sequence.to_be_bytes());
+        body.extend_from_slice(&next.to_be_bytes());
+    }
+    body.extend_from_slice(&(state.carried.len() as u32).to_be_bytes());
+    for (id, sequence) in &state.carried {
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(&sequence.to_be_bytes());
     }
     for (id, producer) in &state.producers {
         body.extend_from_slice(&id.to_be_bytes());
@@ -1001,7 +999,7 @@ pub(super) fn encode_as(state: &ProducerState, as_of: Offset, version: u16) -> V
     }
     let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + body.len());
     out.extend_from_slice(&SNAPSHOT_MAGIC.to_be_bytes());
-    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&SNAPSHOT_VERSION.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&as_of.to_be_bytes());
     out.extend_from_slice(&(state.producers.len() as u32).to_be_bytes());
@@ -1027,27 +1025,16 @@ fn encode_digest(body: &mut Vec<u8>, digest: Option<PayloadDigest>) {
     body.extend_from_slice(&digest.map_or(0, PayloadDigest::to_bits).to_be_bytes());
 }
 
-#[cfg(test)]
+/// The state a snapshot holds and the offset it is as of, or `None` when
+/// `bytes` are not a snapshot at [`SNAPSHOT_VERSION`].
 pub(super) fn decode(bytes: &[u8]) -> Option<(ProducerState, Offset)> {
-    decode_versioned(bytes).map(|(state, as_of, _)| (state, as_of))
-}
-
-/// The first snapshot version with evicted and carried cuts.
-const CARRIED_SINCE: u16 = 5;
-
-pub(super) fn decode_versioned(bytes: &[u8]) -> Option<(ProducerState, Offset, u16)> {
     let mut reader = Reader(bytes);
     if reader.u32()? != SNAPSHOT_MAGIC {
         return None;
     }
-    let version = reader.u16()?;
-    if !(1..=SNAPSHOT_VERSION).contains(&version) {
+    if reader.u16()? != SNAPSHOT_VERSION {
         return None;
     }
-    let with_digests = version >= 2;
-    let with_cuts = version >= 3;
-    let with_forgotten = version >= 4;
-    let with_carried = version >= CARRIED_SINCE;
     reader.u16()?;
     let as_of = reader.u64()?;
     let count = reader.u32()? as usize;
@@ -1057,31 +1044,25 @@ pub(super) fn decode_versioned(bytes: &[u8]) -> Option<(ProducerState, Offset, u
     }
     let open = match reader.u8()? {
         0 => None,
-        1 => Some(reader.open(with_digests, with_cuts)?),
+        1 => Some(reader.open()?),
         _ => return None,
     };
     let mut cuts = HashMap::default();
-    if with_cuts {
-        for _ in 0..reader.u32()? {
-            let cut = reader.open(with_digests, with_cuts)?;
-            cuts.insert(cut.batch.producer_id, cut);
-        }
+    for _ in 0..reader.u32()? {
+        let cut = reader.open()?;
+        cuts.insert(cut.batch.producer_id, cut);
     }
     let mut forgotten = HashMap::default();
-    if with_forgotten {
-        for _ in 0..reader.u32()? {
-            forgotten.insert(reader.u64()?, reader.u64()?);
-        }
+    for _ in 0..reader.u32()? {
+        forgotten.insert(reader.u64()?, reader.u64()?);
     }
     let mut evicted = HashMap::default();
+    for _ in 0..reader.u32()? {
+        evicted.insert(reader.u64()?, (reader.u64()?, reader.u64()?));
+    }
     let mut carried = HashMap::default();
-    if with_carried {
-        for _ in 0..reader.u32()? {
-            evicted.insert(reader.u64()?, (reader.u64()?, reader.u64()?));
-        }
-        for _ in 0..reader.u32()? {
-            carried.insert(reader.u64()?, reader.u64()?);
-        }
+    for _ in 0..reader.u32()? {
+        carried.insert(reader.u64()?, reader.u64()?);
     }
     let mut producers =
         HashMap::with_capacity_and_hasher(count.min(MAX_PRODUCERS), Default::default());
@@ -1091,18 +1072,11 @@ pub(super) fn decode_versioned(bytes: &[u8]) -> Option<(ProducerState, Offset, u
         let batches = reader.u16()? as usize;
         let mut recent = VecDeque::with_capacity(batches.min(WINDOW));
         for _ in 0..batches {
-            let first = reader.u64()?;
-            let (last, pieces) = if with_cuts {
-                (reader.u64()?, reader.u32()?)
-            } else {
-                let len = u64::from(reader.u32()?);
-                (first.checked_add(len)?.checked_sub(1)?, 0)
-            };
             recent.push_back(HeldBatch {
-                first,
-                last,
-                pieces,
-                digest: reader.digest(with_digests)?,
+                first: reader.u64()?,
+                last: reader.u64()?,
+                pieces: reader.u32()?,
+                digest: reader.digest()?,
             });
         }
         producers.insert(
@@ -1127,7 +1101,6 @@ pub(super) fn decode_versioned(bytes: &[u8]) -> Option<(ProducerState, Offset, u
             keeps_cuts: false,
         },
         as_of,
-        version,
     ))
 }
 
@@ -1176,26 +1149,13 @@ impl Reader<'_> {
             _ => None,
         }
     }
-    /// A batch in progress, in the layout of a snapshot with cut batches or
-    /// of one before them.
-    fn open(&mut self, with_digests: bool, with_cuts: bool) -> Option<OpenBatch> {
+    /// A batch in progress.
+    fn open(&mut self) -> Option<OpenBatch> {
         let batch = ProducerBatch {
             producer_id: self.u64()?,
             sequence: self.u64()?,
             len: self.u32()?,
         };
-        if !with_cuts {
-            let first = self.u64()?;
-            let held = self.u32()?;
-            return Some(OpenBatch {
-                batch,
-                first: Some(first),
-                held,
-                next: first.checked_add(u64::from(held))?,
-                pieces: false,
-                digest: self.digest(with_digests)?,
-            });
-        }
         let has_first = self.flag()?;
         let first = self.u64()?;
         Some(OpenBatch {
@@ -1204,15 +1164,12 @@ impl Reader<'_> {
             held: self.u32()?,
             next: self.u64()?,
             pieces: self.flag()?,
-            digest: self.digest(with_digests)?,
+            digest: self.digest()?,
         })
     }
 
     /// A batch's digest, `Some(None)` when the snapshot has none for it.
-    fn digest(&mut self, with_digests: bool) -> Option<Option<PayloadDigest>> {
-        if !with_digests {
-            return Some(None);
-        }
+    fn digest(&mut self) -> Option<Option<PayloadDigest>> {
         let present = self.u8()?;
         let bits = self.u64()?;
         match present {
@@ -1239,20 +1196,9 @@ pub(super) fn rebuild(
 ) -> crate::Result<(ProducerState, SavedForgotten)> {
     let base = segments.base_offset();
     let tail = segments.tail_offset();
-    let (mut state, from) = match load_versioned(dir) {
-        // An older snapshot does not say which of a Raft log's cuts were
-        // evicted, so it cannot tell what a later purge carries.
-        Some((state, as_of, version))
-            if base <= as_of && as_of <= tail && (!keeps_cuts || version >= CARRIED_SINCE) =>
-        {
-            (state, as_of)
-        }
-        // Nothing before the first v3 segment can carry a mark, so a log
-        // written before marks existed costs nothing to open.
-        _ => (
-            ProducerState::default(),
-            segments.first_markable_offset().max(base),
-        ),
+    let (mut state, from) = match load(dir) {
+        Some((state, as_of)) if base <= as_of && as_of <= tail => (state, as_of),
+        _ => (ProducerState::default(), base),
     };
     state.keeps_cuts = keeps_cuts;
     // Not in the records and maybe not in the snapshot: see
@@ -1310,6 +1256,7 @@ pub(super) fn rebuild(
 pub(crate) fn marked_digest(mark: RecordMark, payload: &[u8]) -> u64 {
     match mark {
         RecordMark::None
+        | RecordMark::CondPiece(_)
         | RecordMark::GenerationStart
         | RecordMark::Commit
         | RecordMark::Trim { .. }
@@ -1327,19 +1274,21 @@ pub(crate) fn marked_digest(mark: RecordMark, payload: &[u8]) -> u64 {
 pub(super) const REBUILD_READ_BYTES: usize = 1024 * 1024;
 
 /// The saved state and the offset it is as of, or `None` when there is no
-/// usable snapshot. Unreadable is the same as absent: the log has the answer.
-#[cfg(test)]
+/// usable snapshot. Unreadable, or of another version, is the same as absent:
+/// the log has the answer.
 pub(super) fn load(dir: &Path) -> Option<(ProducerState, Offset)> {
-    load_versioned(dir).map(|(state, as_of, _)| (state, as_of))
-}
-
-fn load_versioned(dir: &Path) -> Option<(ProducerState, Offset, u16)> {
-    let bytes = crate::fs::read(path_in(dir)).ok()?;
-    let decoded = decode_versioned(&bytes);
+    let path = path_in(dir);
+    let bytes = crate::fs::read(&path).ok()?;
+    let decoded = decode(&bytes);
     if decoded.is_none() {
+        let version = bytes
+            .get(4..6)
+            .map(|raw| u16::from_be_bytes([raw[0], raw[1]]));
         tracing::warn!(
-            dir = %dir.display(),
-            "the producer snapshot is unreadable; rebuilding producer state from the log",
+            file = %path.display(),
+            ?version,
+            expected = SNAPSHOT_VERSION,
+            "the producer snapshot is unreadable or of another version; rebuilding producer state from the log",
         );
     }
     decoded
@@ -1367,7 +1316,7 @@ pub(super) fn discard(dir: &Path) -> std::io::Result<()> {
 
 const FORGOTTEN_MAGIC: u32 = 0x464C_5046;
 
-pub(super) fn forgotten_file_name() -> &'static str {
+pub(crate) fn forgotten_file_name() -> &'static str {
     "producers.forgotten"
 }
 

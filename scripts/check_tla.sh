@@ -8,7 +8,7 @@
 # finding the design has not yet acted on, and a "violation" that quietly
 # turned into a pass would be a model that stopped saying anything.
 #
-# `scripts/check_tla.sh FelixShardFigure8 FelixShardLease` checks only those;
+# `scripts/check_tla.sh FelixRaft FelixRaftLeaseAck` checks only those;
 # a named configuration not registered below must pass. The CI workflow's
 # manual dispatch takes such a list, for the runs too long for every PR.
 # `TLC_WORKERS=4` caps TLC's worker threads; the default is one per core.
@@ -16,9 +16,7 @@
 # configuration takes (`weights` below), so CI can split the set across
 # parallel jobs. `TLA_QUICK=1` checks only the shorter ones (see below).
 # `TLA_COVERAGE=1` prints how often each action fired, to show a configuration
-# reaches the behaviour it was written for. Operator names in place of `1`
-# (`TLA_COVERAGE="TrimSet Promote"`) also print the count for each expression
-# in those FelixShard.tla definitions, which shows a branch was taken.
+# reaches the behaviour it was written for.
 #
 # `scripts/check_tla.sh --plan-heavy` prints which changed configurations a
 # pull request checks in jobs of their own (see `--plan-heavy` below).
@@ -95,18 +93,19 @@ fetch_tools() {
 module_of() {
   case "$1" in
     FelixPlacementPacing*) echo FelixPlacementPacing ;;
-    FelixShardWalkElectStaleSetReplay) echo FelixShardWalkElectStaleSetReplay ;;
-    FelixShardWalkSparesSeatEarlyReplay) echo FelixShardWalkSparesSeatEarlyReplay ;;
-    FelixShardFigure8*) echo FelixShardFigure8 ;;
-    FelixShardReads*) echo FelixShardReads ;;
-    FelixShardSessions*) echo FelixShardSessions ;;
     FelixAtomicCommit*) echo FelixAtomicCommit ;;
+    FelixCrossShardCommit*) echo FelixCrossShardCommit ;;
     FelixHeadTrim*) echo FelixHeadTrim ;;
     FelixGroups*) echo FelixGroups ;;
     FelixRaftMembership*) echo FelixRaftMembership ;;
     FelixRaftIdentity*) echo FelixRaftIdentity ;;
+    FelixRaftFirstForm*) echo FelixRaftFirstForm ;;
+    FelixRaftFormedSet*) echo FelixRaftFormedSet ;;
     FelixRaftPlacement*) echo FelixRaftPlacement ;;
     FelixRaftReform*) echo FelixRaftReform ;;
+    FelixRaftReplace*) echo FelixRaftReplace ;;
+    FelixRaftRestoreRepeated*) echo FelixRaftRestoreRepeated ;;
+    FelixRaftRestore*) echo FelixRaftRestore ;;
     FelixRaftLease*) echo FelixRaftLease ;;
     FelixRaftSleep*) echo FelixRaftSleep ;;
     FelixRaftCache*) echo FelixRaftCache ;;
@@ -116,11 +115,13 @@ module_of() {
     FelixRaftGroups*) echo FelixRaftGroups ;;
     FelixRaftCond*) echo FelixRaftCond ;;
     FelixRaftIdempotent*) echo FelixRaftIdempotent ;;
+    FelixRaftReads*) echo FelixRaftReads ;;
+    FelixRaftSessions*) echo FelixRaftSessions ;;
     FelixRaftStreamPurge*) echo FelixRaftStreamPurge ;;
+    FelixRaftElect*) echo FelixRaftElect ;;
+    FelixRaftPipeline*) echo FelixRaftPipeline ;;
     FelixRaft*) echo FelixRaft ;;
-    FelixShardUnified*) echo FelixShardUnified ;;
-    FelixShardMoveGiveUp*) echo FelixShardMoveGiveUp ;;
-    *) echo FelixShard ;;
+    *) echo "no module for configuration $1" >&2; exit 1 ;;
   esac
 }
 
@@ -142,14 +143,15 @@ tlc() {
   # 124 from `timeout` is a walk that spent its budget.
   local limit=()
   if [ "$mode" = simulate ]; then limit=(timeout "${TLA_SIM_MINUTES:-25}m"); fi
+  # The JVM default heap is a quarter of RAM; big placement configurations slow about 3x once it fills.
   local status=0
   if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
-    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC -jar "../../$JAR" \
+    (cd "$SPEC_DIR" && ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar "../../$JAR" \
       -metadir "$scratch" "${flags[@]}") || status=$?
   elif engine="$(scripts/container_engine.sh)" && [ -n "$engine" ]; then
     "$engine" run --rm \
       -v "$PWD/$SPEC_DIR:/spec" -v "$PWD/$JAR:/tla2tools.jar" -v "$scratch:/scratch" \
-      -w /spec docker.io/library/eclipse-temurin:21-jre ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC -jar /tla2tools.jar \
+      -w /spec docker.io/library/eclipse-temurin:21-jre ${limit[@]+"${limit[@]}"} java -XX:+UseParallelGC "-XX:MaxRAMPercentage=${TLC_HEAP_PERCENT:-70}" -jar /tla2tools.jar \
       -metadir /scratch "${flags[@]}" || status=$?
   else
     echo "check_tla.sh needs java, docker or podman" >&2
@@ -162,119 +164,10 @@ tlc() {
 
 # Each configuration and what it must do. `pass`, or `violates <Invariant>`.
 expectations=(
-  "FelixShardWalkElectStaleSetReplay violates AckedHeldByLeader"
-  "FelixShardWalkSparesSeatEarlyReplay violates AckedHeldByLeader"
-  "FelixShardLease pass"
-  "FelixShardLeaseAnyHeartbeat violates AtMostOneServing"
-  "FelixShardLeaseRoutesHeartbeat pass"
-  "FelixShardLogOrder pass"
-  "FelixShardThinMargin violates AtMostOneServing"
-  "FelixShardRealMarginsLease pass"
-  "FelixShardRealMargins pass"
-  "FelixShardAckWithoutLease pass"
-  "FelixShardFencedAck pass"
-  "FelixShardFollowerLabels violates AckedOnMajority"
-  "FelixShardFigure8 pass"
-  "FelixShardFigure8NoStartRecord violates AckedOnMajority"
-  "FelixShardFigure8CutOver pass"
-  "FelixShardFigure8CutOverNoStartRecord violates AckedOnMajority"
-  "FelixShardFigure8FollowerAcks pass"
-  "FelixShardFigure8FollowerAcksNoStartRecord violates AckedOnMajority"
-  "FelixShardFigure8AckWait pass"
-  "FelixShardFigure8AckWaitByOffset violates AckedHeldByLeader"
-  "FelixShardUnfencedAck violates AckedHeldByLeader"
-  "FelixShardFencedAckAnyKept pass"
-  "FelixShardFencedAckAnyReplaced violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeft violates AckedHeldByLeader"
-  "FelixShardReplacedSetUnknownAny violates AckedHeldByLeader"
-  "FelixShardReplacedSetUnknownRenames violates NeverRenameUnknownSet"
-  "FelixShardReplacedSetUnknownFirstRenames violates NeverRenameFirstUnknownSet"
-  "FelixShardReplacedSetUnknownMarkAny violates AckedHeldByLeader"
-  "FelixShardReplacedSetUnknownMarkRenames violates NeverRenameUnknownSet"
-  "FelixShardReplacedPendingLeftKept violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeftKeptLogBatchDrops violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeftTwice violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeftTwiceAll violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeftTwiceAllLog violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeftTwiceAllLogBatchDrops violates AckedHeldByLeader"
-  "FelixShardReplacedPendingLeftTwiceAllLogReportNoFloor violates AckedHeldByLeader"
-  "FelixShardFencedAckSeat pass"
-  "FelixShardFencedAckGrow pass"
-  "FelixShardFencedAckSeatPair pass"
-  "FelixShardFencedAckUndoPair pass"
-  "FelixShardFencedAckUndoPairUnfenced violates AckedOnMajority"
-  "FelixShardFencedAckTrim pass"
-  "FelixShardFencedAckSeatEarly violates AckedHeldByLeader"
-  "FelixShardReadsRound pass"
-  "FelixShardReadsNoRound violates NoStaleRead"
-  "FelixShardReadsLease violates NoStaleRead"
-  "FelixShardSessionsSubscriber pass"
-  "FelixShardSessionsPastMark violates NoLostDelivery"
-  "FelixShardSessionsGroupRound pass"
-  "FelixShardSessionsGroupNoRound violates NoStaleGroupCommit"
-  "FelixShardSessionsGroupLease violates NoStaleGroupCommit"
-  "FelixShardFencedPromotion pass"
-  "FelixShardNoCommitCheck violates NoStaleCommit"
-  "FelixShardNoReportOrder violates AckedSurvive"
-  "FelixShardReportAtTail violates QuorumReportNamesASuccessor"
-  "FelixShardReportUnpaired violates AckedSurvive"
-  "FelixShardReportFromAnswers violates AckedSurvive"
-  "FelixShardReportFloor pass"
-  "FelixShardWipe pass"
-  "FelixShardWipeFull pass"
-  "FelixShardWipeNoIds violates AckedSurvive"
-  "FelixShardWipeStripped pass"
-  "FelixShardWipeStrippedOnArrival violates AckedSurvive"
-  "FelixShardWipeStrippedNoStamp violates AckedSurvive"
-  "FelixShardCrashKeepsId violates AckedSurvive"
-  "FelixShardProcessCrashKeepsId pass"
-  "FelixShardMachineCrashKeepsId violates AckedSurvive"
-  "FelixShardCleanStopUnsynced violates AckedSurvive"
-  "FelixShardLeaderProcessCrash pass"
-  "FelixShardLeaderCrashKeepsGen violates AckedSurvive"
-  "FelixShardLeaderCrashGivesUp pass"
-  "FelixShardLeaderCrashReclaim pass"
-  "FelixShardLeaderCrashReclaimBlind violates AckedSurvive"
-  "FelixShardFencedWipe pass"
-  "FelixShardFencedWipeCountsWiped violates AckedHeldByLeader"
-  "FelixShardFencedCrash pass"
-  "FelixShardFencedCrashCountsRotated violates AckedHeldByLeader"
-  "FelixShardFencedCrashCountsUnnamed violates AckedHeldByLeader"
-  "FelixShardFencedCrashNamesByRegistration violates AckedHeldByLeader"
-  "FelixShardFencedCrashInheritedCounts violates NoInheritedCount"
-  "FelixShardFencedLeaderCrashTwiceNamesByInheritance pass"
-  "FelixShardFencedLeaderCrashTwiceInheritedCounts violates NoInheritedCount"
-  "FelixShardFencedLeaderCrash pass"
-  "FelixShardFencedLeaderCrashKeepsGen violates AckedHeldByLeader"
-  "FelixShardFencedLeaderCrashCountsRotated violates AckedHeldByLeader"
-  "FelixShardShortCopySeatAnySet violates AckedHeldByLeader"
-  "FelixShard pass"
-  "FelixShardHandoff pass"
-  "FelixShardHandoffNoWait violates AtMostOneServing"
-  "FelixShardStalePlannerCas pass"
-  "FelixShardStalePlanner violates AtMostOneServing"
-  "FelixShardStalePromotionCas pass"
-  "FelixShardStalePromotion violates AtMostOneServing"
-  "FelixShardHandoffLeaderAck pass"
-  "FelixShardHandoffNoClaimFence violates AckedSurvive"
-  "FelixShardHandoffAdmitAck pass"
-  "FelixShardHandoffAdmitAckClaimFence violates AckedSurvive"
-  "FelixShardStagedMove pass"
-  "FelixShardStagedMoveSingle pass"
-  "FelixShardStagedMoveVotes violates StagedCopyNeverDelaysAck"
-  "FelixShardCancel pass"
-  "FelixShardCancelStalePlannerCas pass"
-  "FelixShardCancelStalePlanner violates AtMostOneServing"
-  "FelixShardCancelResend pass"
-  "FelixShardCancelResendMemory violates NoDuplicate"
   "FelixPlacementPacing pass"
   "FelixPlacementPacingUncountedReplacement violates CopiesWithinLimit"
   "FelixPlacementPacingTwoPlanners pass"
   "FelixPlacementPacingUnfenced violates CopiesWithinLimit"
-  "FelixShardIdempotentFailover pass"
-  "FelixShardIdempotentFailoverMemory violates NoDuplicate"
-  "FelixShardIdempotentHandoff pass"
-  "FelixShardIdempotentHandoffMemory violates NoDuplicate"
   "FelixAtomicCommit pass"
   "FelixAtomicCommitSplitRecords violates NoPartialCommit"
   "FelixAtomicCommitPartialApply violates NoPartialCommit"
@@ -292,168 +185,6 @@ expectations=(
   "FelixHeadTrimFollowerNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimLeaderNoReadIndex violates NoReadBelowAckedTrim"
   "FelixHeadTrimTailNoReadIndex violates NoReadBelowAckedTrim"
-  "FelixShardFencedAckTwoPromotionsStart pass"
-  "FelixShardFencedAckStagedMoveDestination violates AckedHeldByLeader"
-  "FelixShardFencedAckMoveShort pass"
-  "FelixShardFencedAckStagedMoveShort pass"
-  "FelixShardFencedAckMoveCancelShort pass"
-  "FelixShardFencedAckMoveDestination violates AckedHeldByLeader"
-  "FelixShardFencedAckMovePromoted pass"
-  "FelixShardFencedAckMovePromotedReach violates NeverPromotesDestination"
-  "FelixShardFencedCache pass"
-  "FelixShardFencedCacheUnfenced violates AckedHeldByLeader"
-  "FelixShardFencedCacheNoCounterCatchUp violates CountersHeldByLeader"
-  "FelixShardElect pass"
-  "FelixShardElectNoBallot violates OneLeaderPerGeneration"
-  "FelixShardElectStaleSet violates AckedHeldByLeader"
-  "FelixShardElectAdopt pass"
-  "FelixShardElectRenameDue violates NeverRenameDue"
-  "FelixShardElectRenameFencingDue violates NeverRenameWhileFencing"
-  "FelixShardElectAdoptPromote pass"
-  "FelixShardElectReissue pass"
-  "FelixShardElectReissueReplace pass"
-  "FelixShardElectReissueReplaceBatchSet violates AdoptedMatchesOpened"
-  "FelixShardElectAdoptAboveKeptSet violates AdoptedMatchesOpened"
-  "FelixShardElectAdoptFailoverApart0Gen2 pass"
-  "FelixShardElectAdoptFailoverApart1Gen2 pass"
-  "FelixShardElectAdoptFailoverApart0StoodGen2 pass"
-  "FelixShardElectAdoptFailoverApart1StoodGen2 pass"
-  "FelixShardElectAdoptFailoverSame0StoodGen3 pass"
-  "FelixShardElectAdoptFailoverApart0StoodGen3 pass"
-  "FelixShardElectAdoptFailoverSame1StoodGen3 pass"
-  "FelixShardElectAdoptFailoverApart1StoodGen3 pass"
-  "FelixShardElectAdoptFailoverSame0StoodGen4 pass"
-  "FelixShardElectAdoptFailoverApart0StoodGen4 pass"
-  "FelixShardElectAdoptFailoverSame1StoodGen4 pass"
-  "FelixShardElectAdoptFailoverApart1StoodGen4 pass"
-  "FelixShardSwapCounters pass"
-  "FelixShardSwapCountersFlipUnchecked violates CountersOnSetMajority"
-  "FelixShardSwapCountersNewSetOnly violates CountersOnSetMajority"
-  "FelixShardElectSwapNoJoint violates AckedHeldByLeader"
-  "FelixShardElectSwapKeep1 pass"
-  "FelixShardElectSwapKeep2 pass"
-  "FelixShardElectSwapDrop0 pass"
-  "FelixShardElectSwapDrop1 pass"
-  "FelixShardElectSwapDrop2 pass"
-  "FelixShardElectSwapDrop2DropsChange pass"
-  "FelixShardElectSwapKeep2DropsChange pass"
-  "FelixShardElectSwapDrop0StoodOneDest pass"
-  "FelixShardElectSwapDrop0StoodOneOther pass"
-  "FelixShardElectSwapDrop0StoodSeveralOther pass"
-  "FelixShardElectSwapDrop1StoodOneDest pass"
-  "FelixShardElectSwapDrop1StoodOneOther pass"
-  "FelixShardElectSwapDrop1StoodSeveralOther pass"
-  "FelixShardElectRenameKeep0StoodSeveralOther pass"
-  "FelixShardElectRenameKeep1StoodSeveralOther pass"
-  "FelixShardElectRenameDrop0StoodSeveralOther pass"
-  "FelixShardElectRenameDrop1StoodSeveralOther pass"
-  "FelixShardElectRenameKeep0 pass"
-  "FelixShardElectRenameKeep1 pass"
-  "FelixShardElectRenameDrop0 pass"
-  "FelixShardElectRenameDrop1 pass"
-  "FelixShardElectRenameKeep0StoodOneOther pass"
-  "FelixShardElectRenameKeep1StoodOneOther pass"
-  "FelixShardElectRenameDrop1StoodOneOther pass"
-  "FelixShardElectRenameDrop1StoodSeveralDest pass"
-  "FelixShardElectSwapFlipKeep1 pass"
-  "FelixShardElectSwapFlipKeep1StoodOneOther pass"
-  "FelixShardElectSwapFlipKeep0StoodSeveralOther pass"
-  "FelixShardElectSwapFlipKeep1StoodSeveralOther pass"
-  "FelixShardElectSwapFlipDrop1 pass"
-  "FelixShardElectSwapFlipDrop0StoodOneOther pass"
-  "FelixShardElectSwapFlipDrop0StoodSeveralOther pass"
-  "FelixShardElectSwapFlipDrop1StoodOneOther pass"
-  "FelixShardElectSwapFlipDrop1StoodSeveralOther pass"
-  "FelixShardElectSwapFlipSkipsBallot violates OneLeaderPerGeneration"
-  "FelixShardElectSwapFlipJoinLagsFirstStart violates AckedOnMajority"
-  "FelixShardElectLive pass"
-  "FelixShardElectLiveLoosePreVote violates NoStandAgainstHeardLeader"
-  "FelixShardElectLiveNoBackoff violates liveness"
-  "FelixShardElectLiveReissue pass"
-  "FelixShardElectLiveNoReissue violates liveness"
-  "FelixShardElectLiveUnclean pass"
-  "FelixShardElectLiveUncleanOwnBallot violates liveness"
-  "FelixShardElectLiveUncleanLed pass"
-  "FelixShardElectUnclean pass"
-  "FelixShardElectUncleanNoStartRecord pass"
-  "FelixShardElectUncleanVouchOnShip violates AckedHeldByLeader"
-  "FelixShardElectUncleanForgetsLed violates AckedHeldByLeader"
-  "FelixShardCpLiveMain violates liveness"
-  "FelixShardCpLiveNoOverlayRefused violates liveness"
-  "FelixShardCpLiveNoHaltReported violates liveness"
-  "FelixShardCpLiveNoAboveReported violates liveness"
-  "FelixShardCpLiveReleased pass"
-  "FelixShardCpLiveReleasedNoAboveReported violates liveness"
-  "FelixShardCpLiveRefusalsCopyExcluded violates liveness"
-  "FelixShardCpLiveRefusalsPinsForever violates liveness"
-  "FelixShardElectRefusals pass"
-  "FelixShardElectRefusalsPinsCleared violates AckedHeldByLeader"
-  "FelixShardElectRenameMinorityDrop violates OneLeaderPerGeneration"
-  "FelixShardCpLiveSkippedGenerationUnknownPrior violates liveness"
-  "FelixShardCpDownNoSelfSuspicion violates liveness"
-  "FelixShardCpDownBrokerSuspicion violates liveness"
-  "FelixShardCpDownDegraded violates liveness"
-  "FelixShardElectRouteLag pass"
-  "FelixShardElectRouteLagNoFix violates liveness"
-  "FelixShardElectRouteLagReportOnly pass"
-  "FelixShardElectRouteLagFence pass"
-  "FelixShardElectRouteLagFenceNoFix violates liveness"
-  "FelixShardElectRouteLagReportStore pass"
-  "FelixShardElectRouteLagReportStoreNoRepeat violates liveness"
-  "FelixShardElectRouteLagFenceReportStore pass"
-  "FelixShardElectRenameKeep1StoodOneOtherReportStore pass"
-  "FelixShardElectRenameDrop1StoodOneOtherReportStore pass"
-  "FelixShardElectPreVote pass"
-  "FelixShardElectNoBallotAcks violates AckedHeldByLeader"
-  "FelixShardElectStepDown pass"
-  "FelixShardElectHandoffLeaders pass"
-  "FelixShardElectHandoffUnfenced violates OneLeaderPerGeneration"
-  "FelixShardSuspicion pass"
-  "FelixShardSuspicionLease violates AtMostOneServing"
-  "FelixShardSuspicionWipeRoutes pass"
-  "FelixShardSuspicionWipeUnbacked violates AckedHeldByLeader"
-  "FelixShardElectWipe violates OneLeaderPerGeneration"
-  "FelixShardElectWipeWaits violates AckedHeldByLeader"
-  "FelixShardElectWipeWaitsAll violates OneLeaderPerGeneration"
-  "FelixShardElectWipeWaitsSeeded violates OneLeaderPerGeneration"
-  "FelixShardElectWipeWaitsFloor pass"
-  "FelixShardElectWipeWaitsFloorDeep violates OneLeaderPerGeneration"
-  "FelixShardElectWipeOracle pass"
-  "FelixShardElectWipeOracleBatches violates AckedHeldByLeader"
-  "FelixShardElectWipeOracleLearnsSet pass"
-  "FelixShardElectWipeNonVoter pass"
-  "FelixShardElectWipeNonVoterCountsWiped violates OneLeaderPerGeneration"
-  "FelixShardElectWipeNonVoterElects violates NoLeaderBesideNonVoter"
-  "FelixShardElectWipeNonVoterReadmits violates NeverReadmitted"
-  "FelixShardElectWipeNonVoterNoCatchUp violates OneLeaderPerGeneration"
-  "FelixShardElectWipeNonVoterFailsOver violates NoFailoverBesideNonVoter"
-  "FelixShardElectWipeNonVoterPromotes violates OneLeaderPerGeneration"
-  "FelixShardElectWipeNonVoterDropsLearners violates PlacementKnowsLearners"
-  "FelixShardElectWipeNonVoterCreates pass"
-  "FelixShardElectWipeNonVoterCreatesLearnerAcks violates AckedHeldByLeader"
-  "FelixShardElectWipeNonVoterCreateCountsEmpty violates OneLeaderPerGeneration"
-  "FelixShardElectWipeNonVoterCreatesOpens violates NoCreationBesideNonVoter"
-  "FelixShardElectWipeNonVoterCreatesReadmits violates NoFailoverAfterReadmit"
-  "FelixShardElectWipeNonVoterEvidenceOnly violates OneLeaderPerGeneration"
-  "FelixShardElectWipeNonVoterSetlessUnmarked violates AckedHeldByLeader"
-  "FelixShardElectWipeNonVoterCountersCountLearner violates CountersHeldByLeader"
-  "FelixShardElectWipeNonVoterCountersUnchecked violates CountersHeldByLeader"
-  "FelixShardElectWipeNonVoterNoCatchUpFailover violates AckedHeldByLeader"
-  "FelixShardElectWipeNonVoterEvidenceOnlyFailover violates AckedHeldByLeader"
-  "FelixShardElectWipeNonVoterGroupsKeepDropsMark violates CountersHeldByLeader"
-  "FelixShardElectWipeNonVoterIdlessCreation pass"
-  "FelixShardElectWipeNonVoterIdlessCreationExempt violates AckedHeldByLeader"
-  "FelixShardElectWipeNonVoterReclaim pass"
-  "FelixShardElectWipeNonVoterReclaimLive pass"
-  "FelixShardElectWipeNonVoterReclaimLivePassOnly violates liveness"
-  "FelixShardElectUncleanContinuing pass"
-  "FelixShardElectUncleanContinuingBatchBallot violates OneLeaderPerGeneration"
-  "FelixShardElectUncleanContinuingAnyCopy violates OneLeaderPerGeneration"
-  "FelixShardElectUncleanContinuingCountsForgotten violates OneLeaderPerGeneration"
-  "FelixShardElectUncleanContinuingRetry violates RetriedContinuingNeverOpens"
-  "FelixShardElectUncleanContinuingRetryBelowOnly pass"
-  "FelixShardElectUncleanContinuingRetrySafe pass"
-  "FelixShardElectUncleanContinuingDoubted pass"
   "FelixGroups pass"
   "FelixGroupsNoCheck violates NoSkip"
   "FelixGroupsLengthOnly violates NoSkip"
@@ -461,57 +192,6 @@ expectations=(
   "FelixGroupsSplitSources pass"
   "FelixGroupsSplitSourcesLengthOnly violates NoSkip"
   "FelixGroupsShipUnsynced violates NoSkip"
-  "FelixShardUnified pass"
-  "FelixShardUnifiedSets pass"
-  "FelixShardUnifiedReadmit pass"
-  "FelixShardUnifiedRestore pass"
-  "FelixShardUnifiedMixed pass"
-  "FelixShardUnifiedDropEvidenced pass"
-  "FelixShardUnifiedVouch pass"
-  "FelixShardUnifiedCountNonKept violates OneLeaderPerGeneration"
-  "FelixShardUnifiedCoverFromDoubted violates AckedHeldByLeader"
-  "FelixShardUnifiedDropUnopenedLeaving violates AckedHeldByLeader"
-  "FelixShardUnifiedSkipCoverage violates AckedHeldByLeader"
-  "FelixShardUnifiedCountsWiped violates OneLeaderPerGeneration"
-  "FelixShardUnifiedAnyCopy violates OneLeaderPerGeneration"
-  "FelixShardUnifiedBatchBallot violates OneLeaderPerGeneration"
-  "FelixShardUnifiedCountsForgotten violates OneLeaderPerGeneration"
-  "FelixShardUnifiedNamesByRegistration violates OneLeaderPerGeneration"
-  "FelixShardUnifiedTrustsRegistered violates AckedHeldByLeader"
-  "FelixShardUnifiedStandInNoCatchUp violates AckedHeldByLeader"
-  "FelixShardUnifiedVouchBelowStart violates AckedHeldByLeader"
-  "FelixShardUnifiedVouchMark pass"
-  "FelixShardUnifiedContinuingDoubted violates NoContinuingOnForeignBallot"
-  "FelixShardUnifiedContinuingDoubtedLegacy pass"
-  "FelixShardUnifiedCpLiveElectedFailover pass"
-  "FelixShardUnifiedCpLiveElectedFailoverLegacy violates liveness"
-  "FelixShardUnifiedCpLiveReadmitUnopened pass"
-  "FelixShardUnifiedCpLiveReadmitUnopenedLegacy violates liveness"
-  "FelixShardUnifiedCpLiveMoveDoubted pass"
-  "FelixShardUnifiedIdleVouch pass"
-  "FelixShardUnifiedIdleVouchLegacy violates liveness"
-  "FelixShardUnifiedIdleVouchWrite pass"
-  "FelixShardUnifiedVouchEmptyLegacy violates liveness"
-  "FelixShardUnifiedLearnerBlocking pass"
-  "FelixShardUnifiedLearnerBlockingTwo pass"
-  "FelixShardUnifiedLearnerVariantDropped violates AckedHeldByLeader"
-  "FelixShardMoveGiveUp pass"
-  "FelixShardMoveGiveUpStall violates liveness"
-  "FelixShardMoveGiveUpLeads violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpKeep pass"
-  "FelixShardMoveGiveUpKeepLive pass"
-  "FelixShardMoveGiveUpDrop violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpUnstage violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpTwoDrop violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpTwoKeep violates AckedHeldByLeader"
-  "FelixShardMoveGiveUpFourDrop pass"
-  "FelixShardMoveGiveUpFailoverDrop pass"
-  "FelixShardMoveGiveUpFailoverStall violates liveness"
-  "FelixShardMoveGiveUpFailoverLive pass"
-  "FelixShardUnifiedTwoRotated pass"
-  "FelixShardUnifiedTwoRotatedForgets violates OneLeaderPerGeneration"
-  "FelixShardUnifiedCpLiveMoveRotated pass"
-  "FelixShardUnifiedCpLiveMoveRotatedLegacy violates liveness"
   "FelixRaft pass"
   "FelixRaftCrashes pass"
   "FelixRaftTerms pass"
@@ -524,6 +204,13 @@ expectations=(
   "FelixRaftOffsetsFailover pass"
   "FelixRaftOffsetsFailoverCrash pass"
   "FelixRaftOffsetsFull pass"
+  "FelixRaftEntries pass"
+  "FelixRaftEntriesFailover pass"
+  "FelixRaftEntriesSnapshot pass"
+  "FelixRaftEntriesSnapshotCrash pass"
+  "FelixRaftEntriesSnapNextIsLast violates OffsetNeverReused"
+  "FelixRaftEntriesSnapNextIsLastChecked violates QuiescentServed"
+  "FelixRaftEntriesSplitBatch violates BatchWhole"
   "FelixRaftAckBeforeFlush violates AckedSurvive"
   "FelixRaftVoteNotDurable violates OneLeaderPerTerm"
   "FelixRaftLeaderResumes violates LogMatching"
@@ -545,6 +232,12 @@ expectations=(
   "FelixRaftReachInstallCrash violates NeverCrashesMidInstall"
   "FelixRaftReachSnapshotReplace violates NeverReplacesSnapshot"
   "FelixRaftReachDeliverFailover violates NeverDeliversAcrossFailover"
+  "FelixRaftElectLive pass"
+  "FelixRaftElectLiveFaults pass"
+  "FelixRaftElectLiveSlack pass"
+  "FelixRaftElectLiveFaultsSlack pass"
+  "FelixRaftElectLiveSplits violates liveness"
+  "FelixRaftElectLiveNoOpen violates liveness"
   "FelixRaftMembership pass"
   "FelixRaftMembershipFailover pass"
   "FelixRaftMembershipSkipJoint violates OneLeaderPerTerm"
@@ -575,9 +268,23 @@ expectations=(
   "FelixRaftWrittenCommitsReformTermsFloorHolder violates OffsetNeverReused"
   "FelixRaftWrittenCommitsReformTermsHappens violates NeverCutsAcrossTerms"
   "FelixRaftWrittenCommitsReformTermsVoteOnly violates LossNeedsLostDisk"
+  "FelixRaftWrittenCommitsReformJointDeadOneSetDirected violates BaseAgrees"
   "FelixRaftWrittenReformVouchDead pass"
+  "FelixRaftWrittenReformGate pass"
+  "FelixRaftWrittenReformGateOpen violates BaseAgrees"
+  "FelixRaftWrittenReformVouchDeadFive violates NeverLosesCommitted"
   "FelixRaftWrittenReformReplacedByBroker violates BaseAgrees"
   "FelixRaftWrittenReformReplacedHappens violates NoDeposedAppend"
+  "FelixRaftPipelineSmall pass"
+  "FelixRaftPipelineSmallAcceptGap violates LogMatching"
+  "FelixRaftPipelineSmallEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineAcceptGap violates LogMatching"
+  "FelixRaftPipelineEveryConflict violates ConflictAboveMatch"
+  "FelixRaftPipelineReachTwo violates NeverTwoInFlight"
+  "FelixRaftPipelineReachQuiet violates NeverQuietEnd"
+  "FelixRaftPipelineCrashSmall pass"
+  "FelixRaftPipelineCrashSmallAckUnsynced violates AckedSurvive"
+  "FelixRaftPipelineCrashAckUnsynced violates AckedSurvive"
   "FelixRaftBatch pass"
   "FelixRaftBatchKeepsCut pass"
   "FelixRaftBatchEachRecord violates BatchExactlyOnce"
@@ -607,6 +314,7 @@ expectations=(
   "FelixRaftGroupsStaleByHydrateIndex violates RedrivenOwed"
   "FelixRaftGroupsDeadAfterAdvance violates NoSkip"
   "FelixRaftGroupsNoRefreshOnDrop violates TrackerHeard"
+  "FelixRaftGroupsAckAheadInMemory violates AckedStaysSettled"
   "FelixRaftGroupsTwoChanges pass"
   "FelixRaftStreamPurgeSmall pass"
   "FelixRaftStreamPurgeLearnerSmall pass"
@@ -660,6 +368,29 @@ expectations=(
   "FelixRaftCondBatchAnyLast violates WholeBatchesOnly"
   "FelixRaftCondBatchReachCut violates NeverCutCommitted"
   "FelixRaftCondBatchReachRead violates NeverReadsBatch"
+  "FelixRaftCondBatchReachEarlyCut violates NeverEarlyCut"
+  "FelixRaftCondPrecondition pass"
+  "FelixRaftCondBatchPrecondition pass"
+  "FelixRaftCondPreconditionMerged violates CondKeptAtExpected"
+  "FelixRaftCondPreconditionEarlyAnswer violates MismatchCommitted"
+  "FelixRaftCondPreconditionReachRefused violates NeverRefusalAnswered"
+  "FelixRaftCondPreconditionReachOk violates NeverOk"
+  "FelixRaftCondPreconditionNever violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondPreconditionThreeTerms pass"
+  "FelixRaftCondBatchPreconditionThreeTerms pass"
+  "FelixRaftCondPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
+  "FelixRaftCondBatchPreconditionThreeTermsStale violates RefusedOnlyOnMismatch"
+  "FelixRaftReads pass"
+  "FelixRaftReadsWritten pass"
+  "FelixRaftReadsNoRound violates NoStaleRead"
+  "FelixRaftReadsNoBlankBarrier violates NoStaleRead"
+  "FelixRaftReadsSkipsAnswered violates NoStaleRead"
+  "FelixRaftSessionsSubscriber pass"
+  "FelixRaftSessionsPastCommit violates NoLostDelivery"
+  "FelixRaftSessionsGroup pass"
+  "FelixRaftSessionsGroupAckOnWrite violates NoStaleGroupCommit"
+  "FelixRaftSessionsGroupIgnoresTerm violates NoStaleGroupCommit"
   "FelixRaftIdempotent pass"
   "FelixRaftIdempotentTwoTerms pass"
   "FelixRaftIdempotentMemory violates NoDuplicate"
@@ -707,7 +438,7 @@ expectations=(
   "FelixRaftPlacementReturnWipe pass"
   "FelixRaftPlacementStaleWipe pass"
   "FelixRaftPlacementStaleWipeNoVersion violates AckedOnDisk"
-  "FelixRaftPlacementStaleWipeRewind pass"
+  "FelixRaftPlacementStaleWipeRewindC2 pass"
   "FelixRaftPlacementStaleWipeRewindSameInc violates AckedOnDisk"
   "FelixRaftPlacementDirectTermsNoBarrier violates StateMachineSafety"
   "FelixRaftPlacementTransferMove pass"
@@ -723,9 +454,8 @@ expectations=(
   "FelixRaftPlacementStaleWipeTwoTerms pass"
   "FelixRaftPlacementSameIdCounted violates AckedSurvive"
   "FelixRaftPlacementSameIdFive violates OneLeaderPerTerm"
-  "FelixRaftPlacementSameIdFiveFloor pass"
-  # A real code bug (#2824): a stale leader commits with the waived member. The fix lifts this pin.
-  "FelixRaftPlacementTwoWipesFloor violates AckedHeldSurvive"
+  "FelixRaftPlacementTwoWipesFloor pass"
+  "FelixRaftPlacementTwoWipesFloorVotersOnly violates AckedHeldSurvive"
   "FelixRaftPlacementPlacedTargetNoWrite pass"
   "FelixRaftPlacementReachPlacedTargetNoWrite violates NeverTransfersOffTarget"
   "FelixRaftPlacementTwoWipesFloorBlock pass"
@@ -823,6 +553,17 @@ expectations=(
   "FelixRaftSwitchPowerLossAckBeforeSync violates BaseAgree"
   "FelixRaftSwitchEndsLeaderWiped violates liveness"
   "FelixRaftSwitchReachStartCrash violates NeverRestartsBeforeMark"
+  "FelixRaftFirstForm pass"
+  "FelixRaftFirstFormDisjoint pass"
+  "FelixRaftFirstFormSingle pass"
+  "FelixRaftFirstFormNoHold violates OneGroup"
+  "FelixRaftFirstFormNoEpoch violates OneGroup"
+  "FelixRaftFormedSet pass"
+  "FelixRaftFormedSetSingle pass"
+  "FelixRaftFormedSetNoHold violates OneGroup"
+  "FelixRaftFormedSetByBroker violates OneGroup"
+  "FelixRaftFormedSetEven pass"
+  "FelixRaftFormedSetKeepOne violates OneGroup"
   "FelixRaftReform pass"
   "FelixRaftReformTwoRotated pass"
   "FelixRaftReformTwoRotatedOffsets pass"
@@ -835,6 +576,10 @@ expectations=(
   "FelixRaftReformKeptOldKept pass"
   "FelixRaftReformKeptOldKeptCap violates NeverCaps"
   "FelixRaftReformKeptTermsT violates NeverVouchesByT"
+  "FelixRaftReformKeptCampaign pass"
+  "FelixRaftReformKeptCampaignLoneVote violates KeptLossBound"
+  "FelixRaftReformKeptPurgeHappens violates NeverPurgeHidesEntry"
+  "FelixRaftReformKeptPurgeLogOnly violates NeverHidesMembership"
   "FelixRaftReformReplacedDiskByBroker violates OffsetNeverReused"
   "FelixRaftReformReplacedDiskLost violates OffsetNeverReused"
   "FelixRaftReformEpochNotChecked pass"
@@ -842,6 +587,15 @@ expectations=(
   "FelixRaftReformStaleMembershipIntact pass"
   "FelixRaftReformLearnerWaited pass"
   "FelixRaftReformOneReplica pass"
+  "FelixRaftReformAlone pass"
+  "FelixRaftReformAloneCluster pass"
+  "FelixRaftReformBatchAlone pass"
+  "FelixRaftReformBatchAloneIndexOne pass"
+  "FelixRaftReformBatchAloneTwoCuts pass"
+  "FelixRaftReformBatchKept pass"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier pass"
+  "FelixRaftReformBatchKeptEarlierAllDead pass"
+  "FelixRaftReformBatchAbandon pass"
   "FelixRaftReformOneReplicaLearner pass"
   "FelixRaftReformDead pass"
   "FelixRaftReformStaleMembership pass"
@@ -872,6 +626,17 @@ expectations=(
   "FelixRaftReformCommits violates NeverCommitsAfterReform"
   "FelixRaftReformOneReplicaCommits violates NeverCommitsAfterReform"
   "FelixRaftReformOneReplicaSelfStarts violates NeverSelfStarts"
+  "FelixRaftReformAloneCutToCommit violates KeptLossBound"
+  "FelixRaftReformAloneTwoCuts pass"
+  "FelixRaftReformAloneTwoCutsHappens violates NeverReformsAloneTwice"
+  "FelixRaftReformAloneCutBeforeStart violates NeverRecoversFromCutBeforeStart"
+  "FelixRaftReformAloneClusterUnchecked violates LossNeedsLostDisk"
+  "FelixRaftReformBatchAloneBase violates OffsetNeverReused"
+  "FelixRaftReformBatchAloneIndex violates ReservedCovers"
+  "FelixRaftReformBatchAloneIndexReuse violates OffsetNeverReused"
+  "FelixRaftReformBatchAloneLostNotReported violates LossReported"
+  "FelixRaftReformBatchAbandonNoEarlier violates OffsetNeverReused"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier violates StartAboveEarlier"
   "FelixRaftReformTwoRotatedOneVoter violates NeverOneVoterCommits"
   "FelixRaftReformTwoRotatedOffsetsPads violates NeverPads"
   "FelixRaftReformRejoinHappens violates NeverRetiredRejoins"
@@ -879,6 +644,39 @@ expectations=(
   "FelixRaftReformLearnerHoldsHappens violates NeverLearnerHolds"
   "FelixRaftReformDeadReforms violates NeverReformsWithoutDead"
   "FelixRaftReformDeadLoses violates NothingLost"
+  "FelixRaftReformAbandon pass"
+  "FelixRaftReformAloneAbandon pass"
+  "FelixRaftReformAbandonHappens violates NeverAbandonCommits"
+  "FelixRaftReformAbandonOutside violates AbandonedNotLed"
+  "FelixRaftReformAbandonAtFloor violates OffsetNeverReused"
+  "FelixRaftReformAbandonFromZero violates OffsetNeverReused"
+  "FelixRaftReformAbandonOpen violates AbandonedNotLed"
+  "FelixRaftReformAbandonEarlier pass"
+  "FelixRaftReformAbandonNoEarlier violates OffsetNeverReused"
+  "FelixRaftRestore pass"
+  "FelixRaftRestoreGap pass"
+  "FelixRaftRestoreNoReserve violates BackedUpNeverReused"
+  "FelixRaftRestoreNoRaise violates RestoresAtPoint"
+  "FelixRaftRestoreLeaderMoved violates BackedUpNeverReused"
+  "FelixRaftRestoreAfterBackup violates OffsetNeverReused"
+  "FelixRaftRestoreGapShort violates OffsetNeverReused"
+  "FelixRaftRestoreRepeated pass"
+  "FelixRaftRestoreRepeatedNoTime violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedEndGap violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedMinApart violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatch pass"
+  "FelixRaftRestoreRepeatedBatchMinApart violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchNoBucket violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchStartsFull violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchStartsEmpty violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchIssueBeforeRaise violates ReservedCovers"
+  "FelixRaftRestoreRepeatedBatchIssueBeforeRaiseReused violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchSkew pass"
+  "FelixRaftRestoreRepeatedBatchSkewShort violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchSkewStep violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchSkewBucket pass"
+  "FelixRaftRestoreRepeatedBatchSkewBucketShort violates OffsetNeverReused"
+  "FelixRaftRestoreRepeatedBatchRaiseFromNext violates ReservedCovers"
   "FelixRaftSwitchGenZeroFull pass"
   "FelixRaftMembershipTerms pass"
   "FelixRaftLease pass"
@@ -1039,52 +837,35 @@ expectations=(
   "FelixRaftCacheTrimReachRetryAboveFloor violates NeverRetryAboveFloor"
   "FelixRaftCacheTrimReachRetryAfterRetire violates NeverRetryAfterRetire"
   "FelixRaftCacheTrimReachInstalledFloor violates NeverInstalledFloor"
+  "FelixRaftCacheFull pass"
+  "FelixRaftCacheFullCr0 pass"
+  "FelixRaftCacheFullSn0 pass"
+  "FelixRaftCacheFullSnapshot pass"
+  "FelixRaftCacheFullNotRecorded violates FullFinal"
+  "FelixRaftCacheFullSnapshotRawSize violates MembersAgree"
+  "FelixRaftCacheFullReachFull violates NeverFull"
+  "FelixRaftReplace pass"
+  "FelixRaftReplaceNoReport violates AtMostOneAdmitting"
+  "FelixRaftReplaceIgnoresLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceNoAnswerCheck violates AtMostOneAdmitting"
+  "FelixRaftReplaceAnswerNoLease violates AtMostOneAdmitting"
+  "FelixRaftReplaceClockStops violates AtMostOneAdmitting"
+  "FelixRaftReplaceReachMove violates NeverMoves"
 )
 
-# The long random walks, for `--simulate`: one pass configuration per family
-# of set changes, and its negative twin, which must reach its violation
-# within the budget to show the walks get that far at all. The election and
-# spares families' twins are fixed traces instead
-# (FelixShardWalkElectStaleSetReplay, FelixShardWalkSparesSeatEarlyReplay,
-# checked with the others above): the walks found them only by chance. The inherited-name
-# configurations with promotions on suspicion are here too: they outgrow a
-# runner's disk exhaustively, so sampling them is what is left, as are the
-# crashed leader's refusal beside a seat (with and without the fence ids'
-# comparison) and beside a staged copy, voting or not. So is the unprobed
-# crash, which no longer finishes in a runner's six hours exhaustively (#1584);
-# ci.yml walks it per push, with its twin, which also stays an exhaustive check.
-# FelixShardElectUncleanContinuingDoubtedFull (the registered Doubted with one
-# client write) is walked too: exhaustively it passed 178M distinct states
-# unfinished in six hours, so the write case is sampled nightly while Doubted
-# (MaxWrites 0) stays exhaustive.
+# The long random walks, for `--simulate`: configurations too big to check
+# exhaustively, sampled. A pass means nothing was found; a twin must still
+# reach its violation within the budget.
 walks=(
-  "FelixShardWalkSpares pass"
-  "FelixShardWalkMoves pass"
-  "FelixShardWalkMovesDestination violates AckedHeldByLeader"
-  "FelixShardWalkHandoff pass"
-  "FelixShardWalkHandoffNoWait violates AtMostOneServing"
-  "FelixShardWalkElect pass"
-  "FelixShardWalkElectSwap pass"
-  "FelixShardWalkElectSwapNoJoint violates AckedHeldByLeader"
-  "FelixShardWalkElectRename pass"
-  "FelixShardWalkElectRenameUnfenced violates AckedHeldByLeader"
-  "FelixShardFencedCrashNamesByInheritance pass"
-  "FelixShardFencedCrashInheritedCounts violates NoInheritedCount"
-  "FelixShardFencedWipeNamesByInheritance pass"
-  "FelixShardFencedWipeInheritedCounts violates NoInheritedCount"
-  "FelixShardFencedLeaderCrashNamesByInheritance pass"
-  "FelixShardFencedLeaderCrashInheritedCounts violates NoInheritedCount"
-  "FelixShardShortCopySeat pass"
-  "FelixShardShortCopySeatAnyKeys pass"
-  "FelixShardShortCopySeatAnySet violates AckedHeldByLeader"
-  "FelixShardShortCopyStaged pass"
-  "FelixShardShortCopyStagedVotes pass"
-  "FelixShardShortCopyStagedVotesSetOnly violates AckedHeldByLeader"
-  "FelixShardFencedCrashUnprobed pass"
-  "FelixShardFencedCrashCountsUnnamed violates AckedHeldByLeader"
-  "FelixShardElectUncleanContinuingDoubtedFull pass"
-  "FelixRaftWrittenReformGateOpen violates BaseAgrees"
-  "FelixRaftWrittenCommitsReformJointDeadOneSet violates BaseAgrees"
+  "FelixCrossShardCommit pass"
+  "FelixCrossShardCommitLive pass"
+  "FelixCrossShardCommitNoFirstWins violates Atomicity"
+  "FelixCrossShardCommitReleaseOnTimeout violates Atomicity"
+  "FelixCrossShardCommitTrimUndone violates Atomicity"
+  "FelixCrossShardCommitNoFence violates NoDoubleApply"
+  "FelixCrossShardCommitWriteCheckEarly violates PreconditionsHeld"
+  "FelixCrossShardCommitApplyWithoutLock violates NoForgedApply"
+  "FelixCrossShardCommitNoTokenCheck violates NoForgedApply"
 )
 registered=("${expectations[@]}")
 if [ "$mode" = simulate ] || [ -n "${affected_walks:-}" ]; then registered=("${walks[@]}"); fi
@@ -1110,58 +891,6 @@ if [ "$#" -gt 0 ]; then
   done
 fi
 
-# FelixShardCpDown, FelixShardCpDownPreVoteUnbounded and
-# FelixShardCpDownStandBehindDeadOnly are not registered: none finishes in
-# five hours in CI (docs/formal/README.md has how far each got). Nor are
-# FelixShardCpLive and FelixShardCpLiveNoStandBehindBallot, which run past a
-# pull request's hour, and FelixShardElectAdoptAboveKeptSetReissued, which
-# had not finished after seven minutes and 3.9M distinct states on a laptop.
-# FelixShardCpLiveRefusals does not finish on a laptop either, and its twin
-# FelixShardCpLiveRefusalsUnknownNoBallot has found no violation yet.
-# FelixShardCpLiveSkippedGeneration, FelixShardCpLive cut down to the #2024
-# scenario, runs past it too and is checked nightly (tla-walk.yml); its
-# violating twin stays registered.
-# FelixShardElectSwap is not registered: it does not finish in one run, so
-# it is checked in pieces split at the cut-over. The eleven that take under 45
-# minutes are registered above; FelixShardElectSwapKeep0, the four
-# FelixShardElectSwap{Keep0,Keep1,Keep2,Drop2}Stood and
-# FelixShardElectSwapDrop{0,1}StoodSeveralDest run in the nightly exhaustive
-# job (tla-walk.yml).
-# FelixShardElectSwapFlip is checked the same way, in twenty pieces. The nine
-# under 45 minutes are registered above; FelixShardElectSwapFlip{Keep0,Drop0},
-# the four FelixShardElectSwapFlip{Keep,Drop}{0,1}StoodOneDest (each the same
-# states as its unstood twin), FelixShardElectSwapFlipKeep0StoodOneOther and
-# the four FelixShardElectSwapFlip{Keep,Drop}{0,1}StoodSeveralDest run nightly.
-# So is FelixShardElectSwapFlipJoinLags.
-# So are FelixShardElectWipeNonVoter{Twice,Failover,FailoverWipesLeader,
-# WipesLeader,Setless,Groups}: each runs well over an hour on a four-core runner. Their
-# violating twins and witnesses stay registered.
-# So is FelixShardCpLiveReleasedFull, the registered FelixShardCpLiveReleased
-# with every first leader, any number of stops and adoption up to 2. It ran
-# past six hours twice, so nothing checks it yet, not even the nightly job.
-# So is FelixShardCpLiveNoOwnBallotRefused, the single-fix twin of FelixShardCpLive
-# without OwnBallotRefused. It needs adoption up to 4 and a restart; cut to one
-# election and one stop it still reached 37M distinct states and 6 h on a CI
-# runner without finishing, and at adoption 3 it passes. FelixShardCpLiveMain
-# (every fix off) still shows the same violation.
-# So are FelixShardUnifiedReadmitFull and FelixShardUnifiedDropEvidencedFull,
-# the registered Readmit and DropEvidenced with one client write.
-# So is FelixShardElectRename, which is checked in pieces
-# (FelixShardElectRename{Keep,Drop}{0,1}{,Stood...}): the twelve that fit a
-# pull request's shards are registered above.
-# FelixShardElectRename{Keep0,Drop0,Keep1}StoodSeveralDest,
-# FelixShardElectRenameDrop0StoodOneOther and the four StoodOneDest pieces run
-# nightly (tla-walk.yml). The cut-over overwrites everything the destination's
-# stand wrote, so the StoodOneDest pieces should reach the same states as the
-# pieces where nobody stood; that is argued, not measured. Its
-# witnesses and the two rename walks stay registered.
-# FelixShardElectAdoptFailover is checked in pieces split at the first
-# failover (FelixShardElectAdoptFailover{Same,Apart}{0,1}{,Stood}Gen{2,3,4}).
-# The twelve registered above are empty: no first failover reaches them, and
-# each checks it stays so. FelixShardElectAdoptFailover{Same0,Apart0,Apart1,Same1}Gen4
-# and Same1Gen2 run nightly. Same{0,1}Gen{2,3} without Same1Gen2, Apart{0,1}Gen3
-# did not finish in six hours, so nothing checks them yet. Same{0,1}StoodGen2
-# are split again (Stood{One,Several}{Dest,Other}) and not measured yet.
 # FelixRaftReformStaleMembershipFull, FelixRaftReformStaleMembershipTwoMoves
 # and FelixRaftLeaseAckWide are not registered: each is registered once a
 # dispatch run gives its declared outcome.
@@ -1179,12 +908,14 @@ fi
 # on a box, queue still growing), FelixRaftWrittenReformReplacedFull and
 # FelixRaftReformReplacedDisk are not registered: they run past a pull
 # request's time; run them as a TLA workflow dispatch.
-# FelixRaftWrittenReform{VouchDeadFive,Gate,GateOpen} and
 # FelixRaftWrittenCommitsReformJoint{Dead,DeadOneSet,CutDead} are not
-# registered: in main run 43961999904 none finished in its CI runner's time
-# (the two Joint{Dead,DeadOneSet} filled the runner's disk past 440M distinct
-# states), and neither twin had violated. VouchDeadFive and JointCutDead run
-# nightly (tla-walk.yml); the two twins are walked there (#2729).
+# registered: under their scopes none finished in six hours on a CI runner
+# (run 45097934400; 335M, 242M and 169M distinct states). JointCutDead runs
+# nightly. JointDead and JointDeadOneSet run there as well, reported only
+# (tla-walk.yml, #2729); FelixRaftWrittenCommitsReformJointDeadOneSetDirected
+# reaches JointDeadOneSet's violation in seconds and is registered.
+# FelixRaftReformKeptPurgeSmall passes in 1 h 49 min and runs nightly
+# (tla-walk.yml); FelixRaftReformKeptPurge runs past four hours.
 # FelixRaftReformKeptTerms passes in 56 minutes and
 # FelixRaftReformTwoReformsOldRestore in 4 h 16 min on a CI runner, past a
 # pull request's hour, so they are not registered and run nightly
@@ -1195,12 +926,25 @@ fi
 # (191M distinct states) in 90 minutes on 16 cores, about ten hours on a CI
 # runner by its siblings' times, past the nightly job's six. Run it on a
 # build box.
-# FelixRaftPlacementFull (160 minutes on a CI runner) and
-# FelixRaftPlacementRewindSpare (176 minutes) run nightly (tla-walk.yml).
+# FelixRaftPipeline (157M distinct, 3 h 25 min on a CI runner) and
+# FelixRaftPipelineWide (165M, 3 h 37 min) run nightly (tla-walk.yml).
+# FelixRaftPipelineCrash did not finish in five hours at three sends. CI
+# checks FelixRaftPipelineCrashSmall (one term, 7.8M distinct, 10 minutes)
+# and, nightly, FelixRaftPipelineCrashBlank (no write, two terms, 103M, 1 h
+# 12 min; run 47049853484).
+# FelixRaftPlacementFull (160 minutes on a CI runner), its one-change-of-term
+# sibling FelixRaftPlacementFullC1 (52 minutes), FelixRaftPlacementRewindSpare
+# (176 minutes) and FelixRaftPlacementDirectTerms (4 h 49 min) run nightly
+# (tla-walk.yml).
+# FelixRaftPlacementStaleWipeRewind (about eight hours) is run with
+# scripts/tla-long-gcp.sh before each release tag; its last result is in the
+# release-gate row. A hosted runner stopped at 39.9M of about 47M distinct
+# states after six hours (run 46961334861). FelixRaftPlacementStaleWipeRewindC2
+# is its cheaper registered form.
 # FelixRaftPlacementMoveWipeFull did not finish in three hours and
 # FelixRaftPlacementTransferMoveFull, TransferMove with a write, not in six,
 # so nothing checks them yet (issue 2497).
-# FelixRaftPlacement{DirectTerms,MoveWipeTwoMoves,TransferMoveWipe,
+# FelixRaftPlacement{MoveWipeTwoMoves,TransferMoveWipe,
 # StaleWipeRewindNoAck} did not finish in six hours on a CI runner, and
 # FelixRaftPlacement{StaleReturnWipe,StaleReturnWipeAnyVersion} ran past
 # 45 minutes on a build box at their bounds; each is registered once a
@@ -1210,6 +954,15 @@ fi
 # FelixHeadTrim is not registered: its dispatch (run 43870273108) passed 29 of
 # 30 shards and shard 0 hit the six hour limit at depth 34 with no violation
 # (1.75B states, 244M distinct).
+# FelixRaftReformBatchKept{TwoReforms,OldKept} and their NoEarlier twins are
+# not registered: none finished in three hours on a CI runner (run
+# 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
+# states and queues of 52M to 90M left. Each is registered once a run gives
+# it an outcome.
+# FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
+# ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
+# OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
+# (11.9M distinct).
 
 # Minutes each of the longer configurations takes on a four-core CI runner,
 # from the `Finished in` lines of a CI run (a new one is a guess until it has
@@ -1219,181 +972,40 @@ fi
 # A configuration missing here weighs one, so it is never left to
 # `--plan-heavy`: give a new heavy one its weight.
 weights=(
-  "FelixRaftReformKeptOldKept 12"
+  "FelixRaftPipelineCrashSmall 10"
+  "FelixRaftCacheFullCr0 8"
+  "FelixRaftCacheFullSn0 2"
+  "FelixRaftReformKeptOldKept 29"
   "FelixRaftReformKeptOldKeptCap 6"
-  "FelixShardMoveGiveUpKeep 22"
-  "FelixShardMoveGiveUpKeepLive 22"
-  "FelixShardMoveGiveUpFailoverLive 13"
-  "FelixShardMoveGiveUpFailoverDrop 3"
-  "FelixShardMoveGiveUpFourDrop 20"
-  "FelixShardElectUnclean 39"
-  "FelixShardElectUncleanNoStartRecord 7"
-  "FelixShardElectUncleanContinuingDoubted 50"
-  "FelixShardElectUncleanVouchOnShip 2"
-  "FelixShardElectLiveUncleanLed 2"
-  "FelixShardFencedAckMoveShort 60"
-  "FelixShardFencedAckMovePromoted 235"
-  "FelixShardWipeStripped 29"
-  "FelixShardFencedAckMoveCancelShort 95"
-  "FelixShardFencedAckStagedMoveShort 65"
-  "FelixShardFencedAckTwoPromotionsStart 60"
-  "FelixShardFencedCache 51"
-  "FelixShardReadsRound 35"
-  "FelixShardSessionsGroupRound 30"
+  "FelixRaftReformKeptCampaign 5"
+  "FelixRaftReformKeptPurgeHappens 8"
+  "FelixRaftReformKeptPurgeLogOnly 2"
   "FelixGroupsSplitSources 17"
-  "FelixShardFencedAck 28"
   "FelixGroups 24"
   "FelixHeadTrimCrash 240"
   "FelixHeadTrimTwoPromotions 2"
   "FelixHeadTrimCrashTwoPromotions 3"
-  "FelixShardFigure8CutOver 19"
-  "FelixShard 12"
-  "FelixShardWipeFull 7"
-  "FelixShardLeaderCrashGivesUp 3"
-  "FelixShardProcessCrashKeepsId 15"
-  "FelixShardLeaderProcessCrash 63"
-  "FelixShardLeaderCrashReclaim 3"
-  "FelixShardFencedWipe 33"
-  "FelixShardFencedCrash 30"
-  "FelixShardFencedCrashInheritedCounts 3"
-  "FelixShardFencedLeaderCrashTwiceNamesByInheritance 21"
-  "FelixShardFencedPromotion 12"
-  "FelixShardCancelResend 11"
-  "FelixShardFigure8FollowerAcks 10"
-  "FelixShardFigure8AckWait 10"
-  "FelixShardCancel 10"
-  "FelixShardReportFloor 10"
-  "FelixShardAckWithoutLease 6"
-  "FelixShardFigure8 7"
-  "FelixShardUnifiedRestore 68"
-  "FelixShardUnifiedDropEvidenced 167"
-  "FelixShardUnifiedReadmit 83"
-  "FelixShardUnified 32"
-  "FelixShardUnifiedMixed 20"
-  "FelixShardUnifiedCpLiveReadmitUnopened 10"
-  "FelixShardUnifiedLearnerBlockingTwo 96"
-  "FelixShardUnifiedLearnerBlocking 8"
-  "FelixShardUnifiedLearnerVariantDropped 5"
-  "FelixShardUnifiedIdleVouchWrite 16"
-  "FelixShardUnifiedCpLiveMoveRotated 1"
-  "FelixShardUnifiedCpLiveMoveRotatedLegacy 1"
-  "FelixShardUnifiedTwoRotated 1"
-  "FelixShardUnifiedTwoRotatedForgets 1"
-  "FelixShardUnifiedSets 7"
-  "FelixShardUnifiedCpLiveMoveDoubted 3"
-  "FelixShardUnifiedVouchMark 3"
-  "FelixShardUnifiedContinuingDoubtedLegacy 2"
-  "FelixShardRealMargins 6"
-  "FelixShardRealMarginsLease 4"
-  "FelixShardFencedAckSeat 15"
-  "FelixShardFencedAckSeatPair 18"
-  "FelixShardFencedAckUndoPair 16"
-  "FelixShardFencedAckTrim 10"
-  "FelixShardFollowerLabels 6"
-  "FelixShardHandoff 5"
-  "FelixShardHandoffAdmitAck 3"
-  "FelixShardIdempotentHandoff 5"
-  "FelixShardStalePlannerCas 5"
-  "FelixShardLogOrder 3"
-  "FelixShardStagedMove 3"
-  "FelixShardElectHandoffLeaders 10"
-  "FelixShardElectAdopt 40"
-  "FelixShardElectPreVote 1"
-  "FelixShardElectAdoptPromote 10"
-  "FelixShardReplacedPendingLeft 3"
-  "FelixShardReplacedPendingLeftKept 5"
-  "FelixShardReplacedPendingLeftKeptLogBatchDrops 5"
-  "FelixShardReplacedPendingLeftTwice 30"
-  "FelixShardReplacedPendingLeftTwiceAllLog 25"
-  "FelixShardReplacedPendingLeftTwiceAll 21"
-  "FelixShardReplacedPendingLeftTwiceAllLogBatchDrops 19"
-  "FelixShardReplacedPendingLeftTwiceAllLogReportNoFloor 42"
-  "FelixShardElectReissue 1"
-  "FelixShardElectReissueReplaceBatchSet 2"
-  "FelixShardElectLiveReissue 10"
-  "FelixShardElectRouteLag 12"
-  "FelixShardElectRouteLagReportOnly 18"
-  "FelixShardElectRouteLagNoFix 2"
-  "FelixShardElectRouteLagFence 27"
-  "FelixShardElectRouteLagFenceNoFix 1"
-  "FelixShardElectRouteLagReportStore 68"
-  "FelixShardElectRouteLagFenceReportStore 69"
-  "FelixShardElectRenameKeep1StoodOneOtherReportStore 4"
-  "FelixShardElectRenameDrop1StoodOneOtherReportStore 4"
-  "FelixShardElectAdoptFailoverApart0Gen2 5"
-  "FelixShardElectAdoptFailoverApart1Gen2 5"
-  "FelixShardElectAdoptFailoverApart0StoodGen2 5"
-  "FelixShardElectAdoptFailoverApart1StoodGen2 5"
-  "FelixShardElectAdoptFailoverSame0StoodGen3 4"
-  "FelixShardElectAdoptFailoverApart0StoodGen3 4"
-  "FelixShardElectAdoptFailoverSame1StoodGen3 3"
-  "FelixShardElectAdoptFailoverApart1StoodGen3 5"
-  "FelixShardElectAdoptFailoverSame0StoodGen4 5"
-  "FelixShardElectAdoptFailoverApart0StoodGen4 4"
-  "FelixShardElectAdoptFailoverSame1StoodGen4 3"
-  "FelixShardElectAdoptFailoverApart1StoodGen4 5"
-  "FelixShardSwapCounters 40"
-  "FelixShardSessionsSubscriber 4"
-  "FelixShardSuspicion 2"
-  "FelixShardSuspicionWipeRoutes 3"
-  "FelixShardSuspicionWipeUnbacked 2"
-  "FelixShardElectWipeOracle 12"
-  "FelixShardElectWipeNonVoter 45"
-  "FelixShardElectWipeNonVoterCreates 6"
-  "FelixShardElectWipeNonVoterCreatesReadmits 2"
-  "FelixShardElectWipeNonVoterWipesLeader 40"
-  "FelixShardElectWipeNonVoterTwice 60"
-  "FelixShardElectWipeNonVoterFailover 90"
-  "FelixShardElectWipeNonVoterFailoverWipesLeader 100"
-  "FelixShardElectWipeNonVoterSetless 120"
-  "FelixShardElectWipeNonVoterGroups 120"
-  "FelixShardElectWipeNonVoterGroupsKeepDropsMark 35"
-  "FelixShardElectWipeNonVoterIdlessCreation 12"
-  "FelixShardElectWipeNonVoterCountersUnchecked 8"
-  "FelixShardElectWipeNonVoterReclaim 21"
-  "FelixShardElectWipeNonVoterReclaimLive 5"
-  "FelixShardElectSwapKeep1 2"
-  "FelixShardElectSwapKeep2 1"
-  "FelixShardElectSwapDrop0 4"
-  "FelixShardElectSwapDrop1 1"
-  "FelixShardElectSwapDrop2 5"
-  "FelixShardElectSwapDrop2DropsChange 6"
-  "FelixShardElectSwapKeep2DropsChange 9"
-  "FelixShardElectSwapDrop0StoodOneDest 2"
-  "FelixShardElectSwapDrop0StoodOneOther 1"
-  "FelixShardElectSwapDrop0StoodSeveralOther 1"
-  "FelixShardElectSwapDrop1StoodOneDest 1"
-  "FelixShardElectSwapDrop1StoodOneOther 5"
-  "FelixShardElectSwapFlipKeep1 2"
-  "FelixShardElectSwapFlipDrop1 1"
-  "FelixShardElectSwapFlipKeep1StoodOneOther 2"
-  "FelixShardElectSwapFlipDrop1StoodOneOther 1"
-  "FelixShardElectSwapFlipDrop0StoodOneOther 1"
-  "FelixShardElectRenameKeep0 12"
-  "FelixShardElectRenameKeep1 8"
-  "FelixShardElectRenameDrop0 6"
-  "FelixShardElectRenameDrop1 6"
-  "FelixShardElectRenameKeep0StoodOneOther 4"
-  "FelixShardElectRenameKeep1StoodOneOther 2"
-  "FelixShardElectRenameDrop1StoodOneOther 3"
-  "FelixShardElectRenameDrop1StoodSeveralDest 11"
-  "FelixShardElectStepDown 3"
-  "FelixShardHandoffLeaderAck 3"
-  "FelixShardCpLiveNoOverlayRefused 6"
-  "FelixShardCpLiveNoHaltReported 5"
-  "FelixShardCpLiveNoAboveReported 6"
-  "FelixShardCpLiveReleased 34"
-  "FelixShardCpLiveRefusalsCopyExcluded 2"
-  "FelixShardCpLiveRefusalsPinsForever 2"
-  "FelixShardElectRefusals 6"
-  "FelixShardCpLiveSkippedGenerationUnknownPrior 32"
-  "FelixShardCpDownNoSelfSuspicion 15"
   "FelixRaft 3"
   "FelixRaftCrashes 2"
   "FelixRaftSnapshot 6"
   "FelixRaftSnapshotReplace 6"
   "FelixRaftOffsetsFailover 7"
-  "FelixRaftFourTerms 45"
+  "FelixRaftEntries 7"
+  "FelixRaftEntriesFailover 85"
+  "FelixRaftEntriesSnapshot 62"
+  "FelixRaftEntriesSnapNextIsLast 5"
+  "FelixRaftEntriesSnapNextIsLastChecked 2"
+  "FelixRaftReformBatchAlone 7"
+  "FelixRaftReformBatchAloneTwoCuts 7"
+  "FelixRaftReformBatchKept 48"
+  "FelixRaftReformBatchKeptEarlierOneDeadNoEarlier 10"
+  "FelixRaftReformBatchKeptEarlierAllDead 15"
+  "FelixRaftReformBatchKeptEarlierAllDeadNoEarlier 2"
+  "FelixRaftReformBatchAbandon 43"
+  "FelixRaftEntriesSnapshotCrash 25"
+  "FelixRaftRestoreRepeatedBatch 11"
+  "FelixRaftRestoreRepeatedBatchSkewBucket 7"
+  "FelixRaftFourTerms 110"
   "FelixRaftTermsFull 59"
   "FelixRaftOffsetsFull 20"
   "FelixRaftSnapshotCrashes 21"
@@ -1416,17 +1028,17 @@ weights=(
   "FelixRaftPlacementStaleWipeNoVersion 60"
   "FelixRaftPlacementTransferMove 51"
   "FelixRaftPlacementRewindSpareCommitted 57"
-  "FelixRaftPlacementDirectTermsNoBarrier 46"
+  "FelixRaftPlacementDirectTermsNoBarrier 19"
   "FelixRaftPlacementPlacedTargetNoWrite 108"
   "FelixRaftPlacementStaleWipeTwoTerms 150"
-  "FelixRaftPlacementStaleWipeRewind 275"
   "FelixRaftPlacementStaleWipeRewindSameInc 191"
+  "FelixRaftPlacementStaleWipeRewindC2 150"
   "FelixRaftPlacementReturnWipe 2"
   "FelixRaftPlacementStaleFull 39"
   "FelixRaftPlacementSameId 2"
   "FelixRaftPlacementSameIdFive 14"
-  "FelixRaftPlacementSameIdFiveFloor 20"
   "FelixRaftPlacementTwoWipesFloor 2"
+  "FelixRaftPlacementTwoWipesFloorVotersOnly 2"
   "FelixRaftPlacementTwoWipesFloorBlock 2"
   "FelixRaftPlacementFormAfterWipes 2"
   "FelixRaftPlacementFormEarlyWipeFirstBoot 2"
@@ -1435,14 +1047,14 @@ weights=(
   "FelixRaftSwitchReseal 4"
   "FelixRaftSwitchFailoverWipe 60"
   "FelixRaftSwitchPowerLossLagAll 8"
-  "FelixRaftReform 3"
-  "FelixRaftReformTwoRotated 2"
+  "FelixRaftReform 9"
+  "FelixRaftReformTwoRotated 3"
   "FelixRaftReformOneReplica 2"
   "FelixRaftReformDead 2"
   "FelixRaftReformStaleMembershipTwoRotated 7"
   "FelixRaftReformStaleMembershipTwoMovesForgotten 20"
   "FelixRaftReformRejoinFull 13"
-  "FelixRaftReformTwoRotatedFull 15"
+  "FelixRaftReformTwoRotatedFull 47"
   "FelixRaftReformTwoRotatedOffsetsTerms 12"
   "FelixRaftSwitchGenZeroFull 37"
   "FelixRaftMembershipTerms 109"
@@ -1451,7 +1063,20 @@ weights=(
   "FelixRaftWrittenCommitsPowerCut 24"
   "FelixRaftWrittenCommitsReform 2"
   "FelixRaftWrittenCommitsReformTermsFloorHolder 70"
+  "FelixRaftWrittenReformGate 20"
+  "FelixRaftWrittenReformVouchDeadFive 45"
   "FelixRaftReformTwoReformsTrailingFloor 9"
+  "FelixRaftRestore 1"
+  "FelixRaftRestoreNoReserve 1"
+  "FelixRaftRestoreNoRaise 1"
+  "FelixRaftRestoreLeaderMoved 1"
+  "FelixRaftRestoreAfterBackup 1"
+  "FelixRaftRestoreGap 1"
+  "FelixRaftRestoreGapShort 1"
+  "FelixRaftRestoreRepeated 1"
+  "FelixRaftRestoreRepeatedNoTime 1"
+  "FelixRaftRestoreRepeatedEndGap 1"
+  "FelixRaftRestoreRepeatedMinApart 1"
   "FelixRaftBatch 18"
   "FelixRaftBatchKeepsCut 18"
   "FelixRaftStreamPurgeSmall 12"
@@ -1470,7 +1095,15 @@ weights=(
   "FelixRaftCondTwoTerms 40"
   "FelixRaftCondLeaderDecidesNoMembers 200"
   "FelixRaftCondBatch 20"
+  "FelixRaftCondPrecondition 165"
+  "FelixRaftCondBatchPrecondition 31"
+  "FelixRaftCondPreconditionThreeTerms 15"
+  "FelixRaftCondBatchPreconditionThreeTerms 20"
   "FelixRaftIdempotent 20"
+  "FelixRaftReads 8"
+  "FelixRaftReadsWritten 1"
+  "FelixRaftSessionsSubscriber 25"
+  "FelixRaftSessionsGroup 2"
   "FelixRaftLeaseAck 2"
   "FelixRaftLeaseDeliver 6"
   "FelixRaftLeaseRestart 6"
@@ -1517,6 +1150,9 @@ weights=(
   "FelixRaftSleepEnds 2"
   "FelixRaftSleepMidHandshake 87"
   "FelixRaftSleepWake 9"
+  "FelixRaftGroups 7"
+  "FelixRaftGroupsTwoChanges 20"
+  "FelixRaftReplace 70"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
@@ -1545,12 +1181,12 @@ pr_minutes=(
   "FelixRaftPlacementReseatWrites 8"
   "FelixRaftPlacementReturnWipe 3"
   "FelixRaftPlacementSameId 5"
-  "FelixRaftReform 3"
+  "FelixRaftReform 9"
   "FelixRaftReformOneReplica 2"
   "FelixRaftReformRejoinFull 13"
   "FelixRaftReformStaleMembershipTwoMovesForgotten 25"
   "FelixRaftReformStaleMembershipTwoRotated 5"
-  "FelixRaftReformTwoRotatedFull 15"
+  "FelixRaftReformTwoRotatedFull 47"
   "FelixRaftReformTwoRotatedOffsetsTerms 15"
   "FelixRaftSnapshot 7"
   "FelixRaftSnapshotCrashes 26"
@@ -1559,81 +1195,6 @@ pr_minutes=(
   "FelixRaftSwitchLag 3"
   "FelixRaftSwitchReseal 11"
   "FelixRaftTerms 2"
-  "FelixShard 9"
-  "FelixShardAckWithoutLease 5"
-  "FelixShardCancel 10"
-  "FelixShardCpLiveNoAboveReported 4"
-  "FelixShardCpLiveNoHaltReported 6"
-  "FelixShardCpLiveNoOverlayRefused 5"
-  "FelixShardCpLiveRefusalsPinsForever 2"
-  "FelixShardElectAdoptFailoverApart0Gen2 4"
-  "FelixShardElectAdoptFailoverApart0StoodGen2 3"
-  "FelixShardElectAdoptFailoverApart0StoodGen3 3"
-  "FelixShardElectAdoptFailoverApart0StoodGen4 4"
-  "FelixShardElectAdoptFailoverApart1Gen2 4"
-  "FelixShardElectAdoptFailoverApart1StoodGen2 5"
-  "FelixShardElectAdoptFailoverApart1StoodGen3 3"
-  "FelixShardElectAdoptFailoverApart1StoodGen4 5"
-  "FelixShardElectAdoptFailoverSame0StoodGen3 3"
-  "FelixShardElectAdoptFailoverSame0StoodGen4 3"
-  "FelixShardElectAdoptFailoverSame1StoodGen3 4"
-  "FelixShardElectAdoptFailoverSame1StoodGen4 4"
-  "FelixShardElectAdoptPromote 11"
-  "FelixShardElectHandoffLeaders 10"
-  "FelixShardElectLiveReissue 10"
-  "FelixShardElectLiveUncleanLed 4"
-  "FelixShardElectRefusals 5"
-  "FelixShardElectRenameDrop0 9"
-  "FelixShardElectRenameDrop1 11"
-  "FelixShardElectRenameDrop1StoodOneOther 1"
-  "FelixShardElectRenameKeep0StoodOneOther 3"
-  "FelixShardElectRenameKeep1 7"
-  "FelixShardElectRenameKeep1StoodOneOtherReportStore 3"
-  "FelixShardElectStepDown 2"
-  "FelixShardElectSwapDrop0 4"
-  "FelixShardElectSwapDrop0StoodOneDest 4"
-  "FelixShardElectSwapDrop1StoodOneOther 1"
-  "FelixShardElectSwapDrop2 1"
-  "FelixShardElectSwapDrop2DropsChange 4"
-  "FelixShardElectSwapKeep2DropsChange 10"
-  "FelixShardElectUncleanNoStartRecord 12"
-  "FelixShardElectUncleanVouchOnShip 3"
-  "FelixShardElectWipeNonVoterCountersUnchecked 10"
-  "FelixShardElectWipeNonVoterCreates 6"
-  "FelixShardElectWipeNonVoterReclaimLive 5"
-  "FelixShardFencedAckTrim 11"
-  "FelixShardFencedCrashInheritedCounts 1"
-  "FelixShardFigure8 4"
-  "FelixShardFigure8AckWait 7"
-  "FelixShardFigure8FollowerAcks 12"
-  "FelixShardFollowerLabels 7"
-  "FelixShardHandoff 6"
-  "FelixShardHandoffAdmitAck 3"
-  "FelixShardHandoffLeaderAck 3"
-  "FelixShardIdempotentHandoff 4"
-  "FelixShardLeaderCrashGivesUp 1"
-  "FelixShardLeaderCrashReclaim 1"
-  "FelixShardLease 2"
-  "FelixShardLeaseRoutesHeartbeat 2"
-  "FelixShardLogOrder 4"
-  "FelixShardMoveGiveUpFailoverDrop 2"
-  "FelixShardRealMargins 4"
-  "FelixShardRealMarginsLease 6"
-  "FelixShardReplacedPendingLeftKept 3"
-  "FelixShardReplacedPendingLeftKeptLogBatchDrops 5"
-  "FelixShardReportFloor 13"
-  "FelixShardSessionsSubscriber 3"
-  "FelixShardStagedMove 5"
-  "FelixShardStalePlannerCas 4"
-  "FelixShardSuspicion 2"
-  "FelixShardSuspicionWipeRoutes 1"
-  "FelixShardUnifiedContinuingDoubtedLegacy 3"
-  "FelixShardUnifiedCpLiveMoveDoubted 2"
-  "FelixShardUnifiedCpLiveReadmitUnopened 12"
-  "FelixShardUnifiedLearnerBlocking 6"
-  "FelixShardUnifiedLearnerVariantDropped 2"
-  "FelixShardUnifiedSets 7"
-  "FelixShardWipeFull 5"
   "FelixRaftCache 6"
   "FelixRaftCacheClock 13"
   "FelixRaftCacheClockSnapshot 26"
@@ -1886,18 +1447,15 @@ fi
 # `TLA_QUICK=1` leaves out the registered configurations weighing more than
 # ten minutes, except changed ones of 30 minutes or less. A changed one over
 # 30 minutes is left to a job of its own (`--plan-heavy`). A changed .tla
-# does not pull in its heavy configurations: FelixShard.tla is behind most of
-# them. FelixRaft.tla and the track 4 modules beside it are the exceptions:
+# does not pull in its heavy configurations, except FelixRaft.tla and the track 4 modules beside it are the exceptions:
 # a change to one counts as a change to each of its configurations (see
 # `changed_cfgs`). Pull requests check that tier; the rest run when the spec
-# changes on main. Configurations named on the command line always run. FelixShard,
-# the base configuration every other one varies, runs on every pull request
-# whatever its weight.
+# changes on main. Configurations named on the command line always run.
 if [ -n "${TLA_QUICK:-}" ] && [ "$#" -eq 0 ] && [ -z "${affected_walks:-}" ]; then
   quick=()
   for entry in ${selected[@]+"${selected[@]}"}; do
     weight="$(weight_of "${entry%% *}")"
-    if [ "$weight" -le 10 ] || [ "${entry%% *}" = FelixShard ]; then
+    if [ "$weight" -le 10 ]; then
       quick+=("$entry")
     elif [[ "$changed_cfgs" == *" ${entry%% *} "* ]]; then
       if [ "$weight" -le 30 ]; then
@@ -1990,15 +1548,6 @@ for entry in "${selected[@]}"; do
   # How often each action fired, from the report TLC prints at the end.
   if [ -n "${TLA_COVERAGE:-}" ]; then
     echo "$output" | grep -E '^<[A-Za-z0-9_]+ line' | tail -n 80 || true
-    for op in $TLA_COVERAGE; do
-      [ "$op" = 1 ] && continue
-      # The definition runs from its first line to the next blank one.
-      range="$(awk -v op="$op" '$0 ~ "^" op "(\\(| ==)" { s = NR } s && !e && NR > s && /^$/ { e = NR } END { print s, e }' "$SPEC_DIR/FelixShard.tla")"
-      echo "-- $op (FelixShard.tla lines $range)"
-      echo "$output" | awk -v r="$range" 'BEGIN { split(r, a, " ") }
-        match($0, /line [0-9]+, col [0-9]+ to line [0-9]+, col [0-9]+ of module FelixShard:/) {
-          split(substr($0, RSTART + 5), n, ","); if (n[1] + 0 >= a[1] && n[1] + 0 < a[2]) print }' | head -n 120 || true
-    done
   fi
   # A walk that ran out its budget without a violation is a clean run.
   clean=0

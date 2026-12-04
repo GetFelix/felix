@@ -114,7 +114,7 @@ felixctl rbac policy add role:lobby-members cache:acme/default/app.members.lobby
 ```
 
 Assigning a person to the `role:lobby-members` role is the other half; see
-[Security](/features/security/#rbac-model-casbin) for assignments. Then run the
+[Security](/security/authentication/#rbac-model-casbin) for assignments. Then run the
 gateway next to the cluster:
 
 ```bash
@@ -142,9 +142,9 @@ client.subscribe("ops", "live");
 await client.publish("ops", new TextEncoder().encode("hello"));
 ```
 
-Joining a room that mirrors state follows one rule: subscribe first, wait for
-`subscribed`, then read the cache snapshot. Reading first loses whatever is
-published in between. felix-canvas does this for its snapshot, and subscribes
+When you join a room that mirrors state, subscribe first, wait for
+`subscribed`, then read the cache snapshot. If you read first, you lose whatever
+is published in between. felix-canvas does this for its snapshot, and subscribes
 again from the snapshot's offset plus one to fill the gap.
 
 A native service skips the gateway. It subscribes with a Felix client and a
@@ -163,7 +163,7 @@ while let Some(event) = subscription.next_event().await? {
 }
 ```
 
-Two applications show the pattern end to end.
+Two applications use this pattern end to end.
 [felix-canvas](/built-on-felix/canvas/) is a multiplayer whiteboard in which each
 room is a gateway scope, edits are a durable stream, cursors an in-memory stream
 and the member list a cache watch with a 30 second TTL, all served by the stock
@@ -179,7 +179,8 @@ holds the browser connections, authenticates each one, and relays between the
 sockets and a backend: Redis pub/sub, Kafka, NATS or a database change feed. The
 tier needs sticky routing or a shared session store, a reconnect strategy that
 tolerates a thundering herd after a deploy, per-connection backpressure so one
-slow phone cannot grow a node's memory, and a way to resume after a drop. Authorization is the hard part: the application code decides on every
+slow phone cannot grow a node's memory, and a way to resume after a drop.
+Authorization is the riskiest piece: the application code decides on every
 message which room a socket may touch, so a bug in that code is a data leak.
 
 Hosted realtime services such as Pusher or Ably take that tier off your hands,
@@ -228,6 +229,6 @@ have to delegate each user's token, and the gateway does not do that yet.
 
 - [Browsers (felix-gateway)](/clients/browsers/) for every setting and message
 - [felix-canvas](/built-on-felix/canvas/), [felix-arena](/built-on-felix/arena/), [felix-metro](/built-on-felix/metro/) and [felix-blocks](/built-on-felix/blocks/)
-- [Security](/features/security/) for token exchange and narrowing
+- [Authentication and RBAC](/security/authentication/) for token exchange and narrowing
 - [QUIC transport](/features/quic-transport/)
 - [Config and feature flags](/use-cases/config-and-feature-flags/) and [Live updates at high fanout](/use-cases/live-fanout/)

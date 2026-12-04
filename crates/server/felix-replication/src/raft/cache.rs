@@ -9,22 +9,31 @@
 //! `docs/per-shard-raft.md`, "Cache and counters", the design.
 
 mod layers;
+mod recent;
 mod record;
+mod size;
 mod snapshot;
 mod state;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::io;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+#[cfg(test)]
+pub(crate) use recent::WINDOW_MICROS;
+pub(crate) use recent::{Change, MARK_RETRY_MICROS};
 pub(crate) use record::{CacheCommand, Request};
+#[cfg(test)]
+pub(crate) use size::Bound;
 #[cfg(test)]
 pub(crate) use snapshot::{ENCODED, restores_of};
 #[cfg(test)]
 pub(crate) use state::floor;
-pub(crate) use state::{Answer, CacheState, Cut, Read, stamp};
+pub(crate) use state::{Answer, CacheState, Cut, Read, Watched, stamp};
+pub(crate) use watch::{CacheWatch, WatchSignal};
 
 use super::codec::invalid;
 

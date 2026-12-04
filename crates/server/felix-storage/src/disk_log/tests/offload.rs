@@ -162,6 +162,7 @@ async fn a_pass_copies_every_sealed_segment_and_keeps_them_without_a_bound() {
     log.enforce_retention_now().await.expect("pass");
     assert_eq!(*log.inner.manifest.lock(), recorded);
     log.shutdown().await.expect("shutdown");
+    drop(log);
     assert_nothing_lost(dir.path(), &config, "after a pass")
         .await
         .shutdown()
@@ -191,6 +192,7 @@ async fn retention_with_offload_deletes_only_recorded_segments() {
         .expect_err("trimmed");
     assert!(matches!(err, StorageError::Trimmed { .. }), "{err}");
     log.shutdown().await.expect("shutdown");
+    drop(log);
     assert_nothing_lost(dir.path(), &config, "after retention")
         .await
         .shutdown()
@@ -305,6 +307,7 @@ async fn a_copy_that_fails_verification_is_not_recorded_and_its_segment_stays() 
     log.enforce_retention_now().await.expect("pass");
     assert!(log.base_offset() > 0);
     log.shutdown().await.expect("shutdown");
+    drop(log);
     assert_nothing_lost(dir.path(), &config, "after a retried copy")
         .await
         .shutdown()
@@ -323,7 +326,14 @@ async fn crash_at(stop: Stop) {
         .await
         .expect_err("the armed stop fires");
     let image = crash_image(dir.path());
-    log.shutdown().await.expect("shutdown");
+    // A stop once the segment is off the list stops the log, as a failed
+    // unlink does, so its shutdown reports it.
+    let shut = log.shutdown().await;
+    assert_eq!(
+        shut.is_err(),
+        matches!(stop, Stop::Unlinked),
+        "{stop:?}: {shut:?}"
+    );
 
     let config = offload_config(image.path(), tight_retention());
     let recovered = assert_nothing_lost(image.path(), &config, &format!("{stop:?}")).await;
@@ -345,6 +355,7 @@ async fn crash_at(stop: Stop) {
     recovered.enforce_retention_now().await.expect("pass");
     assert!(recovered.base_offset() > 0);
     recovered.shutdown().await.expect("shutdown");
+    drop(recovered);
     assert_nothing_lost(image.path(), &config, &format!("{stop:?}, then a pass"))
         .await
         .shutdown()
@@ -614,7 +625,13 @@ async fn a_power_loss_at_any_offload_step_loses_nothing() {
             }
         }
     }
-    log.shutdown().await.expect("shutdown");
+    // The last stop was after the unlink began, which stops the log as a
+    // failed unlink does, so its shutdown reports it.
+    let shut = log.shutdown().await;
+    assert!(
+        matches!(&shut, Err(StorageError::Poisoned { reason, .. }) if reason.contains("segment removal")),
+        "{shut:?}"
+    );
 }
 
 /// A failed sync of an upload stops offloading to that archive: a retry

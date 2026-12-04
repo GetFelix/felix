@@ -13,6 +13,7 @@ pub(crate) use cache_watch::{WatchProgress, WatchStep, WatchTarget};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -211,10 +212,19 @@ impl ClusterSubscription {
             };
             let cluster = Arc::clone(&self.cluster);
             let last_offset = self.last_offset;
+            let started = self.started();
             let (tenant_id, namespace, stream, shard) = self.shard_key();
             self.pending = Some(Pending::spawn(Resubscribe::AfterMove, async move {
                 cluster
-                    .follow_moved_shard(&tenant_id, &namespace, &stream, shard, &moved, last_offset)
+                    .follow_moved_shard(
+                        &tenant_id,
+                        &namespace,
+                        &stream,
+                        shard,
+                        &moved,
+                        last_offset,
+                        started,
+                    )
                     .await
             }));
         }
@@ -236,9 +246,15 @@ impl ClusterSubscription {
     fn resume_point(&self) -> Option<StartPosition> {
         self.last_offset
             .map(|last| last.saturating_add(1))
-            .or(self.subscription.start_offset())
-            .or(self.subscription.live_offset())
+            .or(self.started())
             .map(StartPosition::Offset)
+    }
+
+    /// Where this subscription began, as the broker answered it.
+    fn started(&self) -> Option<u64> {
+        self.subscription
+            .start_offset()
+            .or(self.subscription.live_offset())
     }
 
     fn shard_key(&self) -> (String, String, String, u32) {
@@ -296,14 +312,9 @@ impl Client {
         shard: u32,
         start: StartPosition,
     ) -> Result<(Arc<Connection>, Subscription)> {
+        let cursor = AtomicUsize::new(0);
         self.reopen_after_loss(lost_client, || {
-            self.subscribe_shard_following_redirects(
-                tenant_id,
-                namespace,
-                stream,
-                shard,
-                Some(start),
-            )
+            self.subscribe_shard_rotating(&cursor, tenant_id, namespace, stream, shard, Some(start))
         })
         .await
         .with_context(|| {
@@ -350,7 +361,9 @@ impl Client {
     }
 
     /// Subscribe to a shard on its new owner after `moved` ended the old
-    /// subscription, resuming where that one left off.
+    /// subscription, resuming where that one left off. `started` is where the
+    /// old subscription began; see [`resume_position`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn follow_moved_shard(
         &self,
         tenant_id: &str,
@@ -359,13 +372,42 @@ impl Client {
         shard: u32,
         moved: &ShardMoved,
         last_offset: Option<u64>,
+        started: Option<u64>,
     ) -> Result<(Arc<Connection>, Subscription)> {
-        let start = resume_position(last_offset, moved.resume_from);
+        let start = resume_position(last_offset, moved.resume_from, started);
         self.on_new_owner(moved, |first| {
             self.subscribe_shard_via(first, tenant_id, namespace, stream, shard, Some(start))
         })
         .await
         .with_context(|| format!("follow shard {shard} of {stream} after it moved"))
+    }
+
+    /// The `rotation`th broker of the entry broker and then every other
+    /// known one, falling back to the entry broker when it cannot be dialled.
+    async fn rotated_entry(&self, rotation: usize) -> Arc<Connection> {
+        let entry = self.client().await;
+        if rotation == 0 {
+            return entry;
+        }
+        let entry_addr = entry.dialled();
+        let mut book = vec![entry_addr];
+        book.extend(
+            self.endpoints()
+                .await
+                .into_iter()
+                .filter(|addr| *addr != entry_addr),
+        );
+        let addr = book[rotation % book.len()];
+        if addr == entry_addr {
+            return entry;
+        }
+        match self.connect_to(addr).await {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::debug!(error = %err, %addr, "broker unreachable; asking the entry broker");
+                entry
+            }
+        }
     }
 
     /// Open a reader of a moved shard on its new owner with `open`, given the
@@ -374,7 +416,9 @@ impl Client {
     /// The broker named in `moved` is asked first, since it is usually right;
     /// otherwise the entry broker, which redirects. The new owner can refuse
     /// until it has taken over, so this retries with backoff until the
-    /// policy's deadline.
+    /// policy's deadline. Without a named owner, a broker that refuses with
+    /// `shard_unavailable` or does not answer gives way to the next known
+    /// broker.
     pub(crate) async fn on_new_owner<T, F, Fut>(&self, moved: &ShardMoved, open: F) -> Result<T>
     where
         F: Fn(Arc<Connection>) -> Fut,
@@ -387,6 +431,10 @@ impl Client {
         };
         let mut hinted: Option<Arc<Connection>> = None;
         let mut attempt = 0usize;
+        // Which known broker to ask when no owner is named. A move with none
+        // can come from a member that lost its leader, and the entry broker
+        // may be that member, cut off with no leader to hear of.
+        let mut rotation = 0usize;
         loop {
             let (first, via_entry) = match (&hinted, hint) {
                 (Some(client), _) => (Arc::clone(client), false),
@@ -398,7 +446,7 @@ impl Client {
                         (self.client().await, true)
                     }
                 },
-                (None, None) => (self.client().await, true),
+                (None, None) => (self.rotated_entry(rotation).await, true),
             };
             let error = match open(Arc::clone(&first)).await {
                 Ok(opened) => return Ok(opened),
@@ -406,6 +454,9 @@ impl Client {
             };
             if next_step(&error, Attempt::default()) == Next::Fail {
                 return Err(error);
+            }
+            if via_entry && moved_on_from(&error) {
+                rotation += 1;
             }
             let delay = self.policy.delay_before(attempt);
             if Instant::now() + delay >= deadline {
@@ -425,22 +476,37 @@ impl Client {
     }
 }
 
-/// Where to resume a subscription whose shard moved, given the last offset it
-/// delivered and the broker's `resume_from`.
+/// Whether a broker asked for a moved shard should give way to the next one
+/// known: it cannot serve the shard yet, or did not answer.
+fn moved_on_from(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<crate::BrokerError>() {
+        Some(broker) => broker.code == felix_wire::ErrorCode::ShardUnavailable,
+        None => true,
+    }
+}
+
+/// Where to resume a subscription that moved or was lost, given the last
+/// offset it delivered, the broker's `resume_from`, and where it `started`.
 ///
 /// `resume_from` is the stream position: every record below it was offered to
 /// the subscriber. Taking the max with `last + 1` matters because a record
 /// fanned out just before the move can still reach the subscriber, putting
 /// `last + 1` past it. Records the subscriber's queue dropped stay dropped, as
-/// they would without a move. With neither, there is nothing to resume from,
-/// so the tail.
-pub(crate) fn resume_position(last_offset: Option<u64>, resume_from: Option<u64>) -> StartPosition {
+/// they would without a move. With neither (a deposed Raft leader's move, or a
+/// lost connection, before any event), it resumes where it started: `Latest`
+/// would skip whatever the new owner committed in between, with no offset jump
+/// to show it. The tail only when even that is unknown.
+pub(crate) fn resume_position(
+    last_offset: Option<u64>,
+    resume_from: Option<u64>,
+    started: Option<u64>,
+) -> StartPosition {
     let after_last = last_offset.map(|last| last.saturating_add(1));
     match (after_last, resume_from) {
         (Some(next), Some(from)) => StartPosition::Offset(next.max(from)),
         (None, Some(from)) => StartPosition::Offset(from),
         (Some(next), None) => StartPosition::Offset(next),
-        (None, None) => StartPosition::Latest,
+        (None, None) => started.map_or(StartPosition::Latest, StartPosition::Offset),
     }
 }
 

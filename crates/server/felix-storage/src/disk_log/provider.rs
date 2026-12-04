@@ -56,12 +56,9 @@ impl std::fmt::Debug for OpenHook {
 }
 
 impl DiskLogProvider {
-    pub fn new(root: impl Into<PathBuf>, mut config: LogConfig) -> Result<Self> {
+    pub fn new(root: impl Into<PathBuf>, config: LogConfig) -> Result<Self> {
         config.validate()?;
         let root = root.into();
-        // Its own gate, so a config cloned from the caller's (a cache's, say)
-        // never moves onto v9 when this provider's logs do.
-        config.generations = crate::log::GenerationGate::under(root.clone());
         crate::io::create_dir_all_durable(&root)?;
         // Whatever a delete left before a crash or restart.
         incarnation::purge_in_background(root.clone());
@@ -86,13 +83,6 @@ impl DiskLogProvider {
 
     pub fn config(&self) -> &LogConfig {
         &self.config
-    }
-
-    /// Let this provider's logs start new segments in format v9 whenever
-    /// `check` says so, for every log open now or later. Only the first call
-    /// counts. See [`crate::log::GenerationGate`].
-    pub fn record_generations_when(&self, check: impl Fn() -> bool + Send + Sync + 'static) {
-        self.config.generations.open_when(check);
     }
 
     /// Open or return the cached log for `shard`.
@@ -175,6 +165,22 @@ impl DiskLogProvider {
         }
         let dir = layout::incarnation_dir(&self.root, shard, incarnation);
         engine_marker::claimed_for_raft(&dir, &layout::shard_label(shard)).map(Some)
+    }
+
+    /// Where a Raft member of `shard` at `incarnation` keeps its copy, for a
+    /// re-form survey to read: the directory [`Self::claim_for_raft`]
+    /// marked, or the one it would mark when nothing is there yet (which
+    /// reads as an empty copy). Marks and creates nothing.
+    ///
+    /// `None` when `incarnation` is not the stream's, or the directory
+    /// holds a log no Raft member claimed: neither is this broker's copy.
+    pub fn raft_dir(&self, shard: &ShardKey, incarnation: u64) -> Result<Option<PathBuf>> {
+        let dir = layout::incarnation_dir(&self.root, shard, incarnation);
+        Ok(match self.claimed_for_raft(shard, incarnation)? {
+            Some(true) => Some(dir),
+            Some(false) if !crate::fs::try_exists(&dir)? => Some(dir),
+            _ => None,
+        })
     }
 
     /// What [`Self::open_incarnation`] would return, when the log is open
@@ -557,6 +563,7 @@ impl DiskLogProvider {
                     base_offset,
                     self.sealed_files.clone(),
                     super::OtherCommit::Drop,
+                    None,
                 )
             },
             || StorageError::Closed(layout::shard_label(shard)),

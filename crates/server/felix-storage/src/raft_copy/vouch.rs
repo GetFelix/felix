@@ -50,6 +50,60 @@ pub struct GroupRecord<B> {
     /// before the leader was asked: the control plane's
     /// `ShardAssignment::ordered_voter_sets`. `None` when not recorded.
     pub ordered: Option<Vec<BTreeSet<VoterId<B>>>>,
+    /// Set when the operator re-forms the group from a backup point.
+    pub restore: Option<RestoreAt>,
+}
+
+/// How far past the time line (`RESTORE_OFFSETS_PER_MILLI` times the
+/// plan's time) a restore's epoch starts when the operator names no gap.
+pub const DEFAULT_OFFSET_GAP: u64 = 1 << 40;
+
+/// The smallest gap the control plane takes without the operator accepting
+/// a short one by name.
+pub const MIN_OFFSET_GAP: u64 = 1 << 32;
+
+/// The largest gap a restore takes. The bound a later restore or abandon
+/// checks assumes no earlier epoch started further above the line.
+/// `docs/per-shard-raft.md`, "A restore from a backup point is a re-form".
+pub const MAX_OFFSET_GAP: u64 = DEFAULT_OFFSET_GAP;
+
+/// The slope of the time line a restore starts on, in offsets per
+/// millisecond of control-plane wall time (16 per microsecond). Safety
+/// assumes a shard gives out offsets at no more than half of it, which
+/// leaves room for clock skew between the control-plane nodes that plan
+/// two restores. `docs/per-shard-raft.md`, "A restore from a backup point
+/// is a re-form".
+pub const RESTORE_OFFSETS_PER_MILLI: u64 = 1 << 14;
+
+/// A re-form from a backup point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreAt {
+    /// The point's offset for the shard's log: every record below it was
+    /// acknowledged and is in the restored copy, and the base ends here.
+    pub end: u64,
+    /// How far past the time line the new epoch starts.
+    pub gap: u64,
+    /// The control plane's wall clock when the plan was made, in Unix
+    /// milliseconds. Fixed once per plan, so every reading of the plan
+    /// gives the same first index.
+    pub planned_at_millis: u64,
+}
+
+impl RestoreAt {
+    /// The lowest first index the restore takes:
+    /// `RESTORE_OFFSETS_PER_MILLI * planned_at_millis + gap`, or `None` past
+    /// the last index.
+    ///
+    /// Anchored to absolute time rather than the point, so every restored
+    /// epoch starts on one line that grows faster than any shard writes:
+    /// a later restore, from any backup, starts past every offset an
+    /// earlier one gave out. The gap is not added to the point's end as
+    /// well; an epoch started above the line would stay ahead of it.
+    pub fn first_index(&self) -> Option<u64> {
+        RESTORE_OFFSETS_PER_MILLI
+            .checked_mul(self.planned_at_millis)?
+            .checked_add(self.gap)
+    }
 }
 
 /// One broker's answer.
@@ -121,9 +175,13 @@ pub(crate) struct ReformPlan<B> {
     pub(crate) learners: Vec<B>,
     /// Above the base, the offset floor, every reservation read, every
     /// earlier epoch's first index, every record a copy of the incarnation
-    /// holds, and every floor a copy carries.
+    /// holds, and every floor a copy carries. For a restore, also at least
+    /// the point plus the gap.
     pub(crate) first_index: u64,
-    /// The highest key of any vote or entry read, and of the floor.
+    /// The restore's gap, when the plan is one.
+    pub(crate) offset_gap: Option<u64>,
+    /// The highest key of any entry read, of the floor, and of any vote read
+    /// that a majority of some voter set voted at or above.
     pub(crate) top: Key,
     /// Set when the voters whose votes are unknown (dead, no vote of the
     /// epoch read, a copy of the epoch a restore rotated, or a copy id the
@@ -173,13 +231,24 @@ pub(crate) enum Refused<B> {
     /// The base ends at an index the source copy purged, so its term is
     /// not on that disk.
     Purged { broker: B, index: u64 },
+    /// A restore's base does not end at its backup point.
+    NotAtPoint { base_end: u64, point: u64 },
     /// Every index is reserved.
     NoIndexLeft,
+    /// A restore's time line at its plan time is past the last index.
+    RestoreTooLate { planned_at_millis: u64 },
+    /// A restore's time line plus gap is not far enough above `given`, the
+    /// floor or an earlier epoch's first index, to clear what that epoch
+    /// can have given out (`restore_line_clears`), for a plan with `gap`.
+    LineBehind { line: u64, given: u64, gap: u64 },
     /// No copy was read.
     NothingRead,
     /// No broker with a copy id holds the base, so the epoch would have no
     /// voter.
     NoVoters,
+    /// A re-form of one was asked for a group another broker was or could
+    /// have been a voter of.
+    NotAlone,
 }
 
 /// One copy as the rule sees it.
@@ -217,11 +286,29 @@ pub(crate) fn probes<B>(
 }
 
 /// The plan for the next epoch, by the rule in `ReformKept`.
+#[cfg(test)]
 pub(crate) fn plan_reform<B: Ord + Clone>(
     record: &GroupRecord<B>,
     reports: &BTreeMap<B, BrokerReport<B>>,
 ) -> Result<ReformPlan<B>, Refused<B>> {
+    plan_reform_as(record, reports, false)
+}
+
+/// [`plan_reform`], or with `alone` the plan of a group whose only broker
+/// re-forms it by itself (`AloneWhole` in `FelixRaftReform`). Then every
+/// copy vouches for its whole log: a lone voter committed every entry by
+/// itself, and no other disk can hold a newer one, so cutting at the saved
+/// commit would drop synced records for nothing. Refused unless one broker
+/// is placed, none is dead, and every voter set read names only it.
+pub(crate) fn plan_reform_as<B: Ord + Clone>(
+    record: &GroupRecord<B>,
+    reports: &BTreeMap<B, BrokerReport<B>>,
+    alone: bool,
+) -> Result<ReformPlan<B>, Refused<B>> {
     let placed = record.placed.as_ref().ok_or(Refused::NoPlacedRecord)?;
+    if alone && !is_alone(record, reports) {
+        return Err(Refused::NotAlone);
+    }
     let epoch = record.bases.len() as u64;
     let live: BTreeMap<&B, &BrokerReport<B>> = reports
         .iter()
@@ -261,15 +348,6 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
             copies.push(rule.copy(broker, source, read)?);
         }
     }
-
-    // T over this incarnation's votes and entries, and the floor.
-    let entries = copies.iter().filter_map(|c| c.last).max();
-    let votes = copies
-        .iter()
-        .filter_map(|c| Some((c.epoch?, c.read.vote.unwrap_or(0))))
-        .max();
-    let floor = record.floor.map(|floor| (floor.epoch, floor.term));
-    let top = entries.max(votes).max(floor).unwrap_or((0, 0));
 
     // A term above every vote read needs a majority of some voter set of
     // the epoch, and votes are fsynced before the reply and kept across a
@@ -330,7 +408,46 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
         }
         rule.copy_epoch(current) != Some(epoch)
     };
-    let marked = marked_by(record, &live, unknown_vote);
+    let sets = voter_sets(record, &live);
+    let marked = match &sets {
+        Ok(sets) => marked_by(sets, unknown_vote),
+        Err(unknown) => Some(unknown.clone()),
+    };
+
+    // T over this incarnation's entries, the floor, and the votes some
+    // majority reached. A term no majority of any voter set voted at or
+    // above elected nobody, so no entry carries it: a lone candidate's vote
+    // would otherwise sit above every entry and cut every tail (#3351). An
+    // unknown vote counts as reaching it, and so does any copy of the
+    // broker, which can only count more.
+    let vote_key = |c: &Copy<'_, B>| Some((c.epoch?, c.read.vote.unwrap_or(0)));
+    let mut broker_votes: BTreeMap<&B, Key> = BTreeMap::new();
+    for (copy, key) in copies.iter().filter_map(|c| Some((c, vote_key(c)?))) {
+        let at = broker_votes.entry(copy.broker).or_insert(key);
+        *at = (*at).max(key);
+    }
+    let reached = |key: Key| {
+        let Ok(sets) = &sets else {
+            return true;
+        };
+        sets.iter().any(|(_, set)| {
+            let from = set
+                .iter()
+                .filter(|voter| {
+                    unknown_vote(voter) || broker_votes.get(&voter.0).is_some_and(|v| *v >= key)
+                })
+                .count();
+            from * 2 > set.len()
+        })
+    };
+    let entries = copies.iter().filter_map(|c| c.last).max();
+    let votes = copies
+        .iter()
+        .filter_map(vote_key)
+        .filter(|key| reached(*key))
+        .max();
+    let floor = record.floor.map(|floor| (floor.epoch, floor.term));
+    let top = entries.max(votes).max(floor).unwrap_or((0, 0));
 
     let mut vouched = Vec::with_capacity(copies.len());
     let mut cut_by_vote = false;
@@ -346,9 +463,10 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
         {
             safe = safe.max(floor.index + 1);
         }
-        let whole = marked.is_none() && copy.last == Some(top);
+        let whole = alone || (marked.is_none() && copy.last == Some(top));
         let vouch = if whole { copy.end } else { safe }.min(cap);
-        if marked.is_none() && entries.is_some_and(|entries| entries < top) && cap > vouch {
+        if !alone && marked.is_none() && entries.is_some_and(|entries| entries < top) && cap > vouch
+        {
             cut_by_vote = true;
         }
         vouched.push(vouch);
@@ -392,6 +510,17 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
             })
         }
     };
+
+    // Below the point every record was acknowledged; a base that ends
+    // anywhere else either drops some of them or keeps records past it.
+    if let Some(restore) = record.restore
+        && base_end != restore.end
+    {
+        return Err(Refused::NotAtPoint {
+            base_end,
+            point: restore.end,
+        });
+    }
 
     let mut voters = Vec::new();
     let mut learners = Vec::new();
@@ -460,6 +589,32 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
         .max(earlier.unwrap_or(0))
         .max(held.unwrap_or(0))
         .max(carried.unwrap_or(0));
+    // Offsets acknowledged after the copy, by the lost cluster or by an
+    // earlier restore from any backup, are in no restored file. All of
+    // them are below the time line at the plan's time.
+    let first_index = match record.restore {
+        Some(restore) => {
+            let line = restore.first_index().ok_or(Refused::RestoreTooLate {
+                planned_at_millis: restore.planned_at_millis,
+            })?;
+            let given = record
+                .floor
+                .map(|floor| floor.index)
+                .max(record.offset_floor)
+                .max(earlier);
+            if let Some(given) = given
+                && !restore_line_clears(line, restore.gap, given)
+            {
+                return Err(Refused::LineBehind {
+                    line,
+                    given,
+                    gap: restore.gap,
+                });
+            }
+            first_index.max(line)
+        }
+        None => first_index,
+    };
 
     Ok(ReformPlan {
         epoch: epoch + 1,
@@ -468,6 +623,7 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
         voters,
         learners,
         first_index,
+        offset_gap: record.restore.map(|restore| restore.gap),
         top,
         marked,
         cut_by_vote,
@@ -475,25 +631,128 @@ pub(crate) fn plan_reform<B: Ord + Clone>(
     })
 }
 
-/// The first voter set of the epoch whose majority has unknown votes, or
-/// the first source not known.
-fn marked_by<B: Ord + Clone>(
+/// Whether a restore whose time line plus `gap` is `line` starts past every
+/// offset an epoch whose first index or floor is `given` can have given
+/// out.
+///
+/// Being above `given` is not enough: the clock that planned that epoch may
+/// have run ahead, or planned it with a larger gap, so its start says little
+/// about how long it has run. Say it ran `D` ahead with gap `g0 <=
+/// MAX_OFFSET_GAP`, and this plan comes `E` of true time later. Then `line -
+/// given = R (E - D) + gap - g0`, and the epoch gave out at most `R/2 x E`
+/// past `given`. Requiring `line - given > MIN_OFFSET_GAP + MAX_OFFSET_GAP -
+/// gap` covers that for any `g0` and any `D` up to `MIN_OFFSET_GAP / R`
+/// (about four minutes). With the default gap it is the abandon's bound.
+pub(crate) fn restore_line_clears(line: u64, gap: u64, given: u64) -> bool {
+    line > given.saturating_add(line_margin(gap))
+}
+
+/// How far above `given` a line planned with `gap` must be.
+fn line_margin(gap: u64) -> u64 {
+    MIN_OFFSET_GAP.saturating_add(MAX_OFFSET_GAP.saturating_sub(gap))
+}
+
+/// How long the clock must move on before a line planned with `gap`, now
+/// at `line`, clears `given` (`restore_line_clears`), in milliseconds.
+pub(crate) fn line_wait_millis(line: u64, gap: u64, given: u64) -> u64 {
+    given
+        .saturating_add(line_margin(gap))
+        .saturating_add(1)
+        .saturating_sub(line)
+        .div_ceil(RESTORE_OFFSETS_PER_MILLI)
+}
+
+/// The refusal text for a line that does not clear `given`: how long to
+/// wait, and what a gap below the default adds to it.
+pub(crate) fn line_behind_reason(line: u64, gap: u64, given: u64) -> String {
+    let wait = line_wait_millis(line, gap, given);
+    let mut why = format!(
+        "the time line plus gap ({line}) is not far enough above index {given}, which the floor \
+         or an earlier epoch reached, to clear what that epoch can have given out; it clears in \
+         about {}",
+        about_millis(wait)
+    );
+    // A gap below the default lowers the line and raises the margin by the
+    // same amount, so it adds up to twice that much line to the wait.
+    let gap_wait = 2 * (MAX_OFFSET_GAP.saturating_sub(gap) / RESTORE_OFFSETS_PER_MILLI);
+    if gap < DEFAULT_OFFSET_GAP {
+        why.push_str(&format!(
+            "; the gap below the default adds up to {} of that, which the default gap avoids",
+            about_millis(gap_wait.min(wait))
+        ));
+    }
+    // With clocks that agree, the wait past what the gap adds is at most
+    // the margin, about 4.4 minutes. More means this clock is behind the
+    // one that planned the epoch.
+    if wait.saturating_sub(gap_wait) > MIN_OFFSET_GAP / RESTORE_OFFSETS_PER_MILLI + 1000 {
+        why.push_str(
+            "; that is longer than clocks that agree need, so check that this clock is not \
+             behind the one that planned that epoch",
+        );
+    }
+    why
+}
+
+/// `millis` in whole seconds, or tenths of a minute or an hour, rounded up.
+fn about_millis(millis: u64) -> String {
+    let tenths = |unit: u64| {
+        let t = millis.div_ceil(unit / 10);
+        format!("{}.{}", t / 10, t % 10)
+    };
+    match millis {
+        0..=119_999 => format!("{} s", millis.div_ceil(1000)),
+        120_000..=7_199_999 => format!("{} min", tenths(60_000)),
+        _ => format!("{} h", tenths(3_600_000)),
+    }
+}
+
+/// Whether one broker is placed, none is dead, and every voter set the
+/// record holds or a report read names only that broker.
+fn is_alone<B: Ord + Clone>(
     record: &GroupRecord<B>,
-    live: &BTreeMap<&B, &BrokerReport<B>>,
-    unknown_vote: impl Fn(&VoterId<B>) -> bool,
-) -> Option<Marked<B>> {
-    let mut sets: Vec<(VoterSource<B>, &BTreeSet<VoterId<B>>)> = Vec::new();
+    reports: &BTreeMap<B, BrokerReport<B>>,
+) -> bool {
+    let Some(placed) = &record.placed else {
+        return false;
+    };
+    let mut only = placed.iter();
+    let (Some(me), None) = (only.next(), only.next()) else {
+        return false;
+    };
+    let mine = |set: &BTreeSet<VoterId<B>>| set.iter().all(|(broker, _)| broker == me);
+    record.dead.is_empty()
+        && reports.keys().all(|broker| broker == me)
+        && record.seed.as_ref().is_some_and(mine)
+        && record.ordered.iter().flatten().all(mine)
+        && reports.values().all(|report| {
+            report
+                .memberships
+                .as_ref()
+                .is_some_and(|sets| sets.iter().all(mine))
+        })
+}
+
+/// A voter set of the epoch and where it comes from.
+type VoterSet<'a, B> = (VoterSource<B>, &'a BTreeSet<VoterId<B>>);
+
+/// Every voter set of the epoch a re-form can know, or the first source
+/// not known.
+fn voter_sets<'a, B: Ord + Clone>(
+    record: &'a GroupRecord<B>,
+    live: &BTreeMap<&B, &'a BrokerReport<B>>,
+) -> Result<Vec<VoterSet<'a, B>>, Marked<B>> {
+    let mut sets = Vec::new();
     match &record.seed {
         Some(seed) if !seed.is_empty() => sets.push((VoterSource::Seed, seed)),
-        _ => return Some(Marked::Unknown(VoterSource::Seed)),
+        _ => return Err(Marked::Unknown(VoterSource::Seed)),
     }
     let Some(ordered) = &record.ordered else {
-        return Some(Marked::Unknown(VoterSource::Ordered));
+        return Err(Marked::Unknown(VoterSource::Ordered));
     };
     sets.extend(ordered.iter().map(|set| (VoterSource::Ordered, set)));
     for (broker, report) in live {
         let Some(memberships) = &report.memberships else {
-            return Some(Marked::Unknown(VoterSource::Membership((*broker).clone())));
+            return Err(Marked::Unknown(VoterSource::Membership((*broker).clone())));
         };
         sets.extend(
             memberships
@@ -501,12 +760,20 @@ fn marked_by<B: Ord + Clone>(
                 .map(|set| (VoterSource::Membership((*broker).clone()), set)),
         );
     }
-    sets.into_iter().find_map(|(from, set)| {
+    Ok(sets)
+}
+
+/// The first voter set whose majority has unknown votes.
+fn marked_by<B: Ord + Clone>(
+    sets: &[VoterSet<'_, B>],
+    unknown_vote: impl Fn(&VoterId<B>) -> bool,
+) -> Option<Marked<B>> {
+    sets.iter().find_map(|(from, set)| {
         let unknown: BTreeSet<VoterId<B>> =
             set.iter().filter(|b| unknown_vote(b)).cloned().collect();
         (unknown.len() * 2 > set.len()).then(|| Marked::Majority {
-            from,
-            set: set.clone(),
+            from: from.clone(),
+            set: (*set).clone(),
             unknown,
         })
     })

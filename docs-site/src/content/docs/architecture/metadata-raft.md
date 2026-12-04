@@ -12,15 +12,15 @@ and snapshots on each instance's own volume. No external database is needed.
 [Control-plane HA](/deployment/control-plane-ha/) covers running it.
 
 The group also records its own identity once, when it forms: a random group
-id and the shard engine (`FELIX_SHARD_ENGINE`, `hybrid` by default). The first
+id and the shard engine (always `raft`; `FELIX_SHARD_ENGINE` is retired). The first
 record wins and it never changes, so a broker that kept data from one group can
 tell when it reaches another. `GET /v1/cluster/identity` returns it.
 
 The failure handling is covered by tests. Three instances under continuous
 broker traffic come through rolling restarts, a leader killed with SIGKILL, a
 leader frozen past several elections and then thawed, and a member whose
-volume is wiped, with **zero failed calls, and every acknowledged write
-present on every member afterwards**. The faults injected are the ones a single
+volume is wiped, with zero failed calls, and every acknowledged write
+present on every member afterwards. The faults injected are the ones a single
 machine can produce; multi-machine fault injection is not covered. The design
 record, with the alternatives considered and the problems found while building
 it, is
@@ -40,27 +40,25 @@ flowchart LR
 
 ## Design choices
 
-- **The broker contract is frozen.** Snapshots, change feeds, heartbeats and
+- The broker contract is frozen. Snapshots, change feeds, heartbeats and
   leases keep their shape. The design lives entirely behind the store
   traits where the memory/Raft split already lives, and the same
   contract test suites run against both backends.
-- **The state machine is the in-memory store.** `InMemoryStore` already
+- The state machine is the in-memory store. `InMemoryStore` already
   implements every store trait; Raft puts a command log in front of it.
   Commands are API-shaped (`CreateStream`, `RegisterNode`,
-  `BootstrapTenantAuth`), so every check-then-act race is closed by the log's
-  total ordering.
-- **Apply is deterministic.** Timestamps are stamped at propose time and
+  `BootstrapTenantAuth`), so the log's total ordering closes every check-then-act race.
+- Apply is deterministic. Timestamps are stamped at propose time and
   generated values are carried in the command, so three instances applying
   the same log reach byte-identical state. A test asserts exactly that.
-- **Reads stay local; writes go through the leader.** Broker watches are
+- Reads stay local; writes go through the leader. Broker watches are
   pull-based and eventually consistent by contract, so followers serve them.
-  The expiry sweep and shard placement run only on the leader, so there is
-  only ever one sweep.
-- **Leases keep their arithmetic.** The Raft leader is the lease grantor; a
+  The expiry sweep and shard placement run only on the leader, so only one sweep ever runs.
+- Leases keep their arithmetic. The Raft leader is the lease grantor; a
   new leader learns every outstanding grant from the log and waits out the
   same safety margin before granting again. Data-plane fencing is
   unchanged: it still rests on the assignment generation.
-- **Raft is fine here even though stream replication rejected it.** The
+- Raft is fine here even though stream replication rejected it. The
   [replication design](https://github.com/GetFelix/felix/blob/main/docs/replication-design.md)
   rejected Raft for stream payloads because Raft truncates divergent log
   suffixes and the segment store never rewrote records. It now cuts a log
@@ -76,7 +74,7 @@ flowchart LR
 | Quorum lost | Survivors fail readiness rather than serve writes that cannot commit; brokers keep serving on their catalogs and leases, as during any control-plane outage |
 
 Library: [openraft](https://github.com/databendlabs/openraft), pinned to one
-exact version (0.10.1), wrapped behind a seam so its pre-1.0 API churn stays
+upstream commit past 0.10.1, wrapped behind a seam so its pre-1.0 API churn stays
 contained. What members send each other and store is Felix's own format,
 not the library's, so an openraft upgrade does not change it. 0.8 changed
 it once, with the move off redb: a 0.7 group does not upgrade member by
@@ -95,24 +93,41 @@ FELIX_RAFT_DATA_DIR=/var/lib/felix/raft
 FELIX_RAFT_PEERS=1=cp-0:8444,2=cp-1:8444,3=cp-2:8444
 FELIX_RAFT_BIND_ADDR=0.0.0.0:8444
 FELIX_RAFT_CLUSTER_ID=prod-metadata
-FELIX_RAFT_PEER_TOKEN=<at least 32 random characters, from a Secret>
+FELIX_RAFT_TLS_CERT=/etc/felix/raft/tls.crt   # URI SAN felix:principal:raft-member:prod-metadata:1
+FELIX_RAFT_TLS_KEY=/etc/felix/raft/tls.key
+FELIX_RAFT_TLS_CA=/etc/felix/raft/ca.crt
+# Without the three TLS variables, a shared token instead (weaker, see below):
+# FELIX_RAFT_PEER_TOKEN=<at least 32 random characters, from a Secret>
 FELIX_RAFT_INITIAL_CLUSTER_STATE=new   # first start of the cluster only
 ```
 
-Every member must carry the **same** peers map (initializing two disjoint
-member sets is how split brain is manufactured), and the data directory
-must survive restarts, because that is what makes a restart a rejoin.
+Every member must carry the same peers map, because initializing two disjoint
+member sets creates a split brain. The data directory must also survive
+restarts, because that is what makes a restart a rejoin.
 
-The Raft RPCs are served on their own **peer listener**
+The Raft RPCs are served on their own peer listener
 (`FELIX_RAFT_BIND_ADDR`), and `FELIX_RAFT_PEERS` names each member's peer
-listener, not its API port. Every peer request must name the cluster and
-carry the peer token, or it is refused before any route runs. That token is
-the cluster-admin credential (the `propose` route behind it can replace the
-whole store), so keep it in a Secret, expose the peer port to the other
-members only, and give the token to nothing but the members. A member refuses to start without one unless
-`FELIX_RAFT_INSECURE_PEERS=true`, which is for a throwaway local group. Add
-`FELIX_RAFT_TLS_CERT`, `FELIX_RAFT_TLS_KEY` and `FELIX_RAFT_TLS_CA` for peer
-mTLS on top.
+listener, not its API port. Every peer request must name the cluster, or it
+is refused before any route runs. Expose the peer port to the other members
+only.
+
+Under peer mTLS the certificate is the member's identity. Each member's leaf
+certificate carries one URI SAN, `felix:principal:raft-member:<cluster_id>:<member_id>`,
+and a vote, append, snapshot or forming record that speaks for another member
+is refused with 403. A member exits at startup under a certificate that names
+another member or is listed in `FELIX_RAFT_TLS_REVOKED`, and refuses to
+connect to a peer serving a revoked certificate or one that names a member
+other than the one it dialled. See
+[Security](/security/hardening/#raft-member-certificates) for revocation and the
+upgrade order.
+
+Without TLS, a member authenticates with the shared `FELIX_RAFT_PEER_TOKEN`
+(at least 32 characters, from a Secret). That is an insecure fallback: the
+token proves only that the caller is some member, and the member logs a
+warning at startup. A member refuses to start with neither TLS nor a token
+unless `FELIX_RAFT_INSECURE_PEERS=true`, which is for a throwaway local
+group. The `propose` route refuses an `ImportState` command either way, so no
+peer can replace the store.
 
 `FELIX_RAFT_CLUSTER_ID` is recorded in the data dir on first start; a member
 refuses to start on a data dir from another cluster. Empty members form a
@@ -174,18 +189,19 @@ catching up):
 
 ```bash
 curl --fail-with-body -X POST \
-  "https://cp-0:8444/internal/raft/v2/waive-lost" \
-  -H "Authorization: Bearer $FELIX_RAFT_PEER_TOKEN" \
-  -H "x-felix-raft-cluster-id: prod-metadata" \
+  "http://cp-0:9095/internal/bootstrap/raft/waive-lost" \
+  -H "X-Felix-Operator-Token: $OPERATOR_TOKEN" \
   -H "content-type: application/json" \
   -d '{"members": [2], "reason": "cp-1 volume destroyed"}'
 ```
 
-Use `http://` when the peer listener has no TLS, and with peer mTLS add
-`--cert`, `--key` and `--cacert`. The member logs the waiver with its
+This is the bootstrap listener (`FELIX_BOOTSTRAP_ENABLED`,
+`FELIX_BOOTSTRAP_BIND_ADDR`, `FELIX_OPERATOR_TOKEN_SHA256`), not the peer port. Send
+it to each blocked member, and use `https://` with the client certificate
+if you set `FELIX_BOOTSTRAP_TLS_*`. The member logs the waiver with its
 reason and goes on. Writes that only the lost members held may be gone;
 [restore from an export](#restoring-beyond-quorum-loss) to get them back.
-The waiver is refused (409) before the block is reported or if it misses a
+The waiver is refused (409, with the reason) before the block is reported or if it misses a
 member, and a restart of the blocked member drops it. A waiver does not
 let a member vote, so if no member that kept its volume leads (the leader
 was one of the lost ones), no waiver helps: restore from an export. The steps are in
@@ -197,16 +213,16 @@ new ones only answer authenticated ones on the peer port. Restart every
 member together (set `FELIX_RAFT_CLUSTER_ID` to any stable name; existing
 data dirs adopt it). Metadata writes pause for the restart; brokers keep
 serving. A release that adds a Raft command has its own rule, in
-[the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#upgrading). Writes reaching
-a follower forward to the leader invisibly; the expiry sweep and shard
+[the design doc](https://github.com/GetFelix/felix/blob/main/docs/metadata-raft-design.md#upgrading). Writes that reach
+a follower are forwarded to the leader invisibly; the expiry sweep and shard
 placement run only on the leader, confirmed by a linearizable check each
 tick. A proposal that cannot commit (no leader, quorum lost) fails after a
-bounded deadline (default 10s) rather than hanging, and the API answers it
+bounded deadline (default 10s) instead of hanging, and the API answers it
 `503` with code `unavailable`. The write
 may still have committed after the deadline, so a retried create can answer
 `409`.
 
-Timings are tunable when the defaults (150ms heartbeat, 600–1200ms election
+Timings are tunable when the defaults (150ms heartbeat, 600 to 1200ms election
 window, snapshot every 500 entries) don't fit: `FELIX_RAFT_HEARTBEAT_MS`,
 `FELIX_RAFT_ELECTION_TIMEOUT_MIN_MS` / `_MAX_MS`,
 `FELIX_RAFT_SNAPSHOT_LOGS_SINCE_LAST`, `FELIX_RAFT_LOGS_KEPT_BEHIND_SNAPSHOT`,
@@ -242,7 +258,7 @@ they were meant for another member (`reason="target"`), which means two
 addresses in `FELIX_RAFT_PEERS` reach the same member.
 `felix_meta_raft_peer_token_accepted_total{token}` says which token accepted
 requests carried, which tells you when a [peer token
-rotation](/features/security/#rotating-the-raft-peer-token) can drop the old one.
+rotation](/security/hardening/#rotating-the-raft-peer-token) can drop the old one.
 `felix_meta_raft_deduplicated_proposals_total` counts retried writes answered
 from the first attempt's result. `felix_meta_raft_unsupported_commands_total`
 counts committed commands this build could not apply, which in a mixed-version
@@ -265,7 +281,7 @@ the group or this member stops leading.
 ### Leader deploys pause writes for one election
 
 The control plane does not hand leadership over before a member stops, so a
-rolling deploy that restarts the current **leader** pauses metadata writes
+rolling deploy that restarts the current leader pauses metadata writes
 for one election timeout (~1.2s at defaults) while a successor elects
 itself. Reads keep
 serving, followers restart with no pause, and brokers are unaffected: they
@@ -278,7 +294,7 @@ pause is expected behaviour.
 
 ### Deploying on Kubernetes
 
-The design assumes a StatefulSet with one PVC per member and a headless
+The design needs a StatefulSet with one PVC per member and a headless
 service for stable peer names:
 
 ```yaml
@@ -337,10 +353,20 @@ recorded that in a ConfigMap; every start after that is `existing`.
 
 ## Restoring beyond quorum loss
 
-The group can load a state-machine snapshot with the `ImportState` command on
-its peer listener, refused unless the group is empty or `overwrite` is set.
-No shipped command writes or proposes such a snapshot, so a restore beyond
-quorum loss has no operator path today; recover by bringing members back.
+If the group cannot form a quorum again, an operator can load an exported
+state with `POST /internal/bootstrap/import-state` on the bootstrap listener
+(`FELIX_BOOTSTRAP_ENABLED`, `FELIX_BOOTSTRAP_BIND_ADDR`) with the operator
+token in `X-Felix-Operator-Token`. Members hold only its digest
+(`FELIX_OPERATOR_TOKEN_SHA256`); see
+[operator routes](/security/hardening/#operator-routes). The body is `{"state": <exported state>, "overwrite": false}`.
+The peer `propose` route refuses this command, so it never comes from a peer.
+
+Under Raft only the leader takes it. A follower answers `421` with code
+`not_leader`, naming the leader's member id, and writes nothing; send it
+there. The route answers `409` when the store holds state and `overwrite` is
+not `true`. A `503` means the write may still have committed, so read the
+store before you retry, above all with `overwrite`: a second import would
+wipe whatever was written after the first. Bringing members back is still the first thing to try.
 
 A broker kept running across a restore to an earlier point refuses a stream
 whose restored incarnation is below the one it holds, since it never moves a
@@ -357,8 +383,8 @@ always had, fed by a versioned command set with one API-shaped command per
 mutation. Heartbeat and expiry carry their timestamps and bootstrap carries
 its candidate signing keys, so nothing inside apply reads a clock or
 generates a value. The determinism harness applies a
-full-coverage command script to two machines and requires **byte-identical
-snapshots**, so change events published in HashMap order, or anything else
+full-coverage command script to two machines and requires byte-identical
+snapshots, so change events published in HashMap order, or anything else
 that differs between members, fails the test. On a real three-node group, eight
 concurrent tenant bootstraps come out with exactly one winner and three
 byte-identical replicas, settled by nothing but the order the log assigned.
@@ -397,10 +423,10 @@ membership was evaluated alongside this design and rejected for now. The
 heartbeat is also the lease renewal, so liveness and serving authority
 deliberately travel one channel to one authority. The 15 s liveness timeout is the
 lease, and a `Leader` shard has to wait it out (plus a 3.75 s margin) before
-another broker may lead, so faster detection buys nothing safety uses. A
-lease-free `Quorum` stream already fails over in about 5 s on its followers'
-word. And SWIM's constant-load advantage pays off at
-hundreds of nodes rather than tens. The full decision, including the asymmetric
+another broker may lead, so faster detection buys nothing safety uses. The
+Raft group elects its leader on its members' word, and the control plane only
+routes to the one it reports. And SWIM's constant-load advantage only pays off at
+hundreds of nodes, not tens. The full decision, including the asymmetric
 reachability gap that peer-reachability reports would cover more cheaply and
 the triggers for reopening, is in
 [`docs/control-plane.md`](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#why-liveness-stays-centralized-swim-considered).

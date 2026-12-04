@@ -27,36 +27,21 @@ fn replicated_cache() -> ClusterConfig {
     }
 }
 
-/// Wait until the leader has shipped past `before` and reports no lag.
+/// Wait until every member of the cache's shard 0 holds the log through the
+/// leader's last entry, and check that `leader` is the one leading.
 ///
-/// Killing a leader that has shipped nothing tests startup, not failover. The
-/// baseline has to be sampled before the write, because the counter only moves
-/// on a real exchange and an idle pass leaves it alone.
-pub(crate) async fn replication_settled(cluster: &Cluster, leader: &str, before: f64) {
-    felix_cluster::wait::until(
-        Duration::from_secs(30),
-        "the cache write to reach every follower",
-        || async {
-            let shipped = cluster
-                .metric(leader, "felix_broker_replication_shipped_total")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0.0);
-            let lag = cluster
-                .metric(leader, "felix_broker_replication_lag_records")
-                .await
-                .ok()
-                .flatten();
-            shipped > before && matches!(lag, Some(lag) if lag == 0.0)
-        },
-    )
-    .await
-    .expect("a healthy replicated cache shard should reach its followers");
-    cluster
-        .wait_for_replica_report(ShardKind::Cache, CACHE, 0)
+/// Killing a leader that has replicated nothing tests startup, not failover.
+pub(crate) async fn replication_settled(cluster: &Cluster, leader: &str) {
+    let elected = cluster
+        .wait_for_every_cache_member_level(CACHE, Duration::from_secs(30))
         .await
-        .expect("the control plane should hear that the cache followers are caught up");
+        .expect("every member of a healthy Raft cache shard should hold the write");
+    // The caller kills `leader` next. Were it a follower, the test would
+    // pass with no failover at all.
+    assert_eq!(
+        elected, leader,
+        "the Raft group is led by {elected}, not by placement's {leader}"
+    );
 }
 
 /// Wait until the control plane has named an owner other than `gone`.
@@ -119,12 +104,6 @@ async fn a_cache_value_survives_the_loss_of_its_owner() {
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
-    let shipped_before = cluster
-        .metric(&leader, "felix_broker_replication_shipped_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
 
     cluster
         .cache_put_via(&leader, CACHE, "k", b"survives")
@@ -140,7 +119,7 @@ async fn a_cache_value_survives_the_loss_of_its_owner() {
         Some(b"survives".to_vec()),
     );
 
-    replication_settled(&cluster, &leader, shipped_before).await;
+    replication_settled(&cluster, &leader).await;
     cluster.kill_node(&leader).expect("kill the owner");
 
     assert!(
@@ -215,18 +194,12 @@ async fn a_retained_watch_survives_the_loss_of_the_owner() {
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
-    let shipped_before = cluster
-        .metric(&leader, "felix_broker_replication_shipped_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0);
 
     cluster
         .cache_put_via(&leader, CACHE, "k", b"retained")
         .await
         .expect("cache put");
-    replication_settled(&cluster, &leader, shipped_before).await;
+    replication_settled(&cluster, &leader).await;
     cluster.kill_node(&leader).expect("kill the owner");
 
     assert!(
@@ -444,6 +417,31 @@ async fn a_quorum_acknowledged_cache_write_survives_its_leader() {
     cluster.shutdown().await;
 }
 
+/// Whether every listed shard has a formed group holding `want` voters in the
+/// control plane's stored target.
+async fn raft_groups_formed_with(
+    cluster: &Cluster,
+    shards: &[(&str, ShardKind, u32)],
+    want: usize,
+) -> bool {
+    for (name, kind, count) in shards {
+        for shard in 0..*count {
+            let Ok(Some(target)) = cluster.raft_target_of(*kind, name, shard).await else {
+                return false;
+            };
+            if target.len() != want
+                || !cluster
+                    .raft_set_settled_of(*kind, name, shard)
+                    .await
+                    .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// **A `Quorum` cache placed before every broker registered still takes writes
 /// after a broker dies (#1133).**
 ///
@@ -457,14 +455,37 @@ async fn a_quorum_acknowledged_cache_write_survives_its_leader() {
 #[tokio::test]
 async fn a_quorum_cache_placed_short_takes_writes_after_a_broker_dies() {
     const OPS: &str = "ops";
+    // Nothing is created at start: a shard short of its factor never opens on
+    // Raft, so a start that waits for the shards to serve would not return.
     let mut cluster = Cluster::start(ClusterConfig {
         nodes: 2,
-        streams: vec![StreamSpec::quorum(OPS, 1, 3)],
-        caches: vec![CacheSpec::quorum(CACHE, 1, 3)],
+        streams: Vec::new(),
+        caches: Vec::new(),
         ..Default::default()
     })
     .await
     .expect("start cluster");
+    cluster
+        .create_stream(&StreamSpec::quorum(OPS, 1, 3))
+        .await
+        .expect("create the stream");
+    cluster
+        .create_cache(&CacheSpec::quorum(CACHE, 1, 3))
+        .await
+        .expect("create the cache");
+    felix_cluster::wait::until(
+        Duration::from_secs(60),
+        "the stream and the cache to be placed on the two brokers",
+        || async {
+            cluster.place_shards().await;
+            cluster
+                .shard_assignments()
+                .await
+                .is_ok_and(|assignments| assignments.len() == 2)
+        },
+    )
+    .await
+    .expect("placement on two brokers");
     cluster.add_node().await.expect("start the third broker");
 
     let full = felix_cluster::wait::until(
@@ -480,7 +501,14 @@ async fn a_quorum_cache_placed_short_takes_writes_after_a_broker_dies() {
                     .iter()
                     .any(|(key, a)| key.ends_with(&format!("/{name}/0")) && a.replicas.len() == 2)
             });
-            seated && cluster.moving_shards().await.is_ok_and(|m| m.is_empty())
+            seated
+                && raft_groups_formed_with(
+                    &cluster,
+                    &[(OPS, ShardKind::Stream, 1), (CACHE, ShardKind::Cache, 1)],
+                    3,
+                )
+                .await
+                && cluster.moving_shards().await.is_ok_and(|m| m.is_empty())
         },
     )
     .await;
@@ -489,14 +517,29 @@ async fn a_quorum_cache_placed_short_takes_writes_after_a_broker_dies() {
         full.is_ok(),
         "the restores did not finish; still in flight: {moving:?}",
     );
-
-    // The broker the canvas lost owned its stream, not its cache. When both
-    // landed on one broker here, a follower of the cache goes instead: either
-    // way the cache's owner is left with one of its two followers.
+    // A cache that never took a write could still be one the group has not
+    // opened, and a kill before it opens tests startup, not the loss.
     let cache_owner = cluster
         .shard_owner_of("cache", CACHE, 0)
         .await
         .expect("cache shard owner");
+    felix_cluster::wait::until(
+        Duration::from_secs(60),
+        "the full cache to take a write",
+        || async {
+            cluster.place_shards().await;
+            cluster
+                .cache_put_via(&cache_owner, CACHE, "before", b"before")
+                .await
+                .is_ok()
+        },
+    )
+    .await
+    .expect("the cache never took a write");
+
+    // The broker the canvas lost owned its stream, not its cache. When both
+    // landed on one broker here, a follower of the cache goes instead: either
+    // way the cache's owner is left with one of its two followers.
     let stream_owner = cluster
         .shard_owner_of("stream", OPS, 0)
         .await
@@ -540,15 +583,38 @@ async fn a_quorum_cache_placed_short_takes_writes_after_a_broker_dies() {
 #[tokio::test]
 async fn shards_placed_on_one_broker_reach_their_factor_once_more_join() {
     const OPS: &str = "ops";
+    // Created after the start: a shard short of its factor never opens on
+    // Raft, so a start that waits for the shards to serve would not return.
     let mut cluster = Cluster::start(ClusterConfig {
         nodes: 1,
-        streams: vec![StreamSpec::quorum(OPS, 3, 3)],
-        caches: vec![CacheSpec::quorum(CACHE, 1, 3)],
+        streams: Vec::new(),
+        caches: Vec::new(),
         ..Default::default()
     })
     .await
     .expect("start cluster");
+    cluster
+        .create_stream(&StreamSpec::quorum(OPS, 3, 3))
+        .await
+        .expect("create the stream");
+    cluster
+        .create_cache(&CacheSpec::quorum(CACHE, 1, 3))
+        .await
+        .expect("create the cache");
     let first = cluster.node_ids()[0].clone();
+    felix_cluster::wait::until(
+        Duration::from_secs(60),
+        "every shard to be placed on the first broker",
+        || async {
+            cluster.place_shards().await;
+            cluster
+                .shard_assignments()
+                .await
+                .is_ok_and(|assignments| assignments.len() == 4)
+        },
+    )
+    .await
+    .expect("placement on one broker");
     let placed = cluster.shard_assignments().await.expect("assignments");
     assert_eq!(placed.len(), 4, "{placed:?}");
     assert!(
@@ -570,23 +636,43 @@ async fn shards_placed_on_one_broker_reach_their_factor_once_more_join() {
                 return false;
             };
             assignments.values().all(|a| a.replicas.len() == 2)
+                && raft_groups_formed_with(
+                    &cluster,
+                    &[(OPS, ShardKind::Stream, 3), (CACHE, ShardKind::Cache, 1)],
+                    3,
+                )
+                .await
                 && cluster.moving_shards().await.is_ok_and(|m| m.is_empty())
         },
     )
     .await;
     let assignments = cluster.shard_assignments().await.unwrap_or_default();
     let moving = cluster.moving_shards().await.unwrap_or_default();
+    // A Raft shard grows in place, so the broker it started on still holds
+    // every one of them. A shard that moved there was rebuilt, not topped up.
+    let mut targets = Vec::new();
+    for (stream, kind, shards) in [(OPS, ShardKind::Stream, 3), (CACHE, ShardKind::Cache, 1)] {
+        for shard in 0..shards {
+            let target = cluster
+                .raft_target_of(kind, stream, shard)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            targets.push((format!("{stream}/{shard}"), target));
+        }
+    }
     cluster.shutdown().await;
     assert!(
         full.is_ok(),
         "shards stayed short: {assignments:?}; in flight: {moving:?}",
     );
-    // A shard rebalancing moves gets its copies through the move; the ones
-    // still on the first broker are the ones a restore had to top up.
-    assert!(
-        assignments.values().any(|a| a.leader == first),
-        "every shard moved, so no restore was exercised: {assignments:?}",
-    );
+    for (shard, target) in &targets {
+        assert!(
+            target.contains_key(&first),
+            "{shard} left {first} instead of growing: {target:?}",
+        );
+    }
 }
 
 /// **A deposed cache leader rejoins and keeps what was committed (#863).**
@@ -686,32 +772,14 @@ async fn a_deposed_cache_leader_rejoins_after_a_failover() {
         .drain_node(&other)
         .await
         .expect("drain the other follower");
-    let level = felix_cluster::wait::until(
-        Duration::from_secs(60),
-        "the old leader to rejoin the replica set",
-        || async {
-            cluster.place_shards().await;
-            let halted = cluster
-                .metric(&new, "felix_broker_replication_halted")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0.0);
-            let report = cluster.cache_replica_report(CACHE, 0).await.ok().flatten();
-            // The report leaves out a halted or stalled follower.
-            halted == 0.0
-                && report.is_some_and(|report| {
-                    report.leader_offset.is_some()
-                        && report.offsets.get(&old).copied() == report.leader_offset
-                })
-        },
-    )
-    .await;
-    let report = cluster.cache_replica_report(CACHE, 0).await.ok().flatten();
-    assert!(
-        level.is_ok(),
-        "{old} did not rejoin after the failover; last report {report:?}",
-    );
+    // The group never dropped the dead broker from its voters, so it
+    // rejoins as the member it was: its log has to be cut back to the
+    // committed prefix and then catch up with the leader.
+    let elected = cluster
+        .wait_for_every_cache_member_level(CACHE, Duration::from_secs(60))
+        .await
+        .unwrap_or_else(|err| panic!("{old} did not rejoin after the failover: {err:#}"));
+    assert_eq!(elected, new, "the group is led by {elected}, not by {new}");
 
     // Drain the new leader too, so the only place the shard can go is the
     // broker that rejoined, and read every committed key from it there.
@@ -720,7 +788,7 @@ async fn a_deposed_cache_leader_rejoins_after_a_failover() {
         .await
         .expect("drain the new leader");
     cluster
-        .drain_until_empty(&new, 1, Duration::from_secs(60))
+        .drain_until_empty(&new, Duration::from_secs(60))
         .await
         .expect("the drain completes");
     let owner = cluster

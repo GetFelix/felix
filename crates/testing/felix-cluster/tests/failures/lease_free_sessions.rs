@@ -1,7 +1,7 @@
-//! Once the fleet reads by round, subscriptions, cache watches and consumer
-//! groups on a replicated `Quorum` shard do not depend on the lease. Readers
+//! Subscriptions, cache watches and consumer groups on a replicated `Quorum`
+//! shard do not depend on the control plane. Readers
 //! see only the committed mark, which a deposed leader cannot overstate, and
-//! a group write is confirmed by a round of fences before it is acknowledged.
+//! a group write is confirmed by a majority before it is acknowledged.
 //! A leader cut off from the control plane but not from its replicas keeps
 //! them all; one that has been replaced ends its readers and refuses group
 //! writes.
@@ -17,12 +17,10 @@ const STREAM: &str = "orders";
 const CACHE: &str = "profiles";
 const GROUP: &str = "billing";
 const LEASE_HELD: &str = "felix_broker_lease_held";
-const ALL: &[&str] = &["generation_start", "majority_ack", "lease_free_reads"];
 
-/// Three brokers, a `Quorum` stream and a `Quorum` cache on all three, and
-/// every feature lease-free sessions need finalized.
+/// Three brokers, a `Quorum` stream and a `Quorum` cache on all three.
 async fn start() -> Cluster {
-    let cluster = Cluster::start(ClusterConfig {
+    Cluster::start(ClusterConfig {
         nodes: 3,
         streams: vec![StreamSpec::quorum(STREAM, 1, 3)],
         caches: vec![CacheSpec::quorum(CACHE, 1, 3)],
@@ -35,42 +33,14 @@ async fn start() -> Cluster {
         ..Default::default()
     })
     .await
-    .expect("start cluster");
-    let store = &cluster
-        .control_plane
-        .as_ref()
-        .expect("control plane running")
-        .store;
-    for feature in ALL {
-        store
-            .finalize_fleet_feature(feature)
-            .await
-            .unwrap_or_else(|err| panic!("finalize {feature}: {err}"));
-    }
-    for id in cluster.node_ids() {
-        felix_cluster::wait::until(Duration::from_secs(20), "the features to turn on", || {
-            let id = id.clone();
-            let cluster = &cluster;
-            async move {
-                cluster
-                    .metric(&id, "felix_broker_fleet_feature_enabled")
-                    .await
-                    .ok()
-                    .flatten()
-                    == Some(ALL.len() as f64)
-            }
-        })
-        .await
-        .expect("every broker enables the finalized features");
-    }
-    cluster
+    .expect("start cluster")
 }
 
 async fn stream_owner(cluster: &Cluster) -> String {
     cluster
-        .shard_owner_of("stream", STREAM, 0)
+        .serving_leader(STREAM, Duration::from_secs(30))
         .await
-        .expect("stream shard owner")
+        .expect("stream shard leader")
 }
 
 async fn wait_for_lapse(cluster: &Cluster, node: &str) {
@@ -94,23 +64,40 @@ async fn publish_settled(cluster: &Cluster, node: &str, payload: &[u8]) {
     .unwrap_or_else(|err| panic!("{node} takes a publish: {err:#}"));
 }
 
-/// Cut `old` off from the control plane alone, and wait until the control
-/// plane has promoted another broker and that one has taken a publish.
-async fn depose(cluster: &Cluster, old: &str) -> String {
-    for fault in Fault::partition(Endpoint::node(old), Endpoint::ControlPlane) {
-        cluster.inject(&fault).await.expect("partition");
+/// How [`depose`] cuts a leader off.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// Nothing reaches its peers either way, so it goes on believing it leads.
+    BothWays,
+    /// Its own requests to its peers fail, so they elect another, whose
+    /// requests it still answers: it hears it was deposed.
+    Outbound,
+}
+
+/// Depose `old`, cut off from its peers as `cut` says, and wait until another
+/// broker leads and has taken a publish.
+async fn depose(cluster: &Cluster, old: &str, cut: Cut) -> String {
+    match cut {
+        Cut::BothWays => cluster.partition_node(old).expect("partition"),
+        Cut::Outbound => {
+            let peers = cluster
+                .node_ids()
+                .into_iter()
+                .filter(|id| id != old)
+                .collect();
+            cluster
+                .inject(&Fault::Refuse {
+                    node: old.to_string(),
+                    peers,
+                })
+                .await
+                .expect("refuse");
+        }
     }
-    wait_for_lapse(cluster, old).await;
-    felix_cluster::wait::until(Duration::from_secs(30), "a new leader", || async {
-        cluster.place_shards().await;
-        cluster
-            .shard_owner_of("stream", STREAM, 0)
-            .await
-            .is_ok_and(|owner| owner != old)
-    })
-    .await
-    .expect("the control plane promotes a replica");
-    let new = stream_owner(cluster).await;
+    let new = cluster
+        .promoted_leader(STREAM, old, Duration::from_secs(30))
+        .await
+        .expect("the others elect a leader");
     publish_settled(cluster, &new, b"after").await;
     new
 }
@@ -136,9 +123,9 @@ async fn readers_and_groups_survive_a_control_plane_partition() {
         .expect("subscribe while whole");
 
     let cache_owner = cluster
-        .shard_owner_of("cache", CACHE, 0)
+        .serving_cache_leader(CACHE, Duration::from_secs(30))
         .await
-        .expect("cache shard owner");
+        .expect("cache shard leader");
     cluster
         .cache_put_via(&cache_owner, CACHE, "k", b"v")
         .await
@@ -206,17 +193,12 @@ async fn a_deposed_coordinator_refuses_a_group_ack() {
         .expect("poll while whole");
     let claimed = claimed.first().expect("a record to claim").offset;
 
-    depose(&cluster, &old).await;
+    depose(&cluster, &old, Cut::BothWays).await;
 
-    let refused = cluster
+    cluster
         .group_ack_via(&old, STREAM, 0, GROUP, claimed)
         .await
         .expect_err("the deposed coordinator acknowledged a group ack");
-    let why = format!("{refused:#}");
-    assert!(
-        !why.contains("lease"),
-        "the ack was refused for the lease, which proves nothing here: {why}"
-    );
     cluster.shutdown().await;
 }
 
@@ -253,7 +235,7 @@ async fn a_deposed_leader_ends_its_subscriptions_and_readers_follow() {
         .expect("subscribe");
     read_until(&mut subscription, b"before", Duration::from_secs(10)).await;
 
-    let new = depose(&cluster, &old).await;
+    let new = depose(&cluster, &old, Cut::Outbound).await;
     assert_ne!(new, old);
     read_until(&mut subscription, b"after", Duration::from_secs(30)).await;
     cluster.shutdown().await;

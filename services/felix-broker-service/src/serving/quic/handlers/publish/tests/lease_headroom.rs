@@ -44,10 +44,9 @@ impl Harness {
             Arc::clone(&leader.broker),
             &BrokerConfig::default(),
             ClusterContext {
-                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                    None,
-                    Some(Arc::clone(&leader.ingress)),
-                )),
+                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
+                    Arc::clone(&leader.ingress),
+                ))),
                 lease: Some(Arc::clone(&lease)),
                 ..ClusterContext::default()
             },
@@ -96,14 +95,16 @@ impl Io {
 }
 
 async fn publish_one(h: &Harness, io: &Io) {
-    handle_publish_message(
+    handle_publish_batch_message(
         &h.leader.broker,
         &h.queued,
+        None,
         &mut HashMap::default(),
         &mut String::new(),
         false,
         // Acked on enqueue: the default.
         false,
+        AckEncoding::Binary,
         &io.out_tx,
         &Arc::new(AtomicUsize::new(0)),
         &io.throttle_tx,
@@ -115,13 +116,15 @@ async fn publish_one(h: &Harness, io: &Io) {
         TENANT.to_string(),
         NAMESPACE.to_string(),
         DURABLE.to_string(),
-        b"late".to_vec(),
+        vec![bytes::Bytes::from_static(b"late")],
+        None,
         None,
         None,
         Some(7),
-        Some(felix_wire::AckMode::PerMessage),
+        Some(felix_wire::AckMode::PerBatch),
         false,
         String::new(),
+        None,
     )
     .await
     .expect("publish handled");
@@ -129,7 +132,6 @@ async fn publish_one(h: &Harness, io: &Io) {
 
 async fn publish_batch(h: &Harness, io: &Io) {
     handle_publish_batch_message(
-        0,
         &h.leader.broker,
         &h.queued,
         None,
@@ -230,10 +232,11 @@ async fn an_acked_publish_the_lease_strands_is_counted() {
     let mut io = Io::new();
     publish_one(&h, &io).await;
     match io.out_rx.recv().await.expect("ack") {
-        Outgoing::Message(Message::PublishOk {
+        Outgoing::PublishAck {
             request_id: 7,
-            offset: None,
-        }) => {}
+            error: None,
+            ..
+        } => {}
         other => panic!("expected an ack on enqueue, got {other:?}"),
     }
 

@@ -285,8 +285,8 @@ title = "A reconnect deadline bounds a retried operation, whatever attempts rema
 detail = """
 A client configured with a large attempt budget and a short reconnect deadline
 must stop retrying once the deadline passes, rather than spending every
-attempt. Attempt counts alone do not bound time. The fixture holds a shard
-fenced with `POST /fence`, so every publish to its owner is refused at once
+attempt. Attempt counts alone do not bound time. The fixture stops a shard's
+owner from taking writes with `POST /fence`, so every publish to it is refused at once
 with a retryable error; an at-least-once publish through a client built with
 40 attempts and a six second deadline must fail with that error well inside
 fourteen seconds. Without the deadline the same publish backs off through all 40
@@ -345,8 +345,8 @@ A client that offers FLAG_BINARY_PUBLISH_ACK_OFFSET gets the log offset of the
 batch's first record on every ack the broker sends after writing it: always
 for an idempotent batch, and for a plain acked publish when the broker acks on
 commit. The offsets agree with the log: a batch published right after an
-n-record batch at offset o lands at o + n, in the binary ack and in a JSON
-publish_ok alike. A client that exposes it returns it from the publish call,
+n-record batch at offset o lands at o + n, in the binary ack and in an
+idempotent publish_ok alike. A client that exposes it returns it from the publish call,
 and returns nothing, not zero, when the broker did not say.
 """
 
@@ -373,11 +373,11 @@ at the first time.
 [[scenario]]
 id = "ack.offset_negotiated"
 required = false
-title = "The offset goes only to a client that offered it"
+title = "A client that does not offer the offset flag is refused"
 detail = """
-The broker advertises FLAG_BINARY_PUBLISH_ACK_OFFSET in auth_ok. A client that
-did not offer it gets the ack frames it always did, byte for byte: no flag bit
-on a binary ack and no offset field in a JSON publish_ok.
+The broker advertises FLAG_BINARY_PUBLISH_ACK_OFFSET in auth_ok. The flag is
+part of the 0.8 baseline, so an auth that leaves it out is refused with
+below_baseline instead of being sent ack frames without the offset.
 """
 
 # ---------------------------------------------------------------------------
@@ -419,13 +419,16 @@ id = "error.shard_unavailable_is_retryable"
 required = true
 title = "A shard refusing during a move is reported as retryable"
 detail = """
-While a shard moves, its old owner is fenced and nobody serves it for a moment.
-A publish refused then was not applied, and the error must say so: typed as an
+While a shard moves or elects a leader, nobody serves it for a moment. A
+publish refused then was not applied, and the error must say so: typed as an
 unavailable shard (`shard_unavailable` or `not_leader`) with a retry class that
 allows sending it again. Reporting it as fatal makes an application drop a
 write it could have made; reporting it as outcome-unknown makes a careful one
 treat a clean refusal as a possible duplicate. The fixture's control endpoint
-holds a shard fenced with `POST /fence`.
+`POST /fence` holds a shard where its owner refuses writes: on the hybrid
+engine it stops a move halfway with the owner fenced; on Raft no move happens,
+and every broker is cut off from the others so no majority exists anywhere
+and the owner refuses proposals once its lease lapses.
 """
 
 [[scenario]]
@@ -433,12 +436,15 @@ id = "error.quorum_timeout_is_outcome_unknown"
 required = true
 title = "A write no majority confirmed is reported as outcome unknown"
 detail = """
-A leader that wrote a batch and could not get a majority to confirm it in time
-does not know whether the write will survive. The error must say that
-(`quorum_timeout`, retry class `outcome_unknown`) and must not look like a
-refusal: an application that resends a non-idempotent publish after it may
-write the record twice. The fixture's control endpoint cuts a quorum stream's
-leader off from its followers with `POST /partition`.
+A leader cut off from its followers cannot say whether a write it took will
+survive. The publish must fail with an outcome-unknown error, retry class
+`outcome_unknown`: `quorum_timeout` when it gave up waiting for a majority, or
+`leadership_lost` when a Raft leader stepped down while the batch it had
+appended waited. The fixture keeps a cut-off Raft leader's lease open for
+longer than the scenario runs, so the leader always takes the write. It must not look like a refusal: an application that resends a
+non-idempotent publish after it may write the record twice. The fixture's
+control endpoint cuts a quorum stream's leader off from its followers with
+`POST /partition`. The scenario id keeps its original name.
 """
 
 # ---------------------------------------------------------------------------
@@ -1039,8 +1045,9 @@ required = true
 title = "Commits are sent only to a broker that advertised them"
 detail = """
 The broker advertises FEATURE_ATOMIC_COMMIT in auth_ok. A client uses commit
-and state_get only when it saw the bit, and a peer that offers no capabilities
-gets the same plain ok, byte for byte, that it always did.
+and state_get only when it saw the bit. A peer that does not offer the 0.8
+baseline, including one that offers nothing, is refused with below_baseline
+and is never sent a plain ok.
 """
 
 # ---------------------------------------------------------------------------
@@ -1054,9 +1061,10 @@ id = "explicit_shard.negotiated"
 required = false
 title = "A broker that honours a named shard says so"
 detail = """
-The broker advertises FEATURE_EXPLICIT_SHARD in server_features_hi. A client
-sends shard only to a broker that did; any other would ignore the field and
-route by the key.
+The broker advertises FEATURE_EXPLICIT_SHARD in server_features_hi, and answers
+EXT_PUBLISH_SHARD in server_flags_ext to a client that offered it. A client
+names a shard only to a broker that did; any other would route by the key, or
+refuse the extended publish frame.
 """
 
 [[scenario]]
@@ -1073,9 +1081,9 @@ id = "explicit_shard.out_of_range_is_refused"
 required = false
 title = "A shard the stream does not have is refused, and nothing is written"
 detail = """
-publish_batch and commit naming a shard at or past the stream's shard count are
-refused with invalid_request rather than wrapped onto another shard. The
-shard's next offset is unchanged afterwards.
+A binary publish batch (EXT_PUBLISH_SHARD) and a commit naming a shard at or
+past the stream's shard count are refused with invalid_request rather than
+wrapped onto another shard. The shard's next offset is unchanged afterwards.
 """
 
 # ---------------------------------------------------------------------------

@@ -205,16 +205,13 @@ pub(super) async fn declare_node_dead(
         storage_id,
     };
     state.dead.insert(declared.clone());
+    // Its stops count from now on, so a fence it completes ends here.
+    let dead = state.dead.iter().map(|dead| dead.node_id.clone()).collect();
+    super::delete_fences::end_completed(store, &dead).await;
     Ok(declared)
 }
 
-/// `forget_reports` also drops the node's incarnation from every held
-/// replica report. Under Raft it is set only once every member does the same.
-pub(super) async fn delete_node(
-    store: &InMemoryStore,
-    node_id: &str,
-    forget_reports: bool,
-) -> StoreResult<()> {
+pub(super) async fn delete_node(store: &InMemoryStore, node_id: &str) -> StoreResult<()> {
     // Nodes before shards, the order an assignment write takes them in, and
     // held across the check: released in between, a write could validate
     // this node and land an assignment to it after the count.
@@ -241,6 +238,17 @@ pub(super) async fn delete_node(
             "node {node_id} still holds {held} shard(s); reassign them first"
         )));
     }
+    // A delete fence still counts on this node's word. Without its record
+    // it could neither report nor be declared dead, and the fence would
+    // never end. Declared dead, its record may go: the declaration stays
+    // and counts for it.
+    let declared = state.dead.iter().any(|dead| dead.node_id == node_id);
+    if !declared && super::delete_fences::names(store, node_id).await {
+        return Err(StoreError::Conflict(format!(
+            "node {node_id} is a voter a stream or cache delete is waiting on; \
+             declare it dead first (POST /v1/nodes/{node_id}/declare-dead)"
+        )));
+    }
 
     if state.records.remove(node_id).is_none() {
         return Err(StoreError::NotFound("node".into()));
@@ -249,14 +257,6 @@ pub(super) async fn delete_node(
     // acknowledgement would match the new process and count a wiped broker
     // at its predecessor's value. Under the node lock, as a record is.
     store.placement.write().await.acks.remove(node_id);
-    // The same for a held replica report: its stamp would vouch for the new
-    // process when it has no storage id (#2619). Only the stamp goes, since
-    // the report still speaks for the shard's other members.
-    if forget_reports {
-        for report in store.replica_reports.write().await.values_mut() {
-            report.node_incarnations.remove(node_id);
-        }
-    }
     state.record(NodeChangeOp::Deregistered, node_id, None);
     metrics::counter!("felix_node_changes_total", "op" => "deregistered").increment(1);
     Ok(())
@@ -446,16 +446,4 @@ fn invalid_node(err: crate::model::NodeValidationError) -> StoreError {
 
 fn invalid_transition(from: NodeLifecycle, to: NodeLifecycle) -> StoreError {
     invalid_node(crate::model::NodeValidationError::UnsupportedTransition { from, to })
-}
-
-impl InMemoryStore {
-    /// A Raft entry's delete: an entry from below the level that forgets
-    /// report stamps must apply as it did then.
-    pub(crate) async fn apply_delete_node(
-        &self,
-        node_id: &str,
-        forget_reports: bool,
-    ) -> StoreResult<()> {
-        delete_node(self, node_id, forget_reports).await
-    }
 }

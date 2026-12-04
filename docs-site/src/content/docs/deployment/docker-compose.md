@@ -3,7 +3,7 @@ title: "Docker Compose Deployment"
 description: "Run the control plane and a broker under Docker Compose, with the credential, storage and metrics a broker needs."
 ---
 
-Running Felix under Docker Compose, for local development and testing.
+This page runs Felix under Docker Compose, for local development and testing.
 With Podman, run the same files with `podman compose`; see
 [Docker or Podman](/getting-started/containers/) for the provider it needs and the few places the two
 differ.
@@ -11,13 +11,13 @@ differ.
 The images are published to GHCR and are pullable without credentials:
 
 ```bash
-docker pull ghcr.io/getfelix/felix-broker:0.7.2
-docker pull ghcr.io/getfelix/felix-controlplane:0.7.2
+docker pull ghcr.io/getfelix/felix-broker:0.7.3
+docker pull ghcr.io/getfelix/felix-controlplane:0.7.3
 ```
 
 Releases before 0.6.0-preview.2 are under `ghcr.io/gabloe`, the project's previous owner.
 
-Each release publishes the full version (`0.7.2`). A release without a
+Each release publishes the full version (`0.7.3`). A release without a
 pre-release suffix also publishes its minor series (`0.7`) and `latest`. Use a
 full version tag in anything you deploy, because the other two move. A client
 negotiates its features with the broker it connects to, so a newer client
@@ -68,7 +68,7 @@ profile, as the `felixctl` service does, and it starts the broker even when
 `felix-dev-auth` fails, because it treats that dependency as merely stopped.
 
 The images default to the release the file was last bumped for. Set
-`FELIX_VERSION` to run another tag (`FELIX_VERSION=0.7.2 docker
+`FELIX_VERSION` to run another tag (`FELIX_VERSION=0.7.3 docker
 compose up`).
 
 Once the broker is ready, the stack prints its connection settings. In a second
@@ -137,7 +137,7 @@ the next `up` overwrites the tokens, so run `down -v` before starting again.
 ### The development credentials
 
 `felix-dev-auth` uses the control plane's
-[development tokens](/features/security/#development-tokens) through the
+[development tokens](/security/authentication/#development-tokens) through the
 ordinary bootstrap API, with no identity provider. None of this is a mode the
 control plane or broker runs in by default:
 
@@ -201,7 +201,7 @@ three (see [Control-plane HA](/deployment/control-plane-ha/)):
 ```yaml
 services:
   felix-controlplane:
-    image: ghcr.io/getfelix/felix-controlplane:0.7.2
+    image: ghcr.io/getfelix/felix-controlplane:0.7.3
     environment:
       - FELIX_RAFT_NODE_ID=1
       - FELIX_RAFT_DATA_DIR=/var/lib/felix/raft
@@ -225,7 +225,7 @@ services:
       - felix-controlplane-data:/var/lib/felix
 
   felix-broker:
-    image: ghcr.io/getfelix/felix-broker:0.7.2
+    image: ghcr.io/getfelix/felix-broker:0.7.3
     environment:
       - FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
       - FELIX_NODE_TOKEN_FILE=/run/secrets/felix-node-token
@@ -302,12 +302,12 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
 The token exchange needs an identity provider that the tenant trusts
 (`idp_issuers`). For a development stack with no identity provider, set
 `FELIX_BOOTSTRAP_DEV_TOKENS=true` and ask the bootstrap listener for a
-[development token](/features/security/#development-tokens) for
+[development token](/security/authentication/#development-tokens) for
 `p:broker` with `"audience": "felix-controlplane"` instead. Otherwise exchange with
 `"audience": "felix-controlplane"` and write the Felix token to
 `./felix-node-token`. The
-[bootstrap flow](/features/security/#bootstrap-mode-day-0) and
-[token exchange](/features/security/#token-exchange-oidc--felix) cover
+[bootstrap flow](/security/authentication/#bootstrap-mode-day-0) and
+[token exchange](/security/authentication/#token-exchange-oidc--felix) cover
 the request bodies.
 
 The token expires like any Felix token, after 15 minutes for an exchanged one.
@@ -361,8 +361,6 @@ rate(felix_publish_requests_total{result!="forwarded"}[1m])
 rate(felix_publish_requests_total{result=~"error|not_owner|unroutable|dropped"}[1m])
 ```
 
-`felix_publish_latency_ms` exists only in a broker built with
-`--features telemetry`. The release images are built without it.
 [Observability](/features/observability/) lists the rest of the metrics.
 
 ## Configuration

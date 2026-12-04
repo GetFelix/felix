@@ -152,11 +152,14 @@ async fn a_torn_last_write_is_cut() {
         .vote(vote(2, "a#7", false))
         .await
         .expect("vote");
+    let frames = log.file_len().await as usize;
     drop(log);
-    let good = std::fs::read(file(&root)).expect("read");
-    // Half of a copy of the last write, as a power cut mid-append leaves.
-    let mut torn = good.clone();
-    torn.extend_from_slice(&good[good.len() - 20..good.len() - 5]);
+    let padded = std::fs::read(file(&root)).expect("read");
+    let good = padded[..frames].to_vec();
+    // Half of a copy of the last write over the zeros after it, as a power
+    // cut mid-write leaves.
+    let mut torn = padded.clone();
+    torn[frames..frames + 15].copy_from_slice(&good[frames - 20..frames - 5]);
     std::fs::write(file(&root), &torn).expect("write");
 
     let reopened = open(&root);
@@ -173,6 +176,40 @@ async fn a_torn_last_write_is_cut() {
         .expect("a write after the cut");
     drop(reopened);
     assert_eq!(open(&root).sequence(), 3);
+}
+
+/// A write lands on zeros the file was grown with, so most writes change
+/// neither its size nor its extents, and the open reads the zeros as the
+/// end without cutting them.
+#[tokio::test]
+async fn writes_land_on_zeros_ahead_of_the_frames() {
+    let root = Root::new();
+    let log = open(&root);
+    log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+    let size = std::fs::metadata(file(&root)).expect("size").len();
+    for term in 2..20 {
+        log.for_copy(Arc::from(SHARD), 7)
+            .vote(vote(term, "a#7", false))
+            .await
+            .expect("vote");
+    }
+    assert!(log.file_len().await < size, "the frames passed the zeros");
+    assert_eq!(std::fs::metadata(file(&root)).expect("size").len(), size);
+    drop(log);
+    let reopened = open(&root);
+    assert_eq!(reopened.sequence(), 19);
+    assert_eq!(
+        reopened.marks(SHARD).expect("marks").vote,
+        vote(19, "a#7", false)
+    );
+    assert_eq!(std::fs::metadata(file(&root)).expect("size").len(), size);
+    reopened
+        .for_copy(Arc::from(SHARD), 7)
+        .vote(vote(20, "a#7", false))
+        .await
+        .expect("a write after the reopen");
+    drop(reopened);
+    assert_eq!(open(&root).sequence(), 20);
 }
 
 #[tokio::test]
@@ -393,4 +430,403 @@ async fn a_hung_batch_holds_batched_appends() {
         .vote(vote(3, "a#7", false))
         .await
         .expect("a write after the stall");
+}
+
+/// A failed write stops the log, and a reopen while the disk still refuses
+/// writes fails and leaves it stopped. Once the disk takes writes, the
+/// reopen rewrites the marks as last synced, without the failed write or
+/// the half frame it left, and later writes land.
+#[tokio::test]
+async fn a_reopen_after_the_disk_heals_starts_from_the_synced_marks() {
+    let root = Root::new();
+    let log = open(&root);
+    log.fresh(Arc::from(SHARD), 1).await.expect("fresh");
+    let marks = log.for_copy(Arc::from(SHARD), 1);
+    marks.vote(vote(2, "a#1", false)).await.expect("vote");
+    assert!(!log.reopen().await.expect("healthy"));
+
+    log.fail_writes(true);
+    marks
+        .vote(vote(3, "a#1", false))
+        .await
+        .expect_err("a refused write answered Ok");
+    marks
+        .vote(vote(4, "a#1", false))
+        .await
+        .expect_err("a write after a failed one");
+    log.reopen()
+        .await
+        .expect_err("reopened on a disk that refuses writes");
+    assert!(log.failure().is_some());
+
+    log.fail_writes(false);
+    assert!(log.reopen().await.expect("reopen"));
+    assert!(log.failure().is_none());
+    assert_eq!(log.sequence(), 2);
+    assert_eq!(log.marks(SHARD).expect("marks").vote, vote(2, "a#1", false));
+    marks
+        .vote(vote(5, "a#1", false))
+        .await
+        .expect("after the reopen");
+    drop((marks, log));
+
+    let reopened = open(&root);
+    assert_eq!(reopened.sequence(), 3);
+    assert_eq!(
+        reopened.marks(SHARD).expect("marks").vote,
+        vote(5, "a#1", false)
+    );
+}
+
+/// A write whose fsync failed is never tried again: after the reopen it is
+/// not on disk, the sequence did not count it, and a change queued behind
+/// the failure is dropped rather than written later.
+#[tokio::test]
+async fn a_failed_fsync_is_not_retried_by_the_reopen() {
+    let root = Root::new();
+    let log = open(&root);
+    for shard in ["a", "b"] {
+        log.fresh(Arc::from(shard), 1).await.expect("fresh");
+    }
+    let (a, b) = (
+        log.for_copy(Arc::from("a"), 1),
+        log.for_copy(Arc::from("b"), 1),
+    );
+    let sequence = log.sequence();
+    log.fail_next_write();
+    a.vote(vote(2, "x#1", false))
+        .await
+        .expect_err("a failed fsync answered Ok");
+    b.vote(vote(2, "y#1", false))
+        .await
+        .expect_err("a write queued behind a failed one");
+    assert_eq!(log.queued(), 1);
+
+    assert!(log.reopen().await.expect("reopen"));
+    assert_eq!(log.sequence(), sequence);
+    a.vote(vote(3, "x#1", false))
+        .await
+        .expect("after the reopen");
+    let never_voted = VoteMark::default;
+    assert_eq!(log.marks("b").expect("marks").vote, never_voted());
+    drop((a, b, log));
+
+    let reopened = open(&root);
+    assert_eq!(reopened.sequence(), sequence + 1);
+    assert_eq!(
+        reopened.marks("a").expect("marks").vote,
+        vote(3, "x#1", false)
+    );
+    assert_eq!(reopened.marks("b").expect("marks").vote, never_voted());
+}
+
+/// A failed batch ends the batcher and stops the log. The reopen starts the
+/// batcher again, and batched shards' appends go on.
+#[tokio::test(start_paused = true)]
+async fn a_reopen_restarts_the_batched_marks() {
+    use crate::raft_log::LogPositions;
+    use std::time::Duration;
+
+    let root = Root::new();
+    let log = open(&root);
+    log.fresh(Arc::from(SHARD), 1).await.expect("fresh");
+    let marks = log.for_copy(Arc::from(SHARD), 1);
+    let (positions, receiver) = tokio::sync::watch::channel(LogPositions::default());
+    marks.batch_from(receiver, Duration::from_secs(1));
+
+    log.fail_writes(true);
+    positions.send_modify(|at| at.flushed = Some(point(1, 5)));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    log.caught_up()
+        .await
+        .expect_err("appends went on past a failed batch");
+
+    log.fail_writes(false);
+    assert!(log.reopen().await.expect("reopen"));
+    log.caught_up()
+        .await
+        .expect("appends go on after the reopen");
+    positions.send_modify(|at| at.flushed = Some(point(1, 9)));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(1, 9)));
+    assert!(log.failure().is_none());
+}
+
+/// Callers that arrive while the vouched-unsynced marker is syncing wait for
+/// that sync, and so does one that gave up on it: one write in all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_vouched_marker_syncs_once_for_concurrent_and_cancelled_callers() {
+    let root = Root::new();
+    let log = open(&root);
+    let stalled = log.stall_vouch().await;
+    let waiting: Vec<_> = (0..8)
+        .map(|_| {
+            let log = log.clone();
+            tokio::spawn(async move { log.vouch_unsynced().await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(stalled);
+    for caller in waiting {
+        caller.await.expect("join").expect("vouch");
+    }
+    assert_eq!(log.vouch_writes(), 1);
+
+    // As the early-ack race does: polled once, then dropped mid-write.
+    let fresh = Root::new();
+    let log = open(&fresh);
+    for _ in 0..20 {
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, log.vouch_unsynced()).await;
+    }
+    log.vouch_unsynced().await.expect("vouch");
+    assert_eq!(log.vouch_writes(), 1);
+}
+
+/// The flush queue's exact mark is set only while the copy's log is open.
+/// Once a close returns, a reopen of the copy may cut the log below the
+/// point, so a set queued after it would leave the mark above the log.
+#[tokio::test]
+async fn an_exact_mark_is_refused_once_the_copy_is_closed() {
+    let root = Root::new();
+    let log = open(&root);
+    log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+    let marks = log.for_copy(Arc::from(SHARD), 7);
+    let dir = tempfile::tempdir().expect("dir");
+    let copy = crate::DiskLog::open(
+        dir.path(),
+        "t/ns/raft/0",
+        LogConfig {
+            raft_log: true,
+            ..LogConfig::default()
+        },
+    )
+    .expect("open");
+    marks
+        .log_while_open(&copy, Some(point(2, 9)))
+        .await
+        .expect("open copy");
+    copy.close().await.expect("close");
+    let refused = marks.log_while_open(&copy, Some(point(2, 12))).await;
+    assert!(
+        matches!(refused, Err(crate::StorageError::Closed(_))),
+        "{refused:?}"
+    );
+    assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(2, 9)));
+}
+
+/// A thread of its own running a runtime of its own, as a Raft group thread
+/// does, and a way to keep it busy.
+struct BusyThread {
+    handle: tokio::runtime::Handle,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BusyThread {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let handle = runtime.handle().clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || drop(runtime.block_on(stopped)));
+        Self {
+            handle,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    /// Keep the thread busy until the returned sender drops.
+    async fn hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, holding) = tokio::sync::oneshot::channel();
+        drop(self.handle.spawn(async move {
+            let _ = started.send(());
+            let _ = held.recv();
+        }));
+        holding.await.expect("held");
+        release
+    }
+}
+
+impl Drop for BusyThread {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A write runs on the runtime the log was told to use, not on the thread of
+/// the member that asked for it. A member whose thread is busy once its write
+/// is under way does not hold the writer, so another member's mark is synced
+/// meanwhile (#3503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_does_not_wait_on_the_thread_that_asked_for_it() {
+    const OTHER: &str = "t/ns/leases/0/Cache";
+    let root = Root::new();
+    let log = open(&root);
+    log.run_on(tokio::runtime::Handle::current());
+    log.fresh(Arc::from(SHARD), 1).await.expect("fresh");
+    log.fresh(Arc::from(OTHER), 1).await.expect("fresh");
+    let busy = BusyThread::start();
+
+    let stalled = log.stall_writes().await;
+    let taken = log.writes_taken();
+    let first = {
+        let marks = log.for_copy(Arc::from(SHARD), 1);
+        busy.handle
+            .spawn(async move { marks.log(Some(point(1, 5))).await })
+    };
+    while log.writes_taken() == taken {
+        tokio::task::yield_now().await;
+    }
+    let held = busy.hold().await;
+    drop(stalled);
+
+    let other = log.for_copy(Arc::from(OTHER), 1);
+    let marked = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        other.log(Some(point(1, 3))),
+    )
+    .await;
+    assert!(
+        matches!(marked, Ok(Ok(()))),
+        "the mark waited on the busy thread: {marked:?}"
+    );
+    assert_eq!(log.marks(OTHER).expect("marks").log, Some(point(1, 3)));
+    drop(held);
+    first.await.expect("task").expect("first");
+    assert_eq!(log.marks(SHARD).expect("marks").log, Some(point(1, 5)));
+}
+
+/// A power cut before, inside or after a mark write, whether the write grew
+/// the file or landed on the zeros ahead of the frames. A write that
+/// returned is kept; one cut short reads back as the marks before it or the
+/// new ones, and the zeros read as the end. On the simulator's filesystem;
+/// built with `sim`.
+#[cfg(feature = "sim")]
+#[tokio::test]
+async fn a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new() {
+    use crate::disk_log::crash_point;
+
+    // `before` writes ahead of the one cut: the first after `fresh` grows
+    // the file, later ones land on its zeros.
+    async fn setup(root: &Path, before: u64) -> (MarkLog, StorageId) {
+        crate::sim_fs::register_root(root);
+        let (id, _) = storage_identity::load_or_create(root, || [1; 16]).expect("storage id");
+        let log = MarkLog::open(root, id, None).expect("open");
+        log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+        for term in 2..2 + before {
+            log.for_copy(Arc::from(SHARD), 7)
+                .vote(vote(term, "a#7", false))
+                .await
+                .expect("vote");
+        }
+        (log, id)
+    }
+
+    for before in 0..4u64 {
+        let new = vote(2 + before, "a#7", false);
+        let steps = {
+            let root = std::env::temp_dir().join(format!(
+                "felix-simfs-marks-steps-{}-{before}",
+                std::process::id()
+            ));
+            let (log, _) = setup(&root, before).await;
+            crash_point::watch(&root, None);
+            log.for_copy(Arc::from(SHARD), 7)
+                .vote(new.clone())
+                .await
+                .expect("vote");
+            let steps = crash_point::unwatch(&root);
+            drop(log);
+            crate::sim_fs::unregister_root(&root);
+            steps
+        };
+        assert!(steps >= 2, "only {steps} steps");
+        for stop in 0..=steps {
+            for seed in 0..8 {
+                let root = std::env::temp_dir().join(format!(
+                    "felix-simfs-marks-{}-{before}-{stop}-{seed}",
+                    std::process::id()
+                ));
+                let (log, id) = setup(&root, before).await;
+                let old = log.marks(SHARD).expect("marks").vote;
+                crash_point::watch(&root, Some(stop));
+                let saved = log
+                    .for_copy(Arc::from(SHARD), 7)
+                    .vote(new.clone())
+                    .await
+                    .is_ok();
+                crash_point::unwatch(&root);
+                let at = format!("{before} before, stopped at step {stop} of {steps}, seed {seed}");
+                assert_eq!(saved, stop == steps, "{at}");
+                crate::sim_fs::crash(&root, seed).expect("crash");
+                let reopened = MarkLog::open(&root, id, None).expect("reopen");
+                let found = reopened.marks(SHARD).expect("marks").vote;
+                if saved {
+                    assert_eq!(found, new, "{at}: a returned write was lost");
+                } else {
+                    assert!(found == old || found == new, "{at}: read back {found:?}");
+                }
+                drop((log, reopened));
+                crate::sim_fs::unregister_root(&root);
+            }
+        }
+    }
+}
+
+/// A power cut after a mark write returns keeps it, whether the write grew
+/// the file or landed on the zeros ahead of the frames, and the zeros read
+/// back as the end. On the simulator's filesystem; built with `sim`.
+#[cfg(feature = "sim")]
+#[tokio::test]
+async fn a_returned_mark_write_survives_a_power_cut() {
+    for writes in 1..6u64 {
+        for seed in 0..8 {
+            let root = std::env::temp_dir().join(format!(
+                "felix-simfs-marks-{}-{writes}-{seed}",
+                std::process::id()
+            ));
+            crate::sim_fs::register_root(&root);
+            let (id, _) = storage_identity::load_or_create(&root, || [1; 16]).expect("storage id");
+            let log = MarkLog::open(&root, id, None).expect("open");
+            log.fresh(Arc::from(SHARD), 7).await.expect("fresh");
+            for term in 2..2 + writes {
+                log.for_copy(Arc::from(SHARD), 7)
+                    .vote(vote(term, "a#7", false))
+                    .await
+                    .expect("vote");
+            }
+            crate::sim_fs::crash(&root, seed).expect("crash");
+            let reopened = MarkLog::open(&root, id, None).expect("reopen");
+            let at = format!("{writes} writes, seed {seed}");
+            assert_eq!(reopened.sequence(), 1 + writes, "{at}");
+            assert_eq!(
+                reopened.marks(SHARD).expect("marks").vote,
+                vote(1 + writes, "a#7", false),
+                "{at}"
+            );
+            drop((log, reopened));
+            crate::sim_fs::unregister_root(&root);
+        }
+    }
+}
+
+/// The mark file's flushes are the ones `fsync_to=marks` fails: here the
+/// header a new root's open writes.
+#[test]
+fn a_new_mark_file_is_flushed_as_a_mark() {
+    let root = Root::new();
+    crate::io::SYNC_SITES.with(|sites| sites.borrow_mut().clear());
+    drop(open(&root));
+    let sites = crate::io::SYNC_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
+    assert!(
+        sites.contains(&crate::io::IoSite::Mark),
+        "no mark flush in {sites:?}"
+    );
 }

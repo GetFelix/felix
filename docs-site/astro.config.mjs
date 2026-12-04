@@ -14,7 +14,10 @@ export default defineConfig({
   // Only the stable root carries the old-URL redirect.
   redirects: isNext
     ? {}
-    : { '/features/real-network-performance': '/features/v060-performance/' },
+    : {
+        '/features/real-network-performance': '/features/v060-performance/',
+        '/features/security': '/security/',
+      },
   integrations: [
     prefixBaseLinks({ base }),
     mermaid({ autoTheme: true, enableLog: false }),
@@ -73,6 +76,7 @@ export default defineConfig({
             { label: 'Overview', slug: 'getting-started/overview' },
             { label: 'What Felix Is For', slug: 'getting-started/what-felix-is-for' },
             { label: 'Quickstart', slug: 'getting-started/quickstart' },
+            { label: 'See failover on your laptop', slug: 'getting-started/failover-on-your-laptop' },
             { label: 'Installation', slug: 'getting-started/installation' },
             { label: 'felixctl', slug: 'getting-started/felixctl' },
             { label: 'Docker or Podman', slug: 'getting-started/containers' },
@@ -86,6 +90,18 @@ export default defineConfig({
             { label: 'A Work Queue', slug: 'tutorials/work-queue' },
             { label: 'Cache, Leases and Watches', slug: 'tutorials/cache-leases-watches' },
             { label: 'Build an App', slug: 'tutorials/build-an-app' },
+          ],
+        },
+        {
+          label: 'Security',
+          items: [
+            { label: 'Overview', slug: 'security' },
+            { label: 'Threat Model', slug: 'security/threat-model' },
+            { label: 'Hardening a Deployment', slug: 'security/hardening' },
+            { label: 'Authentication and RBAC', slug: 'security/authentication' },
+            { label: 'Audit Log', slug: 'security/audit-log' },
+            { label: 'Reproduce a Release', slug: 'security/reproducible-builds' },
+            { label: 'Reporting a Vulnerability', slug: 'security/reporting' },
           ],
         },
         {
@@ -125,6 +141,7 @@ export default defineConfig({
           label: 'Architecture',
           collapsed: true,
           items: [
+            { label: 'Felix in Ten Minutes', slug: 'architecture/overview' },
             { label: 'An Architecture Tour', slug: 'architecture/tour' },
             { label: 'System Design', slug: 'architecture/system-design' },
             { label: 'Components', slug: 'architecture/components' },
@@ -223,7 +240,6 @@ export default defineConfig({
               ],
             },
             { label: 'Observability', slug: 'features/observability' },
-            { label: 'Security', slug: 'features/security' },
           ],
         },
         {
@@ -238,10 +254,10 @@ export default defineConfig({
             { label: 'Adding and Removing Brokers', slug: 'deployment/scaling' },
             { label: 'Moving Shards by Hand', slug: 'deployment/moving-shards' },
             { label: 'Control-plane HA', slug: 'deployment/control-plane-ha' },
-            { label: 'Failover Without the Control Plane', slug: 'deployment/failover-without-control-plane' },
             { label: 'Backup and Restore', slug: 'deployment/backup-and-restore' },
             { label: 'Graceful Shutdown', slug: 'deployment/graceful-shutdown' },
             { label: 'Upgrades & Compatibility', slug: 'deployment/upgrades' },
+            { label: 'Upgrading to 0.8', slug: 'release-notes/upgrading-to-0-8' },
             { label: 'Diagnosing a Cluster', slug: 'deployment/diagnosing' },
           ],
         },
@@ -266,6 +282,7 @@ export default defineConfig({
           // (scripts/gen-release-notes.mjs); version order comes from frontmatter.
           items: [
             { label: 'Overview', slug: 'release-notes' },
+            { label: 'Upgrading to 0.8', slug: 'release-notes/upgrading-to-0-8' },
             { label: 'Upgrading to 0.7', slug: 'release-notes/upgrading-to-0-7' },
             { autogenerate: { directory: 'release-notes/releases' } },
           ],

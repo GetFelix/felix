@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::RaftHandle;
 use super::types::{Command, TypeConfig};
+use super::{NodeId, RaftHandle};
 
 /// A proposal ran out its write budget: no leader, or no quorum, answered in
 /// time. The outcome is unknown rather than failed — it may still commit — so
@@ -32,7 +32,7 @@ impl NoQuorum {
 }
 
 /// What one attempt does with a command.
-enum Proposal {
+pub(super) enum Proposal {
     /// Append these bytes.
     Append(Vec<u8>),
     /// Refused before the log: answer this without appending.
@@ -40,6 +40,12 @@ enum Proposal {
     /// Send the command to the leader rather than writing it here.
     Forward,
 }
+
+/// Each attempt is capped well below the whole budget: a single hung hop
+/// (a forward to a leader that is frozen, not dead, so its socket accepts
+/// and then stalls) must not consume every retry the budget was meant to
+/// fund. The chaos suite's freeze fault found exactly that.
+const ATTEMPT_CAP: Duration = Duration::from_secs(2);
 
 impl RaftHandle {
     /// Propose one command and wait until it is committed and applied;
@@ -50,13 +56,27 @@ impl RaftHandle {
     /// giving up. The bound matters — a caller must get "no leader" as an
     /// error it can surface, not an indefinite hang inside the seam.
     pub async fn write(&self, command: Vec<u8>) -> Result<Vec<u8>> {
+        self.write_with(command, None).await
+    }
+
+    /// [`Self::write`] for a command whose level this member confirmed as
+    /// leader of `term`. Appended in that term, it is settled at `level`
+    /// rather than paying a second read-index; otherwise as any write.
+    pub(crate) async fn write_at_level(
+        &self,
+        command: Vec<u8>,
+        term: u64,
+        level: u16,
+    ) -> Result<Vec<u8>> {
+        self.write_with(command, Some((term, level))).await
+    }
+
+    async fn write_with(
+        &self,
+        command: Vec<u8>,
+        mut confirmed: Option<(u64, u16)>,
+    ) -> Result<Vec<u8>> {
         const RETRY_DELAY: Duration = Duration::from_millis(250);
-        // Each attempt is capped well below the whole budget: a single hung
-        // hop — a forward to a leader that is frozen, not dead, so its
-        // socket accepts and then stalls — must not consume every retry the
-        // budget was meant to fund. The chaos suite's freeze fault found
-        // exactly that.
-        const ATTEMPT_CAP: Duration = Duration::from_secs(2);
         let deadline = tokio::time::Instant::now() + self.write_timeout;
 
         // One id for this write, stamped before the first attempt and carried
@@ -89,24 +109,28 @@ impl RaftHandle {
             // Bounded per attempt too: a leader that lost quorum queues
             // proposals forever, and that must become this instance's error,
             // not its hang.
-            let proposal = match self.proposal_bytes(&command).await {
+            let proposal = match self
+                .proposal_bytes(&command, attempt, confirmed.take())
+                .await
+            {
                 Proposal::Append(bytes) => bytes,
                 Proposal::Answer(bytes) => return Ok(bytes),
                 Proposal::Forward => {
                     match self.known_leader() {
                         (Some(leader), recorded) if leader != self.id => {
                             match self.peer_url(Some(leader), recorded.as_deref()) {
-                                Some(base) => match self.forward_to(&base, &command, attempt).await
-                                {
-                                    Ok(bytes) => {
-                                        metrics::counter!(
-                                            "felix_meta_raft_forwarded_proposals_total"
-                                        )
-                                        .increment(1);
-                                        return Ok(bytes);
+                                Some(base) => {
+                                    match self.forward_to(leader, &base, &command, attempt).await {
+                                        Ok(bytes) => {
+                                            metrics::counter!(
+                                                "felix_meta_raft_forwarded_proposals_total"
+                                            )
+                                            .increment(1);
+                                            return Ok(bytes);
+                                        }
+                                        Err(fwd_err) => last_refusal = Some(fwd_err),
                                     }
-                                    Err(fwd_err) => last_refusal = Some(fwd_err),
-                                },
+                                }
                                 None => {
                                     last_refusal =
                                         Some(anyhow::anyhow!("no address for raft leader {leader}"))
@@ -128,23 +152,83 @@ impl RaftHandle {
                 }
                 Ok(Ok(response)) => return Ok(response.data),
                 Ok(Err(err)) => match self.forward_target(&err) {
-                    Some(base) => match self.forward_to(&base, &command, attempt).await {
-                        Ok(bytes) => {
-                            // The counter that says the load balancer keeps
-                            // handing writes to followers — informational,
-                            // since forwarding is correct, just one hop more.
-                            metrics::counter!("felix_meta_raft_forwarded_proposals_total")
-                                .increment(1);
-                            return Ok(bytes);
+                    Some((leader, base)) => {
+                        match self.forward_to(leader, &base, &command, attempt).await {
+                            Ok(bytes) => {
+                                // The counter that says the load balancer keeps
+                                // handing writes to followers — informational,
+                                // since forwarding is correct, just one hop more.
+                                metrics::counter!("felix_meta_raft_forwarded_proposals_total")
+                                    .increment(1);
+                                return Ok(bytes);
+                            }
+                            // The leader we were told about may itself have just
+                            // lost leadership; loop and re-ask.
+                            Err(fwd_err) => last_refusal = Some(fwd_err),
                         }
-                        // The leader we were told about may itself have just
-                        // lost leadership; loop and re-ask.
-                        Err(fwd_err) => last_refusal = Some(fwd_err),
-                    },
+                    }
                     None => last_refusal = Some(anyhow::anyhow!(err.to_string())),
                 },
             }
             tokio::time::sleep(RETRY_DELAY.min(remaining)).await;
+        }
+    }
+
+    /// Append `command` on this member as leader of `term`, or not at all.
+    /// `Ok(None)` when this member does not lead `term` when the entry is
+    /// appended. Never forwarded and never retried: a decision this leader
+    /// made from its own view must not be forwarded to another leader, and
+    /// a retry could land in a later term. An entry appended here can still
+    /// be committed by the next leader that holds it.
+    pub(crate) async fn write_as_leader_of(
+        &self,
+        term: u64,
+        command: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>> {
+        let command = crate::store::raft::command::stamp_request_id(
+            &command,
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap_or(command);
+        let proposal = match self.proposal_bytes(&command, ATTEMPT_CAP, None).await {
+            Proposal::Append(bytes) => bytes,
+            Proposal::Answer(bytes) => return Ok(Some(bytes)),
+            Proposal::Forward => return Ok(None),
+        };
+        if !self.is_leader() || self.current_term() != term {
+            return Ok(None);
+        }
+        // The core checks the term again when it appends: this member can
+        // lose `term` and win a later one between the check above and then.
+        let written = async {
+            use futures_util::TryStreamExt;
+            let mut results = self
+                .raft
+                .client_write_many(
+                    [Command(proposal)],
+                    openraft::raft::WriteOption::expect_leader(term),
+                )
+                .await?;
+            results.try_next().await
+        };
+        match tokio::time::timeout(self.write_timeout, written).await {
+            Err(_) => Err(anyhow::Error::new(NoQuorum::new(
+                self.write_timeout,
+                &anyhow::anyhow!("proposal not committed in time"),
+            ))),
+            Ok(Ok(Some(Ok(response)))) => Ok(Some(response.response)),
+            Ok(Ok(Some(Err(openraft::errors::ClientWriteError::ForwardToLeader(_))))) => Ok(None),
+            // Discarded on a leader change: a later leader holding the entry
+            // may still commit it, so the outcome is unknown, as on a timeout.
+            Ok(Ok(Some(Err(err @ openraft::errors::ClientWriteError::LogEntryDiscarded(_))))) => {
+                Err(anyhow::Error::new(NoQuorum::new(
+                    self.write_timeout,
+                    &anyhow::anyhow!(err.to_string()),
+                )))
+            }
+            Ok(Ok(Some(Err(err)))) => Err(anyhow::anyhow!(err.to_string())),
+            Ok(Ok(None)) => Err(anyhow::anyhow!("raft core answered no result")),
+            Ok(Err(err)) => Err(anyhow::anyhow!(err.to_string())),
         }
     }
 
@@ -166,7 +250,15 @@ impl RaftHandle {
     /// command is never appended unsettled. Off the leader it is forwarded
     /// instead of written, because this member could win an election between
     /// the check and `client_write` and append it as sent.
-    async fn proposal_bytes(&self, command: &[u8]) -> Proposal {
+    ///
+    /// `confirmed` is a level this member confirmed as leader of a term; it
+    /// stands in for the read-index while that term lasts.
+    pub(super) async fn proposal_bytes(
+        &self,
+        command: &[u8],
+        within: Duration,
+        confirmed: Option<(u64, u16)>,
+    ) -> Proposal {
         let depends_on_level = self.app.depends_on_level(command);
         if !self.is_leader() {
             return if depends_on_level {
@@ -180,9 +272,15 @@ impl RaftHandle {
         if !depends_on_level {
             return Proposal::Append(command.to_vec());
         }
-        let level = self
-            .cluster_version_with_unknown_at(self.app.join_floor())
-            .await;
+        let level = match confirmed {
+            Some((term, level)) if self.current_term() == term => level,
+            // Not confirmed as leader of this term: the next attempt finds
+            // out who is.
+            _ => match self.proposal_level(within).await {
+                Ok(level) => level,
+                Err(_) => return Proposal::Forward,
+            },
+        };
         match self.app.settle_for_level(command, level) {
             Ok(Some(settled)) => Proposal::Append(settled),
             Ok(None) => Proposal::Append(command.to_vec()),
@@ -190,9 +288,16 @@ impl RaftHandle {
         }
     }
 
-    async fn forward_to(&self, base: &str, command: &[u8], budget: Duration) -> Result<Vec<u8>> {
+    async fn forward_to(
+        &self,
+        leader: NodeId,
+        base: &str,
+        command: &[u8],
+        budget: Duration,
+    ) -> Result<Vec<u8>> {
         let response = self
             .forward
+            .to(leader)?
             .post(format!("{base}{}", super::peer_route("propose")))
             .timeout(budget)
             .body(command.to_vec())
@@ -212,8 +317,9 @@ impl RaftHandle {
     }
 
     /// Where a refused proposal should go instead, when the refusal says.
-    /// Where to forward a refused proposal: the leader's peer address, when
-    /// the refusal names one.
+    /// Where to forward a refused proposal: the leader and its peer address,
+    /// when the refusal names both. Without an id there is no member to
+    /// check the leader's certificate against, so nothing is forwarded.
     ///
     /// A leader that cannot confirm a recent quorum refuses too, and names
     /// no one. That proposal is tried again here, inside the write deadline.
@@ -223,15 +329,17 @@ impl RaftHandle {
             TypeConfig,
             openraft::errors::ClientWriteError<TypeConfig>,
         >,
-    ) -> Option<String> {
+    ) -> Option<(NodeId, String)> {
         if let openraft::errors::RaftError::APIError(
             openraft::errors::ClientWriteError::ForwardToLeader(forward),
         ) = err
         {
-            self.peer_url(
-                forward.leader_id,
+            let leader = forward.leader_id?;
+            let base = self.peer_url(
+                Some(leader),
                 forward.leader_node.as_ref().map(|node| node.addr.as_str()),
-            )
+            )?;
+            Some((leader, base))
         } else {
             None
         }

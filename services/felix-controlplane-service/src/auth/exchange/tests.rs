@@ -342,7 +342,7 @@ fn group_claims_are_scoped_by_issuer() {
     assert_ne!(corp, other);
 
     let mut groupings = Vec::new();
-    add_group_claim_groupings(&mut groupings, "p1", &with_legacy_names(&[other], false));
+    add_group_claim_groupings(&mut groupings, "p1", &[other]);
     assert_eq!(
         groupings,
         vec![GroupingRule {
@@ -351,15 +351,6 @@ fn group_claims_are_scoped_by_issuer() {
         }]
     );
     assert!(!groupings.iter().any(|g| g.role == "group:ops"));
-}
-
-#[test]
-fn the_legacy_switch_also_links_the_bare_name() {
-    let names = with_legacy_names(&[scoped_group("https://corp.example", "ops")], true);
-    assert_eq!(
-        names,
-        vec!["https://corp.example#ops".to_string(), "ops".to_string()]
-    );
 }
 
 #[test]
@@ -710,7 +701,9 @@ async fn a_delegating_gateway_gets_a_connection_only_token() {
             }),
         )
     };
-    let Json(refreshed) = refresh(minted.refresh_token).await.expect("refreshed");
+    let Json(refreshed) = refresh(minted.refresh_token.clone().expect("refresh token"))
+        .await
+        .expect("refreshed");
     let claims = crate::auth::felix_token::verify_token(&keys, "t1", &refreshed.felix_token, 0)
         .expect("verify");
     assert!(claims.perms.is_empty(), "{:?}", claims.perms);
@@ -777,4 +770,582 @@ fn a_failed_fleet_read_leaves_off_stream_trim_and_mints_the_rest() {
     let minted = for_fleet(perms, BROKER_AUDIENCE, finalized_or_closed(unreadable));
     assert_eq!(minted, ["stream.publish:stream:t1/payments/ledger"]);
     assert!(finalized_or_closed(Ok(true)));
+}
+
+/// Only the control plane checks `stream.create`, and a broker refuses a token
+/// naming an action it cannot parse.
+#[test]
+fn stream_create_stays_off_broker_tokens() {
+    let perms = vec![
+        "stream.create:stream:t1/payments/*".to_string(),
+        "stream.publish:stream:t1/payments/*".to_string(),
+    ];
+    assert_eq!(
+        for_audience(perms.clone(), BROKER_AUDIENCE),
+        vec!["stream.publish:stream:t1/payments/*".to_string()]
+    );
+    assert_eq!(
+        for_audience(
+            perms.clone(),
+            crate::auth::felix_token::CONTROLPLANE_AUDIENCE
+        ),
+        perms
+    );
+}
+
+tokio::task_local! {
+    /// A revocation, at this cutoff, written between storing an exchange's
+    /// refresh token and checking the cutoff again.
+    pub(super) static REVOKE_AFTER_STORE: i64;
+}
+
+fn reader_grant(principal: &str) -> crate::auth::rbac::policy_store::PolicyRule {
+    crate::auth::rbac::policy_store::PolicyRule {
+        subject: principal.to_string(),
+        object: "stream:t1/ns/feed".to_string(),
+        action: "stream.subscribe".to_string(),
+    }
+}
+
+/// A store with `p:user` granted a read, and a state whose IdP clock skew is
+/// `skew_secs`.
+async fn revocable(skew_secs: u64) -> (AppState, crate::auth::felix_token::TenantSigningKeys) {
+    let (store, keys) = crate::test_support::one_shard_cluster().await;
+    store
+        .add_rbac_policy("t1", reader_grant("p:user"))
+        .await
+        .expect("policy");
+    let mut state = crate::test_support::app_state_ready(store);
+    state.oidc_validator = crate::auth::oidc::UpstreamOidcValidator::new(
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        skew_secs,
+    );
+    (state, keys)
+}
+
+async fn exchange_issued_at(
+    state: &AppState,
+    issued_at: i64,
+) -> Result<TokenExchangeResponse, ApiError> {
+    mint_for_assertion(
+        state,
+        "t1",
+        "p:user",
+        &[],
+        &TokenExchangeRequest::default(),
+        BROKER_AUDIENCE,
+        None,
+        Some(&Assertion {
+            issued_at,
+            expires_at: crate::auth::refresh::now_secs() + 3600,
+            refresh_ttl_cap: None,
+        }),
+    )
+    .await
+}
+
+/// How many live refresh tokens `p:user` holds, ending them.
+async fn live_chains(state: &AppState) -> u64 {
+    state
+        .store
+        .revoke_refresh_tokens_for_principal("t1", "p:user")
+        .await
+        .expect("count")
+}
+
+/// **An IdP token issued before an explicit revocation of its principal does
+/// not exchange.** Neither a token nor a refresh chain comes out of it,
+/// however long the IdP token has left.
+#[tokio::test]
+async fn an_idp_token_issued_before_a_revocation_is_refused() {
+    let (state, _keys) = revocable(60).await;
+    let revoked_at = crate::auth::refresh::now_secs();
+    state
+        .store
+        .revoke_principals_explicitly("t1", vec!["p:user".into()], revoked_at)
+        .await
+        .expect("revoke");
+
+    for issued_at in [revoked_at - 1, revoked_at, revoked_at + 60] {
+        let err = exchange_issued_at(&state, issued_at)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("an IdP token issued at {issued_at} exchanged"));
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(live_chains(&state).await, 0);
+
+    // An explicit revocation of the whole tenant counts too.
+    let (state, _keys) = revocable(60).await;
+    state
+        .store
+        .revoke_principals_explicitly(
+            "t1",
+            vec![crate::auth::revocation::ALL_PRINCIPALS.into()],
+            revoked_at,
+        )
+        .await
+        .expect("revoke");
+    let err = exchange_issued_at(&state, revoked_at - 1)
+        .await
+        .expect_err("refused");
+    assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+}
+
+/// An IdP token issued after the cutoff plus the clock skew exchanges, and
+/// one with no revocation behind it exchanges whatever its age.
+#[tokio::test]
+async fn an_idp_token_issued_past_the_cutoff_and_skew_exchanges() {
+    let (state, _keys) = revocable(60).await;
+    let now = crate::auth::refresh::now_secs();
+    exchange_issued_at(&state, now - 3_600)
+        .await
+        .expect("no revocation");
+
+    let revoked_at = now - 120;
+    state
+        .store
+        .revoke_principals_explicitly("t1", vec!["p:user".into()], revoked_at)
+        .await
+        .expect("revoke");
+    exchange_issued_at(&state, revoked_at + 61)
+        .await
+        .expect("issued past the cutoff and the skew");
+}
+
+/// **An RBAC edit's cutoff does not refuse the IdP token.** It ends what Felix
+/// minted under the old rules; an exchange of an IdP token from before it
+/// waits out the second and mints under the current rules.
+#[tokio::test]
+async fn an_rbac_cutoff_waits_and_mints_from_an_older_idp_token() {
+    for principal_id in ["p:user", crate::auth::revocation::ALL_PRINCIPALS] {
+        let (state, keys) = revocable(60).await;
+        let revoked_at = crate::auth::refresh::now_secs();
+        state
+            .store
+            .revoke_principals("t1", vec![principal_id.into()], revoked_at)
+            .await
+            .expect("revoke");
+        let minted = exchange_issued_at(&state, revoked_at - 600)
+            .await
+            .unwrap_or_else(|err| panic!("refused under {principal_id}: {}", err.status));
+        let claims = crate::auth::felix_token::verify_token(&keys, "t1", &minted.felix_token, 0)
+            .expect("verify");
+        assert!(
+            claims.iat > revoked_at,
+            "minted at {} under a cutoff of {revoked_at}",
+            claims.iat
+        );
+    }
+}
+
+/// With both kinds on one principal, the explicit one decides: an IdP token
+/// from before it is refused, one from between it and a later RBAC edit
+/// exchanges.
+#[tokio::test]
+async fn an_explicit_cutoff_refuses_under_an_rbac_one_too() {
+    let (state, _keys) = revocable(60).await;
+    let now = crate::auth::refresh::now_secs();
+    state
+        .store
+        .revoke_principals_explicitly("t1", vec!["p:user".into()], now - 200)
+        .await
+        .expect("explicit");
+    state
+        .store
+        .revoke_principals("t1", vec!["p:user".into()], now)
+        .await
+        .expect("rbac");
+    let err = exchange_issued_at(&state, now - 150)
+        .await
+        .expect_err("refused");
+    assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+    exchange_issued_at(&state, now - 100)
+        .await
+        .expect("issued past the explicit cutoff");
+
+    // The other order: an RBAC edit does not lower the explicit cutoff.
+    state
+        .store
+        .revoke_principals_explicitly("t1", vec!["p:user".into()], now)
+        .await
+        .expect("explicit");
+    state
+        .store
+        .revoke_principals("t1", vec!["p:user".into()], now - 300)
+        .await
+        .expect("rbac");
+    let err = exchange_issued_at(&state, now - 1)
+        .await
+        .expect_err("refused");
+    assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+}
+
+/// With no skew, an IdP token issued in the second after a revocation made
+/// this second exchanges, and the mint waits so the token it hands back is
+/// issued after the cutoff.
+#[tokio::test]
+async fn a_mint_in_the_second_of_a_revocation_waits_it_out() {
+    let (state, keys) = revocable(0).await;
+    let revoked_at = crate::auth::refresh::now_secs();
+    state
+        .store
+        .revoke_principals_explicitly("t1", vec!["p:user".into()], revoked_at)
+        .await
+        .expect("revoke");
+    let minted = exchange_issued_at(&state, revoked_at + 1)
+        .await
+        .expect("issued after the cutoff");
+    let claims = crate::auth::felix_token::verify_token(&keys, "t1", &minted.felix_token, 0)
+        .expect("verify");
+    assert!(
+        claims.iat > revoked_at,
+        "minted at {} under a cutoff of {revoked_at}",
+        claims.iat
+    );
+}
+
+/// **A revocation that lands while an exchange is minting ends the chain it
+/// stores.** Revoking ends the principal's chains, so one stored just after
+/// that would otherwise live out its TTL.
+#[tokio::test]
+async fn a_revocation_during_an_exchange_ends_its_chain() {
+    let (state, _keys) = revocable(60).await;
+    let now = crate::auth::refresh::now_secs();
+    let err = REVOKE_AFTER_STORE
+        .scope(now, exchange_issued_at(&state, now - 1))
+        .await
+        .expect_err("refused");
+    assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(live_chains(&state).await, 0);
+}
+
+/// **`refresh-tokens/revoke` writes the cutoff before it ends chains.** An
+/// exchange that lands between the two writes is refused; in the other
+/// order it would store a chain after they were ended, see no cutoff yet,
+/// and keep it.
+#[tokio::test]
+async fn an_exchange_between_the_revoke_writes_keeps_no_chain() {
+    let (state, _keys) = revocable(60).await;
+    let issued_at = crate::auth::refresh::now_secs() - 1;
+    let exchanged = Arc::new(std::sync::Mutex::new(None));
+    let between: crate::auth::admin::tests::Between = {
+        let (state, exchanged) = (state.clone(), exchanged.clone());
+        Arc::new(move || {
+            let (state, exchanged) = (state.clone(), exchanged.clone());
+            Box::pin(async move {
+                let status = exchange_issued_at(&state, issued_at)
+                    .await
+                    .map_or_else(|err| err.status, |_| axum::http::StatusCode::OK);
+                *exchanged.lock().expect("lock") = Some(status);
+            })
+        })
+    };
+    crate::auth::admin::tests::BETWEEN_CUTOFF_AND_CHAINS
+        .scope(between, crate::auth::admin::cut_off(&state, "t1", "p:user"))
+        .await
+        .expect("cut off");
+    assert_eq!(
+        *exchanged.lock().expect("lock"),
+        Some(axum::http::StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(live_chains(&state).await, 0);
+}
+
+/// An identity provider whose tokens are single use, with its key held
+/// inline so nothing is fetched.
+struct SingleUseIdp {
+    cfg: IdpIssuerConfig,
+    pkcs8: Vec<u8>,
+}
+
+impl SingleUseIdp {
+    const ISSUER: &str = "https://idp.invalid";
+
+    fn new() -> Self {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("ec key");
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("ec pkcs8");
+        // Uncompressed point: 0x04 || x || y.
+        let point = key.public_key().as_ref();
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let jwks = json!({"keys": [{
+            "kty": "EC", "kid": "k1", "alg": "ES256", "use": "sig", "crv": "P-256",
+            "x": b64(&point[1..33]), "y": b64(&point[33..65]),
+        }]});
+        Self {
+            cfg: IdpIssuerConfig {
+                issuer: Self::ISSUER.to_string(),
+                audiences: vec!["felix".to_string()],
+                jwks: Some(serde_json::from_value(jwks).expect("jwks")),
+                single_use_jti: true,
+                max_token_lifetime_seconds: Some(120),
+                ..Default::default()
+            },
+            pkcs8: pkcs8.as_ref().to_vec(),
+        }
+    }
+
+    fn token(&self, jti: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        self.sign(&json!({
+            "iss": Self::ISSUER, "sub": "machine", "aud": "felix",
+            "iat": now, "exp": now + 60, "jti": jti,
+        }))
+    }
+
+    fn sign(&self, claims: &serde_json::Value) -> String {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some("k1".to_string());
+        jsonwebtoken::encode(
+            &header,
+            claims,
+            &jsonwebtoken::EncodingKey::from_ec_der(&self.pkcs8),
+        )
+        .expect("token")
+    }
+}
+
+async fn exchange_with(state: &AppState, token: &str) -> Result<(), axum::http::StatusCode> {
+    exchange_token(
+        Path("t1".to_string()),
+        State(state.clone()),
+        bearer_header(token),
+        None,
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.status)
+}
+
+/// **A single-use token is refused by every replica once one accepted it**
+/// (#2844). Each `AppState` stands for a control plane replica with its own
+/// validator; they share only the store, which is what Raft replicates. A
+/// record held by the validator would let the second replica accept the
+/// replay.
+#[tokio::test]
+async fn a_single_use_token_exchanges_once_across_replicas() {
+    let idp = SingleUseIdp::new();
+    let (store, _keys) = crate::test_support::one_shard_cluster().await;
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    store
+        .add_rbac_policy("t1", reader_grant(&principal.principal_id))
+        .await
+        .expect("policy");
+    store
+        .upsert_idp_issuer("t1", idp.cfg.clone())
+        .await
+        .expect("issuer");
+    let first = crate::test_support::app_state_ready(store.clone());
+    let second = crate::test_support::app_state_ready(store);
+
+    let token = idp.token("a");
+    exchange_with(&first, &token).await.expect("first use");
+    for replica in [&second, &first] {
+        assert_eq!(
+            exchange_with(replica, &token).await,
+            Err(axum::http::StatusCode::UNAUTHORIZED),
+            "a replay exchanged"
+        );
+    }
+    exchange_with(&second, &idp.token("b"))
+        .await
+        .expect("another jti");
+}
+
+/// An issuer like [`SingleUseIdp`]'s, without single use, whose refresh
+/// setting is `refresh_ttl_seconds`; and a store where its `machine` may read.
+async fn lifetime_idp(refresh_ttl_seconds: Option<u64>) -> (SingleUseIdp, AppState) {
+    let mut idp = SingleUseIdp::new();
+    idp.cfg.single_use_jti = false;
+    idp.cfg.max_token_lifetime_seconds = None;
+    idp.cfg.refresh_ttl_seconds = refresh_ttl_seconds;
+    let (store, _keys) = crate::test_support::one_shard_cluster().await;
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    store
+        .add_rbac_policy("t1", reader_grant(&principal.principal_id))
+        .await
+        .expect("policy");
+    store
+        .upsert_idp_issuer("t1", idp.cfg.clone())
+        .await
+        .expect("issuer");
+    (idp, crate::test_support::app_state_ready(store))
+}
+
+/// A `machine` token from [`SingleUseIdp::ISSUER`] that expires in `lifetime`
+/// seconds, with `extra` claims added.
+fn id_token(idp: &SingleUseIdp, lifetime: i64, extra: serde_json::Value) -> (String, i64) {
+    let now = chrono::Utc::now().timestamp();
+    let mut claims = json!({
+        "iss": SingleUseIdp::ISSUER, "sub": "machine", "aud": "felix",
+        "iat": now, "exp": now + lifetime,
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        claims[key] = value.clone();
+    }
+    (idp.sign(&claims), now + lifetime)
+}
+
+async fn exchange_full(
+    state: &AppState,
+    token: &str,
+) -> Result<TokenExchangeResponse, axum::http::StatusCode> {
+    exchange_token(
+        Path("t1".to_string()),
+        State(state.clone()),
+        bearer_header(token),
+        None,
+        None,
+    )
+    .await
+    .map(|Json(response)| response)
+    .map_err(|err| err.status)
+}
+
+/// The `exp` of a minted Felix token, read without checking its signature.
+fn felix_exp(token: &str) -> i64 {
+    let payload = token.split('.').nth(1).expect("payload");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("base64");
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).expect("claims");
+    claims["exp"].as_i64().expect("exp")
+}
+
+/// **An exchanged token never outlives the IdP token** (#3600). A 60-second
+/// IdP token used to become a 900-second Felix token.
+#[tokio::test]
+async fn the_access_token_expires_with_the_id_token() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, id_exp) = id_token(&idp, 60, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert!(felix_exp(&minted.felix_token) <= id_exp);
+    assert!(minted.expires_in <= 60, "expires_in {}", minted.expires_in);
+}
+
+/// An IdP token that outlives the access TTL leaves it as it was.
+#[tokio::test]
+async fn a_long_id_token_keeps_the_access_ttl() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, _) = id_token(&idp, 7200, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert_eq!(minted.expires_in, access_token_ttl().as_secs());
+    assert_eq!(
+        minted.refresh_expires_in,
+        Some(crate::auth::refresh::refresh_ttl().as_secs())
+    );
+}
+
+/// **An issuer with `refresh_ttl_seconds: 0` gets no refresh token**, and
+/// the response leaves both refresh fields out.
+#[tokio::test]
+async fn an_issuer_refresh_ttl_of_zero_issues_no_refresh_token() {
+    let (idp, state) = lifetime_idp(Some(0)).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert!(minted.refresh_token.is_none());
+    let body = serde_json::to_value(&minted).expect("json");
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    assert!(body.get("refresh_expires_in").is_none(), "{body}");
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    let chains = state
+        .store
+        .revoke_refresh_tokens_for_principal("t1", &principal.principal_id)
+        .await
+        .expect("count");
+    assert_eq!(chains, 0);
+}
+
+/// The issuer's setting shortens the chain.
+#[tokio::test]
+async fn an_issuer_refresh_ttl_shortens_the_chain() {
+    let (idp, state) = lifetime_idp(Some(600)).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert_eq!(minted.refresh_expires_in, Some(600));
+}
+
+/// **The `felix_refresh_ttl` claim shortens the chain and cannot extend
+/// it**, past either the issuer's setting or the global default.
+#[tokio::test]
+async fn the_refresh_claim_only_shortens() {
+    let global = crate::auth::refresh::refresh_ttl().as_secs();
+    for (setting, claim, expected) in [
+        (None, 120, Some(120)),
+        (Some(600), 120, Some(120)),
+        (Some(600), 6000, Some(600)),
+        (None, global + 1000, Some(global)),
+        (Some(600), 0, None),
+    ] {
+        let (idp, state) = lifetime_idp(setting).await;
+        let (token, _) = id_token(&idp, 60, json!({ "felix_refresh_ttl": claim }));
+        let minted = exchange_full(&state, &token).await.expect("exchange");
+        assert_eq!(
+            minted.refresh_expires_in, expected,
+            "setting {setting:?}, claim {claim}"
+        );
+        assert_eq!(minted.refresh_token.is_some(), expected.is_some());
+    }
+}
+
+/// **A malformed `felix_refresh_ttl` is refused**, not ignored: ignoring it
+/// would grant the longer default the issuer meant to shorten.
+#[tokio::test]
+async fn a_malformed_refresh_claim_is_refused() {
+    let (idp, state) = lifetime_idp(None).await;
+    for claim in [json!(-1), json!("60"), json!(1.5), json!(null), json!(true)] {
+        let (token, _) = id_token(&idp, 60, json!({ "felix_refresh_ttl": claim }));
+        assert_eq!(
+            exchange_full(&state, &token).await.err(),
+            Some(axum::http::StatusCode::UNAUTHORIZED),
+            "claim {claim}"
+        );
+    }
+}
+
+/// The record behind a refresh token from an exchange answer.
+async fn chain_of(
+    state: &AppState,
+    minted: &TokenExchangeResponse,
+) -> crate::auth::refresh_token::RefreshToken {
+    let presented = minted.refresh_token.as_deref().expect("refresh token");
+    let (token_id, _) = crate::auth::refresh_token::split(presented).expect("token");
+    state
+        .store
+        .peek_refresh_token("t1", token_id)
+        .await
+        .expect("peek")
+        .expect("stored")
+}
+
+/// **Only a chain an IdP token started has a fixed end.** A token minted
+/// for a principal with no IdP token behind it, as the bootstrap listener
+/// does for a node credential, starts a chain that slides as before.
+#[tokio::test]
+async fn only_an_exchanged_chain_has_a_fixed_end() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let exchanged = exchange_full(&state, &token).await.expect("exchange");
+    let record = chain_of(&state, &exchanged).await;
+    assert_eq!(record.chain_expires_at_secs, Some(record.expires_at_secs));
+
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    let minted = mint_for_principal(
+        &state,
+        "t1",
+        &principal.principal_id,
+        &[],
+        &TokenExchangeRequest::default(),
+        BROKER_AUDIENCE,
+        None,
+    )
+    .await
+    .expect("mint");
+    assert_eq!(chain_of(&state, &minted).await.chain_expires_at_secs, None);
 }

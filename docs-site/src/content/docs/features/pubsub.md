@@ -4,9 +4,9 @@ title: "Publish/Subscribe"
 
 The model is small: publishers send to a **stream**, every subscriber to that
 stream receives what lands on it, and streams are scoped by
-`(tenant, namespace, stream)`. Most of this page covers two properties the
-implementation works hard for: cheap fanout, and one slow subscriber not
-slowing anyone else down.
+`(tenant, namespace, stream)`. Most of this page covers two things the
+implementation works hard at: cheap fanout, and keeping one slow subscriber
+from slowing anyone else down.
 
 ```mermaid
 graph LR
@@ -69,10 +69,10 @@ client
 ```
 
 Batching amortizes per-request overhead (framing, syscalls, one ack for the
-whole batch), and it is the single biggest throughput lever on the publish
+whole batch), and it is the biggest throughput lever on the publish
 path. Measured batch throughput is in
 [Benchmarks](/features/benchmarks/). A batched run measures a
-throughput profile, not request latency.
+throughput profile and says nothing about request latency.
 
 ### Acked publishes are pipelined
 
@@ -102,11 +102,11 @@ streams, so a stalled pooled shard can hold up the other pooled shards. See
 Spreading never reorders a shard. Every publish one client makes to one shard
 goes through one writer on one QUIC stream, so the shard's log holds them in
 the order the client issued them. Different shards of a stream may travel on
-different connections, which costs nothing: their order relative to each
+different connections, which costs nothing, since their order relative to each
 other was never defined. Unkeyed publishes all go to shard 0, so a stream
 published without keys, or a single-shard stream, stays on one stream and one
-connection per client. That is the price of total order; spread such a
-stream's load over several clients, or give it shards and keys.
+connection per client. That is the price of total order. To spread such a
+stream's load, use several clients, or give it shards and keys.
 
 A single caller that awaits each publish before issuing the next still
 pays one round trip per publish. Batch, or publish concurrently, to amortize
@@ -163,21 +163,22 @@ match cluster
 }
 ```
 
-A few things to know:
+Details:
 
 - The tail counts every record on the shard, including the one a new leader
   writes when it takes over. After a failover the expected offset is stale
   even with no rival, and the refusal says where the shard is now.
 - A refused publish consumes no offset, so the next write is not held up and
-  leaves no gap. On the Raft engine (`FELIX_SHARD_ENGINE=raft`) the leader
+  leaves no gap. On the Raft shard engine, the default on `main`, the leader
   decides at the offset the entry lands at, so a refusal does consume one
-  offset: a gap that readers skip, and the tail in the refusal is past it.
+  offset per record: a gap that readers skip, and the tail in the refusal is
+  past it.
 - A batch of several records is not all or nothing on a `Quorum` stream. After
   an error with an unknown outcome (a dropped connection, a quorum timeout, a
   lost leader) any prefix of it may exist. `felix_client::outcome_unknown` tells
   that from a refusal that wrote nothing. On the Raft engine a conditional
-  publish carries exactly one record, a batch of several is refused, and like
-  any Raft publish it does not keep the publisher id. Use a
+  batch is written whole or not at all once the cluster finalizes
+  `raft_conditional_batches`, as a new cluster does. Use a
   [commit](/features/atomic-commits/) when the batch must be all or nothing.
 - If the answer is lost, do not resend: the retry would be refused by your own
   write. Read the shard at the expected offset and check both that the record you
@@ -221,24 +222,25 @@ at each level:
 
 ![One slow subscriber and two fast ones, under each overflow policy. Under DropNew, the default, the slow subscriber's bounded queue fills and further records are dropped for that subscriber alone while the publisher and the fast subscribers run at full rate. Under Block nothing is dropped, and the publisher and both fast subscribers are pulled down to the slow subscriber's speed.](/diagrams/slow-consumer.svg)
 
-Under the default a publisher never waits on a subscriber. That is why one
-stalled consumer cannot degrade the rest, and also why a subscriber can
-silently miss records.
+Under the default a publisher never waits on a subscriber. So one
+stalled consumer cannot degrade the rest, and a subscriber can
+miss records. On a durable stream its subscription ends with
+`subscription_lagged` at the first dropped batch, and it resumes from the log.
 
 Under `block`, a batch reaches every subscriber with room before the publish
 waits on the full ones. The next batch on the shard waits behind it, though,
 so over time the fast subscribers still move at the slow one's pace. The wait
 has no timeout: one subscriber that stops reading without disconnecting holds
 every publisher on the shard until it reads again or goes away. Nothing is
-dropped and nothing is reordered while it waits, which is what `block` is for,
-but on a durable stream a resumable subscriber under `drop_new` usually gets
+dropped and nothing is reordered while it waits, which is what `block` is for.
+Still, on a durable stream a resumable subscriber under `drop_new` usually gets
 the same no-gap result without that risk.
 
 The overflow policy covers live records only. A subscription resumed from an
 earlier offset reads history the broker pages off disk for it alone, with no
 publisher to protect, so history below the subscription's `live_offset` is
 never dropped: the client waits for room in its queue, and a slow reader slows
-the replay instead of losing part of it.
+the replay and loses nothing.
 
 The byte bound exists because an entry is a whole published batch, and a
 batch can be as large as a frame: 4096 queued 16 MiB batches would be 64 GiB
@@ -265,9 +267,9 @@ connection never wait for it; under `block`, a subscription with a full frame
 queue stops the connection's writer for all of them. A frame larger than the
 share still goes once the subscription has nothing else waiting. The share is
 the bound divided by the connection's subscriptions, so with very many
-subscriptions on one connection each has about one frame in flight at a time. Splitting the two keeps a
+subscriptions on one connection each has about one frame in flight at a time. Splitting the two stops a
 subscriber that is keeping up from looking like one that has fallen behind
-just because its batches are in the middle of being written.
+just because its batches are mid-write.
 
 `subscriber_queue_max_bytes_total` adds a ceiling across all subscriber queues
 on the broker, and it keeps covering a batch through the writer lanes until it
@@ -317,9 +319,9 @@ are what limit that per subscriber. In the Rust client, set
 advertise `FEATURE_SUBSCRIBE_QUEUE`; the client does not ask it, and the
 subscription gets the stream's default.
 
-A subscriber picks only the size. The overflow policy stays the stream's,
-because a subscriber that could pick `Block` could stall every publisher on the
-shard just by reading slowly, and anyone allowed to subscribe could do it. A
+A subscriber picks only the size. The overflow policy stays the stream's.
+If a subscriber could pick `Block`, anyone allowed to subscribe could stall
+every publisher on the shard just by reading slowly. A
 reader that must not miss records uses a durable stream: when its queue drops,
 the subscription ends with `subscription_lagged` and the offset to resume from,
 and `Client` resubscribes there and replays the gap from the log. A
@@ -354,7 +356,7 @@ subscriber resumes from the offset it last saw.
 
 ### At-least-once, via a consumer group
 
-A different shape from `subscribe`: records are **pulled**, because only the
+Unlike `subscribe`, records are **pulled**, because only the
 consumer knows when it has capacity for more work.
 
 - Each record is claimed by one consumer and not handed to another while the
@@ -412,16 +414,15 @@ UI page or a small slice better than bulk export.
 ### Exactly-once delivery is not offered
 
 Writes can be idempotent: an idempotent producer's re-send is recognised and not
-written twice. Delivery is at-most-once or at-least-once. Deduplicating on
-receive has to happen in the application, the only layer that knows what makes
-two records the same, so deduplicate there, keyed on something the record
-carries.
+written twice. Delivery is at-most-once or at-least-once. Deduplicate on
+receive in the application, the only layer that knows what makes
+two records the same, keyed on something the record carries.
 
 ## Tuning
 
-Start with the defaults and change things only off a measurement. The
+Start with the defaults and change things only after a measurement. The
 defaults are what [Benchmarks](/features/benchmarks/) measures. The
-knobs pull in two directions:
+knobs pull in two directions.
 
 Toward latency, use smaller batches, shorter delays and shallower queues. A queue
 below the 512 default sheds or stalls sooner when many publishers pipeline:
@@ -458,8 +459,8 @@ let config = ClientConfig {
 ```
 
 In a throughput-shaped configuration, per-message latency is dominated by
-batch fill and queueing, so the latency percentiles of a batched run measure
-the queue, not the request.
+batch fill and queueing, so the latency percentiles of a batched run reflect
+the queue and say nothing about the request.
 
 ## How this compares
 

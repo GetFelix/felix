@@ -271,7 +271,7 @@ Which endpoints share a runtime is load-bearing. Assignment is by role,
 not round-robin: server endpoints spread across every runtime but the last,
 and client endpoints all share the last one. A server endpoint multiplexes
 every connection and drives traffic in both directions, so sharing its
-runtime starves it: measured 5–6× slower when a client endpoint landed
+runtime starves it: measured 5 to 6× slower when a client endpoint landed
 next to it. A client's publish and event endpoints carry the two halves of
 one request/response flow, so *splitting* them across threads makes every
 message pay two cross-thread wakeups. The partition is independent of
@@ -289,6 +289,21 @@ switch rather than a cross-core kernel round trip:
 The client's *publisher* writer is deliberately not colocated: it spends its
 time blocked in `write_all` against a full send window, and parking it on
 the I/O thread starves the very drivers it waits on (measured 5× worse).
+
+## Raft group threads
+
+On a broker with Raft shards, each group's own tasks (openraft's core and
+state machine, its replication streams, the publish task) run on a group
+thread instead of the shared runtime. A write wakes those tasks one after
+another, and on one thread each wake is a queue push rather than a kernel
+wake-up of another worker. A broker runs one group thread per four cores,
+at most 8, and none under eight cores. A new group goes to the least busy
+thread, then to the one with the fewest groups, and a group placed since
+the thread was last measured counts toward its load, so a burst of opens
+spreads. Publishers,
+subscribers and the peer transport stay on the shared runtime. On the perf
+hosts this cut Raft's CPU per message by 12-33%. The details are in
+`docs/per-shard-raft.md`, "Group threads".
 
 ## Putting it together: what a "saturated" system looks like
 

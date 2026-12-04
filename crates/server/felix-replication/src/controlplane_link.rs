@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use felix_router::{ShardKey, ShardKind};
 use reqwest::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -104,14 +103,6 @@ pub trait ControlPlaneLink: Send + Sync + 'static {
         timeout: Duration,
     ) -> impl Future<Output = Result<LinkResponse>> + Send;
 
-    /// `POST /v1/nodes/{node_id}/replica-status`.
-    fn replica_status(
-        &self,
-        bearer: Option<&str>,
-        node_id: &str,
-        body: &(impl Serialize + Sync),
-    ) -> impl Future<Output = Result<LinkResponse>> + Send;
-
     /// `POST /v1/nodes/{node_id}/raft-floors`.
     fn report_raft_floors(
         &self,
@@ -128,51 +119,31 @@ pub trait ControlPlaneLink: Send + Sync + 'static {
         report: &RaftCopyId,
     ) -> impl Future<Output = Result<LinkResponse>> + Send;
 
-    /// `GET /v1/shard-assignments/confirmed` for `key`, abandoned after
-    /// `timeout`.
-    fn confirmed_assignment(
+    /// `GET /v1/nodes/{node_id}/reform/surveys`.
+    fn reform_surveys(
         &self,
         bearer: Option<&str>,
-        key: &ShardKey,
-        timeout: Duration,
+        node_id: &str,
     ) -> impl Future<Output = Result<LinkResponse>> + Send;
 
-    /// `POST /v1/shard-assignments/confirmed` for every shard in `keys`,
-    /// abandoned after `timeout`.
-    fn confirmed_assignments(
+    /// `POST /v1/nodes/{node_id}/reform/reports`.
+    fn reform_reports(
         &self,
         bearer: Option<&str>,
-        keys: &[ShardKey],
-        timeout: Duration,
+        node_id: &str,
+        body: &serde_json::Value,
     ) -> impl Future<Output = Result<LinkResponse>> + Send;
-}
 
-/// The query of a confirmed read of `key`.
-pub fn confirmed_query(key: &ShardKey) -> [(&'static str, String); 5] {
-    [
-        ("tenant_id", key.tenant_id.clone()),
-        ("namespace", key.namespace.clone()),
-        ("stream", key.stream.clone()),
-        ("shard", key.shard.to_string()),
-        ("kind", kind_name(key.kind).to_string()),
-    ]
-}
-
-/// The body of a batched confirmed read of `keys`.
-pub fn confirmed_body(keys: &[ShardKey]) -> serde_json::Value {
-    let keys: Vec<serde_json::Value> = keys
-        .iter()
-        .map(|key| {
-            serde_json::json!({
-                "tenant_id": key.tenant_id,
-                "namespace": key.namespace,
-                "stream": key.stream,
-                "shard": key.shard,
-                "kind": kind_name(key.kind),
-            })
-        })
-        .collect();
-    serde_json::json!({ "keys": keys })
+    /// `POST /v1/nodes/{node_id}/reform/alone`: the broker holding the only
+    /// copy of a group of one asks for its next epoch. The body is
+    /// `{"key": <shard key>, "start": <plan>}`; the answer is the shard as
+    /// written, or 409 when the group is not alone or the plan is stale.
+    fn reform_alone(
+        &self,
+        bearer: Option<&str>,
+        node_id: &str,
+        body: &serde_json::Value,
+    ) -> impl Future<Output = Result<LinkResponse>> + Send;
 }
 
 /// A Raft group's committed log id as its leader reports it, the floor a
@@ -188,6 +159,11 @@ pub struct RaftFloor {
     pub epoch: u64,
     pub index: u64,
     pub term: u64,
+    /// The group's voters, copy id by broker, when its membership is
+    /// committed at `index` and not joint. Left out otherwise, which is what
+    /// a control plane that predates it sends and reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voters: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -207,18 +183,15 @@ pub struct RaftCopyId {
     pub registered_at_millis: u64,
     /// The stream incarnation the group runs.
     pub shard_incarnation: u64,
+    /// The group epoch the copy runs. Left out at 0, so a control plane
+    /// below the level that reads it gets the body it always did.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub group_epoch: u64,
 }
 
 /// The body of a raft-floors report.
 pub fn raft_floors_body(floors: &[RaftFloor]) -> serde_json::Value {
     serde_json::json!({ "floors": floors })
-}
-
-fn kind_name(kind: ShardKind) -> &'static str {
-    match kind {
-        ShardKind::Stream => "stream",
-        ShardKind::Cache => "cache",
-    }
 }
 
 /// [`ControlPlaneLink`] over the control plane's REST API.
@@ -350,19 +323,6 @@ impl ControlPlaneLink for HttpControlPlaneLink {
         finish(bearer_if(request, bearer)).await
     }
 
-    async fn replica_status(
-        &self,
-        bearer: Option<&str>,
-        node_id: &str,
-        body: &(impl Serialize + Sync),
-    ) -> Result<LinkResponse> {
-        let request = self
-            .client
-            .post(self.url(&format!("/v1/nodes/{node_id}/replica-status")))
-            .json(body);
-        finish(bearer_if(request, bearer)).await
-    }
-
     async fn report_raft_floors(
         &self,
         bearer: Option<&str>,
@@ -389,31 +349,36 @@ impl ControlPlaneLink for HttpControlPlaneLink {
         finish(bearer_if(request, bearer)).await
     }
 
-    async fn confirmed_assignment(
-        &self,
-        bearer: Option<&str>,
-        key: &ShardKey,
-        timeout: Duration,
-    ) -> Result<LinkResponse> {
+    async fn reform_surveys(&self, bearer: Option<&str>, node_id: &str) -> Result<LinkResponse> {
         let request = self
             .client
-            .get(self.url("/v1/shard-assignments/confirmed"))
-            .query(&confirmed_query(key))
-            .timeout(timeout);
+            .get(self.url(&format!("/v1/nodes/{node_id}/reform/surveys")));
         finish(bearer_if(request, bearer)).await
     }
 
-    async fn confirmed_assignments(
+    async fn reform_reports(
         &self,
         bearer: Option<&str>,
-        keys: &[ShardKey],
-        timeout: Duration,
+        node_id: &str,
+        body: &serde_json::Value,
     ) -> Result<LinkResponse> {
         let request = self
             .client
-            .post(self.url("/v1/shard-assignments/confirmed"))
-            .json(&confirmed_body(keys))
-            .timeout(timeout);
+            .post(self.url(&format!("/v1/nodes/{node_id}/reform/reports")))
+            .json(body);
+        finish(bearer_if(request, bearer)).await
+    }
+
+    async fn reform_alone(
+        &self,
+        bearer: Option<&str>,
+        node_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<LinkResponse> {
+        let request = self
+            .client
+            .post(self.url(&format!("/v1/nodes/{node_id}/reform/alone")))
+            .json(body);
         finish(bearer_if(request, bearer)).await
     }
 }

@@ -7,20 +7,17 @@
 //!
 //! A file of its own beside `replica` rather than a field in it: a build that
 //! predates ballots ignores it, so rolling back still opens the shard. It is
-//! written before `replica` when a generation is raised, so after a crash
-//! between the two it may name a generation `replica` does not have yet, and
-//! the open takes the higher. One older than `replica` names no leader for the
-//! accepted generation.
+//! written before `replica` when a generation is raised, and a Raft vote
+//! writes only the ballot (the next commit write carries the generation into
+//! `replica`), so a ballot ahead of `replica` is normal and is the only record
+//! of an answered vote. The open takes the higher. One older than `replica`
+//! names no leader for the accepted generation.
 //!
 //! Like `replica` it cannot be rebuilt, so a file that does not decode fails
 //! the open.
 //!
 //! Format v2 adds the vote's committed flag (openraft's `Vote::committed`).
-//! Only a committed vote is written as v2, and only by a Raft log
-//! ([`DiskLog::save_vote`]) or past the fleet gate for segment format v9,
-//! so every ballot a broker writes today is one the previous release reads. That
-//! release refuses a v2 file at open: its decoder takes only v1. That comes
-//! after the open's torn-tail repair and mark write, which both builds read.
+//! Only a committed vote is written as v2.
 //!
 //! `DiskLog::accept_generation` and the open's reading of the two files live
 //! here, where `scripts/check_spec_pairing.py` pairs them with the formal model.
@@ -31,7 +28,7 @@ use std::sync::atomic::Ordering;
 
 use super::crash_point;
 use super::replica_state::{self, ReplicaState};
-use super::{DiskLog, GenerationCheck, ReplicaSet};
+use super::{DiskLog, GenerationCheck};
 use crate::io::sync_dir;
 use crate::{Result, StorageError};
 
@@ -202,53 +199,32 @@ impl DiskLog {
         generation: u64,
         leader: Option<&str>,
     ) -> Result<GenerationCheck> {
-        let raised = self
-            .raise_ballot(generation, leader, false, None, false)
-            .await?;
-        Ok(raised.expect("no set to check"))
-    }
-
-    /// [`Self::accept_generation`] for a candidate that read `kept` before
-    /// standing: the ballot is raised only while the kept set is still
-    /// `kept`, checked under the writer's lock that every set raise takes,
-    /// so no set lands between the check and the ballot. `None`, with
-    /// nothing written, when the set moved. `Elect`'s guard on the kept set
-    /// in `docs/formal/FelixShard.tla` is atomic with its promise.
-    pub async fn accept_generation_on_set(
-        &self,
-        generation: u64,
-        leader: &str,
-        kept: ReplicaSet,
-    ) -> Result<Option<GenerationCheck>> {
-        self.raise_ballot(generation, Some(leader), false, Some(kept), false)
-            .await
+        self.raise_ballot(generation, leader, false, false).await
     }
 
     /// `committed` marks the vote committed; it needs a leader, or `store`
     /// refuses it before writing. A raise
     /// without it, or to another generation, clears the mark.
     ///
-    /// `adopt` lets a committed vote replace an uncommitted one for another
-    /// leader at the same generation; see [`adopts`].
+    /// `vote` is openraft's [`Self::save_vote`]. It lets a committed vote
+    /// replace an uncommitted one for another leader at the same generation
+    /// (see [`adopts`]), and leaves a raised generation to the ballot alone.
     async fn raise_ballot(
         &self,
         generation: u64,
         leader: Option<&str>,
         committed: bool,
-        kept: Option<ReplicaSet>,
-        adopt: bool,
-    ) -> Result<Option<GenerationCheck>> {
-        let adopt = adopt && committed;
+        vote: bool,
+    ) -> Result<GenerationCheck> {
+        let adopt = vote && committed;
         let check = move |accepted: &Accepted, leader: Option<&str>| {
             if adopt && leader.is_some_and(|leader| adopts(accepted, generation, leader)) {
                 return None;
             }
             check(accepted, generation, leader, committed)
         };
-        if kept.is_none()
-            && let Some(found) = check(&self.inner.ballot.read(), leader)
-        {
-            return Ok(Some(found));
+        if let Some(found) = check(&self.inner.ballot.read(), leader) {
+            return Ok(found);
         }
         let inner = Arc::clone(&self.inner);
         let leader: Option<Arc<str>> = leader.map(Arc::from);
@@ -258,15 +234,10 @@ impl DiskLog {
             // directory may already be another log's.
             inner.check_open()?;
             inner.check_not_poisoned()?;
-            if let Some(kept) = &kept
-                && inner.replica_set.read().as_ref() != Some(kept)
-            {
-                return Ok(None);
-            }
             // Re-checked under the writer's lock: a concurrent request may
             // have raised it, or named its leader, while this waited.
             if let Some(found) = check(&inner.ballot.read(), leader.as_deref()) {
-                return Ok(Some(found));
+                return Ok(found);
             }
             // Before `replica`, so a crash between the two leaves a ballot
             // the open takes the generation from, never a raised generation
@@ -286,7 +257,11 @@ impl DiskLog {
                 )?;
             }
             let raised = generation > inner.accepted_generation.load(Ordering::Acquire);
-            if raised {
+            // The open takes the generation from a ballot ahead of `replica`,
+            // so a vote does not wait for `replica` too: that would double the
+            // fsyncs of every vote when many groups elect at once (#2317). The
+            // next commit write carries the generation.
+            if raised && !(vote && leader.is_some()) {
                 let state = replica_state::ReplicaState {
                     accepted_generation: generation,
                     ..inner.replica_state()
@@ -308,25 +283,20 @@ impl DiskLog {
             inner
                 .accepted_generation
                 .store(generation, Ordering::Release);
-            Ok(Some(if raised {
+            Ok(if raised {
                 GenerationCheck::Raised
             } else {
                 GenerationCheck::Current
-            }))
+            })
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
-    /// Give up the generation this log accepted: no leader is accepted at it
-    /// from here on, this broker included. A newer generation still is, and
-    /// its ballot replaces this one. On disk before this returns.
-    ///
-    /// For a broker that led that generation and restarted after a crash that
-    /// may have cost it records it acknowledged (#1295). Kept as a ballot
-    /// naming no leader, so it survives restarts and an older build refuses
-    /// to lead the generation too.
-    pub async fn give_up_generation(&self) -> Result<u64> {
+    /// Write the ballot naming no leader that an older release kept for a
+    /// generation it gave up, for tests of how such a ballot reads.
+    #[cfg(test)]
+    pub(crate) async fn give_up_generation(&self) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
         felix_common::blocking::spawn(move || {
             // The writer's lock, so a raise cannot land between the read and
@@ -357,24 +327,6 @@ impl DiskLog {
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
-    /// Mark the vote for `leader` at `generation` committed (openraft's
-    /// `Vote::committed`), accepting it first if it is new. The ballot is
-    /// then written in format v2, which the previous release refuses, so
-    /// this is refused with [`StorageError::Unsupported`], writing nothing,
-    /// until the log's [`crate::log::GenerationGate`] allows v9: in a
-    /// cluster, once the fleet has finalized `record_generations`.
-    pub async fn commit_vote(&self, generation: u64, leader: &str) -> Result<GenerationCheck> {
-        if !self.inner.config.generations.allows() {
-            return Err(StorageError::Unsupported(
-                "a committed vote needs ballot format v2, which this log does not write yet",
-            ));
-        }
-        let raised = self
-            .raise_ballot(generation, Some(leader), true, None, false)
-            .await?;
-        Ok(raised.expect("no set to check"))
-    }
-
     /// Save the vote for `leader` at `generation`, committed or not, for a
     /// caller that has already decided it, as openraft has. On disk before
     /// this returns.
@@ -386,10 +338,6 @@ impl DiskLog {
     /// nothing. Anything else is refused with nothing written: a vote that
     /// goes back, a second uncommitted vote in a generation, or a second
     /// committed leader in one, can elect two leaders.
-    ///
-    /// A committed vote is written in ballot format v2 whatever the log's
-    /// [`crate::log::GenerationGate`] says, so the caller must know every
-    /// build that may open the directory reads it.
     pub async fn save_vote(&self, generation: u64, leader: &str, committed: bool) -> Result<()> {
         let refused = |why: String| {
             Err(StorageError::Io(std::io::Error::new(
@@ -414,9 +362,8 @@ impl DiskLog {
             }
         }
         match self
-            .raise_ballot(generation, Some(leader), committed, None, true)
+            .raise_ballot(generation, Some(leader), committed, true)
             .await?
-            .expect("no set to check")
         {
             GenerationCheck::Raised | GenerationCheck::Current => Ok(()),
             GenerationCheck::Superseded { accepted } => refused(format!(
@@ -429,28 +376,10 @@ impl DiskLog {
     }
 
     /// Whether this log gave up its accepted generation and has accepted no
-    /// newer one since. See [`Self::give_up_generation`].
+    /// newer one since: its ballot names no leader, as a ballot an older
+    /// release gave up is kept.
     pub fn gave_up(&self) -> bool {
         self.inner.ballot.read().leader.as_deref() == Some("")
-    }
-}
-
-#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
-impl DiskLog {
-    /// Mark the vote for `leader` at `generation` committed, accepting it
-    /// first if it is new, the way a build past the v9 fleet gate will. The
-    /// ballot is then written in format v2, which the previous release
-    /// refuses. Not an API: tests use it until the gated caller exists.
-    #[doc(hidden)]
-    pub async fn commit_vote_for_tests(
-        &self,
-        generation: u64,
-        leader: &str,
-    ) -> Result<GenerationCheck> {
-        let raised = self
-            .raise_ballot(generation, Some(leader), true, None, false)
-            .await?;
-        Ok(raised.expect("no set to check"))
     }
 }
 
@@ -503,9 +432,11 @@ fn adopts(accepted: &Accepted, generation: u64, leader: &str) -> bool {
 /// The generation, leader and committed mark a shard opens with, from its
 /// `replica` state and its ballot.
 pub(super) fn reconcile(dir: &Path, replica: &ReplicaState) -> Result<Accepted> {
-    // A ballot ahead of `replica` is a raise that crashed between the two
-    // writes; it was never answered, but taking it only refuses more. One
-    // behind it belongs to an older generation, and so does its mark.
+    // A ballot ahead of `replica` is a Raft vote that was answered (only the
+    // ballot is written at a new term) or a raise that crashed between the
+    // two writes. It must be taken: dropping it lets a restarted member vote
+    // again in the same term. One behind it belongs to an older generation,
+    // and so does its mark.
     Ok(match load(dir)? {
         Some(ballot) if ballot.generation >= replica.accepted_generation => Accepted {
             generation: ballot.generation,
@@ -546,8 +477,9 @@ pub(super) fn load(dir: &Path) -> Result<Option<Ballot>> {
     }
 }
 
-/// Write a shard's ballot durably, as `replica_state::store` writes its state:
-/// a crash leaves the old ballot or the new one.
+/// Write a shard's ballot durably, through a synced temporary renamed over
+/// the old file and a directory sync: a crash leaves the old ballot or the
+/// new one.
 pub(super) fn store(dir: &Path, ballot: &Ballot) -> Result<()> {
     use std::io::Write;
 
@@ -581,9 +513,110 @@ pub(super) fn store(dir: &Path, ballot: &Ballot) -> Result<()> {
     Ok(())
 }
 
+/// The ballot's file name in a log directory.
+#[cfg(feature = "raft")]
+pub(crate) fn file_name() -> &'static str {
+    FILE_NAME
+}
+
 fn path_in(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
 }
 
 #[cfg(test)]
 mod tests;
+
+/// A Raft vote kept in a ballot file alone, for a log that keeps no
+/// `replica` state. The same file, format and rules as [`DiskLog::save_vote`].
+#[cfg(feature = "raft")]
+#[derive(Debug, Default)]
+pub(crate) struct VoteFile {
+    accepted: Accepted,
+}
+
+#[cfg(feature = "raft")]
+impl VoteFile {
+    /// The vote in `dir`'s ballot, if one was saved.
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let accepted = match load(dir)? {
+            Some(ballot) => Accepted {
+                generation: ballot.generation,
+                committed: ballot.committed && !ballot.leader.is_empty(),
+                leader: Some(Arc::<str>::from(ballot.leader)),
+            },
+            None => Accepted::default(),
+        };
+        Ok(Self { accepted })
+    }
+
+    pub(crate) fn accepted(&self) -> (u64, Option<Arc<str>>, bool) {
+        let accepted = &self.accepted;
+        (
+            accepted.generation,
+            accepted.leader.clone(),
+            accepted.committed,
+        )
+    }
+
+    /// Save the vote for `leader` at `generation`, synced, unless the
+    /// ballot already holds it. Refused, with nothing written, as
+    /// [`DiskLog::save_vote`] refuses it.
+    pub(crate) fn save(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        generation: u64,
+        leader: &str,
+        committed: bool,
+    ) -> Result<()> {
+        let refused = |why: String| {
+            Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{label}: {why}"),
+            )))
+        };
+        if leader.is_empty() {
+            return refused(format!("a vote at generation {generation} names no leader"));
+        }
+        let held = &self.accepted;
+        if held.generation == generation
+            && held.leader.as_deref() == Some(leader)
+            && held.committed
+            && !committed
+        {
+            return refused(format!(
+                "the vote for {leader} at generation {generation} is already committed"
+            ));
+        }
+        let found = if committed && adopts(held, generation, leader) {
+            None
+        } else {
+            check(held, generation, Some(leader), committed)
+        };
+        match found {
+            Some(GenerationCheck::Raised | GenerationCheck::Current) => Ok(()),
+            Some(GenerationCheck::Superseded { accepted }) => refused(format!(
+                "a vote at generation {generation} is behind the one held at {accepted}"
+            )),
+            Some(GenerationCheck::Promised { leader: held }) => refused(format!(
+                "a vote for {leader} at generation {generation} follows one for {held:?}"
+            )),
+            None => {
+                store(
+                    dir,
+                    &Ballot {
+                        generation,
+                        leader: leader.to_owned(),
+                        committed,
+                    },
+                )?;
+                self.accepted = Accepted {
+                    generation,
+                    leader: Some(Arc::from(leader)),
+                    committed,
+                };
+                Ok(())
+            }
+        }
+    }
+}

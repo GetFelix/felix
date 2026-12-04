@@ -108,14 +108,14 @@ pub(super) fn torn_append(
 /// not decode means this is not a segment of records, and nothing is whole.
 fn whole_records(segment: &[u8], from: usize, limit: usize) -> usize {
     use crate::segment::format::{RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader};
-    let Some(Ok(header)) = segment
+    let Some(Ok(_)) = segment
         .get(..SEGMENT_HEADER_LEN as usize)
         .map(SegmentHeader::decode)
     else {
         return from;
     };
     let mut at = from;
-    while let Ok(record) = RecordHeader::decode_in(&segment[at..], header.version) {
+    while let Ok(record) = RecordHeader::decode(&segment[at..]) {
         let next = at + record.encoded_len() as usize;
         if next > limit {
             break;

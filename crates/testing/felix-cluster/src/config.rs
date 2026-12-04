@@ -48,6 +48,8 @@ pub struct ClusterConfig {
     /// every interface and advertises the address a kcat container reaches
     /// the host by, since the tests drive it from Docker or Podman.
     pub kafka: bool,
+    /// How that Kafka listener runs. Plaintext SASL by default.
+    pub kafka_listener: KafkaListener,
     /// Route every broker-to-broker and broker-to-control-plane link through
     /// the harness's own proxies, so [`Fault::Drop`](crate::Fault::Drop) and
     /// [`Fault::Delay`](crate::Fault::Delay) can act on them. Off by default:
@@ -62,24 +64,24 @@ pub struct ClusterConfig {
     /// Off by default: every flush then also reads what it made durable. Needs
     /// brokers built with debug assertions, on Linux.
     pub power_loss: bool,
-    /// Run with joint fences on: every broker offers `ELECTION` and reports
-    /// `joint_fence` along with what this build reports, and
-    /// [`Cluster::start`](crate::Cluster::start) finalizes it before it
-    /// returns. No release reports `joint_fence` yet, so this is the only way
-    /// to turn it on. Needs brokers built with debug assertions, which honour
-    /// `FELIX_TEST_FLEET_FEATURES`. Off by default.
-    pub joint_fence: bool,
     /// How long the control plane waits on a silent broker before it marks
     /// it down, plus the quarter it adds before re-placing its shards. One
     /// second by default, so failure tests see a stopped broker leave in
     /// seconds; a test that needs elections to run first sets a deployment's
     /// 15 seconds.
     pub node_expiry: Duration,
-    /// The shard engine the control plane runs as, its `FELIX_SHARD_ENGINE`,
-    /// for the in-memory store and the metadata group alike. `None` is Raft
-    /// when any broker runs Raft, else the hybrid. Brokers take theirs from
-    /// `broker_env`.
-    pub control_plane_engine: Option<String>,
+    /// Let [`Cluster::start`](crate::Cluster::start) return while new Raft
+    /// groups still have their first leadership to hand over. Off by default:
+    /// a start then waits until every Raft shard is led by the broker
+    /// placement names, so the owner a test reads next is the broker that
+    /// serves and stays it (#3157). Only a test about the hand-over itself
+    /// wants it pending.
+    pub pending_raft_hand_overs: bool,
+    /// Start as a fleet upgraded from a release before its features existed,
+    /// so the control plane finalizes none of them at the first registration
+    /// and every one is the test's to finalize. Off by default: a new cluster
+    /// has the new-cluster features finalized (#1774).
+    pub upgraded_fleet: bool,
 }
 
 impl Default for ClusterConfig {
@@ -99,25 +101,58 @@ impl Default for ClusterConfig {
             node_env: Vec::new(),
             tcp_listeners: Vec::new(),
             kafka: false,
+            kafka_listener: KafkaListener::default(),
             proxy_links: false,
             metadata_group: false,
             power_loss: false,
-            joint_fence: false,
             node_expiry: Duration::from_secs(1),
-            control_plane_engine: None,
+            pending_raft_hand_overs: false,
+            upgraded_fleet: false,
         }
     }
 }
 
+/// How each broker's Kafka listener runs when [`ClusterConfig::kafka`] is on.
+/// The default is plaintext with SASL required, what every Kafka test that
+/// says nothing about the listener gets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KafkaListener {
+    /// Serve TLS with the broker's generated client certificate, the one it
+    /// exports to [`BrokerNode::client_certificate`](crate::BrokerNode::client_certificate).
+    pub tls: bool,
+    /// Take a connection that skips SASL as the cluster's tenant
+    /// (`FELIX_KAFKA_ANONYMOUS_TENANT`), the development switch.
+    pub anonymous: bool,
+    /// Store Kafka keys and headers (`FELIX_KAFKA_RECORD_HEADERS`). A cluster
+    /// stores them only once the fleet has finalized `record_headers`.
+    pub record_headers: bool,
+}
+
 impl ClusterConfig {
-    /// Whether any broker starts with `FELIX_SHARD_ENGINE=raft`.
-    pub(crate) fn raft_brokers(&self) -> bool {
-        std::iter::once(&self.broker_env)
-            .chain(&self.node_env)
-            .flatten()
-            .any(|(name, value)| name == "FELIX_SHARD_ENGINE" && value == "raft")
+    /// Whether a start waits for every Raft shard's placed leader to lead.
+    pub(crate) fn awaits_placed_raft_leaders(&self) -> bool {
+        !self.pending_raft_hand_overs
     }
 }
+
+/// The shard engine brokers start with: Raft, the only one. A suite run with
+/// `FELIX_TEST_SHARD_ENGINE=hybrid` stops here instead of passing on Raft as a
+/// hybrid run: the hybrid engine was removed, and brokers refuse it.
+pub(crate) fn default_engine() -> &'static str {
+    engine_named(std::env::var("FELIX_TEST_SHARD_ENGINE").ok().as_deref())
+}
+
+fn engine_named(value: Option<&str>) -> &'static str {
+    match value {
+        Some("hybrid") => {
+            panic!("FELIX_TEST_SHARD_ENGINE=hybrid: the hybrid shard engine was removed; unset it")
+        }
+        _ => "raft",
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 /// A stream to create when the cluster starts.
 ///

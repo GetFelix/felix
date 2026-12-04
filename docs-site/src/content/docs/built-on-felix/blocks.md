@@ -71,7 +71,7 @@ flowchart LR
   T["blocks-tool"] -- "worlds and grants" --> CP["Control plane"]
 ```
 
-Who may change a world is decided by Felix [RBAC](/features/security/). A world
+Who may change a world is decided by Felix [RBAC](/security/authentication/). A world
 has builders, who may write its cache, and visitors, who may only read and watch
 it, so a visitor's browser cannot change a world whatever it sends. A single
 player world is a world with one builder, and opening it to a friend is a grant.
@@ -86,11 +86,11 @@ conditionally.
 
 ## What it demonstrates
 
-- **Concurrent edits resolve cleanly.** The second write to a chunk is refused and rebased, never applied over the first.
-- **Join and see the world at once.** One retained watch gives every edited chunk, then live changes.
-- **Storage is what was built.** Untouched terrain costs nothing, and compaction keeps the world at its current blocks.
-- **Solo and shared worlds are the same thing.** Sharing a world is a grant, with no export or copy.
-- **Permissions are enforced by Felix**, not by the browser.
+- Concurrent edits resolve cleanly. The second write to a chunk is refused and rebased, never applied over the first.
+- You see the world as soon as you join. One retained watch gives every edited chunk, then live changes.
+- Storage holds only what was built. Untouched terrain costs nothing, and compaction keeps the world at its current blocks.
+- Solo and shared worlds are the same thing. Sharing a world is a grant, with no export or copy.
+- Felix enforces permissions, so the browser cannot bypass them.
 
 ## More
 

@@ -12,7 +12,6 @@ async fn satisfies_the_node_store_contract() {
     crate::store::contract::nodes::run_node_contract(store.clone()).await;
     crate::store::contract::nodes::run_node_concurrency_contract(store.clone()).await;
     crate::store::contract::nodes::run_fleet_contract(store.clone()).await;
-    crate::store::contract::suspicions::run_suspicion_contract(store.clone()).await;
     crate::store::contract::root_sequences::run_root_sequence_contract(store).await;
 }
 
@@ -35,6 +34,18 @@ async fn satisfies_the_raft_target_contract() {
 async fn satisfies_the_raft_native_target_contract() {
     let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
     crate::store::contract::raft_targets::run_raft_native_target_contract(store).await;
+}
+
+#[tokio::test]
+async fn satisfies_the_reform_epoch_contract() {
+    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    crate::store::contract::reform_epochs::run_reform_epoch_contract(store).await;
+}
+
+#[tokio::test]
+async fn satisfies_the_abandon_epoch_contract() {
+    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    crate::store::contract::abandon_epochs::run_abandon_epoch_contract(store).await;
 }
 
 #[tokio::test]
@@ -559,8 +570,14 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
                     placed: None,
                     switch: None,
                     raft_copy_ids: Default::default(),
+                    raft_target_counter: 0,
                     raft_target: None,
                     raft_floor: None,
+                    raft_formed: None,
+                    raft_voters: None,
+                    raft_seed: None,
+                    raft_bases: None,
+                    raft_leader: None,
                     raft_ordered: None,
                 })
                 .await
@@ -572,6 +589,7 @@ async fn a_shard_write_holds_its_cache_until_it_lands() {
         let store = std::sync::Arc::clone(&store);
         tokio::spawn(async move {
             store.delete_cache(&key).await.expect("delete");
+            crate::store::contract::shards::stop_deleted_groups(&*store).await;
             store.create_cache(cache(2)).await.expect("create again");
             let _ = resume.send(());
         })
@@ -670,6 +688,16 @@ async fn a_leader_only_write_keeps_the_raft_target() {
     );
     assert_eq!(read.raft_copy_ids, ids);
 
+    // A leader of the group reports, so its set may change (#2794).
+    let mut report = crate::store::contract::raft_floors::entry(&read, 1, 1);
+    report.voters = read
+        .raft_target
+        .as_ref()
+        .map(|target| target.members.clone());
+    store
+        .record_raft_floors("broker-y", vec![report])
+        .await
+        .expect("floors");
     let mut shrunk = assignment(0, "broker-y");
     shrunk.replicas.clear();
     store.put_shard_assignment(shrunk).await.expect("shrink");
@@ -803,7 +831,7 @@ async fn a_placement_write_keeps_the_ordered_targets() {
     let mut held = first.clone();
     held.start_raft_ordered();
     held.raft_copy_ids = [("broker-x".to_string(), 1)].into();
-    assert_eq!(held.settle_raft_target(), Ok(true));
+    assert_eq!(held.settle_raft_target(true), Ok(true));
     held.order_raft_target(true);
     let held = held.raft_ordered.expect("list");
     store
@@ -843,4 +871,157 @@ async fn a_placement_write_keeps_the_ordered_targets() {
 async fn satisfies_the_declared_dead_contract() {
     let store = std::sync::Arc::new(store_with_limits(100, 1000));
     crate::store::contract::declared_dead::run_declared_dead_contract(store).await;
+}
+
+/// From level 47 a copy id is taken only from a copy at the shard's group
+/// epoch (#2882); a report without one counts as epoch 0. Below the level
+/// nothing is checked, as before it.
+#[tokio::test]
+async fn a_copy_id_from_another_group_epoch_is_refused() {
+    let store = store_with_limits(100, 1000);
+    let dyn_store: &dyn ControlPlaneStore = &store;
+    crate::store::contract::shards::on_streams_of_its_own(dyn_store, async {
+        let shard = crate::store::contract::raft_targets::switched(dyn_store).await;
+        store
+            .shards
+            .write()
+            .await
+            .records
+            .get_mut(&shard.key)
+            .and_then(|record| record.placed.as_mut())
+            .expect("placed")
+            .epoch = 1;
+        let process = store.get_node("broker-x").await.expect("node").status;
+        let report = |epoch: Option<u64>, epochs: bool| {
+            store.apply_record_raft_copy_id(
+                &shard.key,
+                "broker-x",
+                process.registered_at_millis,
+                process.incarnation,
+                7,
+                true,
+                None,
+                false,
+                true,
+                epoch,
+                epochs,
+            )
+        };
+        for stale in [None, Some(0), Some(2)] {
+            assert!(
+                matches!(report(stale, true).await, Err(StoreError::Conflict(_))),
+                "{stale:?}"
+            );
+        }
+        assert!(report(Some(1), true).await.expect("current epoch"));
+        assert!(
+            !report(None, false).await.expect("below the level"),
+            "already held"
+        );
+    })
+    .await;
+}
+
+/// The apply reads the replication factor and the dead declarations from
+/// the store, not from the request: a stream whose factor is no longer 1,
+/// or a broker declared dead, takes no self re-form.
+#[tokio::test]
+async fn a_self_reform_reads_the_replication_factor_and_the_dead_from_the_store() {
+    use crate::model::{DeclaredDead, ReformEpochStart};
+    use crate::store::ControlPlaneStore;
+    use crate::store::contract::{reform_epochs::alone_shard, shards};
+
+    let store = std::sync::Arc::new(store_with_limits(100, 1000).with_shard_engine("raft"));
+    shards::seed(store.as_ref()).await;
+    let shard = alone_shard(store.as_ref()).await;
+    let plan = ReformEpochStart {
+        incarnation: shard.incarnation,
+        expected_epoch: 0,
+        planned_floor: None,
+        base: crate::model::RaftEpochBase {
+            base_last: None,
+            first_index: 10,
+        },
+        voters: [("broker-x".to_string(), 41)].into(),
+        dead: Default::default(),
+        starts: Default::default(),
+    };
+    let refused = |why: &'static str| {
+        let (store, shard, plan) = (store.clone(), shard.clone(), plan.clone());
+        async move {
+            let err = store
+                .start_alone_epoch(&shard.key, "broker-x", plan)
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(&err, StoreError::Conflict(message) if message.contains(why)),
+                "{err:?}"
+            );
+            assert_eq!(
+                store.get_shard_assignment(&shard.key).await.expect("shard"),
+                shard
+            );
+        }
+    };
+
+    let key = crate::model::StreamKey {
+        tenant_id: shard.key.tenant_id.clone(),
+        namespace: shard.key.namespace.clone(),
+        stream: shard.key.stream.clone(),
+    };
+    store
+        .streams
+        .write()
+        .await
+        .get_mut(&key)
+        .expect("stream")
+        .replication_factor = 3;
+    refused("replication factor").await;
+    store
+        .streams
+        .write()
+        .await
+        .get_mut(&key)
+        .expect("stream")
+        .replication_factor = 1;
+
+    store.nodes.write().await.dead.insert(DeclaredDead {
+        node_id: "broker-x".to_string(),
+        storage_id: "00".repeat(16),
+    });
+    refused("declared dead").await;
+    store.nodes.write().await.dead.clear();
+
+    store
+        .start_alone_epoch(&shard.key, "broker-x", plan)
+        .await
+        .expect("alone and live");
+}
+
+/// Serving alone, the record of used `jti` values dies with the process, so
+/// a token issued before this store existed is refused: it may have been
+/// used against the store that came before. A Raft apply never reads the
+/// start time; its record survives restarts in the log and snapshot.
+#[tokio::test]
+async fn a_lone_store_refuses_a_single_use_token_older_than_itself() {
+    use crate::auth::jti::JtiClaim;
+    let store = store_with_limits(100, 1_000);
+    let now = chrono::Utc::now().timestamp();
+    let claim = |jti: &'static str, issued_at: i64| {
+        let store = &store;
+        async move {
+            store
+                .claim_jti("i", jti, issued_at, now + 60, now)
+                .await
+                .expect("claim")
+        }
+    };
+    assert_eq!(claim("old", store.started_at - 1).await, JtiClaim::Replayed);
+    assert_eq!(claim("new", store.started_at).await, JtiClaim::Claimed);
+    assert_eq!(claim("new", store.started_at).await, JtiClaim::Replayed);
+    // The apply path ignores the start time.
+    assert_eq!(
+        store.apply_claim_jti("i", "old", now + 60, now).await,
+        JtiClaim::Claimed
+    );
 }

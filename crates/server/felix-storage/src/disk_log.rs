@@ -52,7 +52,6 @@ pub mod layout;
 mod append;
 mod ballot;
 pub(crate) mod crash_point;
-#[cfg(feature = "raft")]
 pub(crate) mod dir_lock;
 pub(crate) mod durable_mark;
 #[cfg(feature = "raft")]
@@ -69,19 +68,24 @@ mod provider;
 mod recovery;
 pub(crate) mod replica_state;
 mod retention;
+mod retired;
 mod rewind;
 mod sealed;
 mod segments;
-mod set;
+mod sweeper;
 #[cfg(feature = "raft")]
 pub mod switch;
 mod sync;
 
+#[cfg(feature = "raft")]
+pub(crate) use append::WriteClock;
 pub use carried_floor::CarriedFloor;
+pub use dir_lock::RootLock;
 pub use producers::{ForgottenCuts, ProducerSequence, UnfinishedBatch};
+#[cfg(feature = "raft")]
+pub(crate) use producers::{forgotten_file_name, snapshot_file_name as producers_file_name};
 pub use provider::DiskLogProvider;
 pub use segments::RetentionOutcome;
-pub use set::{Member, Membership, ReplicaSet};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -102,8 +106,8 @@ use crate::log::{
 use crate::segment::{ReadBudget, TrimRecords};
 use crate::{CommitSequencer, CommitTurn, Result, StorageError, metrics_names};
 
-/// How long an append thread and a lone appender poll before parking. A
-/// wake-up on each side costs more than the `write` being handed over.
+/// How long an append thread polls before parking, within the process's spin
+/// budget. A wake-up costs more than the `write` being handed over.
 const APPEND_SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// How often an advancing commit offset is written behind when the log is not
@@ -143,6 +147,9 @@ pub struct PoisonedLog {
     /// The first failure, which is not always a flush: a truncation that
     /// failed partway poisons too.
     pub reason: String,
+    /// A Raft log ([`LogConfig::raft_log`]): its group stops this copy alone,
+    /// and the others serve the shard.
+    pub raft: bool,
 }
 
 /// One entry per shard, with its first failure. Like [`ANY_POISONED`], never
@@ -155,12 +162,13 @@ pub fn poisoned_logs() -> Vec<PoisonedLog> {
     POISONED.lock().clone()
 }
 
-fn note_poisoned(shard: &str, reason: &str) {
+fn note_poisoned(shard: &str, reason: &str, raft: bool) {
     let mut poisoned = POISONED.lock();
     if !poisoned.iter().any(|log| log.shard == shard) {
         poisoned.push(PoisonedLog {
             shard: shard.to_string(),
             reason: reason.to_string(),
+            raft,
         });
     }
 }
@@ -178,17 +186,6 @@ pub enum GenerationCheck {
     /// The generation already accepted, from another leader. Two nodes claim
     /// one generation, and this replica answered the other.
     Promised { leader: String },
-}
-
-/// What [`DiskLog::accept_set`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetCheck {
-    /// The set already kept.
-    Current,
-    /// Newer than the set kept before; it is now on disk.
-    Raised,
-    /// Older than the set kept, whose generation is `known`.
-    Stale { known: u64 },
 }
 
 /// A durable, segmented, append-only log for one shard.
@@ -210,12 +207,13 @@ impl DiskLog {
     /// [`FsyncMode::Periodic`], which needs a background timer; the other
     /// policies have no such requirement.
     ///
-    /// A Raft log ([`LogConfig::raft_log`]) locks `dir` until it is closed or
-    /// its last clone is dropped. Another open of the directory, from this
-    /// process or another, fails with [`std::io::ErrorKind::ResourceBusy`]
-    /// meanwhile. The lock goes with the process. To reopen in the same
-    /// process, close the log first: a dropped clone can live on for a moment
-    /// in a background task.
+    /// The log locks `dir` until [`Self::close`] or [`Self::shutdown`]
+    /// returns, or its last clone is dropped. Another open of the directory,
+    /// from this process or another, fails with
+    /// [`std::io::ErrorKind::ResourceBusy`] meanwhile. The lock goes with the
+    /// process. To reopen in the same process, close or shut down the log
+    /// first: after a drop, a roll or flush already running holds it until it
+    /// finishes.
     pub fn open(
         dir: impl Into<PathBuf>,
         label: impl Into<String>,
@@ -229,6 +227,7 @@ impl DiskLog {
             None,
             files,
             OtherCommit::Drop,
+            None,
         )
     }
 
@@ -258,6 +257,7 @@ impl DiskLog {
             Some(base_offset),
             files,
             OtherCommit::Drop,
+            None,
         )
     }
 
@@ -284,6 +284,7 @@ impl DiskLog {
             None,
             files,
             OtherCommit::Refuse,
+            None,
         )?;
         *log.inner.keep_alive.lock() = Some(keep_alive);
         Ok(log)
@@ -483,11 +484,7 @@ impl DiskLog {
                     segments.check_open()?;
                     let log_base = segments.base_offset();
                     let carried = producers::CarriedFrom::new(inner.producers.lock().carried());
-                    (
-                        log_base,
-                        segments.first_markable_offset().max(log_base),
-                        carried,
-                    )
+                    (log_base, log_base, carried)
                 };
                 while next < base {
                     let records = {
@@ -654,7 +651,7 @@ impl DiskLog {
     /// at offsets their sender never assigned.
     ///
     /// `writers` names the generations that wrote the records where they
-    /// came from; a v9 segment stamps them with those, never its own.
+    /// came from; the records are stamped with those, never this log's own.
     pub async fn append_pending_at(
         &self,
         first_offset: Offset,
@@ -663,19 +660,34 @@ impl DiskLog {
     ) -> Result<Option<PendingAppend>> {
         Ok(self
             .append_pending_at_keeping(first_offset, records, writers)
-            .await?
+            .await
+            .map_err(|refused| refused.error)?
             .map(|(pending, _records)| pending))
     }
 
     /// [`DiskLog::append_pending_at`], handing the records back once they
     /// are written, so a caller that keeps them, as the Raft log's tail
-    /// cache does, needs no copy of its own.
+    /// cache does, needs no copy of its own. A refused write hands them
+    /// back too, so the caller can try again without a copy.
     pub(crate) async fn append_pending_at_keeping(
         &self,
         first_offset: Offset,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
-    ) -> Result<Option<(PendingAppend, Vec<AppendRecord>)>> {
+    ) -> std::result::Result<Option<(PendingAppend, Vec<AppendRecord>)>, append::Refused> {
+        self.append_pending_at_timed(first_offset, records, writers, None)
+            .await
+    }
+
+    /// [`Self::append_pending_at_keeping`], adding where the write spent
+    /// its time to `clock`.
+    pub(crate) async fn append_pending_at_timed(
+        &self,
+        first_offset: Offset,
+        records: Vec<AppendRecord>,
+        writers: WrittenBy,
+        clock: Option<&Arc<append::WriteClock>>,
+    ) -> std::result::Result<Option<(PendingAppend, Vec<AppendRecord>)>, append::Refused> {
         let inner = Arc::clone(&self.inner);
         let (written, records) = Self::write_batch_keeping(
             inner,
@@ -683,6 +695,7 @@ impl DiskLog {
             append::WriteIf::At(first_offset),
             None,
             writers,
+            clock,
         )
         .await?;
         Ok(written.ok().map(|written| (written.pending, records)))
@@ -727,7 +740,7 @@ impl DiskLog {
             return Ok(());
         }
         self.inner.ensure_durable(offset).await?;
-        self.inner.check_healthy()
+        self.inner.check_not_poisoned()
     }
 
     /// Wait until a [`PendingAppend`] satisfies the configured fsync policy.
@@ -739,8 +752,9 @@ impl DiskLog {
         self.inner.ensure_durable(pending.durable_target).await?;
         // `ensure_durable` returns immediately when the target is already
         // covered, which skips the check inside `flush`. A rollover that failed
-        // since then still has to be reported rather than acknowledged.
-        self.inner.check_healthy()
+        // since then still has to be reported rather than acknowledged. A
+        // close does not undo the sync, so it is no failure here.
+        self.inner.check_not_poisoned()
     }
 
     /// As [`Self::commit`], except that under a mode that acknowledges before
@@ -751,11 +765,12 @@ impl DiskLog {
         if !self.inner.durability.acknowledges_before_sync() || pending.holds_trim {
             return self.commit(pending).await;
         }
+        let target = pending.durable_target;
         self.inner
             .durability
-            .reached(pending.durable_target, || self.inner.is_poisoned())
+            .reached(target, || self.inner.synced_or_stopped(target))
             .await;
-        self.inner.check_healthy()
+        self.inner.check_synced(target)
     }
 
     /// The tail once every append already handed to the append thread has
@@ -779,7 +794,7 @@ impl DiskLog {
             .durability
             .force_flush(|| Arc::clone(&self.inner).flush())
             .await?;
-        self.inner.check_healthy()
+        self.inner.check_not_poisoned()
     }
 
     /// Run one retention pass now, instead of waiting for the timer.
@@ -865,18 +880,88 @@ impl DiskLog {
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
+    /// Keep every record and go on at `first`, past the tail: the offsets
+    /// between are a gap no record takes. Reads step over it as over any
+    /// offset that holds no record.
+    ///
+    /// For a re-formed voter, whose epoch starts at `first` above the base it
+    /// keeps. The old segment is sealed and a new one starts at `first`, with
+    /// a header that tells recovery where the gap begins; see
+    /// `docs/storage-format.md`, "Gap segments". Refused with
+    /// [`StorageError::OutsideLog`] when `first` is not past the tail.
+    #[cfg(feature = "raft")]
+    pub(crate) async fn open_gap(&self, first: Offset) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let fence = inner.fence_rolls().await?;
+        let _flush_guard = inner.durability.lock_flushes().await;
+        let operation = Arc::clone(&inner);
+        felix_common::blocking::spawn(move || {
+            let _fence = fence;
+            let _appends = operation.append_lock.lock();
+            let mut segments = operation.segments.write();
+            segments.check_open()?;
+            operation.sync_pending_seal()?;
+            if let Err(err) = segments.roll_past_gap(first) {
+                operation.poison_after_writer_failure(&segments);
+                return operation.poison_on_sync_failure("a segment rollover", Err(err));
+            }
+            operation.note_sealed_before(segments.active().id());
+            // Everything below `first` is synced: the seal took the records
+            // and the gap holds none.
+            operation.durability.note_durable(first);
+            let snapshot = operation.snapshot(&segments);
+            drop(segments);
+            operation.store_snapshot(snapshot);
+            Ok(())
+        })
+        .await
+        .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
+    }
+
     /// Cut the log back to `offset` to put a copy of it back as it stood at
     /// a backup point. Offline only: run against a copy, with no broker
     /// serving it.
     ///
     /// Unlike truncation this may cut below the commit offset. A restore goes
-    /// back in time on purpose, so the commit offset is lowered to `offset`
+    /// back in time on purpose, so the commit offset is set to `offset`
     /// and made durable first, and then the suffix goes through the same path
     /// truncation takes. Refused with [`StorageError::OutsideLog`] when the
     /// log ends before `offset` (the copy is incomplete) or begins after it
     /// (retention or compaction dropped records the point still had). Running
     /// it again is a no-op.
+    ///
+    /// A Raft log's commit offset is set to `offset` even when it was below:
+    /// the point is past every entry the leader acknowledged, which can be
+    /// past what this copy saved as committed.
     pub async fn restore_to(&self, offset: Offset) -> Result<()> {
+        self.restore_at(offset, None, None).await
+    }
+
+    /// [`Self::restore_to`] on a Raft log, refused with nothing written
+    /// unless the entry below `offset` was written by `generation`. A copy
+    /// whose entry there differs holds another leader's entries at the
+    /// point's offsets, not the acknowledged ones.
+    ///
+    /// `purged` is the generation of the purged or snapshotted id at
+    /// `offset - 1`, if one is stored: the log may start exactly at `offset`,
+    /// leaving no record of that entry to read. With neither, the term
+    /// cannot be shown and the restore is refused.
+    #[cfg(feature = "raft")]
+    pub(crate) async fn restore_raft_to(
+        &self,
+        offset: Offset,
+        generation: u64,
+        purged: Option<u64>,
+    ) -> Result<()> {
+        self.restore_at(offset, Some(generation), purged).await
+    }
+
+    async fn restore_at(
+        &self,
+        offset: Offset,
+        expect: Option<u64>,
+        purged: Option<u64>,
+    ) -> Result<()> {
         let inner = Arc::clone(&self.inner);
         let fence = inner.fence_rolls().await?;
         let _flush_guard = inner.durability.lock_flushes().await;
@@ -894,23 +979,42 @@ impl DiskLog {
             if offset > tail || offset < base {
                 return Err(StorageError::OutsideLog { offset, base, tail });
             }
-            // Lowered on disk before anything is cut, so a restore interrupted
-            // between the two can simply be run again.
-            if operation.commit_offset.load(Ordering::Acquire) > offset {
-                // The generation saved named the record below the old
-                // offset. A Raft log names the one below the new offset.
-                let mut committed = operation.committed_generation.lock();
-                #[cfg(feature = "raft")]
-                let below = match offset.checked_sub(1) {
-                    Some(last) if operation.config.raft_log && last >= base => segments
-                        .read_plan(last)
-                        .generation_at(last, &operation.label)?
-                        .flatten()
-                        .unwrap_or(0),
-                    _ => 0,
+            // The generation saved named the record below the old offset. A
+            // Raft log names the one below the new offset.
+            #[cfg(feature = "raft")]
+            let below = match offset.checked_sub(1) {
+                Some(last) if operation.config.raft_log && last >= base => segments
+                    .read_plan(last)
+                    .generation_at(last, &operation.label)?
+                    .unwrap_or(0),
+                // The log starts at the point: only the purged or snapshot
+                // id remembers the entry below it.
+                Some(_) if operation.config.raft_log => purged.unwrap_or(0),
+                _ => 0,
+            };
+            #[cfg(not(feature = "raft"))]
+            let below = {
+                let _ = purged;
+                0
+            };
+            if let Some(expect) = expect
+                && below != expect
+            {
+                let why = if below == 0 {
+                    "no record of its term, so this copy cannot show it holds the point".to_string()
+                } else {
+                    format!("the entry below {offset} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there")
                 };
-                #[cfg(not(feature = "raft"))]
-                let below = 0;
+                return Err(StorageError::Io(std::io::Error::other(format!(
+                    "{}: {why}",
+                    operation.label
+                ))));
+            }
+            // Set on disk before anything is cut, so a restore interrupted
+            // between the two can simply be run again.
+            let commit = operation.commit_offset.load(Ordering::Acquire);
+            if commit > offset || (operation.config.raft_log && commit < offset) {
+                let mut committed = operation.committed_generation.lock();
                 let state = replica_state::ReplicaState {
                     commit_offset: offset,
                     committed_generation: below,
@@ -997,8 +1101,8 @@ impl DiskLog {
             .record(generation, start_offset)
     }
 
-    /// Note that this broker leads the log at `generation` from now on. A v9
-    /// segment stamps the leader's own appends with it, and refuses them once
+    /// Note that this broker leads the log at `generation` from now on. A Raft
+    /// log stamps the leader's own appends with it, and refuses them once
     /// the log accepts a newer generation: that belongs to another leader,
     /// even after this log records where it begins (a deposed leader's
     /// history takes the new leader's labels). Only rises; kept in memory,
@@ -1007,16 +1111,6 @@ impl DiskLog {
         self.inner
             .led_generation
             .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
-    }
-
-    /// Whether this log stamps records with the generation that wrote them,
-    /// or may soon: its active segment is v9, or its gate has said yes or
-    /// would now. A sender ships the writers of a batch only then, so a
-    /// cluster that has not finalized `record_generations` sends what it
-    /// always did.
-    pub fn stamps_generations(&self) -> bool {
-        self.inner.config.generations.heard()
-            || self.inner.segments.read().active().holds_generations()
     }
 
     /// Note that the leader wrote `generation`'s start record at `offset`.
@@ -1104,7 +1198,11 @@ impl DiskLog {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed(self.inner.label.clone()));
         }
-        if matches!(self.inner.config.fsync_mode, FsyncMode::OnCommit) {
+        // A Raft log in any mode: openraft awaits `save_committed` before it
+        // applies, so a write here would hold up the group. The saved id may
+        // lag what memory holds, which an open and a re-form already allow.
+        if self.inner.config.raft_log || matches!(self.inner.config.fsync_mode, FsyncMode::OnCommit)
+        {
             write_commit_behind(&self.inner);
             return Ok(());
         }
@@ -1114,6 +1212,10 @@ impl DiskLog {
                 .1
                 .is_none_or(|at| at.elapsed() >= COMMIT_PERSIST_INTERVAL)
         };
+        #[cfg(test)]
+        if due {
+            self.inner.commit_path_writes.fetch_add(1, Ordering::SeqCst);
+        }
         if due && let Err(err) = self.persist_replica_state().await {
             retry_replica_state(&self.inner);
             return Err(err);
@@ -1177,14 +1279,43 @@ impl DiskLog {
     /// further change to the files, from this handle or any clone of it.
     ///
     /// For a shard this broker no longer holds: once this returns, another
-    /// `DiskLog` may be opened over the same directory, and a Raft log has
-    /// let go of its lock on it. Reads, appends and
+    /// `DiskLog` may be opened over the same directory: the lock on it is
+    /// let go, whatever clones are still alive. Reads, appends and
     /// flushes through an old handle fail with [`StorageError::Closed`]. The
     /// sealed segments' files are released at once; the active segment's
     /// when the last handle is dropped.
     pub async fn close(&self) -> Result<()> {
+        self.close_keeping_lock().await.map(drop)
+    }
+
+    /// [`Self::open`], or [`Self::open_at`] with `base_offset`, with the
+    /// lock on `dir` already held, so whoever took it can look at and change
+    /// the directory before the log opens.
+    pub(crate) fn open_holding(
+        dir: impl Into<PathBuf>,
+        label: impl Into<String>,
+        config: LogConfig,
+        base_offset: Option<Offset>,
+        lock: dir_lock::DirLock,
+    ) -> Result<Self> {
+        let files = SealedFiles::for_config(&config);
+        Self::open_shared(
+            dir.into(),
+            label.into(),
+            config,
+            base_offset,
+            files,
+            OtherCommit::Drop,
+            Some(lock),
+        )
+    }
+
+    /// [`Self::close`], handing the lock on the directory back instead of
+    /// letting it go. `None` when the log was closed already. On an error
+    /// the lock is let go.
+    pub(crate) async fn close_keeping_lock(&self) -> Result<Option<dir_lock::DirLock>> {
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
         // First, so nothing written from here on can race the flush below or
         // a log opened after this returns. Every file change checks it under
@@ -1193,6 +1324,7 @@ impl DiskLog {
         felix_common::blocking::spawn(move || {
             let _appends = inner.append_lock.lock();
             inner.segments.write().close();
+            drop(inner.extending.write());
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?;
@@ -1211,18 +1343,19 @@ impl DiskLog {
         // And under the replica-state writer's lock, so a write behind that
         // found the log open lands before this returns.
         let inner = Arc::clone(&self.inner);
-        felix_common::blocking::spawn(move || {
+        let lock = felix_common::blocking::spawn(move || {
             let _persisted = inner.replica_persisted.lock();
             inner
                 .closed
                 .store(true, std::sync::atomic::Ordering::Release);
             // Only now: nothing can write through this log any more.
-            #[cfg(feature = "raft")]
-            inner.dir_lock.lock().take();
+            inner.dir_lock.lock().take()
         })
         .await
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?;
-        flushed.and(marked)
+        // A `synced` wait the final sync did not cover stops on the close.
+        self.inner.durability.wake();
+        flushed.and(marked).map(|()| lock)
     }
 
     /// Run `write`, a change to a file in this log's directory, unless the
@@ -1242,12 +1375,21 @@ impl DiskLog {
         self.inner.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Stop background work and flush everything one last time.
+    /// Stop background work, flush everything one last time, and let go of
+    /// the directory: [`Self::close`] under the name a process stop uses.
     ///
     /// Call before dropping the process's last handle: without it, `Periodic`
     /// mode can lose up to one interval of writes that a clean stop could have
-    /// kept.
+    /// kept. Once it returns, the directory can be opened again, and every
+    /// clone of this log is closed.
     pub async fn shutdown(&self) -> Result<()> {
+        self.close().await
+    }
+
+    /// Everything a shutdown flushes, leaving the log open: for a test that
+    /// copies a live log's files as a clean stop would leave them.
+    #[cfg(test)]
+    pub(crate) async fn flush_as_if_stopping(&self) -> Result<()> {
         self.stop_background().await?;
         self.persist_replica_state().await?;
         self.sync().await?;
@@ -1291,6 +1433,7 @@ impl DiskLog {
         base_offset: Option<Offset>,
         files: Arc<SealedFiles>,
         #[cfg_attr(not(feature = "raft"), allow(unused_variables))] other_commit: OtherCommit,
+        held: Option<dir_lock::DirLock>,
     ) -> Result<Self> {
         config.validate()?;
         // Before anything is created or repaired in a directory that is not
@@ -1300,12 +1443,12 @@ impl DiskLog {
         }
         // Before recovery, which would repair a tail that another open log
         // may still be writing.
-        #[cfg(feature = "raft")]
-        let dir_lock = if config.raft_log {
-            crate::io::create_dir_all_durable(&dir)?;
-            Some(dir_lock::DirLock::take(&dir)?)
-        } else {
-            None
+        let dir_lock = match held {
+            Some(held) => held,
+            None => {
+                crate::io::create_dir_all_durable(&dir)?;
+                dir_lock::DirLock::take(&dir)?
+            }
         };
 
         if let Some(base_offset) = base_offset.filter(|base| *base > 0) {
@@ -1365,10 +1508,8 @@ impl DiskLog {
             replica.commit_offset = tail;
         }
         replica.hold_at_commit = hold;
-        let (kept_set, accepted) =
-            set::reconcile(&dir, &label, ballot::reconcile(&dir, &replica)?)?;
-        let (replica_set, wiped) = kept_set.map_or((None, None), |(set, wiped)| (Some(set), wiped));
-        let set_generation = replica_set.as_ref().map_or(0, |set| set.current.generation);
+        retired::remove(&dir)?;
+        let accepted = ballot::reconcile(&dir, &replica)?;
         let epochs_dir = dir.clone();
         let segments = SegmentSet::new(
             dir,
@@ -1457,8 +1598,7 @@ impl DiskLog {
         let inner = Arc::new(LogInner {
             label,
             keep_alive: Mutex::new(None),
-            #[cfg(feature = "raft")]
-            dir_lock: Mutex::new(dir_lock),
+            dir_lock: Mutex::new(Some(dir_lock)),
             config: config.clone(),
             segments: RwLock::new(segments),
             append_lock: Mutex::new(()),
@@ -1475,13 +1615,6 @@ impl DiskLog {
             accepted_generation: AtomicU64::new(accepted.generation),
             led_generation: AtomicU64::new(0),
             ballot: RwLock::new(accepted),
-            #[cfg(feature = "raft")]
-            switch_seal: Mutex::new(switch::seal::load(&epochs_dir)?),
-            #[cfg(feature = "raft")]
-            seal_matched: Mutex::new(None),
-            set_generation: AtomicU64::new(set_generation),
-            replica_set: RwLock::new(replica_set),
-            wiped: RwLock::new(wiped),
             commit_offset: AtomicU64::new(replica.commit_offset),
             commit_persisted: AtomicU64::new(replica.commit_offset),
             committed_generation: Mutex::new(replica.committed_generation),
@@ -1492,6 +1625,12 @@ impl DiskLog {
             commit_writer: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             replica_writes: AtomicU64::new(0),
+            #[cfg(test)]
+            commit_path_writes: AtomicU64::new(0),
+            #[cfg(test)]
+            replica_write_delay_millis: AtomicU64::new(0),
+            #[cfg(test)]
+            replica_writes_held: std::sync::atomic::AtomicBool::new(false),
             replica_persisted: Mutex::new((replica, None)),
             batch_open: std::sync::atomic::AtomicBool::new(producer_state.is_open()),
             producers: Mutex::new(producer_state),
@@ -1510,9 +1649,17 @@ impl DiskLog {
             #[cfg(test)]
             hold_next_extension: Mutex::new(None),
             #[cfg(test)]
+            hold_extension_apply: Mutex::new(None),
+            extending: parking_lot::RwLock::new(()),
+            #[cfg(test)]
             fail_extensions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             extensions_done: AtomicU64::new(0),
+            ring_gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            fake_ring: Mutex::new(None),
+            #[cfg(test)]
+            flush_thread_only: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "fault-injection"))]
             fail_next_flush: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -1532,7 +1679,14 @@ impl DiskLog {
             #[cfg(test)]
             inline_roll_active: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_next_append: std::sync::atomic::AtomicBool::new(false),
+            inline_paused_until: AtomicU64::new(0),
+            #[cfg(test)]
+            inline_appends: AtomicU64::new(0),
+            #[cfg(test)]
             hold_next_append: Mutex::new(None),
+            #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+            head_trims: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             append_held: std::sync::atomic::AtomicBool::new(false),
             roll_task: Mutex::new(None),
@@ -1585,7 +1739,25 @@ impl DiskLog {
 
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
             let weak = Arc::downgrade(&inner);
-            let syncer = PeriodicSyncer::spawn(interval, move || {
+            let probe = weak.clone();
+            let pending = move || match probe.upgrade() {
+                None => false,
+                // Every open log ticks, and most are idle; an idle tick then
+                // costs no task. A held lock means a roll or flush is under
+                // way, so let the flush look.
+                Some(inner) => {
+                    let pending =
+                        inner.check_healthy().is_ok() && inner.fully_durable_now() != Some(true);
+                    // If the log was dropped meanwhile, this is the last
+                    // reference, and closing its files must not run on the
+                    // sweeper's driver.
+                    if let Some(last) = Arc::into_inner(inner) {
+                        tokio::task::spawn_blocking(move || drop(last));
+                    }
+                    pending
+                }
+            };
+            let syncer = PeriodicSyncer::spawn(interval, pending, move || {
                 let weak = weak.clone();
                 async move {
                     match weak.upgrade() {
@@ -1643,6 +1815,27 @@ impl DiskLog {
         self.inner.segments.read().tail_offset()
     }
 
+    /// Call `progress` each time the durable bound rises or the log stops,
+    /// on the thread that did it. It must not block or call back into this
+    /// log's flushes. Only one may be set; false if one already was.
+    #[cfg(feature = "raft")]
+    pub(crate) fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool {
+        self.inner
+            .durability
+            .tell_progress(sync::Progress(Box::new(progress)))
+    }
+
+    /// What [`Self::synced`] answers for a batch whose
+    /// [`PendingAppend::sync_target`] is `target`, or `None` while it would
+    /// still be waiting.
+    #[cfg(feature = "raft")]
+    pub(crate) fn synced_now(&self, target: Offset) -> Option<Result<()>> {
+        let inner = &self.inner;
+        inner
+            .synced_or_stopped(target)
+            .then(|| inner.check_synced(target))
+    }
+
     /// What [`Self::commit`] answers when it has nothing to wait for, and
     /// `None` when a flush must cover the batch first.
     #[cfg(feature = "raft")]
@@ -1651,7 +1844,8 @@ impl DiskLog {
         if durability.acknowledges_before_sync() && !pending.holds_trim {
             return Some(Ok(()));
         }
-        (durability.durable_upto() >= pending.durable_target).then(|| self.inner.check_healthy())
+        (durability.durable_upto() >= pending.durable_target)
+            .then(|| self.inner.check_not_poisoned())
     }
 
     /// The read behind both `read_range` methods, and the tail it ran to.
@@ -1724,6 +1918,14 @@ impl DiskLog {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl DiskLog {
+    /// Refuse the next append with an I/O error, writing nothing. For tests.
+    #[cfg(test)]
+    pub(crate) fn fail_next_append(&self) {
+        self.inner
+            .fail_next_append
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Fail this log's next flush, as a failed fsync would: the log is
     /// poisoned and leaves its marker. For tests, in this crate and outside.
     pub fn fail_next_flush(&self) {
@@ -1757,6 +1959,13 @@ impl DiskLog {
     pub async fn hold_flushes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.durability.lock_flushes().await
     }
+
+    /// Hold every head trim of this log, a purge's included, until the
+    /// guard is dropped.
+    #[doc(hidden)]
+    pub async fn hold_head_trims(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.head_trims.lock().await
+    }
 }
 
 /// Hooks for tests outside this module.
@@ -1767,6 +1976,32 @@ impl DiskLog {
         while self.inner.commit_persisted.load(Ordering::Acquire) < self.commit_offset() {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+    }
+
+    /// Replica-state writes a commit-offset raise has waited on.
+    pub(crate) fn commit_path_writes(&self) -> u64 {
+        self.inner.commit_path_writes.load(Ordering::SeqCst)
+    }
+
+    /// Replica-state writes made so far.
+    pub(crate) fn replica_writes(&self) -> u64 {
+        self.inner.replica_writes.load(Ordering::SeqCst)
+    }
+
+    /// Stall every replica-state write by `delay`, as a slow disk would.
+    pub(crate) fn slow_replica_writes(&self, delay: std::time::Duration) {
+        let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.inner
+            .replica_write_delay_millis
+            .store(millis, Ordering::Release);
+    }
+
+    /// Hold every replica-state write from here on in flight until called
+    /// again with `false`.
+    pub(crate) fn hold_replica_writes(&self, held: bool) {
+        self.inner
+            .replica_writes_held
+            .store(held, Ordering::Release);
     }
 
     /// Move the commit offset and leave the generation saved with it, which
@@ -1815,6 +2050,25 @@ pub(crate) fn store_saved_commit(
     replica_state::store(dir, &replica)
 }
 
+/// Raise the vote `dir` saved to `generation`, for `leader`, when it is
+/// below it, without opening the log. A vote for the member itself at a
+/// term no candidate stands at grants nobody anything; it only puts the
+/// member's first election above that term.
+#[cfg(feature = "raft")]
+pub(crate) fn raise_saved_vote(dir: &std::path::Path, generation: u64, leader: &str) -> Result<()> {
+    if saved_vote_generation(dir)? >= generation {
+        return Ok(());
+    }
+    ballot::store(
+        dir,
+        &ballot::Ballot {
+            generation,
+            leader: leader.to_string(),
+            committed: false,
+        },
+    )
+}
+
 /// The generation of the vote `dir` saved, as an open reads it from its
 /// `replica` state and its ballot, read without opening the log. Zero for a
 /// directory that never voted.
@@ -1846,7 +2100,7 @@ fn committed_generation_here(
     if last < segments.base_offset() {
         return Ok(Some(saved));
     }
-    let Some(Some(found)) = segments.read_plan(last).generation_at(last, label)? else {
+    let Some(found) = segments.read_plan(last).generation_at(last, label)? else {
         return Ok(None);
     };
     let same_entry = found == saved || (lowered && found < saved);
@@ -1871,7 +2125,7 @@ fn another_entry_is_there(
         return Ok(false);
     }
     Ok(match segments.read_plan(last).generation_at(last, label)? {
-        Some(Some(found)) if found != crate::log::UNKNOWN_WRITER => {
+        Some(found) if found != crate::log::UNKNOWN_WRITER => {
             found > saved || (!lowered && found != saved)
         }
         _ => false,
@@ -1884,6 +2138,10 @@ impl DiskLog {
     /// entry below it are committed. [`Self::advance_commit_offset`] with
     /// the generation kept beside the offset, so an open can tell that
     /// entry from another at the same index.
+    ///
+    /// Written behind the call in every fsync mode, at most once per
+    /// [`COMMIT_PERSIST_INTERVAL`] and at close, so the group never waits
+    /// on it before it applies.
     pub(crate) async fn save_committed(&self, index: Offset, generation: u64) -> Result<()> {
         let offset = index + 1;
         {
@@ -1910,12 +2168,10 @@ impl DiskLog {
 /// What the log holds at one offset, as its record header says.
 #[cfg(feature = "raft")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriterAt {
+pub enum WriterAt {
     /// No record: the offset is below the oldest segment, or at or past the
     /// tail.
     Absent,
-    /// A record in a segment older than format v9, which keeps no generation.
-    Unstamped,
     /// The generation stamped on the record. [`crate::log::UNKNOWN_WRITER`]
     /// means the writer is not known, never that generation 0 wrote it.
     Generation(u64),
@@ -1976,8 +2232,7 @@ impl DiskLog {
                     tail,
                     match found? {
                         None => WriterAt::Absent,
-                        Some(None) => WriterAt::Unstamped,
-                        Some(Some(generation)) => WriterAt::Generation(generation),
+                        Some(generation) => WriterAt::Generation(generation),
                     },
                 ));
             }
@@ -2012,11 +2267,12 @@ impl AppendOnlyLog for DiskLog {
             // trim waits whatever the policy, so its floor applies by then.
             if !inner.durability.acknowledges_before_sync() || pending.holds_trim {
                 inner.ensure_durable(pending.durable_target).await?;
-                // Checked again after the wait: `check_healthy` at the top of
+                inner.hold_append_at(append::HoldAt::Answer);
+                // Checked again after the wait: the check at the top of
                 // `write_batch` only covers rollovers that had already failed
                 // when this append started, and this one may have been in flight
-                // across the failure.
-                inner.check_healthy()?;
+                // across the failure. Not for a close: the batch is on disk.
+                inner.check_not_poisoned()?;
             }
 
             metrics::histogram!(metrics_names::APPEND_DURATION_SECONDS)
@@ -2171,6 +2427,14 @@ pub struct HeadTrim {
 }
 
 impl PendingAppend {
+    /// The durable bound that covers this batch, when the log's own syncs
+    /// are all it waits for: not under `OnCommit`, and not for a trim.
+    #[cfg(feature = "raft")]
+    pub(crate) fn sync_target(&self, log: &DiskLog) -> Option<Offset> {
+        (log.inner.durability.acknowledges_before_sync() && !self.holds_trim)
+            .then_some(self.durable_target)
+    }
+
     pub fn first_offset(&self) -> Offset {
         self.result.first_offset
     }
@@ -2184,8 +2448,7 @@ impl PendingAppend {
 struct Snapshot {
     as_of: Offset,
     producers: ProducerState,
-    /// `None` while the log holds no v7 segment, so has no trims to save.
-    head: Option<Vec<head::HeadEntry>>,
+    head: Vec<head::HeadEntry>,
 }
 
 /// Shared state behind every clone of a [`DiskLog`].
@@ -2194,9 +2457,8 @@ struct LogInner {
     /// Dropped with the log; see [`DiskLog::open_refusing_other_commit`].
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     keep_alive: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
-    /// A Raft log's hold on its directory, until the log is closed or the
-    /// last clone is dropped.
-    #[cfg(feature = "raft")]
+    /// The log's hold on its directory, until the log is closed or the last
+    /// clone is dropped.
     dir_lock: Mutex<Option<dir_lock::DirLock>>,
     config: LogConfig,
     /// Guards the segment set. Held only for pointer work: a range read plans
@@ -2249,22 +2511,6 @@ struct LogInner {
     /// replicated batch, so a raise is seen with its own leader. Written only
     /// under `replica_persisted`.
     ballot: RwLock<ballot::Accepted>,
-    #[cfg(feature = "raft")]
-    /// The switch seal this copy promised, as on disk. Held while the file
-    /// is written, so two promises cannot interleave.
-    switch_seal: Mutex<Option<switch::seal::SealPromise>>,
-    #[cfg(feature = "raft")]
-    /// The seal whose digest this process last found its records to match.
-    /// See [`DiskLog::ack_seal`].
-    seal_matched: Mutex<Option<switch::SwitchBase>>,
-    /// The generation of `replica_set`, zero for none, read without a lock on
-    /// every stamped batch. Raised only after the set is on disk.
-    set_generation: AtomicU64,
-    /// The replica set this log counts. Written only under `replica_persisted`.
-    replica_set: RwLock<Option<ReplicaSet>>,
-    /// This copy's wiped mark, kept with the set but apart from it. Written
-    /// only under `replica_persisted`.
-    wiped: RwLock<Option<set::WipedMark>>,
     /// One past the last record known committed. Raised in memory at once and
     /// written through or behind with the log's fsync mode; see
     /// [`DiskLog::advance_commit_offset`].
@@ -2289,6 +2535,19 @@ struct LogInner {
     /// Writes `persist_replica_state` made, for tests that count them.
     #[cfg(test)]
     replica_writes: AtomicU64,
+    /// Replica-state writes a commit-offset raise waited on, for tests that
+    /// count them.
+    #[cfg(test)]
+    commit_path_writes: AtomicU64,
+    /// How long each replica-state write stalls first: a slow disk, for
+    /// tests.
+    #[cfg(test)]
+    replica_write_delay_millis: AtomicU64,
+    /// While set, a replica-state write waits, holding the writer's lock,
+    /// after it has read memory and before it writes: a test's way to keep
+    /// one in flight.
+    #[cfg(test)]
+    replica_writes_held: std::sync::atomic::AtomicBool,
     /// What `replica_state` last wrote, and when. Held only by the writer.
     /// Tokio's clock, so a simulation decides when to persist on virtual time.
     ///
@@ -2366,15 +2625,36 @@ struct LogInner {
     #[cfg(test)]
     hold_next_seal: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Stops the next reservation extension before it reserves anything,
-    /// until the sender is used or dropped.
+    /// until the sender is used or dropped. The extension holds the log
+    /// briefly to take it, so seeing it taken does not mean the log is free.
     #[cfg(test)]
     hold_next_extension: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Stops the next reservation extension once it holds the log, just
+    /// before it reserves: it says so on the sender, then waits on the
+    /// receiver.
+    #[cfg(test)]
+    hold_extension_apply:
+        Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Held by a reservation extension while it runs. A close takes it after
+    /// closing the segment set, so no extension touches a file once the close
+    /// has let go of the directory.
+    extending: parking_lot::RwLock<()>,
     /// Makes every reservation extension fail as if the disk were full.
     #[cfg(test)]
     fail_extensions: std::sync::atomic::AtomicBool,
     /// Reservation extensions that have finished, whether or not they reserved.
     #[cfg(test)]
     extensions_done: AtomicU64,
+    /// Held from submitting a ring fsync until the ring answers it, so this
+    /// log never has two in the ring at once (see `flush::ring_fsync`).
+    ring_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Replaces the io_uring flusher for tests on every platform.
+    #[cfg(test)]
+    fake_ring: Mutex<Option<flush::FakeRing>>,
+    /// Keeps this log's flushes on the flush thread even while another test
+    /// forces the ring for the whole process.
+    #[cfg(test)]
+    flush_thread_only: std::sync::atomic::AtomicBool,
     /// Makes the next flush report a failed fsync after the real one ran.
     #[cfg(any(test, feature = "fault-injection"))]
     fail_next_flush: std::sync::atomic::AtomicBool,
@@ -2402,9 +2682,21 @@ struct LogInner {
     /// Set while a stretched inline rollover holds the segment lock.
     #[cfg(test)]
     inline_roll_active: std::sync::atomic::AtomicBool,
+    /// Refuses the next append with an I/O error, writing nothing.
+    #[cfg(test)]
+    fail_next_append: std::sync::atomic::AtomicBool,
+    /// When appends may write on their caller's thread again, as nanoseconds
+    /// past [`append::since_start`]'s epoch: set by a slow write.
+    inline_paused_until: AtomicU64,
+    /// Appends written on their caller's thread.
+    #[cfg(test)]
+    inline_appends: AtomicU64,
     /// Holds the next append at a point, until the sender is used or dropped.
     #[cfg(test)]
     hold_next_append: Mutex<Option<(append::HoldAt, std::sync::mpsc::Receiver<()>)>>,
+    /// Held by a test to stall head trims, as a slow device would.
+    #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+    head_trims: tokio::sync::Mutex<()>,
     /// Set while an append is held there.
     #[cfg(test)]
     append_held: std::sync::atomic::AtomicBool,
@@ -2551,6 +2843,10 @@ impl LogInner {
     /// the generation history and the producer table down with them. Called
     /// holding the flush lock and the `segments` write lock.
     fn cut_suffix(&self, segments: &mut SegmentSet, offset: Offset) -> Result<()> {
+        // Under the manifest lock, which a head removal that poisons the log
+        // holds: its leftover files are off the list, and a cut that empties
+        // the list would start a new base beside them.
+        self.check_not_poisoned()?;
         let cuts_records = offset < segments.tail_offset();
         rewind::begin(&self.dir, rewind::Rewind::Cut(offset)).map_err(StorageError::Io)?;
         segments.truncate(offset)?;
@@ -2588,17 +2884,12 @@ impl LogInner {
     /// snapshots taken at a rollover. Called holding the `segments` write
     /// lock.
     ///
-    /// The producer state is taken even when empty, which is almost every
-    /// log: without a snapshot an open has to read every v3 sealed segment to
-    /// learn there is nothing in them. The head entries are taken once the
-    /// log is on v7, for the same reason.
+    /// Both are taken even when empty, which is almost every log: without a
+    /// snapshot an open has to read every sealed segment to learn there is
+    /// nothing in them.
     fn snapshot(&self, segments: &SegmentSet) -> Snapshot {
         let producers = self.producers.lock().clone();
-        let head = {
-            let head = self.head.lock();
-            (!head.entries().is_empty() || segments.newest_sealed_holds_trims())
-                .then(|| head.entries().to_vec())
-        };
+        let head = self.head.lock().entries().to_vec();
         Snapshot {
             as_of: segments.tail_offset(),
             producers,
@@ -2622,9 +2913,7 @@ impl LogInner {
                 "could not save the producer snapshot; the next open reads further back",
             );
         }
-        if let Some(entries) = &snapshot.head
-            && let Err(err) = head::store(&self.dir, snapshot.as_of, entries)
-        {
+        if let Err(err) = head::store(&self.dir, snapshot.as_of, &snapshot.head) {
             tracing::warn!(
                 shard = %self.label,
                 error = %err,
@@ -2703,6 +2992,9 @@ impl LogInner {
             });
         }
         segments.check_open()?;
+        // Under the manifest lock, as in `cut_suffix`: a head removal that
+        // failed leaves files this reset would not unlink.
+        self.check_not_poisoned()?;
         // Inside the closure: a marker left by a failed step must poison the
         // log, or records appended later would be dropped at the next open.
         let rewound = (|| {
@@ -2764,7 +3056,7 @@ impl LogInner {
         if !self.config.raft_log {
             return None;
         }
-        // Held by a write in flight or a replica-set change; ask again soon
+        // Held by a write in flight or a vote; ask again soon
         // rather than wait out a whole interval.
         let last = match self.replica_persisted.try_lock() {
             Some(persisted) => persisted.1?,
@@ -2814,6 +3106,14 @@ async fn persist_replica_state(inner: Arc<LogInner>) -> Result<()> {
         // count too.
         #[cfg(test)]
         inner.replica_writes.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            inner.replica_write_delay_millis.load(Ordering::Acquire),
+        ));
+        #[cfg(test)]
+        while inner.replica_writes_held.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         inner.poison_on_sync_failure(
             "the replica state",
             replica_state::store(&inner.dir, &state),
@@ -2919,3 +3219,9 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+// At the end, so line citations of this file in the docs do not move.
+#[cfg(feature = "raft")]
+pub(crate) use append::Refused;
+#[cfg(feature = "raft")]
+pub(crate) use ballot::{VoteFile, file_name as ballot_file_name};

@@ -37,6 +37,13 @@ pub(crate) fn assigned(key: ShardKey, incarnation: u64) -> ShardAssignment {
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     }
 }
 
@@ -270,7 +277,7 @@ async fn test_brokers_run_at_the_hard_open_file_limit() {
 /// `broker`'s Raft shards, with its readers bound by them as startup does.
 pub(crate) fn shards(broker: &Arc<Broker>) -> Arc<RaftShards> {
     let shards = unbound_shards(broker);
-    broker.set_read_bounds(Arc::new(felix_replication::engine::CommittedReads::new(
+    broker.set_read_bounds(Arc::new(crate::shards::routing::CommittedReads::new(
         Arc::new(engine(&shards)),
     )));
     shards
@@ -368,6 +375,7 @@ async fn an_open_member_is_held_for_the_copy_id_report() {
         key: orders.clone(),
         incarnation: INCARNATION,
         copy,
+        epoch: 0,
         set: ["broker-a".to_string()].into(),
         in_target,
         withheld,
@@ -389,6 +397,366 @@ async fn an_open_member_is_held_for_the_copy_id_report() {
     named.targets_withheld = true;
     shards.take(&mut assignments([named])).await;
     assert_eq!(shards.held_copies(), vec![held(None, true)]);
+    shards.shutdown().await;
+}
+
+/// **A copy the record's epoch has left is closed, and its open is
+/// refused** (#3289). This one holds a log and no `raft-epoch`, as a copy
+/// a re-form never read does: past epoch 0 it is of epoch 0, it would
+/// elect itself in its old membership, and the group's floor and target
+/// never hear of it.
+#[tokio::test]
+async fn a_copy_the_records_epoch_has_left_is_closed() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    lead_orders(&shards).await;
+    until("a floor at epoch 0", || {
+        shards
+            .led_floors()
+            .iter()
+            .any(|led| led.key == orders && led.epoch == 0)
+    })
+    .await;
+    assert_eq!(shards.held_copies().len(), 1);
+
+    // Bases that kept the log: not an abandon.
+    let mut reformed = assigned(orders.clone(), INCARNATION);
+    reformed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    reformed.raft_bases = Some(reformed_once());
+    shards.take(&mut assignments([reformed.clone()])).await;
+    assert!(shards.runtime.status(&orders).is_none(), "closed");
+    assert!(shards.led_floors().is_empty());
+    assert!(shards.held_copies().is_empty());
+    // The same pass opens it again unless the open refuses it.
+    shards.take(&mut assignments([reformed])).await;
+    assert!(shards.runtime.status(&orders).is_none(), "refused");
+    assert_eq!(
+        felix_storage::raft_copy::group_epoch(&orders_dir(&broker)).expect("read"),
+        None,
+        "its data is left as it was"
+    );
+
+    // A view with no record, as from a control plane that predates it, is
+    // at epoch 0, and the copy opens in it.
+    shards
+        .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
+        .await;
+    assert!(shards.runtime.status(&orders).is_some(), "open at epoch 0");
+    shards.shutdown().await;
+}
+
+/// **A copy whose cached epoch is missing is still closed** once the
+/// record passes its epoch: the close reads the open group's epoch, not the
+/// cache, which a failed read leaves empty (#3289).
+#[tokio::test]
+async fn a_copy_with_no_cached_epoch_is_closed_when_the_record_leaves_it() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    lead_orders(&shards).await;
+    shards.epochs.lock().clear();
+
+    let mut reformed = assigned(orders.clone(), INCARNATION);
+    reformed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    reformed.raft_bases = Some(reformed_once());
+    shards.take(&mut assignments([reformed])).await;
+    assert!(shards.runtime.status(&orders).is_none(), "closed");
+    shards.shutdown().await;
+}
+
+/// **A copy ahead of the record stays open.** The record only moves on, so
+/// a view behind the copy is stale, and closing on it would shut out a
+/// member of the current epoch.
+#[tokio::test]
+async fn a_copy_ahead_of_the_record_stays_open() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    let mut placed = assigned(orders.clone(), INCARNATION);
+    placed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    placed.raft_bases = Some(reformed_once());
+    shards.take(&mut assignments([placed])).await;
+    assert!(shards.runtime.status(&orders).is_some(), "open");
+    shards
+        .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
+        .await;
+    assert!(shards.runtime.status(&orders).is_some(), "still open");
+    shards.shutdown().await;
+}
+
+fn reformed_once() -> crate::shards::watch::RaftBases {
+    use crate::shards::watch::{RaftBases, RaftEpochBase, RaftLogId};
+    RaftBases {
+        incarnation: INCARNATION,
+        bases: vec![RaftEpochBase {
+            base_last: Some(RaftLogId {
+                index: 9,
+                epoch: 0,
+                term: 1,
+            }),
+            first_index: 20,
+        }],
+    }
+}
+
+/// **A copy placed fresh past epoch 0 takes the record's epoch before its
+/// member opens.** Without a `raft-epoch` it would never send its copy id,
+/// so it would stay a learner for good (#2882).
+#[tokio::test]
+async fn a_fresh_copy_past_epoch_zero_takes_the_records_epoch() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    let mut placed = assigned(orders.clone(), INCARNATION);
+    placed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    placed.raft_bases = Some(reformed_once());
+    shards.take(&mut assignments([placed])).await;
+    assert!(shards.runtime.status(&orders).is_some(), "open");
+    assert_eq!(
+        felix_storage::raft_copy::group_epoch(&orders_dir(&broker)).expect("read"),
+        Some(1)
+    );
+    let held = shards.held_copies();
+    assert_eq!(held.len(), 1, "the copy id is reported");
+    assert_eq!(held[0].epoch, 1);
+    shards.shutdown().await;
+}
+
+/// **A blank copy of a group past epoch 0 never forms it from index 0.**
+/// An abandoned epoch has an empty base, so its only copy is blank and its
+/// set is full; forming would give out offsets the lost epoch may have
+/// acknowledged.
+#[tokio::test]
+async fn a_blank_copy_past_epoch_zero_does_not_form_the_group() {
+    blank_copy_past_epoch_zero(1).await;
+}
+
+/// The same with a record whose bases do not cover its epoch: they say
+/// nothing of the epoch's first index, so the copy still does not form.
+#[tokio::test]
+async fn a_blank_copy_does_not_form_the_group_when_the_bases_are_short() {
+    blank_copy_past_epoch_zero(2).await;
+}
+
+async fn blank_copy_past_epoch_zero(epoch: u64) {
+    use crate::shards::watch::{RaftBases, RaftEpochBase};
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    let mut placed = assigned(orders.clone(), INCARNATION);
+    placed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch,
+        ..Default::default()
+    });
+    placed.raft_bases = Some(RaftBases {
+        incarnation: INCARNATION,
+        bases: vec![RaftEpochBase {
+            base_last: None,
+            first_index: 1 << 30,
+        }],
+    });
+    shards.take(&mut assignments([placed.clone()])).await;
+    // Bases short of the epoch keep the blank copy closed from the start.
+    let stored = if shards.runtime.status(&orders).is_some() {
+        stored(placed, &[&shards])
+    } else {
+        placed
+    };
+    for _ in 0..10 {
+        shards.take(&mut assignments([stored.clone()])).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = shards.runtime.status(&orders);
+    assert!(
+        status
+            .as_ref()
+            .is_none_or(|status| (status.term, status.last_index) == (0, None)),
+        "formed a group past epoch 0 from index 0: {status:?}"
+    );
+    shards.shutdown().await;
+}
+
+/// **A blank copy of an abandoned epoch starts at the epoch's first index
+/// once its report seeds the epoch.** It leads a group of one there, with
+/// nothing below the first index, under the copy id the seed names.
+#[tokio::test]
+async fn a_blank_copy_of_an_abandoned_epoch_starts_at_its_first_index() {
+    use crate::shards::watch::{RaftBases, RaftEpochBase, RaftVoters};
+    const FIRST: u64 = 1 << 30;
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    let mut placed = assigned(orders.clone(), INCARNATION);
+    placed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    placed.raft_bases = Some(RaftBases {
+        incarnation: INCARNATION,
+        bases: vec![RaftEpochBase {
+            base_last: None,
+            first_index: FIRST,
+        }],
+    });
+    shards.take(&mut assignments([placed.clone()])).await;
+    let copy = shards.runtime.status(&orders).expect("open").member.copy;
+    let mut seeded = stored(placed, &[&shards]);
+    seeded.raft_seed = Some(RaftVoters {
+        incarnation: INCARNATION,
+        epoch: 1,
+        members: std::collections::BTreeMap::from([("broker-a".to_string(), copy)]),
+        starts: Default::default(),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while shards.leading(&orders).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the abandoned epoch to start"
+        );
+        shards.take(&mut assignments([seeded.clone()])).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = shards.runtime.status(&orders).expect("open");
+    assert_eq!(status.member.copy, copy, "the copy id the seed names");
+    assert!(
+        status.last_index >= Some(FIRST),
+        "the group's first entry is below the epoch's first index: {:?}",
+        status.last_index
+    );
+    let log = shards.log_of(&orders).await.expect("open member");
+    assert!(
+        felix_storage::log::AppendOnlyLog::tail_offset(&log)
+            .await
+            .expect("tail")
+            > FIRST
+    );
+    shards.shutdown().await;
+}
+
+/// **A broker of an abandoned epoch that comes back never leads its old
+/// group.** The record has moved the shard to another broker's empty epoch;
+/// an old member that elected itself would serve, and take writes for, a
+/// group the operator gave up.
+#[tokio::test]
+async fn a_copy_of_an_abandoned_epoch_does_not_lead_when_it_returns() {
+    abandoned_copy_returns(1).await;
+}
+
+/// The same with a record whose bases do not cover its epoch: they cannot
+/// say the later epochs kept the copy's log, so an open member is closed
+/// and a restarted one is not opened.
+#[tokio::test]
+async fn a_copy_behind_a_record_with_short_bases_does_not_lead() {
+    abandoned_copy_returns(2).await;
+}
+
+async fn abandoned_copy_returns(epoch: u64) {
+    use crate::shards::watch::{RaftBases, RaftEpochBase, RaftVoters};
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
+    until("the old epoch to be led", || {
+        shards.leading(&orders).is_some()
+    })
+    .await;
+
+    let mut abandoned = assigned(orders.clone(), INCARNATION);
+    abandoned.leader = "broker-b".to_string();
+    abandoned.replicas = vec!["broker-b".to_string()];
+    abandoned.generation = 2;
+    abandoned.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch,
+        ..Default::default()
+    });
+    abandoned.raft_bases = Some(RaftBases {
+        incarnation: INCARNATION,
+        bases: vec![RaftEpochBase {
+            base_last: None,
+            first_index: 1 << 30,
+        }],
+    });
+    abandoned.raft_seed = Some(RaftVoters {
+        incarnation: INCARNATION,
+        epoch,
+        members: std::collections::BTreeMap::from([("broker-b".to_string(), 7)]),
+        starts: Default::default(),
+    });
+    // Still open when the record moves on, as on a broker cut off while
+    // the operator abandoned the group.
+    shards.take(&mut assignments([abandoned.clone()])).await;
+    assert!(
+        shards.runtime.status(&orders).is_none(),
+        "the old epoch's member stayed open"
+    );
+    shards.shutdown().await;
+    drop(shards);
+    drop(broker);
+
+    // Restarted.
+    let broker = self::broker(root.path()).await;
+    let back = self::shards(&broker);
+    for _ in 0..40 {
+        back.take(&mut assignments([abandoned.clone()])).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            back.leading(&orders).is_none(),
+            "the old epoch's copy leads a group the operator abandoned"
+        );
+        assert!(
+            !matches!(route(&back, &orders), Some(Dispatch::Local { .. })),
+            "the old epoch's copy serves a group the operator abandoned"
+        );
+    }
+    back.shutdown().await;
+}
+
+/// **A shard restored from an export has no placed record, but its bases
+/// still say it re-formed.** Read as epoch 0, a copy without `raft-epoch`
+/// would send its copy id and could vote (#2882).
+#[tokio::test]
+async fn a_view_without_a_placed_record_reads_the_epoch_off_its_bases() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    lead_orders(&shards).await;
+    assert_eq!(shards.held_copies().len(), 1);
+
+    let mut restored = assigned(orders.clone(), INCARNATION);
+    restored.raft_bases = Some(reformed_once());
+    assert_eq!(restored.group_epoch(), 1);
+    shards.take(&mut assignments([restored.clone()])).await;
+    assert!(
+        shards.held_copies().is_empty(),
+        "no copy id at an unknown epoch"
+    );
+
+    // Bases of another incarnation say nothing of this one.
+    restored.raft_bases.as_mut().expect("bases").incarnation = INCARNATION + 1;
+    assert_eq!(restored.group_epoch(), 0);
+    shards.take(&mut assignments([restored])).await;
+    assert_eq!(shards.held_copies().len(), 1);
     shards.shutdown().await;
 }
 
@@ -465,7 +833,7 @@ async fn a_copy_the_restore_check_refuses_opens_as_a_new_member() {
         (old, orders_dir(&broker))
     };
 
-    felix_storage::run_state::copy_trust::rotate_storage_id(
+    felix_storage::run_state::rotate_storage_id(
         root.path(),
         felix_common::random::uuid_v4().into_bytes(),
     )
@@ -541,8 +909,12 @@ async fn a_directory_from_before_copy_ids_is_not_opened() {
 
 fn timers() -> RuntimeConfig {
     RuntimeConfig {
-        election_min: Duration::from_millis(150),
-        election_max: Duration::from_millis(300),
+        // A vote is fsynced, and a loaded disk takes longer than a short
+        // election timeout to do it: groups then keep timing out each
+        // other's rounds and none wins. Placement hands over within the
+        // shortest election timeout too.
+        election_min: Duration::from_millis(600),
+        election_max: Duration::from_millis(1200),
         heartbeat: Duration::from_millis(50),
         tick: Duration::from_millis(10),
         // Inside the shortest election timeout, as the runtime requires.
@@ -555,8 +927,19 @@ fn timers() -> RuntimeConfig {
             backoff_cap: Duration::from_secs(5),
             ..felix_replication::raft::Placement::default()
         },
+        // `0` runs every group on the test's runtime, as a broker under four
+        // cores does.
+        group_threads: test_group_threads().unwrap_or(RuntimeConfig::default().group_threads),
+        cache_threads: test_group_threads().unwrap_or(RuntimeConfig::default().cache_threads),
         ..RuntimeConfig::default()
     }
+}
+
+/// `FELIX_TEST_RAFT_GROUP_THREADS`, which sets cache group threads too.
+fn test_group_threads() -> Option<usize> {
+    std::env::var("FELIX_TEST_RAFT_GROUP_THREADS")
+        .ok()
+        .and_then(|threads| threads.parse().ok())
 }
 
 /// The index of the last entry `shard`'s log on `shards` has written.
@@ -594,14 +977,12 @@ async fn a_durable_stream_shard_opens_as_a_raft_member() {
     shards.take(&mut left).await;
     take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
 
-    // The in-memory stream and the cache are the hybrid's. The stream not
-    // registered yet is nobody's this pass.
-    let mut kept: Vec<_> = left.into_keys().collect();
-    kept.sort();
-    let mut expected = vec![key("scratch", 0), cache];
-    expected.sort();
-    assert_eq!(kept, expected);
+    // The in-memory stream is the hybrid's. The stream and the cache not
+    // registered yet are nobody's this pass: a cache is never in memory.
+    let kept: Vec<_> = left.into_keys().collect();
+    assert_eq!(kept, vec![key("scratch", 0)]);
     assert!(shards.engine_for(&key("unknown", 0)).is_none());
+    assert!(shards.engine_for(&cache).is_none());
     assert!(shards.engine_for(&key("scratch", 0)).is_none());
 
     until("the member to lead its group of one", || {
@@ -1321,6 +1702,152 @@ async fn a_formed_group_is_led_by_the_placed_leader() {
     stop(&members).await;
 }
 
+/// **A backup point reads a Raft shard on its leader.** Only the member
+/// serving its term gives an end, one past the furthest entry it
+/// acknowledged, with that entry's term, so every acknowledged offset is
+/// below it; the others give their term only (#2995).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_point_reads_the_leaders_acknowledged_end() {
+    use crate::shards::routing::EngineShards;
+    let net = Arc::new(Loopback::default());
+    let orders = key("orders", 0);
+    let mut placed = replicated();
+    placed.leader = "broker-b".to_string();
+    let mut members = Vec::new();
+    for name in BROKERS {
+        members.push(Member::start(&net, name).await);
+    }
+    let all: Vec<_> = members.iter().map(|member| &member.shards).collect();
+    form_on(&all, placed.clone()).await;
+    until("placement's leader serves its term", || {
+        members[1].shards.leading(&orders).is_some()
+    })
+    .await;
+    let term = members[1].shards.leading(&orders).expect("term");
+    let mut acknowledged = 0;
+    for payload in [&b"one"[..], b"two", b"three"] {
+        acknowledged = members[1].publish(term, payload).await;
+    }
+    until("every member holds the group", || {
+        members
+            .iter()
+            .all(|member| member.shards.backup_members().len() == 1)
+    })
+    .await;
+    for (at, member) in members.iter().enumerate() {
+        let [read] = member.shards.backup_members().try_into().expect("one");
+        assert_eq!(read.key, orders);
+        assert_eq!(read.incarnation, INCARNATION);
+        // What the collector counts a majority against (#3179).
+        assert_eq!(*read.member.broker, *member.name);
+        let [voters] = &read.voter_sets[..] else {
+            panic!("one voter set: {:?}", read.voter_sets);
+        };
+        assert_eq!(voters.len(), BROKERS.len(), "{voters:?}");
+        assert!(voters.contains(&read.member), "{voters:?}");
+        assert!(read.membership_at.is_some(), "the forming entry");
+        if at == 1 {
+            assert_eq!(read.term, term);
+            let end = read.committed_end.expect("the leader gives an end");
+            assert!(end > acknowledged, "{end} <= acknowledged {acknowledged}");
+            assert_eq!(read.end_term, Some(term), "the entry below the end");
+        } else {
+            assert_eq!(
+                read.committed_end, None,
+                "{} is not the leader",
+                member.name
+            );
+        }
+    }
+    stop(&members).await;
+}
+
+/// **A backup point lists every member open here, not only the ones the
+/// copy id report holds.** One off placement is left out of that report
+/// but still votes and may lead. Left out of the point too, its shard was
+/// read as a hybrid one on placement's leader, which answered "not led
+/// there" (#2995). A member the record's epoch has left is closed, so it
+/// is in neither (#3289).
+#[tokio::test]
+async fn a_member_the_copy_id_report_leaves_out_is_still_in_a_backup_point() {
+    use crate::shards::routing::EngineShards;
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    lead_orders(&shards).await;
+    let term = shards.runtime.status(&orders).expect("open").term;
+
+    let mut moved = assigned(orders.clone(), INCARNATION);
+    moved.leader = "broker-b".to_string();
+    moved.replicas = vec!["broker-b".to_string()];
+    shards.take(&mut assignments([moved])).await;
+    assert!(shards.held_copies().is_empty(), "off placement");
+    let [read] = shards.backup_members().try_into().expect("listed");
+    assert_eq!(read.key, orders);
+    assert_eq!(read.incarnation, INCARNATION);
+    assert_eq!(read.term, term);
+
+    let mut reformed = assigned(orders.clone(), INCARNATION);
+    reformed.placed = Some(crate::shards::watch::PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    reformed.raft_bases = Some(reformed_once());
+    shards.take(&mut assignments([reformed])).await;
+    assert!(shards.held_copies().is_empty(), "left behind");
+    assert!(shards.backup_members().is_empty(), "closed");
+    shards.shutdown().await;
+}
+
+/// The end the leader of `orders` gives a backup point.
+fn backup_end(member: &Member) -> u64 {
+    use crate::shards::routing::EngineShards;
+    let [read] = member.shards.backup_members().try_into().expect("one");
+    read.committed_end.expect("the leader gives an end")
+}
+
+/// **A backup point covers a `Quorum` write answered on a written majority
+/// before its commit.** With every follower's fsync held the commit cannot
+/// pass the write, so a point at the commit index would leave out a write
+/// the publisher saw acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_point_covers_a_write_answered_before_its_commit() {
+    let periodic = FsyncMode::Periodic {
+        interval: Duration::from_millis(250),
+    };
+    let (_net, members, leader) = trio_fsync(ConsistencyLevel::Quorum, periodic).await;
+    let term = members[leader].shards.leading(&key("orders", 0));
+    let term = term.expect("term");
+    members[leader].publish(term, b"q0").await;
+
+    let logs = follower_logs(&members, leader).await;
+    let held = futures::future::join_all(logs.iter().map(|log| log.hold_flushes())).await;
+    let answered = members[leader].publish_within(term, b"q1", Duration::from_secs(10));
+    let offset = answered.await.expect("answered before its commit");
+    assert!(members[leader].bound() <= offset, "it committed");
+    let end = backup_end(&members[leader]);
+    assert!(end > offset, "{end} <= acknowledged {offset}");
+    drop(held);
+    stop(&members).await;
+}
+
+/// **A backup point covers a `Leader` write answered on the lease before
+/// any follower holds it**: the point is what the leader acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_point_covers_a_write_answered_on_the_lease() {
+    let (net, members, _) = trio_at(ConsistencyLevel::Leader).await;
+    let (leader, _, offset, _) = answered_alone(&net, &members, "l1").await;
+    assert!(
+        members[leader].bound() <= offset,
+        "committed with nobody reachable"
+    );
+    let end = backup_end(&members[leader]);
+    assert!(end > offset, "{end} <= acknowledged {offset}");
+    net.cut.lock().clear();
+    stop(&members).await;
+}
+
 /// **A cache group on three brokers serves its placed leader's term**, as
 /// a stream's does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1407,7 +1934,7 @@ async fn not_formed_after_rotating(wiped: &[&str]) {
         if wiped.contains(&name) {
             root = tempfile::tempdir().expect("tempdir");
         } else {
-            felix_storage::run_state::copy_trust::rotate_storage_id(
+            felix_storage::run_state::rotate_storage_id(
                 root.path(),
                 felix_common::random::uuid_v4().into_bytes(),
             )
@@ -1510,6 +2037,27 @@ pub(crate) async fn write_batch(
         .collect();
     let written = shards.runtime.write_unchecked(shard, records).await;
     written.expect("written")[0]
+}
+
+/// Write `payloads` to `shard`'s group as pieces `position..` of a
+/// conditional batch of `len` records, with no check against the log.
+/// Returns each piece's offset.
+pub(crate) async fn write_cond(
+    shards: &RaftShards,
+    shard: &ShardKey,
+    position: u32,
+    len: u32,
+    payloads: &[&'static [u8]],
+) -> Vec<u64> {
+    let pieces = payloads
+        .iter()
+        .map(|p| bytes::Bytes::from_static(p))
+        .collect();
+    let written = shards
+        .runtime
+        .write_cond_unchecked(shard, position, len, pieces)
+        .await;
+    written.expect("written")
 }
 
 /// Leave `producer_id`'s batch `sequence` cut and then forgotten: its
@@ -1714,6 +2262,81 @@ async fn a_publish_on_a_raft_shard_commits_through_its_group() {
     EngineShards::shutdown(&*shards).await;
 }
 
+/// **A member whose core stopped on a storage error opens again once the
+/// disk heals**, from disk as after a crash, and serves what it held. A
+/// pass while the disk still refuses writes closes it and opens nothing.
+#[tokio::test]
+async fn a_member_stopped_on_a_storage_error_reopens_once_the_disk_heals() {
+    use crate::serving::direct_publish::publish_direct;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let engine = engine(&shards);
+    let orders = key("orders", 0);
+    let mut all = assignments([assigned(orders.clone(), INCARNATION)]);
+    shards.take(&mut all).await;
+    take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
+    until("the term is served", || shards.leading(&orders).is_some()).await;
+    let timeout = Duration::from_secs(10);
+    let publish = |payload: &'static [u8]| {
+        let (broker, engine, orders, shards) = (&broker, &engine, &orders, &shards);
+        async move {
+            let term = shards.leading(orders)?;
+            let handle = broker
+                .resolve_stream_handle("t1", "ns", "orders", 0)
+                .await
+                .ok()?;
+            publish_direct(
+                broker,
+                None,
+                engine,
+                target(handle, orders, term),
+                &[bytes::Bytes::from_static(payload)],
+                None,
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    let first = publish(b"before").await.expect("published");
+
+    let marks = shards.root.get().expect("root").mark_log().clone();
+    marks.fail_writes(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while shards.runtime.storage_failure(&orders).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the member never stopped"
+        );
+        let _ = publish(b"refused").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    take_again(&shards, &orders).await;
+    assert!(
+        !shards.runtime.holds(&orders),
+        "a member opened on a disk that refuses writes"
+    );
+
+    marks.fail_writes(false);
+    take_again(&shards, &orders).await;
+    until("the reopened member serves", || {
+        shards.leading(&orders).is_some()
+    })
+    .await;
+    let after = publish(b"after").await.expect("published after healing");
+    assert!(after > first);
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// Run a pass with `key` assigned.
+async fn take_again(shards: &Arc<RaftShards>, key: &ShardKey) {
+    let mut all = assignments([assigned(key.clone(), INCARNATION)]);
+    shards.take(&mut all).await;
+}
+
 /// **Stopping the broker stops every member and closes its log**, so the
 /// storage flush that follows is not racing a group still writing.
 #[tokio::test]
@@ -1772,7 +2395,7 @@ async fn shutdown_writes_the_last_batched_log_marks() {
         "broker-a".to_string(),
         no_fleet(),
     );
-    broker.set_read_bounds(Arc::new(felix_replication::engine::CommittedReads::new(
+    broker.set_read_bounds(Arc::new(crate::shards::routing::CommittedReads::new(
         Arc::new(engine(&shards)),
     )));
     open_root(&broker, &shards);
@@ -1855,6 +2478,14 @@ pub(crate) struct Loopback {
     pub(crate) muted: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Requests that reached each broker's runtime and were answered.
     answered: parking_lot::Mutex<HashMap<String, u64>>,
+    /// Brokers that answer no learner's base pull.
+    pub(crate) no_base: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Brokers whose base chunks come back from another history.
+    pub(crate) bent_base: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Base pulls sent to each broker.
+    pub(crate) bases_asked: parking_lot::Mutex<HashMap<String, u64>>,
+    /// Brokers whose base pulls wait here, unanswered, until taken out.
+    pub(crate) held_base: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 /// One broker's way onto a [`Loopback`], so the net knows who sent what.
@@ -1903,16 +2534,35 @@ impl RaftTransport for Loopback {
             self.cut.lock().insert(to.clone());
         }
         let unheard = request.carries_entries() && self.unheard.lock().contains(&to);
+        let base = request.asks_for_base();
+        if base {
+            *self.bases_asked.lock().entry(to.clone()).or_default() += 1;
+        }
+        if base && self.no_base.lock().contains(&to) {
+            return Err(Refused::Unreachable(format!("broker {to} serves no base")));
+        }
+        while base && self.held_base.lock().contains(&to) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let runtime = self.runtimes.lock().get(&to).cloned();
+        if base && let Some(runtime) = &runtime {
+            let mut reply = runtime.handle_unchecked(request).await;
+            if let Ok(reply) = &mut reply
+                && self.bent_base.lock().contains(&to)
+            {
+                reply.bend_base();
+            }
+            return reply;
+        }
         match runtime {
             Some(runtime) if unheard => {
-                let _ = runtime.handle(request).await;
+                let _ = runtime.handle_unchecked(request).await;
                 Err(Refused::Unreachable(format!(
                     "the answer from {to} was lost"
                 )))
             }
             Some(runtime) => {
-                let reply = runtime.handle(request).await;
+                let reply = runtime.handle_unchecked(request).await;
                 *self.answered.lock().entry(to).or_default() += 1;
                 reply
             }
@@ -1999,8 +2649,9 @@ impl Member {
             // What this build reports, so a build that stops reporting the
             // feature leaves it off here too.
             let reported = felix_common::fleet::FleetGate::for_this_build().reported();
-            let feature = [felix_common::fleet::RAFT_WRITTEN_COMMIT.name()];
-            Arc::new(felix_common::fleet::FleetGate::seeded(reported, feature))
+            let fleet = felix_common::fleet::FleetGate::new(reported);
+            fleet.restart([felix_common::fleet::RAFT_WRITTEN_COMMIT.name()]);
+            Arc::new(fleet)
         } else {
             no_fleet()
         };
@@ -2009,8 +2660,16 @@ impl Member {
 
     /// A broker on `net` holding `sessions`, a `Quorum` cache on three
     /// brokers.
-    async fn start_cache(net: &Arc<Loopback>, name: &'static str) -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+    pub(crate) async fn start_cache(net: &Arc<Loopback>, name: &'static str) -> Self {
+        Self::start_cache_on(net, name, tempfile::tempdir().expect("tempdir")).await
+    }
+
+    /// [`Self::start_cache`] on a data root an earlier member left.
+    async fn start_cache_on(
+        net: &Arc<Loopback>,
+        name: &'static str,
+        root: tempfile::TempDir,
+    ) -> Self {
         let broker = cache_broker_of(root.path(), "sessions", 3).await;
         Self::assemble(net, name, root, broker, no_fleet())
     }
@@ -2065,7 +2724,7 @@ impl Member {
         });
         open_root(&broker, &shards);
         let engine = Arc::new(engine(&shards));
-        broker.set_read_bounds(Arc::new(felix_replication::engine::CommittedReads::new(
+        broker.set_read_bounds(Arc::new(crate::shards::routing::CommittedReads::new(
             Arc::clone(&engine),
         )));
         Self {
@@ -2078,8 +2737,26 @@ impl Member {
     }
 
     pub(crate) async fn publish(&self, term: u64, payload: &'static [u8]) -> u64 {
-        let published = self.publish_within(term, payload, Duration::from_secs(10));
-        published.await.expect("published")
+        use crate::serving::direct_publish::publish_direct;
+        let orders = key("orders", 0);
+        let handle = self
+            .broker
+            .resolve_stream_handle("t1", "ns", "orders", 0)
+            .await
+            .expect("handle");
+        // The error is kept, so a failure says why the publish was refused.
+        publish_direct(
+            &self.broker,
+            None,
+            &self.engine,
+            target(handle, &orders, term),
+            &[bytes::Bytes::from_static(payload)],
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{} refused a publish: {err:?}", self.name))
+        .expect("an offset")
     }
 
     /// The offset, or `None` when no answer came within `timeout`.
@@ -2111,7 +2788,6 @@ impl Member {
 
     /// One past the last offset this member knows committed.
     fn bound(&self) -> u64 {
-        use felix_replication::engine::Engine;
         match self.engine.committed_bound(&key("orders", 0)) {
             felix_broker::ReadBound::Committed(bound) => bound,
             other => panic!("no bound: {other:?}"),
@@ -2239,6 +2915,16 @@ async fn a_request_off_the_leader_is_routed_to_it() {
             members[leader].name.to_string()
         )))
     );
+    // A client that connects to the leader itself (Kafka) is told it, even
+    // where this broker has no address to forward to (#3105).
+    assert_eq!(
+        EngineShards::elected_leader(&*follower.shards, &orders).as_deref(),
+        Some(members[leader].name)
+    );
+    assert_eq!(
+        EngineShards::elected_leader(&*members[leader].shards, &orders),
+        None
+    );
 
     let outside = Member::start(&net, "broker-d").await;
     assert_eq!(route(&outside.shards, &orders), None);
@@ -2249,6 +2935,10 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         "a Raft shard held elsewhere went to the hybrid"
     );
     assert!(outside.shards.engine_for(&orders).is_none());
+    assert_eq!(
+        EngineShards::elected_leader(&*outside.shards, &orders),
+        None
+    );
     assert_eq!(
         EngineShards::dispatch(&*outside.shards, &orders, &addr_of),
         Some(Dispatch::Forward {
@@ -2344,10 +3034,13 @@ async fn a_shard_placed_here_with_no_member_open_is_not_ready() {
     let broker = broker(root.path()).await;
     let shards = shards(&broker);
     let orders = key("orders", 0);
-    shards
-        .placed
-        .lock()
-        .insert(orders.clone(), "broker-a".to_string());
+    shards.placed.lock().insert(
+        orders.clone(),
+        Placed {
+            leader: "broker-a".to_string(),
+            voters: Default::default(),
+        },
+    );
 
     assert_eq!(
         route(&shards, &orders),
@@ -2367,10 +3060,13 @@ async fn an_mqtt_reader_of_a_leaderless_raft_member_waits() {
     let broker = broker(root.path()).await;
     let shards = shards(&broker);
     let orders = key("orders", 0);
-    shards
-        .placed
-        .lock()
-        .insert(orders.clone(), "broker-a".to_string());
+    shards.placed.lock().insert(
+        orders.clone(),
+        Placed {
+            leader: "broker-a".to_string(),
+            voters: Default::default(),
+        },
+    );
     let reads = crate::serving::mqtt::BrokerReads::new(Arc::clone(&broker), Some(ingress(&shards)));
 
     assert_eq!(
@@ -2454,8 +3150,6 @@ async fn readers_of_a_raft_shard_get_what_committed() {
 /// acknowledged offset, so its first record lands above them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_leader_is_replaced_and_no_acked_record_is_lost() {
-    use felix_replication::engine::Engine;
-
     let (net, mut members, leader) = trio().await;
     let orders = key("orders", 0);
     let term = members[leader].shards.leading(&orders).expect("term");
@@ -2573,6 +3267,12 @@ async fn a_deposed_leader_lets_its_subscribers_go() {
         ended.expect("ended in time").is_none(),
         "a record reached a deposed leader's subscriber"
     );
+    // Told the shard moved, so a client follows it; no resume offset, since
+    // the next leader may cut this log past what the reader was offered.
+    let moved = receiver
+        .moved()
+        .expect("the subscriber was told the shard moved");
+    assert_eq!(moved.resume_from, None);
     // The member still follows a leader, so a reader registering now is
     // served from the log.
     assert!(
@@ -2815,6 +3515,51 @@ async fn a_periodic_quorum_stream_is_answered_on_a_written_majority() {
     stop(&members).await;
 }
 
+/// **A member that applied a committed record serves it to a read even
+/// before its own copy is synced (#3115), leader or follower, at every
+/// level.** A majority already holds a committed record, so a page cut at
+/// this member's sync would answer an acknowledged publish with an empty
+/// page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_shows_a_committed_record_the_member_has_not_synced() {
+    let cases = [ConsistencyLevel::Quorum, ConsistencyLevel::Leader]
+        .into_iter()
+        .flat_map(|level| [(level, false), (level, true)]);
+    for (level, lagging_leader) in cases {
+        let (_net, members, leader) = trio_at(level).await;
+        let term = members[leader].shards.leading(&key("orders", 0));
+        let term = term.expect("term");
+        members[leader].publish(term, b"s0").await;
+
+        let lagging = if lagging_leader {
+            leader
+        } else {
+            (leader + 1) % members.len()
+        };
+        let log = members[lagging].shards.log_of(&key("orders", 0)).await;
+        let log = log.expect("open");
+        let held = log.hold_flushes().await;
+        let offset = members[leader].publish(term, b"s1").await;
+        until("the unsynced member applies the publish", || {
+            members[lagging].bound() > offset
+        })
+        .await;
+        let page = members[lagging]
+            .broker
+            .read_range("t1", "ns", "orders", 0, offset, None, 10, 1 << 20)
+            .await
+            .expect("read");
+        let first = page.records.first().map(|record| record.offset);
+        assert_eq!(
+            first,
+            Some(offset),
+            "an acknowledged record was not read ({level:?}, leader unsynced: {lagging_leader})"
+        );
+        drop(held);
+        stop(&members).await;
+    }
+}
+
 /// **A relaxed broker's shard commits before any follower fsyncs once the
 /// fleet finalized `raft_written_commit`.** Its Raft logs open with the
 /// broker's own mode, so a written majority is a commit.
@@ -2995,9 +3740,121 @@ fn a_member_counts_written_entries_only_on_a_relaxed_run_the_fleet_allows() {
     );
 }
 
+mod alone_in_cluster;
+mod delete_fence;
+mod diskless;
+mod fleet_wait;
 mod groups;
 mod purge;
+mod reform;
+mod restore;
 mod retarget;
 mod retention;
+mod routes_hold;
+mod seat_move;
 mod short_placement;
+mod stopped_copy;
 mod trim;
+
+/// A blank copy hears from the brokers in the group now: the placement,
+/// target, successor and pending set, and the voters the leader reported
+/// at this epoch. A broker removed from all of them is not admitted, and
+/// voters reported for another epoch count for nothing.
+#[test]
+fn a_blank_copy_admits_only_the_brokers_in_the_group_now() {
+    use crate::shards::watch::RaftVoters;
+    let names = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    let mut moved = assigned(key("orders", 0), INCARNATION);
+    moved.leader = "broker-d".to_string();
+    moved.replicas = vec!["broker-b".to_string()];
+    let voters = |epoch: u64| RaftVoters {
+        incarnation: INCARNATION,
+        epoch,
+        members: [("broker-a".to_string(), 1), ("broker-b".to_string(), 1)].into(),
+        starts: Default::default(),
+    };
+    moved.raft_voters = Some(voters(0));
+    let (blank, current) = admitted(&moved);
+    assert_eq!(current, names(&["broker-b", "broker-d"]));
+    // broker-a still leads the group while it moves broker-d in.
+    assert_eq!(blank, names(&["broker-a", "broker-b", "broker-d"]));
+    moved.raft_voters = Some(voters(1));
+    assert_eq!(admitted(&moved).0, current, "another epoch's voters");
+    moved.raft_voters = Some(RaftVoters {
+        incarnation: INCARNATION + 1,
+        ..voters(0)
+    });
+    assert_eq!(admitted(&moved).0, current, "another incarnation's voters");
+    moved.raft_voters = None;
+    assert!(!admitted(&moved).0.contains("broker-a"), "a removed broker");
+    // The epoch's placed record names every broker ever placed in it, and
+    // admits none of them.
+    moved.placed = serde_json::from_value(serde_json::json!({
+        "epoch": 0,
+        "brokers": ["broker-a", "broker-b", "broker-d", "broker-x"],
+    }))
+    .expect("placed record");
+    moved.raft_voters = Some(voters(0));
+    assert_eq!(
+        admitted(&moved).0,
+        names(&["broker-a", "broker-b", "broker-d"])
+    );
+    // A move's successor is placed before it is sent anything.
+    moved.successor = Some("broker-e".to_string());
+    assert!(admitted(&moved).0.contains("broker-e"));
+    assert!(admitted(&moved).1.contains("broker-e"));
+}
+
+/// **A leaderless member that placement moved off routes by placement.** A
+/// member removed from its group is not told, so it stays open here hearing
+/// no leader. Its requests go to the leader placement names, not to the
+/// stale hint, and not "not ready", which would keep a client that enters
+/// here retrying here. Placed here again, it routes as a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaderless_member_placement_moved_off_routes_by_placement() {
+    let (net, members, leader) = trio().await;
+    let orders = key("orders", 0);
+    let follower = (0..members.len())
+        .find(|&at| at != leader)
+        .expect("a follower");
+    let other = (0..members.len())
+        .find(|&at| at != leader && at != follower)
+        .expect("another follower");
+    let removed = &members[follower];
+
+    // Moved off while it still hears the leader: it serves readers from its
+    // log until the group lets it go.
+    let mut moved = replicated();
+    moved.leader = members[other].name.to_string();
+    moved.replicas = vec![
+        members[leader].name.to_string(),
+        members[other].name.to_string(),
+        "broker-d".to_string(),
+    ];
+    removed.shards.take(&mut assignments([moved.clone()])).await;
+    assert!(!EngineShards::placed_elsewhere(&*removed.shards, &orders));
+
+    isolate(&net, removed.name);
+    until("the removed member hears no leader", || {
+        removed.shards.runtime.hears_leader(&orders) == Some(false)
+    })
+    .await;
+    removed.shards.take(&mut assignments([moved.clone()])).await;
+    assert!(
+        removed.shards.runtime.status(&orders).is_some(),
+        "still open"
+    );
+    assert!(EngineShards::placed_elsewhere(&*removed.shards, &orders));
+    match EngineShards::dispatch(&*removed.shards, &orders, &addr_of) {
+        Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, members[other].name),
+        dispatched => panic!("not routed by placement: {dispatched:?}"),
+    }
+
+    removed.shards.take(&mut assignments([replicated()])).await;
+    assert!(!EngineShards::placed_elsewhere(&*removed.shards, &orders));
+    for member in &members {
+        member.shards.shutdown().await;
+    }
+}

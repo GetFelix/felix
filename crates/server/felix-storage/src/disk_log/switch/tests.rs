@@ -3,13 +3,11 @@
 //! started again from the beginning with the same result.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use tempfile::tempdir;
 
 use super::*;
-use crate::disk_log::{Member, Membership, ReplicaSet};
 use crate::log::{AppendRecord, FsyncMode, ProducerBatch};
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::{Codec, Types, all, blank, log_id, store};
@@ -19,21 +17,12 @@ const LABEL: &str = "t/ns/s/0";
 const SEAL: u64 = 5;
 const VOTE_FOR: &str = "b#7";
 
-fn hybrid(gate_open: &Arc<AtomicBool>) -> LogConfig {
-    let config = LogConfig {
+fn open_config() -> LogConfig {
+    LogConfig {
         fsync_mode: FsyncMode::OnCommit,
         preallocate_segments: false,
         ..LogConfig::default()
-    };
-    let open = Arc::clone(gate_open);
-    config
-        .generations
-        .open_when(move || open.load(Ordering::Acquire));
-    config
-}
-
-fn open_config() -> LogConfig {
-    hybrid(&Arc::new(AtomicBool::new(true)))
+    }
 }
 
 fn raft() -> LogConfig {
@@ -67,8 +56,8 @@ async fn lead(log: &DiskLog, generation: u64) {
 enum Below {
     /// Every record carries the generation that wrote it.
     Stamped,
-    /// The first records sit in a segment from before generations were
-    /// kept, so this copy has no generation where another has one.
+    /// The first records are of an unknown writer, so this copy has no
+    /// generation where another has one.
     Unstamped,
 }
 
@@ -76,41 +65,21 @@ enum Below {
 /// generation-start record of generation [`SEAL`] after them, and `tail`
 /// above it: records a leader wrote that were never acknowledged.
 async fn copy(dir: &Path, below: Below, payloads: &[&str], tail: &[&str]) -> Offset {
-    let gate = Arc::new(AtomicBool::new(below == Below::Stamped));
-    let log = DiskLog::open(dir, LABEL, hybrid(&gate)).expect("open");
+    let log = DiskLog::open(dir, LABEL, open_config()).expect("open");
     let (first, rest) = payloads.split_at(payloads.len() / 2);
-    if below == Below::Stamped {
-        lead(&log, 1).await;
-    }
-    log.append(&first.iter().map(|p| record(p)).collect::<Vec<_>>())
-        .await
-        .expect("append");
-    if below == Below::Unstamped {
-        gate.store(true, Ordering::Release);
-        log.roll_now().await.expect("roll");
-        lead(&log, 1).await;
-    }
-    log.append(&rest.iter().map(|p| record(p)).collect::<Vec<_>>())
-        .await
-        .expect("append");
-    log.accept_set(ReplicaSet {
-        current: Membership {
-            generation: 1,
-            members: ["a", "b", "c"]
-                .into_iter()
-                .map(|node| Member {
-                    node: node.to_string(),
-                    storage: None,
-                    learner: false,
-                    wiped: false,
-                })
-                .collect(),
-        },
-        leaving: None,
-        earlier: Vec::new(),
-    })
+    let first_writer = match below {
+        Below::Stamped => 1,
+        Below::Unstamped => crate::log::UNKNOWN_WRITER,
+    };
+    log.append_at_generation_for_tests(
+        &first.iter().map(|p| record(p)).collect::<Vec<_>>(),
+        first_writer,
+    )
     .await
-    .expect("set");
+    .expect("append");
+    log.append_at_generation_for_tests(&rest.iter().map(|p| record(p)).collect::<Vec<_>>(), 1)
+        .await
+        .expect("append");
     lead(&log, SEAL).await;
     let n = log.tail_offset().await.expect("tail");
     let base = SwitchBase {
@@ -122,16 +91,19 @@ async fn copy(dir: &Path, below: Below, payloads: &[&str], tail: &[&str]) -> Off
         cursors: empty_side(),
     };
     let seal = log
-        .append(&[base.record(7)])
+        .append_at_generation_for_tests(&[base.record(7)], SEAL)
         .await
         .expect("seal")
         .first_offset;
     if !tail.is_empty() {
-        log.append(&tail.iter().map(|p| record(p)).collect::<Vec<_>>())
-            .await
-            .expect("tail");
+        log.append_at_generation_for_tests(
+            &tail.iter().map(|p| record(p)).collect::<Vec<_>>(),
+            SEAL,
+        )
+        .await
+        .expect("tail");
     }
-    log.shutdown().await.expect("shutdown");
+    log.close().await.expect("close");
     seal
 }
 
@@ -144,7 +116,7 @@ async fn base_of(dir: &Path, offset: Offset) -> SwitchBase {
         })
         .await
         .expect("read");
-    log.shutdown().await.expect("shutdown");
+    log.close().await.expect("close");
     SwitchBase::from_record(&at[0]).expect("a seal record")
 }
 
@@ -243,7 +215,7 @@ async fn the_digest_leaves_out_the_generation_and_nothing_else() {
         change(&mut changed);
         log.append(&[changed]).await.expect("append");
         let digest = digest(&log, 0, 1).await.expect("digest");
-        log.shutdown().await.expect("shutdown");
+        log.close().await.expect("close");
         digest
     };
     let plain = digest_of(|_| {}).await;
@@ -273,7 +245,7 @@ async fn a_digest_refuses_a_range_the_log_does_not_hold() {
     let n = copy(root.path(), Below::Stamped, &["a", "b"], &[]).await;
     let log = DiskLog::open(root.path(), LABEL, open_config()).expect("open");
     assert!(digest(&log, 0, n + 5).await.is_err());
-    log.shutdown().await.expect("shutdown");
+    log.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -282,7 +254,8 @@ async fn a_voter_keeps_the_records_below_the_base_and_starts_after_it() {
     let dir = root.path().join("shard");
     let n = copy(&dir, Below::Unstamped, &["a", "b", "c", "d"], &["unacked"]).await;
     let base = base_of(&dir, n).await;
-    assert!(files(&dir).contains(&"replica-set".to_string()));
+    // A set the hybrid left; the start removes it unread.
+    std::fs::write(dir.join("replica-set"), b"not a set").expect("write");
 
     assert_eq!(start(&dir, &base).await, Ok(()));
     assert_eq!(
@@ -324,7 +297,7 @@ async fn a_voter_keeps_the_records_below_the_base_and_starts_after_it() {
         .expect("append after the base");
     assert_eq!(all(&raft).await.expect("read"), [blank(SEAL, n + 1)]);
     assert_eq!(payloads(&log, 0).await, ["a", "b", "c", "d"]);
-    log.shutdown().await.expect("shutdown");
+    log.close().await.expect("close");
 
     // A marked directory is a started member: starting it again changes
     // nothing, and the hybrid refuses it.
@@ -383,7 +356,7 @@ async fn a_crash_before_the_marker_starts_the_voter_again_with_the_same_result()
             log.accepted_vote(),
             (SEAL, Some(Arc::from(VOTE_FOR)), false)
         );
-        log.shutdown().await.expect("shutdown");
+        log.close().await.expect("close");
     }
 }
 
@@ -440,7 +413,7 @@ async fn a_copy_that_does_not_hold_the_base_is_not_a_voter_and_is_left_alone() {
     let starts_late = root.path().join("starts-late");
     {
         let log = DiskLog::open_at(&starts_late, LABEL, open_config(), 2).expect("open");
-        log.shutdown().await.expect("shutdown");
+        log.close().await.expect("close");
     }
     let before = files(&starts_late);
     assert_eq!(
@@ -487,7 +460,7 @@ async fn a_record_at_the_base_from_another_claim_is_not_the_seal() {
     let dir = root.path().join("shard");
     let log = DiskLog::open(&dir, LABEL, open_config()).expect("open");
     lead(&log, 1).await;
-    log.append(&[record("a"), record("b")])
+    log.append_at_generation_for_tests(&[record("a"), record("b")], 1)
         .await
         .expect("append");
     lead(&log, SEAL).await;
@@ -508,8 +481,11 @@ async fn a_record_at_the_base_from_another_claim_is_not_the_seal() {
         },
         ..base
     };
-    log.append(&[other.record(7)]).await.expect("seal");
-    log.shutdown().await.expect("shutdown");
+    log.append_at_generation_for_tests(&[other.record(7)], SEAL)
+        .await
+        .expect("seal");
+    log.close().await.expect("close");
+    drop(log);
     assert_eq!(
         start(&dir, &base).await,
         Err(NotAVoter::NotTheSeal {
@@ -528,8 +504,12 @@ async fn a_copy_whose_side_log_differs_from_the_seals_is_not_a_voter() {
     // A cursor the seal leader's log did not hold.
     let cursors = DiskLog::open(&side_dirs(&dir)[1].0, LABEL, open_config()).expect("open");
     lead(&cursors, 1).await;
-    cursors.append(&[record("cursor")]).await.expect("append");
+    cursors
+        .append_at_generation_for_tests(&[record("cursor")], 1)
+        .await
+        .expect("append");
     cursors.shutdown().await.expect("shutdown");
+    drop(cursors);
     let before = files(&dir);
     assert_eq!(
         start(&dir, &base).await,
@@ -551,8 +531,10 @@ async fn a_copy_that_accepted_a_later_generation_is_refused_before_anything_is_c
     {
         let log = DiskLog::open(&dir, LABEL, open_config()).expect("open");
         lead(&log, SEAL + 1).await;
-        log.append(&[record("later")]).await.expect("append");
-        log.shutdown().await.expect("shutdown");
+        log.append_at_generation_for_tests(&[record("later")], SEAL + 1)
+            .await
+            .expect("append");
+        log.close().await.expect("close");
     }
     let before = files(&dir);
 
@@ -567,7 +549,7 @@ async fn a_copy_that_accepted_a_later_generation_is_refused_before_anything_is_c
     assert_eq!(files(&dir), before);
     let log = DiskLog::open(&dir, LABEL, open_config()).expect("open");
     assert_eq!(payloads(&log, 0).await, ["a", "b", "c", "later"]);
-    log.shutdown().await.expect("shutdown");
+    log.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -601,5 +583,5 @@ async fn retention_deletes_nothing_between_the_check_and_the_cut() {
     let log = DiskLog::open(&dir, LABEL, raft()).expect("open as a Raft log");
     assert_eq!(log.base_offset(), 0);
     assert_eq!(payloads(&log, 0).await, ["a", "b", "c", "d"]);
-    log.shutdown().await.expect("shutdown");
+    log.close().await.expect("close");
 }

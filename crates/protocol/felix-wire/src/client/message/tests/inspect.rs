@@ -42,6 +42,7 @@ fn fencing_leader() -> ShardInspection {
             state: "fencing".to_string(),
             halted: None,
         }],
+        raft: None,
     }
 }
 
@@ -89,6 +90,7 @@ fn a_bare_inspection_carries_only_its_identity() {
         committed: None,
         accepted_generation: None,
         replicas: vec![],
+        raft: None,
     };
     let frame = Message::ShardInspectInfo {
         view: Box::new(view.clone()),
@@ -255,4 +257,46 @@ fn an_unfiltered_list_and_an_unowned_subscriber_stay_small() {
     ] {
         assert!(json.get(absent).is_none(), "{absent} in {json}");
     }
+}
+
+/// A Raft member's view rides beside the hybrid fields and round-trips.
+#[test]
+fn a_raft_members_view_round_trips() {
+    let mut view = fencing_leader();
+    view.raft = Some(crate::InspectedRaft {
+        role: "leader".to_string(),
+        term: 3,
+        leader: Some("broker-a".to_string()),
+        last_index: Some(12),
+        committed: Some(11),
+        voters: vec!["broker-a".to_string(), "broker-b".to_string()],
+        stopped: Some(crate::InspectedStop {
+            term: 3,
+            error: "a flush failed".to_string(),
+        }),
+    });
+    let frame = Message::ShardInspectInfo {
+        view: Box::new(view.clone()),
+        request_id: 2,
+    }
+    .encode()
+    .expect("encode");
+    let Message::ShardInspectInfo { view: back, .. } = Message::decode(frame).expect("decode")
+    else {
+        panic!("wrong message");
+    };
+    assert_eq!(*back, view);
+}
+
+/// A member's view from a broker that sends no voter list or stop decodes with neither,
+/// and an empty list is left out, so the two exchange the same JSON.
+#[test]
+fn a_raft_view_without_voters_is_the_older_shape() {
+    let older = serde_json::json!({
+        "role": "follower", "term": 2, "leader": "broker-a", "last_index": 4, "committed": 4
+    });
+    let raft: crate::InspectedRaft = serde_json::from_value(older.clone()).expect("decode");
+    assert!(raft.voters.is_empty());
+    assert!(raft.stopped.is_none());
+    assert_eq!(serde_json::to_value(&raft).expect("encode"), older);
 }

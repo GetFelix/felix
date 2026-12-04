@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use felix_broker::{Broker, GroupKey};
 use felix_replication::engine::Engine;
-use felix_replication::quorum::Unreadable;
+use felix_replication::engine::Unreadable;
 use felix_wire::{GroupRecord, StartPosition};
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
@@ -126,7 +126,7 @@ async fn poll_rechecking(
             .await;
     }
     let (reader, log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     let deadline = Instant::now() + wait;
     let mut first = true;
@@ -165,24 +165,26 @@ async fn poll_rechecking(
             Err(refused) => return Err(refused),
         };
         first = false;
-        let claimed = reader
-            .poll_below(
-                &key,
-                &log,
-                committed.unwrap_or(u64::MAX),
-                max_records,
-                Instant::now(),
-                consumer,
-                visibility,
-            )
-            .await
-            .map_err(storage);
+        let claimed = match &log {
+            Some(log) => reader
+                .poll_below(
+                    &key,
+                    log,
+                    committed.unwrap_or(u64::MAX),
+                    max_records,
+                    Instant::now(),
+                    consumer,
+                    visibility,
+                )
+                .await
+                .map_err(storage),
+            // Nothing to hand out: an in-memory stream keeps no records.
+            None => Ok(Vec::new()),
+        };
         drop(fenced);
         let claimed = claimed?;
         if !claimed.is_empty() {
-            // Claims the consumer never hears of lapse and are handed out
-            // again.
-            owned.confirm(publish_ctx).await?;
+            owned.answered(publish_ctx)?;
             return Ok(claimed.into_iter().map(record).collect());
         }
         let now = Instant::now();
@@ -266,7 +268,7 @@ pub(crate) async fn dead_letters(
         return on_raft.dead_letters().await;
     }
     let (reader, _log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     commit_ops::refuse_read_without_lease(publish_ctx)?;
     let listed = reader.dead_lettered(&key).await.map_err(storage)?;
@@ -309,7 +311,7 @@ pub(crate) async fn manage_dead_letter(
         };
     }
     let (reader, _log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     let _fenced = owned.enter(publish_ctx, &mut admitted)?;
     let taken = if redrive {
@@ -319,7 +321,7 @@ pub(crate) async fn manage_dead_letter(
     }
     .map_err(storage)?;
     if taken {
-        return owned.confirm(publish_ctx).await;
+        return owned.answered(publish_ctx);
     }
     Err(not_dead_lettered(offset, group))
 }
@@ -361,14 +363,14 @@ pub(crate) async fn seek(
         return on_raft.seek(publish_ctx, start, if_new).await;
     }
     let (reader, log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     let _fenced = owned.enter(publish_ctx, &mut admitted)?;
-    let earliest = log.readable_base();
-    let latest = read_end(broker, publish_ctx, &owned, &log).await?;
+    let earliest = log.as_ref().map_or(0, |log| log.readable_base());
+    let latest = read_end(broker, publish_ctx, &owned, log.as_ref()).await?;
     let offset = seek_offset(start, earliest, latest, shard)?;
     let seek = reader.seek(&key, offset, if_new).await.map_err(storage)?;
-    owned.confirm(publish_ctx).await?;
+    owned.answered(publish_ctx)?;
     Ok(seek)
 }
 
@@ -425,11 +427,11 @@ pub(crate) async fn describe(
         return on_raft.describe(publish_ctx).await;
     }
     let (reader, log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     commit_ops::refuse_read_without_lease(publish_ctx)?;
     let snapshot = reader.describe(&key).await.map_err(storage)?;
-    let tail = read_end(broker, publish_ctx, &owned, &log).await?;
+    let tail = read_end(broker, publish_ctx, &owned, log.as_ref()).await?;
     commit_ops::confirm_read_leader(publish_ctx, &owned.key).await?;
     Ok((snapshot, tail))
 }
@@ -462,11 +464,11 @@ pub(crate) async fn delete(
         return on_raft.delete().await;
     }
     let (reader, _log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     let _fenced = owned.enter(publish_ctx, &mut admitted)?;
     let existed = reader.delete(&key).await.map_err(storage)?;
-    owned.confirm(publish_ctx).await?;
+    owned.answered(publish_ctx)?;
     Ok(existed)
 }
 
@@ -476,13 +478,14 @@ async fn read_end(
     broker: &Broker,
     publish_ctx: &PublishContext,
     owned: &Owned,
-    log: &felix_broker::StreamLog,
+    log: Option<&felix_broker::StreamLog>,
 ) -> Result<u64, ClientError> {
     let committed = committed_bound(broker, publish_ctx, owned).await?;
-    let tail = log.tail_offset().await.map_err(storage)?;
-    Ok(tail
-        .min(committed.unwrap_or(u64::MAX))
-        .min(log.poisoned_read_end().unwrap_or(u64::MAX)))
+    let tail = tail_of(log).await?;
+    Ok(tail.min(committed.unwrap_or(u64::MAX)).min(
+        log.and_then(|log| log.poisoned_read_end())
+            .unwrap_or(u64::MAX),
+    ))
 }
 
 /// The quorum mark a group may read to, `None` when the shard has none.
@@ -558,16 +561,17 @@ pub(crate) async fn settle(
         return on_raft.settle(offset, action, group).await;
     }
     let (reader, log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     let _fenced = owned.enter(publish_ctx, &mut admitted)?;
     // A claim handed out before the shard moved here is still the consumer's
     // to settle.
-    let tail = log.tail_offset().await.map_err(storage)?;
-    reader
-        .inherit_below(&key, tail)
+    let tail = tail_of(log.as_ref()).await?;
+    let claimed = reader
+        .inherit_below(&key, tail, offset)
         .await
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
+    refuse_non_record(log.as_ref(), offset, claimed).await?;
     let settled = match action {
         Settle::Ack => reader.ack(&key, offset).await,
         Settle::Nack { delay, attempts } => {
@@ -588,13 +592,13 @@ pub(crate) async fn settle(
         },
     };
     let Err(err) = settled else {
-        return owned.confirm(publish_ctx).await;
+        return owned.answered(publish_ctx);
     };
     // Past the tracker's inherited tail, but inside the log now: written
     // after the tracker was built and not yet polled. Told apart from past
     // the tail, which cannot have been handed out by anyone.
     if let felix_broker::BrokerError::GroupOffsetNotHandedOut { .. } = err
-        && offset < log.tail_offset().await.map_err(storage)?
+        && offset < tail_of(log.as_ref()).await?
     {
         return Err(ClientError::new(
             felix_wire::ErrorCode::StaleClaim,
@@ -635,22 +639,23 @@ pub(crate) async fn extend(
         return on_raft.extend(offset, attempts, by).await;
     }
     let (reader, log, owned) =
-        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard)?;
+        reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
     // Claims are leader memory, so this writes nothing durable. It is still
     // fenced: an extension landing after the shard moved would be lost
     // without the consumer hearing of it.
     let _fenced = owned.enter(publish_ctx, &mut admitted)?;
-    let tail = log.tail_offset().await.map_err(storage)?;
-    reader
-        .inherit_below(&key, tail)
+    let tail = tail_of(log.as_ref()).await?;
+    let claimed = reader
+        .inherit_below(&key, tail, offset)
         .await
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
+    refuse_non_record(log.as_ref(), offset, claimed).await?;
     match reader
         .extend(&key, offset, attempts, by, Instant::now())
         .await
     {
-        Ok(()) => owned.confirm(publish_ctx).await,
+        Ok(()) => owned.answered(publish_ctx),
         // Handed out by a predecessor and not known here: not a claim this
         // broker can extend, and the record will be delivered again.
         Err(err @ felix_broker::BrokerError::GroupOffsetNotHandedOut { .. }) if offset < tail => {
@@ -668,9 +673,6 @@ pub(crate) async fn extend(
 struct Owned {
     key: ShardKey,
     generation: u64,
-    /// Whether the last [`Owned::enter`] skipped the lease, so the write must
-    /// be confirmed by a round.
-    by_round: std::sync::atomic::AtomicBool,
 }
 
 impl Owned {
@@ -689,86 +691,19 @@ impl Owned {
             self.generation,
         )
         .map_err(ClientError::from)?;
-        // Group state is acknowledged on this broker alone. Where the shard's
-        // sessions need no lease, [`Self::confirm`] stands in for it. Read
-        // after the pass check: a pass marks the sessions before it marks
-        // itself done.
-        let unsettled = publish_ctx
-            .ingress
-            .as_deref()
-            .is_some_and(|ingress| self.before_first_pass(publish_ctx, ingress));
-        let by_round = self.sessions_by_round(publish_ctx);
-        self.by_round
-            .store(by_round, std::sync::atomic::Ordering::Relaxed);
-        if let Some(ingress) = publish_ctx.ingress.as_deref()
-            && !by_round
-        {
-            if unsettled {
-                return Err(ClientError::unavailable(
-                    &Reason::NotReady,
-                    "group state is not served here until replication has started for the shard",
-                ));
-            }
+        // Group state is acknowledged on this broker alone, so it needs the
+        // lease.
+        if let Some(ingress) = publish_ctx.ingress.as_deref() {
             ingress.fence().require_lease().map_err(ClientError::from)?;
         }
         Ok(guard)
     }
 
-    /// Whether the lease cannot stand in for a round yet. In a fleet that
-    /// reads by round, placement replaces a leader on its followers' word
-    /// once it reported serving nothing on its lease, and that report may
-    /// come from this node's previous process. Until replication here has
-    /// decided how the shard serves, a group write on the lease could be
-    /// acknowledged after such a promotion. See "Failover on the followers'
-    /// word" in `docs/replication-design.md`.
-    fn before_first_pass(
-        &self,
-        publish_ctx: &PublishContext,
-        ingress: &crate::shards::routing::IngressRouter,
-    ) -> bool {
-        publish_ctx
-            .engine
-            .marks()
-            .is_some_and(|marks| marks.reads_by_round().is_some())
-            && ingress.replicated(&self.key)
-            && !ingress.fence().has_passed(&self.key, self.generation)
-    }
-
-    /// Whether a group write confirms leadership by a round rather than the
-    /// lease.
-    fn sessions_by_round(&self, publish_ctx: &PublishContext) -> bool {
-        publish_ctx.ingress.as_deref().is_some_and(|ingress| {
-            ingress
-                .fence()
-                .confirms_by_round(&self.key, self.generation)
-        }) && publish_ctx
-            .engine
-            .marks()
-            .is_some_and(|marks| marks.reads_by_round().is_some())
-    }
-
-    /// Confirm, once a group write is durable and before it is acknowledged,
-    /// that no newer coordinator had opened when it began: a round of fences
-    /// a majority answers at this generation, as a `Quorum` read takes. Only
-    /// where [`Self::enter`] skipped the lease. `NoStaleGroupCommit` in
-    /// `docs/formal/FelixShardSessions.tla`.
-    async fn confirm(&self, publish_ctx: &PublishContext) -> Result<(), ClientError> {
-        if !self.by_round.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(());
-        }
-        let Some(check) = publish_ctx
-            .engine
-            .marks()
-            .and_then(|marks| marks.reads_by_round())
-        else {
-            return match publish_ctx.ingress.as_deref() {
-                Some(ingress) => ingress.fence().require_lease().map_err(ClientError::from),
-                None => Ok(()),
-            };
-        };
-        check
-            .confirm(&self.key, self.generation)
-            .await
+    /// Refuse to acknowledge a group write that is done if the lease lapsed
+    /// after [`Self::enter`]: a successor may already serve the group
+    /// without it.
+    fn answered(&self, publish_ctx: &PublishContext) -> Result<(), ClientError> {
+        fence::answer_lease(publish_ctx.ingress.as_deref())
             .map_err(|err| ClientError::from_anyhow(&err.into()))
     }
 }
@@ -792,12 +727,8 @@ fn owned_here(
         .engine
         .refuse_on_raft(&key, "consumer groups")
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
-    match dispatch(publish_ctx.ingress.as_deref(), &key) {
-        Dispatch::Local { generation } => Ok(Owned {
-            key,
-            generation,
-            by_round: Default::default(),
-        }),
+    match dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key) {
+        Dispatch::Local { generation } => Ok(Owned { key, generation }),
         Dispatch::Forward { node_id, .. } => Err(ClientError::new(
             felix_wire::ErrorCode::NotLeader,
             format!("shard {shard} of {stream} is served by {node_id}"),
@@ -807,7 +738,11 @@ fn owned_here(
 }
 
 /// The pieces a group operation needs, or why it cannot run.
-fn reader_and_log<'a>(
+///
+/// No log for an in-memory stream: it has none, and opening one here would
+/// leave the stream served as durable by whoever found it (#3136). Its group
+/// operations run as they would over an empty log.
+async fn reader_and_log<'a>(
     broker: &'a Broker,
     publish_ctx: &PublishContext,
     tenant_id: &str,
@@ -817,7 +752,7 @@ fn reader_and_log<'a>(
 ) -> Result<
     (
         &'a std::sync::Arc<felix_broker::GroupReader>,
-        felix_broker::StreamLog,
+        Option<felix_broker::StreamLog>,
         Owned,
     ),
     ClientError,
@@ -826,12 +761,60 @@ fn reader_and_log<'a>(
     let reader = broker.group_reader().ok_or_else(|| {
         no_storage("this broker has no durable storage, so it serves no consumer groups")
     })?;
-    let log = broker
+    let logs = broker
         .durable_storage()
-        .ok_or_else(|| no_storage("this broker has no durable storage"))?
+        .ok_or_else(|| no_storage("this broker has no durable storage"))?;
+    if crate::shards::lifecycle::in_memory_stream(broker, &owned.key).await {
+        return Ok((reader, None, owned));
+    }
+    let log = logs
         .open_stream(tenant_id, namespace, stream, shard)
         .map_err(storage)?;
-    Ok((reader, log, owned))
+    Ok((reader, Some(log), owned))
+}
+
+/// Refuse a settle or extension aimed at an offset that holds a group entry
+/// or another log entry rather than a record. No group hands one out, so it is
+/// answered as an offset never handed out. Left to the tracker, it would pass
+/// its high-water check, which also covers the entries a poll skipped, or the
+/// predecessor tail a new leader inherits, and be answered done.
+///
+/// An offset the group holds a claim on (`claimed`) is a record, since only a
+/// poll claims and it claims only records, so the log is read only for an
+/// offset that is not one. That keeps the read off a settle's usual path.
+async fn refuse_non_record(
+    log: Option<&felix_broker::StreamLog>,
+    offset: u64,
+    claimed: bool,
+) -> Result<(), ClientError> {
+    let Some(log) = log.filter(|_| !claimed) else {
+        return Ok(());
+    };
+    match log.holds_no_client_record(offset).await {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            // `next` only picks the answer's class; the message below replaces its text.
+            let err = felix_broker::BrokerError::GroupOffsetNotHandedOut {
+                offset,
+                next: offset,
+            };
+            Err(ClientError::from_broker(
+                &err,
+                format!(
+                    "offset {offset} holds a log entry, not a record, so no group handed it out"
+                ),
+            ))
+        }
+        Err(err) => Err(ClientError::from_broker(&err, err.to_string())),
+    }
+}
+
+/// The log's tail, zero for a stream with no log.
+async fn tail_of(log: Option<&felix_broker::StreamLog>) -> Result<u64, ClientError> {
+    match log {
+        Some(log) => log.tail_offset().await.map_err(storage),
+        None => Ok(0),
+    }
 }
 
 fn group_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32, group: &str) -> GroupKey {

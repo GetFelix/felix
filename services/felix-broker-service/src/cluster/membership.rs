@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use felix_common::fleet::FleetGate;
-use felix_common::membership::{NODE_ROLE_INTERNAL, NODE_ROLE_LABEL, NodeLifecycle};
+use felix_common::membership::{
+    NODE_ROLE_INTERNAL, NODE_ROLE_LABEL, NODE_STORAGE_LABEL, NODE_STORAGE_NONE, NodeLifecycle,
+};
 use felix_replication::controlplane_link::ControlPlaneLink;
 use felix_storage::StorageId;
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,9 @@ const LEASE_RETRY_FRACTION: u32 = 5;
 /// on the capped backoff above, a stalled control plane still gets at least
 /// two attempts per lease.
 const LEASE_REQUEST_FRACTION: u32 = 4;
+
+/// The longest a heartbeat waits to learn which stream fences stopped here.
+const STOP_CHECK_WAIT: Duration = Duration::from_millis(500);
 
 /// Fraction of a delay that jitter may add.
 ///
@@ -153,11 +158,6 @@ pub struct Registered {
 #[derive(Debug, Serialize)]
 struct HeartbeatRequest {
     incarnation: u64,
-    /// Leaders of shards this broker follows that have stopped answering it.
-    /// Left out when there are none, so the request is what an older control
-    /// plane always read.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    suspects: BTreeSet<String>,
     /// Set while the lease waits on the routes, which then have to reach the
     /// answer's `assignment_seq`. Left out otherwise, as before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -171,6 +171,57 @@ struct HeartbeatRequest {
     /// out while no root is open, as `root` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_incarnation: Option<u64>,
+    /// This process's registration time, which offers `register_again`.
+    /// Left out when the control plane gave none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registered_at_millis: Option<u64>,
+    /// The `stream_fences` this broker holds no member of and opens none of
+    /// again. Left out while none, as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stopped_streams: Vec<StreamFence>,
+    /// As `stopped_streams`, for `cache_fences`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stopped_caches: Vec<CacheFence>,
+    /// In-memory shards the control plane released from this broker and
+    /// that are closed here. Left out while none, as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    released_shards: Vec<ReleasedShard>,
+}
+
+/// An in-memory stream shard released from this broker and closed here, at
+/// the release's generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedShard {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub stream: String,
+    pub shard: u32,
+    pub generation: u64,
+}
+
+/// A deleted stream incarnation, as the heartbeat names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFence {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub stream: String,
+    pub incarnation: u64,
+}
+
+/// A deleted cache incarnation, as the heartbeat names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheFence {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub cache: String,
+    pub incarnation: u64,
+}
+
+/// A deleted stream or cache incarnation whose delete waits on this broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fence {
+    Stream(StreamFence),
+    Cache(CacheFence),
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +251,17 @@ struct HeartbeatResponse {
     /// control plane that predates it.
     #[serde(default)]
     placement_incarnation: Option<u64>,
+    /// This process is above the node record's incarnation, as after a
+    /// control-plane restore: register again so the record is this process.
+    #[serde(default)]
+    register_again: bool,
+    /// Deleted stream incarnations whose delete waits on this broker's word
+    /// that its members stopped. Absent from a control plane that predates it.
+    #[serde(default)]
+    stream_fences: Vec<StreamFence>,
+    /// As `stream_fences`, for deleted caches.
+    #[serde(default)]
+    cache_fences: Vec<CacheFence>,
 }
 
 /// A registered identity, and what the control plane told us about it.
@@ -235,7 +297,22 @@ pub struct RootSequenceSlot {
     /// This process's last registration, as (incarnation,
     /// `registered_at_millis`), which the root's copy id reports carry.
     registration: Arc<parking_lot::Mutex<Option<ProcessRegistration>>>,
+    /// Which of the fences the control plane asks about this broker has
+    /// stopped. Unset on a broker that runs no Raft members, which answers
+    /// none.
+    stops: Arc<std::sync::OnceLock<StopCheck>>,
+    /// The in-memory shards released from this broker and closed here.
+    /// Unset on a broker that serves none.
+    released: Arc<std::sync::OnceLock<ReleasedRead>>,
 }
+
+/// Lists the in-memory shards released from this broker and closed here.
+pub type ReleasedRead = Arc<dyn Fn() -> Vec<ReleasedShard> + Send + Sync>;
+
+/// Answers which of the fences given hold here: no member of the
+/// incarnation open, and none opened again.
+pub type StopCheck =
+    Arc<dyn Fn(Vec<Fence>) -> futures::future::BoxFuture<'static, Vec<Fence>> + Send + Sync>;
 
 /// A registration's incarnation, and `registered_at_millis` if the control
 /// plane gave one.
@@ -290,6 +367,35 @@ impl RootSequenceSlot {
                 acked: AtomicU64::new(acked),
             })
             .is_ok()
+    }
+
+    /// Answer the control plane's stream fences with `check` from the next
+    /// heartbeat on. False if already set.
+    pub fn set_stop_check(&self, check: StopCheck) -> bool {
+        self.stops.set(check).is_ok()
+    }
+
+    /// Report the in-memory shards `read` lists from the next heartbeat on.
+    /// False if already set.
+    pub fn set_released(&self, read: ReleasedRead) -> bool {
+        self.released.set(read).is_ok()
+    }
+
+    pub(crate) fn released(&self) -> Vec<ReleasedShard> {
+        self.released.get().map(|read| read()).unwrap_or_default()
+    }
+
+    /// Which of `asked` have stopped here, by the check set; none without it.
+    pub(crate) async fn stopped(&self, asked: Vec<Fence>) -> Vec<Fence> {
+        // Bounded: the check waits on the Raft members' lock, and a beat held
+        // behind a long feed pass would let the lease lapse. The next beat
+        // asks again.
+        match (self.stops.get(), asked.is_empty()) {
+            (Some(check), false) => tokio::time::timeout(STOP_CHECK_WAIT, check(asked))
+                .await
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// The placement incarnation on disk, once a root is set.
@@ -408,6 +514,10 @@ pub async fn register(
                     .internal
                     .then_some((NODE_ROLE_LABEL, NODE_ROLE_INTERNAL))
                     .into_iter()
+                    .chain(
+                        (!config.durable_storage)
+                            .then_some((NODE_STORAGE_LABEL, NODE_STORAGE_NONE)),
+                    )
                     .collect(),
                 features: &config.features,
                 storage_id: storage_id.map(|id| id.to_hex()),
@@ -637,6 +747,10 @@ pub enum HeartbeatEnd {
     /// is spent: the broker has to register again, under a new incarnation,
     /// before placement will use it.
     MarkedDown,
+    /// The control plane holds an older registration than this process's,
+    /// as after a restore, and asked for a new one. The node is live and the
+    /// answer renewed the lease, so the broker registers again holding it.
+    RegisterAgain,
 }
 
 /// Report health until `shutdown` fires or the control plane says this node is
@@ -655,7 +769,6 @@ pub async fn run_heartbeat(
     consecutive_failures: Arc<AtomicU64>,
     lease: Arc<crate::cluster::lease::LeaseState>,
     fleet: Arc<FleetGate>,
-    suspects: Arc<felix_replication::suspicion::Suspects>,
 ) -> HeartbeatEnd {
     run_heartbeat_checked(
         link,
@@ -664,7 +777,6 @@ pub async fn run_heartbeat(
         consecutive_failures,
         lease,
         fleet,
-        suspects,
         None,
     )
     .await
@@ -680,15 +792,16 @@ async fn run_heartbeat_checked(
     consecutive_failures: Arc<AtomicU64>,
     lease: Arc<crate::cluster::lease::LeaseState>,
     fleet: Arc<FleetGate>,
-    suspects: Arc<felix_replication::suspicion::Suspects>,
     pulse: Option<Arc<RuntimePulse>>,
 ) -> HeartbeatEnd {
-    let mut suspected = suspects.subscribe();
     let mut interval = Duration::from_millis(registration.heartbeat_interval_ms.max(1));
     let mut last_success = std::time::Instant::now();
     // The lease is invalid until a beat is answered, so the first one goes at
     // once instead of refusing every publish for an interval.
     let mut first = true;
+    // What the last answer asked; checked again before each beat, so a stop
+    // is reported only once it holds.
+    let mut asked: Vec<Fence> = Vec::new();
 
     loop {
         let failures = consecutive_failures.load(Ordering::Acquire);
@@ -703,11 +816,7 @@ async fn run_heartbeat_checked(
         tokio::select! {
             _ = shutdown.cancelled() => return HeartbeatEnd::Shutdown,
             _ = tokio::time::sleep(if delay.is_zero() { delay } else { jittered(delay) }) => {}
-            // A new suspicion goes now rather than an interval later: the
-            // control plane promotes on it. Not while backing off.
-            Ok(()) = suspected.changed(), if failures == 0 => {}
         }
-        let suspects = suspected.borrow_and_update().clone();
         if let Some(silent) = pulse.as_ref().and_then(|pulse| pulse.hung()) {
             // Renewing here would keep the shards this broker leads on a
             // process that serves nothing. Letting the lease run out hands
@@ -720,6 +829,16 @@ async fn run_heartbeat_checked(
             continue;
         }
 
+        let (mut stopped_streams, mut stopped_caches) = (Vec::new(), Vec::new());
+        for fence in registration.root.stopped(asked.clone()).await {
+            match fence {
+                Fence::Stream(fence) => stopped_streams.push(fence),
+                Fence::Cache(fence) => stopped_caches.push(fence),
+            }
+        }
+        // Read before the beat is sent: a shard listed here is closed, and
+        // the control plane names its successor once this beat is accepted.
+        let released_shards = registration.root.released();
         // Before the request, not after the answer: see `LeaseState::renew_at`.
         let sent = lease.now();
         let sent_at = tokio::time::Instant::now();
@@ -731,7 +850,6 @@ async fn run_heartbeat_checked(
             &registration.token.bearer(),
             HeartbeatRequest {
                 incarnation: registration.incarnation,
-                suspects,
                 want_assignment_seq: lease.awaits_routes() || lease.wants_head(),
                 root: registration
                     .root
@@ -741,6 +859,10 @@ async fn run_heartbeat_checked(
                         sequence,
                     }),
                 placement_incarnation: registration.root.placement_acked(),
+                registered_at_millis: registration.registered_at_millis,
+                stopped_streams,
+                stopped_caches,
+                released_shards,
             },
             lease.usable() / LEASE_REQUEST_FRACTION,
         )
@@ -778,6 +900,12 @@ async fn run_heartbeat_checked(
                         "could not acknowledge the control plane's placement incarnation",
                     );
                 }
+                asked = response
+                    .stream_fences
+                    .into_iter()
+                    .map(Fence::Stream)
+                    .chain(response.cache_fences.into_iter().map(Fence::Cache))
+                    .collect();
                 // The control plane owns the cadence, so a change to it takes
                 // effect without touching broker configuration.
                 interval = Duration::from_millis(response.heartbeat_interval_ms.max(1));
@@ -802,6 +930,12 @@ async fn run_heartbeat_checked(
                 // asked for, and registering over it would undo it.
                 if response.lifecycle == NodeLifecycle::Down {
                     return HeartbeatEnd::MarkedDown;
+                }
+                // Only on a placeable answer, which renewed the lease above:
+                // registering touches no lease, so the broker serves on
+                // through it.
+                if response.register_again && placeable {
+                    return HeartbeatEnd::RegisterAgain;
                 }
             }
             Err(err) => {
@@ -892,8 +1026,6 @@ pub fn spawn(
     shutdown: CancellationToken,
     lease: Arc<crate::cluster::lease::LeaseState>,
     fleet: Arc<FleetGate>,
-    suspects: Arc<felix_replication::suspicion::Suspects>,
-    incarnation: Arc<AtomicU64>,
     registered: tokio::sync::watch::Sender<Option<u64>>,
     storage_id: Option<StorageId>,
     record_in: Option<std::path::PathBuf>,
@@ -908,8 +1040,6 @@ pub fn spawn(
         shutdown,
         lease,
         fleet,
-        suspects,
-        incarnation,
         registered,
         storage_id,
         record_in.clone(),
@@ -932,8 +1062,6 @@ pub(crate) fn spawn_with(
     shutdown: CancellationToken,
     lease: Arc<crate::cluster::lease::LeaseState>,
     fleet: Arc<FleetGate>,
-    suspects: Arc<felix_replication::suspicion::Suspects>,
-    incarnation: Arc<AtomicU64>,
     registered: tokio::sync::watch::Sender<Option<u64>>,
     storage_id: Option<StorageId>,
     record_in: Option<std::path::PathBuf>,
@@ -1052,7 +1180,6 @@ pub(crate) fn spawn_with(
                 }
                 consecutive_failures.store(0, Ordering::Release);
                 adopt_fleet(&fleet, &registration.fleet_features);
-                incarnation.store(registration.incarnation, Ordering::Release);
                 root.registered(registration.incarnation, registration.registered_at_millis);
                 registered.send_replace(Some(registration.incarnation));
                 let pace = Duration::from_millis(registration.heartbeat_interval_ms.max(1));
@@ -1065,7 +1192,6 @@ pub(crate) fn spawn_with(
                     Arc::clone(&consecutive_failures),
                     Arc::clone(&lease),
                     Arc::clone(&fleet),
-                    Arc::clone(&suspects),
                     pulse.clone(),
                 )
                 .await
@@ -1078,6 +1204,20 @@ pub(crate) fn spawn_with(
                         );
                         // The first beat is immediate, so without this a
                         // control plane answering down would be hit in a loop.
+                        tokio::select! {
+                            _ = shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(jittered(pace)) => {}
+                        }
+                    }
+                    HeartbeatEnd::RegisterAgain => {
+                        tracing::warn!(
+                            node_id = %config.node_id,
+                            "the control plane holds an older registration of this broker, as \
+                             after a restore; registering again",
+                        );
+                        // One interval, as the next beat would wait, so a
+                        // control plane that keeps asking costs one
+                        // registration per interval.
                         tokio::select! {
                             _ = shutdown.cancelled() => return,
                             _ = tokio::time::sleep(jittered(pace)) => {}
@@ -1408,13 +1548,12 @@ async fn record_registration(
 /// Why this broker must not serve in a fleet whose enabled features are
 /// `enabled`, or `None` when it may.
 ///
-/// A data directory under `root` that took a head trim, stored a record
-/// with headers, or started a v9 segment holds records an older broker cannot
-/// decode: an older leader promoted over it would fail to read them and stall
-/// that shard, and an older follower would be held at the first. So once a
-/// log here has done any of them (`felix_storage::run_state::head_trimmed`,
-/// `has_record_headers`, `has_record_generations`), the fleet must have
-/// finalized `head_trim`, `record_headers`, `record_generations`. A marker
+/// A data directory under `root` that took a head trim or stored a record
+/// with headers holds records an older broker cannot decode: an older leader
+/// promoted over it would fail to read them and stall that shard, and an
+/// older follower would be held at the first. So once a log here has done
+/// either (`felix_storage::run_state::head_trimmed`, `has_record_headers`),
+/// the fleet must have finalized `head_trim`, `record_headers`. A marker
 /// that cannot be read counts as present.
 pub(crate) async fn join_refusal(
     root: Option<&std::path::Path>,
@@ -1422,7 +1561,7 @@ pub(crate) async fn join_refusal(
 ) -> Option<String> {
     let root = root?;
     type Marker = fn(&std::path::Path) -> felix_storage::Result<bool>;
-    let markers: [(felix_common::fleet::FleetFeature, &str, Marker); 3] = [
+    let markers: [(felix_common::fleet::FleetFeature, &str, Marker); 2] = [
         (
             felix_common::fleet::HEAD_TRIM,
             "has taken a head trim",
@@ -1432,11 +1571,6 @@ pub(crate) async fn join_refusal(
             felix_common::fleet::RECORD_HEADERS,
             "has stored a record with headers",
             felix_storage::run_state::has_record_headers,
-        ),
-        (
-            felix_common::fleet::RECORD_GENERATIONS,
-            "holds storage format v9 data or a v2 ballot",
-            felix_storage::run_state::has_record_generations,
         ),
     ];
     let shown = root.display().to_string();

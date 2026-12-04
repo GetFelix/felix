@@ -152,3 +152,86 @@ fn a_new_write_generation_rearms_the_write_failure() {
     assert!(!rearms_write(Some(&write_once(1)), &write_once(1)));
     assert!(!rearms(Some(&write_once(1)), &write_once(2)));
 }
+
+#[test]
+fn the_file_names_a_write_target() {
+    for (value, target) in [
+        ("segments", IoTarget::Segments),
+        ("marks", IoTarget::Marks),
+        ("any", IoTarget::Any),
+        ("explode", IoTarget::Any),
+    ] {
+        let setting = FileSetting::parse(&format!("write=eio_once\nwrite_to={value}\n"));
+        assert_eq!(setting.write_to, target, "write_to={value}");
+    }
+    assert_eq!(FileSetting::parse("write=eio\n").write_to, IoTarget::Any);
+}
+
+/// A one-off failure aimed at segment appends is not used up by a mark
+/// write, and the reverse. Local atomics, so no other test's writes fail.
+#[test]
+fn a_targeted_one_off_failure_fails_only_its_own_kind_of_write() {
+    for (target, hit, missed) in [
+        (IoTarget::Segments, IoSite::Segment, IoSite::Mark),
+        (IoTarget::Marks, IoSite::Mark, IoSite::Segment),
+    ] {
+        let failure = AtomicU8::new(WriteFailure::IoOnce as u8);
+        let aimed = AtomicU8::new(target as u8);
+        for site in [missed, IoSite::Other] {
+            assert!(
+                take_write_failure(&failure, &aimed, site).is_none(),
+                "{target:?} failed a {site:?} write"
+            );
+        }
+        assert!(
+            take_write_failure(&failure, &aimed, hit).is_some(),
+            "{target:?} let a {hit:?} write through"
+        );
+        assert!(take_write_failure(&failure, &aimed, hit).is_none(), "once");
+    }
+    let failure = AtomicU8::new(WriteFailure::IoOnce as u8);
+    let any = AtomicU8::new(IoTarget::Any as u8);
+    assert!(take_write_failure(&failure, &any, IoSite::Mark).is_some());
+}
+
+#[test]
+fn the_file_names_a_flush_target() {
+    let setting = FileSetting::parse("fsync=fail_once\nfsync_to=segments\n");
+    assert_eq!(setting.fsync_to, IoTarget::Segments);
+    assert_eq!(setting.write_to, IoTarget::Any, "the write target is apart");
+    assert_eq!(FileSetting::parse("fsync=fail\n").fsync_to, IoTarget::Any);
+}
+
+/// A one-off flush failure aimed at segments is not used up by a mark flush
+/// or any other, and the reverse. A cluster test that means to fail a
+/// segment flush relies on this: a mark flush that took the fault would
+/// stop the member and reopen it from its synced marks, which is sound and
+/// would then acknowledge (see `docs/per-shard-raft.md`, "A member that
+/// stops on a storage error").
+#[test]
+fn a_targeted_one_off_flush_failure_fails_only_its_own_kind_of_flush() {
+    for (target, hit, missed) in [
+        (IoTarget::Segments, IoSite::Segment, IoSite::Mark),
+        (IoTarget::Marks, IoSite::Mark, IoSite::Segment),
+    ] {
+        let failure = AtomicU8::new(FsyncFailure::Once as u8);
+        let aimed = AtomicU8::new(target as u8);
+        for site in [missed, IoSite::Other] {
+            assert!(
+                take_fsync_failure(&failure, &aimed, site).is_none(),
+                "{target:?} failed a {site:?} flush"
+            );
+        }
+        assert!(
+            take_fsync_failure(&failure, &aimed, hit).is_some(),
+            "{target:?} let a {hit:?} flush through"
+        );
+        assert!(take_fsync_failure(&failure, &aimed, hit).is_none(), "once");
+    }
+    let failure = AtomicU8::new(FsyncFailure::Always as u8);
+    let any = AtomicU8::new(IoTarget::Any as u8);
+    for site in [IoSite::Segment, IoSite::Mark, IoSite::Other] {
+        assert!(take_fsync_failure(&failure, &any, site).is_some());
+        assert!(take_fsync_failure(&failure, &any, site).is_some(), "always");
+    }
+}

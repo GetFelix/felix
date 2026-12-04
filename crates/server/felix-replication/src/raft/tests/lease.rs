@@ -23,6 +23,7 @@ pub(super) fn vote_of(term: u64, broker: &str, committed: bool) -> VoteOf<ShardT
 fn to(broker: &str, body: Request) -> RaftRequest {
     RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: MemberId::new(broker, 1),
         beat: crate::raft::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -210,7 +211,8 @@ async fn an_append_of_a_higher_term_voids_the_lease_before_openraft_sees_it() {
         leader_commit: None,
     };
     let request = to(&led.leader.broker, Request::Append(append));
-    let answered = tokio::time::timeout(Duration::from_millis(50), runtime.handle(request)).await;
+    let answered =
+        tokio::time::timeout(Duration::from_millis(50), runtime.handle_unchecked(request)).await;
     assert!(answered.is_err(), "the parked member answered");
 
     assert_eq!(led.status().role, Role::Leader);
@@ -254,7 +256,9 @@ async fn a_snapshot_of_a_higher_term_voids_the_lease() {
         offset: 0,
         data: bytes::Bytes::new(),
     };
-    let answer = runtime.handle(to(&led.leader.broker, snapshot)).await;
+    let answer = runtime
+        .handle_unchecked(to(&led.leader.broker, snapshot))
+        .await;
     assert!(matches!(answer, Err(Refused::NoSnapshots(_))));
     assert_eq!(led.member().lease().void(), led.term + 2);
     assert_eq!(lost(&led.admit()), lease::VOID);
@@ -313,6 +317,65 @@ async fn the_lease_is_as_old_as_the_message_a_majority_answered() {
     led.cluster.stop().await;
 }
 
+/// **A shard commits over a link slower than its heartbeat** (#3101).
+/// With every append and heartbeat answered two heartbeats late, a write
+/// still commits, the leader keeps its term on heartbeats alone, and the
+/// lease is as old as the trip: the longer deadline waits for the answer
+/// and credits nothing for the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_slower_than_the_heartbeat_commits_and_ages_the_lease() {
+    use openraft::Instant as _;
+    use openraft::async_runtime::watch::WatchReceiver;
+    let mut led = Led::leased().await;
+    let slow = timers().heartbeat * 2;
+    assert!(slow < timers().peer_deadline());
+    *led.cluster.net.answer_after.lock() = Some(slow);
+    // Every answer from before is this old by then.
+    tokio::time::sleep(slow).await;
+
+    let member = led.member();
+    let aged = || {
+        let acked = member.raft().metrics().borrow_watched().last_quorum_acked;
+        let age = acked.expect("the leader was answered").elapsed();
+        assert!(
+            age >= slow,
+            "an answer {slow:?} late made the lease {age:?} old"
+        );
+        acked
+    };
+    for _ in 0..3 {
+        let began = tokio::time::Instant::now();
+        let wrote = tokio::time::timeout(SOON, led.cluster.write(0, b"slow")).await;
+        wrote.expect("a write over a link slower than the heartbeat never committed");
+        assert!(began.elapsed() >= slow, "the commit did not wait the trip");
+        aged();
+    }
+    // No write from here: only heartbeats cross the link.
+    let mut newest = aged();
+    let mut answers = 0;
+    let until = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < until {
+        let acked = aged();
+        if newest != acked {
+            newest = acked;
+            answers += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(answers > 2, "only {answers} heartbeats were answered");
+    assert_eq!(led.status().role, Role::Leader);
+    assert_eq!(
+        led.status().term,
+        led.term,
+        "the slow link cost an election"
+    );
+    assert!(
+        led.engine.admit_local_ack(&shard(0), led.term).is_ok(),
+        "the lease lapsed over a link {slow:?} slow"
+    );
+    led.cluster.stop().await;
+}
+
 /// **The answer to a pre-vote this member asked for gives nothing up**,
 /// whatever vote it names: a member that only asked has changed no vote.
 #[test]
@@ -333,10 +396,16 @@ async fn a_granted_vote_voids_the_lease_and_a_granted_pre_vote_does_not() {
     let member = runtime.group(&shard(0)).expect("group");
 
     assert!(granted(
-        runtime.handle(to("a", pre_vote_request(5, "b"))).await
+        runtime
+            .handle_unchecked(to("a", pre_vote_request(5, "b")))
+            .await
     ));
     assert_eq!(member.lease().void(), 0);
-    assert!(granted(runtime.handle(to("a", vote_request(5, "b"))).await));
+    assert!(granted(
+        runtime
+            .handle_unchecked(to("a", vote_request(5, "b")))
+            .await
+    ));
     assert_eq!(member.lease().void(), 4);
     cluster.stop().await;
 }
@@ -350,7 +419,7 @@ async fn a_refused_vote_request_costs_the_leader_nothing() {
     let from = led.followers().next().expect("a follower");
     for request in [vote_request, pre_vote_request] {
         let request = to(&led.leader.broker, request(led.term + 5, &from));
-        assert!(!granted(runtime.handle(request).await));
+        assert!(!granted(runtime.handle_unchecked(request).await));
     }
     assert_eq!(led.member().lease().void(), 0);
     assert_eq!(led.status().term, led.term);
@@ -487,6 +556,14 @@ async fn a_transfer_that_expires_leaves_the_old_term_void() {
 async fn a_leader_whose_transfer_expires_stands_outside_the_bound() {
     let mut led = Led::leased().await;
     assert!(timers().max_elections_at_once > 0);
+    // The load is cached and refreshed on a ticker report, so until one
+    // lands it still shows the place of the election that made this member
+    // leader. Past it, a place held below is one the leader took.
+    let runtime = led.cluster.runtime(&led.leader.broker);
+    soon("the first election's place was given back", || {
+        runtime.election_load().in_flight == 0
+    })
+    .await;
     led.cluster.net.lose_transfers.store(true, Relaxed);
     led.cluster.net.muted.lock().extend(led.followers());
     let target = MemberId::new(led.followers().next().expect("a follower"), 1);
@@ -496,7 +573,6 @@ async fn a_leader_whose_transfer_expires_stands_outside_the_bound() {
         member.leads() && member.elections_on()
     })
     .await;
-    let runtime = led.cluster.runtime(&led.leader.broker);
     assert_eq!(runtime.election_load().in_flight, 0, "it took a place");
     soon("it did not stand again", || {
         let status = led.status();
@@ -607,7 +683,9 @@ async fn a_restarted_member_holds_its_vote_after_a_leaders_term() {
     for broker in followers.clone() {
         let runtime = cluster.runtime(broker);
         for request in [vote_request, pre_vote_request] {
-            let dropped = runtime.handle(to(broker, request(term + 9, "x"))).await;
+            let dropped = runtime
+                .handle_unchecked(to(broker, request(term + 9, "x")))
+                .await;
             assert!(
                 matches!(dropped, Err(Refused::Unreachable(_))),
                 "{broker} took a vote request just after it started"
@@ -625,14 +703,14 @@ async fn a_restarted_member_holds_its_vote_after_a_leaders_term() {
     };
     soon("the old leader did not stand", stood).await;
     for request in [vote_request, pre_vote_request] {
-        let answer = runtime.handle(to(&leader.broker, request(term + 9, "x")));
+        let answer = runtime.handle_unchecked(to(&leader.broker, request(term + 9, "x")));
         assert!(dropped(&answer.await), "the old leader granted another");
     }
 
     tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
     for broker in BROKERS {
         let runtime = cluster.runtime(broker);
-        let answer = runtime.handle(to(broker, vote_request(term + 9, "x")));
+        let answer = runtime.handle_unchecked(to(broker, vote_request(term + 9, "x")));
         assert!(answer.await.is_ok(), "{broker} still takes no vote");
     }
     cluster.stop().await;
@@ -660,7 +738,7 @@ async fn a_restarted_leader_grants_no_other_candidate() {
     let runtime = cluster.runtime(&leader.broker);
     let member = runtime.group(&shard(0)).expect("group");
     for request in [vote_request, pre_vote_request] {
-        let asked = runtime.handle(to(&leader.broker, request(term + 9, other)));
+        let asked = runtime.handle_unchecked(to(&leader.broker, request(term + 9, other)));
         assert!(
             dropped(&asked.await),
             "the old leader took {other}'s request"
@@ -728,7 +806,7 @@ async fn a_restarted_sole_voter_stands_at_once() {
     };
     let taken = cluster
         .runtime("a")
-        .handle(to("a", Request::Append(heartbeat)))
+        .handle_unchecked(to("a", Request::Append(heartbeat)))
         .await;
     assert!(taken.is_ok());
     // The status is read from openraft's metrics, which trail the append.
@@ -741,7 +819,7 @@ async fn a_restarted_sole_voter_stands_at_once() {
     for request in [vote_request, pre_vote_request] {
         let answer = cluster
             .runtime("a")
-            .handle(to("a", request(term + 9, "y")))
+            .handle_unchecked(to("a", request(term + 9, "y")))
             .await;
         assert!(dropped(&answer), "a sole voter granted y inside its hold");
     }
@@ -793,7 +871,7 @@ async fn a_restarted_learner_beside_a_sole_voter_is_held() {
     restart(&mut cluster, "b").await;
     for request in [vote_request, pre_vote_request] {
         let b = cluster.runtime("b");
-        let asked = b.handle(to("b", request(term + 9, "x"))).await;
+        let asked = b.handle_unchecked(to("b", request(term + 9, "x"))).await;
         assert!(dropped(&asked), "the learner took a vote request");
     }
     quiet_through_hold(&cluster, "b", term).await;
@@ -824,12 +902,14 @@ async fn a_restarted_member_alone_in_a_set_not_committed_is_held() {
         leader_commit: None,
     };
     let runtime = led.cluster.runtime(&b);
-    let taken = runtime.handle(to(&b, Request::Append(change))).await;
+    let taken = runtime
+        .handle_unchecked(to(&b, Request::Append(change)))
+        .await;
     assert!(matches!(taken, Ok(RaftReply(Reply::Append(Ok(_))))));
 
     restart(&mut led.cluster, &b).await;
     let asked = runtime
-        .handle(to(&b, vote_request(led.term + 9, "x")))
+        .handle_unchecked(to(&b, vote_request(led.term + 9, "x")))
         .await;
     assert!(dropped(&asked), "{b} took a vote request");
     quiet_through_hold(&led.cluster, &b, led.term).await;
@@ -850,7 +930,7 @@ async fn a_held_member_grants_the_leader_its_stored_vote_names() {
     let old = &*leader.broker;
     for (broker, other) in [(followers[0], followers[1]), (followers[1], followers[0])] {
         let runtime = cluster.runtime(broker);
-        let ask = |request| runtime.handle(to(broker, request));
+        let ask = |request| runtime.handle_unchecked(to(broker, request));
         let asked = ask(stands(term + 1, other)).await;
         assert!(dropped(&asked), "{broker} took {other}'s request");
         let asked = ask(pre_vote_request(term + 1, old)).await;
@@ -879,15 +959,17 @@ async fn a_later_leaders_append_ends_what_the_stored_vote_lets_through() {
 
     let runtime = cluster.runtime(kept);
     let same = heartbeat(vote_of(term, old, true));
-    assert!(runtime.handle(to(kept, same)).await.is_ok());
+    assert!(runtime.handle_unchecked(to(kept, same)).await.is_ok());
     assert!(granted(
-        runtime.handle(to(kept, stands(term + 1, old))).await
+        runtime
+            .handle_unchecked(to(kept, stands(term + 1, old)))
+            .await
     ));
 
     let runtime = cluster.runtime(replaced);
     let later = heartbeat(vote_of(term + 5, kept, true));
-    assert!(runtime.handle(to(replaced, later)).await.is_ok());
-    let asked = runtime.handle(to(replaced, stands(term + 9, old)));
+    assert!(runtime.handle_unchecked(to(replaced, later)).await.is_ok());
+    let asked = runtime.handle_unchecked(to(replaced, stands(term + 9, old)));
     assert!(dropped(&asked.await), "the old leader was let through");
     cluster.stop().await;
 }
@@ -912,6 +994,48 @@ async fn a_group_restarted_whole_has_its_leader_back_within_one_vote_round() {
     );
     let status = cluster.runtime(&leader.broker).status(&shard(0));
     assert_eq!(status.expect("status").term, term + 1);
+    cluster.stop().await;
+}
+
+/// **Members held after a restart stand apart.** openraft's own deadline
+/// falls inside the hold, so each waits past it by its jitter; without
+/// that, every held member stands the moment its hold ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_members_stand_past_the_hold_by_their_jitter() {
+    let (mut cluster, _, _, followers) = stopped_whole(true).await;
+    // The old leader stays down, so nobody is let through early.
+    for broker in followers {
+        open_on(&mut cluster, broker).await;
+    }
+    let members = followers.map(|broker| cluster.runtime(broker).group(&shard(0)).expect("group"));
+    let jitters = members.each_ref().map(|member| member.hold_and_jitter().1);
+    // The jitters come from a hash, so the bound below only means
+    // something when at least one is nonzero.
+    if jitters.iter().all(|jitter| *jitter == 0) {
+        eprintln!("skipped: both members hashed to a zero jitter");
+        cluster.stop().await;
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + timers().election_max * 3;
+    let mut stood = [false; 2];
+    while stood != [true; 2] {
+        assert!(tokio::time::Instant::now() < deadline, "stood: {stood:?}");
+        for (i, broker) in followers.iter().enumerate() {
+            let status = cluster.runtime(broker).status(&shard(0)).expect("status");
+            // Read after the status, so a tick seen happened before `now`.
+            let now = members[i].now();
+            let (until, jitter) = members[i].hold_and_jitter();
+            if status.ticks > 0 {
+                assert!(
+                    now >= until + jitter,
+                    "{broker} stood at {now}, before its hold {until} plus jitter {jitter}"
+                );
+                stood[i] = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    cluster.elected(0).await;
     cluster.stop().await;
 }
 
@@ -963,7 +1087,7 @@ async fn a_held_member_handed_the_leadership_stands_and_is_ticked() {
     restart(&mut cluster, target).await;
     let runtime = cluster.runtime(target);
     let member = runtime.group(&shard(0)).expect("group");
-    let dropped_one = runtime.handle(to(target, vote_request(term + 9, "x")));
+    let dropped_one = runtime.handle_unchecked(to(target, vote_request(term + 9, "x")));
     assert!(dropped(&dropped_one.await), "{target} is not held");
     // openraft hands over only to a target that has taken an append
     // since it started.
@@ -980,7 +1104,7 @@ async fn a_held_member_handed_the_leadership_stands_and_is_ticked() {
         (status.role == Role::Leader && status.term == term + 1).then_some(())
     })
     .await;
-    let asked = runtime.handle(to(target, stands(term + 9, &leader.broker)));
+    let asked = runtime.handle_unchecked(to(target, stands(term + 9, &leader.broker)));
     assert!(dropped(&asked.await), "the old leader was let through");
     soon("the new leader was not ticked", || {
         runtime.status(&shard(0)).is_some_and(|now| now.ticks > 0)
@@ -1003,7 +1127,7 @@ async fn a_restarted_member_holds_its_vote_after_an_election_nobody_won() {
     assert!(granted(
         cluster
             .runtime("a")
-            .handle(to("a", vote_request(5, "b")))
+            .handle_unchecked(to("a", vote_request(5, "b")))
             .await
     ));
     let stood = cluster.runtime("b");
@@ -1017,7 +1141,7 @@ async fn a_restarted_member_holds_its_vote_after_an_election_nobody_won() {
     for broker in ["a", "b"] {
         let runtime = cluster.runtime(broker);
         for request in [vote_request, pre_vote_request] {
-            let dropped = runtime.handle(to(broker, request(9, "c"))).await;
+            let dropped = runtime.handle_unchecked(to(broker, request(9, "c"))).await;
             assert!(
                 matches!(dropped, Err(Refused::Unreachable(_))),
                 "{broker} took a vote request just after it started"
@@ -1027,19 +1151,19 @@ async fn a_restarted_member_holds_its_vote_after_an_election_nobody_won() {
     // a's stored vote names b and is not committed: b never led, so the
     // promise a may have made was to somebody else.
     let a = cluster.runtime("a");
-    let asked = a.handle(to("a", vote_request(6, "b"))).await;
+    let asked = a.handle_unchecked(to("a", vote_request(6, "b"))).await;
     assert!(dropped(&asked), "a vote nobody won let b through");
     assert!(granted(
         cluster
             .runtime("c")
-            .handle(to("c", vote_request(9, "a")))
+            .handle_unchecked(to("c", vote_request(9, "a")))
             .await
     ));
     tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
     assert!(granted(
         cluster
             .runtime("a")
-            .handle(to("a", vote_request(9, "c")))
+            .handle_unchecked(to("a", vote_request(9, "c")))
             .await
     ));
     cluster.net.cut.lock().clear();

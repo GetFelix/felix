@@ -16,9 +16,9 @@ use crate::cluster::credential::NodeCredential;
 use crate::config::BrokerConfig;
 use crate::serving::auth::BrokerAuth;
 use crate::shards::{lifecycle as shard_lifecycle, routing as shard_routing, watch as shard_watch};
+use felix_replication as replication;
 use felix_replication::controlplane_link::ControlPlaneLink;
-use felix_replication::peer::{self, PeerPool, PeerRequester, tls::PeerTls};
-use felix_replication::{self as replication, halted::HaltedReplicas, quorum::QuorumMarks};
+use felix_replication::peer::{self, PeerPool, tls::PeerTls};
 
 /// The router, ingress router, shard lifecycle and ownership of a cluster member.
 pub(super) type ShardState = (
@@ -112,11 +112,9 @@ pub(super) struct Peers {
     pub(super) pool: Option<Arc<PeerPool>>,
 }
 
-/// The broker-internal listener's task, and what lets the routing feed start
-/// a copy's confirmed read early. Both absent outside a cluster.
+/// The broker-internal listener's task. Absent outside a cluster.
 pub(super) struct PeerListener {
     pub(super) task: Option<JoinHandle<()>>,
-    pub(super) prefetch: Option<replication::confirmed::Prefetch>,
 }
 
 /// The Raft shards a broker started with `FELIX_SHARD_ENGINE=raft` runs.
@@ -144,7 +142,7 @@ pub(super) fn start_raft_shards(
     engine: &Arc<shard_routing::StreamEngine>,
     fleet: &Arc<felix_common::fleet::FleetGate>,
 ) -> Result<RaftShards> {
-    use replication::raft::{GroupRuntime, PeerTransport, RuntimeConfig};
+    use replication::raft::{GroupRuntime, PeerTransport};
 
     let (Some(membership), Some(pool), Some((router, _, _, _))) =
         (&config.membership, peers, cluster)
@@ -156,15 +154,12 @@ pub(super) fn start_raft_shards(
         Arc::clone(pool),
         Arc::new(move |broker: &str| router.node_addr(broker)),
     );
-    let mut timers = RuntimeConfig::default();
-    if let Some(lease) = settings.lease {
-        timers.lease = lease;
-    }
-    if let Some(elections) = settings.elections_at_once {
-        timers.max_elections_at_once = elections;
-    }
-    let runtime = GroupRuntime::start(membership.node_id.clone(), timers, Arc::new(transport))
-        .map_err(|err| anyhow::anyhow!("start the Raft group runtime: {err}"))?;
+    let runtime = GroupRuntime::start(
+        membership.node_id.clone(),
+        timers(settings),
+        Arc::new(transport),
+    )
+    .map_err(|err| anyhow::anyhow!("start the Raft group runtime: {err}"))?;
     let shards = crate::shards::raft::RaftShards::new(
         Arc::clone(broker),
         runtime.clone(),
@@ -179,6 +174,125 @@ pub(super) fn start_raft_shards(
     })
 }
 
+/// Start a standalone broker's Raft shards: a group of one for each durable
+/// stream and cache shard, under [`standalone::LOCAL_MEMBER`], fed by
+/// [`standalone::run`] off the broker's own registrations. There is no
+/// peer, no internal listener and no control-plane placement. Call it before
+/// any stream registers.
+///
+/// [`standalone::LOCAL_MEMBER`]: crate::shards::raft::standalone::LOCAL_MEMBER
+/// [`standalone::run`]: crate::shards::raft::standalone::run
+#[cfg(feature = "raft")]
+pub(super) fn start_standalone_raft_shards(
+    settings: crate::config::RaftSettings,
+    broker: &Arc<Broker>,
+    engine: &Arc<shard_routing::StreamEngine>,
+    fleet: &Arc<felix_common::fleet::FleetGate>,
+    storage_id: felix_storage::StorageId,
+    stop: &CancellationToken,
+    writers: &tokio_util::task::TaskTracker,
+) -> Result<RaftShards> {
+    use crate::shards::raft::standalone::{self, LOCAL_MEMBER, NoPeers};
+    use replication::raft::{GroupRuntime, RootOpened, open_root};
+
+    let root = broker
+        .durable_storage()
+        .context("a standalone broker runs Raft shards only on durable storage")?
+        .root()
+        .to_path_buf();
+    let runtime = GroupRuntime::start(LOCAL_MEMBER, timers(settings), Arc::new(NoPeers))
+        .map_err(|err| anyhow::anyhow!("start the Raft group runtime: {err}"))?;
+    let shards = crate::shards::raft::RaftShards::new(
+        Arc::clone(broker),
+        runtime,
+        LOCAL_MEMBER.to_string(),
+        Arc::clone(fleet),
+    );
+    engine.set_raft(Arc::clone(&shards));
+    // Readers see only what a group committed, as on a cluster member.
+    broker.set_read_bounds(Arc::new(crate::shards::routing::CommittedReads::new(
+        Arc::clone(engine),
+    )));
+    let (members, broker, stop) = (Arc::clone(&shards), Arc::clone(broker), stop.clone());
+    writers.spawn(async move {
+        // The gate guards against a restored root voting in a group whose
+        // other members remember its newer votes. A single voter has no
+        // other member and no copy that could be ahead of its root, so it
+        // vouches for the root itself: a copy at sequence 0 is never ahead.
+        let own_copy = || async move {
+            Some(felix_storage::raft_copy::ControlPlaneCopy {
+                storage_id,
+                sequence: 0,
+            })
+        };
+        let root = loop {
+            match open_root(&root, None, false, storage_id, own_copy, ROOT_RETRY, &stop).await {
+                Ok(RootOpened::Open(opened)) => break Arc::new(opened),
+                Ok(RootOpened::Stopped) => return,
+                Ok(other) => {
+                    tracing::error!(
+                        root = %root.display(),
+                        outcome = ?other,
+                        "the Raft restore gate refused this standalone broker's data root; no \
+                         Raft member opens",
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        root = %root.display(),
+                        error = %err,
+                        "could not run the Raft restore gate on the data root; retrying",
+                    );
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(ROOT_RETRY) => {}
+                    }
+                }
+            }
+        };
+        members.set_root(root);
+        standalone::run(members, broker, stop).await;
+    });
+    Ok(RaftShards {
+        engine_shards: Some(Arc::clone(&shards) as Arc<dyn shard_routing::EngineShards>),
+        handler: None,
+        members: Some(shards),
+    })
+}
+
+/// The runtime's timers, with what the environment changed.
+#[cfg(feature = "raft")]
+fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeConfig {
+    let mut timers = replication::raft::RuntimeConfig::default();
+    if let Some(lease) = settings.lease {
+        timers.lease = lease;
+    }
+    if let Some(elections) = settings.elections_at_once {
+        timers.max_elections_at_once = elections;
+    }
+    if let Some(longest) = settings.election_max {
+        timers.election_max = longest;
+    }
+    if let Some(threads) = settings.group_threads {
+        timers.group_threads = threads;
+        timers.cache_threads = threads;
+    }
+    if let Some(every) = settings.cache_snapshot_every {
+        timers.cache_snapshot_every = every;
+    }
+    if let Some(keep) = settings.cache_log_keep {
+        timers.cache_log_keep = keep;
+    }
+    if let Some(permits) = settings.placed_permits {
+        timers.placement.permits = permits;
+    }
+    if let Some(starts) = settings.placed_starts_per_second {
+        timers.placement.starts_per_second = u32::try_from(starts).unwrap_or(u32::MAX);
+    }
+    timers
+}
+
 /// How often a data root the restore gate holds is checked again.
 #[cfg(feature = "raft")]
 const ROOT_RETRY: Duration = Duration::from_secs(5);
@@ -191,6 +305,16 @@ pub(super) struct RaftRoot<L> {
     /// Cancelled once the start's restore check has answered. A rotation
     /// that check makes removes the mark log, so the gate waits for it.
     pub(super) restore_checked: CancellationToken,
+    /// Set by a start from the control-plane view without the unified fence
+    /// (never, now that it is always on), to the token cancelled once the broker has
+    /// registered. The gate then judges the root on the run witness without
+    /// waiting for the restore check, and the members that open vote but do
+    /// not lead until the broker has registered.
+    pub(super) votes_unchecked: Option<CancellationToken>,
+    /// A start from the control-plane view: members also wait for the
+    /// routing feed's first answer from the control plane
+    /// (`RaftShards::hold_for_routes`).
+    pub(super) from_view: bool,
     pub(super) link: Option<L>,
     pub(super) node_id: String,
     /// The storage id this run registers under.
@@ -210,8 +334,17 @@ pub(super) struct RaftRoot<L> {
 /// members open once it passes. A root behind a copy gets a new storage id
 /// and the broker stops. See `docs/per-shard-raft.md`, "The root
 /// sequence".
+///
+/// With [`RaftRoot::votes_unchecked`] the gate does not wait for the
+/// restore check: the run witness is the proof that the root is the one the
+/// last run left, so its members vote while the control plane is down. See
+/// `docs/per-shard-raft.md`, "Voting before the restore check".
 #[cfg(feature = "raft")]
-pub(super) fn open_raft_root<L: ControlPlaneLink>(shards: &RaftShards, on: RaftRoot<L>) {
+pub(super) fn open_raft_root<L: ControlPlaneLink>(
+    shards: &RaftShards,
+    on: RaftRoot<L>,
+    writers: &tokio_util::task::TaskTracker,
+) {
     use crate::cluster::membership::registered;
     use felix_storage::raft_copy::ControlPlaneCopy;
     use replication::raft::{RootOpened, RootReport, open_root};
@@ -219,10 +352,16 @@ pub(super) fn open_raft_root<L: ControlPlaneLink>(shards: &RaftShards, on: RaftR
     let Some(members) = shards.members.clone() else {
         return;
     };
-    tokio::spawn(async move {
-        tokio::select! {
-            () = on.stop.cancelled() => return,
-            () = on.restore_checked.cancelled() => {}
+    if on.from_view {
+        members.hold_for_routes();
+    }
+    writers.spawn(async move {
+        match &on.votes_unchecked {
+            Some(registered) => members.stand_after(registered.clone()),
+            None => tokio::select! {
+                () = on.stop.cancelled() => return,
+                () = on.restore_checked.cancelled() => {}
+            },
         }
         // No answer and no record are both no copy.
         let (link, credential, node_id) = (
@@ -230,7 +369,14 @@ pub(super) fn open_raft_root<L: ControlPlaneLink>(shards: &RaftShards, on: RaftR
             on.credential.as_ref(),
             on.node_id.as_str(),
         );
+        let (checked, unchecked) = (&on.restore_checked, on.votes_unchecked.is_some());
         let control_plane = move || async move {
+            // A start that votes before its restore check found the control
+            // plane down. Until the check hears from it, asking again would
+            // only hold the vote up by a request timeout.
+            if unchecked && !checked.is_cancelled() {
+                return None;
+            }
             let (storage_id, sequence) = registered(link?, node_id, credential?)
                 .await
                 .ok()??
@@ -242,8 +388,9 @@ pub(super) fn open_raft_root<L: ControlPlaneLink>(shards: &RaftShards, on: RaftR
         };
         let mut failed = false;
         let root = loop {
-            // The restore check has answered and rotated a restored root
-            // itself, so the gate is not told of one again.
+            // The restore check rotates a restored root itself, whether it
+            // answered before the gate or answers after, so the gate is not
+            // told of one.
             let opened = open_root(
                 &on.root,
                 on.witness.as_deref(),
@@ -348,13 +495,12 @@ pub(super) fn report_raft_floors<L: ControlPlaneLink>(
     node_id: String,
     credential: Option<NodeCredential>,
     stop: CancellationToken,
+    writers: &tokio_util::task::TaskTracker,
 ) {
     let (Some(members), Some(link)) = (shards.members.clone(), link) else {
         return;
     };
-    let credential = credential
-        .map(|credential| Arc::new(credential) as Arc<dyn replication::reporter::Credential>);
-    tokio::spawn(crate::shards::raft::floor::run(
+    writers.spawn(crate::shards::raft::floor::run(
         members, link, node_id, credential, stop,
     ));
 }
@@ -370,13 +516,12 @@ pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
     credential: Option<NodeCredential>,
     registration: crate::cluster::membership::RootSequenceSlot,
     stop: CancellationToken,
+    writers: &tokio_util::task::TaskTracker,
 ) {
     let (Some(members), Some(link)) = (shards.members.clone(), link) else {
         return;
     };
-    let credential = credential
-        .map(|credential| Arc::new(credential) as Arc<dyn replication::reporter::Credential>);
-    tokio::spawn(crate::shards::raft::copy_id::run(
+    writers.spawn(crate::shards::raft::copy_id::run(
         members,
         link,
         node_id,
@@ -384,6 +529,61 @@ pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
         registration,
         stop,
     ));
+}
+
+/// Answer the stream fences heartbeats carry with the Raft members this
+/// broker has stopped. Only a broker that runs Raft shards holds any.
+#[cfg(feature = "raft")]
+pub(super) fn answer_stream_fences(
+    shards: &RaftShards,
+    slot: &crate::cluster::membership::RootSequenceSlot,
+) {
+    let Some(members) = shards.members.clone() else {
+        return;
+    };
+    slot.set_stop_check(Arc::new(move |fences| {
+        let members = Arc::clone(&members);
+        Box::pin(async move { members.stopped(fences).await })
+    }));
+}
+
+/// Answer the control plane's re-form surveys about the Raft copies held
+/// here. Only a broker that runs Raft shards and is a cluster member holds
+/// any.
+#[cfg(feature = "raft")]
+pub(super) fn answer_reform_surveys<L: ControlPlaneLink>(
+    shards: &RaftShards,
+    link: Option<L>,
+    node_id: String,
+    credential: Option<NodeCredential>,
+    stop: CancellationToken,
+    writers: &tokio_util::task::TaskTracker,
+) {
+    let (Some(members), Some(link)) = (shards.members.clone(), link) else {
+        return;
+    };
+    writers.spawn(crate::shards::raft::reform_survey::run(
+        members, link, node_id, credential, stop,
+    ));
+}
+
+/// Let this broker's RF 1 Raft shards ask the control plane to record their
+/// re-formed epoch after a relaxed crash.
+#[cfg(feature = "raft")]
+pub(super) fn write_alone_reforms<L: ControlPlaneLink>(
+    shards: &RaftShards,
+    link: Option<L>,
+    node_id: String,
+    credential: Option<NodeCredential>,
+) {
+    let (Some(members), Some(link)) = (shards.members.clone(), link) else {
+        return;
+    };
+    members.set_alone_writer(Arc::new(crate::shards::raft::alone_cluster::LinkWriter {
+        link,
+        node_id,
+        credential,
+    }));
 }
 
 /// Put the engine check in front of `shards` and route by the result: a
@@ -427,14 +627,11 @@ pub(super) fn bind_peer_listener(
     cluster: &Option<ShardState>,
     engine: &Arc<shard_routing::StreamEngine>,
     broker: &Arc<Broker>,
-    quorum_marks: &Arc<QuorumMarks>,
     auth: &Arc<BrokerAuth>,
     peer_tls: &Option<Arc<PeerTls>>,
     known_capabilities: Option<peer::KnownCapabilities>,
     storage_id: felix_storage::StorageId,
     incarnation: tokio::sync::watch::Receiver<Option<u64>>,
-    unclean: Option<Arc<replication::unclean::UncleanStart>>,
-    controlplane: Option<(&reqwest::Client, &str, &Option<NodeCredential>)>,
     clients: Option<CancellationToken>,
     serving: Option<&CancellationToken>,
     raft: Option<Arc<dyn peer::RaftHandler>>,
@@ -443,26 +640,7 @@ pub(super) fn bind_peer_listener(
     Ok(
         match (&config.peer_transport, &config.membership, cluster) {
             (Some(peer_config), Some(membership_config), Some((router, _, _, _))) => {
-                let (handler, prefetch) = peer_handler(
-                    config,
-                    router,
-                    engine,
-                    broker,
-                    quorum_marks,
-                    auth,
-                    storage_id,
-                    unclean,
-                    controlplane.map(|(client, base_url, credential)| {
-                        Arc::new(crate::shards::ControlPlaneRoutes::new(
-                            replication::controlplane_link::HttpControlPlaneLink::new(
-                                client.clone(),
-                                base_url,
-                            ),
-                            credential.clone(),
-                        ))
-                            as Arc<dyn replication::confirmed::ConfirmedRoutes>
-                    }),
-                );
+                let handler = peer_handler(config, router, engine, broker, auth);
                 let handler = match clients {
                     Some(clients) => handler.serving_clients_after(clients),
                     None => handler,
@@ -507,127 +685,66 @@ pub(super) fn bind_peer_listener(
                 }
                 PeerListener {
                     task: Some(tokio::spawn(server.serve(peer_shutdown.clone()))),
-                    prefetch,
                 }
             }
-            _ => PeerListener {
-                task: None,
-                prefetch: None,
-            },
+            _ => PeerListener { task: None },
         },
     )
 }
 
-/// What answers every request a peer sends this broker, and the handle that
-/// starts a copy's confirmed read early. The listener and the simulator's
-/// in-memory network both serve this.
-#[allow(clippy::too_many_arguments)]
+/// What answers every request a peer sends this broker.
 pub(super) fn peer_handler(
     config: &BrokerConfig,
     router: &Arc<ShardRouter>,
     engine: &Arc<shard_routing::StreamEngine>,
     broker: &Arc<Broker>,
-    quorum_marks: &Arc<QuorumMarks>,
     auth: &Arc<BrokerAuth>,
-    storage_id: felix_storage::StorageId,
-    unclean: Option<Arc<replication::unclean::UncleanStart>>,
-    confirmed: Option<Arc<dyn replication::confirmed::ConfirmedRoutes>>,
-) -> (
-    peer_dispatch::BrokerPeerHandler<shard_routing::StreamEngine>,
-    Option<replication::confirmed::Prefetch>,
-) {
-    let replicas = replication::engine::replica_handler(
-        broker,
-        router,
-        quorum_marks,
-        storage_id,
-        unclean,
-        confirmed,
-        // A leader retries a copy that refused it on its driver tick.
-        Duration::from_millis(config.controlplane_sync_interval_ms),
-    );
-    engine
-        .set_replica(replicas)
-        .expect("the peer handler is built once per engine");
-    let prefetch = engine.confirmed_prefetch();
+) -> peer_dispatch::BrokerPeerHandler {
     let advertise_addr = config
         .membership
         .as_ref()
         .map(|membership| membership.advertise_addr.clone())
         .unwrap_or_default();
-    let handler = peer_dispatch::BrokerPeerHandler::new(
-        crate::serving::forward::ForwardingHandler::new(
-            Arc::clone(broker),
-            Arc::clone(engine),
-            Arc::clone(router),
-            advertise_addr,
-            Duration::from_millis(config.publish_quorum_timeout_ms.max(1)),
-            Arc::clone(auth),
-        ),
+    peer_dispatch::BrokerPeerHandler::new(crate::serving::forward::ForwardingHandler::new(
+        Arc::clone(broker),
         Arc::clone(engine),
-    );
-    (handler, prefetch)
+        Arc::clone(router),
+        advertise_addr,
+        Duration::from_millis(config.publish_quorum_timeout_ms.max(1)),
+        Arc::clone(auth),
+    ))
 }
 
-/// The shard watch, the routing feed, and shipping to followers.
+/// The shard watch and the routing feed.
 pub(super) struct ShardTasks {
     pub(super) watch: JoinHandle<()>,
     pub(super) feed: JoinHandle<()>,
-    /// Absent without a peer transport to ship over.
-    pub(super) replication: Option<replication::driver::Replication>,
 }
 
-/// What the shard tasks read and publish to. Generic over the peer transport
-/// so a simulator can run these tasks over an in-memory network; a broker
-/// passes its [`PeerPool`].
-pub(super) struct ShardTaskDeps<'a, R, L> {
+/// What the shard tasks read and publish to.
+pub(super) struct ShardTaskDeps<'a, L> {
     pub(super) config: &'a BrokerConfig,
     pub(super) cluster: &'a Option<ShardState>,
     pub(super) durable_storage: &'a Option<DurableStorage>,
-    /// The control plane, over HTTP in a broker and in-process in a simulator.
+    /// The control plane.
     pub(super) link: &'a Option<L>,
     pub(super) credential: &'a Option<NodeCredential>,
     pub(super) client_endpoints: &'a Arc<ClientEndpoints>,
-    pub(super) peers: &'a Option<Arc<R>>,
     pub(super) broker: &'a Arc<Broker>,
-    pub(super) engine: &'a Arc<shard_routing::StreamEngine>,
-    pub(super) quorum_marks: &'a Arc<QuorumMarks>,
-    pub(super) halted_replicas: &'a Arc<HaltedReplicas>,
-    pub(super) shard_status: &'a Arc<replication::status::ShardStatusBoard>,
     pub(super) fleet: &'a Arc<felix_common::fleet::FleetGate>,
-    pub(super) suspects: &'a Arc<replication::suspicion::Suspects>,
-    /// This process's node incarnation, which membership sets once it
-    /// registers. Reports carry it.
-    pub(super) incarnation: &'a Arc<std::sync::atomic::AtomicU64>,
-    /// This broker's storage id, with durable storage. Reports carry it.
-    pub(super) storage_id: Option<felix_storage::StorageId>,
-    /// Set after a start that rotated the storage id; see
-    /// `replication::unclean`.
-    pub(super) unclean: &'a Option<Arc<replication::unclean::UncleanStart>>,
-    /// Starts a copy's confirmed read when the routes first name it.
-    pub(super) prefetch: Option<replication::confirmed::Prefetch>,
     /// Node addresses from the control-plane view, routed by until the
     /// first node catalog read.
     pub(super) nodes: felix_common::random::HashMap<String, felix_router::NodeRef>,
-    /// After a start from the view, replica reports wait for the restore
-    /// check: they announce this directory's storage id as current.
-    pub(super) reports_held: Option<CancellationToken>,
-    /// After a start from the view: this broker stands for election only once
-    /// cancelled, since peers suspect it until it has registered.
-    pub(super) leads_after: Option<CancellationToken>,
-    /// Whoever runs the shards the hybrid does not.
+    /// Whoever runs the durable shards: the Raft engine.
     pub(super) engine_shards: Option<Arc<dyn shard_routing::EngineShards>>,
-    /// This broker runs its durable stream shards on Raft.
-    pub(super) raft: bool,
     pub(super) sync_shutdown: &'a CancellationToken,
 }
 
 /// Shard ownership: follow the control plane's assignments, and keep local
-/// state and the routing table in step with them. Also starts shipping to
-/// followers for the shards this broker leads.
-pub(super) fn spawn_shard_tasks<R, L>(deps: ShardTaskDeps<'_, R, L>) -> Option<ShardTasks>
+/// state and the routing table in step with them. The Raft engine takes the
+/// durable shards and `shards::memory` the in-memory ones.
+pub(super) fn spawn_shard_tasks<L>(deps: ShardTaskDeps<'_, L>) -> Option<ShardTasks>
 where
-    R: PeerRequester + Send + Sync + 'static,
     L: ControlPlaneLink + Clone,
 {
     let ShardTaskDeps {
@@ -637,97 +754,46 @@ where
         link,
         credential,
         client_endpoints,
-        peers,
         broker,
-        engine,
-        quorum_marks,
-        halted_replicas,
-        shard_status,
         fleet,
-        suspects,
-        incarnation,
-        storage_id,
-        unclean,
-        prefetch,
         nodes,
-        reports_held,
-        leads_after,
         engine_shards,
-        raft,
         sync_shutdown,
     } = deps;
     match (cluster, link, durable_storage) {
-        (Some((router, ingress, lifecycle, ownership)), Some(link), storage) => {
+        (Some((_, ingress, lifecycle, ownership)), Some(link), storage) => {
             let readers = shard_lifecycle::ShardReaders::new(Arc::clone(broker))
                 .with_endpoints(Arc::clone(client_endpoints));
-            // Ends readers on a lapsed lease, or, where they need none, once
-            // this broker learns it was deposed.
+            let memory = Arc::new(crate::shards::memory::MemoryShards::new(
+                ingress.local_node_id(),
+                Arc::clone(broker),
+                Arc::clone(ingress.fence()),
+                readers.clone(),
+            ));
+            ingress.set_memory(Arc::clone(&memory));
+            // Ends readers on a lapsed lease, or once this broker learns it
+            // was deposed.
             tokio::spawn(readers.clone().watch_leadership(
                 Arc::clone(ingress.fence()),
-                Arc::clone(quorum_marks),
                 Arc::clone(lifecycle),
+                Some(Arc::clone(&memory)),
                 sync_shutdown.clone(),
             ));
-            // A promoted shard waits for replication to fence its replicas,
-            // so only where replication runs: a peer transport to fence over,
-            // and durable logs to fence.
-            let gate: Arc<dyn replication::promotion::PromotionGate> = match (peers, storage) {
-                // A broker with the fence turned off is an older broker to its
-                // peers, and leads like one too.
-                (Some(pool), Some(storage)) if pool.offers_fence() => match lifecycle.try_lock() {
-                    Ok(mut guard) => {
-                        guard.fence_promotions();
-                        // A broker that checks sets fences the next
-                        // generation too, once `joint_fence` is finalized.
-                        if pool.offers_election() {
-                            guard.fence_next_generations(Arc::clone(fleet));
-                        }
-                        Arc::new(shard_lifecycle::promotion::LifecycleGate::new(
-                            Arc::clone(lifecycle),
-                            Arc::clone(ingress),
-                            Arc::new(storage.clone()),
-                            Arc::clone(broker),
-                            Arc::clone(fleet),
-                        ))
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            "shard lifecycle busy at startup; promotions open on the lease"
-                        );
-                        Arc::new(replication::promotion::NoGate)
-                    }
-                },
-                _ => Arc::new(replication::promotion::NoGate),
-            };
             let store: Arc<dyn shard_lifecycle::ShardStore> = match storage {
-                Some(storage) => {
-                    let store = shard_lifecycle::DurableShardStore::new(Arc::new(storage.clone()))
+                Some(storage) => Arc::new(
+                    shard_lifecycle::DurableShardStore::new(Arc::new(storage.clone()))
                         .with_readers(readers)
                         .with_generation_starts(shard_lifecycle::GenerationStarts {
                             broker: Arc::clone(broker),
                             fleet: Arc::clone(fleet),
-                        })
-                        .with_fence(Arc::clone(ingress.fence()));
-                    let store = match unclean {
-                        Some(unclean) => store.with_unclean_start(Arc::clone(unclean)),
-                        None => store,
-                    };
-                    // Ballots ride with the fence, as its peers are told
-                    // (`PeerCapabilities::BALLOTS`).
-                    Arc::new(match (&config.peer_transport, &config.membership) {
-                        (Some(peer), Some(membership)) if peer.fence => {
-                            store.with_ballots(membership.node_id.clone())
-                        }
-                        _ => store,
-                    })
-                }
+                        }),
+                ),
                 // Without durable storage there is no log to open, so taking a
                 // shard is bookkeeping only.
                 None => Arc::new(shard_lifecycle::EphemeralShardStore::with_readers(readers)),
             };
-            // The watch wakes the feed, and the feed wakes replication, so a
-            // fence or a cut-over runs through all three as soon as it is
-            // written rather than a tick apart at each hop.
+            // The watch wakes the feed, so a cut-over runs through both as
+            // soon as it is written rather than a tick apart.
             let assignments_changed = Arc::new(tokio::sync::Notify::new());
             if let Some(engine_shards) = &engine_shards {
                 engine_shards.wake_with(Arc::clone(&assignments_changed));
@@ -735,15 +801,6 @@ where
                     engine_shards.follow_lease(Arc::clone(lease));
                 }
             }
-            let routes_changed = Arc::new(tokio::sync::Notify::new());
-            // Leaderships the replicas elect, only where this broker checks
-            // sets: the routing feed lays them over the control plane's.
-            let elections = replication::engine::elections(
-                peers.as_ref().is_some_and(|pool| pool.offers_election()),
-                router,
-                Arc::clone(&assignments_changed),
-                quorum_marks,
-            );
             let watch = tokio::spawn(shard_watch::run(
                 link.clone(),
                 // The assignment feed is cluster metadata, so it is read with
@@ -753,7 +810,7 @@ where
                 Arc::clone(&assignments_changed),
                 Duration::from_millis(config.controlplane_sync_interval_ms),
                 ingress.fence().lease().cloned(),
-                raft,
+                true,
                 sync_shutdown.clone(),
             ));
             let feed = shard_routing::spawn_feed(
@@ -764,12 +821,11 @@ where
                     ingress: Arc::clone(ingress),
                     client_endpoints: Some(Arc::clone(client_endpoints)),
                     assignments_changed,
-                    routes_changed: Arc::clone(&routes_changed),
+                    routes_changed: Arc::new(tokio::sync::Notify::new()),
                     joint_fence: Some(Arc::clone(fleet)),
-                    prefetch,
-                    elections,
                     nodes,
                     engine_shards,
+                    memory: Some(memory),
                 },
                 Some(shard_routing::CatalogSource {
                     link: link.clone(),
@@ -778,65 +834,7 @@ where
                 Duration::from_millis(config.controlplane_sync_interval_ms),
                 sync_shutdown.clone(),
             );
-            // Shipping to followers, for the shards this broker leads, the
-            // suspicion heartbeat over the same pool and the election driver
-            // standing on it. Only when there is a peer transport: without
-            // one the replica set is a plan nobody can act on.
-            let replication = peers.as_ref().map(|pool| {
-                engine.wake_driver(Arc::clone(broker), Arc::clone(&routes_changed));
-                replication::engine::Hybrid::<shard_routing::IngressRouter>::start(
-                    replication::engine::StartDeps {
-                        requester: Arc::clone(pool),
-                        broker: Arc::clone(broker),
-                        router: Arc::clone(router),
-                        serving: Arc::clone(ingress),
-                        fence: Arc::clone(ingress.fence()),
-                        gate: Arc::clone(&gate),
-                        published: replication::driver::Published {
-                            marks: Arc::clone(quorum_marks),
-                            halted: Arc::clone(halted_replicas),
-                            status: Arc::clone(shard_status),
-                        },
-                        // Only a broker that is a cluster member reports: the
-                        // report is about shards the control plane assigned,
-                        // and a broker it has never registered leads none of
-                        // them. Reports from every shard in a pass share one
-                        // request; see `replication::reporter`.
-                        report: config.membership.as_ref().map(|membership| {
-                            replication::reporter::ReportTo {
-                                link: link.clone(),
-                                node_id: membership.node_id.clone(),
-                                token: credential.clone().map(|credential| {
-                                    Arc::new(credential)
-                                        as Arc<dyn replication::reporter::Credential>
-                                }),
-                                incarnation: Arc::clone(incarnation),
-                                storage_id,
-                                held: reports_held.clone(),
-                            }
-                        }),
-                        interval: Duration::from_millis(config.controlplane_sync_interval_ms),
-                        routes_changed,
-                        rebuild: replication::RebuildPolicy {
-                            max_concurrent: config.replication_rebuild_max_concurrent,
-                            bytes_per_sec: config.replication_rebuild_bytes_per_sec,
-                        },
-                        move_throttle: replication::MoveThrottle::new(
-                            config.shard_move_bytes_per_sec,
-                        ),
-                        suspects: Arc::clone(suspects),
-                        leads_after: leads_after.clone(),
-                        unclean: unclean.clone(),
-                        shutdown: sync_shutdown.clone(),
-                    },
-                )
-                .replication
-            });
-            Some(ShardTasks {
-                watch,
-                feed,
-                replication,
-            })
+            Some(ShardTasks { watch, feed })
         }
         _ => None,
     }

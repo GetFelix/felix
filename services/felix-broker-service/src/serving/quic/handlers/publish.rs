@@ -68,18 +68,18 @@ pub(crate) use admission::{ConnLimits, IdentityKey, IdentityLimits, PublishAdmis
 pub(crate) use commit_ack::CommitAcks;
 pub(crate) use control::{
     handle_acked_binary_publish_batch_control, handle_binary_publish_batch_control,
-    handle_publish_batch_message, handle_publish_message, sequence_reuse,
+    handle_publish_batch_message,
 };
 pub(crate) use ingress::{PublishTarget, admit_unqueued, decrement_depth, reset_local_depth_only};
 pub(crate) use order::AckOrder;
 pub(crate) use parked::ParkedPublishes;
 pub(crate) use route::{DeclaredWidth, resolve_publish_shard};
 #[cfg(test)]
+pub(crate) use route::{PublishRoute, resolve_route, shard_key_at};
+#[cfg(test)]
 pub(crate) use scheduler::{PublishScheduler, test_channel};
 pub(crate) use stream_cache::StreamHandleCache;
-pub(crate) use uni::{
-    handle_binary_publish_batch_uni, handle_publish_batch_message_uni, handle_publish_message_uni,
-};
+pub(crate) use uni::handle_binary_publish_batch_uni;
 #[cfg(test)]
 pub(crate) use worker::build_publish_context;
 pub(crate) use worker::build_tracked_publish_context;
@@ -97,7 +97,7 @@ use crate::serving::quic::preauth::PreAuthGate;
 use crate::shards::routing::IngressRouter;
 use ack::EnqueuePolicy;
 use admission::AdmissionPermit;
-use route::Authority;
+pub(crate) use route::Authority;
 #[cfg(not(test))]
 use scheduler::PublishScheduler;
 
@@ -140,10 +140,6 @@ pub(crate) struct PublishContext {
     /// What a write waits on before it is acknowledged and how far a read may
     /// see. Replicates nothing off a cluster.
     pub(crate) engine: Arc<crate::shards::routing::StreamEngine>,
-    /// What replication last knew of each shard led here. Nothing on the
-    /// publish path reads it; it rides here with the rest of the cluster view
-    /// for `shard_inspect`.
-    pub(crate) shard_status: Option<Arc<felix_replication::status::ShardStatusBoard>>,
     /// How long such a write waits for its majority before saying it cannot
     /// confirm one.
     pub(crate) quorum_timeout: Duration,
@@ -221,7 +217,7 @@ impl PublishContext {
     pub(crate) fn bind_identity(&mut self, auth: &crate::serving::auth::AuthContext) {
         self.identity = self
             .identity
-            .rebind(IdentityKey::new(&auth.tenant_id, &auth.subject));
+            .rebind(IdentityKey::new(auth.tenant_id(), &auth.subject));
     }
 
     /// Overflow policy for publishes that carry no ack (fire-and-forget).
@@ -259,6 +255,7 @@ impl PublishContext {
         Authority {
             ingress: self.ingress.as_deref(),
             lease: self.lease.as_deref(),
+            engine: Some(&self.engine),
         }
     }
 }
@@ -305,6 +302,32 @@ pub(crate) enum PublishReply {
 }
 
 impl PublishReply {
+    /// Whether [`Self::answer_within`] can bound this reply's wait. Arms
+    /// nothing, so a caller can decide for several replies before arming any.
+    pub(crate) fn can_answer_within(&self) -> bool {
+        match self {
+            PublishReply::Ack(_) => true,
+            #[cfg(test)]
+            PublishReply::Channel(_) => false,
+        }
+    }
+
+    /// Have the client answered with `timed_out(timeout)` if the publish
+    /// has not settled `timeout` from now, with no timer of its own. Does
+    /// nothing when [`Self::can_answer_within`] is false; the caller must
+    /// then bound the wait itself.
+    pub(crate) fn answer_within(
+        &self,
+        timeout: Duration,
+        timed_out: fn(Duration) -> anyhow::Error,
+    ) {
+        match self {
+            PublishReply::Ack(reply) => reply.answer_within(timeout, timed_out),
+            #[cfg(test)]
+            PublishReply::Channel(_) => {}
+        }
+    }
+
     pub(crate) fn send(self, result: PublishResult) {
         match self {
             PublishReply::Ack(reply) => reply.send(result),
@@ -338,20 +361,6 @@ impl From<String> for PublishAs {
             publisher: None,
         }
     }
-}
-
-/// Count a publish that arrived on the JSON encoding.
-///
-/// The data path is binary as of 0.5.0 and no Felix client emits a JSON publish
-/// unless it is talking to a broker that never advertised the binary frame. The
-/// arm cannot be removed on that reasoning alone, though: `ORIGINAL_V1_FLAGS` is
-/// frozen, so a client older than the flags is entitled to keep sending JSON
-/// forever. This counter is what turns "nothing should be sending these" into
-/// "nothing in this deployment is", which is the precondition for ever dropping
-/// it. `frame` separates the single publish from the batch, because a client
-/// still on the single form is a different (older) client.
-pub(crate) fn record_json_publish(frame: &'static str) {
-    metrics::counter!("felix_broker_json_publishes_total", "frame" => frame).increment(1);
 }
 
 #[cfg(test)]

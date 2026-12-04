@@ -12,95 +12,79 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use super::segments::{RetentionOutcome, remove_segment_files};
+use super::sweeper::{Job, Registration, Work};
 use super::{LogInner, now_micros};
 use crate::{Result, StorageError, metrics_names};
 
-/// Background task that enforces retention on a timer.
+/// Enforces retention on a timer.
 ///
-/// Holds only a weak reference to the log, so a dropped log stops the work
-/// instead of being kept alive by its own housekeeping.
+/// An entry on the runtime's sweeper rather than a task of its own: see
+/// `super::sweeper`. Holds only a weak reference to the log, so a dropped log
+/// stops the work instead of being kept alive by its own housekeeping.
 #[derive(Debug)]
 pub(super) struct RetentionTask {
-    shutdown: Arc<Notify>,
-    handle: tokio::task::JoinHandle<()>,
+    registration: Registration,
+}
+
+struct SweepJob<F>(F);
+
+impl<F, Fut> Job for SweepJob<F>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<RetentionOutcome>> + Send + 'static,
+{
+    fn start(&self) -> Option<Work> {
+        let sweep = (self.0)();
+        Some(Box::pin(async move {
+            match sweep.await {
+                Ok(outcome) if outcome.segments_deleted > 0 => {
+                    tracing::info!(
+                        segments = outcome.segments_deleted,
+                        bytes = outcome.bytes_reclaimed,
+                        base_offset = outcome.base_offset,
+                        "retention deleted segments"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    metrics::counter!(metrics_names::RETENTION_FAILURES_TOTAL).increment(1);
+                    tracing::error!(error = %err, "retention sweep failed");
+                }
+            }
+        }))
+    }
 }
 
 impl RetentionTask {
     /// Run `sweep` every `interval` until shutdown.
     ///
-    /// A failed sweep is logged and retried on the next tick rather than
-    /// killing the task: a transient I/O error must not silently turn retention
-    /// off for the rest of the process's life, because the symptom of that is a
-    /// full disk hours later.
+    /// The first sweep is one interval after this call, never at once: a
+    /// sweep racing `open` would let a freshly opened log delete records
+    /// before its caller has read anything. Callers wanting an immediate pass
+    /// have `enforce_retention_now`.
+    ///
+    /// A failed sweep is logged and retried on the next tick: a transient I/O
+    /// error must not silently turn retention off for the rest of the
+    /// process's life, because the symptom of that is a full disk hours later.
     pub(super) fn spawn<F, Fut>(interval: Duration, sweep: F) -> Result<Self>
     where
-        F: Fn() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<RetentionOutcome>> + Send,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<RetentionOutcome>> + Send + 'static,
     {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(StorageError::InvalidConfig(
+        let registration = Registration::register(interval, SweepJob(sweep)).ok_or(
+            StorageError::InvalidConfig(
                 "retention needs a Tokio runtime; open the log from async code or leave retention_bytes and retention_age unset",
-            ));
-        }
-        let shutdown = Arc::new(Notify::new());
-        let signal = Arc::clone(&shutdown);
-        let handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            // A stall must not queue up a burst of sweeps; one late sweep
-            // reclaims exactly what five would have.
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Consume the immediate first tick. A sweep racing `open` would
-            // mean a freshly opened log could delete records before its caller
-            // has read anything, which makes "what can I still read" depend on
-            // scheduling. Callers wanting an immediate pass have
-            // `enforce_retention_now`.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match sweep().await {
-                            Ok(outcome) if outcome.segments_deleted > 0 => {
-                                tracing::info!(
-                                    segments = outcome.segments_deleted,
-                                    bytes = outcome.bytes_reclaimed,
-                                    base_offset = outcome.base_offset,
-                                    "retention deleted segments"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                metrics::counter!(metrics_names::RETENTION_FAILURES_TOTAL)
-                                    .increment(1);
-                                tracing::error!(error = %err, "retention sweep failed");
-                            }
-                        }
-                    }
-                    // No final sweep on shutdown: retention is not a durability
-                    // obligation, and deleting data on the way out is the last
-                    // thing a stopping process should do.
-                    _ = signal.notified() => return,
-                }
-            }
-        });
-        Ok(Self { shutdown, handle })
+            ),
+        )?;
+        Ok(Self { registration })
     }
 
-    /// Stop the task and wait for it to observe the signal.
+    /// Stop the timer and wait out a sweep in flight. No final sweep:
+    /// retention is not a durability obligation, and deleting data on the way
+    /// out is the last thing a stopping process should do.
     pub(super) async fn shutdown(self) {
-        self.shutdown.notify_waiters();
-        // `notify_waiters` does not latch, so a task not yet parked on
-        // `notified()` would miss it; nudge until it lands.
-        loop {
-            if self.handle.is_finished() {
-                break;
-            }
-            self.shutdown.notify_waiters();
-            tokio::task::yield_now().await;
-        }
-        let _ = self.handle.await;
+        self.registration.stop().await;
     }
 }
 
@@ -205,23 +189,24 @@ impl LogInner {
         // next pass trims again. Oldest first, each unlink synced before
         // the next: otherwise a power loss can keep a newer unlink and undo
         // an older one, and recovery refuses the gap that leaves.
-        for descriptor in &removed {
-            remove_segment_files(&self.dir, descriptor.id)?;
-            // A removal that may come back after a crash, behind a newer
-            // one that did not, is a gap recovery refuses.
-            self.poison_on_sync_failure(
-                "a segment removal",
-                crate::io::sync_dir(&self.dir).map_err(StorageError::from),
-            )?;
-            outcome.segments_deleted += 1;
-            outcome.bytes_reclaimed += descriptor.size_bytes;
-            #[cfg(test)]
-            if let Some(offloader) = &self.offloader {
-                offloader
-                    .faults
-                    .stop(super::offload::test_hooks::Stop::Unlinked)?;
+        let unlinked = (|| -> Result<()> {
+            for descriptor in &removed {
+                remove_segment_files(&self.dir, descriptor.id)?;
+                // A removal that may come back after a crash, behind a newer
+                // one that did not, is a gap recovery refuses.
+                crate::io::sync_dir(&self.dir)?;
+                outcome.segments_deleted += 1;
+                outcome.bytes_reclaimed += descriptor.size_bytes;
+                #[cfg(test)]
+                if let Some(offloader) = &self.offloader {
+                    offloader
+                        .faults
+                        .stop(super::offload::test_hooks::Stop::Unlinked)?;
+                }
             }
-        }
+            Ok(())
+        })();
+        self.poison_on_failed_removal(unlinked)?;
         drop(manifest);
         if !removed.is_empty() {
             metrics::counter!(metrics_names::RETENTION_SEGMENTS_DELETED_TOTAL)
@@ -245,7 +230,7 @@ impl LogInner {
     pub(super) fn delete_below_floor(&self) -> Result<Vec<crate::log::SegmentDescriptor>> {
         // A Raft log's floor stays logical: its entries leave only through
         // openraft's purge, which knows the log starts there.
-        if self.config.raft_log || self.head_floor() == 0 || self.holds_seal() {
+        if self.config.raft_log || self.head_floor() == 0 {
             return Ok(Vec::new());
         }
         // Before the floor is read: a truncation, which can lower it, takes
@@ -273,29 +258,9 @@ impl LogInner {
     /// The commit offset only rises, so a floor read before the plan is a
     /// safe bound for the whole pass.
     pub(super) fn retention_floor(&self) -> Option<crate::log::Offset> {
-        // A copy that promised a seal keeps its log: the seal's digest runs
-        // from the start the copy answered with, and a voter that trimmed
-        // past it could not start from the base.
-        if self.holds_seal() {
-            return Some(0);
-        }
         self.hold_at_commit
             .load(Ordering::Acquire)
             .then(|| self.commit_offset.load(Ordering::Acquire))
-    }
-
-    /// Whether a seal promise holds: no later generation accepted since.
-    fn holds_seal(&self) -> bool {
-        #[cfg(feature = "raft")]
-        {
-            self.switch_seal.lock().is_some_and(|promise| {
-                self.accepted_generation.load(Ordering::Acquire) <= promise.generation
-            })
-        }
-        #[cfg(not(feature = "raft"))]
-        {
-            false
-        }
     }
 
     /// Cut `chosen` back to the segments, from the head, whose copy the
@@ -336,6 +301,8 @@ impl LogInner {
         self: Arc<Self>,
         before: crate::log::Offset,
     ) -> Result<Vec<crate::log::SegmentDescriptor>> {
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        let _held = self.head_trims.lock().await;
         let inner = Arc::clone(&self);
         felix_common::blocking::spawn(move || {
             let manifest = inner.manifest.lock();
@@ -371,18 +338,40 @@ impl LogInner {
                 .collect();
             self.remove_head(&mut segments, &chosen)?
         };
-        for descriptor in &removed {
-            #[cfg(test)]
-            super::segments::stop_point(&self.dir)?;
-            remove_segment_files(&self.dir, descriptor.id)?;
-            // A removal that may come back after a crash, behind a newer
-            // one that did not, is a gap recovery refuses.
-            self.poison_on_sync_failure(
-                "a segment removal",
-                crate::io::sync_dir(&self.dir).map_err(StorageError::from),
-            )?;
-        }
+        let unlinked = (|| -> Result<()> {
+            for descriptor in &removed {
+                #[cfg(test)]
+                super::segments::stop_point(&self.dir)?;
+                {
+                    // Not once the log is closed: the directory may already be
+                    // another log's. Only the unlink holds the lock, not its sync.
+                    let segments = self.segments.read();
+                    segments.check_open()?;
+                    remove_segment_files(&self.dir, descriptor.id)?;
+                }
+                // A removal that may come back after a crash, behind a newer
+                // one that did not, is a gap recovery refuses.
+                crate::io::sync_dir(&self.dir)?;
+            }
+            Ok(())
+        })();
+        self.poison_on_failed_removal(unlinked)?;
         Ok(removed)
+    }
+
+    /// Poison the log if unlinking segments already off the list failed,
+    /// unless it failed because the log closed. Their files are then on
+    /// disk but not on the list, so no later pass, truncation or reset
+    /// unlinks them, and one left beside a reset's new base is a gap
+    /// recovery refuses. Stopped, the log reopens from the files, where they
+    /// are only a longer head.
+    fn poison_on_failed_removal(&self, unlinked: Result<()>) -> Result<()> {
+        if let Err(err) = &unlinked
+            && !matches!(err, StorageError::Closed(_))
+        {
+            self.poison(format!("a segment removal failed ({err})"));
+        }
+        unlinked
     }
 
     /// Take `chosen` off the head of the list, then forget the producer

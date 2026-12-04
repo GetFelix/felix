@@ -6,27 +6,31 @@
 //! to open. It owns no timer per group: every group is built with openraft's
 //! own tick off, and the runtime's one ticker task runs each group's timer
 //! check every [`RuntimeConfig::tick`]. Messages between brokers go through a
-//! [`RaftTransport`], and [`GroupRuntime::handle`] takes the ones that
-//! arrive. [`PeerTransport`] carries them over the broker's peer connections,
-//! and a runtime given to `PeerServer::with_raft` answers them there.
+//! [`RaftTransport`]. [`PeerTransport`] carries them over the broker's peer
+//! connections, and a runtime given to `PeerServer::with_raft` answers the
+//! ones that arrive there. Each passes one admission check, which refuses a
+//! sender outside the group, before a member sees it (`runtime/admission.rs`).
 //!
 //! A publish goes in through [`RaftEngine::propose`] and waits for its
 //! commit on [`RaftEngine::await_commit`]. Readers are bounded by
 //! [`RaftEngine::read_bound`]. [`RaftEngine::publish`] does both for a broker
 //! stream and hands the committed batch to its subscribers.
 //!
-//! Nothing in the broker calls this yet. No shard runs on it, and the
-//! `raft` feature that compiles it is in no release. The design is in
-//! `docs/per-shard-raft.md`, "Group runtime".
+//! This is the default shard engine. The broker service builds the runtime
+//! in `node/cluster.rs`, and the `raft` feature is on by default there. The
+//! design is in `docs/per-shard-raft.md`, "Group runtime".
 //!
 //! openraft types stay inside this module and `felix_storage::raft_log`.
 
+mod base_pull;
+mod beats;
 mod cache;
 mod codec;
 mod commit;
 mod deliver;
 mod draws;
 mod engine;
+mod executor;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
@@ -44,6 +48,7 @@ mod read_rounds;
 mod reform;
 mod root;
 mod runtime;
+mod sleep;
 mod stream_snapshot;
 pub mod switch;
 #[cfg(any(test, feature = "testing"))]
@@ -53,29 +58,36 @@ mod tests;
 mod ticker;
 mod types;
 mod wire;
+// Test-only, like the peer partition: a release broker without the feature
+// has no way to be told to withhold a voter change.
+#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+mod withhold;
 mod written;
 
-pub use deliver::{IdempotentPublish, RaftReads};
+pub use deliver::{IdempotentPublish, RaftReads, RaftShard};
 #[cfg(any(test, feature = "testing"))]
 pub use draws::{TimerSeed, seed_timers};
-pub use engine::{CacheCondition, CacheOp, CacheReply, ProducerRequest, RaftEngine};
+pub use engine::{
+    CacheCondition, CacheOp, CacheReplay, CacheReplayed, CacheReply, CacheWatchPoint,
+    GroupWriteError, ProducerRequest, RaftEngine,
+};
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};
 pub use network::{Addressee, AgreeingPeers, RaftReply, RaftRequest, RaftTransport, Refused};
 pub use peer::{PeerAddresses, PeerTransport};
 pub use propose::{AckAt, AnswerAt, Batch, Record, Sequenced};
-pub use reform::reform_report;
+pub use reform::{GapSnapshot, reform_report};
 pub use root::{RootOpened, RootReport, open_root};
 pub use runtime::{
-    ElectionLoad, GroupRuntime, GroupStatus, InitializeError, InvalidTimers, NotBlank, OpenError,
-    OpenedMember, Role, RuntimeConfig,
+    ElectionLoad, FollowerProgress, GroupRuntime, GroupStatus, InitializeError, InvalidTimers,
+    NotBlank, OpenError, OpenedMember, Role, RuntimeConfig,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use testing::UncheckedRecord;
+pub(crate) use wire::order_key;
 
-/// The name `shard`'s marks go by at its data root. For tests.
-#[cfg(any(test, feature = "testing"))]
+/// The name `shard`'s marks go by at its data root.
 pub fn mark_name(shard: &crate::ShardKey) -> String {
     runtime::mark_name(shard)
 }

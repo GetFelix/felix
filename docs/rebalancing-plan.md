@@ -6,9 +6,17 @@ work landed in. Each phase was one pull request and useful on its own. All of
 it has landed; the status row now reads done, with the edges listed under
 [What is left](#what-is-left).
 
-## How a move works
+The plan was built on the replication protocol 0.7 used, and its staged move
+(stage, fence, drain, cut over) went with that protocol. In 0.8 a durable
+shard is a Raft group: placement moves its leader by naming another member,
+which the group's leader hands over to, and moves a copy by swapping one
+member through a Raft membership change ([control-plane.md](control-plane.md),
+"Raft shards"). The sections below describe the plan as it was carried out
+on 0.7.
 
-The control plane moves a shard in steps (`cluster/placement/moves.rs`):
+## How a move worked in 0.7
+
+The control plane moved a shard in steps:
 
 1. **Stage.** The destination is added to the shard's replicas and the leader
    starts shipping it the log.
@@ -19,13 +27,9 @@ The control plane moves a shard in steps (`cluster/placement/moves.rs`):
 4. **Cut over.** The control plane names the destination leader at a new
    generation.
 
-Moves start when a broker is drained (`POST /v1/nodes/{id}/drain`) or when a
-broker leads more than its share of shards.
-
-Every assignment write bumps the shard's generation, including the fence. So the
-old leader sees a fence as a new, draining generation of a shard it already
-holds, not as a release of the current one. Anything that has to happen when a
-broker stops serving a shard must handle both paths.
+Moves started when a broker was drained (`POST /v1/nodes/{id}/drain`) or when
+a broker led more than its share of shards. Every assignment write bumped the
+shard's generation, including the fence.
 
 ## What was wrong beyond the known gaps
 
@@ -81,8 +85,7 @@ work with its own status row.
 
 - **Conditional assignment writes** (merged, #660). A placement write lands only
   if the assignment is still at the generation it was planned from, in memory
-  and Raft. `FelixShardStalePlanner` and `FelixShardStalePromotion`
-  show the race without the check.
+  and Raft. The hybrid's TLA+ model showed the race without the check.
 - **Readers end when their shard moves** (merged, #664). A broker ends a shard's subscriptions
   and cache watches whenever it stops serving it, after what was already queued
   for them. Phase 3 builds on this: the last frame says where to resume, and
@@ -91,8 +94,8 @@ work with its own status row.
   claims its place in the log and stays counted until it is durable. The fence
   closes when the broker stops serving the shard, and a write reaching it after
   that is refused with the refusal its path already had. The drained report
-  waits for the fence to be closed and empty, so it is exact.
-  `FelixShardHandoffNoClaimFence` loses an acknowledged write without it.
+  waits for the fence to be closed and empty, so it is exact. The hybrid's
+  TLA+ model lost an acknowledged write without it.
 - **Group state and counters** (merged, #665). The drained report also waits until the
   group-cursor, dead-letter and counter logs are level on the destination.
 
@@ -125,9 +128,9 @@ Progress:
   copying. The feed publishes routes and the servable set in one swap. The
   destination records `felix_broker_shard_move_seconds` and
   `felix_broker_shard_switchover_seconds`.
-  `a_move_switches_over_in_well_under_a_second` measures fence to first
-  accepted publish with every broker on the 2 s default interval: about
-  90 ms on a local debug build, against 8 s before.
+  A test measured fence to first accepted publish with every broker on the
+  2 s default interval: about 90 ms on a local debug build, against 8 s
+  before. It went with the hybrid, and no Raft test measures the switch-over.
 
 ### Phase 2: no refused publishes
 
@@ -150,9 +153,9 @@ Progress:
 - **The destination does not count toward the quorum while it copies.** A
   leader that saw the destination added leaves it out of the quorum mark, and
   ships the copy in 50 ms slices so a pass never waits for the whole copy.
-  `FelixShardStagedMove` and `FelixShardStagedMoveSingle` pass;
-  `FelixShardStagedMoveVotes`, which counts it, finds a `Quorum` write held on
-  the stream's own majority and waiting for the copy.
+  The hybrid's TLA+ model passed with this rule and, when it counted the
+  destination, found a `Quorum` write held on the stream's own majority and
+  waiting for the copy.
 - A `Quorum` stream placed with one replica is acknowledged by its leader.
   Nothing ships for such a shard, so the quorum wait used to read the missing
   mark as a lost leadership and refuse every publish.
@@ -242,7 +245,8 @@ conformance runner checks the frame on the wire, offered and not.
   back (phase 5).
 - **A bandwidth limit**, `FELIX_SHARD_MOVE_BYTES_PER_SEC`, a token bucket per
   leader over its copies to move destinations, applied only to a destination
-  the quorum does not need and never to the remainder after the fence.
+  the quorum does not need and never to the remainder after the fence. Retired with the hybrid, as was the move timeout above: a Raft
+  move's destination is sent a snapshot, and no limit applies to it.
 - `max_shards` is compared against roles, not leaders, when choosing a
   destination.
 - **The limits hold across instances.** Each write was conditional on its
@@ -289,12 +293,10 @@ conformance runner checks the frame on the wire, offered and not.
 - **Conditional, and decided again.** Every operator write lands only at the
   generation and placement token it was decided from; on a conflict the
   request is decided again from a new read, so a cancel racing a cut-over finds nothing to cancel.
-  `FelixShardCancel` passes with writes acknowledged on admission;
-  `FelixShardCancelStalePlanner`, with the cancel written unconditionally,
-  serves the shard on two brokers.
-  A retake keeps the leader's log and so the producer sequences in it:
-  `FelixShardCancelResend` re-sends writes across the cancel and none is
-  stored twice.
+  The hybrid's TLA+ model passed with writes acknowledged on admission and,
+  with the cancel written unconditionally, served the shard on two brokers.
+  A retake keeps the leader's log and so the producer sequences in it, so a
+  write re-sent across the cancel is not stored twice.
 - **Pausing.** A switch in the store (`placement_settings`, a Raft command,
   memory) that every instance's placement reads each pass. Paused, placement
   starts no move or replacement of its own, drains included. Moves in flight
@@ -343,9 +345,10 @@ second copy, and carry on, and
 `a_producer_publishing_through_its_leaders_death_loses_and_repeats_nothing`
 kills the leader while a producer is mid-stream and finds every record once,
 in order. All three failed before, with `unknown_producer`. The
-TLA+ configurations `FelixShardIdempotentHandoff` and
-`FelixShardIdempotentFailover` pass `NoDuplicate`; their `Memory` companions,
-with the sequences in the leader's memory, violate it.
+TLA+ configurations for handoff and failover passed `NoDuplicate` on the
+hybrid, and their `Memory` companions, with the sequences in the leader's
+memory, violated it. `FelixRaftIdempotent.cfg` and `FelixRaftIdempotentMemory.cfg`
+check the same on Raft.
 
 Cost: opening a 244 MiB shard in 17 segments with 1000 producers takes the
 same time with the snapshot as an unmarked shard (about 20 ms on a local
@@ -393,7 +396,7 @@ Two more tests cover the ends of that bound. With sixteen `Quorum` shards
 stopping broker hands some shards off and still leads others when it gives
 up; those fail over once it exits, and every acknowledged record is read back
 from the new leaders exactly once, with no gap in any shard's offsets
-(`a_handoff_that_times_out_loses_no_acknowledged_record`). A lone broker
+(`a_raft_handoff_that_times_out_loses_no_quorum_record` on Raft). A lone broker
 stopped under per-message acks with `FELIX_ACK_ON_COMMIT=0` (acked once
 queued) has every acknowledged record on restart
 (`a_lone_broker_that_stops_keeps_what_it_acknowledged`). The claim is for
@@ -442,11 +445,12 @@ new owner leads only after the drained report, and that waits for the group
 cursors and dead letters to be on it, so a held ack applies on top of the
 copied state and is never applied on the old leader as well: the fence
 refused it there. A poll that is waiting for work when its shard leaves
-answers empty rather than with an error. `handoff::writes_of_every_kind_through_a_move_are_never_refused`
-runs cache puts and deletes, counter adds, publishes and a group's polls and
-acks through a move: nothing is refused, every acknowledged cache write reads
-back, the counter equals the acknowledged adds, and the group finishes every
-record once. Without the change it sees hundreds of refused cache writes and
+answers empty rather than with an error. A hybrid test, since deleted, ran
+cache puts and deletes, counter adds, publishes and a group's polls and acks
+through a move: nothing is refused, every acknowledged cache write reads back,
+the counter equals the acknowledged adds, and the group finishes every record
+once. On Raft, `a_raft_hand_over_keeps_every_kind_of_acknowledged_write` checks
+the same writes through a hand-over, without the no-refusal claim. Without the change it sees hundreds of refused cache writes and
 counter adds and a few refused group operations.
 
 The test also found writes refused before any fence. A drain made the
@@ -457,7 +461,7 @@ move was refused as `owner_unavailable`. The node listing now says
 brokers forward on that.
 
 The model needed nothing new: a held operation has not been admitted, which
-`FelixShard.tla` already allows for any write, and the logs that ride the
+the hybrid's model already allowed for any write, and the logs that ride the
 shard are modelled as writes to the one log.
 
 ### A group's in-flight state across a move away and back

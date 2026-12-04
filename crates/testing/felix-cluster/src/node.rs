@@ -6,7 +6,7 @@ mod spawn;
 
 pub(crate) use logs::FAILURE_LOG_LINES;
 pub(crate) use spawn::spawn_broker;
-pub use spawn::{broker_binary, joint_fence_broker_env};
+pub use spawn::{broker_binary, built_binary};
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,9 @@ pub struct BrokerNode {
     /// The ports picked for [`ClusterConfig::tcp_listeners`](crate::ClusterConfig::tcp_listeners),
     /// by env var name.
     tcp_ports: Vec<(String, u16)>,
+    /// Whether the ports were pinned by the caller rather than picked, so a
+    /// respawn after a lost port race keeps them.
+    fixed_ports: bool,
     /// `None` once the node has been stopped.
     process: Option<Child>,
 }
@@ -73,11 +76,28 @@ impl BrokerNode {
         storage_dir(&self.data_dir)
     }
 
+    /// The certificate the broker generated for its client listeners, QUIC
+    /// and Kafka alike, as PEM: what a client trusts to verify it. A new one
+    /// on every start.
+    pub fn client_certificate(&self) -> PathBuf {
+        self.data_dir.join(CLIENT_CERTIFICATE)
+    }
+
+    /// The (client, internal) addresses to respawn on: the same ones if the
+    /// caller pinned them, else `None` for fresh picks.
+    pub(crate) fn pinned_ports(&self) -> Option<(SocketAddr, SocketAddr)> {
+        self.fixed_ports
+            .then_some((self.client_addr, self.internal_addr))
+    }
+
     /// Take the child handle, leaving the node stopped. `None` if it already was.
     pub(crate) fn take_process(&mut self) -> Option<Child> {
         self.process.take()
     }
 }
+
+/// Where a broker exports its generated client certificate, in its data dir.
+pub(crate) const CLIENT_CERTIFICATE: &str = "broker-cert.pem";
 
 /// Where a broker's storage is rooted. A directory of its own, so the fault
 /// files, logs and certificates beside it are not part of what a simulated
@@ -94,6 +114,12 @@ pub(crate) fn power_loss_image(data_dir: impl AsRef<Path>) -> PathBuf {
 /// Where a broker's test-only clock skew lives. See `felix_common::clock::fault`.
 pub(crate) fn clock_fault_file(data_dir: impl AsRef<Path>) -> PathBuf {
     data_dir.as_ref().join("clock-fault")
+}
+
+/// Where a broker's test-only list of withheld voter changes lives. See
+/// felix-replication's `raft/withhold.rs`.
+pub(crate) fn withhold_file(data_dir: impl AsRef<Path>) -> PathBuf {
+    data_dir.as_ref().join("raft-withhold")
 }
 
 /// Where a broker's test-only disk faults live. See `felix_storage::fault`.

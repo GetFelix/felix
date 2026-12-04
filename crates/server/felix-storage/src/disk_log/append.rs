@@ -18,15 +18,35 @@ use crate::segment::reservation::Extension;
 use crate::segment::writer::Stamps;
 use crate::{CommitSequencer, CommitTurn, Result, StorageError, metrics_names};
 
+/// The most record bytes an append writes on its caller's thread when the
+/// append thread has nothing queued. Past this the write goes to the thread,
+/// so a runtime worker never blocks for long on a `write` into the page cache.
+const INLINE_APPEND_BYTES: usize = 128 * 1024;
+
+/// An append write slower than this means the kernel is throttling the log's
+/// writes, and the next ones would hold a runtime worker as long. A throttled
+/// write stalls for tens of milliseconds or more; an unthrottled one takes
+/// microseconds. Tests on a loaded machine see slow writes for other reasons,
+/// so there it is out of reach and the test that needs it says so directly.
+#[cfg(not(test))]
+const SLOW_APPEND_WRITE: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(test)]
+const SLOW_APPEND_WRITE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long appends stay on the append thread after a slow write.
+const INLINE_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl DiskLog {
     /// Roll if needed, then assign offsets and write the batch, if `condition`
     /// holds; `Err` with the log's tail, and nothing written, when it does
     /// not. With `order`, the batch's range is claimed there as soon as its
-    /// offsets are assigned. `writers` names the generations a v9 segment
-    /// stamps the records with.
+    /// offsets are assigned. `writers` names the generations the records are
+    /// stamped with.
     ///
-    /// The work runs on the log's append thread. A batch whose caller gives
-    /// up before the thread starts on it is skipped. Once started it is
+    /// The work runs on the log's append thread, or for a small batch on a
+    /// Raft log with nothing queued there, on the caller's thread within its
+    /// first poll. A batch whose caller gives up before the thread starts on
+    /// it is skipped. Once started it is
     /// written and kept whatever the caller does; a caller gone by then never
     /// hears its offsets, and its claim is released with the reply. So a
     /// caller with work to finish after the append must not be cancelled
@@ -38,44 +58,63 @@ impl DiskLog {
         order: Option<&Arc<CommitSequencer>>,
         writers: WrittenBy,
     ) -> Result<std::result::Result<Written, Offset>> {
-        Self::write_batch_keeping(inner, records, condition, order, writers)
+        Self::write_batch_keeping(inner, records, condition, order, writers, None)
             .await
             .map(|(written, _records)| written)
+            .map_err(|refused| refused.error)
     }
 
     /// [`Self::write_batch`], handing the records back once they are
-    /// written, or when `condition` does not hold.
+    /// written, when `condition` does not hold, and with an error whenever
+    /// the batch is still in hand.
     pub(super) async fn write_batch_keeping(
         inner: Arc<LogInner>,
         records: Vec<AppendRecord>,
         condition: WriteIf,
         order: Option<&Arc<CommitSequencer>>,
         writers: WrittenBy,
-    ) -> Result<(std::result::Result<Written, Offset>, Vec<AppendRecord>)> {
+        clock: Option<&Arc<WriteClock>>,
+    ) -> std::result::Result<(std::result::Result<Written, Offset>, Vec<AppendRecord>), Refused>
+    {
+        let mut records = records;
         if records.is_empty() {
-            return Err(StorageError::InvalidRange);
+            return Err(Refused::with(StorageError::InvalidRange, records));
         }
-        inner.check_healthy()?;
+        #[cfg(test)]
+        if inner.fail_next_append.swap(false, Ordering::AcqRel) {
+            return Err(Refused::with(
+                StorageError::Io(std::io::Error::other("an injected append failure")),
+                records,
+            ));
+        }
+        if let Err(error) = inner.check_healthy() {
+            return Err(Refused::with(error, records));
+        }
         // Digested here rather than where they are observed, which is under
         // the `segments` write lock every other append waits on.
         let digests: Vec<u64> = if records.iter().any(|r| r.mark != RecordMark::None) {
-            // Refused before the roll, which would otherwise move the log
-            // onto v9 ahead of the fleet gate, and refused past the gate too:
-            // replication cannot carry these kinds yet. A Raft log is v9
-            // throughout: its membership entries are these records, its
-            // producer batches are written as pieces, and a consumer group's
-            // writes are entries of its own.
+            // Refused on a stream log, whose replication cannot carry these
+            // kinds. A Raft log writes them: its membership entries are these records, its
+            // producer batches are written as pieces, a conditional batch's
+            // records are conditional pieces, and a consumer group's writes
+            // are entries of its own.
             let raft_log = inner.config.raft_log;
             if records.iter().any(|r| {
                 r.mark.needs_generation()
                     && !(raft_log
                         && matches!(
                             r.mark,
-                            RecordMark::Membership | RecordMark::Piece(_) | RecordMark::Group
+                            RecordMark::Membership
+                                | RecordMark::Piece(_)
+                                | RecordMark::CondPiece(_)
+                                | RecordMark::Group
                         ))
             }) {
-                return Err(StorageError::Unsupported(
-                    "membership, counter, batch piece and group records are not written yet",
+                return Err(Refused::with(
+                    StorageError::Unsupported(
+                        "membership, counter, batch piece, conditional piece and group records are not written yet",
+                    ),
+                    records,
                 ));
             }
             records
@@ -86,50 +125,23 @@ impl DiskLog {
             Vec::new()
         };
 
-        let appender = Arc::clone(&inner);
-        let order = order.cloned();
-        let appended = inner
-            .appender
-            .run_then(
-                // `gone` turns true once this future is dropped: a batch the
-                // thread has not started on is then skipped.
-                move |gone| {
-                    let kept = appender.append_now(
-                        &records,
-                        &digests,
-                        condition,
-                        order.as_ref(),
-                        &writers,
-                        gone,
-                    );
-                    let (reply, index) = match kept {
-                        Ok(Ok(kept)) => (
-                            Ok(Ok((kept.written, kept.prepare_roll, kept.extension))),
-                            (!kept.index.is_empty())
-                                .then(|| (kept.index, kept.segment, Arc::clone(&appender))),
-                        ),
-                        Ok(Err(tail)) => (Ok(Err(tail)), None),
-                        Err(err) => (Err(err), None),
-                    };
-                    (Ok((reply, records, appender)), index)
-                },
-                // After the reply: a lone caller does not wait for the index
-                // write.
-                |index| {
-                    if let Some((index, segment, inner)) = index {
-                        let _appends = inner.append_lock.lock();
-                        index.write(segment);
-                    }
-                },
-            )
-            .await
-            .map_err(StorageError::Io)?;
-        // Back here rather than dropped on the append thread, so neither the
-        // batch's memory nor the log's reference count changes hands per
-        // append.
-        let (appended, records, appender) = appended;
-        drop(appender);
-        let appended = appended?;
+        let appended = match Self::append_inline(
+            &inner, &records, &digests, condition, order, &writers, clock,
+        ) {
+            Some(appended) => appended,
+            None => {
+                let (appended, kept) = Self::append_on_thread(
+                    &inner, records, digests, condition, order, writers, clock,
+                )
+                .await?;
+                records = kept;
+                appended
+            }
+        };
+        let appended = match appended {
+            Ok(appended) => appended,
+            Err(error) => return Err(Refused::with(error, records)),
+        };
         let (written, prepare_roll, extension) = match appended {
             Ok(appended) => appended,
             Err(tail) => return Ok((Err(tail), records)),
@@ -195,33 +207,183 @@ impl DiskLog {
     }
 }
 
+impl DiskLog {
+    /// The append on the calling thread, when the log's append thread has
+    /// nothing queued or running and the batch is small: the hand-off and
+    /// the reply would cost more than the write. `None` when it cannot run
+    /// here without waiting, having changed nothing; the append thread then
+    /// takes it.
+    ///
+    /// It holds the append thread's turn throughout, so it cannot pass a
+    /// job, and a job submitted meanwhile waits for it. It runs to the end
+    /// within one poll, so its caller cannot give up partway: like a job
+    /// the thread had started, it is written and kept.
+    fn append_inline(
+        inner: &Arc<LogInner>,
+        records: &[AppendRecord],
+        digests: &[u64],
+        condition: WriteIf,
+        order: Option<&Arc<CommitSequencer>>,
+        writers: &WrittenBy,
+        clock: Option<&Arc<WriteClock>>,
+    ) -> Option<Result<std::result::Result<Appended, Offset>>> {
+        if !inner.may_append_inline(records) {
+            return None;
+        }
+        let submitted = std::time::Instant::now();
+        let _turn = inner.appender.try_inline()?;
+        let began = std::time::Instant::now();
+        let kept = inner.append_now(
+            records,
+            digests,
+            condition,
+            order,
+            writers,
+            &|| false,
+            false,
+        )?;
+        if let Some(clock) = clock {
+            clock.add(began.saturating_duration_since(submitted), began.elapsed());
+        }
+        #[cfg(test)]
+        inner.inline_appends.fetch_add(1, Ordering::Relaxed);
+        Some(kept.map(|kept| {
+            kept.map(|kept| {
+                if !kept.index.is_empty() {
+                    let _appends = inner.append_lock.lock();
+                    kept.index.write(kept.segment);
+                }
+                (kept.written, kept.prepare_roll, kept.extension)
+            })
+        }))
+    }
+
+    /// The append on the log's append thread, behind every job before it.
+    async fn append_on_thread(
+        inner: &Arc<LogInner>,
+        records: Vec<AppendRecord>,
+        digests: Vec<u64>,
+        condition: WriteIf,
+        order: Option<&Arc<CommitSequencer>>,
+        writers: WrittenBy,
+        clock: Option<&Arc<WriteClock>>,
+    ) -> std::result::Result<
+        (
+            Result<std::result::Result<Appended, Offset>>,
+            Vec<AppendRecord>,
+        ),
+        Refused,
+    > {
+        let appender = Arc::clone(inner);
+        let order = order.cloned();
+        let clock = clock.cloned();
+        let submitted = std::time::Instant::now();
+        let appended = inner
+            .appender
+            .run_then(
+                // `gone` turns true once this future is dropped: a batch the
+                // thread has not started on is then skipped.
+                move |gone| {
+                    let began = std::time::Instant::now();
+                    let kept = appender
+                        .append_now(
+                            &records,
+                            &digests,
+                            condition,
+                            order.as_ref(),
+                            &writers,
+                            gone,
+                            true,
+                        )
+                        .expect("an append that may wait always runs");
+                    // Before the reply, so the caller reads its own job.
+                    if let Some(clock) = &clock {
+                        clock.add(began.saturating_duration_since(submitted), began.elapsed());
+                    }
+                    let (reply, index) = match kept {
+                        Ok(Ok(kept)) => (
+                            Ok(Ok((kept.written, kept.prepare_roll, kept.extension))),
+                            (!kept.index.is_empty())
+                                .then(|| (kept.index, kept.segment, Arc::clone(&appender))),
+                        ),
+                        Ok(Err(tail)) => (Ok(Err(tail)), None),
+                        Err(err) => (Err(err), None),
+                    };
+                    (Ok((reply, records, appender)), index)
+                },
+                // After the reply: a lone caller does not wait for the index
+                // write.
+                |index| {
+                    if let Some((index, segment, inner)) = index {
+                        let _appends = inner.append_lock.lock();
+                        index.write(segment);
+                    }
+                },
+            )
+            .await
+            .map_err(|err| Refused {
+                error: StorageError::Io(err),
+                records: None,
+            })?;
+        // Back here rather than dropped on the append thread, so neither the
+        // batch's memory nor the log's reference count changes hands per
+        // append.
+        let (appended, records, appender) = appended;
+        drop(appender);
+        Ok((appended, records))
+    }
+}
+
+/// A written batch, whether the segment has crossed the early-roll
+/// threshold, and the reservation step it has earned.
+type Appended = (Written, bool, Option<Extension>);
+
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
 impl DiskLog {
-    /// Append `records` at `generation` into a new v9 segment, the way a
-    /// build past the v9 fleet gate will. Normal appends are refused from
-    /// then on, since nothing else writes v9 yet. Not an API: tests use it to
-    /// put membership and counter records in a log.
+    /// Append `records` stamped with `generation`, whatever log this is. Not
+    /// an API: tests use it to put membership and counter records, and
+    /// records of a known writer, in a log that is not a Raft log.
     #[doc(hidden)]
-    pub async fn append_v9_for_tests(
+    pub async fn append_at_generation_for_tests(
         &self,
         records: &[AppendRecord],
         generation: u64,
+    ) -> Result<AppendResult> {
+        self.append_stamped(records, generation, false).await
+    }
+
+    /// [`Self::append_at_generation_for_tests`] that rolls to a new segment
+    /// first when the batch would not fit, as a real append does.
+    #[doc(hidden)]
+    pub async fn append_at_generation_rolling_for_tests(
+        &self,
+        records: &[AppendRecord],
+        generation: u64,
+    ) -> Result<AppendResult> {
+        self.append_stamped(records, generation, true).await
+    }
+
+    async fn append_stamped(
+        &self,
+        records: &[AppendRecord],
+        generation: u64,
+        roll_when_full: bool,
     ) -> Result<AppendResult> {
         let inner = &self.inner;
         let (result, target) = {
             let _appends = inner.append_lock.lock();
             let mut segments = inner.segments.write();
             inner.sync_pending_seal()?;
-            // Taken right after the roll, as an inline roll does, so it
-            // covers only records already on the device.
-            let mut snapshot = None;
-            if segments.active().version() < crate::segment::format::GENERATION_VERSION {
-                segments.roll_to(crate::segment::format::GENERATION_VERSION)?;
+            if roll_when_full && segments.would_roll_within(records, inner.roll_pending()) {
+                segments.roll()?;
                 inner.note_sealed_before(segments.active().id());
-                snapshot = Some(inner.snapshot(&segments));
+                let snapshot = inner.snapshot(&segments);
+                drop(segments);
+                inner.store_snapshot(snapshot);
+                segments = inner.segments.write();
             }
             let (first_offset, last_offset) =
-                segments.active_mut().append_at(records, Some(generation))?;
+                segments.active_mut().append_at(records, generation)?;
             let digests: Vec<u64> = records
                 .iter()
                 .map(|r| producers::marked_digest(r.mark, &r.payload))
@@ -229,9 +391,6 @@ impl DiskLog {
             inner.observe_marks(first_offset, records, &digests);
             let target = segments.tail_offset();
             drop(segments);
-            if let Some(snapshot) = snapshot {
-                inner.store_snapshot(snapshot);
-            }
             (
                 AppendResult {
                     first_offset,
@@ -292,6 +451,67 @@ pub(super) enum HoldAt {
     Write,
     /// After the batch is kept, before the caller hears of it.
     Reply,
+    /// After an `OnCommit` append's durability wait, before its answer.
+    Answer,
+}
+
+/// An append that failed, with its records when the caller can have them
+/// back.
+/// Nanoseconds since the first call, a clock an atomic can hold.
+pub(super) fn since_start() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Where one caller's appends spent their time, summed over its batches:
+/// waiting for the append thread to start each (behind earlier jobs, or
+/// for a blocking-pool thread; next to nothing for one written inline), and
+/// writing. Set inside the job, before
+/// its reply, so it is the caller's own and never another job's.
+#[derive(Debug, Default)]
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
+pub struct WriteClock {
+    started_after_us: std::sync::atomic::AtomicU64,
+    wrote_us: std::sync::atomic::AtomicU64,
+}
+
+impl WriteClock {
+    fn add(&self, started_after: std::time::Duration, wrote: std::time::Duration) {
+        let micros =
+            |took: std::time::Duration| u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.started_after_us
+            .fetch_add(micros(started_after), Ordering::Relaxed);
+        self.wrote_us.fetch_add(micros(wrote), Ordering::Relaxed);
+    }
+
+    /// The summed wait to start, and the summed write.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) fn read(&self) -> (std::time::Duration, std::time::Duration) {
+        let read = |us: &std::sync::atomic::AtomicU64| {
+            std::time::Duration::from_micros(us.load(Ordering::Relaxed))
+        };
+        (read(&self.started_after_us), read(&self.wrote_us))
+    }
+}
+
+// Public through the Raft log's store trait, which only `raft` builds.
+#[cfg_attr(not(feature = "raft"), allow(unreachable_pub))]
+pub struct Refused {
+    pub(crate) error: StorageError,
+    /// `None` once the records were lost with the append thread's reply.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) records: Option<Vec<AppendRecord>>,
+}
+
+impl Refused {
+    fn with(error: StorageError, records: Vec<AppendRecord>) -> Self {
+        Self {
+            error,
+            records: Some(records),
+        }
+    }
 }
 
 /// When [`DiskLog::write_batch`] may write.
@@ -306,13 +526,6 @@ pub(super) enum WriteIf {
     },
     /// The batch must start at exactly this offset.
     At(Offset),
-    /// The batch is a switch seal's record: it must start at exactly
-    /// `offset`, and the promise to the seal at `generation` must still hold.
-    #[cfg(feature = "raft")]
-    Sealing {
-        offset: Offset,
-        generation: u64,
-    },
 }
 
 impl LogInner {
@@ -325,6 +538,11 @@ impl LogInner {
     ///
     /// The tail is read under the same lock the condition was checked under,
     /// so a refusal reports the tail it was refused against.
+    ///
+    /// With `may_wait` false it runs only if every lock is free and the
+    /// batch needs no roll, whose seal is an fsync: `None` otherwise, having
+    /// changed nothing.
+    #[expect(clippy::too_many_arguments)]
     fn append_now(
         &self,
         records: &[AppendRecord],
@@ -333,25 +551,44 @@ impl LogInner {
         order: Option<&Arc<CommitSequencer>>,
         writers: &WrittenBy,
         gone: &dyn Fn() -> bool,
-    ) -> Result<std::result::Result<Kept, Offset>> {
-        let _appends = self.append_lock.lock();
+        may_wait: bool,
+    ) -> Option<Result<std::result::Result<Kept, Offset>>> {
+        let _appends = if may_wait {
+            self.append_lock.lock()
+        } else {
+            self.append_lock.try_lock()?
+        };
         if gone() {
-            return Ok(Err(self.segments.read().tail_offset()));
+            return Some(Ok(Err(self.segments.read().tail_offset())));
         }
-        // A later generation is accepted under this lock, so none lands
-        // between the promise check below and the record. Taken before
-        // `segments`, which its other holders read.
-        #[cfg(feature = "raft")]
-        let _accepting =
-            matches!(condition, WriteIf::Sealing { .. }).then(|| self.replica_persisted.lock());
-        let mut segments = self.segments.write();
+        let segments = if may_wait {
+            self.segments.write()
+        } else {
+            self.segments.try_write()?
+        };
+        if !may_wait && segments.would_roll_within(records, self.roll_pending()) {
+            return None;
+        }
+        Some(self.append_locked(segments, records, digests, condition, order, writers))
+    }
+
+    /// [`Self::append_now`] once it holds its locks.
+    fn append_locked<'a>(
+        &'a self,
+        mut segments: parking_lot::RwLockWriteGuard<'a, SegmentSet>,
+        records: &[AppendRecord],
+        digests: &[u64],
+        condition: WriteIf,
+        order: Option<&Arc<CommitSequencer>>,
+        writers: &WrittenBy,
+    ) -> Result<std::result::Result<Kept, Offset>> {
         if segments.would_roll_within(records, self.roll_pending()) {
-            // A refused record must not leave the log on a newer version.
-            // Without a roll, staging the batch refuses it.
+            // A refused record must not start a segment. Without a roll,
+            // staging the batch refuses it.
             crate::segment::writer::check_sizes(records)?;
             self.before_inline_roll();
             self.sync_pending_seal()?;
-            if let Err(err) = segments.roll_for(records) {
+            if let Err(err) = segments.roll() {
                 self.poison_after_writer_failure(&segments);
                 // The index or the directory, which the writer does not own.
                 return self.poison_on_sync_failure("a segment rollover", Err(err));
@@ -371,28 +608,35 @@ impl LogInner {
                 sequence,
             } => self.batch_open_at_tail(&segments, producer_id, sequence),
             WriteIf::At(offset) => segments.tail_offset() == offset,
-            #[cfg(feature = "raft")]
-            WriteIf::Sealing { offset, generation } => {
-                segments.tail_offset() == offset && self.promises_seal(generation)
-            }
         };
         if !holds {
             return Ok(Err(segments.tail_offset()));
         }
         segments.check_open()?;
-        let stamps = self.stamps_for(segments.active(), writers, segments.tail_offset())?;
+        let stamps = self.stamps_for(writers, segments.tail_offset())?;
         let staged = segments.active_mut().stage_at(records, stamps)?;
         drop(segments);
 
         self.hold_append_at(HoldAt::Write);
+        let writing = std::time::Instant::now();
         let wrote = staged.write();
+        self.note_write(writing.elapsed());
 
         // Kept even if the caller has gone by now, as when the write ran in
         // its poll: cutting the batch back would free the preallocated blocks
         // past it, and a flush may already have covered it.
         let mut segments = self.segments.write();
         let segment = segments.active().id();
-        let ((first_offset, last_offset), index) = segments.active_mut().finish(staged, wrote)?;
+        let ((first_offset, last_offset), index) = match segments.active_mut().finish(staged, wrote)
+        {
+            Ok(finished) => finished,
+            Err(err) => {
+                // A failed rewind poisons the writer; the log must say so, or
+                // a caller retrying a refused write would build on it.
+                self.poison_after_writer_failure(&segments);
+                return Err(err);
+            }
+        };
         self.observe_marks(first_offset, records, digests);
         self.records_written
             .fetch_add(records.len() as u64, Ordering::Relaxed);
@@ -422,28 +666,29 @@ impl LogInner {
         }))
     }
 
-    /// The generations a batch appended to `active` at `first` is stamped
-    /// with: none before v9, and otherwise the ones that wrote it. A leader's
-    /// is the generation it leads at ([`DiskLog::lead_at`]), and only while
-    /// that is the one this log accepted and the newest in its history, with
-    /// the batch at or past where the history says it starts. A newer
-    /// accepted generation belongs to another leader; a history that does
-    /// not yet hold the led one, or starts it past the batch, means the
-    /// append was admitted before this leadership's start was recorded.
-    /// Either way the stamp would disagree with the history, so the batch is
-    /// refused. Never raised to the floor; the writer refuses a stamp below
-    /// it. Read under the append lock.
+    /// The generations a batch appended at `first` is stamped with.
+    ///
+    /// A log that is not a Raft log stamps its own appends, and batches whose
+    /// sender named no writer, with [`crate::log::UNKNOWN_WRITER`]: it has one
+    /// writer, and a stamp it cannot vouch for is never compared. Named runs
+    /// are kept as given, as the switch to Raft names its seal record's.
+    ///
+    /// On a Raft log a leader's stamp is the generation it leads at
+    /// ([`DiskLog::lead_at`]), and only while that is the one this log
+    /// accepted and the newest in its history, with the batch at or past
+    /// where the history says it starts. A newer accepted generation belongs
+    /// to another leader; a history that does not yet hold the led one, or
+    /// starts it past the batch, means the append was admitted before this
+    /// leadership's start was recorded. Either way the stamp would disagree
+    /// with the history, so the batch is refused. Never raised to the floor;
+    /// the writer refuses a stamp below it. Read under the append lock.
     #[inline]
-    fn stamps_for<'a>(
-        &self,
-        active: &SegmentWriter,
-        writers: &'a WrittenBy,
-        first: Offset,
-    ) -> Result<Option<Stamps<'a>>> {
-        if !active.holds_generations() {
-            return Ok(None);
-        }
+    fn stamps_for<'a>(&self, writers: &'a WrittenBy, first: Offset) -> Result<Stamps<'a>> {
         match writers {
+            WrittenBy::Writers(runs) => Ok(Stamps::Runs(runs)),
+            WrittenBy::Leader | WrittenBy::Unknown if !self.config.raft_log => {
+                Ok(Stamps::All(crate::log::UNKNOWN_WRITER))
+            }
             WrittenBy::Leader => {
                 let led = self.led_generation.load(Ordering::Acquire).checked_sub(1);
                 let accepted = self.accepted_generation.load(Ordering::Acquire);
@@ -461,9 +706,8 @@ impl LogInner {
                         "this log has not recorded where the generation it leads at starts",
                     ));
                 }
-                Ok(Some(Stamps::All(led)))
+                Ok(Stamps::All(led))
             }
-            WrittenBy::Writers(runs) => Ok(Some(Stamps::Runs(runs))),
             WrittenBy::Unknown => Err(StorageError::WriterUnknown(
                 "the sender did not say which generations wrote the batch",
             )),
@@ -552,26 +796,52 @@ impl LogInner {
     /// the append that earned it does not wait on the call. Best effort: a
     /// failure only means later writes allocate their own blocks, which the
     /// write path already handles down to a full disk.
+    ///
+    /// Not awaited by anyone, so it holds the log only weakly, and a close
+    /// waits for it through `extending`: it must neither keep the directory
+    /// locked after the last handle goes nor reserve after a close returns.
     fn extend_reservation(self: Arc<Self>, extension: Extension) {
+        let weak = Arc::downgrade(&self);
+        drop(self);
         felix_common::blocking::spawn(move || {
             #[cfg(test)]
             {
-                let hold = self.hold_next_extension.lock().take();
+                let hold = weak
+                    .upgrade()
+                    .and_then(|inner| inner.hold_next_extension.lock().take());
                 if let Some(release) = hold {
                     let _ = release.recv();
                 }
             }
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let extending = inner.extending.read();
+            if inner.segments.read().check_open().is_err() {
+                #[cfg(test)]
+                inner.extensions_done.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
             #[cfg(test)]
-            let applied = if self.fail_extensions.load(Ordering::Acquire) {
+            {
+                let hold = inner.hold_extension_apply.lock().take();
+                if let Some((parked, release)) = hold {
+                    let _ = parked.send(());
+                    let _ = release.recv();
+                }
+            }
+            #[cfg(test)]
+            let applied = if inner.fail_extensions.load(Ordering::Acquire) {
                 Err(std::io::ErrorKind::StorageFull.into())
             } else {
                 extension.apply()
             };
             #[cfg(not(test))]
             let applied = extension.apply();
+            drop(extending);
             if let Err(err) = applied {
                 tracing::warn!(
-                    shard = %self.label,
+                    shard = %inner.label,
                     error = %err,
                     reserve_to = extension.to(),
                     "could not extend the active segment's block reservation; appends will allocate as they write",
@@ -579,7 +849,7 @@ impl LogInner {
                 metrics::counter!(metrics_names::SEGMENT_RESERVE_FAILED_TOTAL).increment(1);
             }
             #[cfg(test)]
-            self.extensions_done.fetch_add(1, Ordering::AcqRel);
+            inner.extensions_done.fetch_add(1, Ordering::AcqRel);
         });
     }
 
@@ -599,17 +869,26 @@ impl LogInner {
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
             }
         }
-        match Arc::clone(&self).roll_in_background().await {
-            Ok(()) => {
-                self.roll_state
-                    .store(RollState::Idle as u8, Ordering::Release);
-                Ok(self.segments.read().active().base_offset())
+        // In its own task: a caller that stops waiting must not leave the roll
+        // slot taken, or a failure before the seal unrecorded.
+        let roller = Arc::clone(&self);
+        tokio::spawn(async move {
+            match Arc::clone(&roller).roll_in_background().await {
+                Ok(()) => {
+                    roller
+                        .roll_state
+                        .store(RollState::Idle as u8, Ordering::Release);
+                    Ok(())
+                }
+                Err(err) => {
+                    roller.record_roll_failure(&err);
+                    Err(err)
+                }
             }
-            Err(err) => {
-                self.record_roll_failure(&err);
-                Err(err)
-            }
-        }
+        })
+        .await
+        .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
+        Ok(self.segments.read().active().base_offset())
     }
 
     /// Wait out a background roll in flight and keep another from starting
@@ -665,7 +944,7 @@ impl LogInner {
     /// Bounded, so a test whose runtime the hold stalls fails instead of
     /// hanging.
     #[cfg(test)]
-    fn hold_append_at(&self, at: HoldAt) {
+    pub(super) fn hold_append_at(&self, at: HoldAt) {
         let release = {
             let mut hold = self.hold_next_append.lock();
             match hold.take() {
@@ -683,7 +962,36 @@ impl LogInner {
 
     #[cfg(not(test))]
     #[inline]
-    fn hold_append_at(&self, _at: HoldAt) {}
+    pub(super) fn hold_append_at(&self, _at: HoldAt) {}
+
+    /// Whether an append of `records` may be tried on its caller's thread.
+    /// A log that is not a Raft member's keeps the hand-off, as its flush
+    /// capture does: running inline would move the simulator's schedule. A test's held append must hold the append thread, never
+    /// a runtime worker.
+    fn may_append_inline(&self, records: &[AppendRecord]) -> bool {
+        #[cfg(test)]
+        if self.hold_next_append.lock().is_some() {
+            return false;
+        }
+        self.config.raft_log
+            && since_start() >= self.inline_paused_until.load(Ordering::Relaxed)
+            && records
+                .iter()
+                .map(|r| r.payload.len() + r.headers.as_ref().map_or(0, |h| h.len()))
+                .sum::<usize>()
+                <= INLINE_APPEND_BYTES
+    }
+
+    /// Keep appends off the caller's thread for a while after a slow write:
+    /// the size bound keeps an inline write short only while the kernel is
+    /// not throttling the log.
+    pub(super) fn note_write(&self, took: std::time::Duration) {
+        if took > SLOW_APPEND_WRITE {
+            let until = since_start()
+                .saturating_add(u64::try_from(INLINE_PAUSE.as_nanos()).unwrap_or(u64::MAX));
+            self.inline_paused_until.fetch_max(until, Ordering::Relaxed);
+        }
+    }
 
     /// Sync the segment a background roll retired but has not sealed yet.
     ///
@@ -694,7 +1002,7 @@ impl LogInner {
         let Some(retired) = self.pending_seal.lock().clone() else {
             return Ok(());
         };
-        crate::io::sync_data(&retired).map_err(|err| {
+        crate::io::sync_data_at(crate::io::IoSite::Segment, &retired).map_err(|err| {
             let err = StorageError::SyncFailed(err.to_string());
             self.record_roll_failure(&err);
             err
@@ -752,7 +1060,7 @@ impl LogInner {
                 return;
             }
             tracing::error!(shard = %self.label, %reason, "log stopped; it will reject further appends");
-            super::note_poisoned(&self.label, &reason);
+            super::note_poisoned(&self.label, &reason, self.config.raft_log);
             *failure = Some(reason);
             super::ANY_POISONED.store(true, Ordering::Release);
         }
@@ -763,7 +1071,7 @@ impl LogInner {
         // acknowledged, so the next start must not keep the storage id. On
         // every log's poison, not only the first: this one must not return
         // before the record says so. Forgetting twice writes nothing.
-        crate::run_state::forget_watched();
+        crate::run_state::forget_watched(self.mark.dir());
         if let Err(err) = self.mark.record_poison(&self.config.fsync_mode) {
             tracing::warn!(
                 shard = %self.label,
@@ -785,10 +1093,10 @@ impl LogInner {
     }
 
     /// Poison the log if the active writer has poisoned itself, which it does
-    /// when one of its own syncs fails.
+    /// when one of its own syncs, or the rewind after a failed write, fails.
     pub(super) fn poison_after_writer_failure(&self, segments: &SegmentSet) {
         if segments.active().is_poisoned() {
-            self.poison("a sync of the active segment failed".to_string());
+            self.poison("a sync or rewind of the active segment failed".to_string());
         }
     }
 
@@ -821,8 +1129,29 @@ impl LogInner {
         Ok(())
     }
 
+    /// The answer for a write whose wait for `target` to be durable has
+    /// ended. A close since then does not fail a write it left on disk: a
+    /// reopen serves the record, and a client told otherwise would retry it
+    /// into a duplicate. Only a write still short of `target` hears Closed.
+    #[cfg(feature = "raft")]
+    pub(super) fn check_synced(&self, target: Offset) -> Result<()> {
+        if self.durability.durable_upto() >= target {
+            self.check_not_poisoned()
+        } else {
+            self.check_healthy()
+        }
+    }
+
+    /// Whether [`Self::check_synced`] has an answer for `target` yet.
+    #[cfg(feature = "raft")]
+    pub(super) fn synced_or_stopped(&self, target: Offset) -> bool {
+        self.durability.durable_upto() >= target
+            || self.is_poisoned()
+            || self.closed.load(Ordering::Acquire)
+    }
+
     /// [`Self::check_healthy`] without the closed check, for the state
-    /// writes a closing log still makes.
+    /// writes a closing log still makes, and for a write already durable.
     pub(super) fn check_not_poisoned(&self) -> Result<()> {
         if let Some(reason) = self.failure.lock().as_deref() {
             return Err(StorageError::Poisoned {

@@ -15,14 +15,20 @@ publish = false
 
 [features]
 # The per-shard Raft runtime (`src/raft.rs`): many openraft groups on one
-# broker, driven by one ticker. No release enables it, and nothing in the
-# broker calls it yet. See docs/per-shard-raft.md.
+# broker, driven by one ticker. The broker service enables it by default and
+# builds the runtime in `node/cluster.rs`. See docs/per-shard-raft.md.
 raft = ["dep:crc32fast", "dep:openraft", "dep:openraft-multi", "dep:openraft-rt-tokio", "dep:rand", "felix-storage/raft", "bytes/serde", "serde/rc"]
 # Entry points for the libFuzzer targets in `fuzz/`. Not an API.
 fuzzing = ["raft"]
 # Test-only entry points, such as opening a Raft member with no copy
 # checks. Not an API.
-testing = ["raft"]
+testing = ["raft", "felix-broker/test-support"]
+# Peer-partition injection (`peer/partition.rs`, `FELIX_PEER_PARTITION_FILE`)
+# and withheld Raft voter changes (`raft/withhold.rs`,
+# `FELIX_RAFT_WITHHOLD_FILE`) in an optimised build. Debug and test builds
+# have them regardless; a release broker without it has neither and ignores
+# both variables.
+fault-injection = ["felix-common/fault-injection", "felix-storage/fault-injection"]
 
 [dependencies]
 ahash = { workspace = true }
@@ -32,12 +38,11 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true, optional = true }
-felix-broker = { path = "../felix-broker", version = "0.8.0-preview.2" }
-felix-common = { path = "../felix-common", version = "0.8.0-preview.2", features = ["blocking", "hasher", "tls"] }
-felix-router = { path = "../felix-router", version = "0.8.0-preview.2" }
-felix-storage = { path = "../felix-storage", version = "0.8.0-preview.2" }
-felix-transport = { path = "../../protocol/felix-transport", version = "0.8.0-preview.2" }
-felix-wire = { path = "../../protocol/felix-wire", version = "0.8.0-preview.2" }
+felix-broker = { path = "../felix-broker", version = "0.8.0-preview.3" }
+felix-common = { path = "../felix-common", version = "0.8.0-preview.3", features = ["blocking", "hasher", "tls"] }
+felix-storage = { path = "../felix-storage", version = "0.8.0-preview.3" }
+felix-transport = { path = "../../protocol/felix-transport", version = "0.8.0-preview.3" }
+felix-wire = { path = "../../protocol/felix-wire", version = "0.8.0-preview.3" }
 futures = "0.3"
 metrics = { workspace = true }
 openraft = { workspace = true, optional = true, features = ["tokio-rt", "serde"] }
@@ -78,9 +83,9 @@ required-features = ["raft"]
 # Turns `raft` on for this crate's own tests, so `cargo test` runs the
 # runtime's without a feature flag.
 felix-replication = { path = ".", features = ["raft", "testing"] }
-felix-broker = { path = "../felix-broker", version = "0.8.0-preview.2", features = ["fault-injection"] }
+felix-broker = { path = "../felix-broker", version = "0.8.0-preview.3", features = ["fault-injection", "test-support"] }
 # `DiskLog::fail_next_flush` and the simulated power cut, for the identity tests.
-felix-storage = { path = "../felix-storage", version = "0.8.0-preview.2", features = ["fault-injection", "sim"] }
+felix-storage = { path = "../felix-storage", version = "0.8.0-preview.3", features = ["fault-injection", "sim"] }
 axum = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 tempfile = { workspace = true }

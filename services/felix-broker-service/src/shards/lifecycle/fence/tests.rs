@@ -66,49 +66,6 @@ fn reopening_at_a_new_generation_admits_again() {
     assert!(fence.enter(&stream, 1).is_none());
 }
 
-/// A shard ended for silence and reopened at the same generation serves
-/// readers again: silence is not a newer leader. A deposal still holds.
-#[test]
-fn reopening_clears_silence_but_not_a_deposal() {
-    let fence = ShardFence::default();
-    let stream = key(ShardKind::Stream);
-    fence.open(&stream, 4);
-    fence.unheard(&stream, 4);
-    assert!(fence.is_deposed(&stream, 4));
-    fence.close(&stream);
-    fence.open(&stream, 4);
-    assert!(
-        !fence.is_deposed(&stream, 4),
-        "still unheard after reopening"
-    );
-
-    fence.depose(&stream, 4);
-    fence.close(&stream);
-    fence.open(&stream, 4);
-    assert!(fence.is_deposed(&stream, 4));
-}
-
-/// What tells the replication driver a route naming this broker is one it
-/// opened, rather than one it led only before a restart.
-#[test]
-fn opened_since_counts_every_open_and_outlives_a_close() {
-    use felix_replication::driver::WriteFence;
-
-    let fence = ShardFence::default();
-    let stream = key(ShardKind::Stream);
-    assert!(!fence.opened_since(&stream, 0), "never opened");
-
-    fence.open(&stream, 3);
-    fence.close(&stream);
-    assert!(fence.opened_since(&stream, 3));
-    assert!(fence.opened_since(&stream, 2));
-    assert!(!fence.opened_since(&stream, 4));
-    assert!(
-        !fence.opened_since(&key(ShardKind::Cache), 3),
-        "a cache of the same name is another shard"
-    );
-}
-
 #[tokio::test]
 async fn quiesce_waits_for_the_last_write_in_flight() {
     let fence = Arc::new(ShardFence::default());
@@ -194,63 +151,62 @@ async fn a_held_place_is_rechecked_against_the_lease_at_the_claim() {
     );
 }
 
-/// A shard whose followers decide its acknowledgements takes writes at that
-/// generation without the lease, and at no other. Group state still asks for
-/// the lease.
+/// A write claimed under the lease and answered after it lapsed may be in the
+/// log of a broker a successor has replaced, so it is not acknowledged: the
+/// answer says its outcome is unknown.
 #[tokio::test]
-async fn a_shard_acknowledging_by_its_followers_admits_without_the_lease() {
-    use felix_replication::driver::WriteFence;
-
-    let fence = ShardFence::default();
+async fn a_lease_that_lapses_between_the_claim_and_the_answer_leaves_the_outcome_unknown() {
+    let fence = Arc::new(ShardFence::default());
     let stream = key(ShardKind::Stream);
     fence.open(&stream, 1);
     let lease = Arc::new(LeaseState::new(std::time::Duration::from_secs(60)));
+    lease.renew();
     fence.bind_lease(Arc::clone(&lease));
-    assert_eq!(fence.admit(&stream, 1).err(), Some(Fenced::LeaseLapsed));
-
-    fence.serve_without_lease(&stream, 1);
-    let inside = fence.admit(&stream, 1).expect("no lease needed");
-    assert_eq!(fence.recheck(&inside), Ok(()));
-    assert_eq!(fence.require_lease(), Err(Fenced::LeaseLapsed));
-
-    // A new generation starts back on the lease until the driver says so.
-    fence.open(&stream, 2);
-    assert_eq!(fence.admit(&stream, 2).err(), Some(Fenced::LeaseLapsed));
-    let cache = key(ShardKind::Cache);
-    fence.open(&cache, 1);
-    assert_eq!(fence.admit(&cache, 1).err(), Some(Fenced::LeaseLapsed));
-}
-
-/// Sessions go on without the lease at the generation the driver named, until
-/// this broker learns it was deposed there. The first deposal at a generation
-/// is queued once.
-#[tokio::test]
-async fn sessions_leave_the_lease_until_the_shard_is_deposed() {
-    use felix_replication::driver::WriteFence;
-
-    let fence = ShardFence::default();
-    let stream = key(ShardKind::Stream);
-    assert!(!fence.sessions_lease_free(&stream, 1), "never opened");
-    fence.open(&stream, 1);
-    assert!(!fence.sessions_lease_free(&stream, 1), "not named yet");
-
-    fence.sessions_without_lease(&stream, 1);
-    assert!(fence.sessions_lease_free(&stream, 1));
-    assert!(!fence.sessions_lease_free(&stream, 2), "another generation");
-
-    WriteFence::deposed(&fence, &stream, 1);
-    WriteFence::deposed(&fence, &stream, 1);
-    assert!(!fence.sessions_lease_free(&stream, 1));
-    assert!(
-        fence.confirms_by_round(&stream, 1),
-        "group writes still go to the round, which refuses them"
+    let ingress = IngressRouter::new(
+        Arc::new(felix_router::ShardRouter::new(
+            "broker-a",
+            "us-west-2",
+            felix_router::RegionRouter::new("us-west-2".to_string()),
+        )),
+        Arc::clone(&fence),
     );
-    fence.deposed().await;
-    assert_eq!(fence.take_deposals(), vec![(stream.clone(), 1)]);
-    assert!(fence.take_deposals().is_empty(), "queued once");
 
-    // A deposal at the old generation says nothing about the next one.
-    fence.open(&stream, 2);
-    fence.sessions_without_lease(&stream, 2);
-    assert!(fence.sessions_lease_free(&stream, 2));
+    let mut held = None;
+    let claimed = enter_or_keep(&mut held, Some(&ingress), Some(&stream), 1).expect("leased");
+    let answered = answer(
+        Some(&ingress),
+        Some(&stream),
+        1,
+        Ok::<u64, anyhow::Error>(7),
+    );
+    assert_eq!(answered.expect("lease held"), 7);
+
+    lease.surrender();
+    let answered = answer(
+        Some(&ingress),
+        Some(&stream),
+        1,
+        Ok::<u64, anyhow::Error>(8),
+    );
+    drop(claimed);
+    let err = answered.expect_err("acknowledged after the lease lapsed");
+    assert!(
+        matches!(
+            err.downcast_ref::<CommitError>(),
+            Some(CommitError::LeadershipLost { .. })
+        ),
+        "{err:#}"
+    );
+    assert_eq!(
+        crate::serving::quic::client_error::ClientError::from_anyhow(&err).code(),
+        &felix_wire::ErrorCode::LeadershipLost,
+        "a client hears that the outcome is unknown"
+    );
+    assert_eq!(
+        fence.answer_lease().err(),
+        Some(CommitError::LeadershipLost {
+            what: "write",
+            detail: "this broker's control-plane lease lapsed",
+        })
+    );
 }

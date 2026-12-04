@@ -2,8 +2,8 @@
 title: "Process lifecycle and graceful shutdown"
 ---
 
-Covers how the broker and control plane start, and mostly how they stop.
-Implemented in `crates/server/felix-common/src/lifecycle.rs`, which both services share.
+This page covers how the broker and control plane start, and mostly how they
+stop. Both services share the code in `crates/server/felix-common/src/lifecycle.rs`.
 
 ## Termination signals
 
@@ -18,12 +18,12 @@ writes.
 
 ## Shutdown order
 
-The order matters more than the individual steps.
+The steps run in this order, and the order is what keeps clients safe.
 
 1. **Readiness goes false.** `/ready` starts returning `503 draining`. Load
    balancers and the Kubernetes endpoints controller stop routing new traffic here
-   while the process can still serve it, so clients are steered away from a healthy
-   instance rather than discovering a broken one.
+   while the process can still serve it, so clients move away from a healthy
+   instance before it breaks.
 2. **A clustered broker hands its shards off.** See
    [Handing shards off](#handing-shards-off) below. It keeps accepting and
    serving throughout.
@@ -60,7 +60,7 @@ only chance an operator has to see what the process was doing while it stopped.
 
 ## Handing shards off
 
-A broker that simply stopped would leave every shard it leads to fail over:
+A broker that just stopped would leave every shard it leads to fail over:
 publishes to those shards are refused until the control plane notices and
 promotes a follower, and a shard with no follower waits for the broker to come
 back. So a clustered broker first gives its shards away, the same way
@@ -72,7 +72,10 @@ back. So a clustered broker first gives its shards away, the same way
 2. It keeps accepting and serving while they move. Each move is planned:
    publishes during the switch-over are held and forwarded, and subscriptions
    are told `shard_moved` and resume on the new owner at the offset they had
-   reached.
+   reached. Rarely, a publish already in flight at the moment leadership
+   moves gets an outcome-unknown error (`leadership_lost`) instead of an ack:
+   it may or may not have been written, so treat it like any other unknown
+   outcome. A publish is never acknowledged unless it was committed.
 3. Once it leads no shard, or after `FELIX_SHUTDOWN_HANDOFF_TIMEOUT_MS`
    (default `30000`), it carries on with the shutdown above: the listener
    closes, connections drain, and it deregisters.
@@ -114,8 +117,7 @@ and closes its peer connections. If a shard's followers stay out of reach, it
 logs `stopping while a shard led here is on no follower in full` at WARN.
 
 Moves run under the same limits as any other
-(see [Tuning](/deployment/scaling/#tuning)). With the default
-`FELIX_SHARD_MOVES_MAX_CONCURRENT=1` they go one at a time. A move whose
+(see [Tuning](/deployment/scaling/#tuning)). A move whose
 destination is already a caught-up follower copies nothing, only fences and
 cuts over, so replicated shards go quickly. Watch
 `felix_broker_shutdown_handoff_duration_ms` and size the timeout from it. A
@@ -255,7 +257,7 @@ Tracked under [#139](https://github.com/GetFelix/felix/issues/139):
   real broker binary SIGTERM under publish and subscribe traffic and asserts a
   clean, bounded exit, no publish refused, and every acknowledged record
   delivered once and in order. For `Quorum` streams the same file also covers a
-  handoff that times out (`a_handoff_that_times_out_loses_no_acknowledged_record`),
+  handoff that times out (`a_raft_handoff_that_times_out_loses_no_quorum_record`),
   a lone broker (`a_lone_broker_that_stops_keeps_what_it_acknowledged`), and a
   leader that must ship its last record before it stops replicating
   (`a_stopping_leader_ships_its_tail_before_it_stops_replicating`).

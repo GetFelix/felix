@@ -206,8 +206,9 @@ levels 20 to 30. Upgrade every control-plane member before the brokers.
 In 0.7.0 a shard's replicas can elect a new leader themselves when the old one
 dies while the control plane is down. It stays off after the upgrade. What it
 does and its limits are in [Failover without the control
-plane](/deployment/failover-without-control-plane/). To turn it on, after the
-upgrade above:
+plane](https://github.com/GetFelix/felix/blob/v0.7.0/docs-site/src/content/docs/deployment/failover-without-control-plane.md)
+in the 0.7.0 docs. (0.8 has no such switch: every shard there is a Raft group
+that elects its own leader.) To turn it on, after the upgrade above:
 
 1. Finish upgrading every control-plane member. Under Raft the finalizes below
    check it (level 25 for `joint_fence`, 26 for `replica_election`). Under
@@ -276,9 +277,15 @@ and arm64. See [the C client](/clients/c/).
 
 ## Patch releases
 
-Both patches are drop-in upgrades from 0.7.0. Neither changes the wire protocol
+All three patches are drop-in upgrades from 0.7.0. None changes the wire protocol
 or adds a setting. The full lists are in the
 [changelog](https://github.com/GetFelix/felix/blob/main/CHANGELOG.md).
+
+### 0.7.3
+
+An idempotent producer told to follow a leader that had just died dialled it once per producer, one after another, and each dial waited out a full handshake. The dials now share one failure and give up after two seconds, so producers resume about 8.5 s after a leader election without the control plane, instead of 18 to 36 s (#2871).
+
+**What to do:** nothing special. The fix is in the client, so upgrade the client library to get it.
 
 ### 0.7.2
 

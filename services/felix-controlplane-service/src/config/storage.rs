@@ -76,11 +76,12 @@ impl RaftBackendConfig {
             ));
         }
         match &self.security.token {
-            None if !self.insecure_peers => {
+            // Under peer mTLS the certificate is the member's credential.
+            None if !self.insecure_peers && self.security.tls.is_none() => {
                 return Err(anyhow!(
-                    "FELIX_RAFT_PEER_TOKEN is required: the Raft routes can replace the whole \
-                     metadata store. Set FELIX_RAFT_INSECURE_PEERS=true only for a throwaway \
-                     local group"
+                    "raft peers need FELIX_RAFT_TLS_CERT, FELIX_RAFT_TLS_KEY and \
+                     FELIX_RAFT_TLS_CA, or at least FELIX_RAFT_PEER_TOKEN. Set \
+                     FELIX_RAFT_INSECURE_PEERS=true only for a throwaway local group"
                 ));
             }
             Some(token) if token.len() < MIN_PEER_TOKEN_LEN => {
@@ -145,11 +146,17 @@ fn peer_security_from_env() -> Result<crate::raft::PeerSecurity> {
     let ca = std::env::var("FELIX_RAFT_TLS_CA").ok();
     let tls = match (cert, key, ca) {
         (None, None, None) => None,
-        (Some(cert_path), Some(key_path), Some(ca_path)) => Some(crate::raft::PeerTls {
-            cert_path,
-            key_path,
-            ca_path,
-        }),
+        (Some(cert_path), Some(key_path), Some(ca_path)) => {
+            let revoked = crate::raft::parse_fingerprints(
+                "FELIX_RAFT_TLS_REVOKED",
+                &std::env::var("FELIX_RAFT_TLS_REVOKED").unwrap_or_default(),
+            )?;
+            Some(
+                crate::raft::PeerTls::new(cert_path, key_path, ca_path)
+                    .with_revoked(revoked)
+                    .with_revoked_file(non_empty_env("FELIX_RAFT_TLS_REVOKED_FILE")),
+            )
+        }
         _ => {
             return Err(anyhow!(
                 "raft peer TLS needs all of FELIX_RAFT_TLS_CERT, FELIX_RAFT_TLS_KEY, and \

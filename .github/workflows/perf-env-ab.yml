@@ -7,9 +7,6 @@ name: Performance A/B (environment)
 # throughput. perf-pr.yml compares two revisions; this compares two settings of
 # one revision. Sides alternate, and the one that goes first flips each round,
 # so runner drift lands on both. The report is advisory: it never fails the run.
-#
-# Not for FELIX_SHARD_ENGINE: latency-demo runs one in-memory broker with no
-# durable shard, and refuses the setting instead of measuring nothing.
 
 on:
   workflow_dispatch:
@@ -47,14 +44,14 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           components: rustfmt
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build
-        run: cargo build --locked --release --bin latency-demo --all-features
+        run: cargo build --locked --release --bin latency-demo --features demo
 
       - name: Run both sides, alternating
         env:

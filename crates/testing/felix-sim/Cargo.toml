@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Deterministic simulation of a Felix cluster on virtual time"
+description = "Deterministic simulation of Felix Raft groups on virtual time"
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
@@ -15,31 +15,38 @@ publish = false
 # The Raft group simulation (`src/raft.rs`). It compiles the per-shard Raft
 # engine, which no release enables, so it stays behind a feature.
 # It opens members with no copy checks and seeds openraft's draws, which
-# only `testing` exposes.
-raft = ["felix-replication/testing"]
+# only `testing` exposes. Without it the crate is only `run.rs`, which needs
+# nothing but std, so every dependency below comes with this feature.
+raft = [
+    "dep:anyhow",
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:felix-broker",
+    "dep:felix-cluster",
+    "dep:felix-common",
+    "dep:felix-replication",
+    "dep:felix-storage",
+    "felix-replication/testing",
+    "dep:parking_lot",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
 
 [dependencies]
-anyhow = { workspace = true }
-async-trait = { workspace = true }
-axum = { workspace = true }
-bytes = { workspace = true }
-felix-broker = { path = "../../server/felix-broker" }
-felix-broker-service = { path = "../../../services/felix-broker-service", features = ["sim"] }
-felix-cluster = { path = "../felix-cluster" }
-felix-common = { path = "../../server/felix-common", features = ["sim"] }
-felix-controlplane-service = { path = "../../../services/felix-controlplane-service" }
-felix-replication = { path = "../../server/felix-replication" }
-felix-router = { path = "../../server/felix-router" }
-felix-storage = { path = "../../server/felix-storage", features = ["sim"] }
-felix-wire = { path = "../../protocol/felix-wire" }
-parking_lot = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+anyhow = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+felix-broker = { path = "../../server/felix-broker", optional = true }
+felix-cluster = { path = "../felix-cluster", optional = true }
+felix-common = { path = "../../server/felix-common", features = ["sim"], optional = true }
+felix-replication = { path = "../../server/felix-replication", optional = true }
+felix-storage = { path = "../../server/felix-storage", features = ["sim"], optional = true }
+parking_lot = { workspace = true, optional = true }
 # `test-util` for the paused clock a run is built on.
-tokio = { workspace = true, features = ["test-util"] }
-tokio-util = { workspace = true }
-tracing = { workspace = true }
-tower = { version = "0.5", features = ["util"] }
+tokio = { workspace = true, features = ["test-util"], optional = true }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Turns `raft` on for this crate's own tests, so `cargo test` runs the Raft

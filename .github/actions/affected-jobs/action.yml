@@ -10,8 +10,6 @@ outputs:
     value: ${{ steps.pick.outputs.test }}
   test_packages:
     value: ${{ steps.pick.outputs.test_packages }}
-  test_lib_packages:
-    value: ${{ steps.pick.outputs.test_lib_packages }}
   stress:
     value: ${{ steps.pick.outputs.stress }}
   sim:

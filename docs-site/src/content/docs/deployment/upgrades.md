@@ -5,8 +5,9 @@ description: What happens when two versions of Felix meet on the client protocol
 
 Two versions of Felix can meet in five places. This page says what happens on
 a mismatch in each. What changed in each release is in the
-[release notes](/release-notes/), and the line in development has an
-[upgrade page](/release-notes/upgrading-to-0-7/).
+[release notes](/release-notes/). There is no upgrade from 0.7 to 0.8: a 0.8
+cluster starts on empty data directories, and
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/) says what to do.
 
 ## The five compatibility surfaces
 
@@ -47,8 +48,7 @@ exchange in `Hello`, and no way to speak an older dialect on request.
 **A bump therefore requires every broker to restart together.** There is no
 rolling upgrade across it, and no partial cluster. That is deliberate. The
 design says the version exists for "the change that cannot cover: the header, or
-an existing body layout". It is still a maintenance window, and it should be
-planned as one.
+an existing body layout". It is still a maintenance window, so plan it as one.
 
 Adding a message kind is the additive path, and behaves differently in each
 direction:
@@ -63,7 +63,7 @@ direction:
 
 **So during a rolling upgrade, upgrade brokers one at a time and let each settle
 before the next.** A new broker will send new kinds to peers that may refuse
-them, and refusal is the designed outcome. What is being waited out is the
+them, and refusal is the designed outcome. You are waiting out the
 window in which that costs a dropped stream rather than a typed answer.
 
 ### Control-plane REST: additive, and the broker tolerates absence
@@ -76,48 +76,27 @@ ignored and one the control plane does not send takes its default.
 **Upgrade the control plane first.** A new broker may report fields an old
 control plane drops (the reports still land, minus the new information), while
 an old broker against a new control plane simply does not use what it cannot
-see. Neither direction fails, so the order is a preference rather than a
-requirement.
+see. Neither direction fails, so the order is only a preference.
 
-**Storage identities during a roll.** A broker now registers the identity of
-its data directory, and its replica reports name the identity each follower
-was counted under. Placement never promotes a follower whose two identities
-differ, and keeps a dead leader's last report believed past the usual window
-for one whose identities match. The control plane also stamps each report
-with the leader that made it and the incarnation of every node it names, and
-counts a follower without an identity only from a fresh report taken since it
-last registered. Until every instance runs this release, a registration or report
-written through an older instance carries neither identity nor stamp: that
-follower is judged by the report's age alone, as on the previous release,
-until a current instance takes the broker's next registration or the leader's
-next report. A Raft control plane stores identities once every member is at
-metadata level 12, and the stamps at level 13; until then a follower reads as
-unverified and a report as unstamped. A broker on the previous release
-registers without an identity, so its followers count only through the stamp.
-So until both the control plane and the brokers are rolled, a follower that
-lost its disk can still be promoted: before the control plane, on what was
-reported before it restarted, and before the brokers, on what a leader that
-cannot see its identity reports after. Even with the control plane rolled, a
-follower whose registration lost its identity (through an older instance, or
-from an older broker) can be counted on what its leader reports from the old
-connection after the restart, until the leader redials it: at most QUIC's
-idle timeout after a crash ([#1281](https://github.com/GetFelix/felix/issues/1281)).
-Avoid wiping or replacing a broker's disk until the roll is done. A leader that
-dies while placement is slow can leave its shard unplaceable, as before.
+**Draining a broker that serves in-memory streams during a roll.** A control
+plane on this release moves an in-memory stream's shard off a broker that is
+still up in two steps: it releases the shard, and names the new owner only once
+the broker reports on a heartbeat that it closed it. A broker on an older
+release closes the shard but never sends that report, so the shard stays
+unavailable until the broker is marked down. While some brokers are older than
+the control plane, either upgrade the brokers before the control plane, or stop
+an older broker rather than drain it: once it is marked down its shards are
+placed elsewhere at once.
 
 **Clean stops and crashes.** A broker now records in
 `<FELIX_DURABLE_STORAGE_DIR>/run-state` whether it stopped cleanly. Under
 `FELIX_DURABLE_FSYNC_MODE` `periodic` (the default) or `none`, one that
 crashed, or whose SIGTERM drain ran past `FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS`,
-starts under a new storage id, and its leaders copy each shard it follows
-again. The first start on this release finds no record and keeps its id
+starts under a new storage id. The first start on this release finds no record and keeps its id
 unless startup would repair a torn tail, so a roll of brokers stopped with
-SIGTERM changes no id. A leader that crashes that way gives up the shards it
-led instead of reopening them with the shorter log, and the control plane
-promotes a follower for each, or names it again when every follower holds
-less than it kept ([#1295](https://github.com/GetFelix/felix/issues/1295)). Give the drain time
-to finish during a roll; a broker killed partway through costs one copy per
-shard it follows, and a failover per shard it leads. A downgrade and
+SIGTERM changes no id. Give the drain time to finish during a roll: each copy
+on a broker killed partway through rejoins its Raft group as a new member, and
+the leader has to send it the shard again. A downgrade and
 upgrade again keeps whatever the newer release last recorded, so a crash on
 the older release in between is not detected.
 
@@ -138,6 +117,13 @@ counts an empty answer only for the member that gave it. A member on a
 release that predates this is not counted, and the others log
 `its answer does not say which member it is`. A group that already runs is
 not affected here either.
+
+**`stream.create` grants.** Write a policy with the create-only action only
+once every control-plane member runs a release that has it. An older member
+answers the policy write with `400`, leaves the action out of the tokens it
+mints, and refuses a create from a token that carries only it. A refresh at an
+older member that leaves a token with no permissions ends that refresh chain,
+so a create-only component has to exchange again.
 
 ### Fleet features: on only when an operator finalizes them
 
@@ -163,11 +149,13 @@ was down during the finalize too.
 older release has nothing to roll back to, so its first broker registration
 finalizes every feature its brokers report, in order, except
 `publisher_principal`, which stays an opt-in because it grows every record by
-its publisher's id, `record_generations`, the one-way move to a new storage
-format (see [`record_generations`](#record_generations)), and `joint_fence` and `replica_election`, which an operator
-finalizes (see [Failover without the control
-plane](/deployment/failover-without-control-plane/#turning-it-on)). The control plane treats a cluster as new when no stream
-or cache was ever created and no broker has registered twice, and, under the
+its publisher's id. `joint_fence` and `replica_election` belonged to the 0.7
+replica election, which is gone with the 0.7 replication protocol: no broker
+reports them, so neither can be finalized. The control plane treats a cluster as new when no shard
+of a stream or cache was ever placed on a broker, the control plane was never
+restored from a backup, and no broker has registered twice. Streams and
+caches created before the first broker registers, as a seed job does, still
+leave it new, and, under the
 Raft backend, only once every member runs this release. It finalizes
 through the same checks as the command below, so a feature some broker does
 not report stays off, along with the features that need it. If a
@@ -175,14 +163,13 @@ control-plane member is still starting when the brokers register, the
 control plane retries the finalize in the background until every member
 answers, for up to ten minutes. If it gives up, it logs a warning, and the
 features are finalized as on an upgraded cluster, with the runbook below. Everything below applies to a cluster upgraded from an older
-release, and to `publisher_principal` and `record_generations`.
+release, and to `publisher_principal`.
 
 #### A new cluster: the first broker's configuration wins
 
-Two broker settings drop features from what a broker reports:
-`FELIX_QUORUM_READS=lease` drops `lease_free_reads`, and
-`FELIX_INTERNAL_FENCE=false` drops `majority_ack`, `lease_free_reads` and
-`fenced_caches`. The first broker to register decides what a new cluster
+`FELIX_QUORUM_READS=lease` drops `lease_free_reads` from what a broker
+reports. (`FELIX_INTERNAL_FENCE=false` used to drop more; it is retired and
+ignored.) The first broker to register decides what a new cluster
 finalizes, and finalizing is one-way, so give every broker the same values
 before any of them starts.
 
@@ -197,11 +184,7 @@ lease_free_reads: unset FELIX_QUORUM_READS (the default reads by a round) and
 restart the broker
 ```
 
-With `FELIX_INTERNAL_FENCE=false` the message lists every finalized feature the
-broker lacks (`majority_ack`, `lease_free_reads` and `fenced_caches`) and
-carries both hints: unset `FELIX_QUORUM_READS` and unset
-`FELIX_INTERNAL_FENCE`. If only the fence is off, the reads hint still shows,
-because `lease_free_reads` is among the missing features. To recover, remove the setting from
+To recover, remove the setting from
 that broker and restart it; it registers normally. If you meant the whole
 cluster to run with the setting, the features cannot be turned off again:
 create the cluster afresh (a new control-plane store and empty broker data
@@ -243,160 +226,48 @@ with, and nothing about them moves.
 
 #### `generation_start`
 
-Once finalized, a leader writes a generation-start record whenever it starts
-leading a stream shard (a promotion, either end of a move, a cancelled move
-handing the shard back), and its quorum mark counts only past that record. A
-cache leader writes one on the shard's cache log and one on its counter log,
-and each mark counts only past its own log's record.
-That closes a way a promotion could lose an acknowledged record (Raft's
-Figure 8; see the replication design notes). Until it is finalized, brokers
-count as before and keep that exposure. In-memory streams never write the
-record: their publishes take no log offsets and are not replicated, so there
-is nothing inherited for it to cover, and their shards open on promotion as
-before.
-
-- **Finalize it only after every broker runs a version that supports it.**
-  The control plane refuses the finalize otherwise, and the dry run above
-  names the brokers still missing it.
-- **It is one-way twice over.** Beyond the gate refusing an older broker, the
-  first record rolls each log onto a v4 segment, which an older build cannot
-  open (see [Storage format](#storage-format-the-one-that-does-not-roll-back)).
-  Take a backup before finalizing.
-- **Shards already serving are not interrupted.** A shard keeps the
-  generation it had when you finalized, and its leader writes no record at
-  that generation, even when it restarts: the records it holds at that
-  generation are its own. Its first record comes with its next leadership
-  change.
-- **Subscribers see a gap.** The record takes an offset that no reader
-  delivers. A client that negotiated `FLAG_EVENT_BATCH_SKIPPED` (`0x0800`, see
-  [capability negotiation](/architecture/wire-protocol/#capability-negotiation))
-  is told about it as `skipped_before` on the next batch. An older client that
-  treats every offset jump as a drop reports a drop of one at each leadership
-  change.
+A Raft shard marks the start of each leadership with its term, so this feature
+changes nothing about how a shard runs. Brokers still report it, a new cluster
+still finalizes it, and the control plane still requires it before
+`majority_ack` and the features after them. Finalizing it
+writes nothing to disk and is one-way like any fleet feature: a broker that
+does not report it is refused at registration once it is enabled.
 
 #### `majority_ack`
 
-Once finalized, together with `generation_start`, a `Quorum` stream
-acknowledges a write as soon as a majority of its replicas has answered that
-it holds it at the leader's generation. Neither the control plane's replica
-report nor the leader's lease is on the write's path any more, so a leader
-that loses the control plane keeps acknowledging what its followers hold, and
-a promoted leader always fences a majority before it serves. `Leader`
-streams and reads keep the lease, and so do caches until `fenced_caches` is
-finalized.
-
-- **Finalize `generation_start` first.** `majority_ack` has no effect
-  without it, so the control plane refuses to finalize it until
-  `generation_start` is enabled.
-- **Upgrade every control-plane instance first.** Don't finalize
-  `majority_ack` while any control plane runs a build that rebuilds a
-  failed-over `Quorum` shard's replica set (see the changelog entry "A
-  `Quorum` failover keeps its replica set"). Such a control plane swaps the
-  dead leader for a spare broker, and the promoted leader's fence can then
-  open without a write the old set acknowledged: when the cluster has more
-  brokers than the replication factor, or when a majority of the set is down.
-- **Every broker must fence on promotion.** A broker running with
-  `FELIX_INTERNAL_FENCE=false` does not report `majority_ack`, so the dry run
-  names it and the finalize is refused until it runs with the fence. After
-  the finalize, such a broker is refused at registration.
-- **Nothing changes on the wire or on disk.** Rolling a broker back to a build
-  that has the feature is safe. Rolling it back to one without it is refused,
-  as for any finalized feature.
-- **What clients see.** A publish to a leader that has been replaced but has
-  not heard yet waits and times out as "unknown". It is not refused at once
-  for a lapsed lease. The client retries it against the new leader,
-  and an idempotent producer keeps it from landing twice.
+Changes nothing on a Raft shard. A `Quorum` publish is acknowledged once a
+majority of the shard's copies has committed it, with or without this
+feature. It is still reported and finalized in order, and the control plane
+refuses to finalize it until `generation_start` is enabled. It is a
+prerequisite of `lease_free_reads` and `fenced_caches`.
 
 #### `lease_free_reads`
 
-Once finalized, together with `majority_ack` and `generation_start`, a get or
-counter get on a replicated `Quorum` cache no longer trusts the lease. After
-the read takes its value, the broker sends the promotion fence at its own
-generation to the shard's replicas and answers once a majority, itself
-included, has taken it.
+Changes nothing about how a Raft shard reads. A `Quorum` read is bounded by the
+shard's commit index. A cache get or watch confirms leadership with a read-index
+round, and a group or atomic-commit state read takes one too (see
+[Semantics](/architecture/semantics/)).
 
-It also takes readers and consumer groups on replicated `Quorum` shards off the
-lease. Subscriptions, replay, Kafka fetches and cache watches keep going
-through a lapsed lease, because they only see the committed mark. They end when
-a replica refuses the broker for a newer leader, or when no majority has
-confirmed it for a lease duration, and the client finds the shard again as it
-does after a move. A group poll, ack, nack or dead-letter change is confirmed
-by the same round before it is acknowledged.
-
-- **Finalize `generation_start` and `majority_ack` first.**
-  `lease_free_reads` has no effect until all three are finalized, so the
-  control plane refuses it until both are enabled. Placement fails a
-  `Quorum` stream over on its followers' word only once all three are, and
-  only against a leader whose latest replica report says it serves by round.
-  A broker learns of the finalize on its next heartbeat and reports it after,
-  so for a heartbeat or so after the finalize leaders still fail over on the
-  lease. A Raft control plane keeps the report's flag only once every member
-  is at metadata level 11.
-- **Change a stream's consistency with every control-plane member
-  upgraded.** A pass that read a stream as `Quorum` must not replace its
-  leader on its followers' word after the stream became `Leader`, so the
-  change fences placement. It takes every member at metadata level 19; until
-  then a change of consistency fences nothing, as before.
-- **A second failover in a row needs every control-plane member upgraded.**
-  A leader promoted by a failover reports the identity that failover named
-  each follower by until it reaches the follower, so the next failover can
-  count that follower's fence answer. The report keeps it only once every member is at
-  metadata level 20; until then such a follower's answer does not count, as
-  before, and a shard that needs it waits.
-- **Finalize with every control-plane member upgraded.** The order is checked
-  by the member that serves the `finalize` call. During a rolling
-  control-plane upgrade an older member does not check it, so finish the
-  control-plane upgrade first, or finalize in order yourself.
-- **Every broker must fence on promotion and read by round.** As for
-  `majority_ack`, a broker running with `FELIX_INTERNAL_FENCE=false` does not
-  report the feature, and neither does one running with
-  `FELIX_QUORUM_READS=lease`. The dry run names it and the finalize is
-  refused until it runs without either.
-- **Nothing changes on the wire or on disk.** The round is the existing
-  `Fence`, sent at a generation the replica already accepted, which writes
-  nothing.
-- **What clients see.** A broker cut off from the control plane keeps its
-  subscribers, watches and group consumers. A group operation on a broker
-  whose replicas no longer answer it fails with `leadership_lost` instead of
-  `shard_unavailable`, and each group write waits for one round.
-- **Before the finalize reaches a broker.** A broker that stands for election
-  (`FELIX_INTERNAL_ELECTION=true`) confirms each `Quorum` read with both the
-  lease and the round until it hears the feature was finalized. Cut off from
-  the control plane when you finalize, it never hears, and its replicas may
-  elect a successor without waiting out its lease. Other brokers stay on the
-  lease until they hear: no election can pass them while they hold it. A
-  replica running with `FELIX_INTERNAL_FENCE=false` never answers the round,
-  so if most of a shard's replicas run that way, reads on an election broker
-  fail with `leadership_lost` until the finalize. Turn election on across the
-  whole fleet rather than mixing it with the fence off.
-- **What clients see.** A read costs a round trip to the nearest majority
-  (concurrent reads of a shard share rounds). A leader that loses the control
-  plane keeps serving reads its replicas confirm. One cut off from its
-  replicas refuses them as `leadership_lost`, which is retryable, as soon as
-  the round fails instead of at its lease's expiry.
-- **Keeping the lease.** `FELIX_QUORUM_READS=lease` keeps a broker's reads on
-  the lease, the faster path that is only as safe as the clocks and the lease
-  margins. It keeps the whole fleet there: the broker does not report
-  `lease_free_reads`, so the feature cannot be finalized while it serves, and
-  once the feature is finalized a broker started with it is refused at
-  registration. The refusal names `FELIX_QUORUM_READS`: unset it (reads then
-  confirm by a round, the default) and restart the broker. Before upgrading a
-  fleet that already finalized `lease_free_reads`, remove
-  `FELIX_QUORUM_READS=lease` from every broker, or each upgraded broker is
-  refused.
+What the feature still does is gate the finalize. A broker reports it unless it
+runs with `FELIX_QUORUM_READS=lease`, so one such broker keeps the fleet from
+finalizing it, and once it is enabled a broker started with that setting is
+refused at registration. The refusal names `FELIX_QUORUM_READS`: unset it and
+restart the broker. A new cluster takes its first broker's setting, so give
+every broker the same value before any of them starts. The control plane
+refuses to finalize it until `generation_start` and `majority_ack` are enabled.
 
 #### `atomic_commit`
 
 Once finalized, a cluster member accepts atomic commits: an event and its state
 updates written as one record. Until then a commit over QUIC is refused with
 `invalid_request` ("atomic commits are not enabled for this fleet"). The
-record needs storage format v5 and a replication mark an older build refuses.
+record needs a replication mark an older build refuses.
 
-- **Replication carries it.** A replica that predates the record would refuse
+- Replication carries it. A replica that predates the record would refuse
   the batch and stop replicating, so the cluster waits for the whole fleet.
-- **A single broker** accepts commits from the start: it has no replicas.
-- **A new cluster** starts with it finalized.
-- **What clients see.** Nothing until a client commits. See
+- A single broker accepts commits from the start: it has no replicas.
+- A new cluster starts with it finalized.
+- Clients see nothing until a client commits. See
   [Atomic commits](/clients/rust/groups-and-commits/#atomic-commits).
 
 #### `publisher_principal`
@@ -405,17 +276,16 @@ Once finalized, a durable stream stores the principal that published each
 record, and subscribers and consumer groups that ask are told it (see
 [Who published an event](../../api/broker-api/#who-published-an-event)).
 
-- **It is the one-way step.** A record with its publisher is storage format
-  v6, which an older broker refuses to open, and the feature is what lets a
-  broker write one. Take a backup first.
-- **Replication carries it.** A follower that predates the feature refuses a
+- It is the one-way step. The feature is what lets a broker write a record
+  with its publisher, and the finalize cannot be undone. Take a backup first.
+- Replication carries it. A follower that predates the feature refuses a
   batch with publishers, which is why it waits for the whole fleet.
-- **Cost.** Each record grows by its publisher's length plus one byte: about
+- Each record grows by its publisher's length plus one byte: about
   65 bytes for a 64-character principal id. A record from a connection with no
   principal grows by nothing.
-- **A single broker** has no fleet; `FELIX_RECORD_PUBLISHERS=true` turns it on
+- A single broker has no fleet; `FELIX_RECORD_PUBLISHERS=true` turns it on
   there, with the same one-way step.
-- **What clients see.** Nothing unless they ask. A client that asked gets the
+- Clients see nothing unless they ask. A client that asked gets the
   publisher on records written after the finalize, and none on older ones.
 
 #### `group_cursor_dependencies`
@@ -426,46 +296,20 @@ back where one stands before it serves the shard. That closes a crash that
 keeps the cursor log's tail and loses the dead-letter log's, which otherwise
 skips a record.
 
-- **It is the one-way step for consumer groups.** A cursor written this way
+- It is the one-way step for consumer groups. A cursor written this way
   is 33 bytes, and an older broker refuses to read it: its groups on that
   shard fail until it is upgraded again. Take a backup first.
-- **A single broker** writes them from the start.
-- **What clients see.** Nothing, unless a crash or failover left a cursor
+- A single broker writes them from the start.
+- Clients see nothing, unless a crash or failover left a cursor
   without its dead letter: the group then redelivers from where it last
   stood instead of skipping.
 
 #### `fenced_caches`
 
-`majority_ack` for caches. Once finalized, together with `majority_ack` and
-`generation_start`, a replicated `Quorum` cache acknowledges a put, delete or
-counter add as soon as a majority of its replicas has answered that it holds
-it at the leader's generation, without the report or the lease. A promoted
-cache shard never opens on the lease: it fences a majority on its cache log
-and its counter log, and takes the furthest ahead of each, before it serves.
-
-Before the finalize, a broker of this build already fences a promoted cache
-shard whenever every replica offers the `CACHE_FENCE` capability, and opens
-it on the lease otherwise, but cache writes are still acknowledged on the
-report and the lease. A broker of an older build can be promoted to a cache
-shard without fencing it, which is why the lease stays until every broker
-fences caches.
-
-- **Finalize `generation_start` and `majority_ack` first.** `fenced_caches`
-  has no effect until all three are finalized, so the control plane refuses
-  it until both are enabled.
-- **Upgrade every control-plane instance first.** An older control plane
-  rebuilds a failed-over `Quorum` cache's replica set instead of keeping it,
-  so the promoted leader's fence could open without a write the old set
-  acknowledged, as for `majority_ack` and streams.
-- **Every broker must fence on promotion.** A broker running with
-  `FELIX_INTERNAL_FENCE=false` does not report `fenced_caches`, so the dry run
-  names it and the finalize is refused until it runs with the fence.
-- **Nothing changes on the wire or on disk.** A cache shard's logs already
-  get their generation-start records once `generation_start` is finalized.
-- **What clients see.** A cache write to a leader that has been replaced but
-  has not heard yet times out as "unknown" rather than being refused for a
-  lapsed lease, as a `Quorum` publish does under `majority_ack`. A promoted
-  cache shard waits for a majority of its replicas rather than opening alone.
+Changes nothing on a Raft shard: a `Quorum` cache write is acknowledged on a
+majority commit like a stream's. It is still reported and finalized in order,
+and the control plane refuses to finalize it until `generation_start` and
+`majority_ack` are enabled.
 
 #### `stream_incarnations`
 
@@ -482,7 +326,7 @@ this release, naming the finalize to run first. A stream created again under
 an older deleted name still reopens the old data. That data goes once the name
 is deleted again after the finalize.
 
-- **Upgrade every control-plane instance first.** Under the Raft backend the
+- Upgrade every control-plane instance first. Under the Raft backend the
   finalize is refused with 409 until every member is at metadata version 10,
   when proposed through an upgraded member. A member below version 10, such
   as one still on `v0.6.0-preview.7`, does not know the feature and accepts
@@ -493,16 +337,15 @@ is deleted again after the finalize.
   `docs/metadata-raft-design.md`.
 - **Under Raft, deletes keep shard state until every member is at metadata
   version 10.** Before that, deleting a namespace or tenant keeps its streams'
-  and caches' shard assignments and replica reports, and deleting a stream or
-  cache keeps its replica reports, as the older release does, so every member
-  holds the same state. From then on a delete takes both.
-- **Every broker must report it.** A broker that predates it would keep a new
+  and caches' shard assignments, as the older release does, so every member
+  holds the same state. From then on a delete takes them.
+- Every broker must report it. A broker that predates it would keep a new
   stream's records in the directory a deleted stream of that name used.
-- **Nothing moves on disk.** Existing streams keep incarnation 0 and their
+- Nothing moves on disk. Existing streams keep incarnation 0 and their
   directory names. Downgrading a broker below the release that added it loses
   sight of incarnated streams' data, which sits in directories it does not
   look for.
-- **Brokers check it.** Once a broker has seen a stream with an incarnation it
+- Brokers check it. Once a broker has seen a stream with an incarnation it
   records that on disk, and from then on, and from the start after a restart,
   opens a stream's logs only at the incarnation the catalog registered; a
   follower refuses records for an incarnation it does not hold until its
@@ -510,9 +353,9 @@ is deleted again after the finalize.
   to a lower incarnation or to one the control plane deleted, and refuses a
   catalog record without the incarnation for a name it has seen incarnated;
   `felix_broker_stream_incarnation_refused_total` counts both.
-- **The finalize is one-way.** As with every fleet feature, it cannot be
+- The finalize is one-way. As with every fleet feature, it cannot be
   undone, and a broker that does not report it is refused from then on.
-- **What clients see.** Nothing. Stream answers carry `incarnation` once it
+- Clients see nothing. Stream answers carry `incarnation` once it
   is not 0.
 
 #### `cache_incarnations`
@@ -523,7 +366,7 @@ incarnation's entries and counters in directories of their own, so a cache
 deleted and created again starts empty on every broker, including one that
 was down for the delete.
 
-- **Upgrade every control-plane instance first.** Under the Raft backend an
+- Upgrade every control-plane instance first. Under the Raft backend an
   upgraded member refuses the finalize with 409 until every member is at
   metadata version 14. A member still on the older release does not know
   the feature and accepts it. That is safe, because the members still apply
@@ -531,18 +374,18 @@ was down for the delete.
   at incarnation 0 and no cache delete records a tombstone; a cache create
   through an upgraded member is refused with 409 meanwhile. Finalize through
   an upgraded member anyway.
-- **Every broker must report it.** A broker that predates it would open a new
+- Every broker must report it. A broker that predates it would open a new
   cache in the directories a deleted cache of that name used.
-- **Nothing moves on disk.** Existing caches keep incarnation 0, their
+- Nothing moves on disk. Existing caches keep incarnation 0, their
   directory names and their data. Before the finalize a deleted cache's data
   stays and a cache created again under the name reopens it, as before.
-- **Brokers check it.** Once a broker has seen a cache with an incarnation it
+- Brokers check it. Once a broker has seen a cache with an incarnation it
   opens a cache's logs only at the registered incarnation, refuses stale
   registrations (`felix_broker_cache_incarnation_refused_total`), and a
   follower refuses cache and counter records for an incarnation it does not
   hold.
-- **The finalize is one-way.**
-- **What clients see.** Nothing. Cache answers carry `incarnation` once it is
+- The finalize is one-way.
+- Clients see nothing. Cache answers carry `incarnation` once it is
   not 0.
 
 #### `head_trim`
@@ -553,28 +396,22 @@ every trim and writes nothing. A `trim_before` over QUIC is refused with
 `feature_not_enabled` and `detail.reason` `head_trim`. The Kafka listener
 has no request that trims.
 
-- **It is the one-way step.** A trim record is storage format v7, which an
-  older broker refuses to open. Take a backup first.
-- **Replication carries it.** A trim ships with a mark of its own, and a
-  follower that predates the feature would refuse the batch and stop
-  replicating there. A leader also sends a batch holding a trim only to a
-  follower that offered `HEAD_TRIM` in its handshake, and holds the others at
-  the trim, counted as `trim_unsupported` in
-  `felix_broker_replication_shipped_total`.
-- **A single broker** allows trims from the start: it has no followers.
+- It is the one-way step. The finalize cannot be undone. Take a backup
+  first.
+- On Raft a trim is an entry of its own kind, so it also needs
+  [`raft_head_trim`](#raft_head_trim).
+- A single broker allows trims from the start: it has no followers.
   A data directory that trimmed as a single broker joins a cluster only once
-  that cluster has finalized `head_trim`. A log that has trimmed holds
-  records an older follower or leader cannot read, and a promoted older
-  leader's fetch of it fails to decode, which stalls that shard's failover.
-  So the first trim writes a `head-trimmed` marker in the data directory,
+  that cluster has finalized `head_trim`, since a log that has trimmed holds
+  records an older broker cannot read. So the first trim writes a `head-trimmed` marker in the data directory,
   before the trim record, and a broker holding it that registers with a
   fleet that has not finalized `head_trim` deregisters and stops with an
   error saying so. Finalize `head_trim` first, then start it.
-- **Tokens.** The control plane mints the `stream.trim` grant into broker
+- The control plane mints the `stream.trim` grant into broker
   tokens only once `head_trim` is finalized, since a broker that predates
   the action refuses a whole token naming it. `stream.manage` lets a holder
   trim before that.
-- **What clients see.** Nothing until something trims. Reads below a trim's
+- Clients see nothing until something trims. Reads below a trim's
   floor are then refused as too old, with the trim's headers for a client
   that offered `FEATURE_HEAD_TRIM`.
 
@@ -587,7 +424,7 @@ proposes nothing. A trim on Raft is an entry of its own kind that a broker
 built before it refuses, and replication to that broker would stop at the
 entry. A single broker allows Raft trims from the start.
 
-- **A new cluster** starts with it finalized.
+- A new cluster starts with it finalized.
 
 #### `raft_follower_read`
 
@@ -601,7 +438,7 @@ with a retryable `shard_unavailable` (`not_ready`) when it knows none. Tail
 subscribes are served by followers either way. A single broker has it from the
 start.
 
-- **A new cluster** starts with it finalized.
+- A new cluster starts with it finalized.
 
 #### `raft_written_commit`
 
@@ -609,7 +446,7 @@ Once finalized, a Raft shard on a broker whose `fsync_mode` is `periodic` or
 `none` counts an entry toward its commit once the entry is written, and its
 log fsyncs on the broker's periodic schedule (once a second under `none`)
 instead of on every commit. That
-is the same loss window the default engine has under `periodic`: a power cut
+is the loss window of `periodic`: a power cut
 of a majority of a shard's brokers before the flush can take records that
 were acknowledged. A broker applies it when it next opens a shard, so a shard
 already open keeps fsyncing on commit until its broker restarts. Brokers on
@@ -617,7 +454,19 @@ already open keeps fsyncing on commit until its broker restarts. Brokers on
 build that does not report it: that build would move a copy aside without the
 reservation the next epoch needs.
 
-- **A new cluster** starts with it finalized.
+- A new cluster starts with it finalized.
+
+#### `raft_alone_reform`
+
+Once finalized, a broker that holds the only copy of a replication factor 1
+Raft group can re-form it itself after a machine crash that rotated its
+storage id, by asking the control plane to record the group's next epoch. The
+control plane writes it only when the group is alone on that broker, with no
+set change or move in flight. Finalizing it needs every control-plane member
+at metadata version 55. Until then such a group stays not ready after the
+crash, as before.
+
+- A new cluster starts with it finalized.
 
 #### `record_headers`
 
@@ -627,36 +476,32 @@ forwarding carry them. Until then a broker in a cluster does not offer
 `EXT_RECORD_HEADERS`, so a client never sends any. A frame that carries them
 anyway is refused as invalid (`unsupported frame flags`) and nothing is stored.
 
-- **It is the one-way step.** A record with headers is storage format v8,
-  which an older broker refuses to open. A log moves onto v8 only at the first
-  record that has headers, so a cluster whose clients never send any stays
-  readable by older builds. Take a backup first.
-- **Replication carries it.** A batch holding a block goes only to a follower
-  that offered `RECORD_HEADERS` in its handshake. A follower that did not is
-  held at the first such record rather than sent it bare, counted as
-  `headers_unsupported` in `felix_broker_replication_shipped_total`. The
-  finalize needs every broker to report the feature, so no follower is held
-  once it is done.
-- **MQTT forwards** need the owner to be on a build that offers
+- It is the one-way step. The finalize cannot be undone. Take a backup
+  first.
+- On Raft the record is an entry of its own kind, so it also needs
+  [`raft_record_headers`](#raft_record_headers). A forward that carries keys
+  or headers goes only to a broker that offered `RECORD_HEADERS` in its
+  handshake.
+- MQTT forwards need the owner to be on a build that offers
   `SEQUENCED_FORWARDS` too. During a rolling upgrade, an MQTT message that
   reaches an upgraded broker for a shard an older broker owns is refused
   `not_owner`, which is what every broker did before forwarding existed. It
   is forwarded once the owner is upgraded.
-- **Kafka keys and headers** reach this format only with
+- Kafka keys and headers reach this format only with
   `FELIX_KAFKA_RECORD_HEADERS=true`, which is off by default. Enabling the
-  Kafka listener alone never moves a log to v8, though nearly every Kafka
+  Kafka listener alone never stores keys or headers, though nearly every Kafka
   producer sends keys. Setting it is the one-way step for those producers.
-- **A single broker** accepts headers from the start, unless
+- A single broker accepts headers from the start, unless
   `FELIX_RECORD_HEADERS=false`. A data directory that stored a record with
   headers joins a cluster only once that cluster has finalized
-  `record_headers`: an older follower would be held at the record, and an
-  older leader promoted over it could not read it. So the first such record
+  `record_headers`, since an older broker cannot read the record. So the
+  first such record
   writes a `record-headers` marker in the data directory, before the record,
   and a broker holding it that registers with a fleet that has not finalized
   `record_headers` deregisters and stops with an error saying so. Finalize
   `record_headers` first, then start it.
-- **A new cluster** starts with it finalized.
-- **What clients see.** Nothing changes for a client that never sends headers.
+- A new cluster starts with it finalized.
+- Nothing changes for a client that never sends headers.
   One that does learns at connect time whether the cluster accepts them.
 
 #### `raft_record_headers`
@@ -670,7 +515,7 @@ nothing; a publisher id is not stored. Such a record is an entry of its own
 kind that a broker built before it refuses, and replication to that broker
 would stop at the entry. A single broker allows them from the start.
 
-- **A new cluster** starts with it finalized.
+- A new cluster starts with it finalized.
 
 #### `raft_atomic_commit`
 
@@ -681,7 +526,20 @@ nothing. A commit is an entry of its own kind that a broker built before it
 refuses, and replication to that broker would stop at the entry. A single
 broker allows them from the start.
 
-- **A new cluster** starts with it finalized.
+- A new cluster starts with it finalized.
+
+#### `raft_conditional_batches`
+
+Once finalized, a stream shard that runs on Raft accepts a conditional publish
+(`publish_if`) of several records, written whole at its expected offset or
+refused whole. Until then a broker in a cluster refuses such a batch with
+`invalid_request` and proposes nothing; a conditional publish of one record
+needs no setting. Each record of a batch is an entry and a record kind a
+broker built before it refuses, so replication to that broker would stop at
+the entry, and a broker downgraded to such a build cannot read a log that
+holds one. A single broker allows them from the start.
+
+- A new cluster starts with it finalized.
 
 #### `raft_consumer_groups`
 
@@ -693,7 +551,7 @@ would stop at the entry. Claims are held by the shard's leader only, so after
 a leader change the next leader hands out what was in flight again at once
 (at least once delivery).
 
-- **A new cluster** starts with it finalized.
+- A new cluster starts with it finalized.
 
 #### `raft_stream_purge`
 
@@ -706,42 +564,7 @@ it stuck behind its leader; that is why it waits for the whole fleet. Until
 then a Raft shard keeps its whole log. A single broker allows it from the
 start.
 
-- **A new cluster** starts with it finalized.
-
-#### `record_generations`
-
-Groundwork for running each shard on Raft, which needs the term of every
-entry in the log itself. Once it is finalized, each durable stream log starts
-its next segment in storage format v9, with an 8-byte generation in every
-record header: the generation of the leader that wrote the record, carried to
-every follower with it. Clients see nothing: reads, offsets and payloads are
-unchanged. Finalize `generation_start` first; the control plane refuses this
-one until it is.
-
-```sh
-felixctl features finalize record_generations --dry-run
-felixctl features finalize record_generations --yes
-```
-
-- **It is the one-way step.** A broker older than this release refuses to
-  open a v9 segment, so after the finalize no broker can be rolled back to
-  one. Take a backup first. Nothing changes on disk until you finalize: the
-  feature turns nothing on by being supported.
-- **Only new segments move.** The segment a log is writing when the broker
-  hears of the finalize is never rewritten. The log moves at its next roll,
-  so a quiet stream can stay on the older format for a while.
-- **Committed votes.** The same gate lets a shard save a committed vote,
-  which the previous release also refuses. Nothing commits a vote yet.
-- **A data directory that has a v9 segment** joins a cluster only once that
-  cluster has finalized `record_generations`. The broker writes a
-  `record-generations` marker in the data directory before the first v9
-  segment, and a broker holding it that registers with a fleet that has not
-  finalized the feature deregisters and stops with an error saying so.
-- **A new cluster** does not finalize it; it stays the operator's step until
-  replicated clusters are measured with it on. A single broker has no fleet
-  and stays on the older format.
-- **Records written before the finalize** keep no generation. A follower on
-  v9 stores them as written by an unknown generation (0) rather than guess.
+- A new cluster starts with it finalized.
 
 A control plane older than fleet features sends none, so brokers keep them
 all off. Under the Raft backend a broker's features are kept, and a feature
@@ -783,9 +606,9 @@ second of it starting on a build at the group's version.
 
 ### Storage format: the one that does not roll back
 
-The format version is in every segment header, and one newer than the build
-knows is a `Corruption`, not a warning. A broker will not open a log written
-by a newer build.
+The format version is in every segment header, and one the build does not
+read, older or newer, is a `Corruption`, not a warning. A broker will not open
+a log written by another format version.
 
 That makes a storage format bump irreversible without restoring from backup: a
 broker that has written one segment at the new version cannot be rolled back to
@@ -793,42 +616,21 @@ the old build, because the old build refuses to read its own data directory.
 
 Two things soften it, and neither is a rollback path:
 
-- **Indexes are derived.** A `.index` file whose version does not match is
+- Indexes are derived. A `.index` file whose version does not match is
   rebuilt from the segment it describes, so the index format can change freely.
-- **The generation history is derived too.** An `epochs` file that is absent,
+- The generation history is derived too. An `epochs` file that is absent,
   short, or fails its checksum reads as empty rather than failing, which costs
   automatic divergence repair and never a record.
-
-Shard state files beside the segments are not versioned with them. The
-`ballot` file a replica keeps from this release on, naming the leader it
-accepted its generation from, is new: an older build ignores it and opens the
-shard as before, so rolling back is safe. Rolling forward again, the first
-leader to reach a replica at its accepted generation is recorded as the one it
-accepted.
 
 **So before an upgrade that changes `FORMAT_VERSION`: take a backup, and treat
 the rollout as one-way.**
 
-The current build reads format 9 but writes 3, which the previous release
-reads, so upgrading to it is still reversible. It moves a log to a newer
-version only to hold a record that needs it, and writes each such record only
-once something enables it: a v4 segment for a generation-start record, once
-`generation_start` is finalized (see [`generation_start`](#generation_start)
-above); v5 for an atomic commit, once `atomic_commit` is; and v6 for a record
-with its publisher, once `publisher_principal` is, or on a single broker with
-`FELIX_RECORD_PUBLISHERS=true` (see
-[`publisher_principal`](#publisher_principal)); and v7 for a head trim, once
-`head_trim` is, or from the start on a single broker (see
-[`head_trim`](#head_trim)); and v8 for a record with a key or headers, once
-`record_headers` is, or from the start on a single broker (see
-[`record_headers`](#record_headers)); and v9 for every new segment of a
-stream log, once `record_generations` is (see
-[`record_generations`](#record_generations)), and never on a single
-broker. Every MQTT message carries headers, so an
-MQTT publish to a mounted stream is what moves that stream's logs to v8;
-mounting the stream is the explicit step that opts in, and a broker that
-refuses headers refuses the MQTT publish too. Each of those is the one-way
-step. Consumer-group cursors are not in the segment format but have a layout
+This build reads and writes storage format 9 only. A segment of any other
+version is refused at open, before any record is read, so a data directory an
+older release wrote does not open on this build and nothing in it is cut. 0.8
+starts fresh: move to it with a new data directory. Generation-start records,
+atomic commits, publishers, trims, and keys and headers all go into the same
+version 9 segment once their feature is enabled. Consumer-group cursors are not in the segment format but have a layout
 of their own: a cluster moves to the newer one once
 [`group_cursor_dependencies`](#group_cursor_dependencies) is finalized, and a
 single broker from the start, after which an older build cannot read that
@@ -896,16 +698,12 @@ keeps retrying in each case and never starts without the check.
 ### The cluster's shard engine
 
 The same record holds the cluster's **shard engine**, the engine that
-replicates durable stream shards: `hybrid` (the default) or `raft`. The
-control plane takes it from its own `FELIX_SHARD_ENGINE` when the group
-forms and never changes it. Changing `FELIX_SHARD_ENGINE` on the control
-plane later only logs a warning.
-
-A broker running a different engine from the record refuses to start and
-names both. Set the broker's engine to the recorded one. A cluster that should
-run the other engine is created afresh: a new control-plane store and empty
-broker data directories, with `FELIX_SHARD_ENGINE` set on the control plane
-from its first start.
+replicates durable stream shards: `raft`. It is the only engine
+a broker or control plane runs. `FELIX_SHARD_ENGINE` is retired: unset or
+`raft` start, and `hybrid`, the replication protocol 0.7 used, is refused with
+"FELIX_SHARD_ENGINE=hybrid is refused". A group formed by an older control
+plane that recorded `hybrid` is not migrated. Start a new cluster with a new
+control-plane store and empty broker data directories.
 
 ## Upgrade order
 
@@ -916,10 +714,9 @@ For a release that changes none of the versions above (the ordinary case):
    hold while it is away. Under the Raft backend, restarting the *leader* pauses
    metadata writes for one election (about 1.2s).
 2. **Brokers**, one at a time, waiting for each to report ready and for its
-   shards to be back in their replica sets before the next. `GET
-   /replication/halted` on the metrics port should be empty before continuing.
-   A replica that halted during the previous restart is one that will not be
-   there for the next.
+   shards to be back in their replica sets before the next. `felix_broker_raft_shards_stopped_on_storage_error` on the metrics port should
+   be `0` before continuing. A copy that stopped during the previous restart is
+   one that will not be there for the next.
 3. **Clients**, whenever. The protocol negotiates.
 
 If the release changes `INTERNAL_VERSION`, step 2 is not rolling: stop every
@@ -952,12 +749,10 @@ one group.
 namespaces, streams, caches, consumer checkpoints, signing keys (so every
 issued token stops working) and shard assignments. The brokers' data does
 not carry over either, since the new group knows nothing of the old streams
-and caches. Wipe the brokers too. A broker with `FELIX_NODE_TOKEN` set
-refuses to start on its 0.7 data directory: the directory holds data but names
-no group id, and the new group recorded its id on an empty catalog (see
-[A recreated control plane](#a-recreated-control-plane)). A broker without a
-node token only logs a warning and starts on the old data, so do not rely on
-the refusal.
+and caches. Wipe the brokers too. A 0.8 broker refuses to start on a 0.7 data
+directory that holds a log, with or without a control plane; see
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/#what-08-does-with-a-07-data-directory)
+for exactly what it checks.
 
 **How to move a cluster to 0.8.**
 
@@ -968,6 +763,9 @@ the refusal.
    new cluster.
 4. Start every broker on 0.8 with an empty data directory.
 5. Recreate tenants, namespaces, streams and caches, and issue new tokens.
+
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/) has the same steps with
+commands.
 
 **Going back.** Stop everything and start 0.7 on the directories kept in
 step 2. Do not start 0.7 on a directory 0.8 wrote: 0.7 does not recognise
@@ -988,24 +786,6 @@ step 2. Do not start 0.7 on a directory 0.8 wrote: 0.7 does not recognise
 | `INTERNAL_VERSION` | Cutover again, in both directions |
 | `FORMAT_VERSION` | **Not possible.** Restore from backup |
 
-A broker rolled back from 0.7 can refuse a shard's replica set file. In the
-short window before a 0.7 broker reads whether `joint_fence` is finalized, it
-keeps older replica sets in that file, and an older build fails to open a log
-whose file has them. Start the broker on 0.7 again and roll it back once the
-shard's next replica set is written; a broker that knows `joint_fence` is off
-drops the older sets at that write.
-
-Rolling a broker back below 0.7 and forward again can leave it doubting every
-copy it holds. 0.7 keeps `copy-trust` in the data directory, stamped with the
-directory's storage id. If the older build gave the directory a new id while
-it ran (after a machine crash, for example), the next 0.7 start finds a stamp
-that does not match and treats every copy as untrusted, possibly short, and
-led here before a crash. Each copy clears once its shard's leader ships to it.
-Until then an older broker's failover fence to that copy is refused, so a
-shard whose leader is down at that moment fails over only on its other
-copies. Roll forward while the shards' leaders are up, and let each broker
-catch up on its shards before you move to the next one.
-
 ## What this does not cover
 
 Topology, install steps and replacing a persistent volume are on
@@ -1016,8 +796,8 @@ removing a broker have their own page:
 The two observable checks available during any upgrade:
 
 ```bash
-# Which replicas replication has stopped for. Empty before you continue.
-curl -s http://broker:8080/replication/halted | jq
+# Copies stopped by a storage error. Zero before you continue.
+curl -s http://broker:8080/metrics | grep felix_broker_raft_shards_stopped
 
 # What a broker would actually run with, without starting it.
 felix-broker --print-config
@@ -1030,7 +810,7 @@ rollout is in progress.
 
 Forwarded publishes and cache operations carry the client's credential on
 kinds of their own, and an upgraded owner refuses the credential-less legacy
-kinds. That refusal is the fix, not a side effect. During a rolling broker
+kinds. That refusal is the fix. During a rolling broker
 upgrade the two builds meet in both directions, and they behave differently:
 
 - **Upgraded broker forwarding to an old owner.** The old owner answers
@@ -1040,7 +820,7 @@ upgrade the two builds meet in both directions, and they behave differently:
 - **Old broker forwarding to an upgraded owner.** Refused `Unauthorized`, and
   the client's publish fails, until that broker is upgraded too.
 
-So the window is bounded by how long un-upgraded brokers keep forwarding to
-upgraded ones: upgrade brokers quickly and in one pass, and expect publishes
+The window lasts as long as un-upgraded brokers keep forwarding to
+upgraded ones, so upgrade brokers quickly and in one pass, and expect publishes
 that cross the boundary in that direction to fail with `Unauthorized` while it
 is open. Rolling back closes it the same way in reverse.

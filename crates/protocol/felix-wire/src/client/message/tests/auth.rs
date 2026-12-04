@@ -409,7 +409,7 @@ fn the_flags_extension_survives_the_round_trip_both_ways() {
         client_features_hi: None,
         client_flags_ext,
     };
-    assert!(json(auth.clone()).contains(r#""client_flags_ext":1"#));
+    assert!(json(auth.clone()).contains(r#""client_flags_ext":3"#));
     assert_eq!(
         Message::decode(auth.encode().expect("encode")).expect("decode"),
         auth

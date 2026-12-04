@@ -561,9 +561,12 @@ pub(crate) async fn run<M: Member>(
     mut driver: Driver<M>,
     mut target: watch::Receiver<Option<Told>>,
     mut lead: watch::Receiver<Lead>,
-    mut preferred: watch::Receiver<Option<String>>,
+    mut preferred: watch::Receiver<Option<super::placed::Preferred>>,
     stop: CancellationToken,
 ) {
+    // Logged when it changes, so a stalled change says why without a line
+    // per look.
+    let mut last: Option<Pass> = None;
     loop {
         let goal = target.borrow_and_update().clone();
         driver.placing.prefer(preferred.borrow_and_update().clone());
@@ -573,13 +576,24 @@ pub(crate) async fn run<M: Member>(
         let pass = tokio::select! {
             biased;
             () = stop.cancelled() => break,
-            pass = driver.pass(goal.as_ref()) => pass,
+            // Boxed: a pass is most of this future's size, and the future
+            // lives as long as the group while a pass runs only now and then.
+            pass = Box::pin(driver.pass(goal.as_ref())) => pass,
         };
         if let Pass::Broken(broken) = &pass {
             tracing::error!(member = %driver.member.me(), %broken, "a group's membership is no longer driven in this term");
         }
         if let Pass::Refused(err) = &pass {
             tracing::warn!(member = %driver.member.me(), error = ?err, "a membership step was refused");
+        }
+        if last.as_ref() != Some(&pass) {
+            let version = goal
+                .as_ref()
+                .and_then(|told| told.target.as_ref())
+                .map(|target| target.version);
+            let term = goal.as_ref().map(|told| told.term);
+            tracing::info!(member = %driver.member.me(), ?pass, ?version, ?term, "membership driver");
+            last = Some(pass.clone());
         }
         let wait = driver.after(&pass);
         if pass == Pass::Closed {

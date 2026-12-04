@@ -8,7 +8,8 @@ publishes the assignment feed brokers follow. It is never on the data path.
 This page documents its endpoints and how brokers and operators use them.
 
 Every route is plain HTTP and JSON under `/v1`. The control plane also serves
-its OpenAPI document at `/v1/openapi.json`. A browsable reference page is available but off by default; see [Viewing the API document](#viewing-the-api-document).
+its OpenAPI document at `/v1/openapi.json`. A browsable reference page exists
+but is off by default; see [Viewing the API document](#viewing-the-api-document).
 
 ## Authentication and Token Exchange (HTTP)
 
@@ -43,9 +44,9 @@ Content-Type: application/json
 }
 ```
 
-`requested` and `resources` narrow the permissions RBAC grants and never widen
-them, as a cross product of actions and resources. `permissions` narrows by
-`action:object` pairs instead, each on its own, so a token can subscribe to one
+`requested` and `resources` can only narrow the permissions RBAC grants, as a
+cross product of actions and resources. `permissions` narrows by
+`action:object` pairs, each on its own, so a token can subscribe to one
 stream and publish to another:
 
 ```json
@@ -61,10 +62,10 @@ stream and publish to another:
 `permissions` must come with `"requested": []` and no non-empty `resources`,
 or the request is a `400`; a pair that does not parse is a `400` too. The empty
 `requested` makes an older control plane, which ignores `permissions`, refuse
-rather than mint full rights. With the Raft store a pair narrowing is a `409`
-until every member supports it. If nothing is left, the exchange returns `403`. `audience` picks who the
-token is for: `felix-broker` (the default) or `felix-controlplane` for this
-API. A token is accepted by one of the two, never both.
+instead of minting full rights. With the Raft store a pair narrowing is a `409`
+until every member supports it. If nothing is left, the exchange returns `403`.
+`audience` picks who the token is for: `felix-broker` (the default) or
+`felix-controlplane` for this API. Only one of the two accepts a given token.
 
 `actor_token` (RFC 8693) is for a gateway that will delegate the token it is
 exchanging for: its own `felix-controlplane` token, holding
@@ -86,12 +87,12 @@ token was issued before a revocation of it or RBAC no longer grants it
 ```
 
 That code means the gateway's own token was refused. A user who lacks
-permissions is still a `403` with code `forbidden`, so a gateway can tell the
-two apart by `code` without reading `message`. With the Raft store it is a `409` until every
-member supports it.
+permissions still gets a `403` with code `forbidden`, so a gateway can tell the
+two apart by `code` without reading `message`. With the Raft store it is a
+`409` until every member supports it.
 
-A delegating gateway gets the broker token its own shared connections
-authenticate with by sending `{"requested": [], "permissions": []}`. For a
+A delegating gateway gets the broker token for its own shared connections
+by sending `{"requested": [], "permissions": []}`. For a
 principal that holds `token.delegate:tenant:{tenant_id}`, that mints a
 connection-only token: the gateway's `sub` and no permissions, so it opens a
 connection and can do nothing on it. Refreshing it checks `token.delegate`
@@ -109,10 +110,22 @@ Content-Type: application/json
 { "refresh_token": "<opaque>" }
 ```
 
-The answer has the same shape as the exchange's. A refresh token is single-use:
-each refresh returns its replacement. It lasts `FELIX_REFRESH_TOKEN_TTL_SECONDS`
-(30 days by default). The token keeps the audience its exchange chose, and
-naming a different `audience` is a `400`.
+The answer has the same shape as the exchange's. A refresh token works once;
+each refresh returns its replacement. The chain lasts
+`FELIX_REFRESH_TOKEN_TTL_SECONDS` (30 days by default) from the exchange, and a
+replacement expires when the chain does, so `refresh_expires_in` counts down.
+The access token a refresh mints expires by then too. A chain with no IdP token
+behind it, such as a broker's node credential, slides instead: each refresh
+starts a full TTL.
+The token keeps the audience its exchange chose, and naming a different
+`audience` is a `400`.
+
+The exchange's `expires_in` is shorter than the access TTL when the IdP token
+expires sooner, since the Felix token never outlives it. The issuer's
+`refresh_ttl_seconds` and the IdP token's `felix_refresh_ttl` claim (seconds)
+can shorten the chain but never lengthen it. When the shortest of the three is
+0, the exchange answers without `refresh_token` and `refresh_expires_in`. A
+malformed `felix_refresh_ttl` refuses the exchange with `401`.
 
 ### POST /v1/tenants/{tenant_id}/token/delegate
 
@@ -146,10 +159,9 @@ The caller needs `token.delegate:tenant:{tenant_id}`; `tenant.manage` does not
 imply it. The subject token must be a broker token of the same tenant that is
 not already delegated, and its `may_act` must name the caller: it has to come
 from an exchange (or a refresh of one) that sent the caller's token as
-`actor_token`. A subject token with no `may_act` is refused unless the control
-plane runs with `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS=true`. The result has the subject token's `sub`, `act:
-{"sub": "<caller>"}`, its permissions or the subset `permissions` keeps (never
-wider), and expires no later than the subject token. `subject_token_type` and
+`actor_token`. A subject token with no `may_act` is refused. The result has the subject token's `sub`, `act:
+{"sub": "<caller>"}`, and its permissions or the subset `permissions` keeps
+(never wider). It expires no later than the subject token. `subject_token_type` and
 `permissions` are optional. No refresh token is issued.
 
 `400` for a wrong `grant_type` or `subject_token_type` or a malformed
@@ -159,7 +171,7 @@ or was not minted for the caller, or nothing is left after narrowing.
 
 ### Configuring Allowed IdPs
 
-IdP allowlists are stored per tenant in the control plane database (`idp_issuers` table) and can be managed via the admin HTTP endpoints below (or directly in the store for tests/dev).
+IdP allowlists are stored per tenant in the control plane database (`idp_issuers` table). You manage them through the admin HTTP endpoints below, or directly in the store for tests and dev.
 
 Required fields:
 - `issuer` (iss)
@@ -170,13 +182,18 @@ Required fields:
   as a JWKS document, so the control plane never fetches for the issuer)
 - optional `single_use_jti` (accept each token's `jti` once) and
   `max_token_lifetime_seconds` (refuse a token whose `exp - iat` is larger)
+- optional `refresh_ttl_seconds`: the longest refresh chain an exchange of this
+  issuer's tokens starts, never past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. `0`
+  issues no refresh token. Setting it needs every control plane member at
+  metadata level 59 (`409` until then)
 
 ### Admin API: IdP Issuers
 
 IdP issuer admin endpoints require `tenant.manage` on `tenant:{tenant_id}`.
 That is enough to add an issuer no other tenant trusts. Changing an existing
-issuer's keys (`jwks_url`, `discovery_url`, `jwks`), its `single_use_jti` or
-`max_token_lifetime_seconds`, `audiences` or `claim_mappings`,
+issuer's keys (`jwks_url`, `discovery_url`, `jwks`), its `single_use_jti`,
+`max_token_lifetime_seconds` or `refresh_ttl_seconds`, `audiences` or
+`claim_mappings`,
 registering an issuer another tenant already trusts, and deleting an issuer
 also need `tenant.manage:cluster:*`, because those settings decide which
 principals and groups the issuer's tokens become.
@@ -217,9 +234,11 @@ An issuer can carry its keys inline instead:
 
 `jwks` excludes `jwks_url` and `discovery_url`. It holds 1 to 16 RSA or EC
 keys with distinct `kid`s, so a rotation can overlap two. With
-`single_use_jti` (which needs a `max_token_lifetime_seconds` of at most 600) a token exchanges once; the record is kept in memory by each
-control plane replica, so it holds per replica and does not survive a restart
-(a restarted replica refuses tokens issued before it started). See
+`single_use_jti` (which needs a `max_token_lifetime_seconds` of at most 600) a token exchanges once across the whole control plane. Each
+exchange records the token's `jti` in the replicated metadata log before it
+answers, so a replay to another replica, after a restart, or after a leader
+change is refused with `401`. Until every control plane member is at metadata
+level 58 such a token is refused with `409`. See
 [Auth](https://github.com/GetFelix/felix/blob/main/docs/auth.md#admin-api-preferred)
 for the details and limits.
 
@@ -257,6 +276,15 @@ tenant by hand. See [Revoking a principal](https://github.com/GetFelix/felix/blo
   "tenant_id", "principal_id", "revoked_at"}], "next_seq"}`, each principal
   once at its latest revocation, `principal_id` `*` for a whole tenant.
 
+### Audit log
+
+- `GET /v1/audit?after=<seq>&limit=<n>` -> requires `audit.view:cluster:*`.
+  Up to `n` (default 100, at most 1000) records after `seq`, oldest first:
+  `{"records": [{"seq", "at_ms", "member", "listener", "peer", "method",
+  "route", "path", "tenant", "subject", "actor", "cert_sha256", "credential",
+  "status", "refusal", "suppressed"}], "oldest_seq", "last_seq"}`. Fields
+  that do not apply are left out. See [Audit log](/security/audit-log/).
+
 ### Admin API: Refresh-token revocation and signing keys
 
 Both require `tenant.manage` on `tenant:{tenant_id}`.
@@ -278,8 +306,8 @@ The waits between the steps are in the auth design doc's rotation section.
 
 Every admin endpoint needs a token minted with `"audience": "felix-controlplane"`.
 
-Scope is enforced server-side. Callers can only mutate rules/assignments within
-their own RBAC scope (tenant/namespace/stream/cache).
+The server enforces scope. Callers can only change rules and assignments
+within their own RBAC scope (tenant, namespace, stream or cache).
 
 Canonical object grammar for RBAC policy payloads:
 - `tenant:{tenant_id}`
@@ -337,20 +365,21 @@ supports and the ones an operator has enabled:
   "enabled": [], "serving_nodes": 3 }
 ```
 
-A broker reports twenty features: `generation_start`, `majority_ack`,
+A broker reports twenty-two features: `generation_start`, `majority_ack`,
 `lease_free_reads`, `jump_hash_routing`, `atomic_commit`,
 `publisher_principal`, `fenced_caches`, `stream_incarnations`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
-`record_generations`, `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
-`raft_follower_read` and `raft_written_commit`. Two more, `joint_fence` and `replica_election`, are never reported: an operator finalizes them once the
-brokers offer the peer capabilities they need (see
-[Failover without the control plane](/deployment/failover-without-control-plane/#turning-it-on)).
+`raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
+`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform` and `raft_abandon`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
+`generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them, so a broker that predates them is still refused once they are enabled. `lease_free_reads` is reported unless the broker runs with `FELIX_QUORUM_READS=lease`.
+Two more, `joint_fence` and `replica_election`, belonged to the 0.7 replica election, which is gone with the 0.7 replication protocol. No broker reports the capability they need, so the finalize is refused (see
+[Retired variables](/reference/environment-variables/#retired-variables)).
 
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
-(`node.manage:cluster:*`) enables a feature, and is refused with 409 unless
-every live or draining broker supports it. It is also refused before the
-features it only works alongside: `majority_ack` and `record_generations`
+(`node.manage:cluster:*`) enables a feature, and answers 409 unless every
+live or draining broker supports it. It also answers 409 until the features
+it only works alongside are finalized: `majority_ack`
 before `generation_start`, `raft_head_trim` before `head_trim`,
 `raft_record_headers` before `record_headers`, `raft_atomic_commit` before
 `atomic_commit`, `raft_stream_purge` before `head_trim` and `raft_head_trim`,
@@ -374,7 +403,7 @@ is refused with 409 naming it. `felixctl features ls` and
 
 `cluster:*` sits outside the tenant hierarchy and no tenant scope contains it,
 so a tenant admin cannot grant themselves cluster access. The tenant comes from
-the token's own `tid` claim rather than a path segment, and only selects which
+the token's own `tid` claim, not a path segment, and only selects which
 signing keys to verify against.
 
 `POST /v1/nodes/{node_id}/drain` marks a broker as leaving: it keeps serving,
@@ -406,7 +435,7 @@ cover.
 
 ### Shard moves and placement
 
-What an operator uses to steer shard moves; the walk-through is
+Operators use these to steer shard moves; the walk-through is
 [Moving shards by hand](/deployment/moving-shards/), and
 `felixctl` (`shard moves`, `shard move`, `placement ...`) is a command-line client of these endpoints. Reads
 take `node.view:cluster:*`; the rest take `node.manage:cluster:*`.
@@ -419,7 +448,7 @@ take `node.view:cluster:*`; the rest take `node.manage:cluster:*`.
 | `POST /v1/shard-moves` | start moving a shard's leadership to a node |
 | `DELETE /v1/shard-moves/{tenant_id}/{namespace}/{name}/{shard}` | cancel a shard's move; `?kind=cache` for a cache shard |
 | `POST /v1/placement/pause`, `POST /v1/placement/resume` | stop and restart placement's own moves |
-| `POST /v1/placement/abandon/{tenant_id}/{namespace}/{name}/{shard}` | give up a stranded durable shard's log and place the shard afresh. **This loses data**: records only the old leader held are gone, acknowledged ones included. 409 `not_stranded` if the leader is serving or a replica can take over |
+| `POST /v1/placement/abandon/{tenant_id}/{namespace}/{name}/{shard}` | give up a stranded durable shard's log and place the shard afresh. **This loses data**: records only the old leader held are gone, acknowledged ones included. 409 `not_stranded` if the leader is serving or a replica can take over. On Raft it starts the next group epoch empty on one copy, whatever the replication factor; 409 `not_declared_dead` until every broker placed in the epoch is declared dead, `abandon_unsupported` until the fleet finalizes `raft_abandon`, `abandon_refused` when the store refuses the write, including until the restore time line is a full gap (2^32) above the last epoch's start: about four and a half minutes after that epoch began when the control-plane clocks agree within about four minutes, longer if its clock ran ahead (see per-shard-raft.md, "Abandoning a lost group") |
 | `POST /v1/placement/seal/{tenant_id}/{namespace}/{name}/{shard}` | order the seal that starts a stream shard's switch to the Raft engine. The shard is closed until its leader reports the seal or gives it up. 409 `raft_unavailable` until the fleet has finalized `shard_raft` (no release reports it yet), `not_sealable` for a shard that is not active, is moving, already switched, or led by a node with no copy id among the assignment's members. A second order on a sealed shard seals it again at the next generation and gives up the first. Stream shards only |
 
 ```http
@@ -445,7 +474,7 @@ span once the move cuts over, counting a broker without a zone as one of its
 own. A move that narrows the spread is started anyway and logged as a
 warning; see [Zones](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#zones).
 
-A start is refused where placement would not make the move: 404
+A start is refused when placement would not make the move: 404
 `unknown_shard` or `unknown_node`, or 409 `destination_not_live`,
 `already_leader`, `at_capacity`, `already_moving`, `leader_unavailable` or
 `move_limit`. A cancel answers `cancel` before the fence and `retake` after
@@ -453,17 +482,26 @@ it, when the leader that stopped serves again at a new generation; with no
 move in progress it is 409 `not_moving`. A start, a cancel and an abandon on
 a shard that switched to Raft are 409 `switched`. On a cluster that runs
 durable streams on Raft, a start names another member of the shard's set
-leader in one write, answered with step `raft_leader`, and a destination
-outside the set is 409 `not_a_member`. Under `replica_election`, a start is
-409 `set_change_pending` while a cut-over's change of replica set waits for
-the leader to report it on both sets; a cancel drops that change and keeps
-the old set (`pending_set_cancelled`).
+leader in one write, answered with step `raft_leader`, and gives a
+destination outside the set the leader's seat, answered with step
+`raft_replace`; the shard's group then changes its membership. That second
+kind is 409 `member_down` while a member is not serving, `set_unsettled`
+while the group's target for its current set is not stored,
+and `not_a_member` while the destination is still being added. A one-member
+group first grows to its leader and the destination; placement drops the old
+broker once the destination votes. Moving it back to the old broker before
+then is answered with step `raft_move_undone`, and is 409 `member_down` once
+the destination votes and is not serving, or `set_unsettled` until the grown
+set's copy ids and voters are reported. A write the store refuses as the shard
+stands is 409 `conflict`; read the shard and retry. A start on an in-memory stream's
+shard releases it to the destination, answered with step `owner_released`:
+the owner is named again `draining` with the destination as successor, and
+the destination is named owner once the owner reports the shard closed on a
+heartbeat. The new owner starts empty.
 
 `GET /v1/shard-moves` lists each move's `step` (`staged`, `fenced`,
 `replacing`, `restoring`), `reason` (`drain`, `balance`, `operator`,
-`replace`, `restore`), start
-time, and from the leader's latest report `lag_records`, `caught_up` and
-`drained`. `GET /v1/placement/plan` lists each shard the next pass would act
+`replace`, `restore`), and start time. `GET /v1/placement/plan` lists each shard the next pass would act
 on with its `action` (`place`, a move step, `waiting`, `settling` or
 `unplaceable`) and the assignment it would write or the reason it cannot.
 `settling` is a new shard held back while a young cluster has fewer live
@@ -471,18 +509,18 @@ brokers than its replication factor (`FELIX_PLACEMENT_SETTLE_MS`).
 
 ### Tenants, namespaces, streams and caches
 
-Every resource endpoint takes a Felix bearer token, checked before anything
-else. A tenant that does not exist has no signing keys, so a request against
-it answers `401` whatever the token says. A `404` would reveal whether the
-tenant exists.
+Every resource endpoint takes a Felix bearer token, and the control plane
+checks it first. A tenant that does not exist has no signing keys, so a request
+against it answers `401` whatever the token says. A `404` would reveal whether
+the tenant exists.
 
 | Endpoint | Requires |
 | --- | --- |
 | `GET`/`POST /v1/tenants`, `DELETE /v1/tenants/{id}` | `tenant.manage:cluster:*` |
 | `/v1/tenants/{t}/namespaces[/{ns}]` | `ns.manage` over `namespace:{t}/{ns}`, from a `t` token |
-| `/v1/tenants/{t}/namespaces/{ns}/streams[/{s}]` | `stream.manage` over `stream:{t}/{ns}/{s}`, from a `t` token |
+| `/v1/tenants/{t}/namespaces/{ns}/streams[/{s}]` | `stream.manage` over `stream:{t}/{ns}/{s}`, from a `t` token. A create without a `mount` also takes `stream.create` |
 | `/v1/tenants/{t}/namespaces/{ns}/caches[/{c}]` | `cache.manage` over `cache:{t}/{ns}/{c}`, from a `t` token |
-| `POST /v1/tenants/{t}/namespaces/{ns}/resources` | `stream.manage` and `cache.manage` over every item in the batch, from a `t` token |
+| `POST /v1/tenants/{t}/namespaces/{ns}/resources` | `stream.manage` or `stream.create` over every stream (`stream.manage` for a `mount`) and `cache.manage` over every cache, from a `t` token |
 | `/v1/{tenants,namespaces,streams,caches}/{snapshot,changes}` | `node.view:cluster:*` |
 
 ```http
@@ -510,6 +548,8 @@ one is refused with `400`, and omitting it places the stream anywhere. An
 operator move to a broker outside the allowed regions is refused with `409`
 and code `region_not_allowed`. A move to a broker registered with
 `FELIX_NODE_ROLE=internal` is refused with `409` and code `internal_node`.
+A move of a durable stream's or a cache's shard to a broker registered without
+durable storage is refused with `409` and code `no_durable_storage`.
 `PATCH /v1/nodes/{id}` with `"internal": true|false` sets or clears that role and
 needs `node.manage` on `cluster:*`; `labels` edits never change it.
 
@@ -577,8 +617,8 @@ field in place of `stream`, and carried on the cache's `Deleted` change as
 
 A cache takes `consistency` the same way, `"Leader"` when omitted. Under
 `"Quorum"`, puts, deletes and counter adds are acknowledged only once a
-majority of the shard's replicas hold them. How gets confirm the leader is set
-by the broker's `FELIX_QUORUM_READS`.
+majority of the shard's replicas hold them. Gets confirm the leader with a
+read-index round.
 
 ```http
 POST /v1/tenants/t1/namespaces/payments/caches
@@ -611,16 +651,29 @@ GET /v1/tenants/t1/namespaces/payments/streams?limit=100&cursor=InMyIg
 
 The tenant catalog (which tenants exist) is cluster metadata, so creating,
 listing and deleting tenants takes the same kind of operator credential as
-managing the fleet, and deleting is operator-only even for the tenant's own
-admin. The feeds are what brokers seed from, and take the broker's own
-credential (`FELIX_NODE_TOKEN`), the same one that reads the shard-assignment
-watch. An operator credential comes out of bootstrap the same way a broker's
-does: a policy granting the cluster actions to a role, and an exchange.
+managing the fleet. Even a tenant's own admin cannot delete it. Brokers seed
+from the feeds with their own credential (`FELIX_NODE_TOKEN`), the same one
+that reads the shard-assignment watch. An operator credential comes out of
+bootstrap the same way a broker's does: a policy granting the cluster actions
+to a role, and an exchange.
 
 A create, update or delete of a tenant, namespace, stream or cache can answer
 `503`. Code `unavailable` means no Raft quorum committed the write in time and
 it may still land, so a retried create can answer `409` and a retried delete
-`404`. A stream or cache create answers `503` `not_ready` under Raft until the
+`404`.
+
+Deleting a durable stream or a cache, or the namespace or tenant holding one,
+answers `204` only once a majority of every voter set of its Raft groups has
+stopped its member, so the old groups can no longer acknowledge a write. A
+target replaced before the control plane reached metadata level 57 is not
+counted; a new control plane reaches that level within seconds of forming. A
+broker declared dead counts as stopped; one whose node record was deleted
+does not, so deleting the record of a node a fence waits on answers `409`
+until the node is declared dead.
+Brokers report that on their heartbeats. If that takes longer than 20 seconds
+the delete answers `503` `deleting`: the stream or cache is gone, but a create of the
+same name answers `503` `deleting` until the fence completes, and retrying the
+delete waits on the same fence rather than answering `404`. A stream or cache create answers `503` `not_ready` under Raft until the
 group has recorded its identity, which takes a few seconds after it forms. It
 also answers `503` until every member has answered the version probe and at
 least one is below 32 (a group mid-upgrade).
@@ -660,16 +713,16 @@ Content-Type: application/json
 | `503` | `not_ready`: the Raft group has not recorded its identity yet; retry | nothing |
 
 A success lists every item in request order with `"status": "created"` or
-`"unchanged"`, so a caller that failed part-way sends the same batch again.
-Permission is checked for every item before anything is read. The new items
-are written in one Raft log entry, so a concurrent
+`"unchanged"`, so a caller that failed part-way can send the same batch again.
+The control plane checks permission for every item before reading anything.
+The new items go into one Raft log entry, so a concurrent
 create of the same name cannot leave part of a batch behind. See
 [Creating streams and caches together](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#creating-streams-and-caches-together)
 for the details.
 
 ### Internal Bootstrap API (Day-0)
 
-Used once per tenant to seed auth before any admin tokens exist. Disabled by default and bound to a separate internal address when enabled; the listener can additionally require mTLS (see [Security](/features/security/#bootstrap-mode-day-0)).
+Use it once per tenant to seed auth before any admin tokens exist. It is off by default, and when enabled it binds to a separate internal address; the listener can additionally require mTLS (see [Security](/security/authentication/#bootstrap-mode-day-0)).
 
 ```http
 POST /internal/bootstrap/tenants/{tenant_id}/initialize
@@ -699,7 +752,7 @@ bootstrapped flag only commits together with a complete seed.
 
 ### GET /v1/tenants/{tenant_id}/.well-known/jwks.json
 
-Fetch tenant signing keys (public JWKS) used by brokers to verify Felix tokens.
+Fetch the tenant's public signing keys (JWKS). Brokers use them to verify Felix tokens.
 
 **Response**:
 
@@ -727,18 +780,23 @@ The endpoints not covered above:
 | `PATCH /v1/tenants/{t}/namespaces/{ns}/streams/{s}` | change `retention`, `consistency`, `delivery`, `durable` or `mount`; every field is optional | `stream.manage` |
 | `PATCH /v1/tenants/{t}/namespaces/{ns}/caches/{c}` | change `display_name` | `cache.manage` |
 | `POST /v1/nodes` | register a broker; the answer carries the heartbeat interval, the expiry timeout and the enabled fleet features | `node.manage` over the node |
-| `POST /v1/nodes/{node_id}/heartbeat` | renew a broker's liveness; the body is `{"incarnation": n}` from its last registration, plus `"suspects"`, the leaders it cannot reach, when there are any, and `"placement_incarnation"`, the restore incarnation it has acknowledged, once a Raft data root is open; the answer carries the control plane's `placement_incarnation` once a restore has raised it | `node.manage` over the node |
-| `POST /v1/nodes/{node_id}/replica-status` | a leader reports which replicas hold each shard it leads, which failover reads to pick a successor, and per shard `by_round` when it serves without its lease, which placement needs before it acts on its followers' word (kept only when the body's `incarnation` is the node's current one); 409 if any shard's report was refused | `node.manage` over the node |
-| `POST /v1/nodes/{node_id}/raft-copy-id` | a broker reports the Raft copy id it holds for a shard on Raft. Once every broker in the set has one, the control plane writes the shard's target from them. The body carries `key`, `copy_id`, the `incarnation` and `registered_at_millis` from the reporting process's registration, and `shard_incarnation`, the stream incarnation of the copy's group. The time is there because a node deleted and registered again starts at incarnation 0 again. With `shard_incarnation` (metadata version 41) a shard that started on Raft takes ids too; without it, only one that switched from the hybrid. Answers `changed`, false when the id was already held; 409 for a shard not on Raft, a `shard_incarnation` other than the shard's, a broker outside the set, a report from an earlier process of the node, a target change while some registered broker has not acknowledged the placement incarnation, or a member below metadata version 36 | `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/heartbeat` | renew a broker's liveness; the body is `{"incarnation": n}` from its last registration, plus `"placement_incarnation"`, the restore incarnation it has acknowledged, once a Raft data root is open, and `"registered_at_millis"` from its registration; the answer carries the control plane's `placement_incarnation` once a restore has raised it, and `"register_again": true` when the beat came from above the node record's incarnation with the record's `registered_at_millis` and the node is live, as after a restore of an older backup. The broker then registers again without giving up its lease. The answer also lists `stream_fences` and `cache_fences`, deleted incarnations whose delete waits on this broker, and the next beat's `stopped_streams` and `stopped_caches` name those it holds no member of and has recorded deleted on disk. A beat may carry `released_shards`, the in-memory stream shards released from this broker that it has closed, each as `tenant_id`, `namespace`, `stream`, `shard` and the release's `generation`; from the node's current process, the control plane then names each one's successor owner | `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/raft-copy-id` | a broker reports the Raft copy id it holds for a shard on Raft. Once every broker in the set has one, the control plane writes the shard's target from them. The body carries `key`, `copy_id`, the `incarnation` and `registered_at_millis` from the reporting process's registration, and `shard_incarnation`, the stream incarnation of the copy's group. The time is there because a node deleted and registered again starts at incarnation 0 again. With `shard_incarnation` (metadata version 41) a shard that started on Raft takes ids too; without it, only one that switched from the hybrid. From metadata version 47 the body may also carry `group_epoch`, the group epoch the copy runs (left out while 0). Answers `changed`, false when the id was already held; 409 for a shard not on Raft, a `shard_incarnation` other than the shard's, a broker outside the set, a report from an earlier process of the node, a `group_epoch` other than the shard's, a target while some registered broker has not acknowledged the placement incarnation, or a member below metadata version 36 | `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/raft-floors` | a broker reports the committed log id of each Raft group it leads, once a second in one batch. Each entry in `floors` carries `key`, the stream `incarnation`, the reform `epoch` (left out while 0), and the commit's `index` and `term`. It sets the shard's exact last committed log id for the current epoch when higher, and raises its `offset_floor`, the highest committed index of any epoch, which never drops. An entry the control plane cannot use (a missing or hybrid shard, another incarnation or epoch, a higher index at a lower term) is skipped and the rest still apply. Answers `raised`, how many floors moved; 400 for more than 1024 entries; 409 for the whole batch when a member is below metadata version 38 | `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/declare-dead` | an operator declares a broker's data directory gone for good. The control plane cannot check that the broker stopped (Down means only that heartbeats stopped), so the operator must first stop the process or fence the host and lose the disk. Records the node with its registered `storage_id`, kept for good; a registration under that storage id, or with none from that node, is refused from then on. Answers the record; 404 for an unknown node; 409 while the node is live or draining, when it reported no storage id, or when a member is below metadata version 42 | `node.manage` on `cluster:*` |
 | `GET /v1/fleet/declared-dead` | every data directory declared dead, as `node_id` and `storage_id` | `node.view` on `cluster:*` |
+| `POST /v1/raft/reform/plans` | an operator starts a read-only re-form plan (`{"scope": "cluster"}` or `{"scope": {"node": "<id>"}}`) for the Raft stream shards in scope ("Re-forming a group" in `docs/per-shard-raft.md`). Answers `plan_id` at once; brokers are surveyed in the background. Writes nothing. With `restore` (`{"point": name, "taken_at_millis": t, "shards": [{"key": ..., "incarnation": i, "end": offset}], "offset_gap": n, "accept_short_gap": bool}`, what `felixctl raft reform plan --restore-point` sends), each shard re-forms from that backup point: a shard the point does not name, names at another incarnation, or whose base does not end at `end` is `blocked`, and the next epoch's first index is at least `end` and at least 2^14 times the control plane's clock at plan creation in Unix milliseconds plus `offset_gap` (default 2^40); the plan shows that time as `planned_at_millis`, and `taken_at_millis` is only shown. A shard whose time line plus gap is not far enough above its floor and every earlier epoch's first index is `blocked` until it is (see "A restore from a backup point is a re-form" in `docs/per-shard-raft.md`). 400 for an `offset_gap` above 2^40, or below 2^32 without `accept_short_gap`. The plan is held by the metadata Raft leader for its term; 409 when that leader runs a version without plans | `node.manage` on `cluster:*` |
+| `GET /v1/raft/reform/plans/{plan_id}` | reads a plan: its `state` (`surveying`, then `done`) and per shard `state` (`surveying`, `reform`, `blocked` or `left_alone`), `reason`, `round`, `waiting_on`, and for `reform` the `plan`: source copy, base, first index, voters, learners, `marked`, `cut_by_vote`, `needs_accept_loss` and `dropped`. 404 for an unknown plan, also after a leader change: plan again | `node.manage` on `cluster:*` |
+| `POST /v1/raft/reform/plans/{plan_id}/apply` | an operator applies a plan they read (`{"accept_loss": [<shard key>, ...]}`): each shard marked `reform` is stopped on every broker, planned again from the stopped copies, and written as its next epoch only if that plan equals the one read ("Applying a plan" in `docs/per-shard-raft.md`). A shard whose plan may lose acknowledged records is skipped unless its key is in `accept_loss`. A plan made before another plan whose epoch write for the shard went through ends `stale`: its first index would be lower. Answers `applying`, the number of shards that started; progress is each shard's `apply` in `GET /v1/raft/reform/plans/{plan_id}` (`stopping`, `writing`, `starting`, then `started`, `skipped`, `stale`, `changed`, `left_alone` or `failed`). 409 for an unknown or still-surveying plan | `node.manage` on `cluster:*` |
+| `GET /v1/nodes/{node_id}/reform/surveys` | a broker reads the surveys its node is asked to answer: plan id, round, shard, incarnation, epoch and the probe indexes | `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/reform/reports` | a broker answers surveys (`{"reports": [{"plan_id": ..., "round": n, "key": ..., "report": ...}]}`), at most 1024. An answer counts only for the current round of its plan and only from a broker that round asked; the rest are counted as `ignored`. Answers `accepted` and `ignored` | `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/reform/alone` | a broker that holds the only copy of a replication factor 1 group asks for its next epoch (`{"key": <shard key>, "start": <plan>}`, the plan naming this broker alone in `voters` and `starts` with no `dead`). The epoch is written only if the group is alone on the broker: replication factor 1, only this broker placed, seeded and ordered, no set change or move in flight, the broker not declared dead, and the shard still at the plan's incarnation and epoch ("A standalone broker re-forms itself" in `docs/per-shard-raft.md`). Answers the shard as written, and the same shard for a request already written; 404 for an unknown shard; 409 otherwise, and below metadata version 55. Needs the fleet feature `raft_alone_reform` finalized before a broker sends it | | `node.manage` over the node, which the node's own credential holds, or over `cluster:*` |
 | `POST /v1/nodes/{node_id}/seal-report` | a seal leader reports its shard's seal: the base and the copies that hold it. Answers `accepted`, true for the one report recorded for the seal; 409 `not_sealer` from any other broker | `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/seal-give-up` | a seal leader gives up a seal it cannot finish, and the shard opens again at the next generation. Answers `given_up`, false when a report was already recorded or the shard moved on | `node.manage` over the node |
 | `GET /v1/shard-assignments` | list shard assignments, paged | `node.view:cluster:*` |
 | `GET /v1/shard-assignments/{snapshot,changes}` | the assignment feed brokers follow. A Raft shard's `target` is left out, and the item carries `targets_withheld: true`, while some registered broker has not acknowledged the placement incarnation or a restore landed during the read; the field is absent otherwise | `node.view:cluster:*` |
 | `GET /v1/regions`, `GET /v1/regions/{region_id}` | the region this control plane serves (`FELIX_REGION_ID`, default `local`) | none |
-| `GET /v1/cluster/identity` | the cluster's identity, recorded once when the metadata group forms: `{"group_id": "...", "shard_engine": "hybrid"}`, plus `"adopts_existing": true` when the group recorded it over streams or caches it already held (an in-place upgrade), so brokers with older data adopt the group. 503 `identity_pending` under Raft until the group has recorded it, and 503 `unavailable` from a member catching up after a restart, so a broker retries. The in-memory backend has no group and leaves `group_id` out | `node.view:cluster:*` |
+| `GET /v1/cluster/identity` | the cluster's identity, recorded once when the metadata group forms: `{"group_id": "...", "shard_engine": "raft"}`, plus `"adopts_existing": true` when the group recorded it over streams or caches it already held (an in-place upgrade), so brokers with older data adopt the group. 503 `identity_pending` under Raft until the group has recorded it, and 503 `unavailable` from a member catching up after a restart, so a broker retries. The in-memory backend has no group and leaves `group_id` out | `node.view:cluster:*` |
 | `GET /v1/system/info` | region, API version and feature flags | none |
 | `GET /v1/system/live` | 200 while the process runs | none |
 | `GET /v1/system/ready`, `GET /v1/system/health` | 200 when the instance can serve metadata, 503 `not_ready` otherwise | none |
@@ -823,20 +881,20 @@ namespace, stream and cache feeds every `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`
 leadership change reaches brokers without waiting for the next poll.
 
 The control plane is not on the data path, so publishes and subscriptions
-never wait on it. A broker that can't reach it keeps the metadata it last saw.
-New streams and placement changes reach it once it can reach the control plane
+never wait on it. A broker that can't reach it keeps the metadata it last saw,
+and gets new streams and placement changes once it can reach the control plane
 again.
 
 ## Consistency
 
-A write is acknowledged once the backend has it: committed by a
-majority of the Raft group. On Raft, reads are answered by the
-instance that receives them, so a follower can be a moment behind the leader.
+A write is acknowledged once the backend has it: a majority of the Raft group
+has committed it. On Raft, the instance that receives a read answers it, so a
+follower can be a moment behind the leader.
 Brokers see changes later still, by up to the poll interval above.
 
-Audit records are written for bootstrap only: every initialization attempt,
-accepted or rejected, is logged with the tenant and the outcome. Other
-operations are traced but not audit-logged.
+Audit records cover bootstrap only: every initialization attempt, accepted or
+rejected, is logged with the tenant and the outcome. Other operations are
+traced but not audit-logged.
 
 ## Running it well
 
@@ -868,19 +926,19 @@ under `/v1`. In the
 config file the keys are `api_ui` and `api_ui_path`. The default is `off`, and
 an unknown value stops startup rather than quietly leaving the page off.
 
-What to know before you turn it on:
+Before you turn it on:
 
-- **The browser needs internet access to the CDN.** The page is a short HTML
+- The browser needs internet access to the CDN. The page is a short HTML
   file that loads one script from `cdn.jsdelivr.net`. It does not work offline
   or in an air-gapped network; use an external viewer there.
-- **The script is pinned.** The page names an exact Scalar version and a
+- The script is pinned. The page names an exact Scalar version and a
   Subresource Integrity hash, so the browser refuses a script that differs.
   Upgrading Felix is what changes the version.
-- **A Content-Security-Policy limits the page.** Scripts may only come from the
+- A Content-Security-Policy limits the page. Scripts may only come from the
   pinned URL, and the page may only make requests to the control plane itself,
   so "Try it" cannot reach any other host. The page and the API share an origin,
   which is why no CORS headers are needed.
-- **The page needs no sign-in**, like `/v1/openapi.json`. It holds no cluster
+- The page needs no sign-in, like `/v1/openapi.json`. It holds no cluster
   data. To use "Try it" on a route that needs a token, add an
   `Authorization: Bearer <token>` header in the request builder; the request
   goes from your browser to the control plane.

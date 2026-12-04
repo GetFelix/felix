@@ -6,6 +6,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::layers::{Delta, Layers, Tables};
+use super::recent::{Change, MARK_MICROS, Recent, WINDOW_MICROS};
+use super::size::{self, Bound};
 use super::{CacheCommand, Condition, Request};
 
 /// A key's value. Its version is the index of the put that wrote it.
@@ -42,6 +44,11 @@ pub(crate) enum Answer {
     /// the floor rule (an entry's floor is the lowest sequence it has no
     /// answer for), a request below the floor was applied earlier.
     Forgotten,
+    /// A put or an add that would have taken the group's values and
+    /// counters past their [`Bound`]. Nothing was written, and a retry
+    /// gets this answer too. Deletes and expiries free value bytes;
+    /// counter bytes are never freed (#3243).
+    Full,
 }
 
 /// What one producer's applied requests answered.
@@ -79,11 +86,35 @@ pub(crate) enum Read {
     },
 }
 
+/// A key's value as a cache watch reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Watched {
+    pub(crate) value: Bytes,
+    /// The index of the put that wrote it.
+    pub(crate) version: u64,
+    /// In the log's microseconds; zero is never.
+    pub(crate) expires_at: u64,
+}
+
+impl Watched {
+    fn of(entry: &Entry) -> Self {
+        Self {
+            value: entry.value.clone(),
+            version: entry.version,
+            expires_at: entry.expires_at,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct CacheState {
     /// The log's time: the stamp of the last stamped entry applied.
     pub(super) time: u64,
+    /// The index of the last entry folded in, or the last a restored
+    /// snapshot covers. Not in a snapshot: a cache watch reads it as its
+    /// live edge, under the lock apply holds.
+    applied: u64,
     /// The maps, unless `layered` holds them.
     tables: Tables,
     /// When the first value in `tables` expires, so a leader's expiry tick
@@ -92,6 +123,25 @@ pub(crate) struct CacheState {
     /// Set while a snapshot cut holds the maps. Each op checks it once and
     /// takes an out-of-line path, so steady state runs the plain map code.
     layered: Option<Box<Layered>>,
+    /// The latest changes, for a watch resuming from one, kept only while
+    /// the shard is watched here and for a window after. Not in a snapshot.
+    recent: Option<Box<Recent>>,
+    /// Until when, in the log's time, `recent` keeps recording.
+    watched_until: u64,
+    /// Until when, in the log's time, the applied
+    /// [`CacheCommand::Watched`] entries ask every member to record. A
+    /// function of the applied entries, so it is in the snapshot: a member
+    /// that opens from one inside a mark's life records from there.
+    pub(super) marked_until: u64,
+    /// The snapshot bytes of every value and counter held, expired values
+    /// included.
+    data: u64,
+    /// The part of `data` that is values expired by `swept`.
+    expired: u64,
+    /// Values that expire at or before this are counted in `expired`.
+    /// Stamps never go back, so each value is swept in once.
+    swept: u64,
+    bound: Bound,
 }
 
 /// A snapshot cut holds `base`, so apply writes to `delta` until the delta
@@ -107,6 +157,7 @@ struct Layered {
 /// Apply goes on meanwhile and does not change it.
 pub(crate) struct Cut {
     time: u64,
+    marked_until: u64,
     base: Arc<Tables>,
     /// Writes not yet folded into `base` when the cut was taken.
     delta: Option<Arc<Delta>>,
@@ -118,7 +169,7 @@ impl Cut {
             base: &self.base,
             delta: self.delta.as_deref(),
         };
-        super::snapshot::encode(self.time, maps)
+        super::snapshot::encode(self.time, self.marked_until, maps)
     }
 }
 
@@ -151,7 +202,70 @@ impl CacheState {
         stamp: u64,
         command: &CacheCommand,
     ) -> Option<Answer> {
+        self.apply_reporting(index, stamp, command, None)
+    }
+
+    /// [`Self::apply`], handing the change the entry made to `report` and
+    /// keeping it while the shard is watched. `report` is given only while
+    /// some watch could take the change, and says whether one of this shard
+    /// did. With neither a report nor recording, apply pays nothing extra.
+    pub(crate) fn apply_reporting(
+        &mut self,
+        index: u64,
+        stamp: u64,
+        command: &CacheCommand,
+        report: Option<&dyn Fn(&Change) -> bool>,
+    ) -> Option<Answer> {
+        // Exhaustive on purpose: a new command that changes a key must be
+        // recorded, or a resume would be replayed with a gap.
+        let key = match command {
+            CacheCommand::Put { key, .. }
+            | CacheCommand::Delete { key, .. }
+            | CacheCommand::Expire { key, .. } => key,
+            CacheCommand::Add { .. } | CacheCommand::Retire { .. } => {
+                return self.fold_in(index, stamp, command);
+            }
+            CacheCommand::Watched => {
+                let answer = self.fold_in(index, stamp, command);
+                self.marked(index, stamp);
+                return answer;
+            }
+        };
+        if report.is_none() && self.recent.is_none() {
+            return self.fold_in(index, stamp, command);
+        }
+        let was = self.entry(key).is_some();
+        let answer = self.fold_in(index, stamp, command);
+        // A refused write, a retry and an expiry of a key written since
+        // change nothing.
+        let (value, expires_at) = match self.entry(key) {
+            Some(entry) if entry.version == index => (Some(entry.value.clone()), entry.expires_at),
+            None if was => (None, 0),
+            _ => return answer,
+        };
+        let change = Change {
+            offset: index,
+            key: key.clone(),
+            value,
+            expires_at,
+        };
+        if report.is_some_and(|report| report(&change)) {
+            self.watched_until = stamp.saturating_add(WINDOW_MICROS);
+            if self.recent.is_none() {
+                self.recent = Some(Box::new(Recent::starting_at(index)));
+            }
+        } else if stamp > self.watched_until {
+            self.recent = None;
+        }
+        if let Some(recent) = &mut self.recent {
+            recent.push(change);
+        }
+        answer
+    }
+
+    fn fold_in(&mut self, index: u64, stamp: u64, command: &CacheCommand) -> Option<Answer> {
         self.time = stamp;
+        self.applied = index;
         let request = match command {
             CacheCommand::Expire { key, version } => {
                 // A key written again since the leader looked keeps its value.
@@ -170,6 +284,7 @@ impl CacheState {
                 self.producer_mut(*producer).raise(*floor);
                 return None;
             }
+            CacheCommand::Watched => return None,
             CacheCommand::Put { request, .. }
             | CacheCommand::Delete { request, .. }
             | CacheCommand::Add { request, .. } => *request,
@@ -219,9 +334,55 @@ impl CacheState {
         }
     }
 
+    /// Whether a write that would add `grows` bytes of values or counters
+    /// and drop `shrinks` takes them past the bound. Judged on what is
+    /// unexpired at `stamp`, as every write sees it: a member that restored
+    /// a snapshot that left an expired value out judges like one that
+    /// still holds it.
+    fn full(&mut self, stamp: u64, grows: u64, shrinks: u64) -> bool {
+        if grows <= shrinks {
+            return false;
+        }
+        // Most writes are far under the bound and need no sweep.
+        if self.data + grows - shrinks <= self.bound.0 {
+            return false;
+        }
+        self.sweep(stamp);
+        self.data - self.expired + grows - shrinks > self.bound.0
+    }
+
+    /// Count in `expired` every value that expires after `swept` and by
+    /// `stamp`.
+    fn sweep(&mut self, stamp: u64) {
+        if stamp <= self.swept {
+            return;
+        }
+        let maps = self.view();
+        let swept: u64 = maps
+            .expiring_between(self.swept, stamp)
+            .filter_map(|(_, key)| Some(size::entry(key, maps.entry(key)?.value.len())))
+            .sum();
+        self.expired += swept;
+        self.swept = stamp;
+    }
+
+    /// The bytes of `key`'s value, if it has one unexpired at `at`.
+    fn live_size(&self, key: &str, at: u64) -> u64 {
+        self.entry(key)
+            .filter(|entry| entry.live(at))
+            .map_or(0, |entry| size::entry(key, entry.value.len()))
+    }
+
     fn write(&mut self, index: u64, stamp: u64, command: &CacheCommand) -> Answer {
         match command {
             CacheCommand::Add { key, delta, .. } => {
+                let grows = match self.view().counter(key) {
+                    Some(_) => 0,
+                    None => size::counter(key),
+                };
+                if self.full(stamp, grows, 0) {
+                    return Answer::Full;
+                }
                 let sum = self.counter_mut(key);
                 *sum = sum.saturating_add(*delta);
                 Answer::Sum(*sum)
@@ -241,6 +402,10 @@ impl CacheState {
                 };
                 if !holds {
                     return Answer::Refused { version: here };
+                }
+                let shrinks = self.live_size(key, stamp);
+                if self.full(stamp, size::entry(key, value.len()), shrinks) {
+                    return Answer::Full;
                 }
                 self.put(
                     key,
@@ -266,14 +431,31 @@ impl CacheState {
                     (here, Some(_)) => Answer::Refused { version: here },
                 }
             }
-            CacheCommand::Expire { .. } | CacheCommand::Retire { .. } => {
+            CacheCommand::Expire { .. } | CacheCommand::Retire { .. } | CacheCommand::Watched => {
                 unreachable!("not a client write")
             }
         }
     }
 
+    /// Count `cost` bytes of a value that expires at `at` coming or going.
+    fn account(&mut self, cost: u64, at: u64, comes: bool) {
+        let expired = at != 0 && at <= self.swept;
+        if comes {
+            self.data += cost;
+            self.expired += if expired { cost } else { 0 };
+        } else {
+            self.data -= cost;
+            self.expired -= if expired { cost } else { 0 };
+        }
+    }
+
     /// Set `key` to `entry`, replacing any value it had, in one lookup.
     fn put(&mut self, key: &str, entry: Entry) {
+        if let Some(old) = self.entry(key) {
+            let (cost, at) = (size::entry(key, old.value.len()), old.expires_at);
+            self.account(cost, at, false);
+        }
+        self.account(size::entry(key, entry.value.len()), entry.expires_at, true);
         if let Some(layered) = &mut self.layered {
             return layered.put(key, entry);
         }
@@ -303,6 +485,10 @@ impl CacheState {
     }
 
     fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entry(key) {
+            let (cost, at) = (size::entry(key, old.value.len()), old.expires_at);
+            self.account(cost, at, false);
+        }
         if let Some(layered) = &mut self.layered {
             return layered.remove(key);
         }
@@ -317,6 +503,9 @@ impl CacheState {
     }
 
     fn counter_mut(&mut self, key: &str) -> &mut i64 {
+        if self.view().counter(key).is_none() {
+            self.data += size::counter(key);
+        }
         match &mut self.layered {
             None => self.tables.counters.entry(key.to_owned()).or_default(),
             Some(layered) => layered.counter_mut(key),
@@ -341,12 +530,43 @@ impl CacheState {
     }
 
     pub(super) fn from_tables(time: u64, tables: Tables) -> Self {
-        Self {
+        let values = tables.entries.iter();
+        let counters = tables.counters.keys();
+        let data = values
+            .map(|(key, entry)| size::entry(key, entry.value.len()))
+            .chain(counters.map(|key| size::counter(key)))
+            .sum();
+        let mut state = Self {
             time,
+            applied: 0,
             next_expiry: tables.expiring.first().map(|(at, _)| *at),
             tables,
             layered: None,
-        }
+            recent: None,
+            watched_until: 0,
+            marked_until: 0,
+            data,
+            expired: 0,
+            swept: 0,
+            bound: Bound::default(),
+        };
+        state.sweep(time);
+        state
+    }
+
+    /// This state judged by `bound` instead of the constant one, for tests
+    /// that cannot fill a gigabyte.
+    #[cfg(test)]
+    pub(crate) fn bounded(mut self, bound: Bound) -> Self {
+        self.bound = bound;
+        self
+    }
+
+    /// The snapshot bytes of the values and counters held, expired values
+    /// included.
+    #[cfg(test)]
+    pub(crate) fn data(&self) -> u64 {
+        self.data
     }
 
     /// The state as it is now, for a snapshot. It takes no copy: the maps
@@ -363,13 +583,14 @@ impl CacheState {
         {
             while self.fold(usize::MAX) {}
         }
-        let time = self.time;
+        let (time, marked_until) = (self.time, self.marked_until);
         match &self.layered {
             None => {
                 let base = Arc::new(std::mem::take(&mut self.tables));
                 self.next_expiry = None;
                 let cut = Cut {
                     time,
+                    marked_until,
                     base: Arc::clone(&base),
                     delta: None,
                 };
@@ -381,6 +602,7 @@ impl CacheState {
             }
             Some(layered) => Cut {
                 time,
+                marked_until,
                 base: Arc::clone(&layered.base),
                 delta: (!layered.delta.is_empty()).then(|| Arc::new(layered.delta.clone())),
             },
@@ -434,6 +656,87 @@ impl CacheState {
         } else {
             Read::Absent
         }
+    }
+
+    /// See [`Self::applied`]'s field.
+    pub(crate) fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// The state restored from a snapshot whose last entry is `index`.
+    /// Inside a mark's life it records from past `index`: nothing at or
+    /// below it can be replayed, everything above it is applied here.
+    pub(crate) fn restored_through(&mut self, index: u64) {
+        self.applied = index;
+        if self.recent.is_none() && self.time < self.marked_until {
+            self.watched_until = self.watched_until.max(self.marked_until);
+            self.recent = Some(Box::default());
+        }
+        if let Some(recent) = &mut self.recent {
+            recent.restart(index);
+        }
+    }
+
+    /// Every kept change at or past `from` that `keep` takes, or `None` when
+    /// some from `from` on were not kept.
+    pub(crate) fn recent_since(
+        &self,
+        from: u64,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Option<Vec<Change>> {
+        self.recent.as_ref()?.since(from, keep)
+    }
+
+    /// A watch of this shard here ended, or resumes, at `now`: record from
+    /// the live edge on, for a window, so a resume can be replayed.
+    pub(crate) fn watch_ended(&mut self, now: u64) {
+        self.watched_until = self.watched_until.max(now.saturating_add(WINDOW_MICROS));
+        if self.recent.is_none() {
+            self.recent = Some(Box::new(Recent::starting_at(self.applied + 1)));
+        }
+    }
+
+    /// A [`CacheCommand::Watched`] at `index`, stamped `stamp`: record from
+    /// here on. The entry changes no key, so every change from `index` on
+    /// is kept and that is the floor of a recording it starts.
+    fn marked(&mut self, index: u64, stamp: u64) {
+        let until = stamp.saturating_add(MARK_MICROS);
+        self.marked_until = self.marked_until.max(until);
+        self.watched_until = self.watched_until.max(until);
+        if self.recent.is_none() {
+            self.recent = Some(Box::new(Recent::starting_at(index)));
+        }
+    }
+
+    /// Whether the shard's leader should append a [`CacheCommand::Watched`]
+    /// at `now` for a watch that took a change: the last one applied keeps
+    /// members recording for less than a window more. Renewed once a
+    /// window at most while watched.
+    pub(crate) fn wants_mark(&self, now: u64) -> bool {
+        self.marked_until < now.saturating_add(WINDOW_MICROS)
+    }
+
+    /// Whether this state records changes no watch has wanted since `now`
+    /// minus the window.
+    pub(crate) fn recording_lapsed(&self, now: u64) -> bool {
+        self.recent.is_some() && now > self.watched_until
+    }
+
+    /// Stop recording and free what was kept, if [`Self::recording_lapsed`].
+    pub(crate) fn stop_lapsed_recording(&mut self, now: u64) {
+        if self.recording_lapsed(now) {
+            self.recent = None;
+        }
+    }
+
+    /// Every key `keep` takes with a value unexpired at the log's time, for
+    /// a watch's snapshot.
+    pub(crate) fn watched_entries(&self, keep: &dyn Fn(&str) -> bool) -> Vec<(String, Watched)> {
+        self.view()
+            .entries()
+            .filter(|(key, entry)| keep(key) && entry.live(self.time))
+            .map(|(key, entry)| (key.clone(), Watched::of(entry)))
+            .collect()
     }
 
     pub(crate) fn sum(&self, key: &str) -> Option<i64> {
@@ -606,6 +909,7 @@ impl PartialEq for CacheState {
             }
         };
         self.time == other.time
+            && self.marked_until == other.marked_until
             && ours.entries().eq(theirs.entries())
             && ours.expiring().eq(theirs.expiring())
             && ours.counters().eq(theirs.counters())

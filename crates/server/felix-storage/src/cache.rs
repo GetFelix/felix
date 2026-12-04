@@ -281,7 +281,31 @@ pub trait StorageApi: Debug + Send + Sync {
 /// follower reach its log without passing through `put`, so a follower's
 /// observer stays silent. Watches are served where writes are applied.
 pub trait CacheObserver: Debug + Send + Sync {
-    fn cache_changed(&self, change: CacheChange);
+    /// Hand `change` to the shard's watchers. Returns whether the shard had
+    /// any, which a Raft member uses to decide whether to keep recent
+    /// changes for a resume.
+    fn cache_changed(&self, change: CacheChange) -> bool;
+
+    /// Whether any change could reach a watcher now. A writer may skip
+    /// building a change while this is false: a watcher registered later
+    /// reads the state after its registration, which holds that change.
+    fn watching(&self) -> bool {
+        true
+    }
+
+    /// The shard's state was replaced as a whole, as a Raft member does when
+    /// it installs a snapshot, so the changes from `at` on are not reported
+    /// one by one. Each watcher of the shard ends as lagged at `at`.
+    fn cache_reset(&self, _tenant_id: &str, _namespace: &str, _cache: &str, _shard: u32, _at: u64) {
+    }
+
+    /// This member can no longer say the shard's state is current, as when
+    /// it has lost its Raft leader. Each watcher ends at `at`, the first
+    /// change it was not told of, to carry on wherever the shard is served
+    /// now. As lagged, unless the observer can say more.
+    fn cache_unserved(&self, tenant_id: &str, namespace: &str, cache: &str, shard: u32, at: u64) {
+        self.cache_reset(tenant_id, namespace, cache, shard, at);
+    }
 }
 
 /// One applied cache write, as an observer sees it.

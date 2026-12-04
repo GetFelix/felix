@@ -63,20 +63,28 @@ async fn filler(broker: &Broker, stream: &str) -> Result<PublishJob> {
 }
 
 fn publish(stream: &str, payload: &[u8], request_id: Option<u64>) -> Frame {
-    frame_from_message(Message::Publish {
-        shard: None,
-        tenant_id: "t1".to_string(),
-        namespace: "default".to_string(),
-        stream: stream.to_string(),
-        payload: payload.to_vec(),
-        key: None,
-        request_id,
-        ack: Some(if request_id.is_some() {
-            felix_wire::AckMode::PerMessage
-        } else {
-            felix_wire::AckMode::None
-        }),
-    })
+    keyed_publish(stream, payload, None, request_id)
+}
+
+fn keyed_publish(
+    stream: &str,
+    payload: &[u8],
+    key: Option<&[u8]>,
+    request_id: Option<u64>,
+) -> Frame {
+    let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(
+        request_id.map(|id| (id, felix_wire::AckMode::PerBatch)),
+        None,
+        None,
+        key,
+        "t1",
+        "default",
+        stream,
+        &[payload],
+        &[None],
+    )
+    .expect("encode batch");
+    Frame::decode(bytes).expect("decode frame")
 }
 
 /// Run one control stream's loop over `frames`, returning its answers and,
@@ -126,7 +134,6 @@ async fn spawn_stream(
             commit_acks,
             &mut scratch,
             Default::default(),
-            Default::default(),
         )
         .await
     });
@@ -134,12 +141,11 @@ async fn spawn_stream(
 }
 
 /// The next publish answer, skipping the `Auth` reply.
-async fn next_answer(out_ack_rx: &mut mpsc::Receiver<Outgoing>) -> Option<Message> {
+async fn next_answer(out_ack_rx: &mut mpsc::Receiver<Outgoing>) -> Option<Outgoing> {
     loop {
         match timeout(Duration::from_secs(2), out_ack_rx.recv()).await {
-            Ok(Some(Outgoing::Message(Message::Ok))) => continue,
-            Ok(Some(Outgoing::Message(message))) => return Some(message),
-            Ok(Some(_)) => continue,
+            Ok(Some(Outgoing::Message(_))) => continue,
+            Ok(Some(answer)) => return Some(answer),
             Ok(None) | Err(_) => return None,
         }
     }
@@ -188,7 +194,11 @@ async fn a_full_queue_does_not_stop_the_stream_reading() -> Result<()> {
         spawn_stream(&broker, &auth, publish_ctx, BrokerConfig::default(), frames).await?;
 
     match next_answer(&mut out_ack_rx).await {
-        Some(Message::PublishOk { request_id: 2, .. }) => {}
+        Some(Outgoing::PublishAck {
+            request_id: 2,
+            error: None,
+            ..
+        }) => {}
         other => panic!("the publish behind a full queue was not served: {other:?}"),
     }
     let partitions = scheduler.partitions();
@@ -260,15 +270,23 @@ async fn a_parked_acked_publish_is_refused_when_its_wait_runs_out() -> Result<()
         _ => panic!("an acked publish carries its reply"),
     }
     match next_answer(&mut out_ack_rx).await {
-        Some(Message::PublishOk { request_id: 2, .. }) => {}
+        Some(Outgoing::PublishAck {
+            request_id: 2,
+            error: None,
+            ..
+        }) => {}
         other => panic!("expected the open publish's ack first: {other:?}"),
     }
     match next_answer(&mut out_ack_rx).await {
-        Some(Message::PublishError {
+        Some(Outgoing::PublishAck {
             request_id: 1,
             code,
+            error: Some(_),
             ..
-        }) => assert_eq!(code, Some(felix_wire::ErrorCode::Overloaded)),
+        }) => assert_eq!(
+            code.map(|(code, _)| code),
+            Some(felix_wire::ErrorCode::Overloaded)
+        ),
         other => panic!("the parked publish was not refused: {other:?}"),
     }
     assert!(timeout(Duration::from_secs(5), control).await???);
@@ -503,7 +521,11 @@ async fn a_stream_that_ends_cleanly_still_answers_its_parked_publish() -> Result
     }
     drop(waited);
     match next_answer(&mut out_ack_rx).await {
-        Some(Message::PublishOk { request_id: 1, .. }) => {}
+        Some(Outgoing::PublishAck {
+            request_id: 1,
+            error: None,
+            ..
+        }) => {}
         other => panic!("the parked publish was not answered: {other:?}"),
     }
     timeout(Duration::from_secs(5), parked.drain()).await?;
@@ -532,9 +554,9 @@ async fn a_closing_queue_answers_a_parked_publish() -> Result<()> {
     until("the publish to park", || parked.len() == 1).await?;
     scheduler.close();
     match next_answer(&mut out_ack_rx).await {
-        Some(Message::PublishError {
+        Some(Outgoing::PublishAck {
             request_id: 1,
-            message,
+            error: Some(message),
             ..
         }) => assert!(message.contains("publish queue closed"), "{message}"),
         other => panic!("the parked publish was not answered: {other:?}"),
@@ -556,18 +578,9 @@ async fn same_key_publishes_keep_send_order_through_parking() -> Result<()> {
     publish_ctx.parked = Some(ParkedPublishes::new(4, 4));
     let auth = auth_fixture("t1", default_perms());
     let mut frames = vec![frame_from_message(auth_message(&auth))];
-    frames.extend((0..COUNT).map(|i| {
-        frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: stuck.clone(),
-            payload: i.to_be_bytes().to_vec(),
-            key: Some(Bytes::from_static(b"same-key")),
-            request_id: None,
-            ack: Some(felix_wire::AckMode::None),
-        })
-    }));
+    frames.extend(
+        (0..COUNT).map(|i| keyed_publish(&stuck, &i.to_be_bytes(), Some(b"same-key"), None)),
+    );
     let (control, _out, _cancel) =
         spawn_stream(&broker, &auth, publish_ctx, BrokerConfig::default(), frames).await?;
 

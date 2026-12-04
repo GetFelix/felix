@@ -13,8 +13,7 @@
 //!
 //! Changes are long-polled: the control plane holds the request until one
 //! lands, so a fence or a cut-over reaches this broker as it is written rather
-//! than at its next poll. A control plane that predates long-polling answers at
-//! once, and the loop then waits out the interval as it always did.
+//! than at its next poll.
 pub mod metrics;
 
 use felix_common::random::{HashMap, HashSet};
@@ -37,11 +36,11 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// How long the control plane may hold a changes request open. Under its own
 /// 25 s cap, which sits under the idle timeout of common proxies.
-const LONG_POLL_WAIT: Duration = Duration::from_secs(20);
+pub(super) const LONG_POLL_WAIT: Duration = Duration::from_secs(20);
 
 /// Slack on top of [`LONG_POLL_WAIT`] before a held request counts as failed.
 /// Without a bound, a connection that died silently would stop the watch.
-const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
+pub(super) const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShardAssignment {
@@ -102,6 +101,107 @@ pub struct ShardAssignment {
     /// plane that predates it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub targets_withheld: bool,
+    /// The control plane's record of the shard's group epoch. Absent reads
+    /// as epoch 0, as the control plane's own floor check reads it. A shard
+    /// restored from an export has none whatever its epoch (#2882).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<PlacedEpoch>,
+    /// The Raft group the control plane has marked formed. Absent until a
+    /// leader's floor report marks it, and from a control plane that
+    /// predates it; the broker then keeps re-sending the group's floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_formed: Option<RaftFormed>,
+    /// The voters the control plane last took from a leader's floor report.
+    /// Absent below the metadata level that stores them; a leader then
+    /// keeps re-sending a formed group's floor until they show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_voters: Option<RaftVoters>,
+    /// How each re-form of the group started its epoch, as the control
+    /// plane recorded them. A fresh copy placed past epoch 0 writes them
+    /// into its `raft-epoch`. Absent at epoch 0 and from a control plane
+    /// that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_bases: Option<RaftBases>,
+    /// The voters a re-form started the group's epoch with. A copy the
+    /// re-form starts as a voter names them in its snapshot at the gap's
+    /// end. Absent from a control plane that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_seed: Option<RaftVoters>,
+    /// The floor a leader last reported. A group of one's re-form reads it
+    /// for the plan's floor bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_floor: Option<RaftFloor>,
+    /// Why the control plane named this leader, when a move it tracks did:
+    /// `operator` for an operator's move. Absent otherwise, and from a
+    /// control plane that predates it, which reads as placement's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_reason: Option<String>,
+}
+
+/// The control plane's record of the brokers placed in a shard's group
+/// epoch. Only a group of one reads the brokers, to see it is alone.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PlacedEpoch {
+    pub epoch: u64,
+    /// Empty from a control plane that does not send them, which no group
+    /// of one reads as alone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub brokers: std::collections::BTreeSet<String>,
+}
+
+/// The floor a leader last reported for a group, as the control plane's
+/// re-form checks it.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RaftFloor {
+    pub incarnation: u64,
+    pub offset_floor: u64,
+    pub epoch: u64,
+    pub index: u64,
+}
+
+/// The stream incarnation and group epoch of a Raft group the control
+/// plane has marked formed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RaftFormed {
+    pub incarnation: u64,
+    pub epoch: u64,
+}
+
+/// [`ShardAssignment::raft_bases`]: the group is at epoch `bases.len()`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RaftBases {
+    pub incarnation: u64,
+    pub bases: Vec<RaftEpochBase>,
+}
+
+/// One re-form's base: its last log id, none for an empty base, and the
+/// epoch's first index.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RaftEpochBase {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_last: Option<RaftLogId>,
+    pub first_index: u64,
+}
+
+/// A log id with its group epoch.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RaftLogId {
+    pub index: u64,
+    pub epoch: u64,
+    pub term: u64,
+}
+
+/// The voters of a Raft group as the control plane last took them.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RaftVoters {
+    pub incarnation: u64,
+    pub epoch: u64,
+    /// Copy id by node id.
+    pub members: std::collections::BTreeMap<String, u64>,
+    /// On a re-formed epoch's seed, each placed broker's part of the plan by
+    /// node id, as the epoch write committed it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub starts: std::collections::BTreeMap<String, felix_storage::raft_copy::WireStart>,
 }
 
 /// A Raft shard's target as the control plane sends it.
@@ -136,6 +236,57 @@ pub struct PendingSet {
 }
 
 impl ShardAssignment {
+    /// An operator move named `leader`: its group's leader hands over even
+    /// with a voter not answering, while a majority is caught up.
+    pub(crate) fn leader_by_operator(&self) -> bool {
+        self.move_reason.as_deref() == Some("operator")
+    }
+
+    /// The group epoch the control plane's record is at. Without a record,
+    /// as for a shard restored from an export, it is the number of bases
+    /// recorded at this incarnation: only a re-form adds one, so 0 means
+    /// the group never re-formed as far as the record knows (#2882).
+    pub fn group_epoch(&self) -> u64 {
+        match &self.placed {
+            Some(placed) => placed.epoch,
+            None => self
+                .incarnation_bases()
+                .map_or(0, |bases| bases.len() as u64),
+        }
+    }
+
+    /// The bases of every re-form up to [`Self::group_epoch`], when the
+    /// record is past epoch 0 and holds one per epoch at this incarnation.
+    #[cfg(feature = "raft")]
+    pub fn epoch_bases(&self) -> Option<Vec<felix_storage::raft_copy::EpochBase>> {
+        let epoch = self.group_epoch();
+        let bases = self
+            .incarnation_bases()
+            .filter(|bases| epoch > 0 && bases.len() as u64 == epoch)?;
+        Some(
+            bases
+                .iter()
+                .map(|base| felix_storage::raft_copy::EpochBase {
+                    base_last: base
+                        .base_last
+                        .map(|last| felix_storage::raft_copy::EpochLogId {
+                            index: last.index,
+                            epoch: last.epoch,
+                            term: last.term,
+                        }),
+                    first_index: base.first_index,
+                })
+                .collect(),
+        )
+    }
+
+    fn incarnation_bases(&self) -> Option<&[RaftEpochBase]> {
+        self.raft_bases
+            .as_ref()
+            .filter(|held| held.incarnation == self.incarnation)
+            .map(|held| held.bases.as_slice())
+    }
+
     /// The control plane has told the leader to stop serving at this
     /// generation so the shard can move.
     pub fn is_draining(&self) -> bool {
@@ -219,6 +370,13 @@ impl PreviousSet {
             readmitted: Default::default(),
             target: None,
             targets_withheld: false,
+            raft_formed: None,
+            raft_voters: None,
+            raft_bases: None,
+            raft_seed: None,
+            raft_floor: None,
+            move_reason: None,
+            placed: None,
         }
     }
 }
@@ -302,9 +460,16 @@ impl ShardOwnership {
                     && (next.incarnation, next.generation)
                         <= (current.incarnation, current.generation)
                 {
-                    if let Some((target, withheld)) = target_view(current, &next) {
+                    let target = target_view(current, &next);
+                    let retargeted = target.is_some();
+                    if let Some((target, withheld)) = target {
                         current.target = target;
                         current.targets_withheld = withheld;
+                    }
+                    let reformed = take_reformed_epoch(current, &next);
+                    let seeded = take_epoch_seed(current, &next);
+                    let raised = take_raised_floor(current, &next);
+                    if retargeted || reformed || seeded || raised {
                         self.changed();
                         return true;
                     }
@@ -543,6 +708,75 @@ fn same_set(current: &ShardAssignment, next: &ShardAssignment) -> bool {
     )
 }
 
+/// Take the Raft record of `next`, a change at or below `current`'s
+/// incarnation and generation, when it is at a later group epoch. A
+/// re-form's epoch write lands in place, at the generation the shard
+/// already has; dropped, the broker never learns the epoch and its stopped
+/// copies never start. The epoch only grows within an incarnation, so a
+/// later one is never a late copy. The set is not taken from it.
+fn take_reformed_epoch(current: &mut ShardAssignment, next: &ShardAssignment) -> bool {
+    if next.incarnation != current.incarnation || next.group_epoch() <= current.group_epoch() {
+        return false;
+    }
+    current.placed.clone_from(&next.placed);
+    current.raft_bases.clone_from(&next.raft_bases);
+    current.raft_seed.clone_from(&next.raft_seed);
+    current.raft_formed = next.raft_formed;
+    current.raft_voters.clone_from(&next.raft_voters);
+    true
+}
+
+/// Take `next`'s seed for the held epoch when none is held for it. An
+/// abandon starts its epoch with no seed, and the first copy id report
+/// writes one in place at the same generation and epoch; dropped, no blank
+/// copy ever starts. The control plane seeds an epoch once, so a held seed
+/// is never replaced.
+fn take_epoch_seed(current: &mut ShardAssignment, next: &ShardAssignment) -> bool {
+    let epoch = current.group_epoch();
+    if next.incarnation != current.incarnation || next.group_epoch() != epoch {
+        return false;
+    }
+    let Some(seed) = next
+        .raft_seed
+        .as_ref()
+        .filter(|seed| seed.incarnation == current.incarnation && seed.epoch == epoch)
+    else {
+        return false;
+    };
+    let held = current
+        .raft_seed
+        .as_ref()
+        .is_some_and(|held| held.incarnation == current.incarnation && held.epoch == epoch);
+    if held {
+        return false;
+    }
+    current.raft_seed = Some(seed.clone());
+    true
+}
+
+/// Take `next`'s Raft floor when it is past the held one at the same
+/// incarnation. A leader's floor report is stored in place, within an
+/// epoch as well as across one, so this is apart from the epoch check: a
+/// floor held stale makes a re-form plan from it refused as `FloorRaised`.
+/// The control plane only raises a floor, by epoch then index, so a lower
+/// one is a late copy.
+fn take_raised_floor(current: &mut ShardAssignment, next: &ShardAssignment) -> bool {
+    let Some(floor) = next
+        .raft_floor
+        .filter(|floor| floor.incarnation == current.incarnation)
+    else {
+        return false;
+    };
+    let raised = current
+        .raft_floor
+        .filter(|held| held.incarnation == current.incarnation)
+        .is_none_or(|held| (floor.epoch, floor.index) > (held.epoch, held.index));
+    if raised {
+        current.raft_floor = Some(floor);
+    }
+    raised
+}
+
 /// The target fields to hold after `next`, a change at `current`'s
 /// incarnation and generation, or `None` to drop it. The control plane
 /// stores a Raft target in place, at the generation placement wrote, so
@@ -674,16 +908,23 @@ pub async fn run(
     // broker's ownership view an interval late.
     let mut delay = Duration::ZERO;
     let mut reread = Reread::new(interval);
+    // The views asked for that an answer has served (`LeaseState::want_view`).
+    let mut views_served: u64 = 0;
 
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(delay) => {}
             _ = wanted(&lease) => {}
+            // Not through a backoff: the request after it starts later anyway.
+            _ = view_wanted(&lease), if failures == 0 => {}
         }
-        // A renewal waits on this answer, so it is asked for without the
-        // long-poll's hold.
-        let urgent = lease.as_ref().is_some_and(|lease| lease.wants_routes());
+        // Read before `started`, so an answer to this request serves them.
+        let views = lease.as_ref().map_or(0, |lease| lease.views_wanted());
+        // A renewal or a new term waits on this answer, so it is asked for
+        // without the long-poll's hold.
+        let urgent =
+            views > views_served || lease.as_ref().is_some_and(|lease| lease.wants_routes());
         let wait = if urgent {
             Duration::ZERO
         } else {
@@ -710,6 +951,10 @@ pub async fn run(
                 delay = Duration::ZERO;
                 continue;
             }
+            _ = view_wanted(&lease), if !urgent => {
+                delay = Duration::ZERO;
+                continue;
+            }
             result = async {
                 match checkpoint {
                     Some(since) if !rereading => {
@@ -727,10 +972,17 @@ pub async fn run(
             }) => {
                 failures = 0;
                 behind.judge(false, tokio::time::Instant::now());
+                // Changes that moved nothing here still cut the long poll
+                // short. Waiting out the interval after them leaves no
+                // request held, so a write landing next, such as a Raft
+                // target right after another broker's copy id, waits for the
+                // timer (#3339).
+                let advanced = checkpoint.is_none_or(|since| seq > since);
                 checkpoint = Some(seq);
                 floor = floor.max(seq);
                 mm::record_checkpoint(seq);
                 ownership.write().await.answered(started, seq);
+                views_served = views;
                 // Unmoved too when a renewal waits: the feed's publish is
                 // what confirms it.
                 if moved || urgent {
@@ -739,7 +991,7 @@ pub async fn run(
                 reread.observe(
                     reread_withheld && ownership.read().await.withholds_untargeted_groups(),
                 );
-                reread.cap(next_delay(interval, moved, started.elapsed()))
+                reread.cap(next_delay(interval, moved || advanced, started.elapsed()))
             }
             Ok(Progress::Behind) => {
                 failures = 0;
@@ -845,14 +1097,23 @@ async fn wanted(lease: &Option<Arc<crate::cluster::lease::LeaseState>>) {
     }
 }
 
+/// Resolves when a led shard asks for a fresh view; never without a lease.
+async fn view_wanted(lease: &Option<Arc<crate::cluster::lease::LeaseState>>) {
+    match lease {
+        Some(lease) => lease.view_wanted().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// How long to wait before the next request.
 ///
-/// None after a change, since the next request long-polls anyway. After an
-/// empty answer, whatever is left of `interval`: a long-poll that waited is
-/// already past it, and a control plane that ignores `wait_ms` answers at once
-/// and is polled on the interval as before rather than in a tight loop.
-fn next_delay(interval: Duration, changed: bool, took: Duration) -> Duration {
-    if changed {
+/// None after an answer that advanced the feed, whether or not it moved
+/// anything here, since the next request long-polls anyway. After an empty
+/// answer, whatever is left of `interval`: a long-poll that waited is already
+/// past it, and a control plane that ignores `wait_ms` answers at once and is
+/// polled on the interval as before rather than in a tight loop.
+fn next_delay(interval: Duration, advanced: bool, took: Duration) -> Duration {
+    if advanced {
         Duration::ZERO
     } else {
         interval.saturating_sub(took)

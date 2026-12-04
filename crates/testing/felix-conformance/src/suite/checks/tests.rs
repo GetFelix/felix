@@ -20,17 +20,6 @@ fn parse_subscribe_response_variants() {
 }
 
 #[test]
-fn ensure_publish_ok_variants() {
-    let ok = |request_id, offset| Some(Message::PublishOk { request_id, offset });
-    ensure_publish_ok(ok(9, None), 9).expect("ok");
-    assert!(ensure_publish_ok(ok(8, None), 9).is_err());
-    // A client that did not offer the offset flag must not be sent one.
-    assert!(ensure_publish_ok(ok(9, Some(3)), 9).is_err());
-    assert!(ensure_publish_ok(Some(Message::error("no")), 9).is_err());
-    assert!(ensure_publish_ok(None, 9).is_err());
-}
-
-#[test]
 fn ensure_ok_response_variants() {
     ensure_ok_response(Some(Message::Ok), "cache put").expect("ok");
     assert!(ensure_ok_response(Some(Message::error("no")), "cache put").is_err());
@@ -144,27 +133,4 @@ fn ensure_offset_follows_variants() {
     assert!(ensure_offset_follows("gap", 10, 2, Some(13)).is_err());
     assert!(ensure_offset_follows("back", 10, 2, Some(10)).is_err());
     assert!(ensure_offset_follows("none", 10, 2, None).is_err());
-}
-
-#[test]
-fn ensure_same_frame_compares_flags_and_payload() {
-    let plain = felix_wire::binary::encode_publish_ack_bytes(4, None).expect("encode");
-    let plain = Frame::decode(plain).expect("frame");
-    ensure_same_frame(&plain, &plain.clone(), "same").expect("ok");
-    let at = felix_wire::binary::encode_publish_ack_bytes_at(4, None, None, None, Some(1), None)
-        .expect("encode");
-    assert!(ensure_same_frame(&Frame::decode(at).expect("frame"), &plain, "offset").is_err());
-    let json = Message::PublishOk {
-        request_id: 4,
-        offset: None,
-    }
-    .encode()
-    .expect("encode");
-    let with_offset = Message::PublishOk {
-        request_id: 4,
-        offset: Some(1),
-    }
-    .encode()
-    .expect("encode");
-    assert!(ensure_same_frame(&with_offset, &json, "json").is_err());
 }

@@ -159,10 +159,10 @@ throttled with `throttle_time_ms`. The rest of the tenants still get in, because
 publishes queue per shard behind a per-tenant fair queue with a guaranteed
 share for each.
 
-The cross-tenant case is covered by a runnable demo that starts a control
-plane, a fake identity provider and a broker, then shows a `t1` token refused
-on `t2` resources, and a second that changes RBAC live and watches the
-broker's decision change without a restart. See [Demos](/demos/overview/).
+Two runnable demos cover the cross-tenant case. One starts a control plane, a
+fake identity provider and a broker, then shows a `t1` token refused on `t2`
+resources. The other changes RBAC live and shows the broker's decision change
+without a restart. See [Demos](/demos/overview/).
 
 ## Compared with Kafka, NATS and Redis
 
@@ -191,7 +191,7 @@ tenant, and its own check on every call.
 
 ### How Felix differs
 
-Against Kafka, tenancy is in the model and not in topic names, so a prefix ACL
+Against Kafka, tenancy is part of the model instead of topic names, so a prefix ACL
 mistake is not a leak, and a token can be narrowed to what one browser session
 needs. Felix caps each tenant's publish rate (bytes and messages per second) per
 broker, on QUIC and the Kafka listener alike, and queues publishes behind a
@@ -235,9 +235,9 @@ C# clients.
 
 ## Related
 
-- [Security](/features/security/)
-- [Multi-tenancy and isolation](/features/security/#multi-tenancy-and-isolation)
-- [Token exchange](/features/security/#token-exchange-oidc--felix)
+- [Security](/security/)
+- [Multi-tenancy and isolation](/security/#multi-tenancy-and-isolation)
+- [Token exchange](/security/authentication/#token-exchange-oidc--felix)
 - [Control plane API](/api/control-plane-api/)
 - [Acting for many users](/clients/rust/#acting-for-many-users)
 - [Who published an event](/clients/rust/subscribing/#who-published-an-event)

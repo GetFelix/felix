@@ -7,6 +7,7 @@
 //! flags.
 
 pub(crate) mod ack_durability;
+pub(crate) mod baseline;
 pub mod binary;
 pub(crate) mod error_code;
 pub(crate) mod features;
@@ -14,4 +15,3 @@ pub(crate) mod flags;
 pub(crate) mod frame;
 pub(crate) mod message;
 pub(crate) mod record_headers;
-pub mod text;

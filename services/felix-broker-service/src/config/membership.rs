@@ -37,6 +37,10 @@ pub struct MembershipConfig {
     /// Whether `FELIX_NODE_ROLE=internal`: registered as a label, so the
     /// control plane never places a tenant shard here.
     pub internal: bool,
+    /// Whether this broker keeps a log (`FELIX_DURABLE_STORAGE_DIR`). One
+    /// without registers a label that keeps durable shards off it. Set by
+    /// the node once durable storage is read.
+    pub durable_storage: bool,
     /// `(source, dest)` region pairs traffic may cross, from
     /// `FELIX_REGION_BRIDGES`. This broker forwards to a shard's leader only
     /// in its own region or one it has a bridge to.
@@ -142,6 +146,7 @@ pub(super) fn membership_from_env(
     Ok(Some(MembershipConfig {
         node_id,
         internal,
+        durable_storage: true,
         region_bridges,
         advertise_addr,
         client_advertise_addr,
@@ -170,24 +175,11 @@ fn reported_features() -> std::collections::BTreeSet<String> {
             .map(str::to_string)
             .collect();
     }
-    let fences = !matches!(
-        std::env::var("FELIX_INTERNAL_FENCE")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "false" | "no")
-    );
+    // `FELIX_INTERNAL_FENCE` and `FELIX_INTERNAL_ELECTION` are retired
+    // with the hybrid: a broker reports what their defaults reported.
+    let (fences, election) = (true, false);
     // Unreadable reads as the lease, the side that reports less.
     let reads_by_lease = crate::config::quorum_reads_by_lease().unwrap_or(true);
-    // As the peer config reads it: `ELECTION` is offered only with the fence.
-    let election = fences
-        && matches!(
-            std::env::var("FELIX_INTERNAL_ELECTION")
-                .ok()
-                .map(|value| value.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "true" | "yes")
-        );
     cluster_features(fences, reads_by_lease, election)
 }
 

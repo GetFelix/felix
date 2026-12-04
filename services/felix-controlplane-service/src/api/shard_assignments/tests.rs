@@ -57,32 +57,42 @@ impl Fixture {
 
     async fn assign(&self, leader: &str) {
         self.store
-            .put_shard_assignment(ShardAssignment {
-                key: shard_zero(),
-                leader: leader.to_string(),
-                replicas: vec![],
-                generation: 0,
-                state: ShardState::Assigning,
-                successor: None,
-                joining: None,
-                move_started_at_millis: None,
-                move_reason: None,
-                incarnation: 0,
-                fence_storage_ids: Default::default(),
-                member_storage_ids: Default::default(),
-                learners: Default::default(),
-                pending_set: None,
-                previous_generation: None,
-                readmitted: Default::default(),
-                placed: None,
-                switch: None,
-                raft_copy_ids: Default::default(),
-                raft_target: None,
-                raft_floor: None,
-                raft_ordered: None,
-            })
+            .put_shard_assignment(assignment(leader))
             .await
             .expect("assign");
+    }
+}
+
+fn assignment(leader: &str) -> ShardAssignment {
+    ShardAssignment {
+        key: shard_zero(),
+        leader: leader.to_string(),
+        replicas: vec![],
+        generation: 0,
+        state: ShardState::Assigning,
+        successor: None,
+        joining: None,
+        move_started_at_millis: None,
+        move_reason: None,
+        incarnation: 0,
+        fence_storage_ids: Default::default(),
+        member_storage_ids: Default::default(),
+        learners: Default::default(),
+        pending_set: None,
+        previous_generation: None,
+        readmitted: Default::default(),
+        placed: None,
+        switch: None,
+        raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
+        raft_target: None,
+        raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
+        raft_ordered: None,
     }
 }
 
@@ -149,30 +159,11 @@ async fn a_page_with_news_is_not_held() {
     }
 }
 
-/// A write by another instance is seen at the next re-check of the store.
-#[tokio::test]
-async fn a_write_ends_the_wait_promptly() {
-    let fx = fixture().await;
-    let since = fx.next_seq().await;
-
-    let started = std::time::Instant::now();
-    let (body, ()) = tokio::join!(fx.changes(format!("since={since}&wait_ms=20000")), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        fx.assign("broker-x").await;
-    });
-    let waited = started.elapsed();
-
-    assert_eq!(body["items"][0]["seq"], since);
-    assert_eq!(body["items"][0]["assignment"]["leader"], "broker-x");
-    // The write lands at 200 ms and the store is re-read every 50.
-    assert!(waited < Duration::from_millis(1000), "waited {waited:?}");
-}
-
-/// This instance's own writes wake the wait directly, without waiting for
-/// the next re-check. Paused time makes that exact: the re-check is 50 ms
-/// out, and nothing advances the clock while the request has work to do.
+/// A write to the store wakes the wait at once, whoever made it: a Raft
+/// member applies another member's write the same way. Paused time makes
+/// that exact, since nothing advances the clock while the request has work.
 #[tokio::test(start_paused = true)]
-async fn an_own_write_wakes_the_wait_before_the_recheck() {
+async fn a_store_write_wakes_the_wait_at_once() {
     let fx = fixture().await;
     let since = fx.next_seq().await;
 
@@ -181,10 +172,35 @@ async fn an_own_write_wakes_the_wait_before_the_recheck() {
         // The request has read the store and is waiting.
         tokio::time::sleep(Duration::from_millis(10)).await;
         fx.assign("broker-x").await;
-        fx.state.placement_wakes.assignment_written();
     });
 
+    assert_eq!(body["items"][0]["seq"], since);
     assert_eq!(body["items"][0]["assignment"]["leader"], "broker-x");
+    assert_eq!(started.elapsed(), Duration::from_millis(10));
+}
+
+/// Installing a snapshot replaces the change log, and wakes the wait too.
+#[tokio::test(start_paused = true)]
+async fn an_import_wakes_the_wait() {
+    let fx = fixture().await;
+    let since = fx.next_seq().await;
+    let (other, _keys) = one_shard_cluster().await;
+    other
+        .put_shard_assignment(assignment("broker-x"))
+        .await
+        .expect("assign");
+    let exported = other.export_state().await;
+
+    let started = tokio::time::Instant::now();
+    let (body, ()) = tokio::join!(fx.changes(format!("since={since}&wait_ms=20000")), async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        fx.store.import_state(exported).await.expect("import");
+    });
+
+    assert_eq!(
+        body["items"][0]["assignment"]["leader"], "broker-x",
+        "{body}"
+    );
     assert_eq!(started.elapsed(), Duration::from_millis(10));
 }
 
@@ -197,7 +213,6 @@ async fn a_drain_ends_the_wait() {
     let mut state = app_state_ready(Arc::clone(&store) as _);
     state.placement_wakes = Arc::new(crate::cluster::placement::PlacementWakes::new(
         closing.clone(),
-        crate::cluster::placement::DEFAULT_FENCE_MAX_LAG_RECORDS,
     ));
     let fx = Fixture {
         app: build_router(state.clone()),
@@ -215,83 +230,6 @@ async fn a_drain_ends_the_wait() {
 
     assert_eq!(body["items"], serde_json::json!([]));
     assert_eq!(started.elapsed(), Duration::from_millis(10));
-}
-
-/// The confirmed read answers one shard's assignment, and none for a shard
-/// with no assignment.
-#[tokio::test]
-async fn the_confirmed_read_answers_one_shard() {
-    let fixture = fixture().await;
-    fixture.assign("broker-x").await;
-    let read = |shard: u32| {
-        let app = fixture.app.clone();
-        let bearer = fixture.bearer.clone();
-        async move {
-            let request = Request::builder()
-                .uri(format!(
-                    "/v1/shard-assignments/confirmed?tenant_id=t1&namespace=ns&stream=orders&shard={shard}"
-                ))
-                .header("authorization", format!("Bearer {bearer}"))
-                .body(Body::empty())
-                .expect("request");
-            let response = app.oneshot(request).await.expect("response");
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            serde_json::from_slice::<serde_json::Value>(&bytes).expect("json")
-        }
-    };
-    let assigned = read(0).await;
-    assert_eq!(assigned["assignment"]["leader"], "broker-x");
-    assert_eq!(read(7).await["assignment"], serde_json::Value::Null);
-}
-
-/// The batched confirmed read answers each shard in the request's order,
-/// and refuses more shards than one request may read.
-#[tokio::test]
-async fn the_confirmed_read_answers_several_shards_in_order() {
-    let fixture = fixture().await;
-    fixture.assign("broker-x").await;
-    let read = |shards: Vec<u32>| {
-        let app = fixture.app.clone();
-        let bearer = fixture.bearer.clone();
-        async move {
-            let keys: Vec<serde_json::Value> = shards
-                .iter()
-                .map(|shard| {
-                    serde_json::json!({
-                        "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": shard
-                    })
-                })
-                .collect();
-            let request = Request::builder()
-                .method("POST")
-                .uri("/v1/shard-assignments/confirmed")
-                .header("authorization", format!("Bearer {bearer}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&serde_json::json!({ "keys": keys })).expect("body"),
-                ))
-                .expect("request");
-            let response = app.oneshot(request).await.expect("response");
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            (
-                status,
-                serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
-            )
-        }
-    };
-    let (status, body) = read(vec![7, 0]).await;
-    assert_eq!(status, StatusCode::OK);
-    let items = &body.expect("json")["items"];
-    assert_eq!(items[0]["assignment"], serde_json::Value::Null);
-    assert_eq!(items[1]["assignment"]["leader"], "broker-x");
-    let (status, _) = read((0..257).collect()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 /// **The snapshot marks a shard's first assignment, and only that one**
@@ -362,7 +300,7 @@ async fn the_snapshot_marks_only_a_first_assignment() {
 
 /// The feed carries a Raft target with its version only while every
 /// registered broker has acknowledged the placement incarnation, and never
-/// the record's own field.
+/// the record's own field. The formed mark goes out as recorded.
 #[tokio::test]
 async fn the_feed_leaves_a_target_out_until_every_broker_acknowledged() {
     let fixture = fixture().await;
@@ -378,6 +316,7 @@ async fn the_feed_leaves_a_target_out_until_every_broker_acknowledged() {
     for entry in state["shards"].as_array_mut().expect("shards") {
         entry[1]["raft_target"] = serde_json::json!({"counter": 3, "members": {"broker-x": 7}});
         entry[1]["raft_copy_ids"] = serde_json::json!({"broker-x": 7});
+        entry[1]["raft_formed"] = serde_json::json!({"incarnation": 0, "epoch": 0});
     }
     let state = serde_json::from_value(state).expect("state");
     fixture.store.import_state(state).await.expect("import");
@@ -408,6 +347,12 @@ async fn the_feed_leaves_a_target_out_until_every_broker_acknowledged() {
     assert!(item.get("raft_target").is_none(), "{item}");
     assert!(item.get("raft_copy_ids").is_none(), "{item}");
     assert!(item.get("targets_withheld").is_none(), "{item}");
+    // The formed mark goes out as recorded: a broker stops re-sending a
+    // marked group's floor.
+    assert_eq!(
+        item["raft_formed"],
+        serde_json::json!({"incarnation": 0, "epoch": 0})
+    );
 
     // A broker holds an incarnation this store never issued: the store
     // moves past it, and nobody has acknowledged the new one.
@@ -489,4 +434,23 @@ async fn a_withheld_view_says_so_and_an_open_one_does_not() {
     assert_eq!(back, withheld);
     let old: RoutedShardAssignment = serde_json::from_value(json(&open)).expect("old");
     assert!(!old.targets_withheld);
+}
+
+/// The broker the group reported electing is for placement: brokers never
+/// read it, so the view they read leaves it out (#3041).
+#[tokio::test]
+async fn the_view_leaves_out_the_reported_leader() {
+    let fixture = fixture().await;
+    fixture.assign("broker-x").await;
+    let mut item = fixture.store.list_shard_assignments().await.expect("list")[0].clone();
+    item.raft_leader = Some(crate::model::RaftLeader {
+        incarnation: item.incarnation,
+        epoch: 0,
+        term: 3,
+        node: "broker-x".to_string(),
+    });
+    let view = super::routed(&Default::default(), item, Some(4));
+    let json = serde_json::to_value(&view).expect("json");
+    assert!(json.get("raft_leader").is_none(), "{json}");
+    assert!(json.get("leader").is_some(), "flattened: {json}");
 }

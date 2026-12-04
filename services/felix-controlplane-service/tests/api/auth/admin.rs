@@ -36,6 +36,7 @@ fn build_state(store: Arc<InMemoryStore>) -> AppState {
         oidc_validator: UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -44,6 +45,7 @@ fn build_state(store: Arc<InMemoryStore>) -> AppState {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     }
 }
 
@@ -628,4 +630,45 @@ pub(super) fn add_auth(mut request: Request<Body>, token: &str) -> Request<Body>
         format!("Bearer {token}").parse().expect("auth header"),
     );
     request
+}
+
+/// An issuer's `refresh_ttl_seconds` decides how long its tokens keep a
+/// principal signed in, like the sibling lifetime settings, so once the issuer
+/// is trusted a tenant admin cannot change it, to lift a 0 for instance.
+#[tokio::test]
+async fn an_issuers_refresh_ttl_needs_cluster_rights() {
+    let (app, store, keys) = setup().await;
+    let tenant_admin = token(&keys, vec!["tenant.manage:tenant:t1"]);
+    let operator = token(
+        &keys,
+        vec!["tenant.manage:tenant:t1", "tenant.manage:cluster:*"],
+    );
+    let issuer = |refresh_ttl: Option<u64>| {
+        let mut body = serde_json::json!({
+            "issuer": "https://corp.example.com",
+            "audiences": ["felix-controlplane"],
+            "discovery_url": null,
+            "jwks_url": "https://corp.example.com/jwks",
+            "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" }
+        });
+        if let Some(ttl) = refresh_ttl {
+            body["refresh_ttl_seconds"] = ttl.into();
+        }
+        json_request("POST", "/v1/tenants/t1/idp-issuers", body)
+    };
+    let post = |request, token: &str| app.clone().oneshot(add_auth(request, token));
+
+    let response = post(issuer(Some(0)), &tenant_admin).await.expect("create");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    for change in [issuer(None), issuer(Some(3600))] {
+        let response = post(change, &tenant_admin).await.expect("change");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let stored = store.list_idp_issuers("t1").await.expect("issuers");
+    assert_eq!(stored[0].refresh_ttl_seconds, Some(0));
+
+    let response = post(issuer(Some(600)), &operator).await.expect("operator");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let stored = store.list_idp_issuers("t1").await.expect("issuers");
+    assert_eq!(stored[0].refresh_ttl_seconds, Some(600));
 }

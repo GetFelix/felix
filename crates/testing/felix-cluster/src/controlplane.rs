@@ -17,6 +17,9 @@
 //! milliseconds, and a test's runtime (often single-threaded) also drives every
 //! client the test opens, so sharing it lets test load lapse a lease.
 pub(crate) mod group;
+mod upgraded;
+
+pub use upgraded::record_a_served_shard;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -165,7 +168,7 @@ impl ControlPlane {
     /// Start the control plane as a real three-member metadata Raft group,
     /// each member on its own data directory, behind one address. Members
     /// are killed, partitioned and restarted through [`Self::group`]. The
-    /// group records `engine` as its shard engine, the hybrid when `None`.
+    /// group records `engine` as its shard engine, Raft when `None`.
     pub(crate) async fn start_group(
         tenant_id: &str,
         liveness: NodeLivenessConfig,
@@ -182,7 +185,9 @@ impl ControlPlane {
                 runtime.handle().clone(),
                 liveness.clone(),
                 front,
-                engine.unwrap_or("hybrid").to_string(),
+                engine
+                    .unwrap_or(crate::config::default_engine())
+                    .to_string(),
             ))
             .await
             .context("start metadata group")??;
@@ -291,6 +296,7 @@ impl ControlPlane {
             ),
             bootstrap_enabled: false,
             bootstrap_tokens: Vec::new(),
+            operator_token_digests: Vec::new(),
             node_liveness: liveness.clone(),
             readiness: std::sync::Arc::new(
                 felix_controlplane_service::api::readiness::Readiness::new(std::sync::Arc::new(
@@ -301,6 +307,7 @@ impl ControlPlane {
             placement_wakes: Default::default(),
             move_policy: Default::default(),
             new_cluster: Default::default(),
+            audit: Default::default(),
         };
         let placement_wakes = Arc::clone(&state.placement_wakes);
 
@@ -490,82 +497,6 @@ impl ControlPlane {
         .await
     }
 
-    /// Shards with replicas whose leader has not yet reported a caught-up
-    /// replica at the shard's current generation, by name.
-    ///
-    /// Such a shard cannot fail over: with no report, placement cannot tell a
-    /// replica holding the log from one that does not, and refuses to guess.
-    pub async fn unreported_shards(&self) -> Result<Vec<String>> {
-        let assignments = self
-            .live_store()
-            .list_shard_assignments()
-            .await
-            .context("list shard assignments")?;
-        let reports: std::collections::HashMap<_, _> = self
-            .live_store()
-            .list_replica_reports()
-            .await
-            .context("list replica reports")?
-            .into_iter()
-            .map(|report| (report.key.clone(), report))
-            .collect();
-        Ok(assignments
-            .iter()
-            .filter(|assignment| !assignment.replicas.is_empty())
-            .filter(|assignment| {
-                !reports.get(&assignment.key).is_some_and(|report| {
-                    report.generation == assignment.generation && !report.caught_up.is_empty()
-                })
-            })
-            .map(|assignment| {
-                format!(
-                    "{}/{} generation {}",
-                    assignment.key.stream, assignment.key.shard, assignment.generation
-                )
-            })
-            .collect())
-    }
-
-    /// What the store still lacks before it counts every replica of a shard
-    /// as caught up, or `None` once it does.
-    ///
-    /// Reads the stored report placement reads, and checks its generation and
-    /// caught-up set. It does not apply placement's freshness test.
-    pub async fn missing_replica_report(
-        &self,
-        kind: felix_controlplane_service::model::ShardKind,
-        tenant_id: &str,
-        namespace: &str,
-        name: &str,
-        shard: u32,
-    ) -> Result<Option<String>> {
-        let matches = |key: &felix_controlplane_service::model::ShardKey| {
-            key.kind == kind
-                && key.tenant_id == tenant_id
-                && key.namespace == namespace
-                && key.stream == name
-                && key.shard == shard
-        };
-        let Some(assignment) = self
-            .live_store()
-            .list_shard_assignments()
-            .await
-            .context("list shard assignments")?
-            .into_iter()
-            .find(|assignment| matches(&assignment.key))
-        else {
-            return Ok(Some("no shard assignment".to_string()));
-        };
-        let report = self
-            .replica_report_of(kind, tenant_id, namespace, name, shard)
-            .await?;
-        Ok(replica_report_gap(
-            assignment.generation,
-            &assignment.replicas,
-            report.as_ref(),
-        ))
-    }
-
     /// The node record the store holds for `node_id`.
     pub async fn registered_node(
         &self,
@@ -585,48 +516,6 @@ impl ControlPlane {
     /// The store's clock.
     pub async fn now_millis(&self) -> Result<u64> {
         Ok(self.live_store().now_millis().await?)
-    }
-
-    /// The last replica report placement holds for a stream's shard, if any.
-    pub async fn replica_report(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        shard: u32,
-    ) -> Result<Option<felix_controlplane_service::model::ReplicaReport>> {
-        self.replica_report_of(
-            felix_controlplane_service::model::ShardKind::Stream,
-            tenant_id,
-            namespace,
-            stream,
-            shard,
-        )
-        .await
-    }
-
-    /// [`Self::replica_report`] for a shard of either kind.
-    pub async fn replica_report_of(
-        &self,
-        kind: felix_controlplane_service::model::ShardKind,
-        tenant_id: &str,
-        namespace: &str,
-        name: &str,
-        shard: u32,
-    ) -> Result<Option<felix_controlplane_service::model::ReplicaReport>> {
-        Ok(self
-            .live_store()
-            .list_replica_reports()
-            .await
-            .context("list replica reports")?
-            .into_iter()
-            .find(|report| {
-                report.key.kind == kind
-                    && report.key.tenant_id == tenant_id
-                    && report.key.namespace == namespace
-                    && report.key.stream == name
-                    && report.key.shard == shard
-            }))
     }
 
     /// Run placement the way a deployment does: on `interval`, and whenever a
@@ -743,34 +632,6 @@ impl StoppedControlPlane {
         }
         Ok(control_plane)
     }
-}
-
-/// What is missing from `report` before it counts every one of `replicas` as
-/// caught up at `generation`, or `None` when nothing is.
-fn replica_report_gap(
-    generation: u64,
-    replicas: &[String],
-    report: Option<&felix_controlplane_service::model::ReplicaReport>,
-) -> Option<String> {
-    let Some(report) = report else {
-        return Some(format!("no report at generation {generation}"));
-    };
-    if report.generation != generation {
-        return Some(format!(
-            "report is at generation {}, assignment at {generation}",
-            report.generation
-        ));
-    }
-    let missing: Vec<_> = replicas
-        .iter()
-        .filter(|node| !report.caught_up.contains(*node))
-        .collect();
-    (!missing.is_empty()).then(|| {
-        format!(
-            "report at generation {generation} does not count {missing:?} caught up (caught up: {:?})",
-            report.caught_up
-        )
-    })
 }
 
 #[cfg(test)]

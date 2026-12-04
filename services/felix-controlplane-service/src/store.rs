@@ -9,6 +9,7 @@ pub mod export;
 pub mod identity;
 pub mod memory;
 pub mod raft;
+pub mod reform;
 
 #[cfg(test)]
 pub(crate) mod contract;
@@ -22,8 +23,8 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodePatchRequest, ReplicaReport, ShardAssignment, ShardAssignmentChange,
-    ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
+    Node, NodeChange, NodePatchRequest, ShardAssignment, ShardAssignmentChange, ShardKey, Stream,
+    StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 
 /// Tenants, namespaces, streams, caches, nodes and shard assignments: every
@@ -89,6 +90,26 @@ pub trait ControlPlaneStore: Send + Sync {
     /// read apart from the snapshot it is served with.
     async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>>;
     async fn stream_changes(&self, since: u64) -> StoreResult<ChangeSet<StreamChange>>;
+    /// Every stream delete whose deleted incarnation's Raft groups may still
+    /// commit, ordered by name. Its name is refused to a create meanwhile.
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>>;
+    /// [`Self::stream_delete_fences`] as of every write committed before the
+    /// call, including one this instance forwarded and has not applied. A
+    /// delete reads this before it answers.
+    async fn confirmed_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        self.stream_delete_fences().await
+    }
+    /// Record that `node_id` holds no member of `incarnation` of `key`, a
+    /// stream or cache of `kind` (a cache's name as `stream`), and opens none
+    /// again. Returns whether that incarnation's delete has no
+    /// fence left.
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        kind: crate::model::ShardKind,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool>;
 
     async fn list_caches(&self, tenant_id: &str, namespace: &str) -> StoreResult<Vec<Cache>>;
     /// A namespace's caches in name order, one page at a time.
@@ -139,9 +160,10 @@ pub trait ControlPlaneStore: Send + Sync {
     }
 
     /// Whether [`Self::create_resources`] can be used yet. Only a Raft group
-    /// part-way through an upgrade answers no.
-    async fn create_resources_ready(&self) -> bool {
-        true
+    /// part-way through an upgrade answers no. An error when the level
+    /// cannot be read, such as a leader that cannot confirm its term.
+    async fn create_resources_ready(&self) -> StoreResult<bool> {
+        Ok(true)
     }
 
     /// Whether every control-plane member runs this build's metadata level.
@@ -150,6 +172,11 @@ pub trait ControlPlaneStore: Send + Sync {
     async fn every_member_current(&self) -> bool {
         true
     }
+
+    /// Answer a re-form plan request where the plans live: on the metadata
+    /// Raft leader, or on this store when it is the only member. Writes
+    /// nothing.
+    async fn reform(&self, request: reform::ReformRequest) -> StoreResult<reform::ReformReply>;
 
     /// Register a node, or revive the record a restarting node already has.
     ///
@@ -206,6 +233,12 @@ pub trait ControlPlaneStore: Send + Sync {
     async fn declare_node_dead(&self, node_id: &str) -> StoreResult<crate::model::DeclaredDead>;
     /// Every data directory declared dead, in (node, storage id) order.
     async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>>;
+    /// Commit audit entries in order. `false` when the group is below the
+    /// metadata level that carries them, and nothing was recorded.
+    async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool>;
+    /// The committed audit records after `after`, at most `limit`.
+    async fn audit_records(&self, after: u64, limit: usize)
+    -> StoreResult<crate::audit::AuditPage>;
     /// The nodes whose registered storage id was declared dead, and those
     /// declared dead and since deleted: the dead set a re-form plans with
     /// ([`ShardAssignment::reform_record`]). A node that registered again
@@ -381,28 +414,6 @@ pub trait ControlPlaneStore: Send + Sync {
         fence: u64,
         at_least: u64,
     ) -> StoreResult<AssignmentWrite>;
-    /// Adopt a leader that elected itself, if the shard is still at
-    /// `expected_generation`: [`ShardAssignment::adopting_elected_set`],
-    /// written at the generation it gives (the elected one, or the one after
-    /// for a leader elected on another set within this one) rather than the
-    /// next, so every later write issues above it. Not fenced by the
-    /// placement token: it starts no move, and any placement write planned
-    /// from an older read is stale.
-    ///
-    /// [`AssignmentWrite::Stale`] when the shard has moved on, or when the
-    /// elected generation is not above `expected_generation`. A write whose
-    /// leader is not `elected.leader` recorded the generation only.
-    ///
-    /// Under Raft it needs metadata level 21 on every member, and is
-    /// refused below it. Below level 26 it applies
-    /// [`ShardAssignment::adopting`], which takes only the generation of a
-    /// leader elected on another set.
-    async fn adopt_elected_leader(
-        &self,
-        key: &ShardKey,
-        expected_generation: u64,
-        elected: crate::model::ElectedLeader,
-    ) -> StoreResult<AssignmentWrite>;
     /// Order the seal that starts a stream shard's switch to Raft, if the
     /// shard is still at `expected_generation`: its leader and set are
     /// named again at the next generation with a seal order
@@ -455,22 +466,6 @@ pub trait ControlPlaneStore: Send + Sync {
         sealer: &str,
     ) -> StoreResult<AssignmentWrite>;
     async fn get_shard_assignment(&self, key: &ShardKey) -> StoreResult<ShardAssignment>;
-    /// The assignment for `key`, read no earlier than every write
-    /// acknowledged before the call. [`Self::get_shard_assignment`] on a
-    /// Raft member answers from what that member has applied, which can lag.
-    async fn confirmed_shard_assignment(&self, key: &ShardKey) -> StoreResult<ConfirmedAssignment>;
-    /// [`Self::confirmed_shard_assignment`] for every key, in order, all
-    /// read no earlier than every write acknowledged before the call.
-    async fn confirmed_shard_assignments(
-        &self,
-        keys: &[ShardKey],
-    ) -> StoreResult<Vec<ConfirmedAssignment>> {
-        let mut confirmed = Vec::with_capacity(keys.len());
-        for key in keys {
-            confirmed.push(self.confirmed_shard_assignment(key).await?);
-        }
-        Ok(confirmed)
-    }
     /// The shard-assignment feed's `next_seq`, read no earlier than every
     /// write acknowledged before the call, so every change committed by then
     /// has a lower seq. `None` from a Raft leader that predates the read.
@@ -514,66 +509,11 @@ pub trait ControlPlaneStore: Send + Sync {
         &self,
         since: u64,
     ) -> StoreResult<ChangeSet<ShardAssignmentChange>>;
-
-    /// Record what a shard's leader reports about its replicas.
-    ///
-    /// Stored only if `leader` still leads the shard at `report.generation`,
-    /// checked atomically with the write: a report judged against an earlier
-    /// read could land after a promotion and speak for a deposed leader.
-    /// Another leader is [`ReportWrite::NotLeader`]; another generation is
-    /// [`ReportWrite::Stale`].
-    ///
-    /// A report that does not supersede the one held is dropped and answered
-    /// [`ReportWrite::Stale`], not an error: an older generation's view is
-    /// about a replica set that may no longer exist, and an older report in
-    /// the same generation would roll the positions back. The caller must
-    /// not treat a stale report as recorded. `NotFound` when the shard has no
-    /// assignment -- nobody leads it, so nobody can report on it -- and a
-    /// deleted assignment takes its report with it, so a shard that is
-    /// removed and recreated does not inherit the old one's promotability.
-    ///
-    /// Stamp it with [`ControlPlaneStore::now_millis`]: freshness is judged
-    /// against that same clock by whichever instance runs placement, which
-    /// is the whole reason the report is in the store. Under Raft the leader
-    /// overwrites the stamp as it accepts the proposal, as for a heartbeat.
-    async fn record_replica_report(
-        &self,
-        report: ReplicaReport,
-        leader: &str,
-    ) -> StoreResult<ReportWrite> {
-        self.record_replica_report_with(report, leader, true).await
-    }
-    /// [`Self::record_replica_report`], recording no
-    /// [`ShardAssignment::readmitted`](crate::model::ShardAssignment::readmitted)
-    /// entry unless `readmits`. A leader that elected itself may have opened
-    /// before a copy was replaced, at a generation the control plane later
-    /// adopted for a set naming the new copy, so its report is no evidence
-    /// the copy holds what the old one acknowledged.
-    async fn record_replica_report_with(
-        &self,
-        report: ReplicaReport,
-        leader: &str,
-        readmits: bool,
-    ) -> StoreResult<ReportWrite>;
-    /// Every report held, fresh or not; the reader judges freshness.
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>>;
-    /// The report held for `key`, if any.
-    async fn get_replica_report(&self, key: &ShardKey) -> StoreResult<Option<ReplicaReport>> {
-        Ok(self
-            .list_replica_reports()
-            .await?
-            .into_iter()
-            .find(|report| report.key == *key))
-    }
-
-    /// Keep what a broker's heartbeat said about the leaders it cannot reach,
-    /// replacing what it said before. Stamp it with
-    /// [`ControlPlaneStore::now_millis`], which placement judges it against.
-    /// Under Raft it is the leader's soft state, as heartbeats are, and a
-    /// leader that predates it drops it.
-    async fn record_suspicion(&self, suspicion: crate::model::NodeSuspicion) -> StoreResult<()>;
-    /// Every suspicion held, fresh or not; the reader judges freshness.
-    async fn list_suspicions(&self) -> StoreResult<Vec<crate::model::NodeSuspicion>>;
+    /// Changes each time a shard assignment change is recorded on this
+    /// instance, by any writer: a long-poll on `shard_assignment_changes`
+    /// waits on it instead of re-reading. Subscribe before reading, so a
+    /// change landing between the read and the wait still wakes it.
+    async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64>;
 
     /// The highest root sequence `node_id`'s heartbeats carried, under the
     /// storage id they carried it for. `None` when none is held, which the
@@ -687,6 +627,14 @@ pub trait ControlPlaneStore: Send + Sync {
     /// registered again after a delete restarts at incarnation 0. Decided
     /// against the record it lands on. Level 36, and 41 with
     /// `shard_incarnation`.
+    ///
+    /// `group_epoch` is the group epoch the copy runs. From level 47 a
+    /// report whose epoch (0 when absent) is not the shard's
+    /// `PlacedInEpoch::epoch` is a [`StoreError::Conflict`] (#2882), and the
+    /// epoch's first target is kept as its seed
+    /// ([`crate::model::ShardAssignment::raft_seed`]). Level 47 with
+    /// `group_epoch`.
+    #[allow(clippy::too_many_arguments)]
     async fn record_raft_copy_id(
         &self,
         key: &ShardKey,
@@ -695,6 +643,7 @@ pub trait ControlPlaneStore: Send + Sync {
         node_incarnation: u64,
         copy_id: u64,
         shard_incarnation: Option<u64>,
+        group_epoch: Option<u64>,
     ) -> StoreResult<bool> {
         let _ = (
             key,
@@ -703,6 +652,7 @@ pub trait ControlPlaneStore: Send + Sync {
             node_incarnation,
             copy_id,
             shard_incarnation,
+            group_epoch,
         );
         Err(StoreError::Conflict(
             "this store keeps no Raft copy ids".to_string(),
@@ -730,12 +680,117 @@ pub trait ControlPlaneStore: Send + Sync {
         ))
     }
 
+    /// Start the next epoch of `key`'s Raft group from a re-form plan, by
+    /// compare and swap on the group epoch, and answer the shard as
+    /// written. The new `placed` record, the base, the voters as the
+    /// epoch's seed and an empty ordered list land in one write, which the
+    /// shard feed carries to the brokers.
+    ///
+    /// [`StoreError::Conflict`] when the shard moved past the plan (another
+    /// incarnation or epoch, or a floor raised after it), when the base
+    /// would give out an offset again, and on a Raft store below metadata
+    /// level 51. See `docs/per-shard-raft.md`, "Re-forming a group".
+    async fn start_reformed_epoch(
+        &self,
+        key: &ShardKey,
+        start: crate::model::ReformEpochStart,
+    ) -> StoreResult<ShardAssignment> {
+        let _ = (key, start);
+        Err(StoreError::Conflict(
+            "this store does not re-form Raft groups".to_string(),
+        ))
+    }
+
+    /// Start the next epoch of `key`'s Raft group for a group of one, on the
+    /// word of `node_id`, the broker that holds its only copy, and answer
+    /// the shard as written. The control plane checks in the same apply as
+    /// the epoch compare and swap that the group is alone on `node_id`: a
+    /// replication factor of 1, only `node_id` placed, ordered and seeded,
+    /// no set change or move in flight, and `node_id` not declared dead.
+    /// The plan the broker made with the alone rules must name `node_id`
+    /// alone (voters and starts, no dead).
+    ///
+    /// A request the shard already holds the result of answers the record
+    /// without a second write. [`StoreError::Conflict`] when the group is
+    /// not alone, when the shard moved past the plan (as for
+    /// [`Self::start_reformed_epoch`]), and on a Raft store below metadata
+    /// level 55. See `docs/per-shard-raft.md`, "A standalone broker
+    /// re-forms itself".
+    async fn start_alone_epoch(
+        &self,
+        key: &ShardKey,
+        node_id: &str,
+        start: crate::model::ReformEpochStart,
+    ) -> StoreResult<ShardAssignment> {
+        let _ = (key, node_id, start);
+        Err(StoreError::Conflict(
+            "this store does not re-form Raft groups".to_string(),
+        ))
+    }
+
+    /// Give up the log of `key`'s Raft group and start its next epoch empty
+    /// on `start.leader`, by compare and swap on the incarnation, epoch and
+    /// generation, and answer the shard as written. Every broker placed in
+    /// the epoch must be dead by the store's own records at the write
+    /// ([`Self::dead_nodes`]). The new assignment, the next
+    /// `placed` record and the empty base with its first index land in one
+    /// write, before any broker can start the epoch.
+    ///
+    /// A request the shard already holds the result of answers the record
+    /// without a second write. [`StoreError::Conflict`] when a placed broker
+    /// is not declared dead, when the shard moved past the request, and on
+    /// a Raft store below metadata level 56. See `docs/per-shard-raft.md`,
+    /// "Abandoning a lost group".
+    async fn abandon_raft_epoch(
+        &self,
+        key: &ShardKey,
+        start: crate::model::AbandonEpochStart,
+    ) -> StoreResult<ShardAssignment> {
+        let _ = (key, start);
+        Err(StoreError::Conflict(
+            "this store does not abandon Raft groups".to_string(),
+        ))
+    }
+
     /// The identity the metadata group recorded at formation. The default is
     /// a backend with no group, which forgets everything at restart.
     async fn group_identity(&self) -> StoreResult<identity::GroupIdentity> {
         Ok(identity::GroupIdentity::NoGroup {
             shard_engine: "hybrid".to_string(),
         })
+    }
+
+    /// Replace the whole store with `state`: an operator's restore, from the
+    /// bootstrap listener only. [`StoreError::Conflict`] unless the store has
+    /// never held anything or `overwrite` is set. A replicated store writes
+    /// it on the leader alone and never forwards it, so no member relays a
+    /// whole-store replacement for another.
+    async fn import_state(
+        &self,
+        state: export::ExportedState,
+        overwrite: bool,
+    ) -> StoreResult<ImportOutcome> {
+        let _ = (state, overwrite);
+        Err(StoreError::Conflict(
+            "this store takes no operator import".to_string(),
+        ))
+    }
+
+    /// Accept `members` as lost for this member's Raft floor block, so it
+    /// serves leaders again past the failure tolerance; acknowledged writes
+    /// held only by those members may be lost. From the bootstrap listener
+    /// only. [`StoreError::Conflict`] when this member is not blocked, the
+    /// waiver does not name every member it waits on, or the store has no
+    /// floor.
+    async fn waive_lost(
+        &self,
+        members: std::collections::BTreeSet<u64>,
+        reason: String,
+    ) -> StoreResult<()> {
+        let _ = (members, reason);
+        Err(StoreError::Conflict(
+            "this store has no raft floor to waive".to_string(),
+        ))
     }
 
     /// Whether placement is paused: it starts no moves of its own, while
@@ -758,8 +813,8 @@ pub trait ControlPlaneStore: Send + Sync {
     /// what keeps them safe: the token is. A new holder advances it, so an
     /// ex-holder that paused past its lease finds its next write fenced.
     ///
-    /// Under Raft the confirmed leader is the holder and takes the lease at
-    /// once; `ttl_millis` is not used.
+    /// Under Raft the metadata leader judges expiry by its own clock, and a
+    /// new leader waits out a full `ttl_millis` for the recorded holder.
     async fn acquire_placement_lease(
         &self,
         holder: &str,
@@ -959,6 +1014,27 @@ pub trait AuthStore: Send + Sync {
     /// worth keeping until it can no longer be presented.
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64>;
 
+    /// Record that a single-use upstream token from `issuer` was accepted,
+    /// until `until` (its `exp` plus the clock skew), or say why not.
+    ///
+    /// One atomic step, decided where it is applied, for the same reason as
+    /// [`AuthStore::take_refresh_token`]: two concurrent exchanges of one
+    /// token must not both find it unused. `now_secs` is the caller's clock
+    /// and moves the record's horizon (see [`crate::auth::jti`]).
+    /// `issued_at` lets a store that loses its record on restart refuse
+    /// tokens that may have been used before it started.
+    async fn claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        issued_at: i64,
+        until: i64,
+        now_secs: i64,
+    ) -> StoreResult<crate::auth::jti::JtiClaim>;
+
+    /// The whole record of used `jti` values, so an export carries it.
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState>;
+
     /// Revoke every broker token these principals of `tenant_id` were issued
     /// at or before `revoked_at` (seconds since the epoch). Brokers end the
     /// sessions those tokens opened. A principal already revoked later keeps
@@ -970,6 +1046,27 @@ pub trait AuthStore: Send + Sync {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()>;
+
+    /// [`AuthStore::revoke_principals`] for an explicit revocation. It also
+    /// records `revoked_at` as the principals' assertion cutoff, so an IdP
+    /// token of theirs issued at or before it no longer exchanges. An RBAC
+    /// edit's revocation records none: it takes back what Felix minted, not
+    /// the IdP identity. Under Raft, below metadata level 53 it records only
+    /// the broker-token cutoff, as before.
+    async fn revoke_principals_explicitly(
+        &self,
+        tenant_id: &str,
+        principal_ids: Vec<String>,
+        revoked_at: i64,
+    ) -> StoreResult<()>;
+
+    /// Both cutoffs of `principal_id` in `tenant_id`, each counting one of
+    /// the whole tenant, read together.
+    async fn principal_cutoffs(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+    ) -> StoreResult<PrincipalCutoffs>;
 
     /// Revocations written at or after `since`, oldest first, at most the
     /// store's change limit. Each principal appears once, at its latest
@@ -1002,6 +1099,16 @@ pub trait AuthStore: Send + Sync {
         }
         Ok(cutoffs)
     }
+}
+
+/// A principal's revocation cutoffs; see [`AuthStore::principal_cutoffs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrincipalCutoffs {
+    /// Broker tokens issued at or before it are revoked.
+    pub tokens: Option<i64>,
+    /// IdP tokens issued at or before it, plus the clock skew, do not
+    /// exchange. Only an explicit revocation sets it.
+    pub assertions: Option<i64>,
 }
 
 /// A change to a tenant's auth rules that can take rights back; see
@@ -1161,6 +1268,25 @@ pub(crate) fn reused_name_refusal(err: &StoreError) -> Option<&str> {
     }
 }
 
+/// A create of a name whose deleted incarnation's groups may still commit.
+pub(crate) fn still_deleting(kind: &str, name: &str) -> StoreError {
+    StoreError::Conflict(format!(
+        "the {kind} {name} is still being deleted: its old Raft groups have not stopped yet; \
+         retry the delete, then the create"
+    ))
+}
+
+/// Whether `err` is [`still_deleting`]'s refusal, and its words if so: one to
+/// retry, unlike a name in use.
+pub(crate) fn still_deleting_refusal(err: &StoreError) -> Option<&str> {
+    match err {
+        StoreError::Conflict(message) if message.contains("is still being deleted") => {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
 /// Ends the refusal of a Raft write that needs a newer metadata level than
 /// the group has reached.
 pub(crate) const UPGRADE_HINT: &str = "finish upgrading every member first";
@@ -1182,28 +1308,6 @@ impl From<serde_json::Error> for StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// What [`ControlPlaneStore::confirmed_shard_assignment`] found.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmedAssignment {
-    Assigned(ShardAssignment),
-    Unassigned,
-    /// No confirmed read could be made: a Raft leader that predates the
-    /// request, mid-way through a rolling upgrade.
-    NotServed,
-}
-
-impl ConfirmedAssignment {
-    /// From a read of a store every instance writes to, which is current.
-    pub(crate) fn from_read(read: StoreResult<ShardAssignment>) -> StoreResult<Self> {
-        match read {
-            Ok(assignment) => Ok(Self::Assigned(assignment)),
-            Err(StoreError::NotFound(_)) => Ok(Self::Unassigned),
-            Err(err) => Err(err),
-        }
-    }
-}
-
 /// What [`ControlPlaneStore::put_shard_assignment_if`] did.
 // One per write, so the size of the written variant costs nothing worth a box
 // at every match.
@@ -1224,17 +1328,15 @@ pub enum AssignmentWrite {
     },
 }
 
-/// What [`ControlPlaneStore::record_replica_report`] did.
+/// What [`ControlPlaneStore::import_state`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportWrite {
-    /// The report is now the one held for its shard.
-    Stored,
-    /// The store holds a report this one does not supersede (see
-    /// [`ReplicaReport::supersedes`]), and kept it; or the assignment is no
-    /// longer at the report's generation.
-    Stale,
-    /// The reporting node does not lead the shard.
-    NotLeader,
+pub enum ImportOutcome {
+    Imported,
+    /// This member does not lead, and nothing was written. `leader` is the
+    /// member that does, when this one knows.
+    NotLeader {
+        leader: Option<u64>,
+    },
 }
 
 /// What [`ControlPlaneStore::acquire_placement_lease`] granted.

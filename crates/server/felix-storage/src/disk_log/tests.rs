@@ -3,6 +3,7 @@
 //! and the bounds on a range read.
 
 mod append_and_read;
+mod cancelled_flush;
 mod commit;
 mod conditional;
 #[cfg(feature = "raft")]
@@ -10,9 +11,16 @@ mod dir_lock;
 mod durability;
 #[cfg(feature = "sim")]
 mod flush_failures;
+#[cfg(feature = "raft")]
+mod gap;
+#[cfg(feature = "sim")]
+mod generation_crash_points;
 mod generation_start;
+mod generations;
 mod head_floor;
 mod headers;
+mod inline_append;
+mod log_kinds;
 mod offload;
 mod placed_at_a_base_offset;
 #[cfg(target_os = "linux")]
@@ -20,21 +28,17 @@ mod power_loss;
 mod producers;
 mod provider;
 mod publisher;
-mod record_generations;
-mod replica_set;
 mod replica_state;
 mod reservation;
 mod restore;
 mod retention;
+mod retired_files;
 mod rollover;
 #[cfg(feature = "sim")]
 mod simulated_fs;
 mod stalled_write;
 mod trim;
 mod truncation;
-#[cfg(feature = "sim")]
-mod v9_crash_points;
-mod v9_kinds;
 #[cfg(feature = "sim")]
 mod vote_crash_points;
 
@@ -73,6 +77,14 @@ fn config(fsync_mode: FsyncMode) -> LogConfig {
 
 fn open(dir: &TempDir, fsync_mode: FsyncMode) -> DiskLog {
     DiskLog::open(dir.path(), "t/ns/s/0", config(fsync_mode)).expect("open")
+}
+
+/// For a test that holds the flush thread: a ring another test forces for
+/// the process would otherwise take this log's flushes around it.
+pub(super) fn pin_to_flush_thread(log: &DiskLog) {
+    log.inner
+        .flush_thread_only
+        .store(true, std::sync::atomic::Ordering::Release);
 }
 
 async fn read_all(log: &DiskLog, start: Offset) -> Vec<String> {

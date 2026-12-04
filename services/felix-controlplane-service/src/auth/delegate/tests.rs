@@ -304,9 +304,11 @@ async fn a_token_minted_for_one_gateway_cannot_be_delegated_by_another() {
 }
 
 #[tokio::test]
-async fn a_token_that_names_no_actor_is_refused_by_default() {
+async fn a_token_that_names_no_actor_is_refused() {
     let fixture = fixture().await;
     let unbound = alice_token_for(&fixture.keys, "t1", Duration::from_secs(60), None);
+    // The retired switch that let it through changes nothing.
+    let _set = RetiredSwitch::on("FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS");
     let result = delegate(
         &fixture,
         "t1",
@@ -316,10 +318,6 @@ async fn a_token_that_names_no_actor_is_refused_by_default() {
     .await;
     assert_eq!(status(result), StatusCode::FORBIDDEN);
 
-    // Only the explicit switch lets it through, and it never lets a token
-    // bound to someone else through.
-    let claims = verify_token(&fixture.keys, "t1", &unbound, 0).expect("verify");
-    assert!(check_may_act(&claims, "p:test", true).is_ok());
     let bound = verify_token(
         &fixture.keys,
         "t1",
@@ -327,7 +325,7 @@ async fn a_token_that_names_no_actor_is_refused_by_default() {
         0,
     )
     .expect("verify");
-    assert!(check_may_act(&bound, "p:gateway-b", true).is_err());
+    assert!(check_may_act(&bound, "p:gateway-b").is_err());
 }
 
 /// The whole path: alice's sign-in exchanged with the gateway's credential as
@@ -379,7 +377,7 @@ async fn an_exchange_with_an_actor_token_mints_a_token_only_that_actor_can_deleg
         State(fixture.state.clone()),
         None,
         Json(TokenRefreshRequest {
-            refresh_token: exchanged.refresh_token,
+            refresh_token: exchanged.refresh_token.clone().expect("refresh token"),
             audience: None,
         }),
     )
@@ -717,7 +715,7 @@ async fn a_gateway_whose_grant_is_gone_cannot_bind_or_delegate() {
         State(fixture.state.clone()),
         None,
         Json(TokenRefreshRequest {
-            refresh_token: bound.refresh_token,
+            refresh_token: bound.refresh_token.clone().expect("refresh token"),
             audience: None,
         }),
     )
@@ -753,9 +751,12 @@ async fn a_revocation_reaching_the_gateway_does_not_end_the_users_chains() {
         )
         .await
         .expect("revoke");
-    let Json(refreshed) = refresh(&fixture, bound.refresh_token)
-        .await
-        .expect("still refreshes");
+    let Json(refreshed) = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect("still refreshes");
     let err = delegate(
         &fixture,
         "t1",
@@ -799,17 +800,67 @@ async fn a_failed_read_does_not_spend_the_refresh_token() {
         .faults
         .rbac_reads
         .store(1, std::sync::atomic::Ordering::SeqCst);
-    let err = refresh(&fixture, bound.refresh_token.clone())
-        .await
-        .expect_err("the read failed");
+    let err = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect_err("the read failed");
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    let Json(_) = refresh(&fixture, bound.refresh_token)
+    let Json(_) = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect("the retry is not a replay");
+}
+
+/// A retired variable, set for one test and cleared after it.
+struct RetiredSwitch(&'static str);
+
+impl RetiredSwitch {
+    fn on(name: &'static str) -> Self {
+        // SAFETY: nothing reads a retired variable; only a regression would.
+        unsafe { std::env::set_var(name, "true") };
+        Self(name)
+    }
+}
+
+impl Drop for RetiredSwitch {
+    fn drop(&mut self) {
+        // SAFETY: as in `on`.
+        unsafe { std::env::remove_var(self.0) };
+    }
+}
+
+/// A bare group name grants nothing, even with the retired switch that used
+/// to link one set.
+#[tokio::test]
+async fn a_bare_group_name_cannot_grant_token_delegate() {
+    let fixture = fixture().await;
+    grant_alice(&fixture).await;
+    fixture
+        .state
+        .store
+        .remove_rbac_policy("t1", delegate_grant("p:test"))
         .await
-        .expect("the retry is not a replay");
+        .expect("remove direct grant");
+    fixture
+        .state
+        .store
+        .add_rbac_policy("t1", delegate_grant("group:gateways"))
+        .await
+        .expect("group grant");
+    let gateway = crate::test_support::token(&fixture.keys, &["token.delegate:tenant:t1"]);
+    let _set = RetiredSwitch::on("FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS");
+    let err = exchange_for_alice(&fixture, gateway)
+        .await
+        .expect_err("a bare name is no trusted issuer's group");
+    assert_eq!(err.body.code, "actor_refused");
 }
 
 /// A grant of `token.delegate` through an IdP group counts only for a group
-/// of an issuer the tenant trusts, and a bare group name only in legacy mode.
+/// of an issuer the tenant trusts.
 #[tokio::test]
 async fn only_a_trusted_issuers_group_can_grant_token_delegate() {
     let fixture = fixture().await;
@@ -880,7 +931,7 @@ async fn a_gateways_connection_only_chain_still_refreshes() {
         State(fixture.state.clone()),
         None,
         Json(TokenRefreshRequest {
-            refresh_token: minted.refresh_token,
+            refresh_token: minted.refresh_token.clone().expect("refresh token"),
             audience: None,
         }),
     )
@@ -901,13 +952,19 @@ async fn a_failed_rotation_does_not_spend_the_refresh_token() {
         .faults
         .refresh_writes
         .store(1, std::sync::atomic::Ordering::SeqCst);
-    let err = refresh(&fixture, bound.refresh_token.clone())
-        .await
-        .expect_err("the write failed");
+    let err = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect_err("the write failed");
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    let Json(_) = refresh(&fixture, bound.refresh_token)
-        .await
-        .expect("the retry is not a replay");
+    let Json(_) = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect("the retry is not a replay");
 }
 
 /// `/token/delegate` reads the subject's and the caller's cutoffs once, which
@@ -944,10 +1001,18 @@ async fn a_retry_after_a_lost_answer_gets_a_token() {
     grant_alice(&fixture).await;
     let gateway = crate::test_support::token(&fixture.keys, &["token.delegate:tenant:t1"]);
     let bound = exchange_for_alice(&fixture, gateway).await.expect("bound");
-    lost_rotation(&fixture, &bound.refresh_token, now_secs()).await;
-    let Json(retried) = refresh(&fixture, bound.refresh_token)
-        .await
-        .expect("a retry within the window");
+    lost_rotation(
+        &fixture,
+        &bound.refresh_token.clone().expect("refresh token"),
+        now_secs(),
+    )
+    .await;
+    let Json(retried) = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect("a retry within the window");
     let Json(_) = refresh(&fixture, retried.refresh_token)
         .await
         .expect("and the chain goes on");
@@ -960,10 +1025,18 @@ async fn a_replay_after_the_grace_window_ends_the_chain() {
     grant_alice(&fixture).await;
     let gateway = crate::test_support::token(&fixture.keys, &["token.delegate:tenant:t1"]);
     let bound = exchange_for_alice(&fixture, gateway).await.expect("bound");
-    lost_rotation(&fixture, &bound.refresh_token, now_secs() - 120).await;
-    refresh(&fixture, bound.refresh_token)
-        .await
-        .expect_err("a replay");
+    lost_rotation(
+        &fixture,
+        &bound.refresh_token.clone().expect("refresh token"),
+        now_secs() - 120,
+    )
+    .await;
+    refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect_err("a replay");
 }
 
 /// Two refreshes of one token at once both get a token, and each of those
@@ -975,8 +1048,14 @@ async fn concurrent_refreshes_of_one_token_both_get_a_working_token() {
     let gateway = crate::test_support::token(&fixture.keys, &["token.delegate:tenant:t1"]);
     let bound = exchange_for_alice(&fixture, gateway).await.expect("bound");
     let (first, second) = tokio::join!(
-        refresh(&fixture, bound.refresh_token.clone()),
-        refresh(&fixture, bound.refresh_token.clone())
+        refresh(
+            &fixture,
+            bound.refresh_token.clone().expect("refresh token")
+        ),
+        refresh(
+            &fixture,
+            bound.refresh_token.clone().expect("refresh token")
+        )
     );
     let (Json(first), Json(second)) = (first.expect("first"), second.expect("second"));
     let Json(_) = refresh(&fixture, first.refresh_token)
@@ -1035,11 +1114,16 @@ async fn a_refresh_that_cannot_mint_does_not_spend_the_token() {
         .set_tenant_signing_keys("t1", broken)
         .await
         .expect("keys");
-    let err = refresh(&fixture, bound.refresh_token.clone())
-        .await
-        .expect_err("cannot mint");
+    let err = refresh(
+        &fixture,
+        bound.refresh_token.clone().expect("refresh token"),
+    )
+    .await
+    .expect_err("cannot mint");
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    let (token_id, _) = crate::auth::refresh_token::split(&bound.refresh_token).expect("token");
+    let (token_id, _) =
+        crate::auth::refresh_token::split(bound.refresh_token.as_deref().expect("refresh token"))
+            .expect("token");
     let stored = fixture
         .state
         .store

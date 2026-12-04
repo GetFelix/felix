@@ -20,27 +20,41 @@ impl Roots {
         let dir = tempdir().expect("dir");
         let mut roots = HashMap::new();
         for (n, broker) in BROKERS.iter().enumerate() {
-            let root = dir.path().join(broker);
-            std::fs::create_dir_all(&root).expect("root");
-            storage_identity::load_or_create(&root, || [n as u8 + 1; 16]).expect("id");
-            let Gate::Passed(passed) = check(
-                &root,
-                Evidence {
-                    witness_dir: None,
-                    control_plane: None,
-                    restored: false,
-                },
-            )
-            .expect("gate") else {
-                panic!("a new root did not pass");
-            };
-            let next = std::sync::atomic::AtomicU64::new(100 * (n as u64 + 1));
-            let copies = CopyRoot::open(&root, passed, move || {
-                next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            });
+            let copies = Self::start(&dir.path().join(broker), n as u8 + 1);
             roots.insert(*broker, copies);
         }
         Self { dir, roots }
+    }
+
+    /// A data root that starts with storage id `[id; 16]` and mints copy
+    /// ids from `100 * id`.
+    fn start(root: &Path, id: u8) -> CopyRoot {
+        std::fs::create_dir_all(root).expect("root");
+        storage_identity::load_or_create(root, || [id; 16]).expect("id");
+        let Gate::Passed(passed) = check(
+            root,
+            Evidence {
+                witness_dir: None,
+                control_plane: None,
+                restored: false,
+            },
+        )
+        .expect("gate") else {
+            panic!("a new root did not pass");
+        };
+        let next = std::sync::atomic::AtomicU64::new(100 * u64::from(id));
+        CopyRoot::open(root, passed, move || {
+            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    /// `broker` loses its whole data root and starts on an empty one, under
+    /// storage id `[id; 16]`.
+    fn wipe(&mut self, broker: &'static str, id: u8) {
+        drop(self.roots.remove(broker));
+        let root = self.dir.path().join(broker);
+        std::fs::remove_dir_all(&root).expect("wipe");
+        self.roots.insert(broker, Self::start(&root, id));
     }
 
     fn shard_dir(&self, broker: &str) -> std::path::PathBuf {
@@ -51,7 +65,7 @@ impl Roots {
 /// How long a publish answered on a written majority may take.
 const ANSWERED: Duration = Duration::from_secs(10);
 
-/// Set in the process that poisons a log for [`flush_failed_copy`].
+/// Set in the process that poisons a log, see [`ran_in_poisoning_process`].
 const POISONING_PROCESS: &str = "FELIX_TEST_POISONING_PROCESS";
 
 /// A copy id is minted where the copy is, so the broker that forms a group
@@ -464,6 +478,7 @@ async fn a_wiped_copy_comes_back_under_a_new_id_that_does_not_vote() {
 
     let request = RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: old.clone(),
         beat: crate::raft::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -475,7 +490,7 @@ async fn a_wiped_copy_comes_back_under_a_new_id_that_does_not_vote() {
         },
     };
     assert!(matches!(
-        cluster.runtime("c").handle(request).await,
+        cluster.runtime("c").handle_unchecked(request).await,
         Err(Refused::OtherCopy(_, copy)) if copy == new.copy
     ));
 
@@ -510,12 +525,212 @@ async fn a_wiped_copy_comes_back_under_a_new_id_that_does_not_vote() {
     }
 }
 
+/// The acceptance of issue #1331 on a Raft shard: a wiped voter never votes
+/// under its old member id, and an acknowledged record it held survives
+/// every later election. `a` leads and `b` and `c` follow; R is
+/// acknowledged on `a` and `b` while `c` lags. `b` loses its data root and
+/// comes back under a new storage id and copy id. With `a` down, `b` and
+/// `c` would elect `c` without R if `b` voted as the voter it was. They do
+/// not: every vote asked of `b`'s old id is refused, and no leader is
+/// elected. Once `a` is back, R is read where it was kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wiped_voter_never_votes_under_its_old_id_and_its_record_survives() {
+    let mut cluster = Cluster::new(true);
+    let mut roots = Roots::new();
+    let mut members = BTreeSet::new();
+    let mut logs = HashMap::new();
+    for broker in BROKERS {
+        let opened = cluster
+            .runtime(broker)
+            .open_copy(
+                group(0),
+                &roots.shard_dir(broker),
+                log_config(),
+                &roots.roots[broker],
+            )
+            .await
+            .expect("open copy");
+        members.insert(opened.member);
+        logs.insert(broker, opened.log);
+    }
+    for runtime in cluster.runtimes() {
+        runtime
+            .initialize(&shard(0), members.clone())
+            .await
+            .expect("initialize");
+    }
+    let before = cluster.write(0, b"before").await;
+    cluster.committed_everywhere(0, before).await;
+
+    let leader = cluster.elected(0).await;
+    let a: &'static str = BROKERS
+        .into_iter()
+        .find(|broker| *broker == &*leader.broker)
+        .expect("a broker");
+    let mut followers = BROKERS.into_iter().filter(|broker| *broker != a);
+    let b = followers.next().expect("a follower");
+    let c = followers.next().expect("another follower");
+    let old = cluster.runtime(b).status(&shard(0)).expect("status").member;
+
+    // R is acknowledged with `a` and `b` holding it, `c` lagging.
+    cluster.net.cut.lock().insert(c.into());
+    cluster.net.muted.lock().insert(c.into());
+    let engine = RaftEngine::new(cluster.runtime(a));
+    let r = engine
+        .propose(
+            &shard(0),
+            Batch {
+                expected: None,
+                trim: None,
+                commit: false,
+                records: vec![Record {
+                    timestamp_micros: 1_700_000_000,
+                    payload: Bytes::from_static(b"R"),
+                    headers: None,
+                }],
+                ack: AckAt::Flushed,
+                term: None,
+                producer: None,
+                publisher: None,
+            },
+        )
+        .await
+        .expect("written");
+    engine
+        .await_commit(&shard(0), r, PATIENCE)
+        .await
+        .expect("R acknowledged");
+    let r_at = r.end - 1;
+    let read_r = async |log: &DiskLog| {
+        let range = felix_storage::log::ReadRange {
+            start: r_at,
+            max_bytes: 1 << 20,
+        };
+        let records = log.read_range_with_trims(range).await.expect("read");
+        records.first().map(|record| record.payload.clone())
+    };
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while read_r(&logs[b]).await.as_deref() != Some(&b"R"[..]) {
+        assert!(tokio::time::Instant::now() < deadline, "{b} never held R");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(
+        read_r(&logs[c]).await.as_deref(),
+        Some(&b"R"[..]),
+        "{c} was not lagging"
+    );
+
+    // `b` loses its data root and starts again on an empty one.
+    let old_storage = roots.roots[b].storage_id();
+    cluster.net.cut.lock().insert(b.into());
+    assert!(cluster.runtime(b).close(&shard(0)).await);
+    logs.remove(b).expect("log").close().await.expect("close");
+    roots.wipe(b, 9);
+    assert_ne!(roots.roots[b].storage_id(), old_storage);
+    let reopened = cluster
+        .runtime(b)
+        .open_copy(group(0), &roots.shard_dir(b), log_config(), &roots.roots[b])
+        .await
+        .expect("reopen");
+    let new = reopened.member.clone();
+    assert_eq!(new.broker, old.broker);
+    assert_ne!(new.copy, old.copy);
+
+    // `a` goes down; `b` and `c` hear each other and nobody else.
+    {
+        let mut cut = cluster.net.cut.lock();
+        cut.clear();
+        cut.insert(a.into());
+    }
+    {
+        let mut muted = cluster.net.muted.lock();
+        muted.clear();
+        muted.insert(a.into());
+    }
+    let since = cluster.net.votes.lock().len();
+    let settle = tokio::time::Instant::now() + 3 * timers().election_max;
+    while tokio::time::Instant::now() < settle {
+        for broker in [b, c] {
+            let status = cluster.runtime(broker).status(&shard(0));
+            assert!(
+                status.is_none_or(|status| status.role != Role::Leader),
+                "{broker} was elected without R"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let votes: Vec<VoteSeen> = cluster.net.votes.lock()[since..].to_vec();
+    let asked_old: Vec<_> = votes.iter().filter(|seen| seen.to == old).collect();
+    assert!(
+        !asked_old.is_empty(),
+        "{c} never asked {b}'s old id for a vote: {votes:?}"
+    );
+    assert!(
+        asked_old
+            .iter()
+            .all(|seen| seen.answer == VoteAnswer::OtherCopy),
+        "{b}'s old id answered a vote: {asked_old:?}"
+    );
+    assert!(
+        votes
+            .iter()
+            .all(|seen| seen.from != old && seen.from != new),
+        "{b} asked for a vote: {votes:?}"
+    );
+    let status = cluster.runtime(b).status(&shard(0)).expect("status");
+    assert_eq!(status.member, new);
+    assert_eq!(status.role, Role::Learner);
+    assert_eq!(status.term, 0, "the new copy voted");
+
+    // `a` comes back, and R is still there. `b`'s new copy is not in the
+    // membership, so it hears no leader and is left out of the look.
+    cluster.net.muted.lock().clear();
+    {
+        let mut cut = cluster.net.cut.lock();
+        cut.clear();
+        cut.insert(b.into());
+    }
+    let after = cluster.write(0, b"after").await;
+    assert!(after > r_at);
+    for broker in [a, c] {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let held = read_r(&logs[broker]).await;
+            if held.as_deref() == Some(&b"R"[..]) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{broker} lost R: {held:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    reopened.log.close().await.ok();
+    cluster.stop().await;
+    for (_, log) in logs {
+        log.close().await.ok();
+    }
+}
+
 /// A copy syncs its root's vouched-unsynced marker before its written
 /// position reaches a leader, and the leader does before it counts its own
-/// unsynced write. A copy whose marker does not sync says nothing, so its
-/// root still shows every record it was counted for as synced.
+/// unsynced write. A copy whose marker does not sync sends no written
+/// report. The leader still counts its answers to appends, which on this
+/// fsync-on-commit log come after the fsync, so it is never counted past
+/// what it has synced.
+///
+/// It poisons a log, so the body runs in a process of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
+    if ran_in_poisoning_process(
+        "raft::tests::identity::a_written_report_leaves_only_after_the_roots_marker_is_synced",
+    )
+    .await
+    {
+        return;
+    }
     let mut cluster = Cluster::new(true);
     let roots = Roots::new();
     let mut members = BTreeSet::new();
@@ -568,8 +783,12 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
         .group(&shard(0))
         .expect("group");
     let deadline = tokio::time::Instant::now() + PATIENCE;
+    let reported = |broker: &str| {
+        let reports = cluster.net.written_reports.lock();
+        reports.iter().any(|from| from == broker)
+    };
     // The first wait makes the leader ask; later appends carry the ask.
-    while group.reports().from(&member_of(telling)).is_none() {
+    while !reported(telling) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "no written report arrived"
@@ -601,10 +820,61 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
         "the leader counted its own unsynced write before its marker"
     );
     assert!(!vouched(silent));
-    assert_eq!(
-        group.reports().from(&member_of(silent)),
-        None,
+    assert!(
+        !reported(silent),
         "a copy whose marker did not sync reported"
+    );
+    // Its answers still count, but only once its fsync is through: with the
+    // next flush failing, a write it holds is never counted.
+    let positions = cluster
+        .runtime(silent)
+        .group(&shard(0))
+        .expect("group")
+        .positions();
+    let counted = || group.reports().from(&member_of(silent));
+    assert!(
+        counted().is_some(),
+        "the unmarked copy's answers were not counted"
+    );
+    let log = &logs[BROKERS
+        .iter()
+        .position(|broker| *broker == silent)
+        .expect("silent")];
+    log.fail_flush_past(log.tail_offset().await.expect("tail"));
+    let held = positions.borrow().written.expect("written").index;
+    let batch = Batch {
+        expected: None,
+        trim: None,
+        commit: false,
+        records: vec![Record {
+            timestamp_micros: 1_700_000_000,
+            payload: Bytes::from_static(b"unsynced"),
+            headers: None,
+        }],
+        ack: AckAt::Written,
+        term: None,
+        producer: None,
+        publisher: None,
+    };
+    let written = engine.propose(&shard(0), batch).await.expect("written");
+    engine
+        .await_quorum_ack(&shard(0), written, AckAt::Written, PATIENCE)
+        .await
+        .expect("acknowledged by the leader and the marked copy");
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while positions.borrow().written.is_none_or(|at| at.index <= held) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unmarked copy never wrote the entry"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Long enough for an answer at the write to have been counted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let counted = counted().expect("counted");
+    assert!(
+        counted.index <= held,
+        "an unmarked copy counted at {counted:?}, past its fsync at index {held}"
     );
 
     cluster.stop().await;
@@ -825,29 +1095,12 @@ async fn power_cut_keeps(acked: Acked) {
         producer: None,
         publisher: None,
     };
-    // A wait on the written count makes the leader ask for reports.
-    let primed = engine
-        .propose(&shard(0), batch(b"primed"))
-        .await
-        .expect("written");
-    engine
-        .await_quorum_ack(&shard(0), primed, AckAt::Written, PATIENCE)
-        .await
-        .expect("acknowledged");
-    engine
-        .await_commit(&shard(0), primed, PATIENCE)
-        .await
-        .expect("committed");
-    cluster.committed_everywhere(0, primed.end - 1).await;
-
     let mut followers = BROKERS
         .iter()
         .copied()
         .filter(|broker| *broker != &*leader.broker);
     let failing = followers.next().expect("a follower");
     let other = followers.next().expect("another follower");
-    // A first report waits on its root's marker, and is dropped if the
-    // append's answer is ready before it. Later ones do not wait.
     let old = cluster
         .runtime(failing)
         .status(&shard(0))
@@ -857,26 +1110,62 @@ async fn power_cut_keeps(acked: Acked) {
         .runtime(&leader.broker)
         .group(&shard(0))
         .expect("group");
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    while heard.reports().from(&old).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the follower never vouched"
-        );
+    let written_reports = || {
+        let reports = cluster.net.written_reports.lock();
+        reports.iter().filter(|from| *from == failing).count()
+    };
+    // Each pass is a write the leader counts on the written count, which is
+    // what makes it ask for reports; a commit already there never does.
+    let count_one = async || {
         let again = engine
             .propose(&shard(0), batch(b"primed"))
             .await
             .expect("written");
-        // The leader asks for reports only once a wait has had to count
-        // them, which a commit that is already there never does.
         engine
             .await_quorum_ack(&shard(0), again, AckAt::Written, PATIENCE)
             .await
             .expect("acknowledged");
+        engine
+            .await_commit(&shard(0), again, PATIENCE)
+            .await
+            .expect("committed");
         cluster.committed_everywhere(0, again.end - 1).await;
+    };
+
+    // While the follower's marker cannot sync, the leader still hears from
+    // it: an append this log fsynced before answering counts as a report,
+    // and needs no marker. Only a report ahead of the fsync does.
+    let stalled = roots[failing].mark_log().stall_vouch().await;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while heard.reports().from(&old).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower's answers were never counted"
+        );
+        count_one().await;
     }
-    // The leader counts this copy from here on, so the marker has to be on
-    // the device already, not only in the page cache.
+    assert_eq!(
+        written_reports(),
+        0,
+        "a written report left before its marker"
+    );
+    assert!(
+        !sim_fs::entry_is_durable(&root_of(failing), run_state::VOUCHED_UNSYNCED_FILE_NAME)
+            .expect("simulated root"),
+        "the marker synced while it was held"
+    );
+
+    drop(stalled);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while written_reports() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never vouched"
+        );
+        count_one().await;
+    }
+    // The leader counts this copy ahead of its fsync from here on, so the
+    // marker has to be on the device already, not only in the page cache.
     assert!(
         sim_fs::entry_is_durable(&root_of(failing), run_state::VOUCHED_UNSYNCED_FILE_NAME)
             .expect("simulated root"),
@@ -1070,27 +1359,38 @@ fn segment_lengths(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
         .collect()
 }
 
+/// Run the test `name` again in a child process and check it passed, unless
+/// this is that child. True when the caller should return: a poisoned log is
+/// counted for the whole process and never forgotten, and the replica tests
+/// in this binary attest no trusted copy once one is.
+async fn ran_in_poisoning_process(name: &str) -> bool {
+    if std::env::var_os(POISONING_PROCESS).is_some() {
+        return false;
+    }
+    let name = name.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", &name, "--nocapture"])
+            .env(POISONING_PROCESS, "1")
+            .output()
+            .expect("child")
+    })
+    .await
+    .expect("join");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // "1 passed": a filter that matched nothing also exits 0.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 /// The body of the two tests above. `marker_fails` fails the poison marker
 /// write and cuts F1's log back to its last sync before the reopen.
 async fn flush_failed_copy(name: &str, marker_fails: bool) {
-    if std::env::var_os(POISONING_PROCESS).is_none() {
-        let name = name.to_owned();
-        let output = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(std::env::current_exe().expect("this binary"))
-                .args(["--exact", &name, "--nocapture"])
-                .env(POISONING_PROCESS, "1")
-                .output()
-                .expect("child")
-        })
-        .await
-        .expect("join");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // "1 passed": a filter that matched nothing also exits 0.
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if ran_in_poisoning_process(name).await {
         return;
     }
     let mut cluster = Cluster::new(true);
@@ -1200,10 +1500,31 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     log.fail_flush_past(log.tail_offset().await.expect("tail"));
     cluster.net.cut.lock().insert(other.into());
     cluster.net.muted.lock().insert(other.into());
+    // The failing flush would answer the append with an error at once, and
+    // the answer beats the written report, which is then dropped. Hold the
+    // flush until the report has left.
+    let reported = |net: &Net| {
+        net.written_reports
+            .lock()
+            .iter()
+            .filter(|from| from.as_str() == failing)
+            .count()
+    };
+    let before_r = reported(&cluster.net);
+    let held = log.hold_flushes().await;
     let r = engine
         .propose(&shard(0), batch(b"R"))
         .await
         .expect("written");
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while reported(&cluster.net) == before_r {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never reported R written"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(held);
     engine
         .await_quorum_ack(&shard(0), r, AckAt::Written, PATIENCE)
         .await
@@ -1318,6 +1639,7 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     assert_ne!(new.copy, old.copy);
     let request = RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: old.clone(),
         beat: crate::raft::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -1329,7 +1651,7 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
         },
     };
     assert!(matches!(
-        cluster.runtime(failing).handle(request).await,
+        cluster.runtime(failing).handle_unchecked(request).await,
         Err(Refused::OtherCopy(_, copy)) if copy == new.copy
     ));
     let member = cluster
@@ -1358,6 +1680,96 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     for (_, log) in logs {
         log.close().await.ok();
     }
+}
+
+/// A single-copy group whose log is poisoned by a failed fsync comes back
+/// as a new copy with no group and an empty log. It leads nothing and
+/// refuses writes, so it never serves an empty log as the shard's data. The
+/// shard stays held until an operator re-forms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poisoned_single_copy_group_comes_back_empty_and_serves_nothing() {
+    if ran_in_poisoning_process(
+        "raft::tests::identity::a_poisoned_single_copy_group_comes_back_empty_and_serves_nothing",
+    )
+    .await
+    {
+        return;
+    }
+    let mut cluster = Cluster::new(true);
+    let roots = Roots::new();
+    let runtime = cluster.runtime("a");
+    let opened = runtime
+        .open_copy(
+            group(0),
+            &roots.shard_dir("a"),
+            log_config(),
+            &roots.roots["a"],
+        )
+        .await
+        .expect("open copy");
+    let old = opened.member.clone();
+    let log = opened.log;
+    runtime
+        .initialize(&shard(0), BTreeSet::from([old.clone()]))
+        .await
+        .expect("initialize");
+    let write = |payload: &'static [u8]| {
+        let member = runtime.group(&shard(0)).expect("group");
+        async move {
+            let command = Command {
+                timestamp_micros: 1_700_000_000,
+                payload: Bytes::from_static(payload),
+                producer: None,
+                expected: None,
+                trim: None,
+                commit: false,
+                group: false,
+                publisher: None,
+                headers: None,
+                written: None,
+                cond: None,
+            };
+            member.raft().client_write(command).await
+        }
+    };
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while write(b"before").await.is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "no leader");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    log.fail_next_flush();
+    let _ = write(b"poisoning").await;
+    assert!(log.is_poisoned(), "the flush did not fail");
+    assert!(runtime.close(&shard(0)).await);
+    // A poisoned log has nothing left to flush, so its close may fail.
+    let _ = log.close().await;
+
+    let reopened = runtime
+        .open_copy(
+            group(0),
+            &roots.shard_dir("a"),
+            log_config(),
+            &roots.roots["a"],
+        )
+        .await
+        .expect("reopen");
+    assert_eq!(
+        reopened.rotation.as_ref().map(|rotation| rotation.reason),
+        Some(RotateReason::Poisoned)
+    );
+    assert_ne!(reopened.member.copy, old.copy);
+    assert_eq!(reopened.log.tail_offset().await.expect("tail"), 0);
+
+    tokio::time::sleep(3 * timers().election_max).await;
+    let status = runtime.status(&shard(0)).expect("status");
+    assert_ne!(status.role, Role::Leader, "an empty copy led the shard");
+    assert_eq!(status.leader, None);
+    assert!(write(b"after").await.is_err(), "an empty copy took a write");
+    assert_eq!(reopened.log.tail_offset().await.expect("tail"), 0);
+
+    cluster.stop().await;
+    reopened.log.close().await.ok();
 }
 
 /// The marks' name is on disk: it stays the same across builds, and a `/`
@@ -1559,6 +1971,7 @@ async fn a_copy_stopped_by_an_unfinished_reform_rejoins_under_a_new_id() {
     // A vote for a candidate far ahead is refused, not granted.
     let ask_vote = || RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: old.clone(),
         beat: crate::raft::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -1570,7 +1983,7 @@ async fn a_copy_stopped_by_an_unfinished_reform_rejoins_under_a_new_id() {
         },
     };
     assert!(matches!(
-        a.handle(ask_vote()).await,
+        a.handle_unchecked(ask_vote()).await,
         Err(Refused::Stopped(..))
     ));
 
@@ -1593,11 +2006,39 @@ async fn a_copy_stopped_by_an_unfinished_reform_rejoins_under_a_new_id() {
     };
     for commit in [None, before.last_index] {
         assert!(matches!(
-            a.handle(at_own(commit)).await,
+            a.handle_unchecked(at_own(commit)).await,
             Err(Refused::Stopped(..))
         ));
         assert!(matches!(reopen().await, Err(OpenError::Stopped(_))));
     }
+    // A broker not placed in the group's epoch proves nothing, however
+    // far its commit is.
+    let placed: BTreeSet<String> = BROKERS.map(str::to_owned).into();
+    a.admit(&group(0), placed.clone(), placed);
+    a.admit_until(Some(
+        tokio::time::Instant::now() + Duration::from_secs(3600),
+    ));
+    let outsider = RaftRequest {
+        body: {
+            let leader = LeaderIdOf::<ShardTypes>::new(99, MemberId::new("x", 1));
+            let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(leader, true);
+            Request::Append(openraft::raft::AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: Some(openraft::type_config::alias::LogIdOf::<ShardTypes>::new(
+                    99.into(),
+                    u64::MAX,
+                )),
+            })
+        },
+        ..ask_vote()
+    };
+    assert!(matches!(
+        a.handle_from("x", outsider).await,
+        Err(Refused::Stopped(..))
+    ));
+    assert!(matches!(reopen().await, Err(OpenError::Stopped(_))));
     cluster.net.cut.lock().clear();
 
     // b and c elect and go on; the next open of a after the leader's
@@ -1667,6 +2108,180 @@ async fn a_copy_stopped_by_an_unfinished_reform_rejoins_under_a_new_id() {
     eventually(|| (a.status(&key).expect("status").last_index >= Some(last)).then_some(())).await;
 
     rejoined.log.close().await.ok();
+    cluster.stop().await;
+    for (_, log) in logs {
+        log.close().await.ok();
+    }
+}
+
+/// A follower whose mark writes fail stops on the storage error, and the
+/// other two go on. Once its disk takes writes again, the root heals and the
+/// member opens again from its directory, as after a crash: the same copy,
+/// since its log was never cut, and it catches up with what it missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_stopped_on_a_storage_error_reopens_once_the_disk_heals() {
+    let mut cluster = Cluster::new(true);
+    let roots = Roots::new();
+    let mut members = BTreeSet::new();
+    let mut logs = HashMap::new();
+    for broker in BROKERS {
+        let opened = cluster
+            .runtime(broker)
+            .open_copy(
+                group(0),
+                &roots.shard_dir(broker),
+                log_config(),
+                &roots.roots[broker],
+            )
+            .await
+            .expect("open copy");
+        members.insert(opened.member);
+        logs.insert(broker, opened.log);
+    }
+    cluster
+        .runtime("a")
+        .initialize(&shard(0), members)
+        .await
+        .expect("initialize");
+    let before = cluster.write(0, b"before").await;
+    cluster.committed_everywhere(0, before).await;
+
+    let leader = cluster.elected(0).await;
+    let failing = *BROKERS
+        .iter()
+        .find(|broker| **broker != &*leader.broker)
+        .expect("a follower");
+    let runtime = cluster.runtime(failing);
+    let old = runtime.status(&shard(0)).expect("status").member;
+    let marks = roots.roots[failing].mark_log();
+    marks.fail_writes(true);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while runtime.storage_failure(&shard(0)).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never stopped"
+        );
+        cluster.write(0, b"while failing").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let missed = cluster.write(0, b"missed").await;
+    roots.roots[failing]
+        .heal()
+        .await
+        .expect_err("healed while the disk refuses writes");
+
+    marks.fail_writes(false);
+    roots.roots[failing].heal().await.expect("heal");
+    assert!(runtime.close(&shard(0)).await);
+    logs.remove(failing).expect("log").close().await.ok();
+    let reopened = runtime
+        .open_copy(
+            group(0),
+            &roots.shard_dir(failing),
+            log_config(),
+            &roots.roots[failing],
+        )
+        .await
+        .expect("reopen");
+    assert_eq!(reopened.member, old);
+    assert!(reopened.rotation.is_none());
+    logs.insert(failing, reopened.log);
+    let after = cluster.write(0, b"after").await;
+    assert!(after > missed);
+    cluster.committed_everywhere(0, after).await;
+    assert_eq!(runtime.storage_failure(&shard(0)), None);
+    cluster.stop().await;
+    for log in logs.into_values() {
+        log.close().await.expect("close");
+    }
+}
+
+/// A follower closed while its leader replicates to it and opened again at
+/// once, round after round, finds its directory free every time: the close
+/// waits for its group to stop and the log's close lets go of the lock,
+/// whatever clone of the log a task still holds. It catches up each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_reopens_at_once_after_a_close_under_load() {
+    let mut cluster = Cluster::new(true);
+    let roots = Roots::new();
+    let mut members = BTreeSet::new();
+    let mut logs = HashMap::new();
+    for broker in BROKERS {
+        let opened = cluster
+            .runtime(broker)
+            .open_copy(
+                group(0),
+                &roots.shard_dir(broker),
+                log_config(),
+                &roots.roots[broker],
+            )
+            .await
+            .expect("open copy");
+        members.insert(opened.member);
+        logs.insert(broker, opened.log);
+    }
+    cluster
+        .runtime("a")
+        .initialize(&shard(0), members)
+        .await
+        .expect("initialize");
+    let leader = cluster.elected(0).await;
+    let follower = *BROKERS
+        .iter()
+        .find(|broker| **broker != &*leader.broker)
+        .expect("a follower");
+    let runtime = cluster.runtime(follower);
+    for round in 0..10 {
+        let written = cluster.write(0, b"before").await;
+        cluster.committed_everywhere(0, written).await;
+        let load = {
+            let group = cluster
+                .runtime(&leader.broker)
+                .group(&shard(0))
+                .expect("group");
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let command = Command {
+                        timestamp_micros: 1_700_000_000,
+                        payload: Bytes::from_static(b"load"),
+                        producer: None,
+                        expected: None,
+                        trim: None,
+                        commit: false,
+                        group: false,
+                        publisher: None,
+                        headers: None,
+                        written: None,
+                        cond: None,
+                    };
+                    let _ = group.raft().client_write(command).await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(runtime.close(&shard(0)).await);
+        logs.remove(follower)
+            .expect("log")
+            .close()
+            .await
+            .expect("close");
+        let reopened = runtime
+            .open_copy(
+                group(0),
+                &roots.shard_dir(follower),
+                log_config(),
+                &roots.roots[follower],
+            )
+            .await;
+        let reopened = match reopened {
+            Ok(reopened) => reopened,
+            Err(err) => panic!("round {round}: the reopen failed: {err}"),
+        };
+        logs.insert(follower, reopened.log);
+        load.await.expect("load");
+        let written = cluster.write(0, b"after").await;
+        cluster.committed_everywhere(0, written).await;
+    }
     cluster.stop().await;
     for (_, log) in logs {
         log.close().await.ok();

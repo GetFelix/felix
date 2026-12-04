@@ -7,7 +7,7 @@ use felix_transport::{QuicClient, QuicServer, TransportConfig};
 use felix_wire::{AckMode, Message};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::test_publish_permit;
+use super::{acked_request_id, binary_request, test_publish_permit};
 use crate::publish::writer::{
     PublishRequest, PublishWorker, drain_publish_queue, finish_publisher_stream,
     run_publisher_writer,
@@ -40,12 +40,7 @@ async fn acked_publishes_pipeline_without_waiting_per_ack() -> Result<()> {
             )
             .await?
             .context("publish stream closed before all frames arrived")?;
-            match Message::decode(frame).context("decode publish frame")? {
-                Message::PublishBatch { request_id, .. } => {
-                    request_ids.push(request_id.context("acked batch missing request_id")?);
-                }
-                other => anyhow::bail!("unexpected message: {other:?}"),
-            }
+            request_ids.push(acked_request_id(&frame).context("decode publish frame")?);
         }
         for request_id in request_ids {
             let frame = Message::PublishOk {
@@ -78,22 +73,12 @@ async fn acked_publishes_pipeline_without_waiting_per_ack() -> Result<()> {
             .await
             .context("admission")?;
         let (response_tx, response_rx) = oneshot::channel();
-        tx.send(PublishRequest::Message {
-            message: Message::PublishBatch {
-                shard: None,
-                tenant_id: "t".into(),
-                namespace: "ns".into(),
-                stream: "s".into(),
-                payloads: vec![b"x".to_vec()],
-                key: None,
-                request_id: Some(request_id),
-                ack: Some(AckMode::PerBatch),
-            },
-            ack: AckMode::PerBatch,
-            request_id: Some(request_id),
-            _permit: permit,
-            response: response_tx,
-        })
+        tx.send(binary_request(
+            AckMode::PerBatch,
+            Some(request_id),
+            permit,
+            response_tx,
+        ))
         .await
         .context("queue publish")?;
         responses.push(response_rx);
@@ -169,22 +154,12 @@ async fn acks_answered_out_of_order_reach_their_own_requests() -> Result<()> {
     let mut responses = Vec::new();
     for request_id in 1..=3u64 {
         let (response_tx, response_rx) = oneshot::channel();
-        tx.send(PublishRequest::Message {
-            message: Message::PublishBatch {
-                shard: None,
-                tenant_id: "t".into(),
-                namespace: "ns".into(),
-                stream: "s".into(),
-                payloads: vec![b"x".to_vec()],
-                key: None,
-                request_id: Some(request_id),
-                ack: Some(AckMode::PerBatch),
-            },
-            ack: AckMode::PerBatch,
-            request_id: Some(request_id),
-            _permit: super::test_publish_permit(),
-            response: response_tx,
-        })
+        tx.send(binary_request(
+            AckMode::PerBatch,
+            Some(request_id),
+            super::test_publish_permit(),
+            response_tx,
+        ))
         .await
         .context("queue publish")?;
         responses.push(response_rx);
@@ -257,8 +232,8 @@ async fn finish_skips_finish_request_when_channel_closed() {
                 server_flags: felix_wire::KNOWN_FLAGS,
                 publish_window: 0,
                 takes_width: false,
-                takes_shard: false,
                 takes_record_headers: false,
+                takes_named_shard: false,
             }]),
             PublishSharding::RoundRobin,
         )),
@@ -291,22 +266,12 @@ async fn run_publisher_writer_publish_batch_no_ack_ok() -> Result<()> {
     let writer_task = tokio::spawn(run_publisher_writer(client_send, client_recv, rx, 1024));
 
     let (response_tx, response_rx) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payloads: vec![b"a".to_vec(), b"b".to_vec()],
-            key: None,
-            request_id: None,
-            ack: Some(AckMode::None),
-        },
-        ack: AckMode::None,
-        request_id: None,
-        _permit: test_publish_permit(),
-        response: response_tx,
-    })
+    tx.send(binary_request(
+        AckMode::None,
+        None,
+        test_publish_permit(),
+        response_tx,
+    ))
     .await
     .context("send request")?;
 
@@ -413,13 +378,12 @@ async fn run_publisher_writer_non_publish_message_ok() -> Result<()> {
     let writer_task = tokio::spawn(run_publisher_writer(send, recv, rx, 1024));
 
     let (resp_tx, resp_rx) = oneshot::channel();
-    tx.send(PublishRequest::Message {
-        message: Message::error("oops"),
-        ack: AckMode::None,
-        request_id: None,
-        _permit: test_publish_permit(),
-        response: resp_tx,
-    })
+    tx.send(binary_request(
+        AckMode::None,
+        None,
+        test_publish_permit(),
+        resp_tx,
+    ))
     .await
     .context("send error message")?;
     drop(tx);
@@ -438,22 +402,12 @@ async fn drain_publish_queue_returns_errors() {
     let (resp_tx2, resp_rx2) = oneshot::channel();
     let (resp_tx3, resp_rx3) = oneshot::channel();
 
-    tx.send(PublishRequest::Message {
-        message: Message::Publish {
-            shard: None,
-            tenant_id: "t".to_string(),
-            namespace: "ns".to_string(),
-            stream: "s".to_string(),
-            payload: vec![],
-            key: None,
-            request_id: None,
-            ack: Some(AckMode::None),
-        },
-        ack: AckMode::None,
-        request_id: None,
-        _permit: test_publish_permit(),
-        response: resp_tx1,
-    })
+    tx.send(binary_request(
+        AckMode::None,
+        None,
+        test_publish_permit(),
+        resp_tx1,
+    ))
     .await
     .expect("send message");
     tx.send(PublishRequest::BinaryBytes {

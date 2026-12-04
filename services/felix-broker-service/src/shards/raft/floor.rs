@@ -6,22 +6,33 @@
 //! control plane last accepted it. A group stays owed until a 200 answers a
 //! request that carried it, so a control plane that refused the writes (409
 //! before its metadata level allows them) gets every led group, idle ones
-//! included, on the first tick it accepts.
+//! included, on the first tick it accepts. Every [`REFRESH`] each led group
+//! the control plane's feed does not show marked formed is owed again, idle
+//! or not: a group formed before the control plane recorded the first-form
+//! mark gets it from this report alone (#2794). So is one whose voters the
+//! feed does not show yet, so a group idle across the upgrade to the level
+//! that stores voters gets them recorded (#2905). A marked group with its
+//! voters shown is sent only when its commit moves.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cluster::credential::NodeCredential;
 use felix_replication::controlplane_link::{ControlPlaneLink, RaftFloor};
 use felix_replication::raft::LogPoint;
-use felix_replication::reporter::Credential;
 use tokio_util::sync::CancellationToken;
 
 use super::{RaftShards, ShardKey};
 
 /// How often the floors are reported.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often every led group not yet marked formed is sent again though its
+/// commit did not move. Slow on purpose: each accepted request is a
+/// control-plane log entry.
+pub(crate) const REFRESH: Duration = Duration::from_secs(30);
 
 /// Most entries in one request. More wait for the next tick, so the first
 /// report of a broker leading many groups stays within the control plane's
@@ -36,17 +47,26 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Led {
     pub(crate) key: ShardKey,
     pub(crate) incarnation: u64,
-    /// The group epoch, from the copy's `raft-epoch`.
+    /// The group epoch the copy proves (`super::proven_epoch`).
     pub(crate) epoch: u64,
     pub(crate) at: LogPoint,
+    /// The group's voters, copy id by broker, when its membership is
+    /// committed at `at` and not joint.
+    pub(crate) voters: Option<BTreeMap<String, u64>>,
+    /// The newest feed shows this group, at this incarnation and epoch,
+    /// marked formed and with the voters this report carries, so a refresh
+    /// skips it.
+    pub(crate) formed: bool,
 }
 
 /// A led group's committed log id and the last one the control plane took.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Entry {
     epoch: u64,
     at: LogPoint,
+    voters: Option<BTreeMap<String, u64>>,
     acked: Option<(u64, LogPoint)>,
+    formed: bool,
 }
 
 /// The floors owed to the control plane, by shard and incarnation: a group
@@ -71,13 +91,24 @@ impl Floors {
             incarnation,
             epoch,
             at,
+            voters,
+            formed,
         } in led.into_iter().map(Into::into)
         {
             let acked = self
                 .entries
                 .remove(&(key.clone(), incarnation))
                 .and_then(|entry| entry.acked);
-            seen.insert((key, incarnation), Entry { epoch, at, acked });
+            seen.insert(
+                (key, incarnation),
+                Entry {
+                    epoch,
+                    at,
+                    voters,
+                    acked,
+                    formed,
+                },
+            );
         }
         self.entries = seen;
     }
@@ -109,10 +140,21 @@ impl Floors {
                 epoch: entry.epoch,
                 index: entry.at.index,
                 term: entry.at.term,
+                voters: entry.voters.clone(),
             })
             .collect();
         self.resume_after = resume_after;
         batch
+    }
+
+    /// Owe every tracked group not marked formed again, as if the control
+    /// plane had never taken it. The next batches carry them all,
+    /// [`MAX_BATCH`] at a time. A mark the feed has not shown, or one for
+    /// another incarnation or epoch, leaves the group owed.
+    pub(crate) fn owe_unformed(&mut self) {
+        for entry in self.entries.values_mut().filter(|entry| !entry.formed) {
+            entry.acked = None;
+        }
     }
 
     /// The control plane took `batch`. An entry that moved since stays owed.
@@ -132,6 +174,25 @@ impl Floors {
             }
         }
     }
+}
+
+/// Whether the feed shows a led group at `incarnation` and `epoch` marked
+/// formed and with the `voters` its report carries, so a refresh skips it.
+/// A group idle across the upgrade to the level that stores voters would
+/// otherwise never have them recorded, and its set could not move (#2905).
+pub(crate) fn settled(
+    mark: Option<&crate::shards::watch::RaftFormed>,
+    fed: Option<&crate::shards::watch::RaftVoters>,
+    incarnation: u64,
+    epoch: u64,
+    voters: Option<&BTreeMap<String, u64>>,
+) -> bool {
+    mark.is_some_and(|mark| mark.incarnation == incarnation && mark.epoch == epoch)
+        && voters.is_none_or(|voters| {
+            fed.is_some_and(|fed| {
+                fed.incarnation == incarnation && fed.epoch == epoch && fed.members == *voters
+            })
+        })
 }
 
 /// One tick: observe the led groups and send what is owed. Anything but a
@@ -169,21 +230,27 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
     }
 }
 
-/// Report `shards`' floors every [`INTERVAL`] until `stop`.
+/// Report `shards`' floors every [`INTERVAL`], and every led group not yet
+/// marked formed every [`REFRESH`], until `stop`.
 pub(crate) async fn run<L: ControlPlaneLink>(
     shards: Arc<RaftShards>,
     link: L,
     node_id: String,
-    credential: Option<Arc<dyn Credential>>,
+    credential: Option<NodeCredential>,
     stop: CancellationToken,
 ) {
     let mut floors = Floors::default();
     let mut every = tokio::time::interval(INTERVAL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut refreshed = tokio::time::Instant::now();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = every.tick() => {}
+        }
+        if refreshed.elapsed() >= REFRESH {
+            floors.owe_unformed();
+            refreshed = tokio::time::Instant::now();
         }
         let bearer = credential.as_ref().map(|credential| credential.bearer());
         let report = tick(

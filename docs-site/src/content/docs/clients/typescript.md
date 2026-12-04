@@ -47,10 +47,9 @@ Requires Node 18 or newer.
 ## One asynchronous surface
 
 Python offers two surfaces because its synchronous one is the older idiom. Node
-has one: a library must not block the event loop, so **every call returns a
-`Promise`**. napi-rs runs the future on its own Tokio
-runtime and settles the promise from there, which keeps the event loop free
-while a publish is in flight.
+has one. A library must not block the event loop, so every call returns a
+`Promise`. napi-rs runs the future on its own Tokio runtime and settles the
+promise from there, so the event loop stays free while a publish is in flight.
 
 ```ts
 import { Client } from "felix-client";
@@ -117,16 +116,19 @@ plain function that returns the string works too.
 
 The example does the control plane calls with `fetch` (Node 18 or later). The
 refresh token works once: every refresh returns a replacement, so the provider
-stores it before it returns. A 403 means the refresh token expired or was
-revoked: run the exchange again (fresh OIDC login) and connect a new client; the
-client keeps the last token until it expires.
+stores it before it returns. A 401 or 403 means the chain ended or was revoked,
+so the provider exchanges a current IdP token instead. It does the same when
+the last answer carried no refresh token, which happens when the issuer turned
+refresh off for its tokens. If that exchange fails too, the client keeps the
+last token until it expires.
 
 ```ts
 const CONTROLPLANE = "https://controlplane:8443/v1/tenants/t1";
 
 interface Minted {
   felix_token: string;
-  refresh_token: string;
+  // Absent when the issuer turned refresh off for its tokens.
+  refresh_token?: string;
 }
 
 async function mint(path: string, body: unknown, signal: AbortSignal, bearer?: string): Promise<Minted> {
@@ -139,16 +141,36 @@ async function mint(path: string, body: unknown, signal: AbortSignal, bearer?: s
     body: JSON.stringify(body),
     signal,
   });
-  if (!res.ok) throw new Error(`${path}: ${res.status}`); // 403: sign in again
+  if (!res.ok) throw new HttpError(path, res.status);
   return (await res.json()) as Minted;
 }
 
-const exchanged = await mint(
-  "/token/exchange",
-  { requested: ["stream.publish"], resources: ["stream:t1/default/*"] },
-  AbortSignal.timeout(10_000),
-  oidcToken,
-);
+class HttpError extends Error {
+  readonly status: number;
+  constructor(path: string, status: number) {
+    super(`${path}: ${status}`);
+    this.status = status;
+  }
+}
+
+// getOidcToken fetches a current IdP token. It runs again whenever there is no
+// refresh token to use, or the control plane refused the last one.
+async function exchange(signal: AbortSignal): Promise<Minted> {
+  const body = { requested: ["stream.publish"], resources: ["stream:t1/default/*"] };
+  return mint("/token/exchange", body, signal, await getOidcToken());
+}
+
+// Undefined once the chain has ended or was revoked: exchange again then.
+async function refresh(token: string, signal: AbortSignal): Promise<Minted | undefined> {
+  try {
+    return await mint("/token/refresh", { refresh_token: token }, signal);
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 401 || err.status === 403)) return undefined;
+    throw err;
+  }
+}
+
+const exchanged = await exchange(AbortSignal.timeout(10_000));
 
 // The client never runs the provider twice at once, so no lock is needed.
 let refreshToken = exchanged.refresh_token;
@@ -157,7 +179,7 @@ const client = await Client.connect("127.0.0.1:5000", "t1", {
   token: exchanged.felix_token,
   caFile,
   tokenProvider: async (signal) => {
-    const minted = await mint("/token/refresh", { refresh_token: refreshToken }, signal);
+    const minted = (refreshToken && (await refresh(refreshToken, signal))) || (await exchange(signal));
     refreshToken = minted.refresh_token;
     return minted.felix_token;
   },
@@ -302,10 +324,10 @@ await using client = await Client.connect(
 
 `await using` needs Node 24; see [Disposal](#disposal) for the older form.
 
-These are seeds: the client asks whichever answers which brokers exist and adds
-them, and it keeps your seeds whatever the answer, so a stale one cannot leave
-it worse off. List more than one so the first connection survives a seed being
-down.
+These are seeds. The client asks whichever one answers which brokers exist and
+adds them. It keeps your seeds whatever the answer, so a stale one cannot leave
+it worse off. List more than one so the first connection still works when a
+seed is down.
 
 - **A broker fails.** A publish waiting on it fails once the connection has been
   silent for the idle timeout (6 s by default), with the connection already
@@ -327,7 +349,7 @@ Publishes, opening and following subscriptions, commits, `publish_if`, state rea
 - **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
 - **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
 - **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
-- **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger.
+- **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
 Pass them as `reconnectAttempts` (a whole number), `reconnectDeadline`, `reconnectBackoff` and `reconnectMaxBackoff` (milliseconds) in the options object of `Client.connect`. The attempt count must be a whole number of at least 1; each time must be between 1 ms and one year (every wait is capped at the max backoff, even when the backoff is larger). Anything else rejects with an `InvalidArgumentError`.
 
@@ -364,9 +386,9 @@ The package itself asks only for Node 18. The `await using` syntax is what
 needs the newer runtime. On older Node, call `close()` in a
 `finally`.
 
-**`close()` cancels a read in flight rather than waiting for it.** A consumer
-shutting down is almost always parked on `nextEvent`, and waiting for the read
-it is cancelling would hang the path that needs to make progress.
+`close()` cancels a read in flight instead of waiting for it. A consumer that is
+shutting down is usually parked on `nextEvent`, and waiting for that read would
+hang the shutdown.
 
 ## Publishing
 
@@ -408,16 +430,17 @@ shard.
 
 ### At-least-once may duplicate
 
-By default a publish whose outcome was ambiguous is **reported, not re-sent**,
-because nothing downstream can tell two copies apart.
+By default, when you cannot tell whether a publish landed, the client reports
+that and does not re-send it, because nothing downstream can tell two copies
+apart.
 
 ```ts
 await client.publish("t1", "default", "orders", payload, undefined, "per_message", true);
 ```
 
-The record is then certain to land and **may land twice**. With a key it is
-re-sent to the key's shard, so a duplicate lands next to the original. For
-at-least-once *without* the duplicate, use an
+The record is then certain to land, and it may land twice. With a key it is
+re-sent to the key's shard, so a duplicate lands next to the original. If you
+want at-least-once without the duplicate, use an
 [idempotent producer](#idempotent-producers).
 
 ### Publishing to a named shard
@@ -435,9 +458,9 @@ const offset = await client.publishOnShard("t1", "default", "orders", 2, [
 The batch is one frame and the call resolves to the first record's offset, or
 `null` as `publish` does. Arguments are `(tenantId, namespace, stream, shard,
 payloads, ack?)`. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that advertises
-`FEATURE_EXPLICIT_SHARD`; against one that does not, it rejects without sending
-anything. Like `publish`, it is not idempotent: a failure that may have applied
+`invalid_request` and nothing is written. It needs a broker that answered the
+`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
+not, it rejects without sending anything. Like `publish`, it is not idempotent: a failure that may have applied
 is reported, not re-sent.
 
 ### Batches
@@ -467,11 +490,11 @@ Each `ShardPublish` has the shard, the positions (in the order you passed) of th
 
 ### Idempotent producers
 
-At-least-once *without* the duplicate. `client.producer()` asks the broker for a
-producer id and resolves to a `Producer`. It numbers its batches per shard, and
-the shard's leader answers a number it already holds from memory instead of
-appending, so a batch that got no answer can be sent again and lands once, across
-reconnects and leader changes.
+This gives you at-least-once delivery without the duplicate. `client.producer()`
+asks the broker for a producer id and resolves to a `Producer`. It numbers its
+batches per shard. When the shard's leader sees a number it already holds, it
+answers from memory instead of appending. So a batch that got no answer can be
+sent again and lands once, across reconnects and leader changes.
 
 ```ts
 await using producer = await client.producer();
@@ -489,15 +512,15 @@ await producer.publishBatches("t1", "default", "orders", [
   `client.publish`; without one the batch goes to shard 0. `publishBatches`
   sends several batches to shard 0 under consecutive sequences, and keeps them
   in flight together against a broker that pipelines.
-- **A rejection leaves the batch in doubt.** Any rejection but
+- A rejection leaves the batch in doubt. Any rejection but
   `PublishRefusedError` means the sequence has not advanced and the batch may
-  have landed. Call again with **the same payloads and key**: it goes out under
+  have landed. Call again with the same payloads and key: it goes out under
   the same sequence and lands once. A different batch rejects without being sent
   until the first one settles. After `publishBatches` fails, the batches already
   acknowledged stay acknowledged; call again with the same batches to send only
   the rest.
-- **A refusal ends the producer on that stream.** `PublishRefusedError` means the
-  broker will not append and a re-send cannot mend it. `err.reason` is
+- A refusal ends the producer on that stream. `PublishRefusedError` means the
+  broker will not append and a re-send cannot fix it. `err.reason` is
   `"sequence_gap"` (`err.expected` is the sequence it wanted),
   `"unknown_producer"`, `"sequence_expired"`, `"sequence_reused"`,
   `"offset_mismatch"` (`err.tail`) or `"not_leader"` (`err.nodeId`, `err.addr`).
@@ -505,10 +528,10 @@ await producer.publishBatches("t1", "default", "orders", [
   the last batch landed, then start a new producer, or call
   `abandonInDoubt(tenantId, namespace, stream)`, which numbers the stream afresh
   under a new id (every sequence on the stream restarts, whether or not a batch
-  was in doubt). **A batch given up that way may land twice**, because it may
+  was in doubt). A batch given up that way may land twice, because it may
   have been appended before.
-- **Abandoning a promise does not cancel the send.** Once a call has handed its
-  batch to the producer it is sent and answered whether or not anyone waits.
+- Abandoning a promise does not cancel the send. Once a call has handed its
+  batch to the producer, the batch is sent and answered whether or not anyone waits.
   Racing a call against a timeout leaves the batch in doubt when the timeout
   wins, so settle it with the same call before sending anything else on that
   shard.
@@ -613,7 +636,7 @@ try {
 }
 ```
 
-The `key` belongs to the record and **does not route** it: the record goes where
+The `key` belongs to the record and does not route it: the record goes where
 `publish` sends it. A header name may repeat, and order is kept. `Event.headers`
 is `null` for a record published without either. Names must not be empty or
 start with `felix.`, which the broker reserves; a bad name, or a broker that did
@@ -636,21 +659,22 @@ try {
 }
 ```
 
-`start` is `"latest"` (the default), `"earliest"`, or a `bigint` offset: **the
-first record you have not seen**, so a resuming consumer passes the offset it
-last handled *plus one*. Offsets are `bigint`, so the arithmetic is `+ 1n`.
+`start` is `"latest"` (the default), `"earliest"`, or a `bigint` offset. An offset
+means the first record you have not seen, so a resuming consumer passes the
+offset it last handled plus one. Offsets are `bigint`, so the arithmetic is
+`+ 1n`.
 
-**A subscription follows its shard when a rebalance moves it.** The old owner
+A subscription follows its shard when a rebalance moves it. The old owner
 ends it after delivering what it committed and says where to resume; the client
 resubscribes on the new owner and `nextEvent` carries on. On a durable stream
 nothing is repeated or skipped; an in-memory stream resumes at the new owner's
 tail.
 
 :::caution[Do not abandon a `nextEvent` you raced against a timer]
-There is no timeout argument, because a caller who wants one can race the
-promise. But the losing `nextEvent` **stays in flight and will resolve with the
-next record**, so keep the promise and await it again rather than calling
-`nextEvent` afresh, or you will drop the record it was about to hand you.
+`nextEvent` has no timeout argument, because you can race the promise yourself.
+The losing `nextEvent` stays in flight and resolves with the next record, so
+keep the promise and await it again. If you call `nextEvent` afresh, you drop
+the record it was about to hand you.
 
 ```ts
 import { setTimeout as sleep } from "node:timers/promises";
@@ -737,16 +761,15 @@ while (next < end) {
 
 ### Offsets are how you notice a drop
 
-Subscriber queues shed under the default policy rather than blocking the
-publisher. On a durable stream a reader that falls behind does not lose
+Under the default policy, subscriber queues shed records instead of blocking
+the publisher. On a durable stream a reader that falls behind does not lose
 records: the broker or this client ends the subscription at the first drop,
 and the subscription resubscribes after the last record it delivered,
 catching up from the log. A shard reader of a sharded subscription reports the
 shard lost and recovered while it does.
 
-Against a broker that predates that, or on an in-memory stream, a subscriber
-can still silently miss records. On a durable stream every
-event carries its log offset, and **a jump in them is a drop**. The exception is
+On an in-memory stream a subscriber can still silently miss records. On a durable stream every
+event carries its log offset, and a jump in them is a drop. The exception is
 the generation-start record a leader writes when it takes or reopens the
 shard, which takes an offset; the next event reports it in `skippedBefore`:
 
@@ -899,8 +922,9 @@ it is prose and will be reworded.
 
 ## Queues
 
-Records are **pulled**, because only the consumer knows when it has capacity;
-each is claimed by one member until settled; an unsettled record comes back.
+Records are pulled, because only the consumer knows when it has capacity. One
+member claims each record until it settles it, and an unsettled record comes
+back.
 
 ```ts
 for (;;) {
@@ -924,14 +948,14 @@ for (;;) {
 }
 ```
 
-`groupNack` takes the record, not its offset, because it names that delivery:
-once the claim has lapsed and the record has gone out again, the nack is
-refused with `stale_claim` rather than taking it from the consumer now holding
-it.
+`groupNack` takes the record, not its offset, because it names that delivery.
+Once the claim has lapsed and the record has gone out again, the broker refuses
+the nack with `stale_claim`, so it cannot take the record from the consumer now
+holding it.
 
-`record.attempts` counts deliveries **including this one**, so `1` is a first
-attempt and anything higher is a redelivery. It is worth branching on before doing
-anything expensive or side-effecting:
+`record.attempts` counts deliveries, including this one, so `1` is a first
+attempt and anything higher is a redelivery. Check it before you do anything
+expensive or with side effects:
 
 ```ts
 if (record.attempts > 3) {
@@ -941,9 +965,9 @@ if (record.attempts > 3) {
 }
 ```
 
-**A group is bound to one shard.** Consuming a multi-shard stream means polling
-each shard's group; `streamShards` says how many there are. Only the shard's leader
-serves its group; the client follows the broker's redirect there, including
+A group is bound to one shard. To consume a multi-shard stream, poll each
+shard's group; `streamShards` says how many there are. Only the shard's leader
+serves its group. The client follows the broker's redirect there, including
 after a rebalance moves the shard, so any broker address works.
 
 ### Dead letters
@@ -1134,9 +1158,9 @@ See [Conditional writes](/features/cache/#9-conditional-writes).
 ### Lease tokens
 
 `cachePutIfLease` is `cachePutIf` that also asks the broker for a token for
-whoever holds the lease. A token grants what the lease templates the broker was
-configured with name for that key, so a worker that wins a lease can act under
-exactly that authority and no more.
+whoever holds the lease. A token grants what the broker's configured lease
+templates name for that key, so a worker that wins a lease can act under that
+authority and no more.
 
 ```ts
 import { CacheCondition } from "felix-client";
@@ -1165,8 +1189,8 @@ bearer secret: keep it out of logs.
 
 ## Cache watches
 
-Watches can resume by offset and report loss explicitly, which makes the cache
-usable for state synchronisation.
+Watches can resume by offset and report loss, so you can use the cache to keep
+state in sync.
 
 ```ts
 function apply(roster: Map<string, Buffer>, { key, value }: CacheChange) {
@@ -1212,12 +1236,12 @@ async function mirror(roster: Map<string, Buffer>): Promise<bigint | null> {
 }
 ```
 
-Three things there matter:
+Three things to notice in that example:
 
-- **`retainedCount`** tells you the moment your state is complete.
-- **`value === null` means removed**, deliberately distinguishable from an empty
-  value. A watcher mirroring a cache has to tell those apart.
-- **`laggedResumeFrom` is a value, not a rejection.** Re-watching from it is
+- `retainedCount` tells you when your state is complete.
+- `value === null` means removed, and it differs from an empty value on purpose.
+  A watcher mirroring a cache has to tell those apart.
+- `laggedResumeFrom` arrives as a value, not a rejection. Re-watching from it is
   gapless. `shardMoved` is only a notice: the watch follows its shard to the
   new owner and carries on, with no change repeated or skipped. A watch whose
   broker dies is reopened the same way, without a notice, within the client's
@@ -1229,7 +1253,7 @@ Three things there matter:
 
 `start` and `retained` are mutually exclusive. A resume already replays the
 state a retained start shortcuts, so asking for both is refused. A prefix watch
-with `watchCache` reads **one shard**; the next section covers a cache with
+with `watchCache` reads one shard; the next section covers a cache with
 several.
 
 ### A prefix across every shard
@@ -1254,7 +1278,7 @@ try {
 }
 ```
 
-Ordering is per key: a key lives on one shard, so its changes arrive in write order, and keys on different shards have no order between them. Each `offset` belongs to its own shard's log. Losing a shard is an item and not silence: `laggedResumeFrom` (that shard fell behind), `shardMoved` (it is being followed to a new owner) and `shardClosed` (it ended) each name the `shard`.
+Ordering is per key: a key lives on one shard, so its changes arrive in write order, and keys on different shards have no order between them. Each `offset` belongs to its own shard's log. Losing a shard shows up as an item, never as silence: `laggedResumeFrom` (that shard fell behind), `shardMoved` (it is being followed to a new owner) and `shardClosed` (it ended) each name the `shard`.
 
 `resumeOffsets()` is one offset per shard, never ahead of what you have handled. Pass it back as the `resume` argument to continue gaplessly. A shard still delivering its state resumes at `0n`, so no key is missed.
 
@@ -1315,13 +1339,12 @@ try {
 ```
 
 Both extend `CommitError`, which a broker without commits also rejects with.
-Failures after the commit was sent are the ordinary classes above; a commit is
-**not idempotent**, so an `OutcomeUnknownError` means it may already be
-written.
+Failures after the commit was sent are the ordinary classes above. A commit is
+not idempotent, so an `OutcomeUnknownError` means it may already be written.
 
-**What atomic covers:** every part of one commit, on one shard's log, across a
-failover. **What it does not:** another stream or shard, a Felix cache (a
-commit's state is the stream shard's own, read with `stateGet`), or a retry.
+Atomic covers every part of one commit, on one shard's log, across a failover.
+It does not cover another stream or shard, a Felix cache (a commit's state is
+the stream shard's own, read with `stateGet`), or a retry.
 State is rebuilt from the retained log, so keep an entity stream's retention
 long enough. The stream must be durable, and in a cluster the operator must
 finalize the `atomic_commit` fleet feature first. The full semantics are in
@@ -1469,7 +1492,7 @@ try {
 }
 ```
 
-Resuming is a **map**, not a number, because offsets are per shard:
+Resuming takes a map instead of a single number, because offsets are per shard:
 
 ```ts
 const positions = await sharded.positions();  // { "0": 41n, "1": 12n, ... }
@@ -1482,10 +1505,10 @@ const resumed = await client.subscribeSharded(
 A single offset carried across shards would replay on every shard but one.
 
 :::caution[A shard that delivered nothing has no position]
-`positions()` only lists shards that handed something over. On resume, a shard
-not in the map starts wherever `start` says (the live tail by default), so
-records published to it while you were away are missed. Pass `"earliest"` as
-`start` alongside `resume` if that matters, or make sure every shard has
+`positions()` lists only the shards that handed something over. On resume, a
+shard not in the map starts wherever `start` says (the live tail by default), so
+you miss records published to it while you were away. If that matters, pass
+`"earliest"` as `start` alongside `resume`, or make sure every shard has
 reported before you checkpoint:
 
 ```ts
@@ -1517,8 +1540,8 @@ for (const broker of await client.topology()) console.log(`${broker.nodeId} at $
 advertise rejects without sending anything. Answers are snapshots and can be
 stale the way a redirect can; a request sent on one is still routed correctly.
 
-Two more are for operators and need the `node.view:cluster:*` permission. They
-are **not forwarded**: connect to a broker to ask it.
+Two more are for operators and need the `node.view:cluster:*` permission. A
+broker does not forward them: connect to the broker you want to ask.
 
 ```ts
 const view = await client.inspectShard("stream", "t1", "default", "orders", 0);
@@ -1546,19 +1569,17 @@ if (event?.payload.equals(expected)) { /* ... */ }
 ```
 
 Stream offsets, group offsets and cache-watch offsets are `bigint`. Mixing
-them with `number` throws, so `offset + 1n` rather than `offset + 1`. Counter
+them with `number` throws, so write `offset + 1n`, not `offset + 1`. Counter
 values are plain `number`s, exact up to `Number.MAX_SAFE_INTEGER`.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding leaves out on
+The [Rust client](/clients/rust/) has one thing this binding leaves out on
 purpose:
 
-- **`publish_json` and `publish_batch_json`.** JavaScript serializes JSON
-  itself: publish `Buffer.from(JSON.stringify(value))`.
-- **A custom `quinn` transport** (`connect_with_policy`,
-  `connect_any_with_transport`). It is Rust-only by design: it takes a Rust
-  transport object a Node program cannot build. TLS, ALPN and client
+- A custom `quinn` transport (`connect_with_policy`,
+  `connect_any_with_transport`). It takes a Rust transport object that a Node
+  program cannot build, so it stays Rust-only. TLS, ALPN and client
   certificates are options on `connect`.
 
 ## Conformance

@@ -263,6 +263,9 @@ fn changing_keys_or_replay_options_is_a_change_of_trust() {
     let mut next = base.clone();
     next.max_token_lifetime_seconds = Some(120);
     assert!(!same_trust(&base, &next));
+    let mut next = base.clone();
+    next.refresh_ttl_seconds = Some(0);
+    assert!(!same_trust(&base, &next));
     let fetched = issuer("https://idp.example", "groups");
     assert!(narrows_trust(&fetched, &base));
     assert!(narrows_trust(&base, &fetched));
@@ -295,4 +298,13 @@ async fn a_tenant_cannot_trust_more_than_the_cap() {
     let mut edit = issuer("https://idp0.example", "groups");
     edit.audiences.push("another".to_string());
     upsert(&state, &headers, edit).await;
+}
+
+/// Run between [`cut_off`]'s two writes.
+pub(crate) type Between = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+tokio::task_local! {
+    pub(crate) static BETWEEN_CUTOFF_AND_CHAINS: Between;
 }

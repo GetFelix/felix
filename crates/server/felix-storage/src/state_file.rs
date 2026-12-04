@@ -11,6 +11,17 @@ use crate::disk_log::crash_point;
 /// Replace `name` in `dir` with `parts`, in order: a temporary, fsynced,
 /// renamed over the old file, and the directory synced.
 pub(crate) fn store(dir: &Path, name: &str, parts: &[&[u8]]) -> io::Result<()> {
+    store_at(crate::io::IoSite::Other, dir, name, parts)
+}
+
+/// [`store`] with the file's flush tagged `site`, so a test fault aimed at
+/// that kind of flush takes it.
+pub(crate) fn store_at(
+    site: crate::io::IoSite,
+    dir: &Path,
+    name: &str,
+    parts: &[&[u8]],
+) -> io::Result<()> {
     let path = dir.join(name);
     let temporary = temporary(dir, name);
     let step = || crash_point::reached(dir);
@@ -21,11 +32,27 @@ pub(crate) fn store(dir: &Path, name: &str, parts: &[&[u8]]) -> io::Result<()> {
             file.write_all(part)?;
         }
         step()?;
-        crate::io::sync_all(&file)?;
+        crate::io::sync_all_at(site, &file)?;
     }
     step()?;
     crate::fs::rename(&temporary, &path)?;
     step()?;
+    crate::io::sync_dir(dir)
+}
+
+/// As [`store`], with the writes going through the segment writes' path, so
+/// a disk that refuses writes refuses this too. For a write that stands as a
+/// probe of the disk.
+#[cfg(feature = "raft")]
+pub(crate) fn store_through_faults(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = dir.join(name);
+    let temporary = temporary(dir, name);
+    {
+        let file = crate::fs::File::create(&temporary)?;
+        crate::io::write_all(&file, bytes)?;
+        crate::io::sync_all(&file)?;
+    }
+    crate::fs::rename(&temporary, &path)?;
     crate::io::sync_dir(dir)
 }
 

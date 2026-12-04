@@ -37,8 +37,7 @@ use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheKey, CachePatchRequest, Namespace, NamespaceKey, Node, NodeLifecycle,
-    NodePatchRequest, ReplicaReport, ShardAssignment, ShardKey, Stream, StreamKey,
-    StreamPatchRequest, Tenant,
+    NodePatchRequest, ShardAssignment, ShardKey, Stream, StreamKey, StreamPatchRequest, Tenant,
 };
 use crate::store::{StoreError, TenantAuthSeed};
 
@@ -56,11 +55,20 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 44;
+pub const METADATA_VERSION: u16 = 59;
+
+/// The metadata level whose members keep a refresh chain's fixed end
+/// (`RefreshToken::chain_expires_at_secs`) and an issuer's
+/// `refresh_ttl_seconds`.
+pub(crate) const CHAIN_END_LEVEL: u16 = 59;
 
 /// The metadata level whose members' placement acts on the internal node
-/// role ([`MetaCommand::internal_role_level`]).
+/// role ([`MetaCommand::label_level`]).
 pub(crate) const INTERNAL_ROLE_LEVEL: u16 = 44;
+
+/// The metadata level whose members' placement keeps durable shards off a
+/// node registered without durable storage ([`MetaCommand::label_level`]).
+pub(crate) const NO_STORAGE_LEVEL: u16 = 54;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -88,6 +96,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold each deleted durable stream's name until its Raft
+        /// groups stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     CreateNamespace {
         namespace: Namespace,
@@ -108,6 +120,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold each deleted durable stream's name until its Raft
+        /// groups stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     CreateStream {
         stream: Stream,
@@ -150,6 +166,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold each deleted durable stream's name until its Raft
+        /// groups stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     CreateCache {
         cache: Cache,
@@ -185,6 +205,10 @@ pub enum MetaCommand {
         /// again before the finalize (`store::memory::Decide::Named`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         names: bool,
+        /// Level 57: hold the deleted cache's name until its Raft groups
+        /// stopped ([`crate::model::StreamDeleteFence`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence: bool,
     },
     /// Registers without fleet features: the entry predates them, and an
     /// older member applies it that way, so this build does too.
@@ -238,6 +262,14 @@ pub enum MetaCommand {
         /// in the epoch (`ShardAssignment::placed`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         start_placed: bool,
+        /// Level 45: a set change is refused while the shard's Raft group
+        /// has not formed (`ShardAssignment::holds_unformed_set`, #2794).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold_unformed: bool,
+        /// Level 50: a set change keeps the dropped Raft target's counter
+        /// (`ShardAssignment::carry_raft_target`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_counter: bool,
     },
     /// Write only if the shard is at `expected_generation` (`None`: has no
     /// assignment), checked as the command applies.
@@ -278,22 +310,12 @@ pub enum MetaCommand {
         /// Level 31: as for `PutShardAssignment`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         start_placed: bool,
-    },
-    /// Adopt a leader that elected itself
-    /// ([`crate::store::ControlPlaneStore::adopt_elected_leader`]). Level 21.
-    AdoptElectedLeader {
-        key: ShardKey,
-        expected_generation: u64,
-        elected: crate::model::ElectedLeader,
-        /// Level 26: a leader elected on another set is named on it
-        /// (`ShardAssignment::adopting_elected_set`) instead of the
-        /// generation alone being taken.
+        /// Level 45: as for `PutShardAssignment`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        elected_set: bool,
-        /// Level 27: so is this set's own leader elected on another set,
-        /// instead of only its generation being taken (#1929).
+        hold_unformed: bool,
+        /// Level 50: as for `PutShardAssignment`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        own_leader_set: bool,
+        keep_counter: bool,
     },
     /// The placement lease goes to `holder`, advancing the token if it
     /// changes hands. Proposed only by a confirmed leader, so no expiry.
@@ -302,23 +324,6 @@ pub enum MetaCommand {
     },
     DeleteShardAssignment {
         key: ShardKey,
-    },
-    /// `report.reported_at_millis` is the leader's clock, for the same
-    /// reason as a heartbeat's `at_millis`: placement judges its freshness on
-    /// the leader, and the instance the broker's report happened to reach is
-    /// not necessarily that one.
-    RecordReplicaReport {
-        report: ReplicaReport,
-        /// The node the report must come from. Checked against the
-        /// replicated assignment when the entry applies, not against the
-        /// proposer's possibly lagging copy. Absent in entries from members
-        /// that predate the check, which apply unchecked as they did then.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        leader: Option<String>,
-        /// Level 30: also record the replaced copies the report shows caught
-        /// up (`ShardAssignment::readmitted`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        readmit: bool,
     },
     SetMovesPaused {
         paused: bool,
@@ -476,6 +481,22 @@ pub enum MetaCommand {
     /// ([`crate::cluster::fleet::check_finalize`]). Level 2.
     FinalizeFleetFeature {
         feature: String,
+        /// Level 45: the apply reads nothing from it. Carrying it lifts the
+        /// join floor to 45, so a new cluster, whose first finalize waits for
+        /// every member to be current, holds unformed Raft sets (#2794) from
+        /// before its first stream. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold_unformed: bool,
+        /// Level 46, read by nothing, like `hold_unformed`: a new cluster
+        /// holds a formed group's set change (#2905) from before its first
+        /// stream. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold_formed: bool,
+        /// Level 50, read by nothing, like `hold_unformed`: a new cluster
+        /// keeps a Raft target's counter through a set change from before
+        /// its first stream. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_counter: bool,
     },
     /// Streams and caches created together: one entry, so every member
     /// applies all of them or, on a conflict or a missing namespace, none.
@@ -501,6 +522,10 @@ pub enum MetaCommand {
         tenant_id: String,
         principal_ids: Vec<String>,
         revoked_at: i64,
+        /// Level 53: an explicit revocation, which also refuses the
+        /// principals' IdP tokens issued at or before `revoked_at`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        assertions: bool,
     },
     /// An auth change and the revocation it calls for, in one entry, so no
     /// member applies one without the other. Level 9.
@@ -548,6 +573,23 @@ pub enum MetaCommand {
         /// Raft takes ids too. An entry without it applies as it did below 41.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shard_incarnation: Option<u64>,
+        /// Level 45: the target this entry may store is held until its group
+        /// forms (#2794). The apply reads nothing from it: carrying it lifts
+        /// the join floor to 45 before any target is stored, and from there
+        /// every member holds unformed sets whatever a later proposer saw.
+        /// Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold_target: bool,
+        /// Level 47: the group epoch the copy runs, checked against the
+        /// shard's (#2882). An entry without it reports epoch 0, so epoch 0
+        /// is left out and the entry is the same bytes as below 47.
+        #[serde(default, skip_serializing_if = "is_epoch_zero")]
+        group_epoch: Option<u64>,
+        /// Level 47: keep the epoch's first target as its seed and check the
+        /// epoch. Carrying it lifts the join floor to 47, and from there
+        /// every member does both. Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_seed: bool,
     },
     /// Raise the offset floor of each shard a leader reports, where the
     /// report is above it; the others are skipped one by one
@@ -555,12 +597,62 @@ pub enum MetaCommand {
     RecordRaftFloors {
         node_id: String,
         floors: Vec<crate::model::RaftFloorReport>,
+        /// Level 45: each report also marks its shard's group formed at the
+        /// reported incarnation (`ShardAssignment::raft_formed`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mark_formed: bool,
+        /// Level 48: voters count only from a reporter the stored target
+        /// vouches for, or a kept voter still placed while no target is
+        /// stored, whatever the floor did with the report (#2909).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        vouched_voters: bool,
+        /// Level 52: each report also records its reporter as the broker
+        /// the group elected (`ShardAssignment::raft_leader`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        note_leader: bool,
     },
     /// Declare a node's data directory dead under the storage id its record
     /// holds as this applies
     /// ([`crate::store::ControlPlaneStore::declare_node_dead`]). Level 42.
     DeclareNodeDead {
         node_id: String,
+    },
+    /// Append audit entries to the log every member keeps (`crate::audit`).
+    /// Level 49.
+    RecordAudit {
+        entries: Vec<crate::audit::AuditEntry>,
+    },
+    /// Start the next epoch of a Raft shard's group from a re-form plan,
+    /// by compare and swap on its epoch
+    /// ([`crate::store::ControlPlaneStore::start_reformed_epoch`]). Level 51.
+    StartReformedEpoch {
+        key: ShardKey,
+        start: crate::model::ReformEpochStart,
+    },
+    /// Start the next epoch of a group of one on its broker's word, after
+    /// the apply checks the group is alone on `node_id`
+    /// ([`crate::store::ControlPlaneStore::start_alone_epoch`]). Level 55.
+    StartAloneEpoch {
+        key: ShardKey,
+        node_id: String,
+        start: crate::model::ReformEpochStart,
+    },
+    /// A broker's word that it holds no member of `incarnation` of `key`, a
+    /// stream or cache, and
+    /// opens none again
+    /// ([`crate::store::ControlPlaneStore::record_stream_stopped`]). Level 57.
+    RecordStreamStopped {
+        node_id: String,
+        /// `Stream` or `Cache`; a cache's name is `key.stream`.
+        kind: crate::model::ShardKind,
+        key: StreamKey,
+        incarnation: u64,
+    },
+    /// Give up a lost Raft group's log and start its next epoch empty
+    /// ([`crate::store::ControlPlaneStore::abandon_raft_epoch`]). Level 56.
+    AbandonRaftEpoch {
+        key: ShardKey,
+        start: crate::model::AbandonEpochStart,
     },
     /// Order the seal that starts a shard's switch to Raft
     /// ([`crate::store::ControlPlaneStore::seal_shard`]). Level 34.
@@ -597,6 +689,19 @@ pub enum MetaCommand {
         now_secs: i64,
         next: RefreshToken,
     },
+    /// Record a single-use upstream token's `jti`
+    /// ([`crate::store::AuthStore::claim_jti`]). Level 58. The first claim
+    /// of a `jti` to apply wins; every later one is refused on every member.
+    ClaimJti {
+        issuer: String,
+        jti: String,
+        /// The token's `exp` plus the allowed clock skew.
+        until: i64,
+        /// The proposer's clock. It only moves the record's horizon forward,
+        /// and a claim behind the horizon is refused, so a proposer whose
+        /// clock is off can refuse a valid token but never let a replay in.
+        now_secs: i64,
+    },
 }
 
 impl MetaCommand {
@@ -607,26 +712,40 @@ impl MetaCommand {
         let value = serde_json::to_value(self).expect("commands serialize by construction");
         self.variant_level()
             .max(fields::level_of(&value))
-            .max(self.internal_role_level())
+            .max(self.label_level())
     }
 
-    /// The internal role rides in a node's labels, which every member
-    /// already applies, so no field marks it. A leader below this level
-    /// would place tenant shards on such a node, so any command that writes
-    /// one is held to it: a registration, or an import (restore) of nodes.
-    /// An import does not keep the registration's rule against dropping the
-    /// role: a restore replaces the records on purpose.
-    fn internal_role_level(&self) -> u16 {
-        let internal = match self {
-            Self::RegisterNode { node } | Self::RegisterNodeInFleet { node } => {
-                node.spec.is_internal()
-            }
-            Self::ImportState { state, .. } => {
-                state.nodes.iter().any(|(_, node)| node.spec.is_internal())
-            }
-            _ => false,
+    /// The internal role and the no-storage label ride in a node's labels,
+    /// which every member already applies, so no field marks them. A leader
+    /// below their level would place tenant shards on an internal node, or
+    /// durable ones on a node without storage, so any command that writes
+    /// such a node is held to it: a registration, or an import (restore) of
+    /// nodes. An import does not keep the registration's rule against
+    /// dropping the role: a restore replaces the records on purpose.
+    fn label_level(&self) -> u16 {
+        let level = |node: &Node| {
+            let internal = if node.spec.is_internal() {
+                INTERNAL_ROLE_LEVEL
+            } else {
+                0
+            };
+            let diskless = if node.spec.has_durable_storage() {
+                0
+            } else {
+                NO_STORAGE_LEVEL
+            };
+            internal.max(diskless)
         };
-        if internal { INTERNAL_ROLE_LEVEL } else { 0 }
+        match self {
+            Self::RegisterNode { node } | Self::RegisterNodeInFleet { node } => level(node),
+            Self::ImportState { state, .. } => state
+                .nodes
+                .iter()
+                .map(|(_, node)| level(node))
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        }
     }
 
     fn variant_level(&self) -> u16 {
@@ -640,20 +759,20 @@ impl MetaCommand {
             | Self::CheckpointHeartbeats { .. } => 1,
             // Finalizing jump-hash routing makes new streams jump-hash, which
             // members before level 3 would store as modulo.
-            Self::FinalizeFleetFeature { feature }
+            Self::FinalizeFleetFeature { feature, .. }
                 if feature == felix_common::fleet::JUMP_HASH_ROUTING.name() =>
             {
                 3
             }
             // Finalizing incarnations gives new streams one, which members
             // before level 10 would drop.
-            Self::FinalizeFleetFeature { feature }
+            Self::FinalizeFleetFeature { feature, .. }
                 if feature == felix_common::fleet::STREAM_INCARNATIONS.name() =>
             {
                 10
             }
             // The same for caches, which members before level 14 would drop.
-            Self::FinalizeFleetFeature { feature }
+            Self::FinalizeFleetFeature { feature, .. }
                 if feature == felix_common::fleet::CACHE_INCARNATIONS.name() =>
             {
                 14
@@ -662,7 +781,7 @@ impl MetaCommand {
             // which members before level 21 would refuse, and adoptions
             // name a leader on the set it was elected on, which members
             // before level 26 cannot.
-            Self::FinalizeFleetFeature { feature }
+            Self::FinalizeFleetFeature { feature, .. }
                 if feature == felix_common::fleet::REPLICA_ELECTION.name() =>
             {
                 26
@@ -671,22 +790,26 @@ impl MetaCommand {
             // start holders, which members before level 23 would drop, and
             // relies on a leader's refusal to rename a shard whose fence
             // cannot learn the set it leaves, which is dropped before 25.
-            Self::FinalizeFleetFeature { feature }
+            Self::FinalizeFleetFeature { feature, .. }
                 if feature == felix_common::fleet::JOINT_FENCE.name() =>
             {
                 25
             }
             // Finalizing the Raft engine lets seals be ordered and their
             // reports recorded, which members before level 34 would refuse.
-            Self::FinalizeFleetFeature { feature }
+            Self::FinalizeFleetFeature { feature, .. }
                 if feature == felix_common::fleet::SHARD_RAFT.name() =>
             {
                 34
             }
+            // Finalizing the self re-form lets a broker ask for the command
+            // that members before level 55 would refuse.
+            Self::FinalizeFleetFeature { feature, .. }
+                if feature == felix_common::fleet::RAFT_ALONE_REFORM.name() =>
+            {
+                55
+            }
             Self::RegisterNodeInFleet { .. } | Self::FinalizeFleetFeature { .. } => 2,
-            // Writes a generation the store did not pick, which a member
-            // before level 21 cannot apply.
-            Self::AdoptElectedLeader { .. } => 21,
             Self::CreateResources { .. } => 5,
             Self::RevokePrincipals { .. } => 7,
             Self::ChangeAuthAndRevoke { .. } | Self::RotateRefreshToken { .. } => 9,
@@ -709,6 +832,23 @@ impl MetaCommand {
             // A member before level 42 would refuse the command, then take
             // a registration the others refuse.
             Self::DeclareNodeDead { .. } => 42,
+            // A member before level 49 would refuse the entry as unknown.
+            Self::RecordAudit { .. } => 49,
+            // A member before level 51 would refuse the entry and keep the
+            // old epoch where the others start the next one.
+            Self::StartReformedEpoch { .. } => 51,
+            // A member before level 55 would refuse the entry and keep the
+            // old epoch where the others start the next one.
+            Self::StartAloneEpoch { .. } => 55,
+            // A member before level 56 would refuse the entry and keep the
+            // lost epoch where the others start the next one.
+            Self::AbandonRaftEpoch { .. } => 56,
+            // A member before level 57 would refuse the entry and keep a
+            // fence the others ended.
+            Self::RecordStreamStopped { .. } => 57,
+            // A member before level 58 would refuse the entry and keep no
+            // record of the `jti`, so a replay sent to it would be accepted.
+            Self::ClaimJti { .. } => 58,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -731,7 +871,6 @@ impl MetaCommand {
             | Self::PutShardAssignmentFenced { .. }
             | Self::TakePlacementLease { .. }
             | Self::DeleteShardAssignment { .. }
-            | Self::RecordReplicaReport { .. }
             | Self::SetMovesPaused { .. }
             | Self::UpsertIdpIssuer { .. }
             | Self::DeleteIdpIssuer { .. }
@@ -824,15 +963,15 @@ pub enum MetaResponse {
     Assignment {
         assignment: ShardAssignment,
     },
-    /// Each requested shard's assignment, or none, in order, for
-    /// `LeaderRequest::ShardAssignments`. Never the answer to a command.
-    Assignments {
-        assignments: Vec<Option<ShardAssignment>>,
-    },
     /// The leader's shard-assignment feed `next_seq`, for
     /// `LeaderRequest::ShardAssignmentHead`. Never the answer to a command.
     AssignmentHead {
         next_seq: u64,
+    },
+    /// The leader's confirmed proposal level, for
+    /// `LeaderRequest::ProposalLevel`. Never the answer to a command.
+    Level {
+        level: u16,
     },
     /// `PutShardAssignmentIf` found another generation and wrote nothing.
     StaleAssignment {
@@ -853,21 +992,33 @@ pub enum MetaResponse {
     RefreshTokenTake {
         take: RefreshTokenTake,
     },
+    /// What `ClaimJti` decided, carried back from the apply.
+    JtiClaim {
+        claim: crate::auth::jti::JtiClaim,
+    },
+    /// The leader's delete fences, for `LeaderRequest::DeleteFences`. Never
+    /// the answer to a command.
+    DeleteFences {
+        fences: Vec<crate::model::StreamDeleteFence>,
+    },
+    /// `RecordStreamStopped`'s answer: whether no fence is left.
+    StreamStopped {
+        fenced: bool,
+    },
     /// How many rows a revoke or purge affected.
     Count {
         count: u64,
     },
-    /// `RecordReplicaReport` kept the report already held. A stored report
-    /// answers `Unit`, so an older leader's answer still reads as stored.
-    StaleReport,
-    /// `RecordReplicaReport` came from a node that does not lead the shard.
-    NotLeaderReport,
     /// The placement lease is held by someone else and has not expired.
     NoPlacementLease,
     /// A principal's revocation cutoff, as the leader holds it. Only ever an
     /// answer to a leader request, never written to the log.
     RevokedAt {
         cutoffs: Vec<Option<i64>>,
+        /// The assertion cutoffs, when asked for. A leader that predates
+        /// them leaves this out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assertion_cutoffs: Option<Vec<Option<i64>>>,
     },
     /// A refresh token as the leader holds it, unspent. Leader requests only.
     RefreshToken {
@@ -876,6 +1027,10 @@ pub enum MetaResponse {
     /// `RecordClusterIdentity`'s answer: the identity the group holds after it.
     ClusterIdentity {
         identity: crate::store::identity::ClusterIdentity,
+    },
+    /// A re-form plan request's answer. Leader requests only.
+    Reform {
+        reply: crate::store::reform::ReformReply,
     },
 }
 
@@ -954,6 +1109,10 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_epoch_zero(epoch: &Option<u64>) -> bool {
+    epoch.is_none_or(|epoch| epoch == 0)
+}
+
 /// Serialize a command for proposal.
 pub fn encode_command(command: &MetaCommand) -> Vec<u8> {
     serde_json::to_vec(&Envelope {
@@ -1027,8 +1186,6 @@ pub fn request_id_of(command: &[u8]) -> Option<String> {
 /// [`MetaCommand`]; `a_heartbeat_is_restamped` is what keeps it honest if the
 /// variant is ever renamed.
 const HEARTBEAT_OP: &str = "record_node_heartbeat";
-/// The other command carrying a clock reading the leader replaces.
-const REPLICA_REPORT_OP: &str = "record_replica_report";
 
 /// The import command, whose restore mark depends on the group's level.
 const IMPORT_STATE_OP: &str = "import_state";
@@ -1060,6 +1217,11 @@ const IMPORT_STATE_OP: &str = "import_state";
 ///
 /// From level 37 a node delete also forgets the node's report stamps, and
 /// below it never does.
+///
+/// From level 45 a fleet feature finalize carries `hold_unformed`, and from
+/// level 46 `hold_formed` and from level 50 `keep_counter`; below each it
+/// never does. From level 47 a copy id
+/// report carries `keep_seed`.
 pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, Vec<u8>> {
     let op = op_of(command);
     if let Some(gated) = op.as_deref().filter(|op| is_gated(op)) {
@@ -1069,6 +1231,14 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
             "a Raft offset floor report"
         } else if gated == DECLARE_DEAD_OP {
             "declaring a node dead"
+        } else if gated == RECORD_AUDIT_OP {
+            "an audit record"
+        } else if gated == REFORM_EPOCH_OP {
+            "a Raft group's re-form"
+        } else if gated == REFORM_ALONE_OP {
+            "a group of one's self re-form"
+        } else if gated == ABANDON_EPOCH_OP {
+            "a Raft group's abandon"
         } else {
             "a shard's switch to Raft"
         };
@@ -1083,16 +1253,47 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
             }
             _ if gated == COPY_ID_OP || gated == ACCEPT_SEAL_OP => {
                 let keep = level >= super::RAFT_ORDERED_LEVEL;
+                let hold = gated == COPY_ID_OP && level >= super::FIRST_FORM_LEVEL;
+                let seed = gated == COPY_ID_OP && level >= super::REFORM_RECORD_LEVEL;
                 Ok(edit_command_json(command, |object| {
-                    if keep {
+                    let mut edited = if keep {
                         object.insert("keep_ordered".to_string(), true.into()) != Some(true.into())
                     } else {
                         object.remove("keep_ordered").is_some()
-                    }
+                    };
+                    edited |= if hold {
+                        object.insert("hold_target".to_string(), true.into()) != Some(true.into())
+                    } else {
+                        object.remove("hold_target").is_some()
+                    };
+                    edited |= if seed {
+                        object.insert("keep_seed".to_string(), true.into()) != Some(true.into())
+                    } else {
+                        object.remove("keep_seed").is_some()
+                    };
+                    edited
                 }))
             }
             _ => Ok(None),
         };
+    }
+    if op.as_deref() == Some(FINALIZE_OP) {
+        let flags = [
+            ("hold_unformed", level >= super::FIRST_FORM_LEVEL),
+            ("hold_formed", level >= super::FORMED_SET_LEVEL),
+            ("keep_counter", level >= super::TARGET_COUNTER_LEVEL),
+        ];
+        return Ok(edit_command_json(command, |object| {
+            let mut edited = false;
+            for (flag, on) in flags {
+                edited |= if on {
+                    object.insert(flag.to_string(), true.into()) != Some(true.into())
+                } else {
+                    object.remove(flag).is_some()
+                };
+            }
+            edited
+        }));
     }
     if op.as_deref() == Some(DELETE_NODE_OP) {
         // Settled either way: one sent with the flag below the level would
@@ -1138,12 +1339,46 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
     Ok(settled)
 }
 
-/// Whether `command` is an import, a node delete, a switch command, a copy
-/// id report, a floor report or a dead declaration, read without decoding
+/// Whether `command` is an import, a node delete, a finalize, a switch
+/// command, a copy id report, a floor report or a dead declaration, read
+/// without decoding
 /// what it carries.
 pub fn depends_on_level(command: &[u8]) -> bool {
-    op_of(command).is_some_and(|op| op == IMPORT_STATE_OP || op == DELETE_NODE_OP || is_gated(&op))
+    op_of(command).is_some_and(|op| {
+        op == IMPORT_STATE_OP || op == DELETE_NODE_OP || op == FINALIZE_OP || is_gated(&op)
+    })
 }
+
+/// Whether a member may forward `command` over the peer `propose` route. An
+/// import replaces the whole store, so only the operator's route proposes
+/// one, on the leader itself. A command whose op cannot be read is refused
+/// too, so nothing reaches apply that this check read differently.
+///
+/// Audit entries name the member that served each request. When the peer's
+/// certificate names it (`caller`), every entry must name that member, so a
+/// member cannot pass its records off as another's. Without peer mTLS the
+/// name is the sender's word.
+pub fn peer_may_propose(command: &[u8], caller: Option<u64>) -> bool {
+    let Some(op) = op_of(command) else {
+        return false;
+    };
+    if op == IMPORT_STATE_OP {
+        return false;
+    }
+    match caller {
+        Some(caller) if op == RECORD_AUDIT_OP => match decode_command_with_level(command) {
+            Ok((MetaCommand::RecordAudit { entries }, _)) => {
+                let caller = caller.to_string();
+                entries.iter().all(|entry| entry.member == caller)
+            }
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// A fleet feature finalize, which carries `hold_unformed` from level 45.
+const FINALIZE_OP: &str = "finalize_fleet_feature";
 
 /// A node delete, whose report stamps go from level 37.
 const DELETE_NODE_OP: &str = "delete_node";
@@ -1163,9 +1398,33 @@ const FLOORS_OP: &str = "record_raft_floors";
 /// An operator's dead declaration, by op.
 const DECLARE_DEAD_OP: &str = "declare_node_dead";
 
+/// Audit entries, by op.
+const RECORD_AUDIT_OP: &str = "record_audit";
+
+/// A re-form's epoch compare and swap, by op.
+const REFORM_EPOCH_OP: &str = "start_reformed_epoch";
+
+/// A group of one's self re-form, by op.
+const REFORM_ALONE_OP: &str = "start_alone_epoch";
+
+/// An abandon's epoch compare and swap, by op.
+const ABANDON_EPOCH_OP: &str = "abandon_raft_epoch";
+
+/// Ops of commands retired with the hybrid. A new command never takes one: an
+/// older build's log may hold it, and members built from different commits
+/// would apply that entry differently.
+pub(crate) const RESERVED_OPS: &[&str] = &["adopt_elected_leader", "record_replica_report"];
+
 /// Whether `op` is refused below its level and otherwise appended as sent.
 fn is_gated(op: &str) -> bool {
-    SWITCH_OPS.contains(&op) || op == COPY_ID_OP || op == FLOORS_OP || op == DECLARE_DEAD_OP
+    SWITCH_OPS.contains(&op)
+        || op == COPY_ID_OP
+        || op == FLOORS_OP
+        || op == DECLARE_DEAD_OP
+        || op == RECORD_AUDIT_OP
+        || op == REFORM_EPOCH_OP
+        || op == REFORM_ALONE_OP
+        || op == ABANDON_EPOCH_OP
 }
 
 /// A command's op. Decoded owned, so an escaped spelling still counts.
@@ -1194,13 +1453,6 @@ pub fn restamp(command: &[u8], now_millis: u64) -> Option<Vec<u8>> {
                 object.insert("at_millis".to_string(), now_millis.into());
                 true
             }
-            Some(REPLICA_REPORT_OP) => {
-                let Some(report) = object.get_mut("report").and_then(|v| v.as_object_mut()) else {
-                    return false;
-                };
-                report.insert("reported_at_millis".to_string(), now_millis.into());
-                true
-            }
             _ => false,
         }
     })
@@ -1220,6 +1472,11 @@ pub fn decode_command(bytes: &[u8]) -> Result<MetaCommand, MetaError> {
 /// [`decode_command`], with the command's [`MetaCommand::version`] worked
 /// out from the same decoding rather than serializing it again.
 pub(crate) fn decode_command_with_level(bytes: &[u8]) -> Result<(MetaCommand, u16), MetaError> {
+    if let Some(op) = op_of(bytes).filter(|op| RESERVED_OPS.contains(&op.as_str())) {
+        return Err(MetaError::Unsupported(format!(
+            "command {op} was retired with the hybrid"
+        )));
+    }
     let envelope: Envelope = serde_json::from_slice(bytes)
         .map_err(|err| MetaError::Unsupported(format!("undecodable command: {err}")))?;
     if envelope.v > COMMAND_VERSION {

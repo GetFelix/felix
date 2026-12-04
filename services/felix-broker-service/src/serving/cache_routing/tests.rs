@@ -51,6 +51,13 @@ fn assignment(key: ShardKey, leader: &str, generation: u64) -> ShardAssignment {
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     }
 }
 
@@ -100,7 +107,7 @@ fn ingress(assignments: &[ShardAssignment]) -> IngressRouter {
 #[tokio::test]
 async fn a_single_node_broker_serves_every_key_locally() {
     for key in ["a", "b", "anything at all"] {
-        match resolve_cache_route(None, TENANT, NAMESPACE, CACHE, key).await {
+        match resolve_cache_route(None, None, TENANT, NAMESPACE, CACHE, key).await {
             CacheRoute::Local { shard: 0, .. } => {}
             other => panic!("expected shard 0 locally, got {other:?}"),
         }
@@ -127,7 +134,7 @@ async fn every_key_resolves_to_exactly_one_owner() {
     let mut forwarded = 0;
     for n in 0..200 {
         let key = format!("session:{n}");
-        match resolve_cache_route(Some(&ours), TENANT, NAMESPACE, CACHE, &key).await {
+        match resolve_cache_route(Some(&ours), None, TENANT, NAMESPACE, CACHE, &key).await {
             CacheRoute::Local { shard, .. } => {
                 assert!(shard < 4);
                 // A key served here must belong to a shard this broker leads.
@@ -165,13 +172,13 @@ async fn a_cache_and_a_stream_of_the_same_name_resolve_to_their_own_owners() {
         assignment(cache_key(0), "broker-b", 1),
     ]);
 
-    match resolve_cache_route(Some(&ours), TENANT, NAMESPACE, CACHE, "any-key").await {
+    match resolve_cache_route(Some(&ours), None, TENANT, NAMESPACE, CACHE, "any-key").await {
         CacheRoute::Forward { target, .. } => assert_eq!(target.node_id, "broker-b"),
         other => panic!("the cache should forward to broker-b, got {other:?}"),
     }
 
     assert_eq!(
-        crate::shards::routing::dispatch(Some(&ours), &stream_key(0)),
+        ours.dispatch(&stream_key(0)),
         crate::shards::routing::Dispatch::Local { generation: 1 },
         "the stream is led here, and the cache must not have taken its row",
     );
@@ -189,7 +196,7 @@ async fn a_cache_uses_its_own_shard_count() {
     for n in 0..200 {
         let key = format!("k{n}");
         if let CacheRoute::Local { shard, .. } =
-            resolve_cache_route(Some(&ours), TENANT, NAMESPACE, CACHE, &key).await
+            resolve_cache_route(Some(&ours), None, TENANT, NAMESPACE, CACHE, &key).await
         {
             shards.insert(shard);
         }
@@ -207,7 +214,7 @@ async fn a_cache_uses_its_own_shard_count() {
 async fn an_unassigned_cache_shard_is_refused() {
     let ours = ingress(&[assignment(stream_key(0), "broker-a", 1)]);
 
-    match resolve_cache_route(Some(&ours), TENANT, NAMESPACE, CACHE, "any-key").await {
+    match resolve_cache_route(Some(&ours), None, TENANT, NAMESPACE, CACHE, "any-key").await {
         CacheRoute::Refused(_) => {}
         other => panic!("expected a refusal, got {other:?}"),
     }
@@ -235,10 +242,11 @@ async fn resolution_is_deterministic() {
     for n in 0..50 {
         let key = format!("session:{n}");
         let first =
-            where_to(resolve_cache_route(Some(&ours), TENANT, NAMESPACE, CACHE, &key).await);
+            where_to(resolve_cache_route(Some(&ours), None, TENANT, NAMESPACE, CACHE, &key).await);
         for _ in 0..5 {
-            let again =
-                where_to(resolve_cache_route(Some(&ours), TENANT, NAMESPACE, CACHE, &key).await);
+            let again = where_to(
+                resolve_cache_route(Some(&ours), None, TENANT, NAMESPACE, CACHE, &key).await,
+            );
             assert_eq!(first, again);
         }
     }
@@ -428,6 +436,27 @@ mod fence {
         );
     }
 
+    /// A put that reached the store under the lease, whose lease lapsed
+    /// before the answer, may be missing from a successor's copy: its outcome
+    /// is unknown, and it is not acknowledged.
+    #[tokio::test]
+    async fn a_cache_put_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
+        let leader = Leader::start().await;
+        let lease = leader.hold_lease();
+        leader.ingress.fence().lapse_lease_at_answer();
+
+        let unknown = cache_op(&leader, put_request(Bytes::from_static(b"v1"), None))
+            .await
+            .expect_err("acknowledged after the lease lapsed");
+        assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
+
+        lease.renew();
+        let unknown = counter_op(&leader, CacheRequest::CounterAdd { delta: 5 })
+            .await
+            .expect_err("a counter add acknowledged after the lease lapsed");
+        assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
+    }
+
     /// A cache write to the old owner between the fence and the cut-over is
     /// held, then sent to the new owner rather than refused.
     #[tokio::test]
@@ -441,6 +470,7 @@ mod fence {
         let route = tokio::spawn(async move {
             match resolve_cache_route(
                 Some(&ingress),
+                None,
                 leader::TENANT,
                 leader::NAMESPACE,
                 leader::CACHE,
@@ -526,218 +556,74 @@ mod store_failure {
     }
 }
 
-/// The cache and counter waits take their marks and timeout from the engine
-/// the caller holds. An engine without marks answers each of these at once.
-mod quorum_waits {
-    use std::time::{Duration, Instant};
-
-    use bytes::Bytes;
-    use felix_replication::quorum::QuorumMarks;
-
-    use super::*;
-    use crate::serving::forward::CacheRequest;
-    use crate::serving::quic::client_error::ClientError;
-    use crate::shards::routing::StreamEngine;
-    use crate::test_support::leader::{self, GENERATION, Leader};
-
-    const TIMEOUT: Duration = Duration::from_millis(300);
-
-    fn engine(leader: &Leader, marks: &Arc<QuorumMarks>) -> StreamEngine {
-        StreamEngine::new(Some(Arc::clone(marks)), Some(Arc::clone(&leader.ingress)))
-    }
-
-    async fn cache_op(
-        leader: &Leader,
-        engine: &StreamEngine,
-        request: CacheRequest,
-    ) -> Result<Option<Bytes>, ClientError> {
-        apply_cache_op(
-            &leader.broker,
-            (engine, TIMEOUT),
-            Some(&leader.ingress),
-            None,
-            &Default::default(),
-            leader::TENANT,
-            leader::NAMESPACE,
-            leader::QUORUM_CACHE,
-            "k",
-            request,
-        )
-        .await
-        .map_err(|err| ClientError::from_anyhow(&err))
-    }
-
-    async fn counter_op(
-        leader: &Leader,
-        engine: &StreamEngine,
-        request: CacheRequest,
-    ) -> Result<Option<i64>, ClientError> {
-        apply_counter_op(
-            &leader.broker,
-            (engine, TIMEOUT),
-            Some(&leader.ingress),
-            None,
-            &Default::default(),
-            leader::TENANT,
-            leader::NAMESPACE,
-            leader::QUORUM_CACHE,
-            "hits",
-            request,
-        )
-        .await
-        .map_err(|err| ClientError::from_anyhow(&err))
-    }
-
-    /// Runs `op` and says how long it took.
-    async fn timed<T>(op: impl std::future::Future<Output = T>) -> (T, Duration) {
-        let started = Instant::now();
-        let out = op.await;
-        (out, started.elapsed())
-    }
-
-    fn waited_the_timeout(waited: Duration, what: &str) {
-        assert!(waited >= TIMEOUT, "{what} ended early after {waited:?}");
-        assert!(waited < TIMEOUT * 6, "{what} ended late after {waited:?}");
-    }
-
-    #[tokio::test]
-    async fn a_quorum_cache_write_and_read_wait_their_timeout_for_the_mark() {
-        let leader = Leader::start().await;
-        let _lease = leader.hold_lease();
-        let marks = Arc::new(QuorumMarks::new());
-        let engine = engine(&leader, &marks);
-        let put = || CacheRequest::Put {
-            value: Bytes::from_static(b"v"),
-            ttl_ms: 0,
-        };
-
-        let conditional = || {
-            [
-                (
-                    "put if",
-                    CacheRequest::PutIf {
-                        value: Bytes::from_static(b"v"),
-                        ttl_ms: 0,
-                        condition: felix_storage::CacheCondition::Absent,
-                    },
-                ),
-                ("delete if", CacheRequest::DeleteIf { version: 1 }),
-                ("get versioned", CacheRequest::GetVersioned),
-            ]
-        };
-
-        for (what, request) in [
-            ("put", put()),
-            ("delete", CacheRequest::Delete),
-            ("get", CacheRequest::Get),
-        ]
-        .into_iter()
-        .chain(conditional())
-        {
-            let (result, waited) = timed(cache_op(&leader, &engine, request)).await;
-            result.expect_err(what);
-            waited_the_timeout(waited, what);
-        }
-
-        marks.publish(&leader::quorum_cache_key(), GENERATION, 1 << 20);
-        for (what, request) in [
-            ("put", put()),
-            ("get", CacheRequest::Get),
-            ("delete", CacheRequest::Delete),
-        ]
-        .into_iter()
-        .chain(conditional())
-        {
-            let (result, waited) = timed(cache_op(&leader, &engine, request)).await;
-            result.unwrap_or_else(|err| panic!("{what}: {err:?}"));
-            assert!(waited < TIMEOUT, "{what} waited though the mark passed");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_quorum_counter_add_and_read_wait_their_timeout_for_the_mark() {
-        let leader = Leader::start().await;
-        let _lease = leader.hold_lease();
-        let marks = Arc::new(QuorumMarks::new());
-        let engine = engine(&leader, &marks);
-
-        let (result, waited) = timed(counter_op(
-            &leader,
-            &engine,
-            CacheRequest::CounterAdd { delta: 2 },
-        ))
-        .await;
-        result.expect_err("add");
-        waited_the_timeout(waited, "add");
-        let (result, waited) = timed(counter_op(&leader, &engine, CacheRequest::CounterGet)).await;
-        result.expect_err("get");
-        waited_the_timeout(waited, "get");
-
-        marks
-            .counters()
-            .publish(&leader::quorum_cache_key(), GENERATION, 1 << 20);
-        let (result, waited) = timed(counter_op(
-            &leader,
-            &engine,
-            CacheRequest::CounterAdd { delta: 2 },
-        ))
-        .await;
-        assert_eq!(result, Ok(Some(4)));
-        assert!(waited < TIMEOUT, "add waited though the mark passed");
-        let (result, waited) = timed(counter_op(&leader, &engine, CacheRequest::CounterGet)).await;
-        assert_eq!(result, Ok(Some(4)));
-        assert!(waited < TIMEOUT, "get waited though the mark passed");
-    }
-
-    /// A read in a fleet that reads by round skips the lease check before its
-    /// value, so a lapsed lease does not refuse it. An engine without marks
-    /// would refuse each of these.
-    #[tokio::test]
-    async fn a_quorum_read_by_round_is_not_refused_for_a_lapsed_lease() {
-        use felix_common::fleet::{FleetGate, GENERATION_START, LEASE_FREE_READS, MAJORITY_ACK};
-        struct Confirms;
-        #[async_trait::async_trait]
-        impl felix_replication::quorum::LeadershipCheck for Confirms {
-            async fn confirm(
-                &self,
-                _key: &ShardKey,
-                _generation: u64,
-            ) -> Result<(), felix_replication::quorum::QuorumError> {
-                Ok(())
-            }
-        }
-
-        let leader = Leader::start().await;
-        let lease = leader.hold_lease();
-        let names = [
-            GENERATION_START.name(),
-            MAJORITY_ACK.name(),
-            LEASE_FREE_READS.name(),
-        ];
-        let fleet = Arc::new(FleetGate::new(names));
-        let marks = Arc::new(QuorumMarks::with_fleet(Arc::clone(&fleet)));
-        marks.set_read_check(Arc::new(Confirms), false);
-        fleet.observe(names);
-        marks.publish(&leader::quorum_cache_key(), GENERATION, 1 << 20);
-        marks
-            .counters()
-            .publish(&leader::quorum_cache_key(), GENERATION, 1 << 20);
-        let engine = engine(&leader, &marks);
-
-        lease.surrender();
-        for (what, request) in [
-            ("get", CacheRequest::Get),
-            ("get versioned", CacheRequest::GetVersioned),
-        ] {
-            cache_op(&leader, &engine, request)
-                .await
-                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
-        }
-        counter_op(&leader, &engine, CacheRequest::CounterGet)
-            .await
-            .expect("counter get");
-    }
-}
-
 #[cfg(feature = "raft")]
 mod raft;
+
+/// A broker whose `orders` cache shard 0 is led by `broker-b`, and a key
+/// that lands on it.
+async fn led_elsewhere() -> (IngressRouter, felix_broker::Broker, String) {
+    let ingress = ingress(&[assignment(cache_key(0), "broker-b", 2)]);
+    let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into());
+    let key = "k".to_string();
+    match resolve_cache_route(Some(&ingress), None, TENANT, NAMESPACE, CACHE, &key).await {
+        CacheRoute::Forward { target, .. } => assert_eq!(target.node_id, "broker-b"),
+        other => panic!("expected a forward, got {other:?}"),
+    }
+    (ingress, broker, key)
+}
+
+fn client_error(err: &anyhow::Error) -> &ClientError {
+    err.downcast_ref::<ClientError>()
+        .unwrap_or_else(|| panic!("not a client error: {err:#}"))
+}
+
+/// **A key owned elsewhere is refused, retryably, when there is no peer
+/// transport to forward it with**, rather than served from this broker's own
+/// copy, which is the divergence routing exists to prevent. Cache ops and
+/// counter ops both hold to it.
+#[tokio::test]
+async fn a_forward_without_peers_is_a_retryable_refusal_naming_the_owner() {
+    let (ingress, broker, key) = led_elsewhere().await;
+    let engine = StreamEngine::default();
+    let quorum = (&engine, std::time::Duration::from_secs(1));
+    let credential = ForwardCredential::from("token");
+
+    let check = |err: anyhow::Error| {
+        let error = client_error(&err);
+        assert!(error.message().contains("no peer transport"), "{err:#}");
+        assert!(error.message().contains("broker-b"), "{err:#}");
+        assert_eq!(error.retry(), felix_wire::RetryClass::Retry);
+    };
+    check(
+        apply_cache_op(
+            &broker,
+            quorum,
+            Some(&ingress),
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            &key,
+            CacheRequest::Get,
+        )
+        .await
+        .expect_err("no peers"),
+    );
+    check(
+        apply_counter_op(
+            &broker,
+            quorum,
+            Some(&ingress),
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            &key,
+            CacheRequest::CounterAdd { delta: 1 },
+        )
+        .await
+        .expect_err("no peers"),
+    );
+}

@@ -24,8 +24,12 @@ tasks:
       # misplaced `#[cfg]` on felix-common's modules reached main past a lint
       # that only ever ran `--all-features`.
       - "cargo check -p felix-common"
-      # Without `raft`, as every release builds it.
+      # On its own defaults, without `raft`: the broker service turns it on.
       - "cargo check -p felix-replication"
+      # Each broker-service feature alone on top of its defaults, for the same
+      # reason: unification hides a gate that needs another crate's feature.
+      # (--no-default-features does not build yet.)
+      - "for f in demo telemetry perf_debug fault-injection; do cargo check -p felix-broker-service --features $f || exit 1; done"
       # felix-broker must not depend on openraft, and openraft's types stay
       # in the Raft log adapter, the per-shard runtime and the control
       # plane's Raft module.
@@ -52,14 +56,15 @@ tasks:
   test:workspace:
     cmds:
       - "cargo test --workspace --exclude felix-cluster"
-  # What `task coverage` does not run, for a pull request: doctests (llvm-cov
-  # skips them) and the tests behind `cfg(not(feature = ...))` in the crates
-  # that have a `telemetry` feature, which coverage's --all-features switches
-  # off. Everything else in `test:workspace` runs under `task coverage`.
+  # A pull request's fast test run: doctests (llvm-cov skips them), then every
+  # lib and integration test target on default features, which also runs the
+  # tests behind `cfg(not(feature = ...))` that coverage's --all-features
+  # switches off. Coverage runs the same tests ~90 minutes later; this shows a
+  # failure in minutes.
   test:residual:
     cmds:
       - "cargo test --workspace --exclude felix-cluster --doc"
-      - "cargo test -p felix-broker -p felix-client -p felix-broker-service --lib"
+      - "cargo test --workspace --exclude felix-cluster --lib --tests"
   test:cluster:
     vars:
       # The suites that each get a CI job of their own (ci.yml, `cluster`).
@@ -71,7 +76,7 @@ tasks:
       # `cargo test -p felix-cluster` does not rebuild; loadgen.rs shells out
       # to felix-loadgen and the backup tests to felixctl the same way. Separate
       # commands: a --bin filter would apply to every package and skip the rest.
-      - "cargo build -p felix-broker-service --bin felix-broker"
+      - "cargo build -p felix-broker-service --bin felix-broker --features fault-injection"
       - "cargo build -p felix-loadgen"
       - "cargo build -p felixctl"
       - |
@@ -86,28 +91,29 @@ tasks:
           case " {{.CLUSTER_OWN_JOB}} " in *" $name "*) continue ;; esac
           if [ -f "$t" ] || [ -f "$t/main.rs" ]; then args+=(--test "$name"); fi
         done
-        cargo test -p felix-cluster "${args[@]}"
+        cargo test -p felix-cluster --no-fail-fast "${args[@]}"
         cargo test -p felix-cluster --doc
+  # The raft:: suite with the group thread setting the workspace run does not
+  # get: none on eight cores or more, two below, where a broker runs none
+  # (`group_threads_for` in raft/runtime.rs). Between them both paths run on
+  # any runner.
+  test:raft-other-group-threads:
+    cmds:
+      - |
+        if [ "$(getconf _NPROCESSORS_ONLN)" -ge 8 ]; then threads=0; else threads=2; fi
+        FELIX_TEST_RAFT_GROUP_THREADS=$threads cargo test -p felix-replication --lib raft:: -- --test-threads 4
   # A test that has failed under load and passed alone, run hundreds of
   # times with every core busy. CI runs it after the suite.
   test:stress:
     cmds:
       - "scripts/stress_test.sh felix-storage cache::log_cache::tests::concurrency::a_cancelled_put_is_still_applied 200"
-  # Replays the seed in FELIX_SIM_SEED exactly. Tokio seeds `select!` only
-  # under `--cfg tokio_unstable`, which changes every crate's build, so this
-  # keeps its own target directory. A plain `cargo test` replay repeats the
-  # faults but not the interleaving under them.
-  sim:replay:
-    env:
-      RUSTFLAGS: "--cfg tokio_unstable"
-    cmds:
-      - |
-        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tokio-unstable" \
-          cargo test -p felix-sim --release --test seeds replay -- --nocapture
   # Runs one Raft group seed (FELIX_SIM_SEED, default 1) the way the nightly
   # sweep does, so a seed the sweep reports fails the same way here
   # (docs/simulation.md, "Raft groups"). FELIX_SIM_CLOCKS=bounded skews the
-  # members' timers.
+  # members' timers. Tokio seeds `select!` only under `--cfg tokio_unstable`,
+  # which changes every crate's build, so this keeps its own target directory.
+  # A plain `cargo test` replay repeats the faults but not the interleaving
+  # under them.
   sim:raft-replay:
     env:
       RUSTFLAGS: "--cfg tokio_unstable"
@@ -116,34 +122,31 @@ tasks:
         FELIX_SIM_SEED_START="${FELIX_SIM_SEED:-1}" FELIX_SIM_SEEDS=1 \
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tokio-unstable" \
           cargo test -p felix-sim --release --test raft_seeds -- --ignored --exact raft_seeds --nocapture
-  # Runs each simulator seed twice in one process and fails on the first
-  # event that differs, then the seeds pinned to an issue (`seed_*`).
-  # FELIX_SIM_SEEDS and FELIX_SIM_SEED_START pick the seeds the first test
-  # runs. Then replays one seed (FELIX_SIM_REPLAY_SEED, default 1) in two
-  # processes through `sim:replay`, the command a failing seed prints, and
-  # compares the histories: two runs in one process share per-process state,
-  # so only this catches a replay that differs from process to process.
+  # Runs each Raft group seed twice in one process and fails on the first
+  # event that differs, then the pinned seeds (`raft_seed_*`) and the other
+  # tests of tests/raft_seeds.rs. FELIX_SIM_SEEDS and FELIX_SIM_SEED_START
+  # pick the seeds the replay check runs. It then runs seed
+  # FELIX_SIM_REPLAY_SEED (default 1) in two separate processes and compares
+  # the trace hash and event count each prints, which catches anything that
+  # differs from process to process but not between two runs in one.
   sim:determinism:
     env:
       RUSTFLAGS: "--cfg tokio_unstable"
     cmds:
       - |
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tokio-unstable" \
-          cargo test -p felix-sim --release --test seeds seed_ -- --nocapture
+          cargo test -p felix-sim --release --test raft_seeds -- --nocapture
       - |
-        dir="$(mktemp -d)"
-        for run in a b; do
-          FELIX_SIM_SEED="${FELIX_SIM_REPLAY_SEED:-1}" FELIX_SIM_HISTORY="$dir/$run.txt" \
-            task sim:replay > "$dir/$run.log" 2>&1 || true
-          # A seed may fail its checks; only a missing history is an error here.
-          [ -s "$dir/$run.txt" ] || { cat "$dir/$run.log"; exit 1; }
+        out="$(mktemp -d)"
+        for run in 1 2; do
+          FELIX_SIM_SEED_START="${FELIX_SIM_REPLAY_SEED:-1}" FELIX_SIM_SEEDS=1 \
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tokio-unstable" \
+            cargo test -p felix-sim --release --test raft_seeds -- --exact each_raft_seed_runs_the_same_twice --nocapture > "$out/run$run.txt"
+          grep -h "the same twice, trace" "$out/run$run.txt" > "$out/trace$run.txt"
+          test -s "$out/trace$run.txt"
         done
-        if ! cmp -s "$dir/a.txt" "$dir/b.txt"; then
-          echo "seed ${FELIX_SIM_REPLAY_SEED:-1} replayed differently in two processes:"
-          diff "$dir/a.txt" "$dir/b.txt" | head -20
-          exit 1
-        fi
-        echo "seed ${FELIX_SIM_REPLAY_SEED:-1}: two replays, the same history"
+        diff "$out/trace1.txt" "$out/trace2.txt"
+        cat "$out/trace1.txt"
 
   coverage:
     cmds:
@@ -196,6 +199,13 @@ tasks:
       # Then anything untouched for a week: old feature combinations, abandoned
       # branches' dependency graphs, superseded incremental caches.
       - "cargo sweep --time 7"
+  check:no-fault-injection:
+    desc: Build the broker as a release would, without its LTO, and check it carries no peer-partition injection.
+    cmds:
+      # Its own profile, so this neither waits on a release LTO build nor
+      # replaces the target/debug broker the cluster harness runs.
+      - "cargo build --locked --profile no-debug-assertions -p felix-broker-service --bin felix-broker"
+      - 'scripts/check_no_fault_injection.sh "${CARGO_TARGET_DIR:-target}/no-debug-assertions/felix-broker"'
   deny:
     cmds:
       - "cargo install cargo-deny --version 0.19.0 --locked"
@@ -246,6 +256,8 @@ tasks:
     # dependencies and stay in its build, where a diagram change is made.
     cmds:
       - "python3 scripts/check_doc_evidence.py"
+      - "python3 -m unittest scripts/test_check_doc_evidence.py"
+      - "python3 scripts/check_doc_size.py"
       - "python3 scripts/check_env_reference.py"
       # And that the *runtime* knows them, so a mistyped name is reported
       # rather than quietly taking a default.
@@ -293,7 +305,7 @@ tasks:
     cmds:
       - "scripts/check_tla.sh"
   tla:walk:
-    desc: "Sample long random walks over replica-set changes with TLC (docs/formal, FelixShardWalk*)"
+    desc: "Sample long random walks over replica-set changes with TLC (docs/formal)"
     # Simulation, not proof: TLA_SIM_MINUTES per walk (default 25). Nightly in
     # tla-walk.yml, not per push.
     cmds:
@@ -343,7 +355,7 @@ tasks:
   demo:cache:
     cmds: ["cargo run --release -p felix-broker-service --features demo --bin cache-demo -- {{.CLI_ARGS}}"]
   demo:latency:
-    cmds: ["cargo run --release -p felix-broker-service --bin latency-demo --all-features -- {{.CLI_ARGS}}"]
+    cmds: ["cargo run --release -p felix-broker-service --bin latency-demo --features demo -- {{.CLI_ARGS}}"]
   demo:notifications:
     cmds: ["cargo run --release -p felix-broker-service --bin pubsub-demo-notifications -- {{.CLI_ARGS}}"]
   demo:orders:
@@ -358,14 +370,17 @@ tasks:
     cmds:
       - "cargo fmt --manifest-path demos/slow-consumer/Cargo.toml -- --check"
       - "cargo fmt --manifest-path demos/state-divergence/Cargo.toml -- --check"
+      - "cargo fmt --manifest-path demos/failover/Cargo.toml -- --check"
       - "cargo clippy --manifest-path demos/slow-consumer/Cargo.toml --all-targets -- -D warnings"
       - "cargo clippy --manifest-path demos/state-divergence/Cargo.toml --all-targets -- -D warnings"
+      - "cargo clippy --manifest-path demos/failover/Cargo.toml --all-targets -- -D warnings"
       - "cargo build --manifest-path demos/slow-consumer/Cargo.toml"
       - "cargo build --manifest-path demos/state-divergence/Cargo.toml"
       - "cargo build --manifest-path demos/rbac-live/Cargo.toml"
       - "cargo build --manifest-path demos/cross_tenant_isolation/Cargo.toml"
       - "cargo test --manifest-path demos/slow-consumer/Cargo.toml"
       - "cargo test --manifest-path demos/state-divergence/Cargo.toml"
+      - "cargo test --manifest-path demos/failover/Cargo.toml"
       # The queue demo asserts every guarantee it narrates and bails on any
       # violation, so running it is the behavioural test. It is deterministic:
       # it drives the visibility timeout itself rather than sleeping.
@@ -412,7 +427,7 @@ tasks:
         "$PY" scripts/perf/make_charts.py
         "$PY" scripts/perf/render_markdown_snippets.py
   perf:raft-parity:
-    desc: "Raft vs hybrid parity matrix on the GCP build boxes: builds one binary, runs every cell on both engines, writes results.md and results.json with a PASS/FAIL gate (docs/perf-raft-parity.md)"
+    desc: "Raft vs hybrid parity matrix on the GCP build boxes (Azure: scripts/perf/raft-parity/azure.sh): builds one binary, runs every cell on both engines, writes results.md and results.json with a PASS/FAIL gate (docs/perf-raft-parity.md)"
     cmds:
       - "scripts/perf/raft-parity/build.sh"
       - "STRICT=1 scripts/perf/raft-parity/run.sh {{.CLI_ARGS}}"
@@ -437,17 +452,17 @@ tasks:
   cluster:up:
     desc: Start a local three-node cluster and hold it until Ctrl-C.
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo run -p felix-cluster -- up {{.CLI_ARGS}}
   cluster:status:
     desc: Start a cluster, print membership and shard ownership, then tear it down.
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo run -p felix-cluster -- status {{.CLI_ARGS}}
   cluster:smoke:
     desc: Publish through a non-owner and receive from the owner.
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo run -p felix-cluster -- smoke {{.CLI_ARGS}}
   cluster:subscribe:
     desc: Stream events from a running cluster (start one with cluster:up).
@@ -458,7 +473,7 @@ tasks:
   cluster:demo:
     desc: "Cross-broker demo in ONE pane, start to finish (see cluster:demo:tmux for three)."
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo run -q -p felix-cluster -- demo {{.CLI_ARGS}}
   cluster:failover:
     desc: "Replication, quorum acks and failover: kill the leader, keep publishing."
@@ -468,13 +483,13 @@ tasks:
   cluster:consistency:
     desc: "What Quorum buys and what Leader costs, under one fault"
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo run -q -p felix-cluster --bin felix-cluster -- consistency {{.CLI_ARGS}}
 
   cluster:demo:tmux:
     desc: The same demo across THREE tmux panes - cluster, subscriber, publisher.
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo build -p felix-cluster
       - scripts/cluster-demo-tmux.sh
   cluster:burst:
@@ -537,7 +552,7 @@ tasks:
           mkdir -p corpus/{{.ITEM}} &&
           cargo +nightly fuzz run {{.ITEM}} corpus/{{.ITEM}}
           -- -max_total_time={{.SECONDS}}
-      - for: ["segment_record", "segment_recovery", "sparse_index",
+      - for: ["segment_record", "segment_recovery", "segment_frame", "sparse_index",
               "cache_record", "counter_record", "sidecar_state"]
         cmd: >
           cd crates/server/felix-storage/fuzz &&
@@ -593,6 +608,7 @@ tasks:
     cmds:
       - for:
           - demos/cross_tenant_isolation
+          - demos/failover
           - demos/rbac-live
           - demos/slow-consumer
           - demos/state-divergence
@@ -627,7 +643,7 @@ tasks:
     desc: Build what the Node suite needs, run it, and check the verdict against the catalogue.
     cmds:
       # The suite spawns these; `cargo build` does not do it on its behalf.
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo build -p felix-cluster --bin felix-cluster
       - cd crates/sdk/felix-typescript && cargo build
       - cd crates/sdk/felix-typescript && FELIX_CONFORMANCE_RESULTS={{.RESULTS}} node --test test/conformance.test.mjs
@@ -656,5 +672,5 @@ tasks:
   conformance:fixture:
     desc: Hold a cluster for a client conformance suite to run against.
     cmds:
-      - cargo build -p felix-broker-service --bin felix-broker
+      - cargo build -p felix-broker-service --bin felix-broker --features fault-injection
       - cargo run -q -p felix-cluster -- client-fixture {{.CLI_ARGS}}

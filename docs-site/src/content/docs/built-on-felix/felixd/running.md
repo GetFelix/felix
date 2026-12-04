@@ -233,24 +233,24 @@ them everything is kept.
 
 ## What felixd needs from Felix
 
-- **A tenant and a namespace.** felixd creates neither. The namespace must exist
+- A tenant and a namespace. felixd creates neither. The namespace must exist
   before `felixd run`.
-- **An input stream.** A durable stream, created beforehand. felixd reads it and
+- An input stream. A durable stream, created beforehand. felixd reads it and
   never creates it.
-- **Caches and streams.** `felixd run` creates the caches `workloads`, `modules`,
+- Caches and streams. `felixd run` creates the caches `workloads`, `modules`,
   `leases`, `epochs` and `nodes`, and the two streams per workload, through the
   control plane's REST API. Agents never create anything. The streams have one
   shard each. With a replication factor above 1 they are `Quorum`, so losing one
   broker loses no acknowledged write and stops no claim. Use
   `--replication-factor 1` only against a single development broker.
-- **Credentials.** A token for the brokers on every command, and a control plane
+- Credentials. A token for the brokers on every command, and a control plane
   token for `run`. A node reads the `workloads` and `modules` caches, writes
   `leases`, `epochs` and `nodes`, reads every input stream, and reads and publishes
   to `wl.*.out` and `wl.*.snap`. It also writes `workloads`, to record a failure.
-  Grants are [RBAC](/features/security/) on the node's token. Today any node may
+  Grants are [RBAC](/security/authentication/) on the node's token. Today any node may
   write any workload's output, and fencing keeps that correct. Credentials
   are per node, not per lease ([#74](https://github.com/GetFelix/felixd/issues/74)).
-- **A shared felixd build.** Every node of a cluster has to run the same build,
+- A shared felixd build. Every node of a cluster has to run the same build,
   and nothing enforces it.
 
 ## Quickstart

@@ -45,7 +45,7 @@ pub enum Store {
 }
 
 impl Store {
-    const ALL: [Store; 5] = [
+    pub(crate) const ALL: [Store; 5] = [
         Store::Stream,
         Store::Cache,
         Store::Groups,
@@ -392,7 +392,7 @@ fn inspect_segment(
         size_bytes,
         base_offset: header.as_ref().ok().map(|header| header.base_offset),
         created_at_micros: header.as_ref().ok().map(|header| header.created_at_micros),
-        version: header.as_ref().ok().map(|header| header.version),
+        version: header.as_ref().ok().map(|_| crate::segment::FORMAT_VERSION),
         records: None,
         next_offset: None,
         index: IndexState::Unknown,

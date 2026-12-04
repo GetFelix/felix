@@ -134,7 +134,6 @@ async fn an_acked_batch_routed_by_a_stale_width_is_told_stale_width() {
     ));
     let stale = declared("stream", 4, ShardRouting::Modulo);
     handle_publish_batch_message(
-        0,
         &broker,
         &publish_ctx,
         Some(&stale),
@@ -142,7 +141,7 @@ async fn an_acked_batch_routed_by_a_stale_width_is_told_stale_width() {
         &mut String::new(),
         false,
         false,
-        AckEncoding::Json,
+        AckEncoding::Binary,
         &out_tx,
         &Arc::new(AtomicUsize::new(0)),
         &watch::channel(false).0,
@@ -165,11 +164,14 @@ async fn an_acked_batch_routed_by_a_stale_width_is_told_stale_width() {
     .await
     .expect("handled");
     match out_rx.recv().await.expect("outgoing") {
-        Outgoing::Message(Message::PublishError {
+        Outgoing::PublishAck {
             request_id, code, ..
-        }) => {
+        } => {
             assert_eq!(request_id, 9);
-            assert_eq!(code, Some(felix_wire::ErrorCode::StaleWidth));
+            assert_eq!(
+                code.map(|(code, _)| code),
+                Some(felix_wire::ErrorCode::StaleWidth)
+            );
         }
         other => panic!("unexpected outgoing {other:?}"),
     }

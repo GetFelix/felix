@@ -3,27 +3,29 @@
 This page is the design for track 6 of the one-engine plan (issue #2167):
 delete the bespoke shard replication protocol, which the other pages call
 "the hybrid", so that 0.8 has one engine (a Raft group per shard, through
-openraft) and one model set (`FelixRaft`). Nothing here is built yet.
+openraft) and one model set (`FelixRaft`). Raft is the only engine at run
+time on main (PR 3), and PR 4 deleted the hybrid from `felix-replication`
+and the broker service. The control plane, wire and storage leftovers and the
+specs go in the pull requests after it.
 
 Read [`per-shard-raft.md`](per-shard-raft.md) first. It defines the Raft
-engine, the switch of a shard from the hybrid to Raft, and the pull requests
-of track 4 that this page orders itself against. The decisions both pages
+engine and the pull requests of track 4 that this page orders itself
+against. The decisions both pages
 rest on are in [`replication-engine.md`](replication-engine.md).
 
 Line counts and paths are as of the commit that added this page.
 
 ## Summary
 
-- The hybrid leaves in three steps: Raft becomes the default while the
-  hybrid still ships, then the hybrid is compiled out, then it is deleted.
-  No step ships a code path that CI no longer runs.
-- 0.8.0 contains no hybrid code, so it cannot switch a hybrid shard. The
-  last build that holds both engines is released as the **bridge build**. A
-  0.7 cluster upgrades to the bridge build, switches every shard, and then
-  upgrades to 0.8.0. This is the main open call (Questions, 1).
-- A new fleet feature, `hybrid_retired`, is the latch. It takes effect only
-  if no shard is on the hybrid at the log position where it is applied.
-  0.8.0 refuses a cluster without it.
+- There is no upgrade from 0.7 to 0.8. A 0.8 cluster starts fresh, so no
+  build has to switch a running hybrid shard to Raft, and nothing has to
+  ship both engines.
+- Raft is the only shard engine at run time on main. `FELIX_SHARD_ENGINE` is
+  retired, and a broker or control plane asked for `hybrid` refuses to
+  start. PR 4 deleted the hybrid's code in `felix-replication` and the
+  broker service, with the simulator's hybrid clusters.
+- Then the hybrid is deleted, in the pull requests below, in dependency
+  order. 0.8.0 contains no hybrid code.
 - Deleting is about 21,000 lines of non-test replication code, 2,000 lines
   of storage code, 8 TLA+ specs and 426 configs. What cannot simply be
   deleted is listed under "Gaps".
@@ -50,11 +52,11 @@ confirmed when stream shards on Raft (#2233) lands.
 | `replica.rs` | 3,216 | Deleted | Follower-side checks, promises and halting |
 | `quorum.rs` | 1,999 | Deleted | Quorum marks and waits. The commit index replaces them |
 | `reporter.rs` | 587 | Deleted | Replica reports to the control plane. Brokers report only who leads |
-| `engine.rs`, `engine/` | 832 | Part | The `Hybrid` engine and `HybridHost` go. The trait shrinks to the shape in `per-shard-raft.md` |
+| `engine.rs`, `engine/` | 832 | Part | The `Hybrid` engine and `HybridHost` go. The trait shrinks to the shape in `per-shard-raft.md` (PR 5): no `appended`, cache or counter waits, `read_skips_lease`, `await_readable` or `committed_bound`, which moved to the service's `StreamEngine` |
 | `controlplane_link.rs` | 340 | Part | Registration, heartbeats and the assignment watch stay. Reports, suspicions and confirmed reads go |
 | `metrics.rs` | 239 | Part | See "Metrics" |
 | `rebuild.rs`, `throttle.rs` | 371 | Kept | A snapshot install copies a record range the way a rebuild does, under the same bandwidth limit |
-| `halted.rs`, `status.rs` | 406 | Kept | Operator listings. A stopped group is reported here |
+| `halted.rs`, `status.rs` | 406 | Kept for PR 6 | `HaltedReplicas` is never published on Raft, so `/replication/halted` is always empty and `felix_shard_replicas_halted` stays 0. The control plane's `halted` report and `felix_shard_replicas_halted` went in PR 6; the broker's `/replication/halted` and the cluster harness's halted checks are left for PR 9. A stopped Raft group is reported by `felix_broker_raft_shards_stopped_on_storage_error` and `shard_inspect` |
 | `shard.rs`, `incarnation.rs` | 178 | Kept | Shard identity and the incarnation a request names |
 | `peer/` | 3,824 | Kept | The broker-to-broker transport |
 
@@ -66,13 +68,15 @@ confirmed when stream shards on Raft (#2233) lands.
 | --- | --- | --- | --- |
 | `shards/lifecycle/promotion.rs` | 157 | Deleted | Opens a shard after the promote fence |
 | `shards/confirmed.rs` | 155 | Deleted | Serves confirmed assignment reads |
-| `cluster/lease.rs` | 370 | Deleted | The control-plane lease. Its last user was the RF 1 shard, which becomes a single-voter group |
-| `shards/lifecycle/fence.rs` | 663 | Part | The write fence stays as `opened`, `deposed` and `quiesced`. The withheld, probed, gave-up and lease callbacks go |
-| `shards/lifecycle.rs` | 2,445 | Part | Ownership follows the engine's `opened` and `deposed`. The fencing states go |
+| `cluster/lease.rs` | 470 | Kept | The control-plane lease. Durable shards stop using it, but an in-memory shard's owner still needs it to refuse once cut off. See "In-memory shards" |
+| `shards/lifecycle/fence.rs` | 663 | Part | The write fence stays as `opened`, `deposed` and `quiesced`. The withheld, probed and gave-up callbacks go. The lease gate (`ShardFence::enter`, `check_lease`) stays for in-memory shards. PR 5 removed the promotion, refusal, reclaim, lease-free and deposal state the hybrid set |
+| `shards/lifecycle.rs` | 2,445 | Part | Ownership follows the engine's `opened` and `deposed`. The fencing states go: PR 5 removed the `Fencing` phase, promotion and joint fencing. `ShardReaders::watch_leadership` and `close_stream_shard` stay for in-memory shards. The watch takes no `QuorumMarks` (only an optional round check, which goes with the hybrid) and ends the readers of the shards `shards::memory` serves as well as `lifecycle.active()` |
+| `shards/memory.rs` | | Kept | Serves in-memory stream shards on a Raft broker. See "In-memory shards" |
 | `shards/routing.rs` | 1,181 | Part | The router stays. `ShardServing` and the generation it serves at go; the leader is a hint from broker reports |
 | `node/cluster.rs`, `node/startup.rs`, `node/peer_dispatch.rs` | | Part | Wire one engine. No `Hybrid::start`, no read-round binding, no election table |
 | `node/handoff.rs` | 218 | Part | Shutdown handoff becomes a Raft leadership transfer |
 | `shards/routing/hold.rs`, `shards/watch.rs` | | Kept | The move hold and the assignment watch |
+| `serving/quic/handlers/cache_watch.rs` | | Part | A watch joins the Raft member's applied edge. The branch that reads the hybrid shard log, its commit gate and `snapshot_entries` go. A Raft broker with no member of the shard open refuses the watch as retryable and never reaches that branch |
 
 ### Storage
 
@@ -80,13 +84,14 @@ confirmed when stream shards on Raft (#2233) lands.
 
 | Path | Lines | Fate | Why |
 | --- | --- | --- | --- |
-| `disk_log/ballot.rs` (file `ballot`) | 488 | Deleted | Whom a replica answered at a generation. Raft's vote file replaces it |
-| `disk_log/replica_state.rs` (file `replica`) | 141 | Deleted | The promised generation and commit offset |
-| `disk_log/set.rs` (file `replica-set`) | 821 | Deleted | The kept set and the pending set |
-| `run_state/copy_trust.rs` (file `copy-trust`) | 566 | Deleted | Vouching. A copy id per shard directory replaces it |
+| `disk_log/ballot.rs` (file `ballot`) | 488 | Kept, hybrid calls deleted (done) | Raft's vote lives in it (`DiskLog::save_vote`, `VoteFile`). PR 7 deleted the calls only the hybrid made |
+| `disk_log/replica_state.rs` (file `replica`) | 141 | Kept | Raft's commit offset lives in it |
+| `disk_log/set.rs` (file `replica-set`) | 821 | Deleted (done) | The kept set and the pending set. An open removes the file unread |
+| `disk_log/switch/seal.rs` (file `switch-seal`) | 644 | Deleted (done) | The hybrid side of the switch seal. The member start from a recorded base stays. An open removes the file unread |
+| `run_state/copy_trust.rs` (file `copy-trust`) | 566 | Deleted (done) | Vouching. The storage id rotation and the Raft mark log moved to `run_state/rotation.rs`. A start removes `copy-trust` and `copy-trust-kept` unread |
 | `storage_identity.rs`, `run_state.rs`, `run_state/witness.rs`, `run_state/boot.rs` | | Kept | The storage id, the unclean-stop mark and the run witness feed the restore check in front of Raft |
 | `disk_log/durable_mark.rs` | | Kept | Torn-tail repair after power loss |
-| Segment format 9 and its `record-generations` file | | Kept | The generation field is the Raft term |
+| Segment format 9 | | Kept | The generation field is the Raft term |
 
 `felix-log-tool` stops printing the deleted files.
 
@@ -101,13 +106,33 @@ shared modules here, so this is a refactor, not a file delete.
 | `store/contract/suspicions.rs` | 42 | Deleted |
 | `store/contract/replica_reports.rs`, `api/nodes/reports.rs` | 1,433 | Part. Tails, ballots and refusals go. A report of who leads each shard stays |
 | `cluster/placement/replica_positions.rs`, `caught_up.rs`, `progress.rs`, `restore.rs` | 1,985 | Part. Vouching and seat fences go. Catch-up is read from the leader's report |
-| `model/shard.rs`, `store/contract/shards.rs`, `cluster/placement/moves.rs`, `plan.rs`, `decision.rs`, `reconciler.rs` | | Part. The assigned leader, the generation bump, `pending_set`, ballots and the promote step go. The replica set, its version and the move plan stay |
+| `model/shard.rs`, `store/contract/shards.rs`, `cluster/placement/moves.rs`, `plan.rs`, `decision.rs`, `reconciler.rs` | | Part. The assigned leader, the generation bump, `pending_set`, ballots and the promote step go for durable shards. In-memory shards keep the assigned leader and the bump. The replica set, its version and the move plan stay |
 | `store/raft/command.rs`, `store/raft/soft_state.rs` | | Part. See "Control-plane log" under Upgrade |
-| `cluster/placement/rendezvous.rs`, `zones.rs`, `leadership.rs`, `operator.rs`, `wakes.rs` | | Kept |
+| `cluster/placement/rendezvous.rs`, `zones.rs`, `leadership.rs`, `operator.rs`, `wakes.rs`, `in_memory.rs` | | Kept |
 
 REST routes removed: `/v1/nodes/{node_id}/replica-status` and
 `/v1/shard-assignments/confirmed`. Moves, placement, the assignment watch,
 heartbeats and fleet features stay.
+
+Done in PR 6: both routes, leader suspicions (soft state, the heartbeat's
+`suspects`, `shard_election_hold_ms`), adoption, the `record_replica_report`
+command with the report table, and the hybrid branch of `plan_once`
+(promotion, re-admission, reclaim, stage, fence and cut-over, restores and
+trims, pending sets, ballots and refusals, seat fences, stuck renames,
+vouching from reports). `adopt_elected_leader` and `record_replica_report`
+are reserved ops in `store/raft/command.rs` (`RESERVED_OPS`). Every durable
+shard with an assignment is planned by `raft_leaders::raft_step`; a shard the
+in-place switch sealed is kept as it is. Learner and voter are read from the
+voters a group's leader reports with its floors (`raft_voters`), not from a
+staged or counted copy (#1615). The five placement timer config keys are
+retired: still accepted, logged at start, without effect.
+
+Left in the model for PR 7, because they are part of the stored assignment
+and the command formats: `generation` and its bump on a write, `successor`,
+`joining`, `pending_set`, `readmitted`, `fence_storage_ids`, the seal and
+switch records, and the level-gated fields of `delete_node`
+(`forget_reports`, now ignored) and `put_shard_assignment_at_least`. No
+placement code writes the hybrid ones any more.
 
 ### Configuration
 
@@ -136,45 +161,48 @@ forward one rule at a time. In 0.8.0 each is always on, cannot be turned
 off, and its name is never used again:
 
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`,
-`joint_fence`, `replica_election`, the report markers `peer_election`,
-`start_holders`, `fences_every_change` and `non_voting`, and the two that
-exist only for the move to Raft, `shard_raft` and `hybrid_retired`.
+`joint_fence`, `replica_election`, and the report markers `peer_election`,
+`start_holders`, `fences_every_change` and `non_voting`.
 
-A 0.8.0 broker still reports the names, so a bridge-build control plane
-that checks them accepts it during the rolling upgrade. `record_generations`
-stays a real feature of the format.
+`FELIX_SHARD_ENGINE` goes too, with the cluster identity's
+`shard_engine` field kept and always `raft`, so a control plane and a
+broker still refuse each other if one predates the deletion.
 
 ### Wire
 
 **Client protocol.** Nothing is removed. No frame flag or negotiated bit
 exists for the hybrid, and `ORIGINAL_V1_FLAGS` is not touched. The
-`generation` field of redirects carries the Raft term. It keeps rising
-across the switch because Raft elects above the sealed generation. The
-error codes `NotLeader`, `QuorumTimeout` and `LeadershipLost` and the
+`generation` field of redirects carries the Raft term. The error codes `NotLeader`, `QuorumTimeout` and `LeadershipLost` and the
 `shard_unavailable` reason `fenced` keep their values and meanings.
 
 **Internal protocol.** `crates/protocol/felix-wire/src/internal/`. Kinds are
-numbered in `header.rs` and peer capability bits in `fence.rs`.
+numbered in `header.rs` and peer capability bits in `capabilities.rs`. PR 7
+retired them as below; `retired.rs` lists the retired numbers.
 
 | What | Numbers | Fate |
 | --- | --- | --- |
-| Replication, fence and election kinds and their answers | 7 to 10, 14 to 21, 24 to 26, 29 to 33, 36, 37, 41 to 44, 47 to 50, 53 to 56 | Retired |
-| Forwarding, hello, ping and incarnation kinds | 1 to 6, 11 to 13, 22, 23, 27, 28, 34, 35, 38 to 40, 51, 52 | Kept |
-| `LeaseForwardCacheOp`, `LeaseForwardCacheOk` | 45, 46 | Decided with cache shards on Raft (#2238) |
-| Capability bits `FENCE`, `TAIL_FETCH`, `GENERATION_LABELS`, `CACHE_FENCE`, `BALLOTS`, `GROUP_FENCE`, `ELECTION`, `LEARNER_ACKS`, `KEPT_SETS`, `KEPT_BALLOTS`, `UNIFIED_FENCE`, `WRITER_GENERATIONS` | bits 0, 1, 2, 4, 6, 8, 9, 15, 16, 20, 21, 22 | Retired |
-| `RECORD_TIMES`, `HEAD_TRIM`, `RECORD_HEADERS` | bits 5, 14, 17 | Retired if the Raft messages carry these unconditionally, which they should |
-| Transport bits | 3, 7, 10 to 13, 18, 19 | Kept |
+| Replication, fence and election kinds and their answers | 7, 8, 10, 14 to 21, 24 to 26, 29 to 33, 36, 37, 41 to 44, 47 to 50, 53 to 56 | Retired (done) |
+| `ReplicateError` | 9 | Kept: the listener answers a Raft message it sheds or times out with it |
+| Seal kinds and the `FromCopy` envelope | 59 to 63 | Retired (done) |
+| Forwarding, hello, ping and incarnation kinds | 1 to 6, 11 to 13, 22, 23, 27, 28, 34, 35, 38 to 40, 51, 52, 64 to 66 | Kept |
+| Raft kinds | 57, 58 | Kept |
+| `LeaseForwardCacheOp`, `LeaseForwardCacheOk` | 45, 46 | Kept: a forwarded lease cache op on a Raft shard uses them |
+| Capability bits `FENCE`, `TAIL_FETCH`, `GENERATION_LABELS`, `CACHE_FENCE`, `BALLOTS`, `GROUP_FENCE`, `ELECTION`, `LEARNER_ACKS`, `KEPT_SETS`, `KEPT_BALLOTS`, `UNIFIED_FENCE`, `WRITER_GENERATIONS`, `SWITCH_SEAL` | bits 0, 1, 2, 4, 6, 8, 9, 15, 16, 20, 21, 22, 24 | Retired (done) |
+| `RECORD_TIMES`, `HEAD_TRIM` | bits 5, 14 | Retired (done): only replication batches used them |
+| `RECORD_HEADERS` | bit 17 | Kept: forward kinds 51 and 52 need it |
+| Transport and Raft bits | 3, 7, 10 to 13, 18, 19, 23, 25 to 30 | Kept |
 
 The rule for a retired number is the client protocol's rule for a
-negotiated bit: it is never used again. Today that rule is not written down
-for internal kinds or capability bits, and deleting an enum variant makes
-its number look free. So the retired numbers stay in the source as a
-reserved list, with a test that no live kind or bit uses one. A 0.8.0
-broker that receives a retired kind answers `UnsupportedKind`, as it does
-for any kind it does not know. `INTERNAL_VERSION` does not change, because
-no header or surviving body changes. `SetStamped` (42) is in the retired row
-because it only wraps records kinds and is sent only to a peer that offered
-`ELECTION`.
+negotiated bit: it is never used again. `docs/internal-protocol.md`,
+"Retired numbers", writes it down, and the retired numbers stay in the
+source as a reserved list, with a test that no live kind or bit uses one. A
+broker that receives a retired kind answers it as a broker did before the
+kind was retired: `Unavailable` for a request the engine refused,
+`UnsupportedKind` for an election kind, `Malformed` for an answer sent as a
+request. The peer sees the same frame it saw before, never a misparse.
+`INTERNAL_VERSION` does not change, because no header or surviving body
+changes. `SetStamped` (42) is in the retired row because it only wraps
+records kinds and is sent only to a peer that offered `ELECTION`.
 
 ### Metrics
 
@@ -183,18 +211,20 @@ because it only wraps records kinds and is sent only to a peer that offered
 | `fence_set_unknown_total`, `promotion_truncated_total`, `promotions_opened_total`, `quorum_marks_withheld_total`, `replica_reports_per_request` | `crates/server/felix-replication/src/metrics.rs` | Removed |
 | `fence_refused_ids_beyond_two_total` | `crates/server/felix-replication/src/peer/metrics.rs` | Removed |
 | `shard_confirmed_reads_total` | `services/felix-broker-service/src/shards/watch/metrics.rs` | Removed |
-| `felix_placement_writes_fenced_total`, `felix_shard_move_fence_seconds`, `felix_replica_status_rejected_total` | control plane, `cluster/placement/` and `api/nodes/reports.rs` | Removed |
-| Replication lag, halted, rebuild, shipped and `publish_quorum_*` | `crates/server/felix-replication/src/metrics.rs` | Kept by name, fed by the Raft engine, so dashboards keep working |
+| `felix_shard_move_fence_seconds`, `felix_shard_move_duration_seconds`, `felix_shard_replicas_halted`, `felix_replica_status_rejected_total` | control plane, `cluster/placement/` and `api/nodes/reports.rs` | Removed. Each timed or counted a hybrid step |
+| `felix_placement_writes_fenced_total` | `cluster/placement/reconciler.rs` | Kept. It counts placement writes refused by the placement token, which still guards writes from several control-plane instances |
+| Replication lag, halted, rebuild, shipped, scans, slots, `replicated_total`, `replica_reports_per_request`, `quorum_marks_withheld_total` and `publish_quorum_*` | `crates/server/felix-replication/src/metrics.rs` | Removed (PR 4). The Raft engine never fed them. The dashboard and alert rules use the `felix_broker_raft_*` metrics in their place |
 | Peer transport, forwarding, move and watch metrics | | Kept |
 
 The metrics reference and the dashboards under the observability assets
-change in the same pull request as the metric.
+change in the same pull request as the metric. PR 4 removed every row above
+except the control plane's, which go with PR 6.
 
 ### Docs
 
 | Page | Fate |
 | --- | --- |
-| `docs/replication-design.md` (5,873 lines) | Replaced by a short page for the one engine. The history stays in git |
+| `docs/replication-design.md` (5,873 lines) | Replaced by a short page for the one engine. The history stays in git. PR 4 cut it to a pointer at the v0.7.0 page |
 | `docs/internal-protocol.md` | Hybrid kinds move to a "Retired" table |
 | `docs/formal/README.md` (2,251 lines) | Rewritten for the specs that remain |
 | `docs/control-plane.md`, `docs/storage-format.md`, `docs/durable-storage.md`, `docs/semantics.md`, `docs/simulation.md`, `docs/history-checker.md`, `docs/cluster-harness.md`, `docs/rebalancing-plan.md` | Hybrid sections removed or restated |
@@ -211,12 +241,12 @@ writes the new pages.
 
 | Spec | Lines | Configs | Fate |
 | --- | --- | --- | --- |
-| `FelixShard.tla` | 5,559 | 355 | Deleted |
-| `FelixShardUnified.tla` | 575 | 40 | Deleted |
-| `FelixShardMoveGiveUp.tla` | 445 | 13 | Deleted after its liveness check has a Raft twin (Gaps, 3) |
-| `FelixShardFigure8.tla` | 145 | 8 | Deleted. `FelixRaft` has the current-term commit rule |
-| `FelixShardWalkElectStaleSetReplay.tla`, `FelixShardWalkSparesSeatEarlyReplay.tla` | 966 | 2 | Deleted with `.github/workflows/tla-walk.yml` |
-| `FelixShardReads.tla`, `FelixShardSessions.tla` | 304 | 8 | Re-based on `FelixRaft`, then the old files are deleted (Gaps, 1) |
+| `FelixShard.tla` | 5,559 | 355 | Deleted (done). Its configurations went first; the module went with `FelixShardReads` and `FelixShardSessions`, which extended it |
+| `FelixShardUnified.tla` | 575 | 40 | Deleted (done) |
+| `FelixShardMoveGiveUp.tla` | 445 | 13 | Deleted (done). Its mechanism (a fenced move, a give-up probe) is gone. Move liveness under Raft membership has no model yet; #2268 tracks it |
+| `FelixShardFigure8.tla` | 145 | 8 | Deleted (done). `FelixRaft` has the current-term commit rule |
+| `FelixShardWalkElectStaleSetReplay.tla`, `FelixShardWalkSparesSeatEarlyReplay.tla` | 966 | 2 | Deleted (done). `.github/workflows/tla-walk.yml` stays for the Raft walks and nightly checks and lost its hybrid jobs |
+| `FelixShardReads.tla`, `FelixShardSessions.tla` | 304 | 8 | Re-based on `FelixRaft` as `FelixRaftReads.tla` and `FelixRaftSessions.tla`; the old files are deleted (done; Gaps, 1) |
 | `FelixHeadTrim.tla`, `FelixPlacementPacing.tla` | 614 | 16 | Kept. Their fence and promotion steps are restated (Gaps, 3) |
 | `FelixGroups.tla`, `FelixAtomicCommit.tla` | 450 | 10 | Kept unchanged |
 
@@ -229,13 +259,66 @@ shards in `.github/workflows/ci.yml`, and the 36 Rust files that cite a
 
 | What | Where | Fate |
 | --- | --- | --- |
-| Modes `off`, `clocks`, `placement`, `power-loss` | `crates/testing/felix-sim`, `.github/workflows/dst-nightly.yml` | Kept, on Raft clusters. `sleep` is added by #2239 |
+| Modes `off`, `clocks`, `placement`, `power-loss` | `crates/testing/felix-sim`, `.github/workflows/dst-nightly.yml` | Not kept as such: they simulated the hybrid's cluster. The `raft-*` group modes (`raft-clocks`, `raft-power-loss` and the rest) cover clock skew and power loss per group. Placement faults are covered by the history faults `MoveShard`, `Drain` and `InterruptedMove` on Raft. A whole-cluster Raft simulation mode is the gap (#3394). `sleep` is added by #2239 |
 | Checkers | `crates/testing/felix-sim/src/check.rs` and `check/` | See "Coverage hand-off" |
 | Pinned seeds named after the driver, fences, promotion or seats | `crates/testing/felix-sim/tests/seeds.rs` | Replayed on Raft. A seed stays if it still runs a distinct schedule, renamed for what it checks |
 | History modes `lease` and `lease-free` | `crates/testing/felix-cluster/src/history/campaign.rs`, `.github/workflows/history.yml` | Both removed. There is one mode |
 | History nemesis `election` | `crates/testing/felix-cluster/src/history/nemesis.rs` | Kept as the control-plane-down nemesis. It no longer sets any flag or feature |
-| Election and fence setup in the harness | `crates/testing/felix-cluster/src/node/spawn.rs`, `src/config.rs` | Removed |
-| Hybrid cluster tests, 16 files, about 7,800 lines | `crates/testing/felix-cluster/tests/failures/`, `routing/generation_start.rs`, `scale/lease_starvation.rs`, `scale/failover_heal.rs` | Ported or retired per the hand-off table |
+| Election and fence setup in the harness | `crates/testing/felix-cluster/src/node/spawn.rs`, `src/config.rs` | Removed in PR 9, with the engine choice and the skip-on-Raft helpers |
+| Hybrid cluster tests, 16 files, about 7,800 lines | `crates/testing/felix-cluster/tests/failures/`, `routing/generation_start.rs`, `scale/lease_starvation.rs`, `scale/failover_heal.rs` | Ported or retired per the hand-off table. PR 9 deleted the ones that only skipped on Raft. `scale/lease_starvation.rs` stays: its lease canary runs on Raft and caught #3032 and #3577 |
+
+## In-memory shards
+
+An in-memory stream has no log, so it never becomes a Raft group
+(`shards/raft.rs`, `Durable::No`). It has one owner placed by the control
+plane, no offsets, an ack on enqueue and at-most-once delivery, and it is
+placed again at once when its owner is lost. That stays in 0.8 (#3064).
+Replicated in-memory streams are out of scope.
+
+A Raft broker serves one on a path of its own, `shards::memory` (#3065):
+
+| Stage | Code it runs | Hybrid code left |
+| --- | --- | --- |
+| Placement intake | The routing feed hands `shards::memory` every stream shard `RaftShards::take` leaves, which is only `Durable::No` ones. It opens a shard at the assigned generation when this broker is named leader and the stream is registered in memory at the assignment's incarnation. A stream that is not, such as one recreated durable, is routed and not served until the Raft engine takes it. There is no fence round, no disk log and no engine. The hybrid lifecycle, the elections and the confirmed-reads prefetch never see the shard, and replication passes skip it (`ShardFence::withheld`) | None |
+| Owner lease | `cluster/lease.rs`, checked by the lease gate (`ShardFence::enter` and `check_lease`) at enqueue. A lapse ends the shard's readers (`ShardReaders::watch_leadership`), naming no owner and the generation served | The watch's optional round check, for the hybrid's lease-free shards. An in-memory shard never serves without its lease |
+| Ingress | `IngressRouter::dispatch_in`: local only when the servable generation is the route's, else forward | The move hold's `awaiting_promotion` and Fencing checks, which an in-memory shard never meets |
+| Generation | From the assignment. The next generation on the same owner carries on. Any other change of generation, owner or assignment closes the shard (`close_stream_shard`), and readers end with the new owner, or none, and the generation. A new owner starts empty | None |
+| Publish and fanout | `publish_in_memory` and the broker's fanout. Acknowledged on enqueue. `StreamEngine::await_commit` returns at once for a publish with no offsets, so neither branch reaches the hybrid | None |
+| Idempotent sequences | The stream's `ProducerTable`, in memory, empty on a new owner | None |
+| Reports | One: the heartbeat's `released_shards`, the shards the control plane released from this broker that it has closed. A release (`Draining`, this broker leader, a successor named) is never served, and a closing shard refuses at their answer the writes still unanswered once its two-second wait is over, before it is listed | None |
+| Brokers without a disk | A broker with a node id and no durable storage starts on the Raft engine, runs no group and registers `felix.dev/node-storage=none` (#3067). The control plane places only in-memory stream shards on it, at metadata level 54 and above. It serves those through `shards::memory`, routes a cache's shard to its group like any broker outside it, and never registers a durable stream | None |
+| Control plane | Its own step, `cluster/placement/in_memory.rs` (#3066): one owner from `choose` and no followers, kept while it is live, placed again in the same pass when it is down or gone. An owner that is up but draining, internal or outside the stream's region, or that an operator moves the shard off, is released first, and the successor is named owner only on the owner's report that it closed the shard, or once it is down. No replica report is read. Every owner change is a new assignment at the next generation | No |
+
+The design, in three issues that block the deletion:
+
+1. **Broker (#3065, done).** A `shards::memory` module takes every `Durable::No`
+   shard from the routing feed. It opens at the assigned generation with no
+   fence round, no disk log and no engine, serves only while the control-plane
+   lease holds and the servable generation is the route's, and closes with
+   `close_stream_shard`. The lease gate, `watch_leadership` and
+   `close_stream_shard` stay; the watch drops `QuorumMarks` and ends the
+   readers of these shards too. Blocks #2259 and #2260.
+2. **Control plane (#3066, done).** In-memory shards have their own
+   placement step, `cluster/placement/in_memory.rs`: one owner from
+   `choose`, placed again at once on loss or drain, a new generation on every
+   owner change. The step is taken only by a stream the catalog lists as not
+   durable, so a durable shard, or one whose stream record is missing, never
+   reaches it. They keep the assigned leader and the bump that #2262 removes
+   for durable shards, and #2262 can delete `promote`, `readmit`, catch-up
+   and replica reports without touching them.
+3. **Brokers without a disk (#3067, done).** A broker with a node id and no
+   `FELIX_DURABLE_STORAGE_DIR` starts on the Raft engine, runs no group and
+   registers the label `felix.dev/node-storage=none`. Placement keeps every
+   durable stream shard and every cache shard off it, and moves one already
+   there. It refuses a control plane that predates the label, and a control
+   plane below metadata level 54 refuses it. In a Raft cluster every cache is
+   a group on brokers with storage, so there is no log-less cache in a cluster:
+   a broker without a disk routes cache requests to the group.
+
+The behaviour is pinned by `crates/testing/felix-cluster/tests/routing/in_memory.rs`:
+served through any broker with no Raft group, owner loss gives a new
+generation and an empty new owner, and a cut-off owner refuses after its
+lease, which ends its readers with the reason.
 
 ## Ordering
 
@@ -243,164 +326,131 @@ The rule: a code path is in a released artifact only while CI runs it.
 
 ```mermaid
 flowchart LR
-  A[Hybrid ships, Raft behind a cargo feature] -->|gate passes #2243| B[Both engines ship, Raft is the default]
-  B -->|bridge build released| C[Hybrid compiled out]
-  C --> D[Hybrid deleted]
-  D --> E[0.8.0]
+  A[Raft is the default, hybrid frozen and deprecated] -->|gates below pass| B[Hybrid deleted, in dependency order]
+  B --> C[0.8.0, Raft only]
 ```
 
-| Phase | Starts when | What ships | What CI runs |
-| --- | --- | --- | --- |
-| 1. Hybrid ships | Today | The hybrid. Raft is behind a cargo feature no release enables (#2227 to #2250) | Everything on the hybrid. Raft jobs build with the feature |
-| 2. Both ship | The gate (#2243) passes and PR 1 below merges | Both engines. A new cluster starts on Raft. An existing cluster stays on the hybrid until an operator finalizes `shard_raft` | Every simulator mode and history nemesis on both engines, and the switch under faults (#2242) |
-| 3. Hybrid compiled out | The bridge build is released from phase 2 and PR 3 merges | Raft only | Raft only. Hybrid tests are behind the same feature as the code |
-| 4. Hybrid deleted | PRs 4 to 9 | Raft only | Raft only |
+| Phase | What main has | What CI runs |
+| --- | --- | --- |
+| 1. Raft by default (done) | Both engines. A control plane with no `FELIX_SHARD_ENGINE` forms the cluster for Raft. A broker with no `FELIX_SHARD_ENGINE` and a node id (`FELIX_NODE_ID`) runs Raft, and refuses to start, naming what is missing, without the internal listener or the `raft` build feature; without durable storage it runs no group and holds only in-memory stream shards (#3067). A standalone broker, with no node id, runs each durable stream and cache shard as a Raft group of one, with no peer, internal listener or control-plane placement (decided in #2986); it refuses `FELIX_SHARD_ENGINE=raft` without durable storage, and without durable storage it runs in memory as before. Every registering broker is compared with the engine the control plane recorded. `FELIX_SHARD_ENGINE=hybrid` still works and logs a deprecation warning. `compose.yaml` runs its broker this way on images built from main, and `felix-cluster up` starts its brokers and control plane on Raft (#2985) | Raft cluster jobs gate. The hybrid cluster jobs run beside them and only report |
+| 2. Hybrid deleted (now, from PR 3) | Raft only, one pull request at a time (see "Pull request split"). PR 3 leaves Raft the only engine at run time: `FELIX_SHARD_ENGINE=hybrid` is refused by brokers and control planes, the other hybrid variables are reported as retired and ignored, and no broker starts the hybrid's driver, suspicion heartbeat, election driver or promotion fence. A broker with a node id runs Raft as in phase 1. A standalone broker runs its durable shards as single-voter Raft groups, as in phase 1, so nothing about it changes when the hybrid goes | Raft only: the cluster jobs `Cluster tests (routing, failures, history, rest)` and `Cluster tests (Raft shards)`, the history campaign in its one mode, and the nightly simulator sweep in the `raft-*` modes. The hybrid cluster jobs, the history modes `lease` and `lease-free`, the hybrid nightly simulator modes and `perf-raft-rf3.yml` are gone. The per-PR simulator jobs (`Simulator determinism` and the seed batch) run only the Raft groups simulation since PR 4; the determinism job replays 20 seeds, as the hybrid one did. Each later pull request removes the hybrid tests for the code it removes |
 
-The one-way points, in order:
+The order, decided with Raft as the default:
 
-1. **Per shard: the control plane's compare-and-swap in the switch**
-   (`per-shard-raft.md`, "Moving a shard from the hybrid to Raft"). Before
-   it the shard is a closed hybrid shard and can reopen. After it no broker
-   runs the hybrid for that shard.
-2. **Per cluster: finalizing `shard_raft`.** Shards start switching, and a
-   build without the Raft engine can no longer join. From the log entry
-   that enables it, every shard record is created on Raft ("Creating
-   shards after `shard_raft`" below). So after this entry the number of
-   hybrid shards only falls.
-3. **Per cluster: finalizing `hybrid_retired`.** The condition "no shard is
-   on the hybrid" is evaluated when the entry is applied, on every member,
-   from the state at that log position. If a hybrid shard exists there the
-   entry changes nothing and the operator is told which shards remain.
-   Today's finalize checks run when the operator asks
-   (`services/felix-controlplane-service/src/cluster/fleet.rs`,
-   `check_prerequisites`). That is sound for conditions that only grow. It
-   is not enough here: a shard create could commit between the check and
-   the latch. After it the control plane refuses every hybrid write, nothing
-   creates a hybrid shard, and a build without the hybrid can join.
-4. **For the repository: PR 3.** Main can no longer run a hybrid shard. A
-   fix to the switch after this goes to the bridge build's own branch.
-
-### Creating shards after `shard_raft`
-
-The rule is on the state machine, not on each caller. One function inserts
-a shard record, and it reads the enabled set at the entry being applied:
-with `shard_raft` enabled the record is created on Raft, whoever proposed
-it and on whatever build. Every path that makes a shard record goes
-through it:
-
-- creating a stream,
-- creating a cache,
-- the group and dead-letter logs a stream gets,
-- growing a stream's shard count,
-- the fresh set that `placement abandon` writes.
-
-A path that is found to insert a record any other way is a bug in the
-bridge build. After the latch nothing creates a hybrid shard, and a command
-that would write hybrid state applies as a no-op.
-
-These are decisions made in apply, so every member must make them alike,
-including two patch builds of the bridge. They are tied to a metadata
-level, as the control plane does for every other change to what apply
-does: `shard_raft` and `hybrid_retired` can be proposed only when every
-member is at or above that level, and a member below it is held, not fed.
-This is the concern the comment on `check_prerequisites` states: a member
-applying a command must not decide differently from one on another build.
-
-PR 3 merges only when all of these hold:
-
-- The gate on the engine page has passed and its write-up is merged.
-- The bridge build is released, from a commit where one 2000-seed sweep
-  per mode passed on each engine and the switch sweep passed.
+- Raft is the default now, for clustered brokers and for the cluster test
+  suites. The Raft cluster jobs gate a merge. The hybrid cluster jobs still
+  run and only report, until the code they test is deleted.
+- The hybrid TLA specs are deleted now, except the ones still waiting on a
+  Raft twin. Those go with the pull request that adds the twin.
+- The code deletion pull requests (#2259 to #2265) start when single-voter
+  Raft (#3000) merges, because a standalone broker keeps its durable streams
+  on the hybrid path until then.
+- The skipped Raft gaps (#3285, #3286, #3032, #3001, #3005) are fixed along
+  the way. A cluster test tracked by an issue skips on Raft and says so.
+- Raft performance still has to match the v0.7.0 release binary on the
+  gate's cells (#2646). The comparison is against v0.7.0, not against the
+  hybrid on main, which is frozen.
+- The long parity runs (#2243) and the bridge-build latch condition are
+  dropped. There is no 0.7 to 0.8 upgrade, so no cluster ever runs both
+  engines.
 - The Raft models for reads, sessions and idempotent publish pass (Gaps, 1
-  and 2). They are needed before the bridge build is released, because
-  that is when Raft first ships.
-- The upgrade test passes: a cluster started on the latest 0.7 release,
-  with data, rolled to the bridge build, switched under faults, latched,
-  then rolled to the candidate. It includes the two crash points under
-  "What 0.8.0 finishes".
-- The project's own long-running clusters have switched and latched on the
-  bridge build.
+  and 2), so no client property loses its model when `FelixShard` goes.
 - Every row of the hand-off table has its Raft check merged, or is marked
   retired.
 
 The specs go last among the deletes. A model of code that is gone costs CI
 time. Code without its model is the thing to avoid, and it cuts both ways:
 a client property that is modelled only on `FelixShard` must be modelled
-on `FelixRaft` before Raft ships, not when the old spec is deleted.
+on `FelixRaft` before the hybrid goes, not when the old spec is deleted.
 
 ## Coverage hand-off
 
 Every check that guards a hybrid property, and where it goes. "Retired"
 means the mechanism it checks no longer exists, and says what stands where
-it stood.
+it stood. The status column says where the Raft check is: "Landed" names
+it, "Missing" is still to be written before the hybrid goes (#2258), and
+"Blocked" waits on the issue named.
+Paths are under `crates/testing/` unless they start elsewhere.
 
 ### Simulator checkers
 
-| Checker today | Under Raft |
-| --- | --- |
-| `election-settles` | Kept. Every shard has a leader after the heal |
-| `one-leader-per-generation` | One leader per term (`ElectionSafety`) |
-| `acked-held-by-leader` | Kept (`LeaderCompleteness`) |
-| `at-most-one-serving` | No two brokers pass the lease check for a shard at one time. It checks nothing until the leader lease (#2249) lands, because every `Leader` write waits for commit before then |
-| `adopted-matches-opened` | Retired. Nothing is adopted. Its replacement checks that a broker opens a shard at a term only if Raft elected it at that term and its blank entry is committed (Gaps, 4) |
-| `record-generations-agree` | Kept above the base: copies agree on the term of every entry. Below the base the generation is not compared, by design |
-| `generation-burn` (warning) | Kept as a term-burn warning. It catches election storms, which sleep makes more likely |
-| `torn-tail-repaired` | Unchanged |
-| New with #2239 | `SleepersWake`, `AsleepIsLevel`, `IdleGroupsSleep` |
+The hybrid checkers run on whole simulated clusters. On Raft the checks
+live in the Raft groups simulation, `felix-sim/src/raft.rs`, run by
+`felix-sim/tests/raft_seeds.rs`.
+
+| Checker today | Under Raft | Status |
+| --- | --- | --- |
+| `election-settles` | Kept. Every shard has a leader after the heal | Landed: `Sim::recover`, each shard acknowledges a write within 30 s of the heal |
+| `one-leader-per-generation` | One leader per term (`ElectionSafety`) | Landed: `Sim::watch`, "both led term" |
+| `acked-held-by-leader` | Kept (`LeaderCompleteness`) | Landed: `Sim::acknowledged` and `Sim::watch` (an acknowledged or served offset is flushed on a majority), `Sim::final_reads` |
+| `at-most-one-serving` | No two brokers pass the lease check for a shard at one time. The leader lease (#2249) has landed, so this now has something to check | Landed: `Sim::check_serving`, read in one step before every write and each second. A run whose skewed timers exceed what the lease is sized for is not judged |
+| `adopted-matches-opened` | Retired. Nothing is adopted. Its replacement checks that a broker opens a shard at a term only if Raft elected it at that term and its blank entry is committed (Gaps, 4) | Landed: `felix-sim/src/raft/opens.rs`. Every open the engine reports is judged: a majority has flushed an entry of the term when it opens, one broker per term, the broker the watch saw lead that term, and an entry of that term in the final log |
+| `record-generations-agree` | Kept above the base: copies agree on the term of every entry. Below the base the generation is not compared, by design | Landed: `Sim::check_terms_agree` after the final reads, below each member's read bound |
+| `generation-burn` (warning) | Kept as a term-burn warning. It catches election storms, which sleep makes more likely | Landed: `RaftOutcome::warnings`, from the lowest and highest term the watch saw per shard |
+| `torn-tail-repaired` | Unchanged | Landed: `Sim::check_power_cut` in the power modes (#2989). `raft_seed_1233_with_power_loss` tears and repairs tails |
+| New with #2239 | `SleepersWake`, `AsleepIsLevel`, `IdleGroupsSleep` | Not a hybrid check: new Raft behaviour that #2239 (v0.9.0) adds with sleep, so it blocks no deletion. `AsleepIsLevel` is modelled (`FelixRaftSleep.cfg`) |
 
 ### History checker
 
-| Check today | Under Raft |
-| --- | --- |
-| List-append, delivery, dependency-graph, register, cache linearizability, atomic commit, liveness | Unchanged. They judge what clients saw |
-| Rule 21, one leader per generation (`history/leaders.rs`) | One leader per term |
-| Modes `lease` and `lease-free` | Retired. They choose between two hybrid read and acknowledgement rules. Raft has one |
-| Nemesis `election` | Kept, as control plane down. It is criterion 5 of the gate |
-| Duplicate-offset nemesis | New with the gate (engine page) |
+| Check today | Under Raft | Status |
+| --- | --- | --- |
+| List-append, delivery, dependency-graph, register, cache linearizability, atomic commit, liveness | Unchanged. They judge what clients saw | Landed: the harness runs Raft unless `FELIX_TEST_SHARD_ENGINE=hybrid` (`felix-cluster/src/config.rs`), so the `history` cluster suite in CI and `history.yml` run these on Raft. The Raft simulation also runs the list-append and delivery checks on every seed |
+| Rule 21, one leader per generation (`history/leaders.rs`) | One leader per term | Landed: a Raft member logs its open with the term as the generation (`felix-replication/src/raft/lead.rs`), and `two_raft_members_logging_an_open_in_one_term_is_a_violation` checks the rule reads it |
+| Modes `lease` and `lease-free` | Retired. They choose between two hybrid read and acknowledgement rules. Raft has one | Retired. Removed with the hybrid wiring (#2259) |
+| Nemesis `election` | Kept, as control plane down. It is criterion 5 of the gate | Landed: `replicas_elect_a_leader_while_the_control_plane_is_down` waits on Raft for a new leader at a later term (`await_election` in `history/liveness.rs`) and fails if rule 21 read no open |
+| Duplicate-offset nemesis | New with the gate (engine page) | Landed for QUIC readers: rule 22 (`history/checker/offsets.rs`) and `no_offset_is_held_as_two_records_across_leader_faults`, which kills, partitions, machine-crashes and wipes a `Leader` stream's leader while two subscribers per list and reads from every broker record offsets. The simulator checks the same for its subscribers (`raft/deliveries.rs`). Missing: a Kafka consumer and a cache watcher as readers, and a relaxed power cut of every broker followed by a re-form, which the harness cannot run yet |
 
 ### Cluster tests
 
-| Tests today | Under Raft |
-| --- | --- |
-| `failures/replica_election.rs`, `failures/replica_set.rs` | Retired. Elections are checked by the simulator and by the control-plane-down failover test of #2233 |
-| `scale/failover_heal.rs` | Ported. No flag |
-| `failures/majority_ack.rs`, `failures/failover.rs` | Ported: an acknowledged record survives its leader. The cases about reports and finalizing are retired |
-| `failures/promotion_fence.rs`, `failures/joint_fence.rs`, `failures/fencing.rs`, `failures/fenced_caches.rs` | Retired as mechanism tests. One ported test each for streams and caches: a deposed leader acknowledges nothing |
-| `failures/wiped.rs` | Ported: a wiped copy comes back as a learner and an acknowledged record survives (#2250) |
-| `routing/generation_start.rs` | Ported: the blank entry of a term takes no offset a consumer sees |
-| `failures/lease_free_reads.rs`, `failures/lease_free_sessions.rs` | Ported: a `Quorum` read or a group commit on a deposed leader is refused |
-| `scale/lease_starvation.rs` | Retired. No lease is renewed through the control plane. Starved timers are covered by the groups-per-broker gate |
-| `failures/followers_word.rs`, `failures/learners.rs` | Ported to learners and membership (#2235) |
+The Raft cluster tests are in `felix-cluster/tests/raft_shards.rs`.
+
+| Tests today | Under Raft | Status |
+| --- | --- | --- |
+| `failures/replica_election.rs`, `failures/replica_set.rs` | Retired. Elections are checked by the simulator and by the control-plane-down failover test of #2233 | Retired. Landed in their place: `a_leader_lost_with_the_control_plane_down_loses_nothing_acknowledged` |
+| `scale/failover_heal.rs` | Ported. No flag | Landed: `without_election_every_shard_of_a_killed_leader_serves_again` runs on Raft with no flag and kills the broker the groups elected. It is run by `scale-nightly.yml`'s `failover` variant |
+| `failures/majority_ack.rs`, `failures/failover.rs` | Ported: an acknowledged record survives its leader. The cases about reports and finalizing are retired | Landed: `a_followers_subscriber_keeps_every_acknowledged_record_when_the_leader_dies`, `a_leader_stream_lost_with_its_leader_keeps_a_prefix_of_what_was_acknowledged`, `a_raft_cache_keeps_what_it_acknowledged_when_its_leader_dies` |
+| `failures/promotion_fence.rs` (deleted in PR 6), `failures/joint_fence.rs`, `failures/fencing.rs`, `failures/fenced_caches.rs` | Retired as mechanism tests. One ported test each for streams and caches: a deposed leader acknowledges nothing | Landed: `a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease` for streams, `a_cut_off_cache_leader_acknowledges_nothing_the_group_loses` for caches |
+| `failures/wiped.rs` | Ported: a wiped copy comes back as a learner and an acknowledged record survives (#2250) | Landed: on Raft `a_wiped_follower_is_not_promoted` checks a wiped copy does not count and every record survives, and `learners.rs`'s `a_wiped_follower_counts_only_once_it_holds_the_start` that it counts once swapped in. The simulator wipes copies (`raft_seed_2_with_wipes`) |
+| `routing/generation_start.rs` | Ported: the blank entry of a term takes no offset a consumer sees | Landed: the simulator's subscribers read from offset 0 through every term, and a delivery at a blank's offset is a finding (`raft/deliveries.rs`). In process, `a_term_blank_on_an_idle_shard_ends_no_records`. The file's own tests were about hybrid moves and skipped on Raft; PR 9 deleted it |
+| `failures/lease_free_reads.rs`, `failures/lease_free_sessions.rs` | Ported: a `Quorum` read or a group commit on a deposed leader is refused | Landed: both files run on Raft. `a_cut_off_leader_cannot_serve_a_quorum_read_once_a_new_leader_took_writes` and `a_deposed_coordinator_refuses_a_group_ack` partition the old leader from its peers, not from the client, and assert the refusal |
+| `scale/lease_starvation.rs` | Kept. Its canary is a client cache under load, not a control-plane lease, and it runs on Raft | Landed: it runs on Raft on every pull request and nightly. It still finalizes the fleet features felixd finalizes, some of them hybrid ones the broker still reads |
+| `failures/followers_word.rs` | Retired. Placement moving a leader on its followers' word is hybrid; a Raft group elects its own leader | Retired: deleted in PR 6 with the replica reports it read, and `one_leader_throughout` in `failover.rs` checks the election |
+| `failures/learners.rs` | Ported to learners and membership (#2235) | Landed: the wiped-copy case runs on Raft (above), and #2235 is closed |
 
 ### TLA+ invariants
 
-| `FelixShard` family | `FelixRaft` |
-| --- | --- |
-| `OneLeaderPerGeneration` | `ElectionSafety` |
-| `AckedHeldByLeader`, `AckedSurvive` | `LeaderCompleteness` |
-| `AckedAgree`, `NoTruncationBelowHwm` | Log matching, and no committed entry is truncated |
-| `AckedOnMajority`, `NoStaleCommit`, the Figure 8 configs | The current-term commit rule |
-| `AtMostOneServing`, the lease and margin configs | The leader lease configs (#2244) |
-| `SetChangesJoint`, `NoCutOverInPiece`, `StagedCopyNeverDelaysAck` | The joint consensus configs and the learner-counted twin (#2244) |
-| Wipe, vouch, doubted, readmit and `FollowerTrusted` configs | The member identity twins (#2244) |
-| Suspicion and pre-vote configs | The sleep liveness configs (#2244). openraft's pre-vote is not modelled by Felix |
-| `EventuallyServes`, `ElectionSettles` | Election liveness |
-| Ballot, kept-set, adoption, rename, reissue, report-order and control-plane-down configs (`AdoptedMatchesOpened`, `CpLeaderServes`, `OwnBallotCaughtUp`, `NeverRename*`, `CpDown*` and the rest) | Retired. Each guards a step between the control plane and a broker that no longer exists: the control plane does not name leaders |
-| `Counters*` | Retired. A cache shard has one log and one commit index |
-| `NoStaleRead`, `NoStaleGroupCommit`, `NoLostDelivery` | Gap 1 |
-| `NoDuplicate` (idempotent failover and handoff) | `NoDuplicate` in `FelixRaftIdempotent.cfg`, with the in-memory twin `FelixRaftIdempotentMemory.cfg` (#2267). A handoff is a change of leader under Raft |
-| `EventuallyAtFactor`, the move give-up configs | Gap 3 |
+Each `FelixRaft` config is registered in `scripts/check_tla.sh`, with the
+twin that must fail where there is one.
+
+| `FelixShard` family | `FelixRaft` | Status |
+| --- | --- | --- |
+| `OneLeaderPerGeneration` | `ElectionSafety` | Landed: `OneLeaderPerTerm` in `FelixRaft.cfg` |
+| `AckedHeldByLeader`, `AckedSurvive` | `LeaderCompleteness` | Landed: `LeaderCompleteness` and `AckedSurvive` in `FelixRaft.cfg` |
+| `AckedAgree`, `NoTruncationBelowHwm` | Log matching, and no committed entry is truncated | Landed: `LogMatching` and `StateMachineSafety`; `FelixRaftTornTailKept` fails `LogMatching` |
+| `AckedOnMajority`, `NoStaleCommit`, the Figure 8 configs | The current-term commit rule | Landed: `FelixRaftCommitPriorTerm` fails `LeaderCompleteness` |
+| `AtMostOneServing`, the lease and margin configs | The leader lease configs (#2244) | Landed: `FelixRaftLease*.cfg` |
+| `SetChangesJoint`, `NoCutOverInPiece`, `StagedCopyNeverDelaysAck` | The joint consensus configs and the learner-counted twin (#2244) | Landed: `FelixRaftMembership*.cfg`; `FelixRaftMembershipLearnerCounts` fails `AckedSurvive` |
+| Wipe, vouch, doubted, readmit and `FollowerTrusted` configs | The member identity twins (#2244) | Landed: `FelixRaftIdentity*.cfg` |
+| Suspicion and pre-vote configs | The sleep liveness configs (#2244). openraft's pre-vote is not modelled by Felix | Landed: `FelixRaftSleep*.cfg` |
+| `EventuallyServes`, `ElectionSettles` | `ElectionSettles` and `EventuallyServes` in `FelixRaftElect.tla`, temporal under weak fairness: three voters, at most two crashes or cuts that stop, at most one colliding round, terms unbounded (`FelixRaftElectLive*.cfg`; the `Slack` configs show the term bound is never reached). `FelixRaftElectLiveSplits` drops the randomised timeout and fails `ElectionSettles`; `FelixRaftElectLiveNoOpen` drops the commit's fairness and fails `EventuallyServes`. Not shown: more faults or voters, other partitions, lost messages, repeated collisions | Landed |
+| Ballot, kept-set, adoption, rename, reissue, report-order and control-plane-down configs (`AdoptedMatchesOpened`, `CpLeaderServes`, `OwnBallotCaughtUp`, `NeverRename*`, `CpDown*` and the rest) | Retired. Each guards a step between the control plane and a broker that no longer exists: the control plane does not name leaders | Retired |
+| `Counters*` | Retired. A cache shard has one log and one commit index | Retired |
+| `NoStaleRead`, `NoStaleGroupCommit`, `NoLostDelivery` | The same properties in `FelixRaftReads.cfg`, `FelixRaftReadsWritten.cfg`, `FelixRaftSessionsSubscriber.cfg` and `FelixRaftSessionsGroup.cfg`, each with a twin that drops the rule and fails (#2266) | Landed |
+| `NoDuplicate` (idempotent failover and handoff) | `NoDuplicate` in `FelixRaftIdempotent.cfg`, with the in-memory twin `FelixRaftIdempotentMemory.cfg` (#2267). A handoff is a change of leader under Raft | Landed |
+| `EventuallyAtFactor`, the move give-up configs | Gap 3 | Deleted with the give-up spec, which held both. The Raft twin is tracked by #2268 |
 
 ### Gaps
 
 Each has an issue and blocks what is named.
 
-1. **Reads and sessions have no Raft model.** `FelixShardReads.tla` and
-   `FelixShardSessions.tla` extend `FelixShard`. Their properties are about
-   clients, not the hybrid, so they are re-based on `FelixRaft` with a
-   read-index round, not retired. Blocks the bridge release, and so PR 3:
-   from PR 3 Raft is the only engine and from PR 4 the code `FelixShard`
-   models is gone, so nothing else would hold `NoStaleRead`,
+1. **Reads and sessions on Raft.** Closed by `FelixRaftReads.tla` and
+   `FelixRaftSessions.tla`, which extend `FelixRaft` with a read-index round
+   and the blank-entry barrier in place of the fence round and the lease.
+   `FelixShardReads.tla` and `FelixShardSessions.tla` extend `FelixShard`.
+   Their properties are about clients, not the hybrid, so they are re-based
+   on `FelixRaft`, not retired. Needed before PR 3: from PR 3 Raft is the
+   only engine and from PR 4 the code `FelixShard` models is gone, so
+   nothing else would hold `NoStaleRead`,
    `NoStaleGroupCommit` or `NoLostDelivery`. Issue #2266.
 2. **Idempotent publish across a leader change.** Closed by
    `FelixRaftIdempotent.tla`: `NoDuplicate` holds across changes of Raft
@@ -410,27 +460,27 @@ Each has an issue and blocks what is named.
    them until #2524. Its twin with the table in memory fails it. Issue #2267.
 3. **Placement liveness under Raft membership is unmodelled**, and two
    specs that stay still speak of fences and promotions. `EventuallyAtFactor`
-   and the move give-up configs need a twin over joint consensus.
+   and the move give-up configs need a twin over Raft membership changes.
    `FelixHeadTrim.tla` and `FelixPlacementPacing.tla` are restated. These
-   are liveness checks, and membership safety is in the joint consensus
-   configs (#2244). Blocks PR 8. Issue #2268.
-4. **No check that the host opens only what Raft elected.** Replaces
-   `adopted-matches-opened`. Part of PR 2.
-5. **No test starts from a released version's data.** The upgrade test
-   above does not exist. Part of PR 1.
-6. **Retired internal numbers can be reused by accident.** Part of PR 7.
-7. **The switch does not say that hybrid files are dead afterwards.** #2242
-   must state that once a shard's member starts under Raft, nothing reads
-   `replica`, `ballot`, `replica-set` or `copy-trust` for it. The rollback
-   from 0.8.0 to the bridge build rests on that. Part of PR 1.
-8. **No invariants page exists.** See "Complexity budget". Part of PR 9.
+   are liveness checks, and membership safety is in the membership and
+   placement configs (#2244). A seat swap goes through a joint entry;
+   growing or shrinking the voter set is a single entry, after the leader
+   has committed in its own term and with no other change uncommitted. Blocks PR 8. Issue #2268.
+4. **No check that the host opens only what Raft elected.** Closed by
+   `felix-sim/src/raft/opens.rs`, which replaces `adopted-matches-opened`.
+5. **No test starts from a released version's data.** Not needed: there is
+   no upgrade from 0.7 ("Upgrade").
+6. **Retired internal numbers can be reused by accident.** Closed by PR 7.
+7. **Hybrid files in a data directory.** Closed by PR 7. A broker never
+   writes `replica-set`, `switch-seal` or `copy-trust`, and removes them
+   unread when it opens a directory that has them. `replica` and `ballot`
+   stay: Raft keeps its commit offset and vote in them.
+8. **No invariants page exists.** Closed by PR 9: [`invariants.md`](invariants.md).
 
 ## Upgrade
 
-### From 0.7
-
-There is no upgrade from 0.7 data to 0.8. The control plane's metadata
-does not carry over (no conversion from redb;
+There is no upgrade from 0.7 to 0.8. The control plane's metadata does not
+carry over (no conversion from redb;
 [#2234](https://github.com/GetFelix/felix/issues/2234) is not planned for
 0.8), and a broker's 0.7 data would never be served or deleted under the new
 group. Moving to 0.8 means stopping the cluster and starting every
@@ -439,153 +489,16 @@ upgrades page, "Control plane metadata in 0.8"). A 0.8 broker does not yet
 refuse a 0.7 data directory
 ([#2438](https://github.com/GetFelix/felix/issues/2438)).
 
-The rest of this section is the design for switching existing hybrid
-shards in place through a bridge build. It does not apply to moving 0.7 data
-to 0.8, which is not supported; it is kept for a later in-place switch. The
-path it describes:
+Because every 0.8 cluster starts fresh, no build switches a running hybrid
+shard to Raft. That drops the bridge build, the `shard_raft` and
+`hybrid_retired` fleet features, the in-place switch (#2242), the member
+mark and the control-plane log latch.
 
-1. Roll the cluster to the bridge build.
-2. Finalize `record_generations`, then `shard_raft`. Shards switch a few at
-   a time. Each is closed for one hybrid promotion plus one Raft election.
-3. When the fleet status shows no shard on the hybrid, finalize
-   `hybrid_retired`. If a shard was created or is still hybrid at that
-   point the finalize reports it and changes nothing. Try again later.
-4. Wait until every control-plane member reports a snapshot at or past the
-   latch entry and a log purged up to it.
-5. Roll the cluster to 0.8.0.
-
-A single broker follows the same steps. Its RF 1 shards switch with a set
-of one.
-
-**A shard that cannot switch.** The seal needs a majority of the shard's
-hybrid set. An RF 1 shard whose broker is gone, or a shard that has lost
-its majority, never seals, and the latch waits on it forever. The way out
-is on the bridge build, while the hybrid is still there:
-
-- `felixctl placement abandon <stream> <shard>` writes a fresh set on live
-  brokers. It loses the records no live copy holds, as it does today. The
-  shard then has a live majority and switches. It is only for a shard with
-  no live majority: the leader proposes it only then, and apply accepts it
-  only if the set version is the one the command saw and the shard is
-  still on the hybrid. So it cannot race the switch. Before the
-  compare-and-swap, an abandon raises the set version, the switch's write
-  fails and the seal starts over on the new set. After it, apply sees the
-  shard is on Raft and refuses, and the answer points to re-forming the
-  group (#2250).
-- Or delete the stream or cache.
-
-The fleet status names each shard that has not switched and why. Abandon
-must work for every such shard, so the abandon refusal in #2066 is fixed
-on the bridge build, not left for re-forming under Raft.
-
-Records written before generations were recorded keep generation 0 on
-disk. They sit below every base and are never compared by term, so nothing
-rewrites them.
-
-### What 0.8.0 refuses
-
-Every refusal happens at start, before anything is written, and names the
-bridge build. So a mistaken start on 0.8.0 changes nothing and the old
-build can be started again.
-
-| Finds | Does |
-| --- | --- |
-| Control plane: a redb store | Refuses, as today, and says the group must start over |
-| Control plane: a store whose snapshot is not at or past the latch entry | Refuses. This is also how it knows the cluster is latched |
-| Broker: a control plane without `hybrid_retired` finalized | Does not register and exits |
-
-A broker does not refuse over what a shard directory holds. Once the
-cluster is latched every shard has a recorded base, and that record decides
-what a directory is, as the next section says.
-
-### What 0.8.0 finishes
-
-The latch reads the control plane's record, and that record flips at the
-compare-and-swap, before each copy has started its member (steps 3 and 4
-of the switch). So a latched cluster can hold copies that never finished.
-Example: C acknowledges the base, the write commits, C crashes before it
-starts its member, the operator latches and rolls to 0.8.0. C's directory
-has hybrid files and a copy id, because the copy id was minted before the
-switch.
-
-So 0.8.0 keeps the member start from a recorded base. It is Raft-side code
-that re-forming a group also uses, and PRs 4 and 7 must not remove it:
-
-- A member that has started leaves a **member mark** in its shard
-  directory: the group epoch and the base it started from. The copy id is
-  not that mark. The mark is written by a rename, and the file and its
-  directory are fsynced, in every fsync mode, before the member answers
-  any vote or append. Without that, a copy could rename the mark,
-  acknowledge entries above the base, lose power, come back with no mark,
-  and cut the entries it acknowledged.
-- A directory without the mark is not a member yet. The broker reads the
-  shard's current record from the control plane, not from a saved view:
-  the group epoch, base and voters as they are now, which after a re-form
-  are not the ones the switch wrote. If its copy id is a voter of the
-  current epoch it cuts anything above that base and starts from it
-  (step 3). Otherwise it starts empty as a learner (step 4). That covers a
-  copy that failed the digest on the first seal and was still being
-  rebuilt.
-- If the broker cannot read the record, that member waits. It does not
-  guess, and the broker's other shards are not held up.
-- A directory for a shard the record does not place on this broker is a
-  leftover and is not opened.
-
-Only then are the dead files removed: `replica`, `ballot` and
-`replica-set` from a directory that has the member mark, and `copy-trust`
-from the data root. 0.8.0 never reads their contents.
-
-The upgrade test crashes a voter between the compare-and-swap and its
-member start, and leaves a learner from a failed first seal, then latches
-and rolls to the candidate. Both must come up and no acknowledged record
-may be lost.
-
-### Control-plane log
-
-The metadata log of an upgraded cluster holds hybrid commands (promotion,
-adoption, replica reports, suspicions) and its snapshot holds hybrid fields.
-Finalizing `hybrid_retired` is a log entry, the latch entry. Applying it
-clears the hybrid fields. Each bridge member then takes a snapshot and
-purges its log up to it, and redoes both at start if it crashed in
-between. The rules, which hold on the bridge build and on 0.8.0 alike:
-
-- **A hybrid command after the latch is a no-op.** A bridge leader can
-  commit a hybrid command that was proposed before it applied the latch,
-  at an index after the latch. Every member, on either build, applies it
-  as a no-op, because its state is latched at that position. 0.8.0 keeps
-  the reserved tags only to recognize them for this.
-- **A hybrid command before the latch stops a 0.8.0 member.** If 0.8.0 is
-  asked to apply a reserved tag while its state is not latched, it stops
-  with a message that names the bridge build and applies nothing. It
-  cannot skip it: before the latch hybrid commands also moved state that
-  stays, such as the replica set and its version.
-- **0.8.0 starts only from a snapshot at or past the latch entry**, and
-  purges its log up to its snapshot before it serves. It refuses to
-  install a snapshot from before the latch.
-- **The window closes at the purge, not at the snapshot.** A bridge leader
-  that has taken its latch snapshot and not yet purged can still send
-  entries from before the latch to an empty member. So step 4 of the
-  upgrade waits for every member to report its log purged up to the latch
-  entry before any member is replaced.
-- **Recovery is going back to the bridge build, never a wipe.** A stop
-  writes nothing, so a stopped member starts again on the bridge build
-  with its store as it was, finishes its snapshot and purge, and is then
-  upgraded. That holds for one member or for a majority. Wiping stopped
-  members is never the answer: wiping a majority loses the metadata.
-
-The command tags stay reserved, like wire numbers.
-
-### Rollback
-
-| From | To | Possible |
-| --- | --- | --- |
-| Bridge build, nothing finalized | 0.7 | Yes for brokers, by the existing rules. A converted control-plane member uses the tool's `rollback`, only before it first starts on the new store |
-| Bridge build, `record_generations` finalized | 0.7 | No. Storage format 9 does not roll back |
-| A switched shard | The hybrid | No. Restore from a backup taken before `shard_raft` was finalized |
-| 0.8.0 | Bridge build | Yes. The deleting pull requests change no storage, metadata or wire format, the member mark and the start from a base are the bridge build's own, and the bridge build runs a cluster that is all Raft |
-| 0.8.0 | 0.7 | No |
-
-Take a backup before finalizing `shard_raft`. It is the only way back.
+A cluster formed on main before the default flipped recorded `hybrid` as
+its engine and keeps it: the control plane records the engine once, when
+its metadata group forms. Its control plane logs an error at start, and no
+broker of this build joins it. Such a cluster is a test cluster; start it
+again on empty directories to move it to Raft.
 
 ## The bug map
 
@@ -602,15 +515,15 @@ is closed or kept.
 | #2182 replication tests do not compile in release mode | Own fix, before the gate runs (#2243), which build in release mode |
 | #2162 subscribers registered past the quiesce cap | Engine independent. Re-tested by the soak run on Raft after #2233 |
 | #2135 staged move sticks when the successor's storage id rotates | Resolved by #2235 and #2250: a rotated copy is a new member, swapped in by the membership loop |
-| #2133 interim routing publish copies the map under the lifecycle lock | Resolved in PR 5, which rewrites how the lifecycle publishes routes |
+| #2133 interim routing publish copies the map under the lifecycle lock | Resolved in PR 5: the interim publish builds the table from a filtered iterator and copies no assignment |
 | #2131 sim: assert a restarted broker reopens its torn segment | Added with the `power-loss` mode on Raft (#2250) |
-| #2067 moves never complete under placement faults (seed 3) | Re-tested by #2235, `placement` mode |
-| #2066 placement abandon refused on a held shard | Fixed on the hybrid in PR 1, because abandon is the way out for a shard that cannot switch. Under Raft, #2250 restates the rule against re-forming |
+| #2067 moves never complete under placement faults (seed 3) | The `placement` mode is gone. Raft moves are exercised by the history faults `MoveShard`, `Drain` and `InterruptedMove`; a whole-cluster Raft simulation mode is #3394 |
+| #2066 placement abandon refused on a held shard | Retired in PR 6: the hybrid's `abandon_log` is gone. A Raft shard's abandon is `abandon_raft_log`, refused until every broker of its epoch is declared dead |
 | #1998 fsync error must poison the log | Own storage fix, before #2233. A group stops on a storage error, so the error must be sticky |
 | #1931 crash between purge and snapshot install | Track 2 (#2221, pull request #2255) |
 | #1820 balancer moves caches back and forth | Placement. Re-tested after #2235, when leader balance is a transfer |
-| #1774 creating streams before a broker registers skips the feature finalize | Resolved in PR 1. A new cluster must come up latched whatever the order |
-| #1615 a counted copy dropped as staged | Resolved in PR 6. Staged and counted become learner and voter, read from the membership |
+| #1774 creating streams before a broker registers skips the feature finalize | Fixed for both engines: Raft needs it too, since a member opens strict (fsync on every commit) until `raft_written_commit` is finalized. A cluster is new until a shard is placed |
+| #1615 a counted copy dropped as staged | Resolved in PR 6: `keep_replicas` and `undo_staged` are gone, and a Raft shard's voters are read from its leader's report (`may_be_voting`) |
 | #1006 lone unbatched publisher slower on a per-log thread | Measured by the single-node cell of #2243 |
 | #2164 publishes time out forever after a whole-cluster wipe | Resolved by #2250: no voter is left, so the shard is re-formed or reported, not retried |
 | #1889 a shard first seen in a snapshot waits for a rewrite | Track 3, the control plane on the segment store (`metadata-raft-design.md`) |
@@ -631,7 +544,7 @@ is closed or kept.
 | #2148 RF 3 64 KiB publish p99 | #2243, RF 3 steady cell |
 | #2033 control plane and broker disagree on the leader | #2235. Routing takes the leader from broker reports |
 | #1992 promotion-burst throughput | #2243, promotion burst cell |
-| #1986 lifecycle stays locked after the heal | #2233, then PR 5 |
+| #1986 lifecycle stays locked after the heal | #2233, then PR 5. A pass holds the lifecycle lock only while it decides, and takes it briefly per action, so one slow open no longer holds every other shard's lock. A slow action still delays the pass's end-of-pass route publish. The seeds were hybrid runs and are not replayable |
 | #1805 failover at 1000 workloads | #2239 and the scale run of #2243 |
 | #1622 a new stream is not served for a few seconds | #2233. A new group elects before it serves; #2243 measures it |
 | #1196 brokers cannot rejoin while the control plane is down | #2250. A restarted broker passes the restore check by its run witness |
@@ -649,13 +562,13 @@ Each is safe to merge alone. All are tracked under #2167.
 
 | # | Pull request | Depends on | Why it is safe alone |
 | --- | --- | --- | --- |
-| 1 (#2257) | The latch and the default. `hybrid_retired` with its apply-time check, and shard creates that follow `shard_raft` in apply. The member mark. The Raft engine is compiled in. A new cluster starts on Raft. The upgrade test in Actions. The bridge build is released from here | The gate (#2243), Gaps 1 and 2 before the release | Additive. An existing cluster changes only when an operator finalizes a feature. Both engines stay under CI |
+| 1 (#2257) | The default. A new cluster starts on Raft, the release build includes the engine, `FELIX_SHARD_ENGINE=hybrid` is deprecated | None | Both engines stay under CI. The hybrid tests pin the hybrid |
 | 2 (#2258) | Coverage hand-off. The Raft checks in the tables above that track 4 did not already land, and the `opened` checker | 1 | Tests only |
-| 3 (#2259) | One engine at run time. The refusals and the finishing rules under "Upgrade". The hybrid in `felix-replication` and the broker wiring moves behind a cargo feature no build enables, with its tests. Hybrid environment variables are retired. Hybrid CI jobs and history modes are dropped | 1, 2, the bridge release, Gaps 1 and 2 | The only behaviour change is refusing clusters that are not latched. No format changes |
-| 4 (#2260) | Delete the hybrid in `felix-replication` and the broker service, with its metrics and tests. The member start from a recorded base stays | 3 | Deletes only code that is compiled out |
+| 3 (#2259, done) | One engine at run time. `FELIX_SHARD_ENGINE` and the hybrid environment variables are retired, the hybrid wiring in the broker is cut, hybrid CI jobs and history modes are dropped | 1, 2, the gates under "Ordering", Gaps 1 and 2 | No format changes |
+| 4 (#2260, done) | Delete the hybrid in `felix-replication` and the broker service, with its metrics and tests | 3 | Deletes only code nothing runs |
 | 5 (#2261) | The engine trait, the write fence and the shard lifecycle in their final shape | 4 | A refactor with no behaviour change. Simulator seeds and the history run pass unchanged |
-| 6 (#2262) | Control plane: no assigned leader, no generation bump, no reports, adoption, suspicion or seat fences. Routes removed. The snapshot rule | 3 | Removes code that is unreachable once latched, and 0.8.0 starts only latched |
-| 7 (#2263) | Leftovers on the wire and on disk: retired kinds and capability bits with the reserved list and its test, the three replica files and `copy-trust`, their cleanup at open | 4, 6 | Nothing refers to them. Formats on the wire and on disk are unchanged for what remains |
+| 6 (#2262) | Control plane: no assigned leader, no generation bump, no reports, adoption, suspicion or seat fences, for durable shards. Routes removed | 3, #3066 | Removes code a Raft cluster never reaches once in-memory shards are placed on their own (#3066) |
+| 7 (#2263, done) | Leftovers on the wire and on disk: retired kinds and capability bits with the reserved list and its test, the code that writes `replica-set`, `switch-seal` and `copy-trust` | 4, 6 | Nothing refers to them. Formats on the wire and on disk are unchanged for what remains |
 | 8 (#2264) | Specs: delete the `FelixShard` family and its configs, re-point the spec pairing check, rewrite `docs/formal/README.md` | 4, 6, Gap 3 | Models only. Every invariant has a row in the hand-off table |
 | 9 (#2265) | Tests and docs: hybrid cluster tests, seeds, harness setup, workflow inputs; hybrid pages removed; the invariants page; the size report | 4 to 8 | Tests and docs only |
 
@@ -664,19 +577,36 @@ Each is safe to merge alone. All are tracked under #2167.
 Decision 6 of the engine page says size is reported and is not a pass
 criterion. That stands for the gate. This section is what track 6 reports.
 
-| Measure | Today | Removed by track 6 | Left for the Raft engine |
-| --- | --- | --- | --- |
-| `felix-replication/src`, non-test lines | 27,265 | about 21,000 in 19 files, plus the hybrid half of 3 more | Under 12,000 in the crate, transport included |
-| `felix-replication/src`, test lines | 46,844 | most of it | Reported |
-| `felix-storage` hybrid state | 2,016 in 4 files | all | 0 |
-| Broker service: lease, confirmed reads, promotion gate | 682 in 3 files | all | 0 |
-| Broker service: lifecycle and fence | 3,108 | reported | Under half |
-| Shard protocol specs | 7,994 lines, 8 specs, 426 configs | all | `FelixRaft` and its configs, reported |
-| Hybrid cluster tests | about 7,800 lines, 16 files | all, some ported | Reported |
-| Environment variables | 11 hybrid | 11 | 0 |
-| Fleet features an operator must finalize for replication | 6 | 6 | 0 after the latch |
-| Internal message kinds | 56 | 34 | 20 to 22, plus Raft's own behind one capability |
-| `docs/replication-design.md` | 5,873 lines | replaced | Under 1,000 |
+"Today" is the plan's starting point. "After track 6" is measured on the
+branch of PR 9, with this command, which counts every `.rs` file under the
+path and counts files under a `tests/` directory or named `tests.rs` as test
+lines (so the Raft engine, `raft/`, is included):
+
+```bash
+find <path> -name '*.rs' -print0 | xargs -0 wc -l | grep -v ' total$' |
+  awk '{ if ($2 ~ /\/tests\// || $2 ~ /\/tests\.rs$/) t += $1; else s += $1 }
+       END { print "non-test", s, "test", t }'
+```
+
+Spec and config counts are `ls docs/formal/<pattern> | wc -l`, spec lines
+`cat docs/formal/FelixRaft*.tla | wc -l`, and the cluster test lines are
+`git diff --shortstat origin/main...HEAD -- crates/testing/felix-cluster/tests`
+(and `-- crates/testing/felix-cluster/src` for the harness) on the PR 9 branch.
+
+| Measure | Today | Removed by track 6 | Left for the Raft engine | After track 6 |
+| --- | --- | --- | --- | --- |
+| `felix-replication/src`, non-test lines | 27,265 | about 21,000 in 19 files, plus the hybrid half of 3 more | Under 12,000 in the crate, transport included | 27,723. PR 4 took it from 51,351 to 27,267 (98 files); the Raft engine has grown since. Not under 12,000 |
+| `felix-replication/src`, test lines | 46,844 | most of it | Reported | 35,279. PR 4 removed 44,805 |
+| `felix-storage` hybrid state | 2,016 in 4 files | all | 0 | 0. PR 7 deleted `set.rs`, `switch/seal.rs` and `copy_trust.rs` (2,150 lines) and cut the hybrid calls in `ballot.rs`. `ballot` and `replica` stay for Raft |
+| Broker service: confirmed reads, promotion gate | 312 in 2 files | all | 0 | 0 |
+| Broker service: control-plane lease | 470 in 1 file | none | 470, for in-memory shards | 470 (`cluster/lease.rs`) |
+| Broker service: lifecycle and fence | 3,281 | reported | Under half, including the lease gate and reader watch in-memory shards keep | `shards/lifecycle.rs` is 2,288 lines (PR 5 cut the lifecycle and fence from 3,090 to 2,631). The whole service `src` is 62,386 non-test and 76,781 test lines, from 65,744 and 82,021 before PR 4 |
+| Shard protocol specs | 7,994 lines, 8 specs, 426 configs | all | `FelixRaft` and its configs, reported | No `FelixShard` spec or config is left. The `FelixRaft` family is 24 specs, 14,582 lines and 723 configs, of 29 specs and 761 configs in `docs/formal` |
+| Hybrid cluster tests | about 7,800 lines, 16 files | all, some ported | Reported | None left: no test skips on Raft, and the skip helpers are gone. PR 9 removed 3,294 lines and added 355 under `felix-cluster/tests` (2 files deleted), and removed 978 lines and added 66 in the harness `src`. The suite's tests are 31,217 lines, from 34,156 |
+| Environment variables | 11 hybrid | 11 | 0 | 0. PR 3 retired them; `FELIX_REPLICATION_REBUILD_*` and `FELIX_SHARD_MOVE_BYTES_PER_SEC` followed in PR 4. All are listed in `RETIRED_VARS` |
+| Fleet features an operator must finalize for replication | 6 | 6 | 0 | 0 to finalize: a new cluster finalizes its features at the first registration (#1774). Still defined in `felix-common/src/fleet.rs`: `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` in `IMPLEMENTED`, and `joint_fence`, `replica_election`, `peer_election`, `start_holders`, `fences_every_change` and `non_voting` outside it |
+| Internal message kinds | 56 | 34 | 20 to 22, plus Raft's own behind one capability | 28 live of 66 numbered, 38 retired, and 15 capability bits retired (PR 7) |
+| `docs/replication-design.md` | 5,873 lines | replaced | Under 1,000 | 18 lines, pointing at the v0.7.0 page. The one-engine page is track 7 |
 
 The numbers after the last pull request go in the gate write-up and in the
 release notes.
@@ -693,75 +623,32 @@ it.
 
 Each has a recommendation.
 
-1. **Does 0.8.0 carry the hybrid for upgrades, or is there a bridge
-   build?** A live switch needs the hybrid's fence, catch-up and rebuild,
-   which is most of the hybrid. So either 0.8.0 ships both engines and the
-   delete moves to 0.9, or the last build with both is a required stop.
-   Recommended: a bridge build, on two conditions. First, PR 3 waits until
-   the project's own long-running clusters have switched and latched on
-   it, so the switch has run on real data before main loses the hybrid.
-   Second, the bridge build has its own branch, and that branch keeps the
-   hybrid, switch and upgrade CI jobs for as long as the build is
-   supported, so a fix to it is tested like any other. It is what track 3
-   already does for redb: the new release refuses the old state and names
-   what converts it. 0.8.0 then has one engine to test, model and document,
-   which is the point of the release. The cost is a second hop for
-   upgraders and a second branch to keep green.
+1. **Is the hybrid compiled out before it is deleted, or deleted in one
+   pull request?** Recommended: one engine at run time first (PR 3), then
+   the delete. PR 3 is small and holds every behaviour change, and PR 4 is
+   a delete a reviewer can check mechanically.
 
-2. **What is the bridge build called?** Two options. (a) A preview of the
-   0.8 line, pinned by exact version on the "Upgrading to 0.8" page. It
-   needs no new version scheme, but it makes a preview a required step,
-   previews get no patches, and the site recommends stable releases only.
-   (b) A named stable release with its own branch, versioned below 0.8.0,
-   listed on the site as the step between 0.7 and 0.8 and patched while
-   0.7 is supported. Recommended: (b). Every upgrade passes through this
-   build with real data, so it should be held to the bar of a release:
-   release checks, a changelog, patches from a branch whose CI still runs
-   the hybrid. The exact version number needs a maintainer decision.
-
-3. **Is `hybrid_retired` a feature an operator finalizes, or derived from
-   "no shard is on the hybrid"?** Recommended: finalized by an operator,
-   with the condition checked when the entry is applied, not when the
-   operator asks. It follows the fleet feature runbook, gives 0.8.0 one
-   fact to check at start, and gives the control plane a log entry to
-   snapshot behind. Checking in apply is what makes it a latch: no create
-   can slip in between the check and the entry.
-
-4. **Does 0.8.0 convert an RF 1 shard in place, so a single broker can
-   skip the bridge?** One copy has nobody to disagree with, so it is safe.
-   Recommended: no. It would be a second conversion path with its own
-   tests, for a hop that takes minutes on a single broker.
-
-5. **Is the hybrid compiled out before it is deleted, or deleted in one
-   pull request?** Recommended: compiled out first. PR 3 is then small and
-   holds every behaviour change, and PR 4 is a delete a reviewer can check
-   mechanically. The compiled-out code lives for days, not a release.
-
-6. **Do `RECORD_TIMES`, `HEAD_TRIM` and `RECORD_HEADERS` stay as peer
+2. **Do `RECORD_TIMES`, `HEAD_TRIM` and `RECORD_HEADERS` stay as peer
    capabilities?** Recommended: no. Raft messages carry record times,
    trims and headers unconditionally, because every Raft peer is new
-   enough. The three bits are retired with the rest.
+   enough. Decided in PR 7: `RECORD_TIMES` and `HEAD_TRIM` are retired.
+   `RECORD_HEADERS` stays, because forwards with headers (kinds 51 and 52)
+   still go only to an owner that offers it.
 
-7. **Is a removed environment variable an error?** Recommended: no. It is
+3. **Is a removed environment variable an error?** Recommended: no. It is
    reported by name as retired and ignored. Refusing to start over
    `FELIX_INTERNAL_ELECTION=false` in an old manifest helps nobody. The
-   retired names leave the registry one release later.
+   retired names leave the registry one release later. The exception is
+   `FELIX_SHARD_ENGINE=hybrid`: a broker asked for an engine it no longer
+   has refuses to start, so nobody believes they run the hybrid.
 
-8. **Is the size budget enforced?** Recommended: reported, with one
+4. **Is the size budget enforced?** Recommended: reported, with one
    ratchet. A small check in `task docs:evidence` holds the non-test line
    count of `felix-replication/src` to the number recorded after PR 9 plus
    10%, and raising the number takes a line in the pull request that does
    it. It is cheap, and it makes growth a choice.
 
-9. **Do the tracked hybrid stalls block the bridge build?** The seed batch
-   is ignored today for known hybrid liveness stalls (#2024, #2032, #2033). Recommended: no. They are liveness stalls, not history
-   violations, and 0.7 ships with them. The bridge build must have no stall
-   the latest 0.7 release does not have, and none in the switch.
-
-10. **When are the `FelixShard` specs deleted, and when must the Raft
-    models exist?** Recommended: two rules. A client property modelled
-    only on `FelixShard` (reads, sessions, idempotent publish: Gaps 1 and
-    2) has its `FelixRaft` model passing before the bridge build is
-    released, because Raft ships then. The `FelixShard` files are deleted
-    after the code (PR 8 after PRs 4 and 6) and after Gap 3. On the bridge
-    branch they stay and keep running.
+5. **When are the `FelixShard` specs deleted?** After the code (PR 8 after
+   PRs 4 and 6) and after Gap 3. The client properties modelled only on
+   `FelixShard` (Gaps 1 and 2) have their `FelixRaft` models passing
+   before PR 3.

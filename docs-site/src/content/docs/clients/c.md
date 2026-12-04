@@ -15,34 +15,34 @@ It is a base for bindings: any language with a C FFI can bind to it, C# included
 ## Install
 
 Every GitHub release attaches an archive per platform, with a `.sha256` beside
-it: `libfelix-v0.7.2-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
-`osx-arm64`, and `libfelix-v0.7.2-<rid>.zip` for `win-x64` and `win-arm64`.
+it: `libfelix-v0.7.3-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
+`osx-arm64`, and `libfelix-v0.7.3-<rid>.zip` for `win-x64` and `win-arm64`.
 Later releases follow the same naming with their own tag. With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
 ```
 
-Or with a plain URL, here for v0.7.2 on Linux x64:
+Or with a plain URL, here for v0.7.3 on Linux x64:
 
 ```bash
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.2/libfelix-v0.7.2-linux-x64.tar.gz
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.2/libfelix-v0.7.2-linux-x64.tar.gz.sha256
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.3/libfelix-v0.7.3-linux-x64.tar.gz
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.3/libfelix-v0.7.3-linux-x64.tar.gz.sha256
 ```
 
 Check the checksum, then unpack (on macOS use `shasum -a 256 -c`; on Windows
 compare `Get-FileHash` with the `.sha256` file and use `Expand-Archive`):
 
 ```bash
-sha256sum -c libfelix-v0.7.2-linux-x64.tar.gz.sha256
-tar xzf libfelix-v0.7.2-linux-x64.tar.gz
-cd libfelix-v0.7.2-linux-x64
+sha256sum -c libfelix-v0.7.3-linux-x64.tar.gz.sha256
+tar xzf libfelix-v0.7.3-linux-x64.tar.gz
+cd libfelix-v0.7.3-linux-x64
 ```
 
 The archive holds:
 
 ```text
-libfelix-v0.7.2-linux-x64/
+libfelix-v0.7.3-linux-x64/
   include/felix.h
   lib/            libfelix.so and libfelix.a (.dylib on macOS; felix.dll,
                   felix.dll.lib and felix.lib on Windows)
@@ -188,7 +188,7 @@ handle may be used from several threads, but never freed while another thread is
 using it, a callback included.
 
 A subscription, sharded group, watch, producer or event keeps the client's runtime alive, so
-the runtime stops when the last of them is freed, not when the client is.
+the runtime stops when the last of them is freed, even if the client went first.
 Callbacks for calls cancelled by a free may run after the free returns, so
 `user_data` must stay valid until they do. Freeing the last handle on a client's
 runtime waits up to a few seconds for them. From inside a callback, or from
@@ -216,19 +216,19 @@ it as `token_fetch` in the `FelixConnectOptions` passed to
 `token_release`. The `token` argument is then optional: pass `NULL` to have the
 first connect call the fetch function. An empty string counts as none.
 
-**When it is called.** When a stream is about to authenticate and the client
+The client calls it when a stream is about to authenticate and the client
 holds no token, the held one is due for replacement, or a broker just refused
 it. An idle client makes no calls, and there is no timer. The client never runs
 two calls at once: streams that open together wait on one and share its token.
 That is also what makes it safe to rotate a refresh token inside the fetch
 function.
 
-**Threading.** The function is called on a library thread and must not block:
+The function runs on a library thread and must not block:
 start the work and return. Complete the reply exactly once, from any thread, now
 or later, with `felix_token_reply_ok(reply, token)` (the string is copied) or
 `felix_token_reply_err(reply, message)`.
 
-**Failure.** The fetch fails when it answers with `felix_token_reply_err`, or
+The fetch fails when it answers with `felix_token_reply_err`, or
 does not answer within 30 seconds. A null, empty or non-UTF-8 token is not an
 answer: `felix_token_reply_ok` returns `FELIX_STATUS_INVALID_ARGUMENT` and the
 reply stays open. A blank (whitespace-only) token is accepted as the answer and
@@ -241,12 +241,11 @@ again. The 30 second timeout fails the operations waiting on the call, but the
 call itself keeps running: the client never starts a second one while it is
 outstanding, the next refresh joins it, and a late answer is used.
 
-**Cancellation.** A fetch cannot be cancelled: nothing tells the function to
-stop. Answer every reply, even late and even after the client is freed. Once the
+You cannot cancel a fetch: nothing tells the function to stop. Answer every reply, even late and even after the client is freed. Once the
 client and every handle made from it are freed, operations no longer wait on the
 fetch, and the token it returns is discarded.
 
-**Async variant.** There is none, because the reply already makes every fetch
+There is no async variant, because the reply already makes every fetch
 asynchronous. An app that has the token at hand answers inside the function.
 
 The first `felix_token_reply_ok` or `felix_token_reply_err` call that is not
@@ -267,9 +266,11 @@ behaviour. `token_release` frees what `token_user_data` points to:
 The example below calls the control plane with libcurl. It needs
 `curl_global_init` to have run in `main` before any thread starts. The refresh
 token works once: every refresh returns a replacement, so the fetch function
-stores it before it answers. A 403 means the refresh token expired or was
-revoked: run the exchange again (fresh OIDC login) and connect a new client; the
-client keeps the last token until it expires.
+stores it before it answers. A 401 or 403 means the chain ended or was
+revoked, so the fetch function exchanges a current IdP token from `oidc_token`
+instead. It does the same when the last answer carried no refresh token, which
+happens when the issuer turned refresh off for its tokens. If that exchange
+fails too, the client keeps the last token until it expires.
 
 ```c
 #include <curl/curl.h>
@@ -281,12 +282,20 @@ client keeps the last token until it expires.
 
 #include "felix.h"
 
-#define REFRESH_URL "https://controlplane:8443/v1/tenants/t1/token/refresh"
+#define CONTROLPLANE "https://controlplane:8443/v1/tenants/t1"
+#define EXCHANGE_BODY \
+    "{\"requested\":[\"stream.publish\"],\"resources\":[\"stream:t1/default/*\"]}"
+
+/* Writes a current IdP token to out, or returns false. */
+typedef bool (*OidcTokenFn)(void *data, char *out, size_t cap);
 
 /* No lock: the library runs one fetch at a time, so the refresh token is
    never read and rotated at once. */
 struct session {
+    /* Empty when the last answer carried none: the next fetch exchanges. */
     char refresh_token[512];
+    OidcTokenFn oidc_token;
+    void *oidc_data;
 };
 
 struct body {
@@ -319,45 +328,84 @@ static bool json_string(const char *json, const char *key, char *out, size_t cap
     return true;
 }
 
-/* Spends the refresh token for an access token and stores the replacement. */
-static bool refresh(struct session *s, char *token, size_t cap, char *error,
-                    size_t error_cap) {
-    char request[sizeof s->refresh_token + 32];
-    snprintf(request, sizeof request, "{\"refresh_token\":\"%s\"}", s->refresh_token);
-
-    struct body body = {.len = 0};
+/* POSTs request to url, with bearer as the Authorization header unless it is
+   NULL, and collects the answer into body. False only when no answer came;
+   the caller checks *status. */
+static bool post_json(const char *url, const char *request, const char *bearer,
+                      struct body *body, long *status, char *error, size_t error_cap) {
+    char authorization[2100];
     CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
-    if (!curl || !headers) {
+    struct curl_slist *all = headers;
+    if (headers && bearer) {
+        snprintf(authorization, sizeof authorization, "Authorization: Bearer %s", bearer);
+        all = curl_slist_append(headers, authorization);
+    }
+    if (!curl || !all) {
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
         snprintf(error, error_cap, "could not start curl");
         return false;
     }
-    curl_easy_setopt(curl, CURLOPT_URL, REFRESH_URL);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    body->len = 0;
+    body->data[0] = '\0';
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, all);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, body);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L); /* under the library's 30 s */
     CURLcode rc = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(headers);
+    *status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, status);
+    curl_slist_free_all(all);
     curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK) {
         snprintf(error, error_cap, "control plane unreachable: %s", curl_easy_strerror(rc));
         return false;
     }
+    return true;
+}
+
+/* Gets an access token: spends the refresh token for one, or exchanges a
+   current IdP token when there is none or the chain has ended. Stores the
+   next refresh token. */
+static bool mint(struct session *s, char *token, size_t cap, char *error,
+                 size_t error_cap) {
+    struct body body;
+    long status = 0;
+    const char *url = CONTROLPLANE "/token/refresh";
+    if (s->refresh_token[0]) {
+        char request[sizeof s->refresh_token + 32];
+        snprintf(request, sizeof request, "{\"refresh_token\":\"%s\"}", s->refresh_token);
+        if (!post_json(url, request, NULL, &body, &status, error, error_cap)) return false;
+        /* 401 or 403: the chain ended or was revoked, so exchange again. */
+        if (status == 401 || status == 403) s->refresh_token[0] = '\0';
+    }
+    if (!s->refresh_token[0]) {
+        char oidc[2048];
+        if (!s->oidc_token(s->oidc_data, oidc, sizeof oidc)) {
+            snprintf(error, error_cap, "no IdP token to exchange");
+            return false;
+        }
+        url = CONTROLPLANE "/token/exchange";
+        if (!post_json(url, EXCHANGE_BODY, oidc, &body, &status, error, error_cap)) {
+            return false;
+        }
+    }
     if (status != 200) {
-        snprintf(error, error_cap, "token refresh answered %ld", status); /* 403: sign in again */
+        snprintf(error, error_cap, "%s answered %ld", url, status);
         return false;
     }
-    char next[sizeof s->refresh_token];
+
+    char next[sizeof s->refresh_token] = "";
+    /* An answer without a refresh token is fine: the issuer turned refresh
+       off. One that has the field but no usable value is not. */
+    bool has_refresh = strstr(body.data, "\"refresh_token\"") != NULL;
     if (!json_string(body.data, "felix_token", token, cap) ||
-        !json_string(body.data, "refresh_token", next, sizeof next)) {
-        snprintf(error, error_cap, "token refresh answered something unexpected");
+        (has_refresh && !json_string(body.data, "refresh_token", next, sizeof next))) {
+        snprintf(error, error_cap, "the control plane answered something unexpected");
         return false;
     }
     memcpy(s->refresh_token, next, sizeof next);
@@ -374,7 +422,7 @@ struct fetch_job {
 static void *answer(void *arg) {
     struct fetch_job *job = arg;
     char token[2048], error[160];
-    bool fetched = refresh(job->session, token, sizeof token, error, sizeof error);
+    bool fetched = mint(job->session, token, sizeof token, error, sizeof error);
     /* A refused token leaves the reply open, so fail it instead. */
     if (!fetched || felix_token_reply_ok(job->reply, token) != FELIX_STATUS_OK) {
         felix_token_reply_err(job->reply, fetched ? "the control plane sent an unusable token" : error);
@@ -405,17 +453,25 @@ static void release_session(void *user_data) {
     free(user_data);
 }
 
-/* Connects with no token in hand, so the first connect calls fetch_token. */
+/* Connects with no token in hand, so the first connect calls fetch_token.
+   refresh_token may be NULL or empty, and then that first fetch exchanges
+   the token oidc_token returns. oidc_data must outlive the client. */
 static FelixStatus connect_with_refresh(const char *addrs, const char *ca_file,
                                         const char *refresh_token,
+                                        OidcTokenFn oidc_token, void *oidc_data,
                                         FelixConnectCallback on_connect,
                                         void *connect_data) {
+    if (!oidc_token) return FELIX_STATUS_INVALID_ARGUMENT;
     struct session *s = calloc(1, sizeof *s);
     if (!s) return FELIX_STATUS_ERROR;
-    int len = snprintf(s->refresh_token, sizeof s->refresh_token, "%s", refresh_token);
-    if (len <= 0 || (size_t)len >= sizeof s->refresh_token) {
-        free(s);
-        return FELIX_STATUS_INVALID_ARGUMENT;
+    s->oidc_token = oidc_token;
+    s->oidc_data = oidc_data;
+    if (refresh_token) {
+        int len = snprintf(s->refresh_token, sizeof s->refresh_token, "%s", refresh_token);
+        if (len < 0 || (size_t)len >= sizeof s->refresh_token) {
+            free(s);
+            return FELIX_STATUS_INVALID_ARGUMENT;
+        }
     }
 
     FelixConnectOptions options = {.size = sizeof options,
@@ -697,8 +753,8 @@ shard and sends each share to its owner, so some shards can succeed while others
 fail. Only it can resend, with `FELIX_DELIVERY_AT_LEAST_ONCE`, and a resent batch
 lands after records sent later; the two single-shard batch calls never resend a
 batch that may have been written. `felix_client_publish_on_shard` fails without
-sending against a broker too old to take a shard number, since it would
-otherwise write to shard 0.
+sending against a broker that did not answer the `EXT_PUBLISH_SHARD` extension, since it
+would otherwise write to the shard the key hashes to.
 
 A batch callback gets a `FelixRecordResult` per record, in the order passed: its
 status, its log offset when the broker reported one, and the failure's message.
@@ -882,8 +938,8 @@ static FelixStatus read_page(const FelixClient *client, uint64_t from, uint64_t 
 }
 ```
 
-The records are valid only while the callback runs. This is not `felix_subscription_next`, which waits
-for the next live event.
+The records are valid only while the callback runs. Unlike `felix_subscription_next`, this call does
+not wait for the next live event.
 
 `felix_subscription_live_offset` is the stream's tail when the subscription was registered: an event
 below it was already in the stream, and one at or past it was written after. A reader that reaches it has
@@ -1519,27 +1575,27 @@ them, and it keeps your seeds whatever the answer, so a stale one cannot leave
 it worse off. List more than one so the first connection survives a seed being
 down.
 
-- **A broker fails.** A call waiting on it fails once the connection has been
+- When a broker fails, a call waiting on it fails once the connection has been
   silent for the idle timeout (6 s by default), with the connection already
   rebuilt from the brokers that remain. It completes with
   `FELIX_STATUS_CONNECTION` (or `FELIX_STATUS_OUTCOME_UNKNOWN` for a write that
   may have landed); the next call goes to a live broker.
   `FELIX_DELIVERY_AT_LEAST_ONCE` resends instead, and may duplicate.
-- **A shard moves.** Publishes go to the broker that now leads it, and a
+- When a shard moves, publishes go to the broker that now leads it, and a
   subscription follows it ([Subscribing](#subscribing)).
-- **A subscription's broker fails.** On a durable stream it resubscribes from
-  the offset after the last one it delivered, and where it cannot the read
+- When a subscription's broker fails, a durable stream resubscribes from
+  the offset after the last one it delivered. Where it cannot, the read
   completes with an error rather than `FELIX_STATUS_CLOSED`.
-- **Knobs.** [Reconnecting](#reconnecting) sets the attempt count, a deadline and the backoff.
+- [Reconnecting](#reconnecting) sets the attempt count, a deadline and the backoff.
 
 ### Reconnecting
 
 Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
 
-- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
-- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
-- **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
-- **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger.
+- Attempts is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
+- Deadline is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
+- Backoff is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so the clients of a cluster do not all retry in step. The default is 200 ms.
+- Max backoff is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
 Set them as `reconnect_attempts` (zero is the default), `reconnect_deadline_ms` (zero is no deadline; a larger value than a year counts as a year), `reconnect_backoff_ms` and `reconnect_max_backoff_ms` (zero is the default for each; a larger value than a year counts as a year) in `FelixConnectOptions`. They follow `token_release` in the struct, so a caller built against an older header gets the defaults. 
 
@@ -1668,7 +1724,7 @@ to ask.
 
 The structured answers (shard owners, topology, an inspection, a page of subscriptions) arrive as one
 NUL-terminated JSON string with the wire's field names, valid only while the callback runs, so parse what you need
-and copy it. The field names are the wire's. A newer library or broker may add fields, so a parser must ignore the
+and copy it. A newer library or broker may add fields, so a parser must ignore the
 ones it does not know, and a field a broker leaves out is absent from the JSON. The scalar answers are plain
 arguments.
 
@@ -1888,11 +1944,9 @@ These rules hold for any managed binding, C# included.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding leaves out on purpose:
+The [Rust client](/clients/rust/) has one thing this binding leaves out on purpose:
 
-- **`publish_json` and `publish_batch_json`.** C has no JSON type to serialize: encode the value with the JSON
-  library you already use and publish the bytes.
-- **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
+- A custom `quinn` transport (`connect_with_policy`, `connect_any_with_transport`). It is Rust-only by
   design: it takes a Rust transport object a C program cannot build. TLS, the server name and client
   certificates are options on `felix_client_connect_with`.
 

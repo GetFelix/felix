@@ -13,7 +13,7 @@ what the conformance suite does about it.
 ## Installing
 
 ```bash
-pip install felix-client==0.7.2
+pip install felix-client==0.7.3
 ```
 
 This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
@@ -81,9 +81,9 @@ The provider is a callable that takes no arguments and returns the token as a
 to have the first connect call the provider (`None` or `""` counts as none), or
 pass a token you already hold to have it used first.
 
-**When it is called.** When a stream is about to authenticate and the client
-holds no token, the held one is due for replacement, or a broker just refused
-it. An idle client makes no calls, and there is no timer. The client never runs
+**When it is called.** The client calls it when a stream is about to
+authenticate and it holds no token, the held one is due for replacement, or a
+broker just refused it. An idle client makes no calls, and there is no timer. The client never runs
 two calls at once: streams that open together wait on one and share its token.
 That is also what makes it safe to rotate a refresh token inside the provider.
 `with_identity` authenticates its streams before it returns, so it calls the
@@ -138,14 +138,18 @@ cannot run and the stream waits for it, up to the 30 seconds.
 
 The example below does the control plane calls with `urllib` and keeps the
 rotating refresh token. The refresh token works once: every refresh returns a
-replacement, so the provider stores it before it returns. A 403 means the
-refresh token expired or was revoked: run the exchange again (fresh OIDC login)
-and connect a new client; the client keeps the last token until it expires.
+replacement, so the provider stores it before it returns. A 401 or 403 means the
+chain ended or was revoked, so the provider exchanges a current IdP token from
+`get_oidc_token` instead. It does the same when the last answer carried no
+refresh token, which happens when the issuer turned refresh off for its tokens
+(see [Getting a token](/clients/overview/#getting-a-token)). If that exchange
+fails too, the client keeps the last token until it expires.
 `urllib` raises `HTTPError` with the status in its message, so that is what the
 provider's failure says.
 
 ```python
 import json
+import urllib.error
 import urllib.request
 
 import felix
@@ -165,18 +169,30 @@ def post_json(path, body, bearer=None):
         return json.load(response)
 
 
-def connect(oidc_token):
-    minted = post_json(
-        "/token/exchange",
-        {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
-        bearer=oidc_token,
-    )
-    refresh_token = minted["refresh_token"]
+def connect(get_oidc_token):
+    def exchange():
+        return post_json(
+            "/token/exchange",
+            {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
+            bearer=get_oidc_token(),
+        )
+
+    minted = exchange()
+    refresh_token = minted.get("refresh_token")
+
+    def refresh():
+        """The next tokens, or None once the chain has ended or was revoked."""
+        try:
+            return post_json("/token/refresh", {"refresh_token": refresh_token})
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                return None
+            raise
 
     def fetch_token():
         nonlocal refresh_token
-        minted = post_json("/token/refresh", {"refresh_token": refresh_token})
-        refresh_token = minted["refresh_token"]
+        minted = (refresh() if refresh_token else None) or exchange()
+        refresh_token = minted.get("refresh_token")
         return minted["felix_token"]
 
     return felix.Client(
@@ -196,8 +212,10 @@ The `aiohttp` session has to outlive everything that can call the provider, so
 the example is an async context manager that closes the session after the
 client block, on every path. Open subscriptions and `with_identity` handles
 inside that block: one that outlives it keeps the provider alive with a closed
-session. `raise_for_status=True` makes a 403 raise with the status in the
-message, and the session timeout stays under the client's 30 seconds.
+session. `raise_for_status=True` makes a failed call raise with the status in
+the message, and the session timeout stays under the client's 30 seconds. Here
+`get_oidc_token` is an `async def` too, since fetching an IdP token is a
+network call.
 
 ```python
 import contextlib
@@ -210,7 +228,7 @@ CONTROLPLANE = "https://controlplane:8443/v1/tenants/t1"
 
 
 @contextlib.asynccontextmanager
-async def connect_async(oidc_token):
+async def connect_async(get_oidc_token):
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(raise_for_status=True, timeout=timeout) as session:
 
@@ -219,17 +237,29 @@ async def connect_async(oidc_token):
             async with session.post(CONTROLPLANE + path, json=body, headers=headers) as response:
                 return await response.json()
 
-        minted = await post_json(
-            "/token/exchange",
-            {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
-            bearer=oidc_token,
-        )
-        refresh_token = minted["refresh_token"]
+        async def exchange():
+            return await post_json(
+                "/token/exchange",
+                {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
+                bearer=await get_oidc_token(),
+            )
+
+        minted = await exchange()
+        refresh_token = minted.get("refresh_token")
+
+        async def refresh():
+            """The next tokens, or None once the chain has ended or was revoked."""
+            try:
+                return await post_json("/token/refresh", {"refresh_token": refresh_token})
+            except aiohttp.ClientResponseError as err:
+                if err.status in (401, 403):
+                    return None
+                raise
 
         async def fetch_token():
             nonlocal refresh_token
-            minted = await post_json("/token/refresh", {"refresh_token": refresh_token})
-            refresh_token = minted["refresh_token"]
+            minted = (await refresh() if refresh_token else None) or await exchange()
+            refresh_token = minted.get("refresh_token")
             return minted["felix_token"]
 
         async with await felix.AsyncClient.connect(
@@ -241,8 +271,8 @@ async def connect_async(oidc_token):
             yield client
 
 
-async def main(oidc_token):
-    async with connect_async(oidc_token) as client:
+async def main(get_oidc_token):
+    async with connect_async(get_oidc_token) as client:
         await client.publish("t1", "default", "events", b"hello")
 ```
 
@@ -444,7 +474,7 @@ Publishes, opening and following subscriptions, commits, `publish_if`, state rea
 - **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
 - **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
 - **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
-- **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger.
+- **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
 Pass them as `reconnect_attempts` (an int), `reconnect_deadline`, `reconnect_backoff` and `reconnect_max_backoff` (seconds, floats) to `Client(...)` or `AsyncClient.connect(...)`. The attempt count must be at least 1; each time must be above 0 and at most one year (every wait is capped at the max backoff, even when the backoff is larger). Anything else, including an int too large for a machine word, raises `ValueError`.
 
@@ -537,9 +567,9 @@ offset = client.publish_on_shard("t1", "default", "orders", 2, [b"a", b"b"])
 
 The batch is one frame and the call returns the first record's offset, or `None`
 as `publish` does. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that advertises
-`FEATURE_EXPLICIT_SHARD`; against one that does not, it raises without sending
-anything. Like `publish`, it is not idempotent: a failure that may have
+`invalid_request` and nothing is written. It needs a broker that answered the
+`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
+not, it raises without sending anything. Like `publish`, it is not idempotent: a failure that may have
 applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
 
 ### Batches
@@ -568,7 +598,7 @@ Each `ShardPublish` has the `shard`, the `records` positions (in the order you p
 
 ### Idempotent producers
 
-At-least-once *without* the duplicate. `client.producer()` asks the broker for a
+This gives you at-least-once *without* the duplicate. `client.producer()` asks the broker for a
 producer id and returns a `Producer`. It numbers its batches per shard, and the
 shard's leader answers a number it already holds from memory instead of
 appending, so a batch that got no answer can be sent again and lands once, across
@@ -787,15 +817,14 @@ while position < end:
 
 ### Offsets are how you notice a drop
 
-Subscriber queues shed under the default policy rather than blocking the
-publisher. On a durable stream a reader that falls behind does not lose
+Under the default policy a full subscriber queue sheds records, so the
+publisher never blocks. On a durable stream a reader that falls behind does not lose
 records: the broker or this client ends the subscription at the first drop,
 and the subscription resubscribes after the last record it delivered,
 catching up from the log. A shard reader of a sharded subscription reports the
 shard lost and recovered while it does.
 
-Against a broker that predates that, or on an in-memory stream, a subscriber
-can still silently miss records. On a durable stream every
+On an in-memory stream a subscriber can still silently miss records. On a durable stream every
 delivered event carries its log offset, and **a jump in them is a drop**. The
 exception is the generation-start record a leader writes when it takes or
 reopens the shard, which takes an offset; the next event reports it in `skipped_before`:
@@ -815,7 +844,7 @@ with client.subscribe("t1", "default", "events") as events:
         handle(event.payload)
 ```
 
-That is worth writing even when you do not resume from offsets. It is the only
+Write this check even when you do not resume from offsets. It is the only
 signal that the queue overflowed.
 
 ### A consumer that survives a restart
@@ -858,8 +887,8 @@ def run(client, checkpoint, handle):
 ```
 
 `handle` runs before the checkpoint is saved, so a crash between the two
-repeats one record rather than losing it. The two `except` clauses do
-different things. The recovery differs, so the error types differ.
+repeats one record instead of losing it. The two `except` clauses recover
+differently, which is why they are separate error types.
 
 ## Errors you can act on
 
@@ -975,9 +1004,8 @@ the claim has lapsed and the record has gone out again, the nack is refused
 with `stale_claim` rather than taking it from the consumer now holding it.
 
 `record.attempts` counts deliveries **including this one**, so `1` is a first
-attempt and anything higher is a redelivery. It is how a consumer tells a retry
-from a first try, which is worth branching on before doing anything expensive or
-side-effecting:
+attempt and anything higher is a redelivery. Use it to tell a retry from a first
+try before you do anything expensive or side-effecting:
 
 ```python
 for record in records:
@@ -997,7 +1025,7 @@ after a rebalance moves the shard, so any broker address works.
 
 ### Dead letters
 
-Past the attempt bound a record is set aside rather than retried forever:
+Once a record passes the attempt bound, the group sets it aside instead of retrying it forever:
 
 ```python
 for offset in client.group_dead_letters("t1", "default", "orders", shard, "billing"):
@@ -1251,19 +1279,19 @@ def mirror(client, roster):
             return                               # the broker ended the watch
 ```
 
-Three things in that example matter:
+The example relies on three things:
 
-- **`retained_count`** tells you the moment your state is complete. Without it
+- `retained_count` tells you the moment your state is complete. Without it
   you are guessing when to start trusting the map.
-- **`value is None` means removed**, and is deliberately distinguishable from
-  an empty value. A watcher mirroring a cache has to tell those apart.
-- **`CacheWatchLagged` is a value, not an exception.** Re-watching from
+- `value is None` means removed, and you can tell it from an empty value. A
+  watcher mirroring a cache has to tell those apart.
+- `CacheWatchLagged` is a value, not an exception. Re-watching from
   `resume_from` is gapless. `CacheWatchShardMoved` is only a notice: the watch
   follows its shard to the new owner and carries on, with no change repeated
   or skipped.
 
 A prefix watch with `watch_cache` reads **one shard**. On a multi-shard cache
-the broker refuses a prefix watch that names no shard, rather than quietly
+the broker refuses a prefix watch that names no shard, instead of quietly
 reading shard 0; the next section covers a cache with several.
 
 ### A prefix across every shard
@@ -1354,7 +1382,7 @@ except felix.EventCountError as err:
     raise
 ```
 
-Both are mistakes in the ops, so the example logs and re-raises rather than
+Both are mistakes in the ops, so the example logs and re-raises instead of
 retrying. Both are subclasses of `CommitError`, itself a `FelixError`. Failures after the
 commit was sent are the ordinary classes above; note that a commit is **not
 idempotent**, so an `OutcomeUnknownError` means it may already be written.
@@ -1505,7 +1533,7 @@ with client.subscribe_sharded("t1", "default", "orders") as stream:
             log.info("shard %d: stream deleted", item.shard)
 ```
 
-Resuming is a **map**, not a number, because offsets are per shard.
+Resuming takes a map of shard to offset, because offsets are per shard.
 `positions()` returns `{shard: last offset handled}`; pass it back as `resume=`
 and each listed shard continues after its offset:
 
@@ -1589,20 +1617,19 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     offsets = list(pool.map(publish, payloads))
 ```
 
-Creating a client per thread is the thing to avoid: each is a QUIC endpoint
-with its own connection pool, and they do not share discovery.
+Do not create a client per thread. Each one is a QUIC endpoint with its own
+connection pool, and they do not share discovery.
 
 ## What is not wrapped
 
-The [Rust client](/clients/rust/) has two things this binding does not wrap:
+The [Rust client](/clients/rust/) has one thing this binding does not wrap:
 
-- **`publish_json` and `publish_batch_json`.** Python serializes JSON itself, so `client.publish(..., json.dumps(value).encode())` is the whole call.
 - **A custom `quinn` transport** (`connect_with_policy`, `connect_any_with_transport`). The binding builds the QUIC configuration from `ca_file`, the client certificate options and `offer_alpn`; a transport of your own is for Rust programs that embed the client.
 
 ## Conformance
 
 Python passes every required scenario in the
 [client conformance catalogue](/clients/overview/#the-conformance-suite),
-and CI is gated on it. The suite runs against a real three-node cluster rather
-than a mock, because what it checks (reconnection, redirect-following, offset
+and CI is gated on it. The suite runs against a real three-node cluster, not
+a mock, because what it checks (reconnection, redirect-following, offset
 accounting) only exists in a cluster.

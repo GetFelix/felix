@@ -4,10 +4,10 @@
 mod ack;
 mod ack_on_enqueue;
 mod admission;
+mod answer_lease;
 mod commit_ack;
 mod control_batch;
 mod control_binary;
-mod control_message;
 mod declared_width;
 mod direct;
 mod durable_default_ack;
@@ -71,7 +71,6 @@ fn make_publish_context(buffer: usize) -> (PublishContext, TestReceiver, TestSen
 /// A context with no cluster and no budgets, feeding `scheduler`.
 pub(super) fn context_with(scheduler: Arc<PublishScheduler>) -> PublishContext {
     PublishContext {
-        shard_status: None,
         ingress: None,
         client_endpoints: None,
         peers: None,
@@ -120,9 +119,8 @@ fn make_auth_ctx(tenant_id: &str, perms: &[&str]) -> AuthContext {
         subject: "test-principal".to_string(),
         actor: None,
         publisher: Some(bytes::Bytes::from_static(b"test-principal")),
-        tenant_id: tenant_id.to_string(),
-        matcher,
-        token: "test-token".to_string(),
+        scope: crate::serving::auth::Scope::new(tenant_id.to_string(), matcher),
+        token: "test-token".into(),
         issued_at: 0,
         expires_at: i64::MAX,
         lease_token: false,
@@ -200,6 +198,13 @@ fn ingress_with_replicas(leader: &str, servable: bool, replicas: Vec<String>) ->
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     };
     let assignments: HashMap<crate::shards::ShardKey, crate::shards::watch::ShardAssignment> =
         [(watch_key(), assignment)].into_iter().collect();

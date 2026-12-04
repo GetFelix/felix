@@ -24,14 +24,13 @@ use anyhow::Context;
 use felix_broker::{Broker, StreamLog};
 use felix_common::fleet::{self, FleetGate};
 use felix_common::random::{HashMap, HashSet};
-use felix_replication::driver::WriteFence;
-use felix_replication::quorum::ShardServing;
+use felix_replication::engine::WriteFence;
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
 use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
-use felix_storage::raft_copy::{CopyRoot, holds_log_without_copy};
+use felix_storage::raft_copy::{CopyRoot, EpochBase, holds_log_without_copy};
 use futures::StreamExt;
 
 use super::routing::{Dispatch, EngineShards, Reason, Taken};
@@ -39,9 +38,15 @@ use super::watch::ShardAssignment;
 use super::{ShardKey, ShardKind};
 use crate::cluster::lease::{Head, LeaseState};
 
+pub(crate) mod alone_cluster;
 pub(crate) mod copy_id;
+mod fleet_wait;
 pub(crate) mod floor;
 mod groups;
+pub(crate) mod reform_survey;
+mod restart;
+pub(crate) use restart::StoppedCopy;
+pub(crate) mod standalone;
 pub(crate) use groups::Groups as RaftGroups;
 
 /// How long a leader that could not move its stream to the committed tail
@@ -69,6 +74,11 @@ pub(crate) const LED: &str = "felix_broker_raft_shards_led";
 /// Raft shards this broker leads whose placement names another leader.
 pub(crate) const LED_OFF_PLACEMENT: &str = "felix_broker_raft_shards_led_off_placement";
 
+/// Raft shards whose copy here a storage error stopped and that have not
+/// rejoined a working group since.
+pub(crate) const STOPPED_ON_STORAGE_ERROR: &str =
+    "felix_broker_raft_shards_stopped_on_storage_error";
+
 /// This broker's Raft members of stream shards.
 pub(crate) struct RaftShards {
     me: Weak<Self>,
@@ -79,13 +89,23 @@ pub(crate) struct RaftShards {
     /// Whether the fleet finalized `raft_written_commit`, read at each
     /// open: a member opened strict stays strict until it opens again.
     fleet: Arc<FleetGate>,
+    /// Holds member opens until the fleet's features are known.
+    fleet_wait: parking_lot::Mutex<fleet_wait::FleetWait>,
+    /// Set by [`Self::stand_after`]: these members open before the control
+    /// plane answers, so they do not wait for the fleet.
+    votes_unchecked: std::sync::atomic::AtomicBool,
+    /// Set by [`Self::hold_for_routes`] and cleared by the first answer the
+    /// routing feed applies from the control plane. Until then no member
+    /// opens.
+    routes_unanswered: std::sync::atomic::AtomicBool,
     leading: Arc<Leading>,
     /// Set when a member's log failed to close: its last sync may not have
     /// run, so the broker must not record a clean stop.
     close_failed: std::sync::atomic::AtomicBool,
-    /// Every Raft shard in the feed and the broker its placement names as
-    /// leader: where a request goes while no member is open here.
-    placed: parking_lot::Mutex<HashMap<ShardKey, String>>,
+    /// Every Raft shard in the feed: the broker its placement names as
+    /// leader and the voters its leader last reported. Where a request goes
+    /// while no member here knows the leader.
+    placed: parking_lot::Mutex<HashMap<ShardKey, Placed>>,
     /// Shards whose other members are being asked whether a group reached
     /// them.
     forming: parking_lot::Mutex<HashSet<ShardKey>>,
@@ -104,6 +124,9 @@ pub(crate) struct RaftShards {
     /// Shards already reported as off their placement, so each is logged
     /// once per time it happens.
     off_placement: parking_lot::Mutex<HashSet<ShardKey>>,
+    /// Shards with a member open here whose placement names only other
+    /// brokers. See [`EngineShards::placed_elsewhere`].
+    unplaced: parking_lot::Mutex<HashSet<ShardKey>>,
     /// The placement generation each held-back short shard was last warned
     /// for, so a placement version warns once.
     short_warned: parking_lot::Mutex<HashMap<ShardKey, u64>>,
@@ -111,6 +134,15 @@ pub(crate) struct RaftShards {
     carried_over: parking_lot::Mutex<HashSet<ShardKey>>,
     /// Limits the warning for a shard whose open waits on the open-file limit.
     held_warn: parking_lot::Mutex<super::lifecycle::WarnThrottle>,
+    /// Members closed after their core stopped on a storage error.
+    restarts: parking_lot::Mutex<restart::Restarts>,
+    /// Why each copy a storage error stopped here stopped, for the gauge and
+    /// `shard_inspect`. A client is told only that it stopped.
+    stopped_copies: parking_lot::Mutex<HashMap<ShardKey, StoppedCopy>>,
+    /// This broker's part of each applied re-form plan, from the latest
+    /// `start` survey, keyed by shard with the incarnation and the epoch it
+    /// starts. The feed pass starts a stopped copy from it.
+    reform_starts: Arc<parking_lot::Mutex<HashMap<ShardKey, reform_survey::PlannedStart>>>,
     /// The data root, once the restore gate has passed it. No member opens
     /// before.
     root: std::sync::OnceLock<Arc<CopyRoot>>,
@@ -142,13 +174,40 @@ pub(crate) struct RaftShards {
     /// close, so a stream's delete never runs between a member's claim of
     /// its directory and its open.
     open: tokio::sync::Mutex<HashMap<ShardKey, Member>>,
-    /// The group epoch of each open member, read from its copy at open. The
-    /// floor report sends it, and only a re-form changes it, which needs the
-    /// member closed.
-    epochs: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+    /// What each open member's `raft-epoch` named at open, `None` for a copy
+    /// without one. Only a re-form changes it, which needs the member closed.
+    /// Read through [`proven_epoch`].
+    epochs: parking_lot::Mutex<HashMap<ShardKey, Option<u64>>>,
+    /// The group epoch the newest view's record is at, per shard.
+    recorded_epochs: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+    /// The group the newest view's record marks formed, per shard.
+    formed_marks: parking_lot::Mutex<HashMap<ShardKey, super::watch::RaftFormed>>,
+    /// The voters the newest feed shows for each shard, so a leader re-sends
+    /// a formed group's floor until the control plane has taken its voters.
+    fed_voters: parking_lot::Mutex<HashMap<ShardKey, super::watch::RaftVoters>>,
     /// The copy id of each member open at the last pass's view, for the
     /// copy id report.
     held_copies: parking_lot::Mutex<Vec<copy_id::Held>>,
+    /// Set by [`standalone::run`]: every group here has this broker as its
+    /// only voter, so a relaxed crash is re-formed locally.
+    alone: std::sync::atomic::AtomicBool,
+    /// Where a cluster's RF 1 shard asks the control plane to start its
+    /// re-formed epoch. Unset on a standalone broker and in a build with
+    /// no control plane link.
+    alone_writer: std::sync::OnceLock<Arc<dyn alone_cluster::AloneWriter>>,
+    /// Held RF 1 shards whose re-form could not be decided when they
+    /// opened, by the incarnation opened. The feed pass opens each again
+    /// once it can be.
+    alone_later: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+}
+
+/// Whether a copy of `copy_epoch` is left behind by a record at `epoch`.
+/// Every re-form stops the copies it reads and starts them in the new
+/// epoch, so a copy that is neither stopped nor mid-start and names an
+/// older epoch was never read: it holds its old membership and would elect
+/// itself in it. A copy ahead of the record is a stale view, never closed.
+fn left_behind(epoch: u64, copy_epoch: u64) -> bool {
+    copy_epoch < epoch
 }
 
 /// A shard directory an earlier build wrote as a member with no copy id.
@@ -162,6 +221,21 @@ pub(crate) struct RaftShards {
 )]
 pub(crate) struct CarriedOver {
     dir: String,
+}
+
+/// A copy of a group epoch the shard's record has left, which no re-form
+/// read. Opened, it would elect itself in its old membership and serve a
+/// log the group moved on from, so it stays closed. Its data is left for
+/// the operator, and a later re-form that reads it starts it as a learner.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{dir} is a copy of group epoch {copy_epoch}, and the shard's record is at epoch {epoch}; \
+     it is not opened"
+)]
+pub(crate) struct LeftBehind {
+    dir: String,
+    copy_epoch: u64,
+    epoch: u64,
 }
 
 /// The fsync mode a member's Raft log opens with. A relaxed broker's own
@@ -199,6 +273,13 @@ struct Formable {
 
 /// How often a `none` broker's written-commit Raft logs flush.
 const NONE_RAFT_FLUSH: Duration = Duration::from_secs(1);
+
+/// This broker's part in an abandoned epoch, from the shard's record.
+struct AbandonedVoter {
+    bases: Vec<EpochBase>,
+    copy: u64,
+    voters: BTreeSet<MemberId>,
+}
 
 /// One open member: the log is this module's to close, because the storage
 /// provider never opened it.
@@ -246,7 +327,10 @@ impl RaftShards {
             #[cfg(test)]
             stall_ends: tokio::sync::watch::Sender::new(false),
         });
-        runtime.report_to(Arc::clone(&leading), Arc::clone(&leading));
+        runtime.report_to(Arc::clone(&leading));
+        if let Some(hub) = broker.cache_watches() {
+            runtime.report_cache_changes(Arc::clone(hub) as Arc<dyn felix_storage::CacheObserver>);
+        }
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             engine: RaftEngine::new(runtime.clone()),
@@ -254,6 +338,9 @@ impl RaftShards {
             runtime,
             local,
             fleet,
+            fleet_wait: parking_lot::Mutex::default(),
+            votes_unchecked: std::sync::atomic::AtomicBool::new(false),
+            routes_unanswered: std::sync::atomic::AtomicBool::new(false),
             leading,
             close_failed: std::sync::atomic::AtomicBool::new(false),
             placed: parking_lot::Mutex::default(),
@@ -263,6 +350,7 @@ impl RaftShards {
             unclaimed: parking_lot::Mutex::default(),
             claims: AtomicU64::new(0),
             off_placement: parking_lot::Mutex::default(),
+            unplaced: parking_lot::Mutex::default(),
             #[cfg(test)]
             stall_reads: tokio::sync::watch::Sender::new(false),
             #[cfg(test)]
@@ -274,6 +362,9 @@ impl RaftShards {
             carried_over: parking_lot::Mutex::default(),
             short_warned: parking_lot::Mutex::default(),
             held_warn: parking_lot::Mutex::default(),
+            restarts: parking_lot::Mutex::default(),
+            stopped_copies: parking_lot::Mutex::default(),
+            reform_starts: Arc::default(),
             root: std::sync::OnceLock::new(),
             targets: parking_lot::Mutex::default(),
             formable: parking_lot::Mutex::default(),
@@ -283,7 +374,13 @@ impl RaftShards {
             told: parking_lot::Mutex::default(),
             open: tokio::sync::Mutex::default(),
             epochs: parking_lot::Mutex::default(),
+            recorded_epochs: parking_lot::Mutex::default(),
+            formed_marks: parking_lot::Mutex::default(),
+            fed_voters: parking_lot::Mutex::default(),
             held_copies: parking_lot::Mutex::default(),
+            alone: std::sync::atomic::AtomicBool::new(false),
+            alone_writer: std::sync::OnceLock::new(),
+            alone_later: parking_lot::Mutex::default(),
         });
         shards
             .broker
@@ -304,26 +401,69 @@ impl RaftShards {
         }
     }
 
+    /// Members that open before `registered` is cancelled vote but do not
+    /// lead until it is ([`replication::raft::GroupRuntime::stand_after`]).
+    pub(crate) fn stand_after(&self, registered: tokio_util::sync::CancellationToken) {
+        self.votes_unchecked.store(true, Ordering::Release);
+        self.runtime.stand_after(registered);
+    }
+
+    /// Open no member until the routing feed has applied an answer from the
+    /// control plane. For a start from the control-plane view, whose seeded
+    /// routes may still name a stream deleted since: a member opened on them
+    /// would rejoin a group whose delete the control plane counted as done.
+    pub(crate) fn hold_for_routes(&self) {
+        self.routes_unanswered.store(true, Ordering::Release);
+    }
+
     /// The Raft engine, when this broker holds a member of `shard`.
     pub(crate) fn engine_for(&self, shard: &ShardKey) -> Option<&RaftEngine> {
-        self.runtime.status(shard).map(|_| &self.engine)
+        self.runtime.holds(shard).then_some(&self.engine)
+    }
+
+    /// This broker's member of `shard`, looked up once for a publish.
+    pub(crate) fn shard_for(&self, shard: &ShardKey) -> Option<felix_replication::raft::RaftShard> {
+        self.engine.shard(shard)
     }
 
     /// The committed log id of every group this broker leads, with the
     /// stream incarnation the group runs and the group epoch of its copy.
-    /// A group whose epoch is not known yet is left out until it is.
+    /// A group whose epoch its copy cannot prove ([`proven_epoch`]) is left
+    /// out until it can.
     pub(crate) fn led_floors(&self) -> Vec<floor::Led> {
         let epochs = self.epochs.lock();
+        let recorded = self.recorded_epochs.lock();
+        let marks = self.formed_marks.lock();
+        let fed_voters = self.fed_voters.lock();
         self.runtime
-            .led_commits()
+            .led_reports()
             .into_iter()
-            .filter_map(|(group, at)| {
-                let epoch = *epochs.get(&*group.shard)?;
+            .filter_map(|(group, at, voters)| {
+                let epoch = proven_epoch(
+                    *epochs.get(&*group.shard)?,
+                    recorded.get(&*group.shard).copied(),
+                )?;
+                let voters: Option<std::collections::BTreeMap<String, u64>> =
+                    voters.map(|voters| {
+                        voters
+                            .into_iter()
+                            .map(|voter| (voter.broker.to_string(), voter.copy))
+                            .collect()
+                    });
+                let formed = floor::settled(
+                    marks.get(&*group.shard),
+                    fed_voters.get(&*group.shard),
+                    group.epoch,
+                    epoch,
+                    voters.as_ref(),
+                );
                 Some(floor::Led {
                     key: (*group.shard).clone(),
                     incarnation: group.epoch,
                     epoch,
                     at,
+                    voters,
+                    formed,
                 })
             })
             .collect()
@@ -336,8 +476,102 @@ impl RaftShards {
     }
 
     /// The consumer groups of this broker's Raft stream shards.
+    /// Which of `fences` hold on this broker: no member of the incarnation
+    /// is open, and the broker either recorded the delete on disk, so it
+    /// never registers or opens the incarnation again, or keeps no logs of
+    /// that kind, so it never opens a member of one. The control plane counts
+    /// these toward a delete's fence (`docs/durable-storage.md`, "Deleting a
+    /// stream").
+    pub(crate) async fn stopped(
+        &self,
+        fences: Vec<crate::cluster::membership::Fence>,
+    ) -> Vec<crate::cluster::membership::Fence> {
+        // Held across the checks: a feed pass opens members under it, and a
+        // member closes under it.
+        let open = self.open.lock().await;
+        self.stopped_under(&open, fences).await
+    }
+
+    /// [`Self::stopped`], with the open members held.
+    async fn stopped_under(
+        &self,
+        open: &HashMap<ShardKey, Member>,
+        fences: Vec<crate::cluster::membership::Fence>,
+    ) -> Vec<crate::cluster::membership::Fence> {
+        use crate::cluster::membership::Fence;
+        let mut stopped = Vec::new();
+        for fence in fences {
+            let (kind, tenant, namespace, name, incarnation) = match &fence {
+                Fence::Stream(f) => (
+                    ShardKind::Stream,
+                    &f.tenant_id,
+                    &f.namespace,
+                    &f.stream,
+                    f.incarnation,
+                ),
+                Fence::Cache(f) => (
+                    ShardKind::Cache,
+                    &f.tenant_id,
+                    &f.namespace,
+                    &f.cache,
+                    f.incarnation,
+                ),
+            };
+            let held = open.iter().any(|(key, member)| {
+                key.kind == kind
+                    && &key.tenant_id == tenant
+                    && &key.namespace == namespace
+                    && &key.stream == name
+                    && member.incarnation <= incarnation
+            });
+            if held {
+                continue;
+            }
+            let recorded = match kind {
+                ShardKind::Cache if self.broker.cache().as_log_cache().is_none() => {
+                    stopped.push(fence);
+                    continue;
+                }
+                ShardKind::Cache => {
+                    self.broker
+                        .cache_deleted_through(tenant, namespace, name)
+                        .await
+                }
+                _ if self.broker.durable_storage().is_none() => {
+                    stopped.push(fence);
+                    continue;
+                }
+                _ => {
+                    self.broker
+                        .stream_deleted_through(tenant, namespace, name)
+                        .await
+                }
+            };
+            match recorded {
+                Ok(Some(through)) if through >= incarnation => stopped.push(fence),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(name = %name, error = %err, "could not read whether this broker recorded a delete");
+                }
+            }
+        }
+        stopped
+    }
+
     pub(crate) fn groups(&self) -> &Arc<groups::Groups> {
         &self.leading.groups
+    }
+
+    /// Why this broker's copy of `shard` stopped, if a storage error stopped
+    /// it and it has not rejoined a working group since. A core that stopped
+    /// after the last feed pass is reported before the pass closes it.
+    pub(crate) fn stopped_copy(&self, shard: &ShardKey) -> Option<StoppedCopy> {
+        if let Some(stopped) = self.stopped_copies.lock().get(shard) {
+            return Some(stopped.clone());
+        }
+        let error = self.runtime.storage_failure(shard)?;
+        let term = self.runtime.status(shard).map_or(0, |status| status.term);
+        Some(StoppedCopy { term, error })
     }
 
     /// The term this broker leads `shard` in with its stream brought up to
@@ -353,6 +587,157 @@ impl RaftShards {
     /// The group's epoch is the stream's incarnation, so a member of an
     /// earlier incarnation refuses this one's messages. Its pre-vote answer
     /// would otherwise say blank for a directory the new group never touched.
+    /// Start this broker's stopped copy in `dir` in the epoch the shard's
+    /// `placed` record names, with this broker's part of the plan from the
+    /// epoch's seed, or from the `start` survey when the seed has none.
+    /// The bases and voters come from the record, never the survey, so a
+    /// survey cannot start a copy into an epoch the store did not record.
+    /// A copy that is not stopped in the epoch before, or has no start
+    /// yet, is left alone: its open then refuses it as stopped and the
+    /// next pass tries again. Run again after a crash, the start resumes.
+    async fn start_reformed(
+        &self,
+        key: &ShardKey,
+        assignment: &ShardAssignment,
+        root: &CopyRoot,
+        dir: &std::path::Path,
+        config: &LogConfig,
+    ) -> anyhow::Result<()> {
+        let Some(bases) = assignment.epoch_bases() else {
+            return Ok(());
+        };
+        let epoch = bases.len() as u64;
+        let incarnation = assignment.incarnation;
+        if self
+            .start_abandoned(key, assignment, root, dir, config)
+            .await?
+        {
+            return Ok(());
+        }
+        // The record's start first: the survey's lives only on the metadata
+        // leader, so a leader change before this broker polled loses it.
+        let recorded = assignment
+            .raft_seed
+            .as_ref()
+            .filter(|seed| seed.incarnation == incarnation && seed.epoch == epoch)
+            .and_then(|seed| seed.starts.get(self.local.as_str()).cloned());
+        let Some(wire) = recorded.or_else(|| {
+            self.reform_starts
+                .lock()
+                .get(key)
+                .filter(|planned| planned.incarnation == incarnation && planned.epoch == epoch)
+                .map(|planned| planned.start.clone())
+        }) else {
+            return Ok(());
+        };
+        let due = {
+            let dir = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || felix_storage::raft_copy::start_due(&dir, epoch))
+                .await??
+        };
+        if !due {
+            return Ok(());
+        }
+        let voters = assignment
+            .raft_seed
+            .as_ref()
+            .filter(|seed| seed.incarnation == incarnation && seed.epoch == epoch)
+            .map(|seed| {
+                seed.members
+                    .iter()
+                    .map(|(broker, copy)| MemberId::new(broker.as_str(), *copy))
+                    .collect::<BTreeSet<_>>()
+            });
+        let Some(voters) = voters else {
+            // A voter's snapshot names the epoch's voters; without them a
+            // start would fold one that names nobody.
+            return Ok(());
+        };
+        let fold = felix_replication::raft::GapSnapshot::new(key.kind, voters);
+        root.start_stopped(
+            &felix_replication::raft::mark_name(key),
+            dir,
+            incarnation,
+            bases,
+            &wire,
+            &fold,
+            &MemberId::new(self.local.as_str(), wire.voter.unwrap_or_default()).to_string(),
+            config,
+        )
+        .await?;
+        tracing::info!(shard = ?key, epoch, voter = wire.voter.is_some(), "started a stopped Raft copy in its re-formed epoch");
+        Ok(())
+    }
+
+    /// This broker's copy id in the seed of the abandoned epoch `assignment`
+    /// is at: its last base is empty and the seed, which the copy's own
+    /// first report made, names this broker. `None` for any other epoch.
+    fn abandoned_voter(&self, assignment: &ShardAssignment) -> Option<AbandonedVoter> {
+        let bases = assignment.epoch_bases()?;
+        if bases.last()?.base_last.is_some() {
+            return None;
+        }
+        let epoch = bases.len() as u64;
+        let seed = assignment
+            .raft_seed
+            .as_ref()
+            .filter(|seed| seed.incarnation == assignment.incarnation && seed.epoch == epoch)?;
+        let copy = *seed.members.get(self.local.as_str())?;
+        let voters = seed
+            .members
+            .iter()
+            .map(|(broker, copy)| MemberId::new(broker.as_str(), *copy))
+            .collect();
+        Some(AbandonedVoter {
+            bases,
+            copy,
+            voters,
+        })
+    }
+
+    /// Start this broker's blank copy in `dir` as the one voter of the
+    /// abandoned epoch `assignment` records, at the epoch's first index.
+    /// Returns whether it did. The bases and the voter come from the record
+    /// alone, so a crash anywhere resumes from it on the next open.
+    async fn start_abandoned(
+        &self,
+        key: &ShardKey,
+        assignment: &ShardAssignment,
+        root: &CopyRoot,
+        dir: &std::path::Path,
+        config: &LogConfig,
+    ) -> anyhow::Result<bool> {
+        let Some(AbandonedVoter {
+            bases,
+            copy,
+            voters,
+        }) = self.abandoned_voter(assignment)
+        else {
+            return Ok(false);
+        };
+        let first_index = bases.last().map_or(0, |base| base.first_index);
+        let member = MemberId::new(self.local.as_str(), copy);
+        // The seed's voters, as a re-form's start takes them: never a set
+        // of this broker's own making.
+        let fold = felix_replication::raft::GapSnapshot::new(key.kind, voters);
+        let started = root
+            .start_abandoned(
+                &felix_replication::raft::mark_name(key),
+                dir,
+                assignment.incarnation,
+                bases,
+                copy,
+                &fold,
+                &member.to_string(),
+                config,
+            )
+            .await?;
+        if started {
+            tracing::warn!(shard = ?key, first_index, "started an abandoned Raft shard empty at its epoch's first index");
+        }
+        Ok(started)
+    }
+
     async fn open_member(
         &self,
         key: &ShardKey,
@@ -363,6 +748,7 @@ impl RaftShards {
         let broker = Arc::clone(&self.broker);
         let (shard, incarnation) = (key.clone(), assignment.incarnation);
         let written_commit = self.fleet.supports(fleet::RAFT_WRITTEN_COMMIT);
+        let epoch_bases = assignment.epoch_bases();
         // Sums the hybrid kept for this shard would be lost under an empty
         // group, so a shard with any is refused like a log with segments.
         if key.kind == ShardKind::Cache
@@ -414,6 +800,20 @@ impl RaftShards {
                 }
                 .into());
             }
+            // Before the member opens, so nothing appends while the check
+            // runs. A copy placed fresh past epoch 0 has no `raft-epoch`
+            // and would never count in the group (#2882).
+            if let Some(bases) = &epoch_bases {
+                let fresh = felix_storage::raft_copy::write_fresh_epoch(
+                    &dir,
+                    incarnation,
+                    bases,
+                    storage.config().index_spacing_bytes,
+                )?;
+                if let felix_storage::raft_copy::FreshEpoch::Refused(why) = fresh {
+                    tracing::warn!(shard = ?shard, epoch = bases.len(), why, "a Raft copy without raft-epoch in a group past epoch 0 does not take the epoch; it never votes");
+                }
+            }
             let config = LogConfig {
                 raft_log: true,
                 fsync_mode: raft_fsync_mode(storage.config().fsync_mode, written_commit, &dir),
@@ -436,11 +836,69 @@ impl RaftShards {
         self.claims.fetch_add(1, Ordering::AcqRel);
         let (dir, config) = claim.context("claim task")??;
         let retention_interval = config.retention_check_interval;
+        let mut sent = None;
+        let mut later = None;
+        if self.alone.load(Ordering::Acquire) {
+            self.reform_alone(key, incarnation, root, &dir, &config)
+                .await
+                .context("re-form the group of one after a relaxed crash")?;
+        } else {
+            match self
+                .reform_alone_in_cluster(key, assignment, root, &dir, &config)
+                .await
+                .context("re-form the group of one through the control plane")?
+            {
+                alone_cluster::AloneReform::Recorded(answer) => sent = Some(*answer),
+                alone_cluster::AloneReform::Done => {}
+                alone_cluster::AloneReform::Later(why) => later = Some(why),
+            }
+        }
+        let only_here = assignment.replicas.iter().all(|b| *b == self.local);
+        let assignment = sent.as_ref().unwrap_or(assignment);
+        self.start_reformed(key, assignment, root, &dir, &config)
+            .await
+            .context("start the re-formed copy")?;
+        // A stopped or half-started copy is refused by the open itself.
+        let epoch = assignment.group_epoch();
+        let behind = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || -> std::io::Result<Option<u64>> {
+                if felix_storage::raft_copy::stopped(&dir)?.is_some()
+                    || felix_storage::raft_copy::start_due(&dir, epoch)?
+                {
+                    return Ok(None);
+                }
+                let copy_epoch = felix_storage::raft_copy::group_epoch(&dir)?.unwrap_or(0);
+                Ok(left_behind(epoch, copy_epoch).then_some(copy_epoch))
+            })
+            .await
+            .context("epoch check task")??
+        };
+        if let Some(copy_epoch) = behind {
+            return Err(LeftBehind {
+                dir: dir.display().to_string(),
+                copy_epoch,
+                epoch,
+            }
+            .into());
+        }
+        admit(&self.runtime, key, assignment);
         let opened = self
             .runtime
             .open_copy(GroupId::new(key.clone(), incarnation), &dir, config, root)
             .await
             .context("open the Raft member")?;
+        // A kept copy holds records this one lacks, so the shard serves
+        // nothing until it is re-formed.
+        match later {
+            Some(why) if only_here && !opened.kept.held.is_empty() => {
+                tracing::info!(shard = ?key, why, "a held one-replica shard is not re-formed yet; it opens again once it can be");
+                self.alone_later.lock().insert(key.clone(), incarnation);
+            }
+            _ => {
+                self.alone_later.lock().remove(key);
+            }
+        }
         let epoch = {
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || felix_storage::raft_copy::group_epoch(&dir)).await
@@ -449,9 +907,9 @@ impl RaftShards {
             Ok(Ok(epoch)) => {
                 self.epochs.lock().insert(key.clone(), epoch);
             }
-            // The member still serves; only its floor report waits.
+            // The member still serves; its floor and copy id reports wait.
             Ok(Err(err)) => {
-                tracing::warn!(shard = ?key, error = %err, "could not read a Raft member's group epoch; its floor is not reported")
+                tracing::warn!(shard = ?key, error = %err, "could not read a Raft member's group epoch; its floor and copy id are not reported until it reopens")
             }
             Err(err) => tracing::warn!(shard = ?key, error = %err, "group epoch read task"),
         }
@@ -554,11 +1012,9 @@ impl RaftShards {
     async fn durable_rf(&self, key: &ShardKey) -> Option<Durable> {
         let (tenant, namespace, name) = (&key.tenant_id, &key.namespace, &key.stream);
         if key.kind == ShardKind::Cache {
-            // A broker whose cache store has no logs leaves every cache to
-            // the hybrid, registered or not.
-            if self.broker.cache().as_log_cache().is_none() {
-                return Some(Durable::No);
-            }
+            // A broker with no durable storage is a cluster member placement
+            // gives no cache shard; it only routes to the cache's group. One
+            // with storage always has cache logs (`refuse_logless_cache`).
             let metadata = self.broker.cache_metadata(tenant, namespace, name).await?;
             return Some(Durable::Yes(metadata.replication_factor));
         }
@@ -667,8 +1123,9 @@ impl RaftShards {
     /// newer set may be asking the same blank members. So it initializes
     /// only if the last pass still fed this set, with this broker lowest,
     /// and this stored target, and puts the form off otherwise.
-    /// That is this broker's own view, so one with a stale control-plane
-    /// feed can still form the old set (#2794).
+    /// That is this broker's own view, which may be stale. The control
+    /// plane keeps it safe: it holds a set with a stored target until the
+    /// group has formed, so no second set gets a target (#2794).
     fn form(
         &self,
         key: ShardKey,
@@ -788,7 +1245,19 @@ impl RaftShards {
     /// until it has stopped.
     async fn close_member(&self, key: &ShardKey, member: Member) {
         self.runtime.close(key).await;
+        self.unplaced.lock().remove(key);
+        // The hub keys watches by shard, not incarnation: a watch left here
+        // would go quiet, or, once the cache is made again, drop the new
+        // group's low indexes as duplicates. Ended after the member stopped,
+        // so no change is applied behind it.
+        if key.kind == ShardKind::Cache
+            && let Some(hub) = self.broker.cache_watches()
+        {
+            hub.end_shard(&key.tenant_id, &key.namespace, &key.stream, key.shard, None);
+        }
         self.epochs.lock().remove(key);
+        self.recorded_epochs.lock().remove(key);
+        self.formed_marks.lock().remove(key);
         self.leading.forget(key);
         if let Some(follow) = member.follow {
             follow.abort();
@@ -803,28 +1272,88 @@ impl RaftShards {
         }
     }
 
-    /// The route for a Raft shard with no member open here. Its placement's
-    /// leader holds a member, and answers with the group's leader when that
-    /// is another broker. `None` for a shard the feed has not placed on Raft.
+    /// [`Self::close_member`], and for a stream shard its stream too, which
+    /// ends its readers; a later open starts from the log again.
+    async fn close_with_stream(&self, key: &ShardKey, member: Member) {
+        self.close_member(key, member).await;
+        if key.kind == ShardKind::Cache {
+            return;
+        }
+        if let Err(err) = self
+            .broker
+            .close_stream_shard(&key.tenant_id, &key.namespace, &key.stream, key.shard, None)
+            .await
+        {
+            tracing::warn!(shard = ?key, error = %err, "could not close a Raft shard's stream");
+        }
+    }
+
+    /// What the member of `key` here knows of its group's leader. Both
+    /// [`EngineShards::dispatch`] and [`EngineShards::elected_leader`] read
+    /// it, so a forwarded request and a Kafka client are sent to the same
+    /// broker.
+    fn followed(&self, key: &ShardKey) -> Followed {
+        if !self.runtime.holds(key) {
+            return Followed::ByPlacement;
+        }
+        // Led is not enough: the term is served once `Leading` opened it.
+        if let Some(term) = self.leading(key) {
+            return Followed::Leads(term);
+        }
+        if self.placed_elsewhere(key) {
+            return Followed::ByPlacement;
+        }
+        // Read without cloning the member's metrics: a forwarded publish
+        // asks this every time.
+        let Some((leader_hint, term)) = self.runtime.leader_hint(key) else {
+            return Followed::ByPlacement;
+        };
+        // The hint, not the heard leader: a restarted follower forwards at
+        // once, and a forward to a leader that is gone fails and is retried.
+        let heard = leader_hint.is_some();
+        let leader = leader_hint
+            .filter(|leader| *leader.broker != *self.local)
+            .map(|leader| leader.broker.to_string());
+        match leader {
+            // A copy the group has not made a voter yet learns the leader
+            // only from its first append: a reported voter knows it. A member
+            // that heard itself elected is not that copy: forwarding would
+            // bounce back until its term opens.
+            None if !heard
+                && self.placed.lock().get(key).is_some_and(|placed| {
+                    !placed.voters.is_empty() && !placed.voters.contains(&*self.local)
+                }) =>
+            {
+                Followed::ByPlacement
+            }
+            // Electing, or elected here and still moving to the tail.
+            None => Followed::Electing,
+            Some(broker) => Followed::Leader { broker, term },
+        }
+    }
+
+    /// The route for a Raft shard with no member open here, or with one
+    /// that knows no leader and is not a reported voter (a learner joining).
+    /// `None` for a shard the feed has not placed on Raft.
     fn dispatch_without_member(
         &self,
         key: &ShardKey,
         nodes: &dyn Fn(&str) -> Option<SocketAddr>,
     ) -> Option<Dispatch> {
-        let leader = self.placed.lock().get(key).cloned()?;
-        // Placed here: the member is still opening, or its open failed and
-        // the next feed pass tries again.
-        if leader.is_empty() || leader == self.local {
+        let placed = self.placed.lock().get(key).cloned()?;
+        // Placed here and a voter: the member is still opening, or its open
+        // failed and the next feed pass tries again.
+        let Some(to) = placed.route(&self.local) else {
             return Some(Dispatch::Unavailable(Reason::NotReady));
-        }
-        Some(match nodes(&leader) {
+        };
+        Some(match nodes(to) {
             Some(advertise_addr) => Dispatch::Forward {
-                node_id: leader,
+                node_id: to.to_string(),
                 advertise_addr,
                 generation: 0,
                 incarnation: 0,
             },
-            None => Dispatch::Unavailable(Reason::OwnerUnavailable(leader)),
+            None => Dispatch::Unavailable(Reason::OwnerUnavailable(to.to_string())),
         })
     }
 
@@ -952,6 +1481,112 @@ enum Durable {
     Yes(Option<u32>),
 }
 
+/// How long after the feed's last answer started its admissions stand: two
+/// held polls, so a healthy feed never lets them lapse.
+const ADMITTED_FOR: Duration = Duration::from_secs(
+    2 * (super::watch::LONG_POLL_WAIT.as_secs() + super::watch::LONG_POLL_SLACK.as_secs()),
+);
+
+/// Tells the runtime who the shard's member hears from beyond its
+/// membership ([`GroupRuntime::admit`]).
+fn admit(runtime: &GroupRuntime, key: &ShardKey, assignment: &ShardAssignment) {
+    let (blank, current) = admitted(assignment);
+    runtime.admit(
+        &GroupId::new(key.clone(), assignment.incarnation),
+        blank,
+        current,
+    );
+}
+
+/// The (in the group now, placed now) brokers for [`admit`]. A copy with no
+/// membership also hears from the voters the group's leader reported at
+/// this epoch: a leader the placement has moved off still leads while it
+/// moves a new member in. A broker removed from the placement and the
+/// group is in neither set.
+fn admitted(assignment: &ShardAssignment) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut current: BTreeSet<String> = brokers_of(assignment)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Some(target) = &assignment.target {
+        current.extend(target.members.keys().cloned());
+    }
+    // As the control plane's own placed nodes: a move's successor and a
+    // pending set are placed before either is sent anything.
+    current.extend(assignment.successor.iter().cloned());
+    if let Some(pending) = &assignment.pending_set {
+        current.extend(pending.replicas.iter().cloned());
+    }
+    let mut blank = current.clone();
+    if let Some(voters) = &assignment.raft_voters
+        && voters.incarnation == assignment.incarnation
+        && voters.epoch == assignment.group_epoch()
+    {
+        blank.extend(voters.members.keys().cloned());
+    }
+    (blank, current)
+}
+
+/// What a member here knows of its group's leader; see `RaftShards::followed`.
+enum Followed {
+    /// This broker leads and serves the term.
+    Leads(u64),
+    /// Another broker leads, as far as the member here was told.
+    Leader { broker: String, term: u64 },
+    /// No leader yet, or elected here and not serving its term yet.
+    Electing,
+    /// No member here can say: route by placement.
+    ByPlacement,
+}
+
+/// Where requests for a Raft shard go while no member here knows its
+/// leader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Placed {
+    /// The broker placement names leader.
+    pub(crate) leader: String,
+    /// The brokers holding the voters the group's leader last reported for
+    /// the shard's incarnation and epoch. Empty before any report.
+    pub(crate) voters: BTreeSet<String>,
+}
+
+impl Placed {
+    fn of(assignment: &ShardAssignment) -> Self {
+        let voters = assignment
+            .raft_voters
+            .as_ref()
+            .filter(|voters| {
+                voters.incarnation == assignment.incarnation
+                    && voters.epoch == assignment.group_epoch()
+            })
+            .map(|voters| voters.members.keys().cloned().collect())
+            .unwrap_or_default();
+        Self {
+            leader: assignment.leader.clone(),
+            voters,
+        }
+    }
+
+    /// The broker to forward to from `local`, or `None` to answer not ready.
+    ///
+    /// Placement's leader while it holds a voter. During a move outside the
+    /// set placement names the destination before the group has added it,
+    /// and the destination answers not ready until it hears the leader
+    /// (#3011), so the request goes to a reported voter, which knows the
+    /// leader. A voter placed here whose member is not open yet answers not
+    /// ready, as it is the one that will serve.
+    pub(crate) fn route(&self, local: &str) -> Option<&str> {
+        let leader = Some(self.leader.as_str()).filter(|leader| !leader.is_empty());
+        let others = || self.voters.iter().map(String::as_str).find(|v| *v != local);
+        match leader {
+            _ if self.voters.is_empty() => leader.filter(|leader| *leader != local),
+            Some(leader) if leader != local && self.voters.contains(leader) => Some(leader),
+            _ if self.voters.contains(local) && leader.is_none_or(|leader| leader == local) => None,
+            _ => others().or(leader.filter(|leader| *leader != local)),
+        }
+    }
+}
+
 /// The brokers placement names for a shard, lowest id first.
 fn brokers_of(assignment: &ShardAssignment) -> BTreeSet<&str> {
     std::iter::once(&assignment.leader)
@@ -990,14 +1625,23 @@ impl EngineShards for RaftShards {
                     .is_some_and(|status| status.leader.is_none());
                 if leaderless && key.kind == ShardKind::Stream {
                     self.broker
-                        .end_subscriptions(
+                        .end_deposed_subscriptions(
                             &key.tenant_id,
                             &key.namespace,
                             &key.stream,
                             key.shard,
-                            None,
                         )
                         .await;
+                }
+                // A cache watch here would go quiet, which reads as a quiet
+                // key. It ends as moved, or as lagged for a client that does
+                // not follow moves, so the watch carries on from where it
+                // stopped once some member follows a leader.
+                if leaderless
+                    && key.kind == ShardKind::Cache
+                    && let Some(hub) = self.broker.cache_watches()
+                {
+                    self.engine.end_cache_watches(key, hub.as_ref());
                 }
             }
             let streams: Vec<ShardKey> = assignments
@@ -1012,8 +1656,7 @@ impl EngineShards for RaftShards {
             let mut placed = HashMap::default();
             for key in streams {
                 let wanted = match self.durable_rf(&key).await {
-                    // A stream or cache in memory has no log for a group to
-                    // run on.
+                    // A stream in memory has no log for a group to run on.
                     Some(Durable::No) => continue,
                     Some(Durable::Yes(wanted)) => wanted,
                     // Not registered here yet, so not known to be durable.
@@ -1029,9 +1672,11 @@ impl EngineShards for RaftShards {
                     continue;
                 };
                 taken.push((key.clone(), assignment.routing));
-                placed.insert(key.clone(), assignment.leader.clone());
+                placed.insert(key.clone(), Placed::of(&assignment));
+                // Over the count is an RF 1 shard mid-move: its group already
+                // formed, and the destination must report its copy to join.
                 let full = wanted
-                    .is_some_and(|wanted| brokers_of(&assignment).len() == wanted.max(1) as usize);
+                    .is_some_and(|wanted| brokers_of(&assignment).len() >= wanted.max(1) as usize);
                 if let Some(wanted) = wanted {
                     wanted_rf.insert(key.clone(), wanted);
                 }
@@ -1074,27 +1719,173 @@ impl EngineShards for RaftShards {
                 let Some(member) = open.remove(&key) else {
                     continue;
                 };
-                self.close_member(&key, member).await;
-                if key.kind == ShardKind::Cache {
+                self.close_with_stream(&key, member).await;
+            }
+            // openraft never restarts a core that stopped on a storage
+            // error, and the member answers nothing until it is opened
+            // again. It is closed here and opened below, from disk as after
+            // a crash, once the disk takes writes.
+            let failed: Vec<(ShardKey, String)> = open
+                .keys()
+                .filter_map(|key| Some((key.clone(), self.runtime.storage_failure(key)?)))
+                .collect();
+            for (key, why) in failed {
+                let Some(member) = open.remove(&key) else {
                     continue;
-                }
-                // Ends the readers; a later open starts from the log again.
-                if let Err(err) = self
-                    .broker
-                    .close_stream_shard(
-                        &key.tenant_id,
-                        &key.namespace,
-                        &key.stream,
-                        key.shard,
-                        None,
+                };
+                tracing::warn!(shard = ?key, error = %why, "a Raft member stopped on a storage error; it opens again from disk once the disk takes writes");
+                self.restarts.lock().stopped(&key);
+                // Read before the close, which forgets the member's status.
+                let term = self.runtime.status(&key).map_or(0, |status| status.term);
+                self.stopped_copies
+                    .lock()
+                    .insert(key.clone(), StoppedCopy { term, error: why });
+                self.close_with_stream(&key, member).await;
+            }
+            // A blank copy of an abandoned epoch opens before its report
+            // seeds the epoch, and a start needs it closed. It is opened
+            // again below, through the start.
+            let candidates: Vec<_> = open
+                .iter()
+                .filter_map(|(key, member)| {
+                    let (assignment, _) = fed.get(key)?;
+                    let blank = self
+                        .runtime
+                        .status(key)
+                        .is_some_and(|status| status.term == 0 && status.last_index.is_none());
+                    let voter = self.abandoned_voter(assignment).filter(|voter| {
+                        blank
+                            && voter.copy == member.copy
+                            && member.incarnation == assignment.incarnation
+                    })?;
+                    Some((
+                        key.clone(),
+                        voter,
+                        member.log.dir().to_path_buf(),
+                        member.incarnation,
+                        member.log.config().index_spacing_bytes,
+                    ))
+                })
+                .collect();
+            let mut abandoned = Vec::new();
+            for (key, voter, dir, incarnation, spacing) in candidates {
+                let due = tokio::task::spawn_blocking(move || {
+                    felix_storage::raft_copy::abandon_start_due(
+                        &dir,
+                        incarnation,
+                        &voter.bases,
+                        voter.copy,
+                        spacing,
                     )
-                    .await
-                {
-                    tracing::warn!(shard = ?key, error = %err, "could not close a Raft shard's stream");
+                })
+                .await;
+                match due {
+                    Ok(Ok(true)) => abandoned.push(key),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(shard = ?key, error = %err, "could not check an abandoned Raft copy's start")
+                    }
+                    Err(err) => tracing::warn!(shard = ?key, error = %err, "abandon check task"),
                 }
             }
+            for key in abandoned {
+                if let Some(member) = open.remove(&key) {
+                    self.close_with_stream(&key, member).await;
+                }
+            }
+            // A member open in an epoch the record has left, as on a broker
+            // cut off while the group re-formed without it, keeps its old
+            // membership and would go on leading it. The open below refuses
+            // it.
+            let left: Vec<ShardKey> = {
+                open.iter()
+                    .filter(|(key, member)| {
+                        fed.get(*key).is_some_and(|(assignment, _)| {
+                            // The same test as the open, so a member the open
+                            // would refuse is not kept.
+                            member.incarnation == assignment.incarnation
+                                // The epoch the open group holds, not the cached
+                                // read, which can be missing.
+                                && self.runtime.reform_epoch(key).is_some_and(|epoch| {
+                                    left_behind(assignment.group_epoch(), epoch)
+                                })
+                        })
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            };
+            for key in left {
+                if let Some(member) = open.remove(&key) {
+                    tracing::warn!(shard = ?key, "closing a Raft member of a group epoch the shard's record has left");
+                    self.close_with_stream(&key, member).await;
+                }
+            }
+            // A held group of one whose re-form could not be decided at its
+            // open is closed once it can be, and the open below re-forms it.
+            // It never formed, so it served nothing.
+            let reform: Vec<ShardKey> = {
+                let mut later = self.alone_later.lock();
+                later.retain(|key, incarnation| {
+                    open.get(key)
+                        .is_some_and(|member| member.incarnation == *incarnation)
+                });
+                later
+                    .keys()
+                    .filter(|key| {
+                        fed.get(*key)
+                            .is_some_and(|(assignment, _)| self.alone_blocked(assignment).is_none())
+                            && self.runtime.status(key).is_some_and(|status| {
+                                status.term == 0 && status.last_index.is_none()
+                            })
+                            // A learner's staged base shows as no entries
+                            // too; the loop below reopens it.
+                            && !self.runtime.base_staged(key)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            for key in reform {
+                self.alone_later.lock().remove(&key);
+                let Some(member) = open.remove(&key) else {
+                    continue;
+                };
+                tracing::info!(shard = ?key, "re-forming a held one-replica shard: what kept it from re-forming at its open has cleared");
+                self.close_with_stream(&key, member).await;
+            }
+            // A learner adopts a staged re-formed base, or drops a held one
+            // it cannot use, only as it opens, so it is closed here and
+            // opened below.
+            let staged: Vec<ShardKey> = open
+                .keys()
+                .filter(|key| self.runtime.base_staged(key))
+                .cloned()
+                .collect();
+            for key in staged {
+                // A learner is no held group of one, so the retry above must
+                // not close what this reopens.
+                self.alone_later.lock().remove(&key);
+                let Some(member) = open.remove(&key) else {
+                    continue;
+                };
+                tracing::info!(shard = ?key, "a Raft learner's re-formed base changed; it opens again to adopt or drop it");
+                self.close_with_stream(&key, member).await;
+            }
+            self.restarts.lock().retain(|key| fed.contains_key(key));
+            self.runtime.retain_admitted(|key| fed.contains_key(key));
+            *self.unplaced.lock() = fed
+                .iter()
+                .filter(|(key, (assignment, _))| {
+                    open.contains_key(*key) && !brokers_of(assignment).contains(self.local.as_str())
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
             let mut off_placement = 0_u32;
             let mut short: Vec<ShortShard> = Vec::new();
+            // One probe per pass: every shard shares the root, and each heal
+            // costs a write, an fsync and a directory sync.
+            let mut healed: Option<Result<(), String>> = None;
+            // Asked once per pass, and only if a member would open.
+            let mut fleet_known: Option<bool> = None;
             for (key, (assignment, full)) in &fed {
                 let brokers = brokers_of(assignment);
                 let held = || ShortShard {
@@ -1116,9 +1907,49 @@ impl EngineShards for RaftShards {
                         }
                         continue;
                     };
+                    if self.routes_unanswered.load(Ordering::Acquire) {
+                        if keep {
+                            short.push(held());
+                        }
+                        continue;
+                    }
+                    // Held for the fleet like the restore gate holds
+                    // them: the pass after it is known opens the members.
+                    if !*fleet_known.get_or_insert_with(|| self.fleet_known()) {
+                        if keep {
+                            short.push(held());
+                        }
+                        continue;
+                    }
                     if !brokers.contains(self.local.as_str())
                         && !self.claimed(key, assignment.incarnation, &mut reads).await
                     {
+                        if keep {
+                            short.push(held());
+                        }
+                        continue;
+                    }
+                    if !self.restarts.lock().due(key) {
+                        if keep {
+                            short.push(held());
+                        }
+                        continue;
+                    }
+                    // A failed mark log stops every member on the root, and
+                    // a fresh one cannot open on it either.
+                    if (self.restarts.lock().restarting(key) || root.mark_log().failure().is_some())
+                        && let Err(err) = match &healed {
+                            Some(done) => done.clone(),
+                            None => {
+                                let done = root.heal().await.map_err(|err| err.to_string());
+                                healed = Some(done.clone());
+                                done
+                            }
+                        }
+                    {
+                        if self.held_warn.lock().due(key) {
+                            tracing::warn!(shard = ?key, error = %err, "a Raft member waits for its disk to take writes again before it opens");
+                        }
                         if keep {
                             short.push(held());
                         }
@@ -1128,10 +1959,11 @@ impl EngineShards for RaftShards {
                         Ok(member) => {
                             self.carried_over.lock().remove(key);
                             self.held_warn.lock().clear(key);
+                            self.restarts.lock().reopened(key);
                             open.insert(key.clone(), member);
                         }
                         // Tried again on the next pass.
-                        Err(err) if err.is::<CarriedOver>() => {
+                        Err(err) if err.is::<CarriedOver>() || err.is::<LeftBehind>() => {
                             if self.carried_over.lock().insert(key.clone()) {
                                 tracing::error!(shard = ?key, error = %err, "not opening a Raft shard");
                             }
@@ -1181,9 +2013,11 @@ impl EngineShards for RaftShards {
                 if self.off_placement(key, &brokers) {
                     off_placement += 1;
                 }
+                admit(&self.runtime, key, assignment);
                 // The group's leader hands it the leadership. Even the first
                 // one: the broker that forms a group wins its first term.
-                self.runtime.prefer(key, &assignment.leader);
+                self.runtime
+                    .prefer_as(key, &assignment.leader, assignment.leader_by_operator());
                 // A set short of the stream's replica count forms nothing: a
                 // group of the brokers placed so far would be formed again,
                 // on empty logs, by the ones placed later.
@@ -1194,7 +2028,14 @@ impl EngineShards for RaftShards {
                 if !*full && blank {
                     short.push(held());
                 }
-                if *full && blank && brokers.first() == Some(&self.local.as_str()) {
+                // Forming writes the group's first entries from index 0. Past
+                // epoch 0 an index below the epoch's first one may have been
+                // given out, so only a start at that index may begin it.
+                let past_zero = assignment.group_epoch() > 0;
+                if *full && blank && past_zero && self.held_warn.lock().due(key) {
+                    tracing::warn!(shard = ?key, epoch = assignment.group_epoch(), "not forming the shard's Raft group from index 0: it is past epoch 0");
+                }
+                if *full && blank && !past_zero && brokers.first() == Some(&self.local.as_str()) {
                     let brokers = brokers.iter().map(|broker| broker.to_string()).collect();
                     let target = stored_target(assignment);
                     self.form(key.clone(), brokers, assignment.incarnation, target);
@@ -1202,6 +2043,18 @@ impl EngineShards for RaftShards {
             }
             metrics::gauge!(OFF_PLACEMENT).set(f64::from(off_placement));
             self.report_short(&short);
+            // A reopened copy counts as stopped until it hears a leader: a
+            // rotated copy with no other copy to catch up from serves
+            // nothing until an operator re-forms the group.
+            let stopped = {
+                let mut stopped = self.stopped_copies.lock();
+                stopped.retain(|key, _| {
+                    fed.contains_key(key)
+                        && !(open.contains_key(key) && self.runtime.hears_leader(key) == Some(true))
+                });
+                stopped.len()
+            };
+            metrics::gauge!(STOPPED_ON_STORAGE_ERROR).set(stopped as f64);
             // Kept only for the incarnation the member runs: a version counts
             // within one stream incarnation.
             let targets = fed
@@ -1236,32 +2089,71 @@ impl EngineShards for RaftShards {
             // naming only the brokers placed so far would form that group.
             // A member placement moved off stays open a while, but the
             // control plane refuses a broker outside the set.
-            let held = fed
-                .iter()
-                .filter(|(_, (_, full))| *full)
-                .filter(|(_, (assignment, _))| brokers_of(assignment).contains(self.local.as_str()))
-                .filter_map(|(key, (assignment, _))| {
-                    let member = open
-                        .get(key)
-                        .filter(|member| member.incarnation == assignment.incarnation)?;
-                    let in_target = assignment
-                        .target
-                        .as_ref()
-                        .filter(|_| !assignment.targets_withheld)
-                        .and_then(|target| target.members.get(&self.local).copied());
-                    Some(copy_id::Held {
-                        key: key.clone(),
-                        incarnation: assignment.incarnation,
-                        copy: member.copy,
-                        set: std::iter::once(&assignment.leader)
-                            .chain(&assignment.replicas)
-                            .cloned()
-                            .collect(),
-                        in_target,
-                        withheld: assignment.targets_withheld,
+            let held = {
+                let mut recorded = self.recorded_epochs.lock();
+                for (key, (assignment, _)) in &fed {
+                    recorded.insert(key.clone(), assignment.group_epoch());
+                }
+                recorded.retain(|key, _| open.contains_key(key));
+                drop(recorded);
+                let mut marks = self.formed_marks.lock();
+                marks.clear();
+                for (key, (assignment, _)) in &fed {
+                    if let Some(mark) = assignment.raft_formed {
+                        marks.insert(key.clone(), mark);
+                    }
+                }
+                marks.retain(|key, _| open.contains_key(key));
+                drop(marks);
+                let mut voters = self.fed_voters.lock();
+                voters.clear();
+                for (key, (assignment, _)) in &fed {
+                    if let Some(fed) = &assignment.raft_voters
+                        && open.contains_key(key)
+                    {
+                        voters.insert(key.clone(), fed.clone());
+                    }
+                }
+                drop(voters);
+                let epochs = self.epochs.lock();
+                fed.iter()
+                    .filter(|(_, (_, full))| *full)
+                    .filter(|(_, (assignment, _))| {
+                        brokers_of(assignment).contains(self.local.as_str())
                     })
-                })
-                .collect();
+                    // A copy id puts its copy in the target, so it votes. One
+                    // that cannot prove the record's epoch is a fresh learner or
+                    // an old restore: it waits for a `raft-epoch`.
+                    .filter(|(key, (assignment, _))| {
+                        epochs.get(*key).is_some_and(|stored| {
+                            proven_epoch(*stored, Some(assignment.group_epoch()))
+                                == Some(assignment.group_epoch())
+                        })
+                    })
+                    .filter_map(|(key, (assignment, _))| {
+                        let member = open
+                            .get(key)
+                            .filter(|member| member.incarnation == assignment.incarnation)?;
+                        let in_target = assignment
+                            .target
+                            .as_ref()
+                            .filter(|_| !assignment.targets_withheld)
+                            .and_then(|target| target.members.get(&self.local).copied());
+                        Some(copy_id::Held {
+                            key: key.clone(),
+                            incarnation: assignment.incarnation,
+                            copy: member.copy,
+                            epoch: assignment.group_epoch(),
+                            set: std::iter::once(&assignment.leader)
+                                .chain(&assignment.replicas)
+                                .cloned()
+                                .collect(),
+                            in_target,
+                            withheld: assignment.targets_withheld,
+                        })
+                    })
+                    .collect()
+            };
             *self.held_copies.lock() = held;
             let led: Vec<&ShardKey> = open
                 .keys()
@@ -1282,49 +2174,98 @@ impl EngineShards for RaftShards {
         key: &ShardKey,
         nodes: &dyn Fn(&str) -> Option<SocketAddr>,
     ) -> Option<Dispatch> {
-        let Some(status) = self.runtime.status(key) else {
-            return self.dispatch_without_member(key, nodes);
-        };
-        // Led is not enough: the term is served once `Leading` opened it.
-        if let Some(term) = self.leading(key) {
-            return Some(Dispatch::Local { generation: term });
-        }
-        // The hint, not the heard leader: a restarted follower forwards at
-        // once, and a forward to a leader that is gone fails and is retried.
-        let leader = status
-            .leader_hint
-            .filter(|leader| *leader.broker != *self.local)
-            .map(|leader| leader.broker);
-        Some(match leader {
-            // Electing, or elected here and still moving to the tail.
-            None => Dispatch::Unavailable(Reason::NotReady),
-            Some(leader) => match nodes(&leader) {
+        let dispatch = match self.followed(key) {
+            Followed::ByPlacement => self.dispatch_without_member(key, nodes)?,
+            Followed::Leads(term) => Dispatch::Local { generation: term },
+            Followed::Electing => Dispatch::Unavailable(Reason::NotReady),
+            Followed::Leader { broker, term } => match nodes(&broker) {
                 Some(advertise_addr) => Dispatch::Forward {
-                    node_id: leader.to_string(),
+                    node_id: broker,
                     advertise_addr,
-                    generation: status.term,
+                    generation: term,
                     incarnation: 0,
                 },
-                None => Dispatch::Unavailable(Reason::OwnerUnavailable(leader.to_string())),
+                None => Dispatch::Unavailable(Reason::OwnerUnavailable(broker)),
             },
+        };
+        // "Still opening" would hide a copy that a failed fsync stopped.
+        Some(match dispatch {
+            Dispatch::Unavailable(Reason::NotReady) if self.stopped_copy(key).is_some() => {
+                Dispatch::Unavailable(Reason::CopyStopped)
+            }
+            dispatch => dispatch,
         })
+    }
+
+    fn elected_leader(&self, key: &ShardKey) -> Option<String> {
+        match self.followed(key) {
+            Followed::Leader { broker, .. } => Some(broker),
+            _ => None,
+        }
     }
 
     /// A member that follows a leader serves readers from its log. One that
     /// knows no leader may be cut off, with a commit index that has stopped
     /// moving, so it serves none.
     fn serves_reads(&self, key: &ShardKey) -> bool {
+        self.runtime.hears_leader(key) == Some(true)
+    }
+
+    fn holds(&self, key: &ShardKey) -> bool {
+        self.runtime.holds(key)
+    }
+
+    /// A member removed from its group is not told, and stays open here
+    /// hearing no leader. Answering "not ready" for it would keep a client
+    /// that enters here retrying here for good.
+    fn placed_elsewhere(&self, key: &ShardKey) -> bool {
+        self.unplaced.lock().contains(key) && self.runtime.hears_leader(key) == Some(false)
+    }
+
+    /// One past the furthest entry the leader acknowledged, read only once
+    /// its term is served: a new leader learns the commit index by
+    /// committing in its own term, so before that it may sit below a write
+    /// the previous leader acknowledged. Not the commit index alone: a
+    /// write answered on a written majority or the lease is acknowledged
+    /// before its commit. The marks are read after the served check and
+    /// kept only if they are of the served term, so a leader re-elected in
+    /// between never reports an older term's marks under the new one.
+    ///
+    /// Every member open here is listed, not only the ones the copy id
+    /// report holds: that set leaves out a member off placement, which
+    /// still votes and may lead. A shard no broker listed would be read as
+    /// a hybrid one on placement's leader, which does not lead it (#2995),
+    /// and a leader left out would hide its term from the collector's
+    /// newest-term check.
+    fn backup_members(&self) -> Vec<super::routing::BackupMember> {
         self.runtime
-            .status(key)
-            .is_some_and(|status| status.leader.is_some())
+            .held_groups()
+            .into_iter()
+            .filter_map(|group| {
+                let key = (*group.shard).clone();
+                let status = self.runtime.status(&key)?;
+                let (voter_sets, membership_at) = self.runtime.voter_sets(&key)?;
+                let acked = (self.leading(&key) == Some(status.term))
+                    .then(|| self.runtime.led_acked(&key))
+                    .flatten()
+                    .filter(|(term, _)| *term == status.term)
+                    .map(|(_, last)| last);
+                Some(super::routing::BackupMember {
+                    key,
+                    incarnation: group.epoch,
+                    member: status.member,
+                    term: status.term,
+                    voter_sets,
+                    membership_at,
+                    committed_end: acked.map(|last| last.index + 1),
+                    end_term: acked.map(|last| last.term),
+                })
+            })
+            .collect()
     }
 
     fn leads_unheard(&self, key: &ShardKey) -> bool {
-        self.leading(key).is_some()
-            && self
-                .runtime
-                .status(key)
-                .is_some_and(|status| status.leader.is_none())
+        self.leading(key).is_some() && self.runtime.hears_leader(key) == Some(false)
     }
 
     fn wake_with(&self, wake: Arc<tokio::sync::Notify>) {
@@ -1346,6 +2287,14 @@ impl EngineShards for RaftShards {
     /// [`Lead::met_by`]). Told on every pass: the member keeps only a newer
     /// version, or the same one for a newer term.
     fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>) {
+        if as_of.is_some()
+            && self.routes_unanswered.swap(false, Ordering::AcqRel)
+            && let Some(wake) = self.leading.wake.get()
+        {
+            wake.notify_one();
+        }
+        self.runtime
+            .admit_until(as_of.map(|as_of| as_of + ADMITTED_FOR));
         let Some(lease) = self.leading.lease.get() else {
             return;
         };
@@ -1358,8 +2307,9 @@ impl EngineShards for RaftShards {
         {
             let targets = self.targets.lock();
             let mut terms = self.leading.terms.lock();
+            let mut reset = false;
             for (key, lead) in terms.iter_mut() {
-                lead.take_bar(head);
+                reset |= lead.take_bar(head);
                 if !lead.met_by(as_of, checkpoint) {
                     continue;
                 }
@@ -1374,6 +2324,9 @@ impl EngineShards for RaftShards {
             // Under the lock `opened` sets it under, so a new term's want
             // is not lost.
             lease.want_head(terms.values().any(|lead| lead.bar.is_none()));
+            if reset {
+                lease.want_view();
+            }
         }
         for (key, target, term) in tell {
             let kept = match &target {
@@ -1382,7 +2335,7 @@ impl EngineShards for RaftShards {
             };
             if kept {
                 let version = target.as_ref().map(|target| target.version);
-                tracing::debug!(shard = ?key, ?version, term, "told the shard's Raft leader its target");
+                tracing::info!(shard = ?key, ?version, term, "told the shard's Raft leader its target");
                 #[cfg(test)]
                 self.told.lock().push((key, target, term));
             }
@@ -1451,7 +2404,7 @@ impl felix_broker::FollowerReads for RaftShards {
     {
         Box::pin(async move {
             let key = stream_key(tenant_id, namespace, stream, shard);
-            if self.runtime.status(&key).is_none() {
+            if !self.runtime.holds(&key) {
                 return Ok(None);
             }
             if self.runtime.follows(&key) {
@@ -1576,19 +2529,21 @@ impl Lead {
     /// Take the bar from `head`, the newest a heartbeat brought, once one
     /// sent at or after `since` has. Heads only grow on one feed, so a lower
     /// one means it was reset: it becomes the bar, and `since` moves to now
-    /// so a view of the old feed does not meet it.
-    fn take_bar(&mut self, head: Option<Head>) {
+    /// so a view of the old feed does not meet it. Returns whether it moved.
+    fn take_bar(&mut self, head: Option<Head>) -> bool {
         let Some(head) = head.filter(|head| head.sent >= self.since) else {
-            return;
+            return false;
         };
         match self.bar {
             None => self.bar = Some(head.seq),
             Some(bar) if head.seq < bar => {
                 self.bar = Some(head.seq);
                 self.since = tokio::time::Instant::now();
+                return true;
             }
             Some(_) => {}
         }
+        false
     }
 
     /// Whether a feed view fetched by a request that started at `as_of`,
@@ -1606,13 +2561,8 @@ impl Leading {
     fn forget(&self, key: &ShardKey) {
         self.terms.lock().remove(key);
     }
-}
 
-impl ShardServing for Leading {
-    fn replicated(&self, _key: &ShardKey) -> bool {
-        true
-    }
-
+    /// The term this broker leads `key` in and serves, if it does.
     fn generation(&self, key: &ShardKey) -> Option<u64> {
         self.terms
             .lock()
@@ -1620,13 +2570,6 @@ impl ShardServing for Leading {
             .filter(|lead| lead.open)
             .map(|lead| lead.term)
     }
-
-    /// A Raft leader's hold on a shard is its term, not this broker's lease.
-    fn lease_valid(&self) -> bool {
-        true
-    }
-
-    fn record_ack_refusal(&self) {}
 }
 
 impl WriteFence for Leading {
@@ -1643,6 +2586,9 @@ impl WriteFence for Leading {
             terms.insert(key.clone(), Lead::new(term));
             if let Some(lease) = self.lease.get() {
                 lease.want_head(true);
+                // After `since`: a long poll held from before it would leave
+                // the target waiting until the poll times out.
+                lease.want_view();
             }
         }
         if let Some(wake) = self.wake.get() {
@@ -1743,8 +2689,10 @@ impl WriteFence for Leading {
             broker
                 .follow_engine_log(&key.tenant_id, &key.namespace, &key.stream, key.shard)
                 .await;
+            // Told the shard moved, so a client follows it to the next
+            // leader instead of reading a clean end.
             broker
-                .end_subscriptions(&key.tenant_id, &key.namespace, &key.stream, key.shard, None)
+                .end_deposed_subscriptions(&key.tenant_id, &key.namespace, &key.stream, key.shard)
                 .await;
             let mut ending = ending.lock();
             if let Some(left) = ending.get_mut(&key) {
@@ -1758,5 +2706,16 @@ impl WriteFence for Leading {
 }
 
 mod retention;
+
+/// The group epoch a copy can prove: the one its `raft-epoch` names, or 0
+/// for a copy without one while the control plane's record (`recorded`) is
+/// at epoch 0. Past epoch 0 a copy without the file is a learner placed
+/// fresh or a restore older than the epoch, so its epoch is unknown
+/// (`None`): it reports no floor and no copy id. See
+/// `docs/per-shard-raft.md`, "A copy's group epoch".
+fn proven_epoch(stored: Option<u64>, recorded: Option<u64>) -> Option<u64> {
+    stored.or_else(|| (recorded == Some(0)).then_some(0))
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

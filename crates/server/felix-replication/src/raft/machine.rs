@@ -21,7 +21,9 @@ use felix_broker::{GroupEntry, GroupTable, ShardGroups};
 use felix_storage::DiskLog;
 use felix_storage::disk_log::CarriedFloor;
 use felix_storage::log::FsyncMode;
-use felix_storage::raft_log::{LogPoint, LogReader, SnapshotId, SnapshotStore, StoredSnapshot};
+use felix_storage::raft_log::{
+    LogPoint, LogReader, SnapshotId, SnapshotStore, StoredReader, StoredSnapshot,
+};
 use felix_storage::waiters::{Queue, Waiters};
 use futures::{Stream, StreamExt};
 use openraft::storage::{EntryResponder, RaftLogReader, RaftSnapshotBuilder, RaftStateMachine};
@@ -30,11 +32,11 @@ use openraft::{EntryPayload, OptionalSend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
-use super::cache::{CacheCommand, CacheState, Cut};
+use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
 use super::codec::{ShardCodec, StoredMembership, invalid};
-use super::commit::{Commits, Skips};
+use super::commit::{Commits, Holds, OpenBatch, Skips};
 use super::stream_snapshot::StreamSnapshot;
-use super::types::{Applied, ShardTypes};
+use super::types::{Applied, CondPlace, ShardTypes};
 use crate::ShardKind;
 
 /// A cache group's projection, shared by its state machine, which writes
@@ -65,6 +67,10 @@ pub(crate) type FoldGate = Arc<
 /// Entries read from the log per chunk while folding up to a purge point.
 const FOLD_READ: u64 = 1024;
 
+/// Snapshots a member of this broker was sent and installed, by `kind`
+/// (`cache` or `stream`). One a member builds itself is not counted.
+pub(crate) const INSTALLED_TOTAL: &str = "felix_broker_raft_snapshots_installed_total";
+
 #[derive(Clone, Default)]
 struct State {
     last_applied: Option<LogIdOf<ShardTypes>>,
@@ -88,6 +94,8 @@ pub(crate) struct Machine {
     quiet: std::ops::Range<u64>,
     /// `None` in a stream shard's group.
     cache: Option<Cache>,
+    /// Where a cache shard's changes are reported, if the broker watches.
+    watch: Option<CacheWatch>,
     /// `None` in a cache shard's group.
     groups: Option<Groups>,
     /// A stream shard's log, `None` in a cache shard's group.
@@ -117,6 +125,7 @@ impl Machine {
         snapshots: SnapshotStore,
         kind: ShardKind,
         log: Option<&DiskLog>,
+        watch: Option<CacheWatch>,
     ) -> io::Result<Opened> {
         let stored = snapshots.current().await?;
         let state = match &stored {
@@ -133,11 +142,15 @@ impl Machine {
                 (None, Some(Arc::new(parking_lot::RwLock::new(groups))))
             }
             ShardKind::Cache => {
-                let restored = restore(data, state.last_applied.is_some()).await?;
+                let mut restored = restore(data, state.last_applied.is_some()).await?;
+                restored.restored_through(state.last_applied.map_or(0, |id| id.index));
                 (Some(Arc::new(parking_lot::RwLock::new(restored))), None)
             }
         };
-        let commits = Commits::resumed(state.last_applied.as_ref().map(point));
+        let applied = state.last_applied.as_ref().map(point);
+        let commits = Commits::resumed(applied).in_batch(
+            open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), applied).await?,
+        );
         let (published, watched) = watch::channel(commits.clone());
         let applied = Queue::new();
         let waiters = applied.waiters();
@@ -151,6 +164,7 @@ impl Machine {
             skips: skips.clone(),
             quiet: 0..0,
             cache: cache.clone(),
+            watch: watch.filter(|_| matches!(kind, ShardKind::Cache)),
             groups: groups.clone(),
             log: log.filter(|_| matches!(kind, ShardKind::Stream)).cloned(),
             raft_log: log.cloned(),
@@ -191,6 +205,66 @@ impl Machine {
     }
 }
 
+/// The conditional batch a stream shard's log holds `applied` inside, read
+/// back from the log the way a disk read resolves it. Apply keeps it in
+/// memory, so only a member that resumes at `applied` asks. `None` when
+/// the log no longer holds the entries (a purge or an install dropped
+/// them): its reads then see the rest of the batch the same way.
+async fn open_batch(
+    log: Option<&DiskLog>,
+    applied: Option<LogPoint>,
+) -> io::Result<Option<OpenBatch>> {
+    use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark, conditional};
+    let (Some(log), Some(applied)) = (log, applied) else {
+        return Ok(None);
+    };
+    let end = applied.index + 1;
+    let last = log
+        .read_range_with_trims(ReadRange {
+            start: applied.index.max(log.base_offset()),
+            max_bytes: 1,
+        })
+        .await
+        .map_err(io::Error::other)?;
+    let Some(RecordMark::CondPiece(piece)) = last
+        .first()
+        .filter(|record| record.offset == applied.index)
+        .map(|record| record.mark)
+    else {
+        return Ok(None);
+    };
+    let from = applied
+        .index
+        .saturating_sub(u64::from(piece.position))
+        .max(log.base_offset());
+    let mut records = Vec::new();
+    let mut next = from;
+    while next < end {
+        let page = log
+            .read_range_with_trims(ReadRange {
+                start: next,
+                max_bytes: 1 << 20,
+            })
+            .await
+            .map_err(io::Error::other)?;
+        let Some(last) = page.last() else { break };
+        next = last.offset + 1;
+        records.extend(page.into_iter().filter(|record| record.offset < end));
+    }
+    let resolved = conditional::resolve(records, end, end);
+    let (Some(first), Some(last)) = (resolved.pending.first(), resolved.pending.last()) else {
+        return Ok(None);
+    };
+    Ok(match last.mark {
+        RecordMark::CondPiece(piece) => Some(OpenBatch {
+            first: first.offset,
+            next: piece.position + 1,
+            len: piece.len,
+        }),
+        _ => None,
+    })
+}
+
 /// A state machine as [`Machine::open`] opened it, and what the member's
 /// other paths share with it.
 pub(crate) struct Opened {
@@ -206,8 +280,10 @@ pub(crate) struct Opened {
 pub(crate) struct SnapshotData {
     pub(crate) bytes: Bytes,
     /// The state `bytes` hold, when a receiver has already parsed them.
-    /// Install takes it instead of parsing a second time.
-    pub(crate) restored: Option<CacheState>,
+    /// Install takes it instead of parsing a second time. Boxed because
+    /// openraft's channels hold a `SnapshotData` in every slot, so every
+    /// member, a stream member too, would pay for a `CacheState`.
+    pub(crate) restored: Option<Box<CacheState>>,
 }
 
 impl SnapshotData {
@@ -387,6 +463,247 @@ pub(crate) fn base_snapshot(
         meta: serde_json::to_vec(&meta).map_err(io::Error::other)?.into(),
         data: bytes::Bytes::new(),
     })
+}
+
+/// A voter's snapshot at a re-formed epoch's gap end, `gap_end`: the
+/// stored snapshot of the copy in `dir` with every entry after it through
+/// `base` applied, and `voters` as the membership, held at `gap_end`. The
+/// log must end at `base`. Every voter holds the same base, so every voter
+/// folds the same state whatever snapshot it starts from.
+///
+/// A stored snapshot past `base` is refused: it holds entries the re-form
+/// drops. The one exception is this fold itself, stored by a start that
+/// crashed after storing it, which is returned as it is.
+pub(crate) async fn gap_snapshot(
+    dir: &std::path::Path,
+    log: &DiskLog,
+    kind: ShardKind,
+    voters: &std::collections::BTreeSet<super::types::MemberId>,
+    base: Option<LogPoint>,
+    gap_end: LogPoint,
+) -> io::Result<StoredSnapshot> {
+    let label = dir.display().to_string();
+    let at = Some((gap_end.term, gap_end.index));
+    let meta: Bytes = serde_json::to_vec(&StoredMeta {
+        last_applied: at,
+        membership_at: at,
+        membership: StoredMembership {
+            version: super::codec::MEMBERSHIP_VERSION,
+            voters: vec![voters.clone()],
+            learners: std::collections::BTreeSet::new(),
+            target: Some(super::membership::TargetVersion::default()),
+        },
+    })
+    .map_err(io::Error::other)?
+    .into();
+    let last = Some(SnapshotId {
+        term: gap_end.term,
+        index: gap_end.index,
+    });
+    let snapshots = SnapshotStore::open(dir)?;
+    let stored = snapshots.current().await?;
+    let from = match stored.as_ref().and_then(|stored| stored.last) {
+        Some(id) if base.is_none_or(|base| id.index > base.index) => {
+            if let Some(stored) = stored.filter(|stored| stored.last == last && stored.meta == meta)
+            {
+                return Ok(stored);
+            }
+            return Err(invalid(format!(
+                "{label}: its snapshot at {} is past the base {base:?}",
+                id.index
+            )));
+        }
+        Some(id) => id.index + 1,
+        None => 0,
+    };
+    let data = stored.map(|stored| stored.data).unwrap_or_default();
+    let data = fold_through(log, kind, data, from, base, gap_end).await?;
+    Ok(StoredSnapshot { last, meta, data })
+}
+
+/// [`gap_snapshot`] over the log in `dir`, opened and closed around it.
+#[cfg(test)]
+pub(crate) async fn gap_snapshot_in(
+    dir: &std::path::Path,
+    config: &felix_storage::log::LogConfig,
+    kind: ShardKind,
+    voters: &std::collections::BTreeSet<super::types::MemberId>,
+    base: Option<LogPoint>,
+    gap_end: LogPoint,
+) -> io::Result<StoredSnapshot> {
+    let log =
+        DiskLog::open(dir, dir.display().to_string(), config.clone()).map_err(io::Error::other)?;
+    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end).await;
+    log.close().await.map_err(io::Error::other)?;
+    folded
+}
+
+/// The state machine's data after the entries `from..=base` of `log` are
+/// applied over `data`, for [`gap_snapshot`].
+async fn fold_through(
+    log: &DiskLog,
+    kind: ShardKind,
+    data: Bytes,
+    from: u64,
+    base: Option<LogPoint>,
+    gap_end: LogPoint,
+) -> io::Result<Bytes> {
+    let applied = from > 0;
+    let mut groups = ShardGroups::default();
+    let mut cache = None;
+    match kind {
+        ShardKind::Stream => groups.reset(StreamSnapshot::decode(&data)?.groups),
+        ShardKind::Cache => cache = Some(restore(data, applied).await?),
+    }
+    if let Some(base) = base {
+        let raft = felix_storage::raft_log::RaftLog::<ShardTypes, ShardCodec>::new(
+            log.clone(),
+            ShardCodec,
+        )?;
+        let mut reader = raft.reader();
+        let mut next = from;
+        while next <= base.index {
+            let end = base.index.min(next.saturating_add(FOLD_READ - 1));
+            let entries = reader.try_get_log_entries(next..end + 1).await?;
+            if entries.len() as u64 != end + 1 - next {
+                return Err(invalid(format!(
+                    "{}: the log has no entries {next}..={end} to fold the re-form's snapshot from",
+                    log.label()
+                )));
+            }
+            for entry in entries {
+                let EntryPayload::Normal(command) = &entry.payload else {
+                    continue;
+                };
+                let index = entry.log_id.index;
+                if let Some(cache) = &mut cache {
+                    let decoded = CacheCommand::decode(&command.payload)?;
+                    cache.apply(index, command.timestamp_micros, &decoded);
+                } else if command.group {
+                    let decoded = GroupEntry::decode(&command.payload)
+                        .map_err(|err| invalid(format!("a group entry does not decode: {err}")))?;
+                    let (term, index) = term_index(&entry.log_id);
+                    groups.apply(term, index, &decoded);
+                }
+            }
+            next = end + 1;
+        }
+    }
+    if let Some(mut cache) = cache {
+        return cpu(move || cache.cut().snapshot()).await;
+    }
+    let cuts = log
+        .forgotten_cuts_from(gap_end.index + 1)
+        .await
+        .map_err(io::Error::other)?;
+    let purge = log
+        .carried_floor()
+        .and(log.head_trim())
+        .map(|trim| CarriedFloor {
+            offset: trim.offset,
+            floor: trim.floor,
+            headers: trim.headers,
+        });
+    Ok(StreamSnapshot {
+        cuts,
+        groups: groups.table().clone(),
+        purge,
+    }
+    .encode())
+}
+
+/// Every change in `[from, tail)` that `keep` takes, in offset order, made
+/// by folding the log above the stored snapshot into a copy of its state.
+/// Apply is deterministic, so the copy makes the changes the live state
+/// made. `tail` is one past the live state's applied index, read after the
+/// watch registered, so only applied and so committed entries are read.
+///
+/// `None` when the snapshot already covers `from`, or the log no longer
+/// holds every entry above it: those changes are compacted away, as a
+/// hybrid shard's are by retention.
+pub(crate) async fn replay_from_log(
+    snapshots: &SnapshotStore,
+    mut reader: LogReader<ShardTypes, ShardCodec>,
+    from: u64,
+    tail: u64,
+    keep: &(dyn Fn(&str) -> bool + Sync),
+) -> io::Result<Option<Vec<super::cache::Change>>> {
+    // A purge after the snapshot was read leaves the log short of it, and
+    // the snapshot that let the purge happen is read on the next try.
+    'fold: for _ in 0..3 {
+        // The covered index is kept in memory: a resume the snapshot covers
+        // is answered without reading the file.
+        if snapshots.covers().is_some_and(|id| id.index >= from) {
+            return Ok(None);
+        }
+        let (start, data) = match snapshots.open_current().await? {
+            Some(reader) => {
+                let start = match reader.last() {
+                    Some(id) if id.index >= from => return Ok(None),
+                    Some(id) => id.index + 1,
+                    None => 0,
+                };
+                (start, read_snapshot_data(reader).await?)
+            }
+            None => (0, Bytes::new()),
+        };
+        let mut state = restore(data, start > 0).await?;
+        if let Some(index) = start.checked_sub(1) {
+            state.restored_through(index);
+        }
+        let changes = parking_lot::Mutex::new(Vec::new());
+        let report = |change: &super::cache::Change| {
+            if change.offset >= from && keep(&change.key) {
+                changes.lock().push(change.clone());
+            }
+            false
+        };
+        let mut next = start;
+        while next < tail {
+            let end = tail.min(next.saturating_add(FOLD_READ));
+            let Ok(entries) = reader.try_get_log_entries(next..end).await else {
+                continue 'fold;
+            };
+            for entry in entries {
+                if entry.log_id.index != next {
+                    continue 'fold;
+                }
+                next += 1;
+                let EntryPayload::Normal(command) = &entry.payload else {
+                    continue;
+                };
+                let decoded = CacheCommand::decode(&command.payload)?;
+                state.apply_reporting(
+                    entry.log_id.index,
+                    command.timestamp_micros,
+                    &decoded,
+                    Some(&report),
+                );
+            }
+            if next < end {
+                break;
+            }
+        }
+        // The log can end short of `tail` only where no entry applied, as
+        // on a member that never formed. Any other shortfall is a purge.
+        if state.applied() + 1 != tail {
+            continue 'fold;
+        }
+        return Ok(Some(changes.into_inner()));
+    }
+    Ok(None)
+}
+
+/// The data of the snapshot `reader` opened, checked against its crc. The
+/// store's install lock is held only to open the file, so a large read
+/// does not hold up an install.
+async fn read_snapshot_data(mut reader: StoredReader) -> io::Result<Bytes> {
+    const CHUNK: usize = 4 << 20;
+    let mut data = bytes::BytesMut::with_capacity(usize::try_from(reader.data_len()).unwrap_or(0));
+    while let Some(chunk) = reader.next_chunk(CHUNK).await? {
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data.freeze())
 }
 
 fn meta(state: &State) -> SnapshotMetaOf<ShardTypes> {
@@ -671,7 +988,16 @@ impl Machine {
     /// entry, folded from `reader`. Returns where it asks.
     pub(crate) fn purging(&mut self, reader: LogReader<ShardTypes, ShardCodec>) -> PurgeAt {
         self.reader = Some(reader);
+        self.report_applied();
         Arc::clone(&self.purge_at)
+    }
+
+    /// Let the log's tail cache keep what is still to be applied, so apply
+    /// reads it from memory and not back from the segments.
+    fn report_applied(&self) {
+        if let Some(reader) = &self.reader {
+            reader.applied_below(self.state.last_applied.map_or(0, |id| id.index + 1));
+        }
     }
 
     /// Fold part of the overlay a released cut left back into the live
@@ -725,7 +1051,13 @@ impl RaftStateMachine<ShardTypes> for Machine {
         // Counted here, entry by entry, so each record's count rides to its
         // publisher however long the run.
         let mut skipped = Vec::new();
+        // Answered after the publish below, so a publisher woken by its
+        // answer finds its commit already published and is not woken again.
+        let mut answers = Vec::new();
         while let Some(next) = entries.next().await {
+            // A long run gives the thread up now and then: on a group
+            // thread the other groups' tasks wait behind it.
+            tokio::task::consume_budget().await;
             let (entry, responder) = match next {
                 Ok(next) => next,
                 Err(err) => {
@@ -745,9 +1077,22 @@ impl RaftStateMachine<ShardTypes> for Machine {
                 };
                 // Before the commit table moves, so a write that waits on
                 // its commit finds its answer.
-                cache
-                    .write()
-                    .apply(entry.log_id.index, command.0, &command.1);
+                let mut state = cache.write();
+                match &self.watch {
+                    Some(watch) if watch.watching() => {
+                        let report = |change: &_| watch.report(change);
+                        state.apply_reporting(
+                            entry.log_id.index,
+                            command.0,
+                            &command.1,
+                            Some(&report),
+                        );
+                    }
+                    _ => {
+                        state.apply_reporting(entry.log_id.index, command.0, &command.1, None);
+                    }
+                }
+                drop(state);
                 written += 1;
             }
             if let (Some(groups), EntryPayload::Normal(command)) = (&self.groups, &entry.payload)
@@ -770,28 +1115,21 @@ impl RaftStateMachine<ShardTypes> for Machine {
             // openraft applies entries read back from the log, where a
             // conditional publish off its offset is already a blank. Checked
             // again in case one ever reaches apply as the command.
-            let record = match &entry.payload {
-                EntryPayload::Normal(command) => command.holds_record_at(entry.log_id.index),
-                _ => false,
+            let holds = match &entry.payload {
+                EntryPayload::Normal(command) if command.holds_record_at(entry.log_id.index) => {
+                    match command.cond {
+                        Some(CondPlace { position, len }) => Holds::Piece { position, len },
+                        None => Holds::Record,
+                    }
+                }
+                _ => Holds::Nothing,
             };
             if let EntryPayload::Membership(membership) = entry.payload {
                 self.state.membership =
                     StoredMembershipOf::<ShardTypes>::new(Some(entry.log_id), membership);
             }
-            self.commits.advance(point(&entry.log_id));
-            let index = entry.log_id.index;
-            if record {
-                if self.quiet.end == index && !self.quiet.is_empty() {
-                    skipped.push((index, index - self.quiet.start));
-                }
-                self.quiet = index + 1..index + 1;
-            } else {
-                self.commits.holds_no_record(index);
-                if self.quiet.end != index {
-                    self.quiet.start = index;
-                }
-                self.quiet.end = index + 1;
-            }
+            self.commits
+                .apply(point(&entry.log_id), holds, &mut self.quiet, &mut skipped);
             self.state.last_applied = Some(entry.log_id);
             #[cfg(test)]
             {
@@ -800,17 +1138,19 @@ impl RaftStateMachine<ShardTypes> for Machine {
                 let seen = longest.entry(Arc::as_ptr(&self.hold) as usize).or_default();
                 *seen = (*seen).max(entries_seen);
             }
-            if let Some(responder) = responder {
-                responder.send(Applied);
-            }
+            answers.extend(responder);
         }
+        self.report_applied();
         // Once for the run, whatever ended it: a waiter is woken per append,
         // not per record.
         let skips = self.skips.clone();
         if skips.applied(bound, &skipped, || self.publish()) {
             self.wake();
         }
-        // After the publish, so the run's waiters are not held by it.
+        for responder in answers {
+            responder.send(Applied);
+        }
+        // After the publish and the answers, so neither is held by it.
         self.fold_back(written);
         applied
     }
@@ -852,7 +1192,9 @@ impl RaftStateMachine<ShardTypes> for Machine {
         // become the one this member restarts from.
         let restored = match (&self.cache, restored) {
             (Some(_), Some(restored)) => Some(restored),
-            (Some(_), None) => Some(restore(data.clone(), meta.last_log_id.is_some()).await?),
+            (Some(_), None) => Some(Box::new(
+                restore(data.clone(), meta.last_log_id.is_some()).await?,
+            )),
             (None, _) => None,
         };
         let carried = match &self.log {
@@ -896,8 +1238,14 @@ impl RaftStateMachine<ShardTypes> for Machine {
             _ => None,
         };
         store(&self.snapshots, meta, data).await?;
-        if let (Some(cache), Some(restored)) = (&self.cache, restored) {
-            *cache.write() = restored;
+        if let (Some(cache), Some(mut restored)) = (&self.cache, restored) {
+            restored.restored_through(meta.last_log_id.map_or(0, |id| id.index));
+            let mut state = cache.write();
+            // Under the lock, so no watch reads the new state as its own.
+            if let Some(watch) = &self.watch {
+                watch.reset(state.applied() + 1);
+            }
+            *state = *restored;
         }
         // The table as of the snapshot's last entry, which openraft applies
         // above from here. Trackers go with the old table.
@@ -908,14 +1256,23 @@ impl RaftStateMachine<ShardTypes> for Machine {
             last_applied: meta.last_log_id,
             membership: meta.last_membership.clone(),
         };
+        self.report_applied();
         // Only the snapshot's last entry is known by term now.
-        let resumed = Commits::resumed(meta.last_log_id.as_ref().map(point));
-        if resumed.read_bound() > self.commits.read_bound() {
-            self.commits = resumed;
+        let applied = meta.last_log_id.as_ref().map(point);
+        if Commits::resumed(applied).applied_end() > self.commits.applied_end() {
+            let batch = open_batch(self.log.as_ref(), applied).await?;
+            self.commits = Commits::resumed(applied).in_batch(batch);
+            self.quiet = 0..0;
             if self.publish() {
                 self.wake();
             }
         }
+        let kind = if self.cache.is_some() {
+            "cache"
+        } else {
+            "stream"
+        };
+        metrics::counter!(INSTALLED_TOTAL, "kind" => kind).increment(1);
         Ok(())
     }
 

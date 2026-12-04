@@ -3,6 +3,7 @@
 //! Re-exports the core tenant/namespace/stream/cache/node models and change
 //! payloads used by the API and store layers.
 mod cache;
+mod delete_fence;
 mod incarnation;
 pub(crate) mod mount;
 mod namespace;
@@ -18,24 +19,26 @@ pub(crate) use cache::{
     default_cache_consistency, default_cache_replication_factor, default_cache_shards,
     deleted_cache_payload,
 };
+pub use delete_fence::{FencedShard, IssuedTargets, StreamDeleteFence};
 pub(crate) use felix_authz::validate_identifier;
 pub(crate) use incarnation::{next_incarnation, proposed_incarnation};
 pub use namespace::{Namespace, NamespaceChange, NamespaceChangeOp, NamespaceKey};
 pub(crate) use node::validate_storage_id;
 pub use node::{
     DeclaredDead, Node, NodeCapacity, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest,
-    NodeSpec, NodeStatus, NodeSuspicion, NodeValidationError, PlacementAck, RootSequence,
+    NodeSpec, NodeStatus, NodeValidationError, PlacementAck, RootSequence,
+};
+pub use shard::AbandonEpochStart;
+pub(crate) use shard::AbandonError;
+pub(crate) use shard::{
+    AloneFacts, Learning, ShardOwner, first_generation, generation_at_least, previous_generation,
 };
 pub use shard::{
-    ElectedLeader, HaltedCopy, MoveReason, PendingSet, PlacedInEpoch, RaftFloor, RaftFloorError,
-    RaftFloorReport, RaftOrdered, RaftTarget, RaftTargetError, Readmitted, ReformRecordError,
-    ReplicaReport, SealOrderError, SealReport, SealReportError, SealedSideLog, ShardAssignment,
-    ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch,
-    ShardValidationError,
-};
-pub(crate) use shard::{
-    Learning, ShardOwner, check_elected_generation, first_generation, generation_at_least,
-    previous_generation,
+    MoveReason, PendingSet, PlacedInEpoch, RaftBases, RaftEpochBase, RaftFloor, RaftFloorError,
+    RaftFloorReport, RaftFormed, RaftLeader, RaftLogId, RaftOrdered, RaftSeed, RaftTarget,
+    RaftTargetError, RaftVoters, Readmitted, ReformEpochStart, ReformRecordError, SealOrderError,
+    SealReport, SealReportError, SealedSideLog, ShardAssignment, ShardAssignmentChange,
+    ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch, ShardValidationError,
 };
 pub(crate) use stream::default_replication_factor;
 pub(crate) use stream::deleted_stream_payload;

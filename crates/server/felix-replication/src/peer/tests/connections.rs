@@ -53,6 +53,100 @@ async fn a_restarted_peer_is_reconnected_to() {
     second.stop().await;
 }
 
+/// A connection first dialled from a Raft group thread must not be driven
+/// there. quinn spawns a connection's driver from the task that dials it, so
+/// the group thread would carry this peer's I/O for every group (#2936). The
+/// dialling thread stays blocked after its request, like a busy group thread;
+/// requests from the broker runtime must still be answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_dialled_from_a_group_thread_runs_on_the_broker_runtime() {
+    let listener = Listener::start(PEER, Arc::new(CountingHandler::default())).await;
+    let addr = listener.addr;
+    let pool = pool(config());
+
+    let (dialled_tx, dialled_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let dialler = Arc::clone(&pool);
+    let group = std::thread::Builder::new()
+        .name("felix-raft-group-test".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let dialled = dialler.request(PEER, addr, forward()).await.map(|_| ());
+                let _ = dialled_tx.send(dialled);
+            });
+            // The runtime stays alive but is never polled again.
+            let _ = release_rx.recv();
+        })
+        .expect("spawn group thread");
+    dialled_rx
+        .await
+        .expect("dialler answered")
+        .expect("first request");
+
+    for _ in 0..5 {
+        pool.request(PEER, addr, forward())
+            .await
+            .expect("answered while the dialling thread is blocked");
+    }
+
+    release_tx.send(()).expect("release");
+    group.join().expect("group thread");
+    pool.shutdown().await;
+    listener.stop().await;
+}
+
+/// A request that finds a live connection takes no lock a dial holds, and no
+/// lock it could be handed while its thread is busy. A group thread that is
+/// kept busy part way through a request does not hold up the other groups'
+/// requests to the same peer, a cache group's behind a stream group's (#3503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_from_a_busy_group_thread_does_not_hold_up_the_peer() {
+    let listener = Listener::start(PEER, Arc::new(CountingHandler::default())).await;
+    let addr = listener.addr;
+    let pool = pool(config());
+    pool.request(PEER, addr, forward()).await.expect("first");
+
+    let dialling = pool.hold_dialing(PEER).await;
+    let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let sender = Arc::clone(&pool);
+    let group = std::thread::Builder::new()
+        .name("felix-raft-group-test".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let mut request = Box::pin(sender.request(PEER, addr, forward()));
+                let _ = futures::poll!(&mut request);
+                let _ = polled_tx.send(());
+                // Busy: the request is not polled again until released.
+                let _ = release_rx.recv();
+                let _ = request.await;
+            });
+        })
+        .expect("spawn group thread");
+    polled_rx.await.expect("polled");
+    drop(dialling);
+
+    let answered =
+        tokio::time::timeout(Duration::from_secs(5), pool.request(PEER, addr, forward())).await;
+    assert!(
+        matches!(answered, Ok(Ok(_))),
+        "the request waited on the busy thread"
+    );
+
+    release_tx.send(()).expect("release");
+    group.join().expect("group thread");
+    pool.shutdown().await;
+    listener.stop().await;
+}
+
 /// A connection that drops with requests in flight must fail them at that
 /// moment. `docs/internal-protocol.md` requires no forwarded publish is left
 /// pending, and waiting out the request timeout is not the same thing.
@@ -168,6 +262,53 @@ async fn shutdown_closes_connections_and_refuses_new_requests() {
         .expect_err("a shut-down pool must not dial");
     assert!(matches!(err, PeerError::ShuttingDown), "{err:?}");
 
+    listener.stop().await;
+}
+
+/// A request the peer already holds when the pool shuts down may still be
+/// applied, so it must not come back as the "nothing was sent" shutdown.
+#[tokio::test]
+async fn shutdown_with_a_request_in_flight_says_it_may_have_been_sent() {
+    let handler = Arc::new(CountingHandler {
+        delay: Duration::from_secs(5),
+        ..Default::default()
+    });
+    let listener = Listener::start(PEER, handler.clone()).await;
+    // The token alone, not `PeerPool::shutdown`: closing the connections
+    // as well would race the cancel with a dropped connection.
+    let shutdown = CancellationToken::new();
+    let pool = PeerPool::new(
+        "broker-a".to_string(),
+        PeerTransportConfig {
+            forward_timeout: Duration::from_secs(10),
+            ..config()
+        },
+        shutdown.clone(),
+    )
+    .expect("pool");
+
+    let in_flight = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        let addr = listener.addr;
+        async move { pool.request(PEER, addr, forward()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handler.seen.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the peer never received the request");
+    shutdown.cancel();
+
+    let err = in_flight
+        .await
+        .expect("join")
+        .expect_err("the pool shut down before the answer");
+    assert!(matches!(err, PeerError::Abandoned { .. }), "{err:?}");
+    assert!(err.may_have_been_sent());
+
+    pool.shutdown().await;
     listener.stop().await;
 }
 
@@ -325,4 +466,54 @@ async fn a_capabilities_probe_leaves_nothing_in_the_pool() {
         .expect("a failed probe starts no backoff");
     assert!(pool.connected_capabilities(PEER).is_some());
     pool.shutdown().await;
+}
+
+/// **The hit path allocates no key.** Every request after the first finds its
+/// peer by a borrowed lookup; only the miss builds the owned key.
+#[tokio::test]
+async fn a_pooled_peer_is_found_without_allocating_its_key() {
+    let listener = Listener::start(PEER, Arc::new(CountingHandler::default())).await;
+    let pool = pool(config());
+    let allocations = || crate::peer::pool::KEY_ALLOCATIONS.with(|count| count.get());
+    let before = allocations();
+
+    pool.request(PEER, listener.addr, forward())
+        .await
+        .expect("first");
+    assert_eq!(allocations() - before, 1, "the miss builds the key once");
+    for _ in 0..50 {
+        pool.request(PEER, listener.addr, forward())
+            .await
+            .expect("pooled");
+    }
+    assert_eq!(allocations() - before, 1, "a hit must not build a key");
+    assert_eq!(pool.peer_count(), 1);
+
+    pool.shutdown().await;
+    listener.stop().await;
+}
+
+/// **A peer nobody is using is evicted**, and the next request makes a fresh
+/// entry for it.
+#[tokio::test]
+async fn an_idle_peer_is_evicted_and_comes_back_on_demand() {
+    let listener = Listener::start(PEER, Arc::new(CountingHandler::default())).await;
+    let pool = pool(PeerTransportConfig {
+        idle_timeout: Duration::from_millis(1),
+        ..config()
+    });
+    pool.request(PEER, listener.addr, forward())
+        .await
+        .expect("first");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    pool.reap().await;
+    assert_eq!(pool.peer_count(), 0);
+
+    pool.request(PEER, listener.addr, forward())
+        .await
+        .expect("after eviction");
+    assert_eq!(pool.peer_count(), 1);
+
+    pool.shutdown().await;
+    listener.stop().await;
 }

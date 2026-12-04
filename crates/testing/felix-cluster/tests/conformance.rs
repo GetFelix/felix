@@ -173,6 +173,11 @@ async fn a_moved_shard_converges_on_the_new_owner() -> Result<()> {
 
     let new_owner = cluster.move_shard(STREAM).await?;
     assert_ne!(new_owner, before.leader, "the shard did not move");
+    // Placement names a Raft shard's new leader before the group hands
+    // leadership over.
+    cluster
+        .await_raft_leaders_placed(std::time::Duration::from_secs(60))
+        .await?;
 
     let after = cluster.shard_assignments().await?;
     let after = after.get(&key).expect("assigned").clone();
@@ -243,108 +248,6 @@ async fn a_moved_shard_converges_on_the_new_owner() -> Result<()> {
     .expect("subscription failed")
     .expect("subscription closed");
     assert_eq!(event.payload, payload);
-
-    cluster.shutdown().await;
-    Ok(())
-}
-
-/// A broker that cannot renew its lease stops serving.
-///
-/// This is the fence from `docs/replication-design.md`, end to end, and it is
-/// what closes the write-loss path in #239: a broker whose authority has lapsed
-/// refuses rather than writing a shard someone else may already lead.
-///
-/// The control plane is stopped rather than the network cut, because that is the
-/// partition this harness can produce — and it is the same loss of authority
-/// from the broker's point of view.
-#[serial]
-#[tokio::test]
-async fn a_broker_that_cannot_renew_its_lease_stops_serving() -> Result<()> {
-    let mut cluster = Cluster::start(config(3)).await?;
-    let owner = cluster.owner(STREAM).await?;
-
-    // Serving normally, on a lease it is renewing.
-    cluster
-        .publish_via(&owner, STREAM, b"while-leased".to_vec())
-        .await
-        .expect("a leased broker must serve");
-
-    cluster.stop_control_plane().await;
-
-    // The lease outlives a brief outage — that is the point of a lease — and
-    // then lapses. The harness runs a 1s expiry window, so this is a wide
-    // margin around a short wait.
-    //
-    // A deadline rather than an attempt count, for the reason above: the
-    // attempts that cost real time here are the ones that *succeed*, and a
-    // count is only a duration if they all cost about the same.
-    let mut refused = false;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while std::time::Instant::now() < deadline {
-        if cluster
-            .publish_via(&owner, STREAM, b"after-expiry".to_vec())
-            .await
-            .is_err()
-        {
-            refused = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(
-        refused,
-        "{owner} kept accepting writes after it could no longer renew its lease",
-    );
-
-    cluster.shutdown().await;
-    Ok(())
-}
-
-/// A shard fenced halfway through a move refuses, and says the refusal is
-/// safe to retry.
-///
-/// Held fenced rather than caught in passing: placement is not stepped past
-/// the fence, so the refusal is there to be seen for as long as the test
-/// looks, instead of in whatever window a live move happens to leave.
-#[serial]
-#[tokio::test]
-async fn a_publish_refused_during_a_move_is_retryable() -> Result<()> {
-    let cluster = Cluster::start(ClusterConfig {
-        nodes: 3,
-        streams: vec![StreamSpec::replicated(STREAM, 1, 3)],
-        ..Default::default()
-    })
-    .await?;
-    let owner = cluster.fence_shard(STREAM).await?;
-
-    // The owner hears of the fence from its assignment feed.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let refusal = loop {
-        match cluster
-            .publish_via(&owner, STREAM, b"mid-move".to_vec())
-            .await
-        {
-            Err(err) => break err,
-            Ok(()) if std::time::Instant::now() < deadline => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Ok(()) => panic!("{owner} kept serving {STREAM} after it was fenced"),
-        }
-    };
-    // Asserted without formatting the refusal: it arrived over TLS, and a
-    // failure message is not where that belongs.
-    let typed = scenarios::broker_error(&refusal).expect("a refusal during a move had no code");
-    assert!(
-        matches!(
-            typed.code,
-            ErrorCode::ShardUnavailable | ErrorCode::NotLeader
-        ),
-        "a refusal during a move was not typed as an unavailable shard",
-    );
-    assert!(
-        matches!(typed.retry, RetryClass::Retry | RetryClass::Redirect),
-        "a refusal during a move was not sent as safe to retry",
-    );
 
     cluster.shutdown().await;
     Ok(())

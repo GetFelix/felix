@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-Rust 1.99, edition 2024. The `Taskfile.yml` shortcuts are the source of truth. CI runs the same ones.
+Rust 1.100, edition 2024. The `Taskfile.yml` shortcuts are the source of truth. CI runs the same ones.
 
 ```bash
 task lint          # cargo fmt --check + clippy --workspace --all-targets --all-features -D warnings
@@ -65,7 +65,9 @@ A publish crosses four components in a fixed order, and the order matters:
 4. **Fanout** happens after durability, via `stream/delivery.rs`. One `DeliveryEnvelope` is shared by
    every subscriber and caches its encoded frame, so a publish is encoded once regardless of
    fanout. There is a second cached encoding when some subscribers negotiated event offsets and
-   others did not.
+   others did not. On Raft the batch joins the stream's commit hold, gives up its turn and is
+   answered *before* the fanout. The hold's single release keeps delivery in offset order
+   (`publish/proposed.rs`, `release_passes` in `publish/completion.rs`).
 
 Reordering these is almost always a bug. Several past defects came from doing things in "the natural order",
 e.g. reading history before registering a subscriber loses any publish landing in between.
@@ -102,8 +104,10 @@ Per-subscriber bounded queues with an explicit overflow policy (`SubQueuePolicy`
 `DropNew`). A publisher never blocks on a slow subscriber. `handlers/subscribe/feeder.rs`
 and `event_writer.rs` do per-subscriber batching and writing behind a lane manager.
 
-Because dropping is the default, **a subscriber can silently miss records**. That is why
-delivered events carry log offsets for durable streams: a jump in offsets is exactly a drop.
+Because dropping is the default, **a slow subscriber loses records**: its subscription ends
+with `subscription_lagged` at the first dropped batch, naming the offset to resume from.
+Delivered events carry log offsets for durable streams, so a reader that resumes can tell
+exactly what it missed.
 
 ### Wire protocol uses capability negotiation instead of versions
 

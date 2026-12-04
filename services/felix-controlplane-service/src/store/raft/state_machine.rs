@@ -120,6 +120,9 @@ pub(crate) type NodeReset = Box<dyn Fn(Option<&str>) + Send + Sync>;
 
 impl MetadataStateMachine {
     pub fn new(store: Arc<InMemoryStore>) -> Self {
+        // History starts at the first applied level-57 entry, the same index
+        // on every member.
+        store.without_target_history();
         Self {
             store,
             applied: tokio::sync::RwLock::new(AppliedIds::default()),
@@ -165,9 +168,57 @@ impl MetadataStateMachine {
             .await
             .unwrap_or_default()
             .into_iter()
-            .map(|feature| MetaCommand::FinalizeFleetFeature { feature }.version())
+            .map(finalized_level)
             .fold(self.levels_used(), u16::max);
         self.floor.store(floor, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether an entry holds an unformed set and marks a group formed
+    /// (#2794): when it says so, or once the join floor is at the level
+    /// that knows the hold. The floor only rises and is the same on every
+    /// member at each entry, so a proposer that counted a down member low
+    /// cannot lift a hold the group has already relied on.
+    fn holds_unformed(&self, carried: bool) -> bool {
+        use crate::raft::AppStateMachine;
+        carried || self.join_floor() >= super::FIRST_FORM_LEVEL
+    }
+
+    /// Whether a floor entry takes voters only from a vouched reporter
+    /// (#2909): carried by the entry, or the join floor is at the level
+    /// that knows it, so every member decides the same.
+    fn vouches_voters(&self, carried: bool) -> bool {
+        use crate::raft::AppStateMachine;
+        carried || self.join_floor() >= super::VOUCHED_VOTERS_LEVEL
+    }
+
+    /// Whether a floor entry records its reporter as the group's elected
+    /// broker: carried by the entry, or the join floor is at the level
+    /// that knows it.
+    fn notes_leader(&self, carried: bool) -> bool {
+        use crate::raft::AppStateMachine;
+        carried || self.join_floor() >= super::RAFT_LEADER_LEVEL
+    }
+
+    /// The set holds an entry applies: the unformed hold as
+    /// [`Self::holds_unformed`] decides, and the formed group's hold (#2905)
+    /// once the join floor is at the level that knows it. The target counter
+    /// is kept when the entry says so or the floor knows it. Every member
+    /// reads the same floor at each entry, so all apply the same hold.
+    fn set_hold(&self, carried: bool, keep_counter: bool) -> crate::store::memory::SetHold {
+        use crate::raft::AppStateMachine;
+        crate::store::memory::SetHold {
+            unformed: self.holds_unformed(carried),
+            formed: self.join_floor() >= super::FORMED_SET_LEVEL,
+            counter: keep_counter || self.join_floor() >= super::TARGET_COUNTER_LEVEL,
+        }
+    }
+
+    /// Whether a copy id entry keeps its epoch's seed and checks the
+    /// reported epoch: when it says so, or once the join floor is at the
+    /// level that knows both, like [`Self::holds_unformed`].
+    fn keeps_epochs(&self, carried: bool) -> bool {
+        use crate::raft::AppStateMachine;
+        carried || self.join_floor() >= super::REFORM_RECORD_LEVEL
     }
 
     fn raise_floor(&self, level: u16) {
@@ -203,11 +254,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_tenant(
                     &tenant_id,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -223,11 +276,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_namespace(
                     &key,
                     cleanup(take_shards, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -256,11 +311,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_stream(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -289,11 +346,13 @@ impl MetadataStateMachine {
                 incarnations,
                 unassign,
                 names,
+                fence,
             } => store
                 .apply_delete_cache(
                     &key,
                     cleanup(take_reports, unassign),
                     decide(incarnations, names),
+                    fence,
                 )
                 .await
                 .map(|()| MetaResponse::Unit)
@@ -336,11 +395,8 @@ impl MetadataStateMachine {
                     })
                     .map_err(Into::into)
             }
-            MetaCommand::FinalizeFleetFeature { feature } => {
-                let level = MetaCommand::FinalizeFleetFeature {
-                    feature: feature.clone(),
-                }
-                .version();
+            MetaCommand::FinalizeFleetFeature { feature, .. } => {
+                let level = finalized_level(feature.clone());
                 let enabled = store.finalize_fleet_feature(&feature).await?;
                 self.raise_floor(level);
                 Ok(MetaResponse::FleetFeatures { enabled })
@@ -350,11 +406,13 @@ impl MetadataStateMachine {
                 .await
                 .map(|node| MetaResponse::Node { node })
                 .map_err(Into::into),
+            // `forget_reports` dropped stamps from the replica reports, which
+            // went with the hybrid.
             MetaCommand::DeleteNode {
                 node_id,
-                forget_reports,
+                forget_reports: _,
             } => {
-                store.apply_delete_node(&node_id, forget_reports).await?;
+                store.delete_node(&node_id).await?;
                 self.node_reset(Some(&node_id));
                 Ok(MetaResponse::Unit)
             }
@@ -383,8 +441,15 @@ impl MetadataStateMachine {
                 assignment,
                 seq_generation,
                 start_placed,
+                hold_unformed,
+                keep_counter,
             } => store
-                .apply_put_shard_assignment(assignment, seq_generation, start_placed)
+                .apply_put_shard_assignment(
+                    assignment,
+                    seq_generation,
+                    start_placed,
+                    self.set_hold(hold_unformed, keep_counter),
+                )
                 .await
                 .map(|assignment| MetaResponse::Assignment { assignment })
                 .map_err(Into::into),
@@ -393,7 +458,12 @@ impl MetadataStateMachine {
                 expected_generation,
                 seq_generation,
             } => store
-                .put_shard_assignment_unfenced_if(assignment, expected_generation, seq_generation)
+                .put_shard_assignment_unfenced_if(
+                    assignment,
+                    expected_generation,
+                    seq_generation,
+                    self.set_hold(false, false),
+                )
                 .await
                 .map(assignment_written)
                 .map_err(Into::into),
@@ -405,6 +475,8 @@ impl MetadataStateMachine {
                 at_least,
                 record_previous,
                 start_placed,
+                hold_unformed,
+                keep_counter,
             } => store
                 .apply_put_shard_assignment_if(
                     assignment,
@@ -414,23 +486,7 @@ impl MetadataStateMachine {
                     at_least,
                     record_previous,
                     start_placed,
-                )
-                .await
-                .map(assignment_written)
-                .map_err(Into::into),
-            MetaCommand::AdoptElectedLeader {
-                key,
-                expected_generation,
-                elected,
-                elected_set,
-                own_leader_set,
-            } => store
-                .apply_adopt_elected_leader(
-                    &key,
-                    expected_generation,
-                    &elected,
-                    elected_set,
-                    own_leader_set,
+                    self.set_hold(hold_unformed, keep_counter),
                 )
                 .await
                 .map(assignment_written)
@@ -469,19 +525,6 @@ impl MetadataStateMachine {
                     taken: lease.taken,
                 })
             }
-            MetaCommand::RecordReplicaReport {
-                report,
-                leader,
-                readmit,
-            } => store
-                .apply_replica_report(report, leader.as_deref(), readmit)
-                .await
-                .map(|written| match written {
-                    crate::store::ReportWrite::Stored => MetaResponse::Unit,
-                    crate::store::ReportWrite::Stale => MetaResponse::StaleReport,
-                    crate::store::ReportWrite::NotLeader => MetaResponse::NotLeaderReport,
-                })
-                .map_err(Into::into),
             MetaCommand::RecordClusterIdentity {
                 group_id,
                 shard_engine,
@@ -500,13 +543,64 @@ impl MetadataStateMachine {
                 .await
                 .map(|_| MetaResponse::Unit)
                 .map_err(Into::into),
+            MetaCommand::RecordAudit { entries } => {
+                store.apply_record_audit(entries).await;
+                Ok(MetaResponse::Unit)
+            }
+            MetaCommand::StartReformedEpoch { key, start } => store
+                .apply_start_reformed_epoch(&key, &start)
+                .await
+                .map(|assignment| MetaResponse::Assignment { assignment })
+                .map_err(Into::into),
+            MetaCommand::StartAloneEpoch {
+                key,
+                node_id,
+                start,
+            } => store
+                .apply_start_alone_epoch(&key, &node_id, &start)
+                .await
+                .map(|assignment| MetaResponse::Assignment { assignment })
+                .map_err(Into::into),
+            MetaCommand::RecordStreamStopped {
+                node_id,
+                kind,
+                key,
+                incarnation,
+            } => Ok(MetaResponse::StreamStopped {
+                fenced: store
+                    .apply_record_stream_stopped(&node_id, kind, &key, incarnation)
+                    .await,
+            }),
+            MetaCommand::AbandonRaftEpoch { key, start } => store
+                .apply_abandon_raft_epoch(&key, &start)
+                .await
+                .map(|assignment| MetaResponse::Assignment { assignment })
+                .map_err(Into::into),
             MetaCommand::DeclareNodeDead { node_id } => store
                 .apply_declare_node_dead(&node_id)
                 .await
                 .map(|declared| MetaResponse::DeclaredDead { declared })
                 .map_err(Into::into),
-            MetaCommand::RecordRaftFloors { node_id, floors } => Ok(MetaResponse::Count {
-                count: u64::from(store.apply_record_raft_floors(&node_id, &floors).await),
+            MetaCommand::RecordRaftFloors {
+                node_id,
+                floors,
+                mark_formed,
+                vouched_voters,
+                note_leader,
+            } => Ok(MetaResponse::Count {
+                count: u64::from(
+                    store
+                        .apply_record_raft_floors(
+                            &node_id,
+                            &floors,
+                            crate::store::memory::FloorRules {
+                                mark_formed: self.holds_unformed(mark_formed),
+                                vouched_voters: self.vouches_voters(vouched_voters),
+                                note_leader: self.notes_leader(note_leader),
+                            },
+                        )
+                        .await,
+                ),
             }),
             MetaCommand::RecordRaftCopyId {
                 key,
@@ -516,6 +610,9 @@ impl MetadataStateMachine {
                 copy_id,
                 keep_ordered,
                 shard_incarnation,
+                hold_target: _,
+                group_epoch,
+                keep_seed,
             } => store
                 .apply_record_raft_copy_id(
                     &key,
@@ -526,6 +623,9 @@ impl MetadataStateMachine {
                     keep_ordered,
                     shard_incarnation,
                     true,
+                    self.set_hold(false, false).formed,
+                    group_epoch,
+                    self.keeps_epochs(keep_seed),
                 )
                 .await
                 .map(|changed| MetaResponse::Count {
@@ -600,16 +700,31 @@ impl MetadataStateMachine {
                 tenant_id,
                 principal_ids,
                 revoked_at,
-            } => store
-                .revoke_principals(&tenant_id, principal_ids, revoked_at)
-                .await
-                .map(|()| MetaResponse::Unit)
-                .map_err(Into::into),
+                assertions,
+            } => if assertions {
+                store
+                    .revoke_principals_explicitly(&tenant_id, principal_ids, revoked_at)
+                    .await
+            } else {
+                store
+                    .revoke_principals(&tenant_id, principal_ids, revoked_at)
+                    .await
+            }
+            .map(|()| MetaResponse::Unit)
+            .map_err(Into::into),
             MetaCommand::PurgeExpiredRefreshTokens { before_secs } => store
                 .purge_expired_refresh_tokens(before_secs)
                 .await
                 .map(|count| MetaResponse::Count { count })
                 .map_err(Into::into),
+            MetaCommand::ClaimJti {
+                issuer,
+                jti,
+                until,
+                now_secs,
+            } => Ok(MetaResponse::JtiClaim {
+                claim: store.apply_claim_jti(&issuer, &jti, until, now_secs).await,
+            }),
             MetaCommand::UpsertIdpIssuer { tenant_id, issuer } => store
                 .upsert_idp_issuer(&tenant_id, issuer)
                 .await
@@ -760,6 +875,9 @@ impl MetadataStateMachine {
                             )
                         })?;
                 }
+                // An import replaces what the group holds, never its record
+                // of who did what, the import included.
+                state.audit = store.audit_log().await;
                 store.import_state(state).await?;
                 if let Some(identity) = kept {
                     let adopts_existing = store.held_data_catalog().await;
@@ -801,9 +919,13 @@ impl AppStateMachine for MetadataStateMachine {
                 // Raised whether or not the command succeeds: a member that
                 // cannot decode it diverges either way.
                 if level > RELEASED_LEVEL {
-                    self.levels_used
+                    let before = self
+                        .levels_used
                         .fetch_max(level, std::sync::atomic::Ordering::SeqCst);
                     self.raise_floor(level);
+                    if before < super::STREAM_FENCE_LEVEL && level >= super::STREAM_FENCE_LEVEL {
+                        self.store.start_target_history().await;
+                    }
                 }
                 self.dispatch(command).await
             }
@@ -863,6 +985,11 @@ impl AppStateMachine for MetadataStateMachine {
         *self.applied.write().await = applied;
         self.levels_used
             .store(levels_used, std::sync::atomic::Ordering::SeqCst);
+        // A snapshot from before the level holds no history, and the members
+        // that applied the log since recorded none either.
+        self.store
+            .record_targets(levels_used >= super::STREAM_FENCE_LEVEL)
+            .await;
         self.recompute_floor().await;
         self.node_reset(None);
     }
@@ -873,6 +1000,10 @@ impl AppStateMachine for MetadataStateMachine {
 
     fn settle_for_level(&self, command: &[u8], level: u16) -> Result<Option<Vec<u8>>, Vec<u8>> {
         crate::store::raft::command::settle_for_level(command, level)
+    }
+
+    fn peer_may_propose(&self, command: &[u8], caller: Option<crate::raft::NodeId>) -> bool {
+        crate::store::raft::command::peer_may_propose(command, caller)
     }
 
     fn depends_on_level(&self, command: &[u8]) -> bool {
@@ -889,7 +1020,52 @@ impl AppStateMachine for MetadataStateMachine {
     fn join_floor(&self) -> u16 {
         self.floor.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// What [`Self::apply`] raises the floor to for `command` when it
+    /// succeeds. A command that fails at apply raises nothing, so this
+    /// can read high; it never reads low.
+    fn floor_of(&self, command: &[u8]) -> u16 {
+        floor_of(command)
+    }
 }
+
+/// The join floor applying `command` raises: its level above
+/// [`RELEASED_LEVEL`], or the level a finalized feature needs, including
+/// each feature an import brings. An entry this build cannot decode raises
+/// nothing here, as in apply.
+fn floor_of(command: &[u8]) -> u16 {
+    let Ok((command, level)) = decode_command_with_level(command) else {
+        return 0;
+    };
+    let used = if level > RELEASED_LEVEL { level } else { 0 };
+    match command {
+        MetaCommand::FinalizeFleetFeature { feature, .. } => used.max(finalized_level(feature)),
+        MetaCommand::ImportState { state, .. } => state
+            .fleet_enabled
+            .iter()
+            .cloned()
+            .map(finalized_level)
+            .fold(used, u16::max),
+        _ => used,
+    }
+}
+
+/// The floor a finalized `feature` sets, as apply and
+/// [`MetadataStateMachine::recompute_floor`] work it out.
+fn finalized_level(feature: String) -> u16 {
+    MetaCommand::FinalizeFleetFeature {
+        feature,
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    }
+    .version()
+}
+
+/// Snapshot state fields retired with the hybrid. Accepted on load and
+/// ignored: `replica_reports` held the hybrid leaders' reports, which nothing
+/// reads now.
+const RETIRED_STATE_FIELDS: &[&str] = &["replica_reports"];
 
 /// Panics if the snapshot carries fields this build would drop.
 ///
@@ -902,7 +1078,18 @@ fn refuse_unknown_fields(
     applied: &AppliedIds,
     levels_used: u16,
 ) {
-    let original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    let mut original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    // A retired field is known, not new: an older snapshot may carry it, and
+    // it is read as nothing.
+    let state_object = match original.get_mut("state") {
+        Some(state) => state.as_object_mut(),
+        None => original.as_object_mut(),
+    };
+    if let Some(state_object) = state_object {
+        for field in RETIRED_STATE_FIELDS {
+            state_object.remove(*field);
+        }
+    }
     // Compared in whichever of the two shapes it arrived in.
     let decoded = if original.get("state").is_some() {
         let mut decoded = serde_json::json!({ "state": state, "applied": applied });

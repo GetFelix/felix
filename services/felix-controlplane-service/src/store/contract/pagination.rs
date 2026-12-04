@@ -139,8 +139,14 @@ fn assignment(kind: ShardKind, shard: u32, leader: &str) -> ShardAssignment {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     }
 }

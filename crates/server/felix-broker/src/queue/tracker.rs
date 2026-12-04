@@ -5,10 +5,10 @@
 //! consumer and not yet settled, offsets whose consumer stopped answering, and
 //! the bookkeeping that turns acknowledgements into cursor movement.
 //!
-//! **In memory, on the hybrid.** A hybrid leader that dies loses what was in
-//! flight, and the group resumes from its durable cursor, so those records are
-//! delivered again. On a Raft shard every hand-out and extension is also a
-//! group entry, and a new leader rebuilds the claims with
+//! **In memory.** A leader that dies loses what was in flight, and the group
+//! resumes from its durable cursor, so those records are delivered again.
+//! On a Raft shard every hand-out and extension is also a group entry, and
+//! a new leader rebuilds the claims with
 //! [`GroupTracker::restore_claim`].
 //!
 //! Pure logic with the clock passed in, so every rule here is testable without
@@ -56,7 +56,7 @@ pub(crate) struct GroupTracker {
     /// counting an attempt. Cleared with the claim.
     reclaimed: BTreeSet<u64>,
     /// Claims rebuilt from a Raft shard's table and still standing. Many may
-    /// be acks ahead of the cursor that were never written, so they do not
+    /// be held by consumers that went with the old leader, so they do not
     /// count against `max_in_flight`: a new leader would otherwise answer
     /// every poll empty until they lapse. Cleared with the claim.
     restored: BTreeSet<u64>,
@@ -126,6 +126,12 @@ impl GroupTracker {
     /// again after a nack or a lapsed claim.
     pub(crate) fn outstanding(&self) -> (usize, usize) {
         (self.in_flight.len(), self.redeliver.len())
+    }
+
+    /// Whether `offset` is handed out and unsettled. Only a poll makes a
+    /// claim, and only on a record.
+    pub(crate) fn holds_claim(&self, offset: u64) -> bool {
+        self.in_flight.contains_key(&offset)
     }
 
     /// Bound how many offsets may be handed out and unsettled at once.

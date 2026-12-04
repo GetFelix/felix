@@ -11,6 +11,10 @@ pub const ACTION_RBAC_ASSIGNMENT_MANAGE: &str = "rbac.assignment.manage";
 pub const ACTION_TENANT_MANAGE: &str = "tenant.manage";
 pub const ACTION_NS_MANAGE: &str = "ns.manage";
 pub const ACTION_STREAM_MANAGE: &str = "stream.manage";
+/// Create streams, and nothing else: no read, change, delete, trim or mount.
+/// Granted over stream objects only. Checked by the control plane alone, so it
+/// is never put in a broker token; see `exchange::for_audience`.
+pub const ACTION_STREAM_CREATE: &str = "stream.create";
 pub const ACTION_CACHE_MANAGE: &str = "cache.manage";
 pub const ACTION_STREAM_PUBLISH: &str = "stream.publish";
 pub const ACTION_STREAM_SUBSCRIBE: &str = "stream.subscribe";
@@ -37,6 +41,9 @@ pub const ACTION_NODE_MANAGE: &str = "node.manage";
 /// (`/token/delegate`). Granted over `tenant:{tenant_id}`, and never implied
 /// by `tenant.manage`: acting for a tenant's users is a separate decision.
 pub const ACTION_TOKEN_DELEGATE: &str = "token.delegate";
+/// Read the audit log (`GET /v1/audit`). Cluster-scoped, and not implied by
+/// `node.view` or `node.manage`, so a broker's credential cannot read it.
+pub const ACTION_AUDIT_VIEW: &str = "audit.view";
 
 /// Validate and normalize RBAC action names.
 pub fn canonical_action(action: &str) -> Option<&'static str> {
@@ -47,6 +54,7 @@ pub fn canonical_action(action: &str) -> Option<&'static str> {
         ACTION_TENANT_MANAGE => Some(ACTION_TENANT_MANAGE),
         ACTION_NS_MANAGE => Some(ACTION_NS_MANAGE),
         ACTION_STREAM_MANAGE => Some(ACTION_STREAM_MANAGE),
+        ACTION_STREAM_CREATE => Some(ACTION_STREAM_CREATE),
         ACTION_CACHE_MANAGE => Some(ACTION_CACHE_MANAGE),
         ACTION_STREAM_PUBLISH => Some(ACTION_STREAM_PUBLISH),
         ACTION_STREAM_SUBSCRIBE => Some(ACTION_STREAM_SUBSCRIBE),
@@ -58,6 +66,7 @@ pub fn canonical_action(action: &str) -> Option<&'static str> {
         ACTION_NODE_VIEW => Some(ACTION_NODE_VIEW),
         ACTION_NODE_MANAGE => Some(ACTION_NODE_MANAGE),
         ACTION_TOKEN_DELEGATE => Some(ACTION_TOKEN_DELEGATE),
+        ACTION_AUDIT_VIEW => Some(ACTION_AUDIT_VIEW),
         _ => None,
     }
 }
@@ -557,6 +566,9 @@ pub fn validate_new_rule_allowed(
         && !matches!(action, ACTION_CACHE_READ | ACTION_CACHE_WRITE)
     {
         return Err("a cache key object only takes cache.read or cache.write".to_string());
+    }
+    if action == ACTION_STREAM_CREATE && !matches!(parsed, ParsedObject::Stream { .. }) {
+        return Err("stream.create takes a stream object".to_string());
     }
     if is_lease_template(&parsed) && !lease_template_takes(&rule.object, action) {
         return Err(

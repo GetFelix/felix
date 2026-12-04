@@ -173,6 +173,15 @@ Three details are load-bearing:
 - **An unroutable operation is refused, not served locally.** A local write for
   a key this broker does not own is the divergence, so it is a refusal even
   though refusing is the less helpful answer.
+- **A forwarded write whose outcome is unknown is answered as unknown.** The
+  owner may have taken the write and lost leadership, or timed out, before it
+  committed; the answer to it may be lost on the way back. The client is told
+  `unacknowledged` when the owner lost leadership or the answer never came,
+  and `storage` when the owner's commit wait ran out. Both are
+  `outcome_unknown`, never a retryable code, because the write may still land
+  and a re-send would apply it a second time. A write refused before it was
+  written (the owner did not lead, its lease had lapsed, or the shard was not
+  open) stays retryable as `shard_unavailable`.
 - **A failed read is an error, not a miss.** Reporting a miss would let a client
   conclude a key does not exist when it does, on the owner.
 - **A failed write is an error, never an acknowledgement.** A put or delete the
@@ -306,6 +315,33 @@ making the situation legible. Refused together with `from_offset`: the replay
 already reconstructs the state a retained start shortcuts, and serving both
 would deliver every value twice.
 
+On a Raft cache shard any member serves a watch, and a follower's applied
+state can trail a put its leader already acknowledged. There is no shard
+log to replay, so while the shard is watched on any member every member
+keeps its latest applied changes in memory (see
+[per-shard-raft.md](per-shard-raft.md), "Watches"), and a resume from an
+offset still kept is replayed from them, on whichever member it lands. A
+resume from older than that, a watch from offset 0 on a shard nobody
+watched included, is replayed from the member's Raft log: it folds the
+entries above its snapshot into a copy of the snapshot's state and hands
+out the changes from the resume offset to its applied edge. Only a resume
+from at or below the snapshot's entry is resnapshotted, because those
+changes are compacted into it.
+That decision reads only the snapshot's covered index, not the file. A
+replay holds the snapshot and a restored copy of the cache in memory, so a
+group runs at most two at once and further resumes wait their turn. A
+replay that takes long enough to overflow the watch's live queue is not
+handed out, because the client would resume below the recorded changes and
+start it again: the watch registers afresh and is resnapshotted.
+A join that hands out state, a retained watch or a resnapshotted resume,
+passes the group's read barrier first, the same one a
+history read uses: the follower applies the leader's read index before it
+takes the snapshot, so the set holds every put acknowledged before the watch
+began. A live-only watch and a replayed resume hand out no state and skip
+the barrier: the changes they miss arrive live. A barrier
+that cannot complete (no leader known, no answer in time) is refused as
+retryable.
+
 **TTL expiry is a change.** When an entry's TTL passes, the shard's leader
 writes a delete for it in its next expiry pass (see [TTL](#ttl): at most 1024
 per shard per pass, so a mass expiry lags), and a watch delivers it like any
@@ -320,6 +356,28 @@ bypass `put` and fire no observer, which is correct: the follower serves no
 watches, and a client whose broker fails re-establishes against the promoted
 owner by offset. The rebuilt index and continued offset space are what make
 that resume land exactly where the old watch left off.
+
+**On a Raft cache shard** the same contract holds, with the group's log in
+place of the shard's. Every member that knows its leader serves watches,
+follower or leader, from the changes its applied entries make, so a watch
+needs no commit gate and survives a change of leader. The live edge is one
+past the last applied entry, and offsets are entry indexes. Three things
+differ. The edge is the serving member's own, so a watch on a follower that
+is behind can start from a value older than the leader's latest; the newer
+one follows as a change. The group keeps change history only in each
+member's memory while the shard is watched, so a resume from below the
+oldest change a member kept is a resnapshot rather than a replay, and a
+resume from past the edge waits for the member to catch up. And a snapshot install replaces the
+state whole, so it ends the shard's watches as `cache_watch_lagged` at the
+first entry they were not told of. A member that loses its leader ends
+them at the same point, but as `shard_moved` with no new owner named for a
+client that follows moves, so a cluster client's watch carries on through
+the election at whichever member serves the shard next instead of ending.
+A broker that runs its caches on Raft but has no member of the shard open
+yet, at startup or before placement reaches it after a failover, refuses
+the watch as retryable `shard_unavailable`. Its own cache store is never
+written on Raft, so a watch served from it would join an empty log.
+See [per-shard-raft.md](per-shard-raft.md#cache-and-counters).
 
 ## Counters, beside the cache
 

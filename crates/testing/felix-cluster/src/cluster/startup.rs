@@ -10,6 +10,15 @@ use crate::node::{FAILURE_LOG_LINES, broker_binary, spawn_broker};
 use crate::proxy::Links;
 use crate::{ClusterConfig, ControlPlane, wait};
 
+/// Keys read per broker for each shard of a probed cache. Hashed over the
+/// shards, each one goes unprobed with odds near e^-16, about 1 in 10^7.
+const CACHE_PROBE_KEYS_PER_SHARD: u32 = 16;
+
+/// How long a start waits for new Raft groups to hand their first leadership
+/// to placement's leaders. A hand-over that fails once waits out a backoff
+/// of about half a minute before the next try.
+const RAFT_LEADERS_PLACED_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How many times a broker may be started before the cluster gives up on it.
 ///
 /// More than one because port selection is inherently racy: a port is probed,
@@ -26,6 +35,10 @@ impl Cluster {
     /// each one placeable, every stream's shards have a leader, and the leader
     /// has opened them. A publish issued the moment this returns is expected to
     /// succeed.
+    ///
+    /// On Raft it also waits until each shard is led by the broker placement
+    /// names, so [`Cluster::owner`] names the broker that serves. A test of
+    /// the hand-over itself sets `ClusterConfig::pending_raft_hand_overs`.
     pub async fn start(config: ClusterConfig) -> Result<Self> {
         if config.nodes == 0 {
             bail!("a cluster needs at least one broker");
@@ -43,12 +56,9 @@ impl Cluster {
             expiry_timeout_ms: config.node_expiry.as_millis() as u64,
             ..crate::controlplane::LIVENESS
         };
-        // A broker refuses a control plane that names another engine, so
-        // Raft brokers get a Raft control plane unless the test picks one.
-        let engine = config
-            .control_plane_engine
-            .as_deref()
-            .or(config.raft_brokers().then_some("raft"));
+        // A broker refuses a control plane that names another engine. Reading
+        // it here also stops a stale `FELIX_TEST_SHARD_ENGINE=hybrid` early.
+        let engine = Some(crate::config::default_engine());
         let control_plane = if config.metadata_group {
             ControlPlane::start_group(&config.tenant_id, liveness, engine).await?
         } else {
@@ -107,14 +117,17 @@ impl Cluster {
             cluster.await_brokers_ready().await?;
             cluster.await_registered().await?;
             cluster.await_cluster_ready(&config).await?;
-            if config.joint_fence {
+            // Last, so nothing above can start an election after it. The
+            // broker that formed a Raft group still leads most of them here,
+            // and each hand-over to placement's leader moves the owner a
+            // test is about to read and refuses publishes while it elects.
+            if config.awaits_placed_raft_leaders() {
                 cluster
-                    .finalize_fleet_features(
-                        &["majority_ack", "joint_fence"],
-                        Duration::from_secs(20),
-                    )
+                    .await_raft_leaders_placed(RAFT_LEADERS_PLACED_TIMEOUT)
                     .await
-                    .context("enable joint_fence")?;
+                    .context(
+                        "set ClusterConfig::pending_raft_hand_overs to start without this wait",
+                    )?;
             }
             anyhow::Ok(())
         }
@@ -137,6 +150,19 @@ impl Cluster {
     /// steps placement itself.
     pub async fn create_stream(&self, spec: &crate::StreamSpec) -> Result<()> {
         create_stream(
+            &self.http,
+            &self.control_plane().base_url,
+            &self.config,
+            &self.credentials.admin_token(),
+            spec,
+        )
+        .await
+    }
+
+    /// Create a cache on the running cluster. Nothing is placed or waited
+    /// for, as with [`Self::create_stream`].
+    pub async fn create_cache(&self, spec: &crate::CacheSpec) -> Result<()> {
+        create_cache(
             &self.http,
             &self.control_plane().base_url,
             &self.config,
@@ -310,6 +336,27 @@ impl Cluster {
             .await?;
         }
 
+        // A cache shard that is placed but not yet open on its owner refuses
+        // every operation as still opening, so a stream publish says nothing
+        // about caches. Read enough keys through every broker to reach each
+        // shard; a read of an absent key changes nothing.
+        for spec in &config.caches {
+            let cache = spec.name.clone();
+            let shards = spec.shards;
+            wait::until(
+                READY_TIMEOUT,
+                &format!("every broker to serve cache {cache}"),
+                || {
+                    let cache = cache.clone();
+                    async move {
+                        self.control_plane().place_shards().await;
+                        self.probe_cache(&cache, shards).await.is_ok()
+                    }
+                },
+            )
+            .await?;
+        }
+
         // The probe above is unkeyed, so it lands on shard 0 the instant shard 0
         // opens and says nothing about whether a broker knows how *wide* a
         // stream is. That matters because a keyed publish resolves its shard
@@ -355,26 +402,6 @@ impl Cluster {
             outcome.moved == 0 && outcome.waiting == 0
         })
         .await?;
-        // Settled is not failover-ready. A shard that has just opened, often
-        // after fencing its replicas, has not reported yet, and a leader killed
-        // before its first report leaves a shard placement will never promote.
-        // The probe above only proves shard 0 serves.
-        // A Raft shard's group elects its own leader: nothing is reported
-        // for placement to promote from.
-        if config.raft_brokers() {
-            return Ok(());
-        }
-        wait::until(
-            READY_TIMEOUT,
-            "every replicated shard's leader to report its replicas",
-            || async {
-                self.control_plane()
-                    .unreported_shards()
-                    .await
-                    .is_ok_and(|unreported| unreported.is_empty())
-            },
-        )
-        .await?;
         Ok(())
     }
 
@@ -391,6 +418,18 @@ impl Cluster {
             .ok_or_else(|| anyhow!("no running broker"))?;
         self.publish_via(&node.node_id, stream, b"harness-probe".to_vec())
             .await
+    }
+
+    /// Read [`CACHE_PROBE_KEYS_PER_SHARD`] keys per shard of `cache` through
+    /// every running broker: hashed over the shards, that reaches each one.
+    async fn probe_cache(&self, cache: &str, shards: u32) -> Result<()> {
+        for node in self.nodes.iter().filter(|node| node.is_running()) {
+            for key in 0..shards.max(1) * CACHE_PROBE_KEYS_PER_SHARD {
+                self.cache_get_via(&node.node_id, cache, &format!("harness-probe-{key}"))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -457,30 +496,50 @@ async fn seed_metadata(
     .await
     .context("create namespace")?;
 
+    // Before any broker registers: the first registration is where a new
+    // cluster finalizes its features.
+    if config.upgraded_fleet {
+        control_plane
+            .record_a_served_shard(&config.tenant_id)
+            .await
+            .context("start as an upgraded fleet")?;
+    }
+
     for spec in &config.streams {
         create_stream(http, base, config, token, spec).await?;
     }
 
     for spec in &config.caches {
-        let cache = &spec.name;
-        post(
-            http,
-            &format!(
-                "{base}/v1/tenants/{}/namespaces/{}/caches",
-                config.tenant_id, config.namespace
-            ),
-            token,
-            serde_json::json!({
-                "cache": cache,
-                "display_name": cache,
-                "shards": spec.shards,
-                "replication_factor": spec.replication_factor,
-                "consistency": spec.consistency,
-            }),
-        )
-        .await
-        .with_context(|| format!("create cache {cache}"))?;
+        create_cache(http, base, config, token, spec).await?;
     }
+    Ok(())
+}
+
+async fn create_cache(
+    http: &reqwest::Client,
+    base: &str,
+    config: &ClusterConfig,
+    token: &str,
+    spec: &crate::CacheSpec,
+) -> Result<()> {
+    let cache = &spec.name;
+    post(
+        http,
+        &format!(
+            "{base}/v1/tenants/{}/namespaces/{}/caches",
+            config.tenant_id, config.namespace
+        ),
+        token,
+        serde_json::json!({
+            "cache": cache,
+            "display_name": cache,
+            "shards": spec.shards,
+            "replication_factor": spec.replication_factor,
+            "consistency": spec.consistency,
+        }),
+    )
+    .await
+    .with_context(|| format!("create cache {cache}"))?;
     Ok(())
 }
 

@@ -409,12 +409,23 @@ async fn a_producer_keeps_its_sequence_across_a_planned_move() -> Result<()> {
 
     cluster.drain_node(&owner).await?;
     cluster
-        .drain_until_empty(&owner, 1, Duration::from_secs(60))
+        .drain_until_empty(&owner, Duration::from_secs(60))
         .await?;
     let new_owner = cluster.owner(STREAM).await?;
     assert_ne!(new_owner, owner);
 
-    re_send(&cluster, &new_owner, producer.producer_id(), 4).await?;
+    // The catalog can name the destination before it has taken the lead, and
+    // a stale broker answers NotLeader; the re-send is retried until it lands.
+    felix_cluster::wait::until(
+        Duration::from_secs(30),
+        "the new owner to take the re-send",
+        || async {
+            re_send(&cluster, &new_owner, producer.producer_id(), 4)
+                .await
+                .is_ok()
+        },
+    )
+    .await?;
     publish_records(&cluster, &producer, 5..7).await?;
 
     let records = replay(&cluster, &new_owner, 7).await?;
@@ -431,7 +442,9 @@ async fn a_producer_keeps_its_sequence_across_a_planned_move() -> Result<()> {
 #[serial]
 async fn a_producer_keeps_its_sequence_when_its_leader_dies() -> Result<()> {
     let mut cluster = Cluster::start(config()).await?;
-    let owner = cluster.owner(STREAM).await?;
+    let owner = cluster
+        .serving_leader(STREAM, Duration::from_secs(30))
+        .await?;
     let survivors: Vec<std::net::SocketAddr> = cluster
         .nodes
         .iter()
@@ -446,15 +459,8 @@ async fn a_producer_keeps_its_sequence_when_its_leader_dies() -> Result<()> {
     publish_records(&cluster, &producer, 0..5).await?;
 
     cluster.kill_node(&owner)?;
-    let new_owner =
-        felix_cluster::wait::until_some(Duration::from_secs(30), "a new leader", || async {
-            cluster.place_shards().await;
-            cluster
-                .owner(STREAM)
-                .await
-                .ok()
-                .filter(|leader| leader != &owner)
-        })
+    let new_owner = cluster
+        .promoted_leader(STREAM, &owner, Duration::from_secs(30))
         .await?;
 
     // The promoted broker learns of its promotion through its watch, so the

@@ -57,8 +57,13 @@ use feeder::{SubscriberRevocation, run_lane_feeder};
 use replay::{CountingSink, EventFormat, ReplayRevoked, write_history, write_replay};
 
 /// Application code on an event stream reset because this broker stopped
-/// serving the shard before the subscription went live.
+/// serving the shard before the subscription went live, and the
+/// `shard_moved` that normally says so could not be written.
 const NOT_SERVING_HERE: quinn::VarInt = quinn::VarInt::from_u32(1);
+
+/// Application code on an event stream reset because the replay failed some
+/// other way before it had written the history it owed.
+const REPLAY_FAILED: quinn::VarInt = quinn::VarInt::from_u32(2);
 
 /// Handle a subscribe request received on the bi-directional control stream.
 ///
@@ -107,14 +112,13 @@ pub(crate) async fn handle_subscribe_message(
     // only when this carries `EXT_RECORD_HEADERS`.
     peer_flags_ext: u32,
     peer_features: u32,
-    peer_features_hi: u32,
     owner: Option<&crate::serving::auth::AuthContext>,
 ) -> Result<bool> {
     let principal = owner.map(|auth| auth.subject.clone());
     let revocation = match owner {
         Some(auth) => Some(SubscriberRevocation {
             revocable: auth.revocable.clone(),
-            last_frame: revoked_frame(peer_features)?,
+            last_frame: revoked_frame()?,
         }),
         None => None,
     };
@@ -125,12 +129,6 @@ pub(crate) async fn handle_subscribe_message(
     // multi-shard stream is one subscription per shard (#297). Absent means 0,
     // which is every record of a single-shard stream.
     let shard = shard.unwrap_or(0);
-    // Offsets ride the event batch only for a client that negotiated the bit.
-    // One that did not gets exactly the frames it got before this existed.
-    let offsets_enabled = felix_wire::supports(peer_flags, felix_wire::FLAG_EVENT_BATCH_OFFSETS);
-    // A skip count describes offsets, so it is sent only with them.
-    let skip_enabled =
-        offsets_enabled && felix_wire::supports(peer_flags, felix_wire::FLAG_EVENT_BATCH_SKIPPED);
     let publisher_enabled =
         felix_wire::supports(peer_flags, felix_wire::FLAG_EVENT_BATCH_PUBLISHER);
     let timestamps_enabled =
@@ -175,31 +173,15 @@ pub(crate) async fn handle_subscribe_message(
             return Ok(true);
         }
 
-        // A bound counts offsets, so the subscriber must be reading them.
-        if end.is_some() && !offsets_enabled {
-            return subscribe_failed(
-                ClientError::invalid("end needs the event offsets flag").into_message(),
-                subscriptions,
-                out_ack_tx,
-                out_ack_depth,
-                ack_throttle_tx,
-                ack_timeout_state,
-                cancel_tx,
-            )
-            .await;
-        }
-
         // Ask broker core for a managed subscriber queue.
         //
         // With a start position the broker registers the live subscription
         // first and hands back the history needed to reach it -- see
-        // `Broker::subscribe_from`. A plain subscribe from a client that reads
-        // offsets is `latest`, so it learns where live delivery began. Without
-        // offsets it is the tail-only path every client used before resume
-        // existed, byte for byte.
+        // `Broker::subscribe_from`. A plain subscribe is `latest`, so the
+        // client learns where live delivery began.
         // On failure, respond on the control stream (through the ack queue) and keep
         // the stream alive.
-        let start = start.or(offsets_enabled.then_some(StartPosition::Latest));
+        let start = start.or(Some(StartPosition::Latest));
         // A range below the tail cannot grow, so it is read from disk and
         // never registered for fanout.
         let mut history_only = None;
@@ -230,6 +212,8 @@ pub(crate) async fn handle_subscribe_message(
             }
         }
         let mut replay = None;
+        // An in-memory stream's ring counts records, but they have no offsets.
+        let mut in_memory = false;
         let mut join = history_only;
         let mut subscription = if history_only.is_some() {
             None
@@ -277,6 +261,7 @@ pub(crate) async fn handle_subscribe_message(
                     .await
                 {
                     Ok(resumed) => {
+                        in_memory = resumed.join.is_none();
                         replay = Some((resumed.history, resumed.backlog, resumed.backlog_start));
                         join = resumed.join;
                         resumed.subscription
@@ -409,16 +394,10 @@ pub(crate) async fn handle_subscribe_message(
                 out_ack_depth,
                 "felix_broker_out_ack_depth",
                 ack_throttle_tx,
-                // Only to a client that gets offsets on its events; without them
-                // there is nothing to compare these against.
                 Outgoing::Message(Message::Subscribed {
                     subscription_id,
-                    start_offset: join
-                        .filter(|_| offsets_enabled)
-                        .map(|join| join.start_offset),
-                    live_offset: join
-                        .filter(|_| offsets_enabled)
-                        .map(|join| join.live_offset),
+                    start_offset: join.map(|join| join.start_offset),
+                    live_offset: join.map(|join| join.live_offset),
                     // Echoed only when asked for, so a subscribe without it
                     // gets the frame it always did.
                     queue_capacity,
@@ -439,8 +418,8 @@ pub(crate) async fn handle_subscribe_message(
         // below. History, then backlog, then live -- contiguous.
         let delivery = TenantDelivery::for_tenant(&tenant_id);
         let format = EventFormat {
-            offsets: offsets_enabled,
-            skips: skip_enabled,
+            offsets: !in_memory,
+            skips: !in_memory,
             publisher: publisher_enabled,
             headers: headers_enabled,
             timestamps: timestamps_enabled,
@@ -517,18 +496,41 @@ pub(crate) async fn handle_subscribe_message(
                 return Ok(true);
             }
             Err(err) => {
+                // Unregistered before any wait on the event stream below: a
+                // client that stopped reading would otherwise leave its
+                // fanout queue registered and filling.
+                drop(subscription);
                 subscriptions.release();
                 tracing::info!(error = %err, "subscription replay failed");
-                // Stopped serving the shard mid-replay (lease lapsed, shard moved).
-                // Finishing the stream would read as a clean end; a reset reads
-                // as a lost subscription, which the client resumes from its last
-                // offset wherever the shard is served now.
-                if err.chain().any(|cause| {
+                // The history is cut short, and a bare finish would read as
+                // a clean end. A shard this broker cannot read right now
+                // (lease lapsed, deposed, a new leader still settling) ends
+                // as a deposal does: `shard_moved` with no resume point, then
+                // a finish, which the client follows to whoever serves the
+                // shard. A reset would discard whatever the client has not
+                // read yet, the hello included, and a stream that loses its
+                // hello cannot be matched to its subscription (#3502). Any
+                // other failure resets, which reads as a lost subscription.
+                // A no-op when the failure was the client going away.
+                let not_serving = err.chain().any(|cause| {
                     matches!(
                         cause.downcast_ref::<felix_broker::BrokerError>(),
                         Some(felix_broker::BrokerError::NotReadable { .. })
                     )
-                }) {
+                });
+                if !not_serving {
+                    let _ = event_send.reset(REPLAY_FAILED);
+                    return Ok(true);
+                }
+                let moved = felix_broker::ShardMoved {
+                    resume_from: None,
+                    to: felix_broker::ShardHandoff::default(),
+                };
+                let written = match feeder::shard_moved_frame(subscription_id, &moved) {
+                    Ok(frame) => event_send.write_all(&frame).await.is_ok(),
+                    Err(_) => false,
+                };
+                if !written || event_send.finish().is_err() {
                     let _ = event_send.reset(NOT_SERVING_HERE);
                 }
                 return Ok(true);
@@ -572,19 +574,9 @@ pub(crate) async fn handle_subscribe_message(
             flush_delay,
             single_event_mode: config.fanout_batch_size <= 1,
             end,
-            offsets_enabled,
-            skip_enabled,
             publisher_enabled,
             timestamps_enabled,
             headers_enabled,
-            shard_moved_enabled: felix_wire::supports_feature(
-                peer_features,
-                felix_wire::FEATURE_SHARD_MOVED,
-            ),
-            stream_deleted_enabled: felix_wire::supports_feature(
-                peer_features_hi,
-                felix_wire::FEATURE_STREAM_DELETED,
-            ),
             flush_max_items: config.subscriber_flush_max_items.max(1),
             flush_max_delay: Duration::from_micros(config.subscriber_flush_max_delay_us.max(1)),
             max_bytes_per_write: config.subscriber_max_bytes_per_write.max(1),
@@ -596,18 +588,7 @@ pub(crate) async fn handle_subscribe_message(
         if let Some(end) = end {
             event_rx.end_at(end);
         }
-        // Without offsets the client could not resume from where the drop was.
-        // A bounded subscription ends at a drop whatever the client offered:
-        // it asked for every record below `end`, and a hole would break that.
-        if offsets_enabled
-            && (end.is_some()
-                || felix_wire::supports_feature(
-                    peer_features,
-                    felix_wire::FEATURE_SUBSCRIPTION_LAGGED,
-                ))
-        {
-            event_rx.end_on_lag();
-        }
+        event_rx.end_on_lag();
         if manager
             .enqueue(
                 lane_idx,
@@ -700,18 +681,9 @@ pub(crate) async fn handle_subscribe_message(
     .await
 }
 
-/// The `error` a subscription ends with when its credential is revoked, code
-/// included only for a client that reads codes. A client that predates this
-/// reads it as an unexpected frame, which still ends the subscription with an
-/// error rather than as a clean close.
-fn revoked_frame(peer_features: u32) -> Result<Bytes> {
-    let message = ClientError::revoked().into_message();
-    let message = if felix_wire::supports_feature(peer_features, felix_wire::FEATURE_ERROR_CODES) {
-        message
-    } else {
-        message.without_error_code()
-    };
-    Ok(message.encode()?.encode())
+/// The `error` a subscription ends with when its credential is revoked.
+fn revoked_frame() -> Result<Bytes> {
+    Ok(ClientError::revoked().into_message().encode()?.encode())
 }
 
 /// The queue capacity a subscriber gets for `requested`: at least one, and

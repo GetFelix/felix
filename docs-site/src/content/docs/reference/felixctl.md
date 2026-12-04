@@ -35,7 +35,9 @@ felixctl stream ls --json
 | [`felixctl node`](#felixctl-node) | List, inspect, drain and deregister brokers (control plane) |
 | [`felixctl shard`](#felixctl-shard) | List shard assignments and move shards (control plane) |
 | [`felixctl placement`](#felixctl-placement) | See what placement will do, and pause or resume its moves (control plane) |
+| [`felixctl raft`](#felixctl-raft) | Plan re-forming Raft groups that lost their majority (control plane) |
 | [`felixctl features`](#felixctl-features) | List fleet features and finalize them (control plane) |
+| [`felixctl audit`](#felixctl-audit) | Read the control plane's audit log of who did what (control plane) |
 | [`felixctl backup-point`](#felixctl-backup-point) | Record every shard's committed offsets as a backup point (control plane) |
 | [`felixctl rbac`](#felixctl-rbac) | List, grant and revoke RBAC policies and role assignments (control plane) |
 | [`felixctl inspect`](#felixctl-inspect) | Look at a cluster's live state, read-only (operators) |
@@ -1140,7 +1142,7 @@ felixctl stream create [OPTIONS] <STREAM>
 | `--retention-secs` | `<SECS>` | - | Keep records this many seconds [default: the broker's own bound] |
 | `--retention-bytes` | `<BYTES>` | - | Keep at most this many bytes per shard [default: the broker's own bound] |
 | `--region` | `<REGION>` | - | Region the stream's data must stay in; fixed at creation [default: anywhere] |
-| `--routing` | `<ROUTING>` | `modulo` | How routing keys map to shards; fixed at creation. `jump-hash` needs the jump_hash_routing fleet feature finalized. One of `modulo`, `jump-hash`. |
+| `--routing` | `<ROUTING>` | - | How routing keys map to shards; fixed at creation [default: jump-hash once the jump_hash_routing fleet feature is finalized, else modulo]. `jump-hash` needs that feature finalized. One of `modulo`, `jump-hash`. |
 
 Examples:
 
@@ -1444,7 +1446,7 @@ felixctl shard move cancel sessions 0 --cache
 
 ### `felixctl shard moves`
 
-List the shard moves in progress: the step each is at, why it started, the old and new leader and how far the destination's copy lags. Says so when placement is paused.
+List the shard moves in progress: the step each is at, why it started, and the old and new leader. Says so when placement is paused.
 
 ```text
 felixctl shard moves [OPTIONS]
@@ -1491,7 +1493,7 @@ felixctl placement plan
 
 ### `felixctl placement replication`
 
-Show the shards with fewer copies than their replication factor: how many they have, which copies are on brokers that are unavailable, which are halted and why, and the broker a copy is being added on.
+Show the shards with fewer copies than their replication factor: how many they have, and which copies are on brokers that are unavailable.
 
 ```text
 felixctl placement replication [OPTIONS]
@@ -1556,6 +1558,86 @@ felixctl placement abandon orders 2 --yes
 felixctl placement abandon sessions 0 --cache --yes
 ```
 
+## `felixctl raft`
+
+Re-form a Raft group that can no longer elect a leader, because too many of its copies are lost. `raft reform plan` surveys the brokers and prints what a re-form would do for each shard: which copy it starts from, the new voters, and whether records could be lost. It changes nothing. Needs a control-plane token allowed node.manage on the cluster.
+
+```text
+felixctl raft [OPTIONS] <COMMAND>
+```
+
+Examples:
+
+```bash
+felixctl raft reform plan
+felixctl raft reform plan --scope node broker-2
+felixctl raft reform plan --json
+```
+
+### `felixctl raft reform`
+
+Re-form Raft groups that lost their majority. `plan` shows what a re-form would do and changes nothing; `apply` carries out a plan you have read.
+
+```text
+felixctl raft reform [OPTIONS] <COMMAND>
+```
+
+Examples:
+
+```bash
+felixctl raft reform plan
+felixctl raft reform plan --scope node broker-2
+felixctl raft reform apply 3f2a9c
+```
+
+#### `felixctl raft reform plan`
+
+Ask the control plane for a re-form plan and wait while it surveys the brokers placed on each Raft shard in scope. Prints one line per shard: `reform` with the copy it would start from and the new voters, `blocked` with the reason, or `left_alone` when the group still has a leader. A plan that could lose acknowledged records says so and names them. The plan changes nothing on any broker or in the control plane. It is kept by the control-plane leader only, so after a leader change, plan again. A survey still running after 5 minutes prints what it has and exits with an error. With --restore-point, each shard re-forms from the backup point after `felix-broker restore-point`: a shard whose base does not end at the point is blocked, and the next epoch gives out no offset below the point plus --offset-gap.
+
+```text
+felixctl raft reform plan [OPTIONS]
+```
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--scope` | `<SCOPE>` | `cluster` | `cluster` for every Raft shard, or `node ID` for the shards placed on one broker |
+| `--restore-point` | `<FILE>` | - | Re-form from the backup point in FILE, written by `felixctl backup-point` |
+| `--offset-gap` | `<N>` | - | Offsets past the time line (2^14 per millisecond of the control plane's clock at plan time) the next epoch starts at [default: 2^40] |
+| `--accept-short-gap` | - | - | Take an --offset-gap below 2^32, or a control-plane clock behind the point's end |
+
+Examples:
+
+```bash
+felixctl raft reform plan
+felixctl raft reform plan --scope cluster
+felixctl raft reform plan --scope node broker-2 --json
+felixctl raft reform plan --restore-point nightly.backup-point.json
+```
+
+#### `felixctl raft reform apply`
+
+Apply a plan made with `raft reform plan`. For each shard the plan marked `reform`, the brokers stop their copies, the control plane plans again from the stopped copies and skips any shard whose plan changed (`changed`), then writes the shard's next epoch and the brokers start it. A shard whose plan may lose acknowledged records is skipped unless named with --accept-loss. Waits up to 5 minutes and prints each shard's state: `started`, `skipped`, `changed`, `left_alone` or `failed`, or the round it is still in. Applying the same plan again retries the shards that ended without a write.
+
+```text
+felixctl raft reform apply [OPTIONS] <PLAN_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `PLAN_ID` | yes | The plan id `raft reform plan` printed |
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--accept-loss` | `<SHARD>` | - | A shard, as TENANT/NAMESPACE/STREAM/SHARD (`cache:` in front for a cache shard), to re-form even though its plan may lose acknowledged records. Repeat for more shards |
+
+Examples:
+
+```bash
+felixctl raft reform apply 3f2a9c
+felixctl raft reform apply 3f2a9c --accept-loss t1/payments/orders/2
+felixctl raft reform apply 3f2a9c --accept-loss cache:t1/payments/sessions/0 --json
+```
+
 ## `felixctl features`
 
 A fleet feature is a behaviour every serving broker must support before it is switched on. `features ls` shows which each broker version offers and which are on; `features finalize` switches one on fleet-wide. Finalizing is one-way: brokers without the feature are refused afterwards. Reading needs a control-plane token allowed node.view on the cluster; finalizing needs node.manage.
@@ -1609,6 +1691,44 @@ Examples:
 ```bash
 felixctl features finalize jump_hash_routing --dry-run
 felixctl features finalize jump_hash_routing --yes
+```
+
+## `felixctl audit`
+
+The control plane records every change made through its API and every refused request: who asked, from where, what, and the answer. Records are committed through the control plane's Raft log and numbered without gaps; it keeps the newest 10,000. Reading needs a control-plane token allowed audit.view on the cluster.
+
+```text
+felixctl audit [OPTIONS] <COMMAND>
+```
+
+Examples:
+
+```bash
+felixctl audit ls
+felixctl audit ls --after 1200 --limit 50
+felixctl audit ls --follow --json
+```
+
+### `felixctl audit ls`
+
+List audit records after a sequence number, oldest first. With --follow, keep polling for new records; with --json, print one record per line, ready to ship to a log store. A warning on stderr says when records were trimmed before they were read.
+
+```text
+felixctl audit ls [OPTIONS]
+```
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--after` | `<AFTER>` | `0` | Start after this sequence number (0 lists from the oldest kept) |
+| `--limit` | `<LIMIT>` | `100` | Records per request, up to 1000 |
+| `--follow` | - | - | Keep polling for new records until interrupted |
+
+Examples:
+
+```bash
+felixctl audit ls
+felixctl audit ls --after 1200 --limit 50
+felixctl audit ls --follow --json
 ```
 
 ## `felixctl backup-point`

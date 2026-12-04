@@ -428,20 +428,6 @@ impl BrokerConfig {
             .ok()
             .and_then(|value| SubStreamMode::parse_env(value.as_str()))
             .unwrap_or(DEFAULT_SUB_STREAM_MODE);
-        let replication_rebuild_max_concurrent =
-            std::env::var("FELIX_REPLICATION_REBUILD_MAX_CONCURRENT")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(DEFAULT_REPLICATION_REBUILD_MAX_CONCURRENT);
-        let replication_rebuild_bytes_per_sec =
-            std::env::var("FELIX_REPLICATION_REBUILD_BYTES_PER_SEC")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_REPLICATION_REBUILD_BYTES_PER_SEC);
-        let shard_move_bytes_per_sec = std::env::var("FELIX_SHARD_MOVE_BYTES_PER_SEC")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_SHARD_MOVE_BYTES_PER_SEC);
         Ok(Self {
             quic_bind,
             quic_listeners,
@@ -522,11 +508,8 @@ impl BrokerConfig {
             sub_streams_per_conn,
             sub_stream_mode,
             publish_quorum_timeout_ms,
-            replication_rebuild_max_concurrent,
-            replication_rebuild_bytes_per_sec,
             shard_move_hold_ms,
             shard_move_hold_max,
-            shard_move_bytes_per_sec,
             limits: super::LimitsConfig::from_env()?,
         })
     }
@@ -665,37 +648,50 @@ pub(crate) fn quorum_reads_by_lease() -> Result<bool> {
     }
 }
 
-/// Which engine replicates this broker's durable stream shards.
+/// What runs this broker's durable stream and cache shards. Raft is the only
+/// engine; the hybrid is gone (`docs/hybrid-retirement.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShardEngine {
-    Hybrid,
+    /// A standalone broker without durable storage: every stream and cache
+    /// is in memory, and no engine runs any of them.
+    InMemory,
     Raft,
 }
 
 impl ShardEngine {
-    /// The name `FELIX_SHARD_ENGINE` and the control plane's identity use.
+    /// The name the control plane's identity records. Only a broker that
+    /// registers sends it, and a registering broker always runs Raft.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Hybrid => "hybrid",
+            Self::InMemory => "in-memory",
             Self::Raft => "raft",
         }
     }
 }
 
-/// `FELIX_SHARD_ENGINE`: `hybrid` (the default) or `raft`. Every broker of a
-/// cluster must say the same; see `docs/per-shard-raft.md`.
-pub(crate) fn shard_engine() -> Result<ShardEngine> {
-    parse_shard_engine(std::env::var("FELIX_SHARD_ENGINE").ok().as_deref())
+/// Refuse `FELIX_SHARD_ENGINE=hybrid`. The variable is retired: `raft` or
+/// unset start the broker and the start reports it as retired, but a broker
+/// asked for an engine it no longer has does not start, so nobody believes
+/// they still run the hybrid.
+pub(crate) fn refuse_retired_shard_engine() -> Result<()> {
+    check_shard_engine(std::env::var("FELIX_SHARD_ENGINE").ok().as_deref())
 }
 
-pub(crate) fn parse_shard_engine(value: Option<&str>) -> Result<ShardEngine> {
+pub(crate) fn check_shard_engine(value: Option<&str>) -> Result<()> {
     match value
         .map(|value| value.trim().to_ascii_lowercase())
         .as_deref()
     {
-        None | Some("" | "hybrid") => Ok(ShardEngine::Hybrid),
-        Some("raft") => Ok(ShardEngine::Raft),
-        Some(other) => anyhow::bail!("FELIX_SHARD_ENGINE must be hybrid or raft, not {other:?}"),
+        None | Some("" | "raft") => Ok(()),
+        Some("hybrid") => anyhow::bail!(
+            "FELIX_SHARD_ENGINE=hybrid is refused: the hybrid shard engine was removed and \
+             shards run only on Raft; leave FELIX_SHARD_ENGINE unset. Data the hybrid wrote is \
+             not served: start on an empty FELIX_DURABLE_STORAGE_DIR"
+        ),
+        Some(other) => anyhow::bail!(
+            "FELIX_SHARD_ENGINE={other:?} is refused: the variable is retired and shards run only \
+             on Raft; leave it unset"
+        ),
     }
 }
 
@@ -726,13 +722,69 @@ pub(crate) fn parse_shard_raft_lease(value: Option<&str>) -> Result<Option<Durat
 pub(crate) struct RaftSettings {
     pub(crate) lease: Option<Duration>,
     pub(crate) elections_at_once: Option<usize>,
+    pub(crate) group_threads: Option<usize>,
+    pub(crate) election_max: Option<Duration>,
+    pub(crate) cache_snapshot_every: Option<u64>,
+    pub(crate) cache_log_keep: Option<u64>,
+    /// Placement hand-overs in flight and started per second, per broker.
+    pub(crate) placed_permits: Option<usize>,
+    pub(crate) placed_starts_per_second: Option<usize>,
 }
 
 pub(crate) fn shard_raft_settings() -> Result<RaftSettings> {
     Ok(RaftSettings {
         lease: shard_raft_lease()?,
         elections_at_once: shard_raft_elections_at_once()?,
+        group_threads: parse_raft_group_threads(
+            std::env::var("FELIX_TEST_RAFT_GROUP_THREADS")
+                .ok()
+                .as_deref(),
+        )?,
+        election_max: parse_count(
+            "FELIX_TEST_RAFT_ELECTION_MAX_MS",
+            std::env::var("FELIX_TEST_RAFT_ELECTION_MAX_MS")
+                .ok()
+                .as_deref(),
+        )?
+        .map(|millis| Duration::from_millis(millis as u64)),
+        cache_snapshot_every: parse_shard_raft_cache_snapshot_every(
+            std::env::var(CACHE_SNAPSHOT_EVERY).ok().as_deref(),
+        )?,
+        cache_log_keep: parse_count(
+            CACHE_LOG_KEEP,
+            std::env::var(CACHE_LOG_KEEP).ok().as_deref(),
+        )?
+        .map(|keep| keep as u64),
+        placed_permits: parse_count(
+            PLACED_PERMITS,
+            std::env::var(PLACED_PERMITS).ok().as_deref(),
+        )?,
+        placed_starts_per_second: parse_count(
+            PLACED_STARTS,
+            std::env::var(PLACED_STARTS).ok().as_deref(),
+        )?,
     })
+}
+
+/// Test-only overrides of the placement hand-over budget, for a cluster test
+/// that has to catch a hand-over in flight.
+const PLACED_PERMITS: &str = "FELIX_TEST_RAFT_PLACED_PERMITS";
+const PLACED_STARTS: &str = "FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC";
+
+/// How many entries a Raft cache shard commits between two snapshots of its
+/// own state. A member further behind than the entries kept under the last
+/// one (`FELIX_SHARD_RAFT_CACHE_LOG_KEEP`) catches up from the leader's
+/// snapshot.
+const CACHE_SNAPSHOT_EVERY: &str = "FELIX_SHARD_RAFT_CACHE_SNAPSHOT_EVERY";
+const CACHE_LOG_KEEP: &str = "FELIX_SHARD_RAFT_CACHE_LOG_KEEP";
+
+/// `0` is refused: the runtime reads it as never, and a cache shard's log
+/// would then grow without bound.
+pub(crate) fn parse_shard_raft_cache_snapshot_every(value: Option<&str>) -> Result<Option<u64>> {
+    match parse_count(CACHE_SNAPSHOT_EVERY, value)? {
+        Some(0) => anyhow::bail!("{CACHE_SNAPSHOT_EVERY} must be at least 1"),
+        every => Ok(every.map(|every| every as u64)),
+    }
 }
 
 /// `FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE`: how many Raft groups on this
@@ -751,13 +803,23 @@ fn shard_raft_elections_at_once() -> Result<Option<usize>> {
 /// A value that does not parse is refused, never read as the default: an
 /// operator who meant `0` would keep the bound.
 pub(crate) fn parse_shard_raft_elections_at_once(value: Option<&str>) -> Result<Option<usize>> {
+    parse_count("FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE", value)
+}
+
+/// `FELIX_TEST_RAFT_GROUP_THREADS`: how many threads run the Raft groups'
+/// tasks, for tests and A/B runs. Unset keeps the count derived from the
+/// machine, and `0` runs the groups on the broker runtime. An unsupported
+/// override, read in release builds so perf runs can compare.
+pub(crate) fn parse_raft_group_threads(value: Option<&str>) -> Result<Option<usize>> {
+    parse_count("FELIX_TEST_RAFT_GROUP_THREADS", value)
+}
+
+fn parse_count(name: &str, value: Option<&str>) -> Result<Option<usize>> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),
         Some(count) => match count.parse() {
             Ok(count) => Ok(Some(count)),
-            Err(_) => anyhow::bail!(
-                "FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE must be a whole number, not {count:?}"
-            ),
+            Err(_) => anyhow::bail!("{name} must be a whole number, not {count:?}"),
         },
     }
 }
@@ -773,19 +835,36 @@ pub(crate) struct RaftPrerequisites {
 }
 
 impl RaftPrerequisites {
-    /// Why this broker cannot run Raft shards, if it cannot. Starting as a
-    /// hybrid broker instead would put two engines on one shard.
+    /// Why this broker cannot run Raft shards, if it cannot. A cluster member
+    /// without durable storage runs no Raft group and is given only
+    /// in-memory stream shards, so it needs no disk. A standalone broker
+    /// without durable storage needs nothing.
     pub(crate) fn missing(&self) -> Option<&'static str> {
-        if !self.compiled {
+        if !self.compiled && (self.membership || self.durable_storage) {
             Some("this build has no Raft engine (cargo feature `raft`)")
-        } else if !self.membership {
-            Some("it needs a cluster identity (FELIX_NODE_ID)")
-        } else if !self.peer_transport {
+        } else if self.membership && !self.peer_transport {
             Some("it needs the broker-internal listener (FELIX_INTERNAL_BIND)")
-        } else if !self.durable_storage {
-            Some("it needs durable storage (FELIX_DURABLE_STORAGE_DIR)")
         } else {
             None
+        }
+    }
+
+    /// What runs this broker's durable shards. Raft wherever Raft can run,
+    /// standalone included: there each durable shard is a Raft group of one.
+    /// A standalone broker without durable storage has none, so nothing does.
+    /// Any other broker that cannot run Raft is refused: there is no other
+    /// engine to fall back on.
+    pub(crate) fn resolve(&self) -> Result<ShardEngine> {
+        match self.missing() {
+            None if !self.membership && !self.durable_storage => Ok(ShardEngine::InMemory),
+            None => Ok(ShardEngine::Raft),
+            Some(missing) if self.membership => anyhow::bail!(
+                "this broker has a cluster identity (FELIX_NODE_ID), so its durable stream \
+                 shards run on Raft, but {missing}"
+            ),
+            Some(missing) => {
+                anyhow::bail!("this broker's durable shards run on Raft, but {missing}")
+            }
         }
     }
 }

@@ -7,11 +7,11 @@ returns, and how it fails. Message shapes are shown as JSON control messages;
 the binary framing that carries the hot paths is in the
 [wire protocol](/architecture/wire-protocol/).
 
-## Connection Model
+## Connection model
 
-### QUIC Connection Lifecycle
+### QUIC connection lifecycle
 
-Clients establish QUIC connections to the broker over TLS 1.3:
+Clients connect to the broker over QUIC with TLS 1.3:
 
 ```mermaid
 sequenceDiagram
@@ -30,9 +30,9 @@ sequenceDiagram
 The connection uses TLS 1.3, and the client always verifies the broker's
 certificate. There is no switch to turn verification off.
 
-### Connection Pooling
+### Connection pooling
 
-For optimal performance, clients should maintain connection pools:
+Keep a pool of connections open, so requests don't wait on a new handshake:
 
 ```rust
 // Rust client example
@@ -50,13 +50,13 @@ let seeds: Vec<SocketAddr> = vec!["127.0.0.1:5000".parse()?];
 let client = Client::connect(&seeds, "localhost", config).await?;
 ```
 
-Connection setup costs a TLS handshake, so the client keeps long-lived
-pools and the hot paths never pay it. Pool sizes are workload-dependent;
-start with the defaults and resize off a measurement.
+A new connection costs a TLS handshake, so the client keeps long-lived pools
+and the hot paths never pay for one. The right pool size depends on your
+workload. Start with the defaults and resize after you measure.
 
 ## Authentication (Felix Tokens)
 
-Brokers require a tenant-scoped Felix token for authorization. Tokens are obtained from the control plane using an upstream OIDC JWT.
+Brokers require a tenant-scoped Felix token. You get one from the control plane by exchanging an upstream OIDC JWT.
 
 **End-to-end flow**:
 1. Obtain an OIDC token from your identity provider.
@@ -64,72 +64,37 @@ Brokers require a tenant-scoped Felix token for authorization. Tokens are obtain
 3. Connect to the broker and present `tenant_id + felix_token` in the auth frame.
 
 **Broker validation**:
-- Verifies the token signature using tenant JWKS from the control plane.
+- Verifies the token signature with the tenant JWKS from the control plane.
 - Checks `iss = felix-auth`, `aud = felix-broker`, `exp/nbf`, and `tid` matches the connection tenant.
-- Parses `perms` once and enforces per operation using wildcard matching.
+- Parses `perms` once and checks them on every operation with wildcard matching.
 
-If authentication fails, the broker rejects the connection or returns an unauthorized error for the operation.
+If authentication fails, the broker rejects the connection or answers the operation with an unauthorized error.
 
-## Publish Operations
+## Publish operations
 
-The JSON `publish` and `publish_batch` messages below are the compatibility
-path. Current clients publish with binary frames and fall back to JSON only
-against a broker that did not advertise the frame they need. The binary forms
-also carry a routing key, a request id for acks, and an idempotent producer's
-sequence. See [Binary PublishBatch](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#binary-publishbatch)
+Every publish is a binary batch frame, plain, keyed, acknowledged or
+idempotent. There is no JSON `publish` or `publish_batch` message: a broker
+answers one with `unsupported`, naming its `request_type` and `request_id`, and
+keeps the stream open. The frame layouts are in
+[Binary PublishBatch](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#binary-publishbatch)
 and the keyed, acked and idempotent variants after it in `docs/protocol.md`.
 
-### Single Message Publish
+### Batch publish
 
-Publish a single message to a stream.
+Publish one or more messages in a single operation. A single message is a batch
+of one.
 
-**Request**:
+| Parameter | Description |
+|-----------|-------------|
+| tenant, namespace, stream | The stream to publish to |
+| payloads | The message bytes, in order |
+| key | Optional routing key. Picks the shard; absent means shard 0 |
+| ack | `none` for fire-and-forget, or `per_batch` to be answered once for the whole batch |
 
-```json
-{
-  "type": "publish",
-  "tenant_id": "string",
-  "namespace": "string",
-  "stream": "string",
-  "payload": "base64-encoded-bytes",
-  "key": "base64-encoded-bytes",
-  "request_id": 1,
-  "ack": "none" | "per_message"
-}
-```
-
-**Parameters**:
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `tenant_id` | string | Yes | Tenant identifier (must exist in broker) |
-| `namespace` | string | Yes | Namespace within tenant |
-| `stream` | string | Yes | Target stream name |
-| `payload` | base64 | Yes | Message payload (base64-encoded binary) |
-| `key` | base64 | No | Routing key; picks the shard on a sharded stream |
-| `request_id` | u64 | With an ack | Echoed in the answer |
-| `ack` | enum | No | Acknowledgement mode (default: `none`) |
-
-With `ack: "none"` the broker sends nothing back. With `per_message` it answers
-once the publish is committed, or with the reason it was refused:
-
-```json
-{ "type": "publish_ok", "request_id": 1 }
-```
-
-```json
-{
-  "type": "publish_error",
-  "request_id": 1,
-  "message": "stream not found: tenant=acme namespace=prod stream=events",
-  "code": "not_found",
-  "retry": "retry_after",
-  "detail": null
-}
-```
-
-`code`, `retry` and `detail` are sent only to a client that offered
-`FEATURE_ERROR_CODES`. See [Error Handling](#error-handling).
+An acknowledged batch carries a `request_id` and is answered with a binary ack
+that names it. To pick the shard directly instead of hashing a key, a client
+that negotiated `EXT_PUBLISH_SHARD` sends the shard in the frame; a shard the
+stream does not have is refused with `invalid_request`.
 
 **Example usage**:
 
@@ -159,10 +124,10 @@ client
     .await?;
 ```
 
-Every message costs a frame of its own, so batch when throughput matters.
+Each message in its own frame costs more, so batch when throughput matters.
 Measured numbers are on the [Benchmarks](/features/benchmarks/) page.
 
-### Batch Publish
+### Batch publish
 
 Publish multiple messages in a single operation.
 
@@ -207,12 +172,12 @@ client
     .await?;
 ```
 
-Larger batches raise throughput and add latency. See
-[Benchmarks](/features/benchmarks/) for measured trade-offs.
+Larger batches raise throughput and add latency. The
+[Benchmarks](/features/benchmarks/) page has measured numbers.
 
-### Binary Batch Publish
+### Binary batch publish
 
-For maximum throughput, use binary encoding.
+The frame every publish uses.
 
 **Frame flags**: Set bit 0 (`flags | 0x0001`)
 
@@ -241,10 +206,10 @@ publisher
     .await?;
 ```
 
-The Rust client uses this frame for every publish once the broker advertises
-it, so `publish` and `publish_batch` already take this path.
+The Rust client uses this frame for every publish, so `publish` and
+`publish_batch` already take this path.
 
-### Conditional Publish
+### Conditional publish
 
 Appends a batch only if it would start at exactly `expected_offset`, the
 shard's next offset. Sent only to a broker that advertised
@@ -280,7 +245,7 @@ match client
 }
 ```
 
-### Conditional Head Trim
+### Conditional head trim
 
 Hides a durable stream shard's records below `before`, only if the shard's
 next offset is exactly `expected_offset`. The trim is a record of its own at
@@ -318,9 +283,9 @@ A trim whose answer was lost may have landed: a retry with the same
 On a `Leader` stream an acknowledged trim can be lost at a failover, like any
 record there.
 
-### Publish Pipeline Configuration
+### Publish pipeline configuration
 
-Broker-side tuning for publish pipeline:
+Broker-side tuning for the publish pipeline:
 
 ```yaml
 # Broker config.yml
@@ -335,11 +300,11 @@ publish_queue_wait_timeout_ms: 2000  # Queue full timeout
 pub_workers_per_conn ≤ active_publish_streams
 ```
 
-Over-sizing workers creates contention without benefit.
+More workers than that only add contention.
 
-## Subscribe Operations
+## Subscribe operations
 
-### Creating a Subscription
+### Creating a subscription
 
 Subscribe to a stream to receive events.
 
@@ -395,7 +360,7 @@ while let Some(event) = subscription.next_event().await? {
 }
 ```
 
-### Receiving Events
+### Receiving events
 
 Events arrive on a dedicated unidirectional stream per subscription.
 
@@ -442,13 +407,13 @@ accepted the write from. A consumer that offers `FEATURE_GROUP_PUBLISHER` gets
 the same value as `publisher` on each group record. Nobody else's frames
 change.
 
-It proves that the broker accepted the write from a connection authenticated
-as that principal, with permission to publish to the stream. It does not say
-who wrote the payload's contents. An in-memory stream reports the publishing
+It shows that the broker accepted the write from a connection authenticated
+as that principal, with permission to publish to the stream. It says nothing
+about who wrote the payload's contents. An in-memory stream reports the publishing
 connection's principal. A durable stream reports what it stored with the
 record, so live delivery, replay from any offset, a promoted replica and a
-consumer group agree, and it stores one only once enabled: by finalizing the
-`publisher_principal` fleet feature in a cluster, or with
+consumer group all agree. It stores the principal only once you enable that:
+finalize the `publisher_principal` fleet feature in a cluster, or set
 `FELIX_RECORD_PUBLISHERS=true` on a single broker. See
 [Event batch publisher](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#event-batch-publisher).
 
@@ -481,8 +446,8 @@ The answer is the first offset on that shard appended at or after
 subscribe at `latest`; a time older than the shard's oldest record answers with
 that record. It needs `stream.subscribe`, only the shard's leader answers, and
 the broker must advertise `FEATURE_RECORD_TIMESTAMPS`. The lookup is a binary
-search over append times, so if the leader's clock stepped back the answer is
-close to the right record rather than exactly it. See
+search over append times, so if the leader's clock stepped back, the answer is
+close to the right record but may not be exact. See
 [OffsetForTime](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#offsetfortime).
 
 #### Reading a range without subscribing
@@ -532,7 +497,7 @@ sequenceDiagram
     Note over B: Broker closes event stream
 ```
 
-### Subscription Configuration
+### Subscription configuration
 
 Client-side configuration:
 
@@ -567,9 +532,9 @@ event_batch_max_delay_us: 250        # Max batching delay under load (250 µs)
 | Decrease `max_events` | Lower | Lower |
 | Decrease `max_delay_us` | Lower | Lower |
 
-### Multiple Subscriptions
+### Multiple subscriptions
 
-Clients can maintain multiple concurrent subscriptions:
+A client can hold many subscriptions at once:
 
 ```rust
 // Subscribe to multiple streams
@@ -585,14 +550,11 @@ tokio::select! {
 }
 ```
 
-Each subscription gets:
-- Independent event stream
-- Independent buffer
-- Independent flow control
+Each subscription has its own event stream, buffer and flow control.
 
-### Subscription Isolation
+### Subscription isolation
 
-Slow subscribers don't affect fast subscribers:
+A slow subscriber doesn't slow down a fast one:
 
 ```rust
 // Fast subscriber
@@ -614,9 +576,9 @@ tokio::spawn(async move {
 // Fast subscriber continues at full rate even if slow subscriber falls behind
 ```
 
-## Cache Operations
+## Cache operations
 
-### Cache Put
+### Cache put
 
 Store a key-value pair with optional TTL.
 
@@ -683,7 +645,7 @@ client
 Measured latency and throughput are on the
 [Benchmarks](/features/benchmarks/) page.
 
-### Cache Get
+### Cache get
 
 Retrieve a value from the cache.
 
@@ -709,9 +671,9 @@ Retrieve a value from the cache.
 ```
 
 **Value is null when**:
-- Key doesn't exist
-- Key has expired (TTL elapsed)
-- Key was evicted under memory pressure
+- The key doesn't exist
+- The key has expired (TTL elapsed)
+- The key was evicted under memory pressure
 
 **Example usage**:
 
@@ -723,14 +685,11 @@ match client.cache_get("acme", "prod", "sessions", session_id).await? {
 ```
 
 On a replicated `Quorum` cache, the broker confirms it still leads the shard
-before answering a get. `FELIX_QUORUM_READS` picks how: `majority` (the default)
-runs a round its replicas answer, and `lease` trusts the lease instead. Before
-the fleet has finalized `lease_free_reads`, a read uses the lease, and a broker
-that stands for election also runs the round.
+before answering a get, with a read-index round its replicas answer.
 
-### Cache Delete
+### Cache delete
 
-Remove a key, and find out whether it was there.
+Remove a key and learn whether it was there.
 
 **Request**:
 
@@ -745,9 +704,9 @@ Remove a key, and find out whether it was there.
 }
 ```
 
-**Response**: a `cache_value` carrying **the value that was removed**, or a null
-value if the key was not there. A caller can tell a delete that did something
-from one that did not.
+**Response**: a `cache_value` carrying the value that was removed, or a null
+value if the key was not there. So a caller can tell a delete that removed
+something from one that did not.
 
 Sent only to a broker that advertised `FEATURE_CACHE_DELETE`. A delete is an
 append like a put: it writes a tombstone record carrying the key, and compaction
@@ -760,7 +719,7 @@ match client.cache_delete("acme", "prod", "sessions", session_id).await? {
 }
 ```
 
-### Cache Conditional Writes
+### Cache conditional writes
 
 ```json
 {
@@ -798,9 +757,9 @@ let taken = client
     .await?;
 ```
 
-### Cache Request Pipelining
+### Cache request pipelining
 
-Cache streams support pipelining multiple requests:
+You can pipeline several requests on the cache streams:
 
 ```rust
 // Three requests in flight at once on the client's cache streams
@@ -811,16 +770,16 @@ let (val1, val2, val3) = tokio::join!(
 );
 ```
 
-Pipelining hides the round trip, so concurrent requests finish sooner than
+Pipelining overlaps the round trips, so concurrent requests finish sooner than
 the same requests sent one after another.
 
 **Request_id requirement**:
 
-Each request must have a unique `request_id` within a stream. The broker may respond out of order; clients use `request_id` to correlate responses.
+Give each request a `request_id` that is unique within its stream. The broker may answer out of order, so match responses to requests by `request_id`.
 
-### Cache Stream Pooling
+### Cache stream pooling
 
-For high-concurrency cache workloads, use stream pooling:
+For high-concurrency cache workloads, pool streams:
 
 ```yaml
 # Client config
@@ -829,10 +788,10 @@ cache_streams_per_conn: 4         # Streams per connection
 # Total concurrent cache operations: 8 × 4 = 32
 ```
 
-More streams allow more requests in flight. See
-[Benchmarks](/features/benchmarks/) for measured numbers.
+More streams mean more requests in flight. The
+[Benchmarks](/features/benchmarks/) page has measured numbers.
 
-### Cache Configuration
+### Cache configuration
 
 Broker-side cache tuning. Cache requests arrive on the same listener as
 publishes, so the receive windows are the publish ones:
@@ -843,22 +802,22 @@ pub_stream_recv_window: 4194304      # 4 MiB per stream
 cache_send_window: 268435456         # 256 MiB send window
 ```
 
-## Consumer Group Operations
+## Consumer group operations
 
-The third way to read a stream. Where `subscribe` pushes every record to every
-subscriber, a **consumer group** hands each record to one consumer and takes it
+This is the third way to read a stream. `subscribe` pushes every record to every
+subscriber. A **consumer group** hands each record to one consumer and takes it
 back if nobody says it was handled. See
 [Queues](/features/queues/) for the semantics.
 
-Every request below goes **only to the broker that leads the shard**, and only
-to one that advertised `FEATURE_CONSUMER_GROUP`. A poll is refused rather than
-forwarded: relaying would put the claim and the acknowledgement on different
-brokers, and a queue's whole promise is that one consumer holds a record at a
+Send every request below only to the broker that leads the shard, and only to
+one that advertised `FEATURE_CONSUMER_GROUP`. A broker refuses a poll instead of
+forwarding it, because relaying would put the claim and the acknowledgement on
+different brokers, and a queue promises that one consumer holds a record at a
 time.
 
 They travel on the control stream.
 
-### Group Poll
+### Group poll
 
 Claim records to work on.
 
@@ -885,16 +844,15 @@ Claim records to work on.
 ```
 
 `wait_ms` is how long the broker may hold the request open waiting for work, so
-an idle consumer costs one open request rather than a round trip per attempt.
+an idle consumer costs one open request, not a round trip per attempt.
 The broker caps it at `FELIX_GROUP_MAX_WAIT_MS`. An empty `records` after the
 wait means nothing was available, and is not an error. That includes a group at its in-flight cap (`FELIX_GROUP_MAX_IN_FLIGHT`): it gets
 nothing more until some of what it holds is acknowledged, handed back or lapses.
 
 `attempts` counts deliveries including this one, so `1` is a first attempt and
-anything higher is a redelivery. Absent means the broker did not report it,
-which is *not* the same as a first attempt.
+anything higher is a redelivery. If it is absent, the broker did not report it. Don't read that as a first attempt.
 
-### Group Ack / Nack
+### Group ack / nack
 
 ```json
 { "type": "group_ack",  "tenant_id": "acme", "namespace": "prod", "stream": "jobs",
@@ -903,12 +861,12 @@ which is *not* the same as a first attempt.
 ```
 
 An **ack** finishes a record. A **nack** hands it back for immediate
-redelivery, rather than waiting out the visibility timeout.
+redelivery, so it does not wait out the visibility timeout.
 
 A record that is neither is redelivered once
 `FELIX_GROUP_VISIBILITY_TIMEOUT_MS` (30s) lapses. The group's cursor advances
-only over a **contiguous run** of acks: acknowledging offset 42 while 41 is
-still in flight leaves the cursor at 41, which is what makes it safe to restart
+only over a **contiguous run** of acks. Acknowledging offset 42 while 41 is
+still in flight leaves the cursor at 41, so it is always safe to restart
 from.
 
 What a group has handed out is kept in memory. After a move or a failover, or
@@ -917,7 +875,7 @@ nack for a claim made before it: anything below the log tail it first saw.
 An offset written after that and not yet handed out is answered `stale_claim`
 (retryable): nothing was applied and the record comes round.
 
-### Claim Control
+### Claim control
 
 ```json
 { "type": "group_poll", "...": "as above", "visibility_ms": 300000 }
@@ -941,13 +899,15 @@ nack makes the record owed only after the delay, holding a place under the
 in-flight cap until then. `attempts` on a nack names the delivery the same way
 and is refused the same way, so a late nack cannot take the record from whoever
 holds it now; left out, the nack hands back whatever claim stands. The clients
-name the delivery on every nack, delayed or not. `group_dead_letter` lists the record as a dead letter
+name the delivery on every nack, delayed or not.
+
+`group_dead_letter` lists the record as a dead letter
 and finishes it, answered with `cache_ok`; a record already finished is
 `invalid_request`. The broker caps every duration at
 `FELIX_GROUP_MAX_VISIBILITY_MS`. All of these need `group.consume`. Extensions
 and delays are the leader's memory, so a failover redelivers sooner.
 
-### Dead Letters
+### Dead letters
 
 Past `FELIX_GROUP_MAX_ATTEMPTS` (5) a record is dead-lettered, so one poison
 record cannot stall the queue behind it.
@@ -962,11 +922,11 @@ record cannot stall the queue behind it.
 Sent only to a broker that advertised `FEATURE_GROUP_DEAD_LETTERS`, a separate
 bit from `FEATURE_CONSUMER_GROUP`.
 
-A dead letter is a pointer to the record, not a copy of it. The record is still in the stream's
+A dead letter points at the record and holds no copy. The record stays in the stream's
 log at that offset, readable by an ordinary replay. `group_discard` drops it
 from the list; `group_redrive` puts it back in play.
 
-### Group Lifecycle
+### Group lifecycle
 
 ```json
 { "type": "group_seek", "...": "scope", "start": "latest", "if_new": true, "request_id": 6 }
@@ -983,7 +943,7 @@ Sent only to a broker that advertised `FEATURE_GROUP_ADMIN`.
 `group_seek` moves a group's cursor on one shard to `earliest` (the oldest
 record held), `latest` (the committed tail) or `{"offset": n}` between the two;
 anything outside is `invalid_request`. With `if_new` it moves only a group that
-does not exist yet, which is how a group is created somewhere other than offset
+does not exist yet, which is how you create a group somewhere other than offset
 0. A seek voids the claims standing when it lands: an ack for a record the group
 now owes is answered `stale_claim`. Dead letters below the new position are
 kept; those at or above it are cleared and delivered again.
@@ -1015,13 +975,13 @@ for record in records {
 Consumer groups need **durable storage**. A broker started without
 `FELIX_DURABLE_STORAGE_DIR` serves no groups and does not advertise the feature.
 A group that forgot its position on restart would redeliver everything it had
-already finished, which is worse than not offering queues at all.
+already finished, and that is worse than not offering queues at all.
 
-## Cluster Operations
+## Cluster operations
 
-A broker in a cluster supports the four messages below that a standalone one
-does not, each gated by a feature bit it advertises during the handshake. A
-client must not send one to a broker that did not advertise it. Unless both
+A clustered broker supports four messages that a standalone one does not. Each
+is gated by a feature bit the broker advertises during the handshake. Don't
+send one to a broker that did not advertise it. Unless both
 sides negotiated `FEATURE_UNSUPPORTED`, an unrecognised message type closes the
 stream, so probing costs the connection.
 
@@ -1032,8 +992,8 @@ stream, so probing costs the connection.
 { "type": "topology_view", "brokers": [{ "node_id": "broker-1", "addr": "..." }] }
 ```
 
-Which brokers a client may connect to. Gated by `FEATURE_TOPOLOGY`. An empty
-list is not an error. It means the cluster has told this broker of no
+Lists the brokers a client may connect to. Gated by `FEATURE_TOPOLOGY`. An empty
+list is not an error: the cluster has told this broker of no
 client-reachable address, which is the normal answer on a single node.
 
 ### Redirects
@@ -1042,15 +1002,15 @@ client-reachable address, which is the normal answer on a single node.
 { "type": "not_leader", "node_id": "broker-2", "addr": "...", "generation": 7 }
 ```
 
-A **subscribe** sent to a broker that does not own the shard is answered with
-this, naming the one that does. Gated by `FEATURE_REDIRECT`, and sent only to a
+A broker that does not own the shard answers a **subscribe** with
+this, naming the broker that does. Gated by `FEATURE_REDIRECT`, and sent only to a
 client that offered the bit. Everyone else gets an ordinary `error`, because a
 client that cannot decode `not_leader` must not be sent one.
 
-The client should reconnect to the named broker. A **publish** to the wrong
-broker is *forwarded* instead and needs nothing from the client.
+Reconnect to the named broker. A **publish** to the wrong
+broker is forwarded instead, and the client does nothing.
 
-### Stream Shards
+### Stream shards
 
 ```json
 { "type": "stream_shards", "tenant_id": "acme", "namespace": "prod",
@@ -1066,19 +1026,19 @@ created with jump-hash routing; absent means `modulo`. A client that computes
 a key's shard itself must use the stream's own mapping.
 
 A subscription reads **one shard**, so a client consuming a whole stream needs
-this to know how many to open; nothing else on the wire says. `0` means the
+this to know how many to open. Nothing else on the wire says. `0` means the
 broker knows nothing of that stream. It does not mean one shard: a client that
-rounded it up would read shard 0 and call it the stream.
+rounded it up would read only shard 0.
 
 `ack_durability` says what an acknowledged publish to the stream means on the
 broker that answered: `ack_at` (`enqueue` or `write`), `copies` (`leader` or
 `quorum`) and `fsync` (`none`, `periodic` or `on_commit`, absent for an
 in-memory stream). It is sent only to a client that offered
 `FEATURE_ACK_DURABILITY`, so every other client gets the frame it always did.
-It is that broker's configuration, not a receipt: `quorum` with `periodic`
-means a majority has the record written, not synced. `Connection::stream_ack_durability` reads it.
+It describes that broker's configuration and is no receipt for your publish:
+`quorum` with `periodic` means a majority has the record written, not synced. `Connection::stream_ack_durability` reads it.
 
-### Cache Shards
+### Cache shards
 
 ```json
 { "type": "cache_shards", "tenant_id": "acme", "namespace": "prod",
@@ -1092,7 +1052,7 @@ A prefix watch reads **one shard**, so watching a prefix across a whole cache
 means one `cache_watch` per shard. `0` means the broker knows nothing of that
 cache.
 
-### Shard Owners
+### Shard owners
 
 ```json
 { "type": "shard_owners", "tenant_id": "acme", "namespace": "prod",
@@ -1107,12 +1067,12 @@ Which broker owns each shard of a stream or cache (`kind` is `stream` or
 has no `node_id` and says why in `unavailable`. A broker not in a cluster
 answers one shard with no `node_id`. `Connection::shard_owners` asks it.
 
-`Client::subscribe_sharded` does all of this for you: it asks, opens one
+`Client::subscribe_sharded` does all of this for you. It asks, opens one
 subscription per shard, and follows each shard's own redirect.
 
-## Other Messages
+## Other messages
 
-The control stream carries more than this page walks through. Each is
+The control stream carries more messages than this page covers. Each is
 specified in [`docs/protocol.md`](https://github.com/GetFelix/felix/blob/main/docs/protocol.md):
 
 | Message | What it does |
@@ -1128,15 +1088,15 @@ specified in [`docs/protocol.md`](https://github.com/GetFelix/felix/blob/main/do
 | `producer_init` / `publish_idempotent` | Take a producer id and publish numbered batches that land once when re-sent. |
 | `unsupported` | The answer to a request type the broker does not know, when both sides negotiated `FEATURE_UNSUPPORTED`. |
 
-## HTTP Endpoints
+## HTTP endpoints
 
 Besides QUIC, each broker serves plain HTTP on its metrics listener
 (`FELIX_BROKER_METRICS_BIND`, `0.0.0.0:8080` by default): `/metrics`, `/live`,
-`/ready`, `/replication/halted` (see
+`/ready` (see
 [Observability](/features/observability/)) and the one below. The
 listener has no authentication, so everything on it is read-only.
 
-### Backup Offsets
+### Backup offsets
 
 ```bash
 curl -s http://broker-1:8080/backup/offsets | jq
@@ -1160,10 +1120,10 @@ curl -s http://broker-1:8080/backup/offsets | jq
 }
 ```
 
-Every shard this broker leads, with the committed offset of each of its logs:
-one past the last record a reader may see. For a `Quorum` shard that is the
-quorum mark, never past what the leader itself has made durable; for anything
-else, what the leader has acknowledged. A log the broker does not keep for that
+This lists every shard the broker leads, with the committed offset of each of
+its logs: one past the last record a reader may see. For a `Quorum` shard that
+is the quorum mark, never past what the leader itself has made durable. For
+anything else, it is what the leader has acknowledged. A log the broker does not keep for that
 shard is left out. The group and dead-letter offsets are read before the
 records', so neither names a record past the records offset. `generation` is
 the leadership the offsets belong to.
@@ -1171,19 +1131,28 @@ the leadership the offsets belong to.
 A shard this broker leads but has no committed answer for is under `skipped`,
 with a `reason`: `settling` (just taken, no quorum mark yet), `refused` (it
 no longer serves the shard, or its lease lapsed on a shard whose readers still
-need it; with `lease_free_reads` finalized a replicated `Quorum` shard does
-not), `moved` (its leadership changed
+need it), `moved` (its leadership changed
 while it was read), `error` (with a `detail`), or `not_durable` (an in-memory
-stream, with nothing on disk to back up). All but the last are worth asking
-again shortly. A broker with no cluster leads nothing and answers with empty
+stream, with nothing on disk to back up). Ask again shortly after any of them except the last. A broker with no cluster leads nothing and answers with empty
 lists.
+
+On a Raft broker the answer also has `raft_members`: every Raft member open
+on the broker, led or not, with its `term`, whether or not placement still
+names the broker or the member has proven its epoch. Each also has `member`
+(`broker` and `copy`), `voters` (the voter sets of the last membership in
+its log: one, or two during a change) and `membership_at` (`[term, index]`
+of the entry that membership is from). `felixctl` takes a shard's point
+only when a majority of each voter set answered. A shard's entry under
+`shards` then has `"engine": "raft"`, `generation` is the leader's term, and
+`end_term` is the term of the entry below `records`. Only the member that
+leads and serves its term gives a `shards` entry.
 
 `felixctl backup-point` is what reads this; see
 [Backup and restore](/deployment/backup-and-restore/).
 
-## Error Handling
+## Error handling
 
-### Error Response Format
+### Error response format
 
 ```json
 {
@@ -1205,7 +1174,7 @@ class says whether the request may have been applied (`outcome_unknown`) or
 certainly was not (`retry`, `retry_after`, `redirect`), and an unknown `code`
 must be tolerated. The full table is in `docs/protocol.md` under "Error codes".
 
-### Common Errors
+### Common errors
 
 **Unknown stream**:
 
@@ -1237,8 +1206,8 @@ persists.
 ```
 
 **Resolution**: The broker's publish queue had no room for this tenant, and
-nothing was queued; retry after the suggested wait. Persistent refusals mean the
-broker is overloaded, or this tenant is sending more than its share: check
+nothing was queued. Retry after the suggested wait. Persistent refusals mean the
+broker is overloaded or this tenant is sending more than its share. Check
 `felix_tenant_publish_queue_full_total` by tenant, reduce the publish rate, or
 raise `pub_queue_depth`.
 
@@ -1259,9 +1228,9 @@ tenant-scoped token. A **forwarded** publish is authorized twice (at the broker
 the client reached and again at the shard's owner), so routing does not launder
 a credential.
 
-### Connection Errors
+### Connection errors
 
-QUIC connection errors are surfaced as connection-level failures:
+QUIC connection errors show up as connection-level failures:
 
 - **Certificate validation failure**: TLS handshake error
 - **Connection timeout**: No response within the QUIC idle timeout (6 s by
@@ -1270,7 +1239,7 @@ QUIC connection errors are surfaced as connection-level failures:
 
 **Retry logic**:
 
-Branch on the error's retry class. A `BrokerError` is recovered from the
+Branch on the error's retry class. Get the `BrokerError` out of the
 `anyhow::Error` with `downcast_ref`. Only `retry`, `retry_after` and `redirect`
 say nothing was applied. `outcome_unknown` may have landed, so re-sending it is
 safe only through an idempotent producer.
@@ -1299,9 +1268,9 @@ async fn publish_with_retry(client: &Client, data: &[u8], retries: u32) -> anyho
 }
 ```
 
-## Performance Tuning
+## Performance tuning
 
-### Publish Performance
+### Publish performance
 
 **Maximize throughput**:
 
@@ -1343,7 +1312,7 @@ client
     .await?;
 ```
 
-### Subscribe Performance
+### Subscribe performance
 
 **High fanout tuning**:
 
@@ -1365,7 +1334,7 @@ event_batch_max_events: 8
 event_batch_max_delay_us: 100
 ```
 
-### Cache Performance
+### Cache performance
 
 **High concurrency**:
 
@@ -1383,7 +1352,7 @@ cache_streams_per_conn: 2
 cache_conn_recv_window: 134217728  # Smaller windows for lower memory
 ```
 
-Change these knobs based on measurements. High queue depth means too few workers; contention
-means too many; dropped events mean buffers too small for the workload's
-bursts; high memory means the opposite. Broker telemetry and client metrics
+Change these knobs based on measurements. High queue depth means too few workers, and contention
+means too many. Dropped events mean buffers too small for the workload's
+bursts, and high memory means the opposite. Broker telemetry and client metrics
 (see [Observability](/features/observability/)) tell you which.

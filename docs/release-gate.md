@@ -4,6 +4,11 @@ This page says what must be proven before the per-shard Raft engine replaces
 the hybrid, and before the bridge build is released. It is a checklist with
 sizes and pass conditions. Nothing here is a new design.
 
+The hybrid is deleted and 0.8 has no bridge build or in-place switch: a 0.8
+cluster starts fresh ([`hybrid-retirement.md`](hybrid-retirement.md)). Rows and
+steps below that run the hybrid, the bridge build or the switch record the gate
+as it was set, and no longer run.
+
 The gate itself is defined in [`replication-engine.md`](replication-engine.md)
 ("The no-regression gate", criteria 1 to 7). The engine is in
 [`per-shard-raft.md`](per-shard-raft.md), the control plane's store in
@@ -190,6 +195,20 @@ The bridge candidate runs the release A/B twice: on Raft, which a new
 cluster gets, and on the hybrid, which an upgraded cluster keeps until its
 operator switches. Both must pass. The 0.8.0 candidate has one engine.
 
+**Where the load goes.** Ingest cells send each publish straight to the shard's leader
+(the load generator's default, `--cluster` on older builds), as a real client does. The
+`cluster` input is `on` by default. With it on, a side whose load generator cannot do this
+fails the run and names the side and ref. A trial that still forwarded sends is a finding
+(#3474), not a reason to drop it: when forwarded sends are over 1% of acked sends the trial
+fails and leaves no row, otherwise it keeps its row and the cell prints a warning with the
+side, round, forwarded and acked counts and the share. Forwarded sends with no acked sends
+fail. The load generator learns every shard's owner before timing starts, and reports those
+warm-up forwards as `warmup_forwarded_sends`, outside the 1% rule.
+`cluster=off` runs both sides through plain connections that a non-owner forwards, and the
+summary and result section say so. The result table lists the mode, the forwarded sends and the forwarded share
+per side. The pubsub cells have no such flag: batches enter at the first broker, and single
+publishes already go to the owner.
+
 **The paired rule.** The sides alternate trial by trial on one runner and
 the side that goes first flips each round, so each round is a pair. Each
 round gives one ratio, candidate over baseline. The figure for a cell is the
@@ -288,6 +307,54 @@ limit for 2,000 members, under 2% of one core. A ratio would not work for
 either: v0.7's idle CPU is close to zero, and a small base makes a ratio
 of memory swing.
 
+`gate-groups.yml` measures it: the v0.7 release and the candidate each start
+three brokers with one RF 3 stream of N shards, one after the other in the
+same job. To pair a Raft change against another Raft ref such as main, set
+`baseline_engine: raft`: the baseline's brokers then run Raft, a baseline trial
+that fails fails the job, and `rounds` repeats each size with the order
+alternating, so the trial table shows paired values. The job records two times, counted from the start of the cluster and
+the same way on both sides (`felix-cluster up --census`: each broker is asked
+for its own view of every shard). Availability is when every group is served
+by some broker. Balance is when every group is served by the broker its
+assignment names, which the Raft engine reaches by a hand-over after its
+first election and the hybrid never needs. The census polls for at most ten
+minutes, runs one task per broker, and records how long its slowest sweep
+took. A group counts as led only by the leader at the highest Raft term any broker
+reports, and only if that broker names itself leader. The census total is the
+groups at least one broker answered for; fewer than were created, including a
+census that reached no broker, fails. The job then
+settles until the busiest broker's CPU holds within 10% across two 30 s
+windows (ten minutes at most) and reads every broker's resident memory and CPU
+from `/proc` over a 60 s idle window. A side that did not settle in time
+decides nothing: its memory and CPU checks are `unavailable`. At 5,000
+shards the candidate then takes ingest load, one broker is killed ten
+seconds in, and the survivors' peak memory minus v0.7's idle mean is the
+figure held under 1 GB. If availability is reached and balance is not, the
+memory and CPU figures are still read, and the part fails on balance. A
+candidate in which some group is served by nobody after ten minutes fails.
+
+The memory limits are absolute. Availability is judged against v0.7 measured
+in the same job: the candidate fails when it is more than twice v0.7's.
+Idle CPU passes only under the bound (2% at 1,500, 5% at 5,000). Over it, the
+check fails when the candidate's busiest broker is more than 1.25 times v0.7's
+in the same job. When it is not, the runner was not idle (v0.7 itself sat at 55 to 111% of a core on
+a hosted runner) and the check is `unavailable`, to be decided on a dedicated
+runner. The absolute numbers are always reported. The hosted run screens for
+gross failures. The deciding numbers come from a dedicated runner, where
+`scripts/ci/gate-groups-cell.sh` runs as it is (plain bash, inputs from
+arguments and the environment). Anything the job could not run is
+`unavailable` in the report, never a pass. 10,000 members are not run on a
+hosted runner: three brokers of them do not fit.
+
+To see where a broker's memory goes, dispatch `gate-groups.yml` with
+`heap_profile=true` and `small_members=300`. It runs one idle broker of the
+three under heaptrack, built with the system allocator, and uploads the
+`heap-profile` artifact: `heaptrack-default.txt` and `leaked.folded` (live
+bytes by call stack at the end). Heaptrack slows start-up a lot (500 members
+took 24 minutes to settle), so keep the size small and read the figures per
+member. `member_memory=true` instead runs the in-process idle member test
+three times and prints its figure.
+
 The 0.95 of cells 7, 8 and 12 covers the failure-detection timer, which
 quantizes an outage. Cells 7 to 9 also follow the failover rule: a cost
 blocks the release when its cause can be isolated and fixed, and a cost
@@ -307,10 +374,10 @@ once per release for the write-up. They do not gate.
 | Raft history rules | Unit tests of each rule, with a history that must fail it | In every campaign | In every campaign |
 | Crash points of the Raft log, the metadata store and the conversion tool | Yes | Fuzz | Green on the release commit |
 | Storage power-loss suite | Eight seeds per scenario | 110 seeds | Green |
-| TLA+ | The registered configs | Walks | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267 |
+| TLA+ | The registered configs | Walks, and the nightly exhaustive jobs | Every `FelixRaft` config and twin that the pull requests name, including #2244, #2266 and #2267, and the nightly `FelixRaftPipeline`, `FelixRaftPipelineWide` and `FelixRaftPipelineCrashBlank` green on the release commit. `FelixRaftPlacementStaleWipeRewind` must pass on the release commit. Run it with `scripts/tla-long-gcp.sh` before the tag (about eight hours; a hosted runner stopped at 39.9M of about 47M distinct states after six, run 46961334861). Last result: passed, 46,897,862 distinct states, depth 54, 1 h 49 min on 16 cores, at 390a9bb54 |
 | Perf | The fast subset, advisory. Cells 1 and 2 as an engine A/B on pull requests that touch replication or storage | Cells 1, 2 and 4 as a release A/B, six rounds. A fail opens an issue | Every cell of section 3, both comparisons |
 | Failover | Cluster tests | Scale run with a killed leader | Cells 7 and 8 |
-| Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 reported |
+| Groups per broker | No | 2,000 members | 1,500 and 5,000 members. 10,000 is not run on a hosted runner |
 | Upgrade and rollback (rows 16 to 18, 21) | No | On main, with main as the candidate, every night. On the bridge branch, weekly | On each release candidate |
 
 The nightly upgrade run on main is what keeps the member start from a
@@ -355,12 +422,17 @@ upgrade test (#2257) and the groups-per-broker run (#2243).
 
 | Workflow | Covers | Does not cover yet |
 | --- | --- | --- |
-| `gate-history.yml` | Matrix 1, 2, 10, 12. Section 2 rules 1 to 21 | Matrix 3 to 9, 11, 13 to 15, 19, 20, 22, 23. The Raft rules |
+| `gate-history.yml` | Matrix 1, 2, 10, 12 on Raft: the `raft`, `raft-clocks`, `raft-wipe` and `raft-restore` simulator modes (`all`, or any `raft-*` mode by name) from the `raft_seeds` test, and the history campaign. Section 2 rules 1 to 21 | Matrix 3 to 9, 11, 13 to 15, 19, 20, 22, 23. The Raft rules |
 | `gate-perf.yml` | Cells 1 and 2 as a release A/B: the paired rule with the A/A check, batch 1 for p50 and p99, batch 64 for throughput, one broker for RF 1 | Cells 3 to 6 and 11 to 14. The engine A/B in the workflow (`gate_perf.py --mode engine` has the rule) |
-| `perf-raft-rf3.yml` | Not a gate and not required. Part of cell 3: Raft against the hybrid on three brokers, RF 3 Quorum, fsync on_commit and periodic, batch 64 and batch 1, run by hand on a chosen ref | The one-runner noise: use the box matrix (`docs/perf-raft-parity.md`) for the verdict |
+| `perf-raft-pr.yml` | Not a gate and not required. Part of cell 3 on Raft: a branch against main on three brokers, RF 3 Quorum, run by hand. The hybrid side-by-side went with the hybrid | The one-runner noise: use the box matrix (`docs/perf-raft-parity.md`) for the verdict |
 | `gate-failover.yml` | Cell 7 under the paired rule at 0.95, six rounds. Control plane down as pass or fail | The A/A check. Adding rounds when undecided. Cell 8 as a time. Cell 9 |
 | `gate-groups.yml` | A stub | Cell 10 |
-| `gate.yml` | The report | Matrix 16 to 18 and 21. The stall comparison between engines |
+| `gate.yml` | The report. It calls the four parts, each on Raft | Matrix 16 to 18 and 21. The stall comparison between engines |
+
+`gate-perf.yml` and `gate-failover.yml` measure the head commit, which runs
+Raft, against the baseline tag (`v0.7.3` by default, the latest release of
+the 0.7 line, which runs the hybrid). The hybrid was removed from the head, so the baseline is the only
+build that still runs it.
 
 Changes the workflows need, in the order the gate needs them:
 

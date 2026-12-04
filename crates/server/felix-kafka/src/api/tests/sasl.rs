@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use kafka_protocol::messages::{MetadataRequest, SaslAuthenticateRequest, SaslHandshakeRequest};
 use kafka_protocol::protocol::StrBytes;
+use tokio_util::sync::CancellationToken;
 
 use super::{Fixture, TENANT, TOKEN, topic_errors};
 use crate::api::sasl::parse_plain;
@@ -189,4 +192,72 @@ async fn sasl_hands_the_client_certificate_to_the_cluster() {
         vec![vec![leaf]],
         "the certificate did not reach the cluster"
     );
+}
+
+/// A connection closes when its credential ends, whether it is idle or
+/// waiting in a long-poll fetch, without waiting for its next request.
+#[tokio::test]
+async fn a_connection_closes_when_its_credential_ends() {
+    for long_poll in [false, true] {
+        let fixture = Fixture::secured(&[READ_ORDERS]).await;
+        fixture.stream("orders", "created", 1, true).await;
+        let mut client = fixture.connect();
+        assert_eq!(client.login(TENANT, TOKEN).await, 0);
+        if long_poll {
+            client
+                .send(
+                    &super::fetch::request(&[("orders.created", 0, 0)], 1, 60_000),
+                    11,
+                )
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        fixture.cluster.credential_ended.send_replace(true);
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), client.read_frame())
+            .await
+            .expect("closed promptly");
+        assert!(next.is_none(), "long_poll={long_poll}: still answering");
+    }
+}
+
+/// On the anonymous dev switch, a connection whose client presented a
+/// certificate ends with it. A request that arrives once the certificate has
+/// ended is refused even if the close has not fired yet. A connection with
+/// no certificate stays open.
+#[tokio::test]
+async fn an_anonymous_connection_ends_with_its_client_certificate() {
+    let fixture = Fixture::anonymous().await;
+    let cert = || vec![b"client-leaf".to_vec()];
+    let mut bare = fixture.connect();
+    let mut idle = fixture.connect_as(cert(), CancellationToken::new());
+    let mut asking = fixture.connect_as(cert(), CancellationToken::new());
+    for client in [&mut bare, &mut idle, &mut asking] {
+        let metadata = client.call(&MetadataRequest::default(), 9).await;
+        assert!(metadata.topics.is_empty());
+    }
+
+    fixture
+        .cluster
+        .certificate_expired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    asking.send(&MetadataRequest::default(), 9).await;
+    let next = tokio::time::timeout(Duration::from_secs(10), asking.read_frame())
+        .await
+        .expect("closed promptly");
+    assert!(
+        next.is_none(),
+        "answered a request after the certificate ended"
+    );
+
+    fixture.cluster.credential_ended.send_replace(true);
+    let next = tokio::time::timeout(Duration::from_secs(10), idle.read_frame())
+        .await
+        .expect("closed promptly");
+    assert!(
+        next.is_none(),
+        "an idle connection outlived its certificate"
+    );
+
+    let metadata = bare.call(&MetadataRequest::default(), 9).await;
+    assert!(metadata.topics.is_empty(), "no certificate: still served");
 }

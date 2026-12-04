@@ -183,9 +183,17 @@ async fn raft_calls_do_not_take_the_budget_pings_need() {
     struct Slow;
     #[async_trait::async_trait]
     impl crate::peer::RaftHandler for Slow {
-        async fn answer(&self, body: bytes::Bytes) -> bytes::Bytes {
+        async fn answer(
+            &self,
+            _from: Option<std::sync::Arc<str>>,
+            body: bytes::Bytes,
+        ) -> bytes::Bytes {
             tokio::time::sleep(Duration::from_secs(30)).await;
             body
+        }
+
+        fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+            felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
         }
     }
     let config = PeerTransportConfig {
@@ -250,11 +258,15 @@ struct StuckGroup;
 
 #[async_trait::async_trait]
 impl crate::peer::RaftHandler for StuckGroup {
-    async fn answer(&self, body: bytes::Bytes) -> bytes::Bytes {
+    async fn answer(&self, _from: Option<std::sync::Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
         if body[6] == 0 || body[1] == crate::peer::RAFT_APPEND_ENTRIES {
             std::future::pending::<()>().await;
         }
         body
+    }
+
+    fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+        felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
     }
 }
 
@@ -361,4 +373,170 @@ async fn stalled_appends_do_not_take_the_budget_heartbeats_need() {
     for task in stalled {
         task.abort();
     }
+}
+
+/// A slow but healthy follower fills the appends' budget whenever its
+/// leaders keep a window in flight. The appends past it wait for room
+/// instead of being shed, which the Raft transport would take for a lost
+/// peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_past_the_budget_wait_for_a_slow_peer_instead_of_shedding() {
+    struct SlowEcho;
+    #[async_trait::async_trait]
+    impl crate::peer::RaftHandler for SlowEcho {
+        async fn answer(&self, _from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            body
+        }
+
+        fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+            felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
+        }
+    }
+    let config = PeerTransportConfig {
+        max_inflight_per_peer: 1,
+        request_timeout: Duration::from_secs(10),
+        ..config()
+    };
+    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config)
+        .await
+        .with_raft(Arc::new(SlowEcho));
+    let addr = server.local_addr().expect("addr");
+    let stop = CancellationToken::new();
+    tokio::spawn(server.serve(stop.clone()));
+    let pool = pool(config);
+
+    // Two full windows' worth, for two groups.
+    let budget = crate::peer::RAFT_APPEND_WINDOW;
+    let appends = (0..2 * budget).map(|i| {
+        let pool = Arc::clone(&pool);
+        async move {
+            let body = raft_body(crate::peer::RAFT_APPEND_ENTRIES, 10_000, (i % 2) as u8);
+            pool.request(PEER, addr, raft_call(body)).await
+        }
+    });
+    for answer in futures::future::join_all(appends).await {
+        match answer {
+            Ok(InternalMessage::RaftAnswer(_)) => {}
+            other => panic!("an append to a healthy peer was not answered: {other:?}"),
+        }
+    }
+
+    pool.shutdown().await;
+    stop.cancel();
+}
+
+/// An append that finds no room before half its sender's deadline is
+/// refused as busy, so the sender hears that before its own timeout, which
+/// would count the peer as lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_that_waits_past_half_its_deadline_is_busy() {
+    let config = PeerTransportConfig {
+        max_inflight_per_peer: 1,
+        request_timeout: Duration::from_secs(10),
+        ..config()
+    };
+    let (addr, stop) = raft_listener(&config).await;
+    let pool = pool(config);
+
+    let mut stalled = Vec::new();
+    for group in 1..=crate::peer::RAFT_APPEND_WINDOW {
+        let pool = Arc::clone(&pool);
+        stalled.push(tokio::spawn(async move {
+            let append = raft_call(raft_body(
+                crate::peer::RAFT_APPEND_ENTRIES,
+                10_000,
+                group as u8,
+            ));
+            pool.request(PEER, addr, append).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = tokio::time::Instant::now();
+    let append = raft_call(raft_body(crate::peer::RAFT_APPEND_ENTRIES, 400, 9));
+    let busy = pool.request(PEER, addr, append).await.expect_err("no room");
+    assert!(matches!(busy, PeerError::Busy { .. }), "{busy:?}");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(150) && waited < Duration::from_millis(350),
+        "waited {waited:?}"
+    );
+
+    pool.shutdown().await;
+    stop.cancel();
+    for task in stalled {
+        task.abort();
+    }
+}
+
+/// Appends that carry entries reach the part of their handler that must be
+/// in order in the order the stream carried them, though the first one's
+/// task gets there last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_of_one_key_take_their_turns_in_the_order_read() {
+    #[derive(Default)]
+    struct InTurn(parking_lot::Mutex<Vec<u8>>);
+    #[async_trait::async_trait]
+    impl crate::peer::RaftHandler for InTurn {
+        async fn answer(&self, _from: Option<Arc<str>>, body: bytes::Bytes) -> bytes::Bytes {
+            body
+        }
+
+        fn order_key(&self, body: &bytes::Bytes) -> Option<u64> {
+            (body[1] == crate::peer::RAFT_APPEND_ENTRIES).then_some(u64::from(body[6]))
+        }
+
+        async fn answer_in_turn(
+            &self,
+            _from: Option<Arc<str>>,
+            body: bytes::Bytes,
+            turn: crate::peer::Turn,
+        ) -> bytes::Bytes {
+            // The first is slow to get to its turn.
+            if body[7] == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            turn.wait().await;
+            self.0.lock().push(body[7]);
+            body
+        }
+
+        fn layouts(&self) -> felix_wire::internal::RaftLayouts {
+            felix_wire::internal::RaftLayouts::new(6, 6).expect("layouts")
+        }
+    }
+    let config = PeerTransportConfig {
+        streams_per_conn: 1,
+        request_timeout: Duration::from_secs(10),
+        ..config()
+    };
+    let handler = Arc::new(InTurn::default());
+    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config)
+        .await
+        .with_raft(Arc::clone(&handler) as Arc<dyn crate::peer::RaftHandler>);
+    let addr = server.local_addr().expect("addr");
+    let stop = CancellationToken::new();
+    tokio::spawn(server.serve(stop.clone()));
+    let pool = pool(config);
+
+    let mut sent = Vec::new();
+    for nth in 0..2u8 {
+        let mut body = raft_body(crate::peer::RAFT_APPEND_ENTRIES, 10_000, 7).to_vec();
+        body.push(nth);
+        let pool = Arc::clone(&pool);
+        sent.push(tokio::spawn(async move {
+            pool.request(PEER, addr, raft_call(bytes::Bytes::from(body)))
+                .await
+        }));
+        // In this order on the stream.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for call in sent {
+        call.await.expect("joined").expect("answered");
+    }
+    assert_eq!(*handler.0.lock(), [0, 1]);
+
+    pool.shutdown().await;
+    stop.cancel();
 }

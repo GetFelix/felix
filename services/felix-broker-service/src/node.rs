@@ -20,7 +20,7 @@
 //! submodule. Their order is load-bearing, and the comments at each step say
 //! why.
 
-mod cache_expiry;
+pub(crate) mod cache_expiry;
 mod cluster;
 mod from_view;
 mod handoff;
@@ -29,9 +29,8 @@ mod listeners;
 mod membership;
 mod open_files;
 pub(crate) mod peer_dispatch;
+mod run_guard;
 mod shutdown;
-#[cfg(feature = "sim")]
-pub mod sim;
 mod startup;
 pub(crate) mod storage;
 mod sync;
@@ -101,6 +100,88 @@ where
     // An in-memory broker has nothing to recover and keeps the old behaviour.
     // Parsed once: what readiness gates on is what storage opens.
     let durable_config = DurableStorageConfig::from_env()?;
+    // First, before anything reads or writes the data directory. Let go only
+    // once everything that writes there has stopped and storage has closed,
+    // however the run ends; see `run_guard`.
+    let root_lock = durable_config
+        .as_ref()
+        .map(|durable| storage::lock_root(&durable.root))
+        .transpose()?;
+    let mut run = run_guard::RunGuard::new(
+        root_lock,
+        std::time::Duration::from_millis(config.shutdown_drain_timeout_ms),
+    );
+    let served = serve(&mut run, config, durable_config, metrics_handle, shutdown).await;
+    run.close().await;
+    served
+}
+
+/// For tests: what [`start_standalone_engine`] started.
+#[doc(hidden)]
+#[cfg(feature = "raft")]
+pub struct StandaloneEngine {
+    /// The engine to serve the shards with, as
+    /// [`ClusterContext::engine`](crate::serving::quic::ClusterContext).
+    pub engine: Arc<shard_routing::StreamEngine>,
+    shards: Arc<dyn shard_routing::EngineShards>,
+}
+
+#[cfg(feature = "raft")]
+impl StandaloneEngine {
+    /// Close every member's log, so the data directory can be opened again.
+    /// Call it once the groups' feed is stopped. False if a member did not
+    /// close cleanly.
+    pub async fn shutdown(&self) -> bool {
+        self.shards.shutdown().await
+    }
+}
+
+/// For tests: run `broker`'s durable shards as a standalone broker does, each
+/// a Raft group of one; call before anything registers.
+#[doc(hidden)]
+#[cfg(feature = "raft")]
+pub fn start_standalone_engine(
+    broker: &Arc<felix_broker::Broker>,
+    cache_snapshot_every: Option<u64>,
+    stop: &CancellationToken,
+    writers: &TaskTracker,
+) -> Result<StandaloneEngine> {
+    startup::refuse_logless_cache(crate::config::ShardEngine::Raft, broker)?;
+    shard_routing::leave_stores_to_engines(broker);
+    let fleet = Arc::new(crate::shards::raft::standalone::fleet_of_one());
+    let engine = Arc::new(shard_routing::StreamEngine::new(None).with_fleet(Arc::clone(&fleet)));
+    let root = broker
+        .durable_storage()
+        .context("a standalone broker runs Raft shards only on durable storage")?
+        .root()
+        .to_path_buf();
+    let storage_id = storage::storage_id(Some(&root))?;
+    let mut settings = crate::config::shard_raft_settings()?;
+    if cache_snapshot_every.is_some() {
+        settings.cache_snapshot_every = cache_snapshot_every;
+    }
+    let started = cluster::start_standalone_raft_shards(
+        settings, broker, &engine, &fleet, storage_id, stop, writers,
+    )?;
+    let shards = started
+        .engine_shards
+        .context("a standalone start has engine shards")?;
+    Ok(StandaloneEngine { engine, shards })
+}
+
+/// The rest of [`run_with_shutdown`], under the lock `run` holds. Whatever
+/// it starts that writes under the root is handed to `run`, so an early
+/// return here stops it before the lock goes.
+async fn serve<F>(
+    run: &mut run_guard::RunGuard,
+    config: config::BrokerConfig,
+    durable_config: Option<DurableStorageConfig>,
+    metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     // Before storage opens: every held shard keeps files open.
     open_files::raise_limit(
         durable_config
@@ -112,30 +193,31 @@ where
     );
     let mut config = config;
     offer_client_certs(&mut config);
-    // A broker in memory loses every ballot and record at a restart, so it
-    // has nothing to attest: it fences and answers as one that predates
-    // counting by attestation.
-    if durable_config.is_none()
-        && let Some(peer) = config.peer_transport.as_mut()
-    {
-        peer.unified_fence = false;
+    if let Some(membership) = config.membership.as_mut() {
+        membership.durable_storage = durable_config.is_some();
     }
-    // Before anything opens: a broker asked for Raft shards that came up as
-    // a hybrid one would write a shard its peers run under Raft.
-    let shard_engine = crate::config::shard_engine()?;
+    // Before anything opens: there is no engine but Raft to fall back on.
+    crate::config::refuse_retired_shard_engine()?;
+    let raft_prerequisites = crate::config::RaftPrerequisites {
+        compiled: cfg!(feature = "raft"),
+        membership: config.membership.is_some(),
+        peer_transport: config.peer_transport.is_some(),
+        durable_storage: durable_config.is_some(),
+    };
+    let shard_engine = raft_prerequisites.resolve()?;
     let shard_raft = crate::config::shard_raft_settings()?;
-    if shard_engine == crate::config::ShardEngine::Raft {
-        let missing = crate::config::RaftPrerequisites {
-            compiled: cfg!(feature = "raft"),
-            membership: config.membership.is_some(),
-            peer_transport: config.peer_transport.is_some(),
-            durable_storage: durable_config.is_some(),
-        }
-        .missing();
-        if let Some(missing) = missing {
-            anyhow::bail!("FELIX_SHARD_ENGINE=raft is refused: {missing}");
-        }
-    }
+    // Before storage opens, so nothing is claimed on a root Raft cannot use.
+    #[cfg(feature = "raft")]
+    startup::refuse_unservable_root(
+        durable_config
+            .as_ref()
+            .map(|durable| durable.root.as_path()),
+        shard_engine,
+    )?;
+    log_shard_engine(shard_engine, durable_config.is_some());
+    // Only a broker that registers shares shards, so only its engine has to
+    // be the cluster's.
+    let cluster_engine = config.membership.is_some().then_some(shard_engine);
     let durable_root = durable_config.as_ref().map(|durable| durable.root.clone());
     let durable_storage_configured = durable_root.is_some();
     let gate_readiness_on_sync = durable_storage_configured && config.controlplane_url.is_some();
@@ -184,9 +266,6 @@ where
     // metric is a bare count: a label per shard is a label per stream per
     // tenant, and a halt is useless to act on without knowing which replica.
     let halted_replicas = Arc::new(replication::halted::HaltedReplicas::new());
-    // Each led shard's cursors and fence as replication last left them, for an
-    // operator's `shard_inspect`.
-    let shard_status = Arc::new(replication::status::ShardStatusBoard::new());
     // Empty until the first catalog refresh fills it, which is the honest
     // answer in the meantime: this broker has not yet been told where any
     // client may connect.
@@ -198,7 +277,16 @@ where
     } = cluster::connect_peers(&config, &peer_shutdown)?;
     let sync_shutdown = CancellationToken::new();
     let metrics_shutdown = CancellationToken::new();
+    for token in [
+        &accept_shutdown,
+        &peer_shutdown,
+        &sync_shutdown,
+        &metrics_shutdown,
+    ] {
+        run.stop_with(token);
+    }
     let connections = TaskTracker::new();
+    run.connections(&connections);
     tracing::info!(
         lanes = config.subscriber_writer_lanes.max(1),
         queue_bound = config.subscriber_lane_queue_depth.max(1),
@@ -274,7 +362,7 @@ where
         // Judged once the control plane answers (`sync::GroupCheck`).
         (Some(_), _, Some(_)) => None,
         (Some(root), Some(base_url), None) => tokio::select! {
-            group = identity::admit(&membership_client, base_url, &credential, root) => group?,
+            group = identity::admit(&membership_client, base_url, &credential, root, cluster_engine) => group?,
             () = shutdown.as_mut() => {
                 tracing::info!("stopped before the control plane answered; nothing was opened");
                 sync_shutdown.cancel();
@@ -282,18 +370,38 @@ where
                 return Ok(());
             }
         },
+        // No directory to judge, but a registering broker's engine still
+        // has to be the cluster's.
+        (None, Some(base_url), _) => {
+            if let Some(engine) = cluster_engine {
+                tokio::select! {
+                    checked = identity::check_engine(&membership_client, base_url, &credential, engine) => checked?,
+                    () = shutdown.as_mut() => {
+                        tracing::info!("stopped before the control plane answered; nothing was opened");
+                        sync_shutdown.cancel();
+                        peer_shutdown.cancel();
+                        return Ok(());
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     };
     let group = sync::GroupCheck::for_start(
         durable_root.as_deref(),
         view.is_some(),
         group,
+        cluster_engine,
         &membership_client,
         &group_refused,
     );
-    let mut stored = startup::open_storage(&config, durable_config, registered.as_ref())?;
-    let own_kept = stored.kept;
-    stored.kept = stored.kept.attested(view.is_some());
+    let stored =
+        startup::open_storage(&config, durable_config.zip(run.lock()), registered.as_ref())?;
+    run.opened(
+        &stored.broker,
+        durable_root.clone().map(|root| (root, stored.storage_id)),
+    );
     let storage_id = stored.storage_id;
     // Beginning the run may have rotated the id the view was registered
     // under, and a new id registers before it acts: wait for the control
@@ -308,8 +416,7 @@ where
                 &link,
                 &credential,
             ) => {
-                let (view, replaced) = kept?;
-                stored.replaced_storage |= replaced;
+                let (view, _) = kept?;
                 view
             }
             () = shutdown.as_mut() => {
@@ -323,10 +430,6 @@ where
         },
         (view, _) => view,
     };
-    // A start that kept its view attests as kept only once its restore check
-    // has run against the control plane's record (`CountsForgotten`,
-    // `TrustsRegistered` in `docs/formal/FelixShardUnified.tla`).
-    stored.kept.deferred = view.is_some();
     // Which cross-broker features the whole fleet has, held by anything that
     // changes how brokers treat each other; membership keeps it current. A
     // broker outside a cluster has no fleet and enables nothing. A start
@@ -337,37 +440,44 @@ where
         .as_ref()
         .map(|membership| membership.features.clone())
         .unwrap_or_default();
+    // A standalone broker on Raft is its whole fleet.
+    let standalone_raft =
+        config.membership.is_none() && shard_engine == crate::config::ShardEngine::Raft;
     let fleet = Arc::new(match &view {
         Some(view) => felix_common::fleet::FleetGate::seeded(reported, &view.fleet),
+        #[cfg(feature = "raft")]
+        None if standalone_raft => crate::shards::raft::standalone::fleet_of_one(),
         None => felix_common::fleet::FleetGate::new(reported),
     });
-    // Shared between the replication driver, which advances it, and the publish
-    // path, which waits on it for `Quorum` streams. The fleet decides how it
-    // counts: see `QuorumMarks::own_generation_only`.
-    let quorum_marks = Arc::new(replication::quorum::QuorumMarks::with_fleet(Arc::clone(
-        &fleet,
-    )));
     // One engine for every user: client listeners, the Kafka and MQTT writes,
-    // forwarded writes, the read bounds and the peer handler. Its replica is
-    // set when the peer listener binds.
-    let engine = Arc::new(shard_routing::StreamEngine::new(
-        Some(Arc::clone(&quorum_marks)),
-        ingress_router.clone(),
-    ));
+    // forwarded writes, the read bounds and the peer handler.
+    let engine = Arc::new(
+        shard_routing::StreamEngine::new(ingress_router.clone()).with_fleet(Arc::clone(&fleet)),
+    );
     let startup::Opened {
         broker,
         durable_storage,
         storage_id,
-        unclean,
-    } = startup::wire_broker(&config, stored, &cluster, &fleet, &quorum_marks, &engine).await?;
+    } = startup::wire_broker(&config, stored, &cluster, &fleet, &engine).await?;
     // Before the catalog, the view or a peer registers a stream: one
     // registered earlier would have its shard 0 opened by the broker itself,
     // beside the log its Raft member opens.
+    startup::refuse_logless_cache(shard_engine, &broker)?;
     if shard_engine == crate::config::ShardEngine::Raft {
-        broker.leave_durable_streams_to_engines();
+        crate::shards::routing::leave_stores_to_engines(&broker);
     }
     #[cfg(feature = "raft")]
-    let raft_shards = if shard_engine == crate::config::ShardEngine::Raft {
+    let raft_shards = if standalone_raft {
+        cluster::start_standalone_raft_shards(
+            shard_raft,
+            &broker,
+            &engine,
+            &fleet,
+            storage_id,
+            &sync_shutdown,
+            run.writers(),
+        )?
+    } else if shard_engine == crate::config::ShardEngine::Raft {
         cluster::start_raft_shards(
             &config, shard_raft, &cluster, &peers, &broker, &engine, &fleet,
         )?
@@ -388,7 +498,7 @@ where
         shard_engine == crate::config::ShardEngine::Raft,
         raft_shards,
     );
-    gate_record_generations(&config, &broker, &fleet);
+    run.engine_shards(raft_shards.engine_shards.clone());
     tracing::info!("broker started");
     let controlplane_url = config
         .controlplane_url
@@ -422,6 +532,24 @@ where
         restore_checked,
     } = membership::Gates::new(view.is_some(), &seeded);
     let root_sequence = crate::cluster::membership::RootSequenceSlot::default();
+    if let Some(ingress) = &ingress_router {
+        let ingress = Arc::clone(ingress);
+        root_sequence.set_released(Arc::new(move || {
+            ingress
+                .released_memory_shards()
+                .into_iter()
+                .map(
+                    |(key, generation)| crate::cluster::membership::ReleasedShard {
+                        tenant_id: key.tenant_id,
+                        namespace: key.namespace,
+                        stream: key.stream,
+                        shard: key.shard,
+                        generation,
+                    },
+                )
+                .collect()
+        }));
+    }
     let root_rotated = CancellationToken::new();
     #[cfg(feature = "raft")]
     if let (Some(root), Some(membership)) = (&durable_root, &config.membership) {
@@ -431,6 +559,10 @@ where
                 root: root.clone(),
                 witness: witnesses.clone(),
                 restore_checked: restore_checked.clone(),
+                // Only a broker without durable storage could vote before
+                // its restore check, and it has no Raft root to open.
+                votes_unchecked: None,
+                from_view: view.is_some(),
                 link: link.clone(),
                 node_id: membership.node_id.clone(),
                 storage_id,
@@ -439,6 +571,7 @@ where
                 stop: sync_shutdown.clone(),
                 rotated: root_rotated.clone(),
             },
+            run.writers(),
         );
         cluster::report_raft_floors(
             &raft_shards,
@@ -446,6 +579,7 @@ where
             membership.node_id.clone(),
             credential.clone(),
             sync_shutdown.clone(),
+            run.writers(),
         );
         cluster::report_raft_copy_ids(
             &raft_shards,
@@ -454,16 +588,24 @@ where
             credential.clone(),
             root_sequence.clone(),
             sync_shutdown.clone(),
+            run.writers(),
+        );
+        cluster::answer_stream_fences(&raft_shards, &root_sequence);
+        cluster::answer_reform_surveys(
+            &raft_shards,
+            link.clone(),
+            membership.node_id.clone(),
+            credential.clone(),
+            sync_shutdown.clone(),
+            run.writers(),
+        );
+        cluster::write_alone_reforms(
+            &raft_shards,
+            link.clone(),
+            membership.node_id.clone(),
+            credential.clone(),
         );
     }
-    startup::bind_read_check(
-        &config,
-        &cluster,
-        &peers,
-        &broker,
-        &quorum_marks,
-        crate::config::quorum_reads_by_lease,
-    )?;
     starting_probes.stop().await;
     let metrics_listener = tokio::net::TcpListener::from_std(metrics_listener)
         .context("serve the metrics listener")?;
@@ -478,7 +620,6 @@ where
                 node_id: config.membership.as_ref().map(|m| m.node_id.clone()),
                 broker: Arc::clone(&broker),
                 ingress: ingress_router.clone(),
-                marks: Arc::clone(&quorum_marks),
             },
             async move { metrics_shutdown.cancelled().await },
         ))
@@ -501,6 +642,7 @@ where
         BrokerAuth::with_key_store(Arc::clone(&key_store))
             .with_subject_binding(config.client_tls.bind_subject)
             .with_client_verifier(client_tls.client_verifier()?)
+            .with_client_roots(client_tls.client_roots())
             .with_lease_tokens(crate::serving::lease::LeaseTokens::from_env()?.map(Arc::new)),
     );
     // One set for every client listener, so the per-address cap and each
@@ -550,7 +692,6 @@ where
             engine: &engine,
             peers: &peers,
             lease: &lease,
-            shard_status: &shard_status,
             client_endpoints: &client_endpoints,
             limits: &limits,
         },
@@ -574,7 +715,7 @@ where
         ));
     }
 
-    tokio::spawn(cache_expiry::run(
+    run.writers().spawn(cache_expiry::run(
         Arc::clone(&broker),
         ingress_router.clone(),
         cache_expiry::INTERVAL,
@@ -608,10 +749,6 @@ where
             .map(|_| (clients.clone(), registered_watch.clone())),
     );
 
-    // Filled by the shard tasks, carried by the heartbeat.
-    let suspects = Arc::new(felix_replication::suspicion::Suspects::default());
-    // Set at each registration, read by the replica reports.
-    let incarnation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Its own client: the heartbeat runs on a runtime of its own, and a pooled
     // connection belongs to the runtime that opened it.
     let heartbeat_link = config
@@ -640,38 +777,29 @@ where
         &lease,
         &fleet,
         &credential,
-        &suspects,
-        &incarnation,
         registered,
         storage_id,
         durable_storage.as_ref().map(|storage| storage.root()),
         view_file.clone(),
-        view.as_ref().map(|_| {
-            membership::deferred_attest(&restore_checked, own_kept, Arc::clone(&quorum_marks))
-        }),
+        view.as_ref()
+            .map(|_| crate::cluster::membership::DeferredCheck::releasing(restore_checked.clone())),
         // Set once the Raft data root opens through the restore gate.
         root_sequence,
         &sync_shutdown,
     );
     // Its own token, so a stopping broker can stop taking forwarded writes
-    // while it still ships to followers over the pool.
+    // while it still sends over the pool.
     let peer_listener_shutdown = peer_shutdown.child_token();
     let peer_listener = cluster::bind_peer_listener(
         &config,
         &cluster,
         &engine,
         &broker,
-        &quorum_marks,
         &auth,
         &peer_tls,
         peers.as_ref().map(|pool| pool.known_capabilities().clone()),
         storage_id,
         registered_watch,
-        unclean.clone(),
-        config
-            .controlplane_url
-            .as_deref()
-            .map(|base_url| (&membership_client, base_url, &credential)),
         view.as_ref().map(|_| clients.clone()),
         // Peers suspect a broker that cannot serve clients yet, so they stand
         // for the shards it leads instead of waiting on it. After a start from
@@ -679,7 +807,25 @@ where
         gate_readiness_on_sync.then_some(&clients),
         raft_shards.handler,
         &peer_listener_shutdown,
-    )?;
+    );
+    // The last bind, with the client listeners, membership and the catalog
+    // sync already running: they stop before storage closes.
+    let peer_listener = match peer_listener {
+        Ok(peer_listener) => peer_listener,
+        Err(err) => {
+            run.track(metrics_task);
+            if let Some(task) = controlplane_task {
+                run.track(task);
+            }
+            if let Some(membership) = membership {
+                run.track(membership.handle);
+            }
+            for task in accept_tasks {
+                run.track(task);
+            }
+            return Err(err);
+        }
+    };
     let shard_tasks = cluster::spawn_shard_tasks(cluster::ShardTaskDeps {
         config: &config,
         cluster: &cluster,
@@ -687,23 +833,10 @@ where
         link: &link,
         credential: &credential,
         client_endpoints: &client_endpoints,
-        peers: &peers,
         broker: &broker,
-        engine: &engine,
-        quorum_marks: &quorum_marks,
-        halted_replicas: &halted_replicas,
-        shard_status: &shard_status,
         fleet: &fleet,
-        suspects: &suspects,
-        incarnation: &incarnation,
-        storage_id: durable_storage.as_ref().map(|_| storage_id),
-        unclean: &unclean,
-        prefetch: peer_listener.prefetch,
         nodes: view.as_ref().map(from_view::nodes).unwrap_or_default(),
-        reports_held: view.as_ref().map(|_| restore_checked.clone()),
-        leads_after: view.as_ref().map(|_| clients.clone()),
         engine_shards: raft_shards.engine_shards.clone(),
-        raft: shard_engine == crate::config::ShardEngine::Raft,
         sync_shutdown: &sync_shutdown,
     });
 
@@ -762,6 +895,8 @@ where
         controlplane_view,
         storage: shutdown::Storage {
             engine_shards: raft_shards.engine_shards,
+            writers: run.writers().clone(),
+            verdict: run.verdict(),
             broker: Arc::clone(&broker),
             run: durable_storage
                 .as_ref()
@@ -774,23 +909,6 @@ where
     running.drain(stopped).await
 }
 
-/// A v9 segment, or a committed vote, is a format an older build refuses, so
-/// a cluster member writes one only once its fleet has finalized
-/// `record_generations`. Asked when a log rolls, so the gate may be set after
-/// the logs open. A lone broker has no fleet and stays on the older formats.
-fn gate_record_generations(
-    config: &config::BrokerConfig,
-    broker: &felix_broker::Broker,
-    fleet: &Arc<felix_common::fleet::FleetGate>,
-) {
-    if config.membership.is_some() {
-        let fleet = Arc::clone(fleet);
-        broker.record_generations_when(move || {
-            fleet.supports(felix_common::fleet::RECORD_GENERATIONS)
-        });
-    }
-}
-
 /// Offer `CLIENT_CERTS` to peers only when this broker binds token subjects
 /// to client certificates: only then does it check a forwarded client chain.
 /// A client CA alone is not enough, and a binding broker that did not offer
@@ -799,6 +917,23 @@ fn gate_record_generations(
 fn offer_client_certs(config: &mut crate::config::BrokerConfig) {
     if let Some(peer) = config.peer_transport.as_mut() {
         peer.client_certs = config.client_tls.bind_subject;
+    }
+}
+
+/// Say what runs this broker's durable stream shards.
+fn log_shard_engine(engine: crate::config::ShardEngine, durable: bool) {
+    use crate::config::ShardEngine;
+    match engine {
+        // A cluster member without a disk: the control plane gives it only
+        // in-memory stream shards.
+        ShardEngine::Raft if !durable => tracing::info!(
+            "no durable storage (FELIX_DURABLE_STORAGE_DIR): this broker serves only in-memory \
+             stream shards and runs no Raft group"
+        ),
+        ShardEngine::Raft => tracing::info!("durable stream shards run on Raft"),
+        ShardEngine::InMemory => tracing::info!(
+            "no durable storage (FELIX_DURABLE_STORAGE_DIR): streams and caches are kept in memory"
+        ),
     }
 }
 

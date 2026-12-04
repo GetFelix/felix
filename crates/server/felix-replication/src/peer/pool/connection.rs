@@ -8,10 +8,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
 use felix_storage::StorageId;
 use felix_transport::QuicConnection;
-use felix_wire::internal::{ErrorCode, Hello, InternalMessage, PeerCapabilities};
+use felix_wire::internal::{
+    EncodedFrame, ErrorCode, Hello, InternalMessage, PeerCapabilities, RaftLayouts,
+};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +39,8 @@ pub(super) struct PeerConnection {
     /// What the peer said it can do in the handshake. `NONE` until then, and
     /// for a peer that predates the bits.
     pub(super) capabilities: Mutex<PeerCapabilities>,
+    /// The Raft layouts the peer said it reads, `None` when it did not say.
+    pub(super) raft_layouts: Mutex<Option<RaftLayouts>>,
     /// The peer's storage identity and incarnation from the handshake.
     pub(super) identity: Mutex<PeerIdentity>,
 }
@@ -62,7 +65,7 @@ impl Lane {
 
 /// The QUIC stream a lane currently writes to.
 pub(super) struct LaneStream {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<EncodedFrame>,
     /// Timeouts since this stream last carried an answer.
     unanswered: AtomicU32,
     /// Set when either half has ended; nothing sent on it can be answered.
@@ -82,7 +85,7 @@ async fn open_stream(
     pending: &Arc<Mutex<Pending>>,
 ) -> Result<(Arc<LaneStream>, [tokio::task::JoinHandle<()>; 2])> {
     let (mut send, mut recv) = connection.open_bi().await.context("open peer stream")?;
-    let (tx, mut rx) = mpsc::channel::<Bytes>(64);
+    let (tx, mut rx) = mpsc::channel::<EncodedFrame>(64);
     let stream = Arc::new(LaneStream {
         tx,
         unanswered: AtomicU32::new(0),
@@ -94,7 +97,12 @@ async fn open_stream(
     let ended = Arc::downgrade(&stream);
     let writer = connection.spawn_pump(async move {
         while let Some(frame) = rx.recv().await {
-            if send.write_all(&frame).await.is_err() {
+            // Chunks, so a Raft append's body goes to quinn uncopied.
+            if send
+                .write_all_chunks(&mut frame.into_chunks())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -171,6 +179,7 @@ impl PeerConnection {
         local_capabilities: PeerCapabilities,
         streams: usize,
         handshake_timeout: Duration,
+        cert_expiry: Option<&felix_common::tls::ChainExpiry>,
     ) -> Result<Arc<Self>> {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let streams = streams.max(1);
@@ -186,6 +195,25 @@ impl PeerConnection {
             });
         }
 
+        // The handshake checked the peer's certificate once; a connection to
+        // it must not outlive it. The next dial checks the renewed one.
+        // A leaf that does not parse has no known end: close at once.
+        if let Some(at) =
+            cert_expiry
+                .zip(connection.peer_certificates())
+                .and_then(|(expiry, chain)| {
+                    expiry.close_at(&chain, crate::peer::server::CERT_CLOSE_SPREAD)
+                })
+        {
+            let closer = connection.clone();
+            tasks.push(connection.spawn_pump(async move {
+                felix_common::clock::sleep_until_unix(at).await;
+                closer.close(
+                    crate::peer::server::CERT_EXPIRED_CLOSE_CODE.into(),
+                    b"peer certificate expired",
+                );
+            }));
+        }
         let peer = Arc::new(Self {
             node_id: node_id.clone(),
             connection,
@@ -198,6 +226,7 @@ impl PeerConnection {
             last_used: Mutex::new(Instant::now()),
             tasks: Mutex::new(tasks),
             capabilities: Mutex::new(PeerCapabilities::NONE),
+            raft_layouts: Mutex::new(None),
             identity: Mutex::new(PeerIdentity::default()),
         });
 
@@ -248,6 +277,7 @@ impl PeerConnection {
             InternalMessage::HelloOk(ok) if ok.node_id == self.node_id => {
                 let capabilities = ok.capabilities.unwrap_or(PeerCapabilities::NONE);
                 *self.capabilities.lock() = capabilities;
+                *self.raft_layouts.lock() = ok.raft_layouts;
                 *self.identity.lock() = PeerIdentity {
                     storage: ok.identity.map(StorageId::from_bytes),
                     incarnation: Incarnation::from_handshake(
@@ -297,6 +327,11 @@ impl PeerConnection {
         *self.capabilities.lock()
     }
 
+    /// The Raft layouts the peer gave in the handshake.
+    pub(super) fn raft_layouts(&self) -> Option<RaftLayouts> {
+        *self.raft_layouts.lock()
+    }
+
     /// The peer's storage identity and incarnation from the handshake.
     pub(super) fn identity(&self) -> PeerIdentity {
         *self.identity.lock()
@@ -315,7 +350,7 @@ impl PeerConnection {
             _ => self.next_correlation.fetch_add(1, Ordering::Relaxed),
         };
         let message = with_correlation(message, correlation_id);
-        let frame = message.encode().map_err(|err| PeerError::Handshake {
+        let frame = message.encode_frame().map_err(|err| PeerError::Handshake {
             node_id: self.node_id.clone(),
             detail: err.to_string(),
         })?;
@@ -337,9 +372,12 @@ impl PeerConnection {
             LaneClass::Forward => {
                 1 + self.forward_cursor.fetch_add(1, Ordering::Relaxed) % self.per_class
             }
+            // One stream for each Raft lane's appends, so the listener reads
+            // them in the order they were sent (`peer/order.rs`).
             LaneClass::Replication => {
-                1 + self.per_class
-                    + self.replication_cursor.fetch_add(1, Ordering::Relaxed) % self.per_class
+                let spread = raft_lane(&message)
+                    .unwrap_or_else(|| self.replication_cursor.fetch_add(1, Ordering::Relaxed));
+                1 + self.per_class + spread % self.per_class
             }
         };
         let stream = self.lanes[lane].current();
@@ -366,9 +404,11 @@ impl PeerConnection {
                     Err(PeerError::Timeout { node_id: self.node_id.clone(), timeout })
                 }
             },
+            // The frame is already out, so this is not `ShuttingDown`: the
+            // peer may apply it.
             _ = shutdown.cancelled() => {
                 self.pending.lock().waiters.remove(&correlation_id);
-                Err(PeerError::ShuttingDown)
+                Err(PeerError::Abandoned { node_id: self.node_id.clone() })
             }
         }
     }
@@ -430,7 +470,10 @@ impl PeerConnection {
 
     pub(super) fn close(&self, reason: &str) {
         self.fail_all();
-        self.connection.close(0u32.into(), reason.as_bytes());
+        self.connection.close(
+            crate::peer::server::NO_ERROR_CLOSE_CODE.into(),
+            reason.as_bytes(),
+        );
         for task in self.tasks.lock().drain(..) {
             task.abort();
         }
@@ -469,33 +512,23 @@ impl Drop for PeerConnection {
 ///
 /// Forwards wait on a quorum, and a quorum waits on replication, so the two
 /// never share a stream. Nothing relies on a stream's order for anything but
-/// framing: the replication driver keeps at most one exchange outstanding per
-/// follower and log, so round-robin within a class cannot reorder a shard.
+/// framing: a Raft append that carries entries keeps to its group's lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneClass {
-    /// The handshake, fences, tail fetches, pre-votes, pings, and Raft
-    /// messages that carry no entries: one stream
-    /// no forward shares, since a ping queued behind one would read as a dead
-    /// leader. The listener answers these as they finish, so a slow fence does
-    /// not hold up the rest either.
+    /// The handshake, pings, and Raft messages that carry no entries: one
+    /// stream no forward shares, since a ping queued behind one would read as
+    /// a dead leader. The listener answers these as they finish.
     Control,
     /// Forwarded publishes and cache operations.
     Forward,
-    /// Everything else: records, bootstraps and rebuilds for every log, and
-    /// Raft appends that carry entries.
+    /// Everything else: Raft appends that carry entries.
     Replication,
 }
 
 impl LaneClass {
     pub(crate) fn of(message: &InternalMessage) -> Self {
         match message {
-            InternalMessage::Hello(_)
-            | InternalMessage::Fence(_)
-            | InternalMessage::SealFence(_)
-            | InternalMessage::SealAck(_)
-            | InternalMessage::PreVote(_)
-            | InternalMessage::ReplicateFetch(_)
-            | InternalMessage::Ping(_) => Self::Control,
+            InternalMessage::Hello(_) | InternalMessage::Ping(_) => Self::Control,
             InternalMessage::Raft(call)
                 if call.body.get(1) == Some(&super::super::RAFT_APPEND_ENTRIES) =>
             {
@@ -511,6 +544,17 @@ impl LaneClass {
     }
 }
 
+/// The lane a Raft append that carries entries keeps to, from the group and
+/// member it is for.
+fn raft_lane(message: &InternalMessage) -> Option<usize> {
+    #[cfg(feature = "raft")]
+    if let InternalMessage::Raft(call) = message {
+        return crate::raft::order_key(&call.body).map(|key| key as usize);
+    }
+    let _ = message;
+    None
+}
+
 /// Stamp the pool's correlation id onto a caller-supplied message.
 ///
 /// Ids are the connection's to assign — a caller cannot know what is already in
@@ -518,28 +562,6 @@ impl LaneClass {
 pub(super) fn with_correlation(message: InternalMessage, correlation_id: u64) -> InternalMessage {
     use felix_wire::internal::*;
     match message {
-        InternalMessage::SealFence(mut m) => {
-            m.fence.correlation_id = correlation_id;
-            InternalMessage::SealFence(m)
-        }
-        InternalMessage::SealFenceOk(mut m) => {
-            m.ok.correlation_id = correlation_id;
-            InternalMessage::SealFenceOk(m)
-        }
-        InternalMessage::SealAck(m) => InternalMessage::SealAck(SealAck {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::SealAckOk(m) => InternalMessage::SealAckOk(SealAckOk {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::FromCopy(FromCopy { copy, message }) => {
-            InternalMessage::FromCopy(FromCopy {
-                copy,
-                message: Box::new(with_correlation(*message, correlation_id)),
-            })
-        }
         InternalMessage::ClientCertified(ClientCertified {
             client_chain,
             message,
@@ -589,108 +611,12 @@ pub(super) fn with_correlation(message: InternalMessage, correlation_id: u64) ->
             correlation_id,
             ..m
         }),
-        InternalMessage::ReplicateGroupRecords(m) => {
-            InternalMessage::ReplicateGroupRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateRebuild(m) => {
-            InternalMessage::ReplicateRebuild(ReplicateRebuild {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateGroupBootstrap(m) => {
-            InternalMessage::ReplicateGroupBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateDeadLetterRecords(m) => {
-            InternalMessage::ReplicateDeadLetterRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateDeadLetterBootstrap(m) => {
-            InternalMessage::ReplicateDeadLetterBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCounterRecords(m) => {
-            InternalMessage::ReplicateCounterRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCounterBootstrap(m) => {
-            InternalMessage::ReplicateCounterBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCacheRecords(m) => {
-            InternalMessage::ReplicateCacheRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCacheBootstrap(m) => {
-            InternalMessage::ReplicateCacheBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateRecords(m) => {
-            InternalMessage::ReplicateRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateMarkedRecords(m) => {
-            InternalMessage::ReplicateMarkedRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateOk(m) => InternalMessage::ReplicateOk(ReplicateOk {
-            correlation_id,
-            ..m
-        }),
         InternalMessage::ReplicateError(m) => InternalMessage::ReplicateError(ReplicateError {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::ReplicateBootstrap(m) => {
-            InternalMessage::ReplicateBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::Fence(m) => InternalMessage::Fence(Fence {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::FenceOk(m) => InternalMessage::FenceOk(FenceOk {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::ReplicateFetch(m) => InternalMessage::ReplicateFetch(ReplicateFetch {
             correlation_id,
             ..m
         }),
         InternalMessage::Ping(_) => InternalMessage::Ping(Ping { correlation_id }),
         InternalMessage::Pong(_) => InternalMessage::Pong(Pong { correlation_id }),
-        InternalMessage::PreVote(m) => InternalMessage::PreVote(PreVote {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::PreVoteAnswer(m) => InternalMessage::PreVoteAnswer(PreVoteAnswer {
-            correlation_id,
-            ..m
-        }),
         InternalMessage::LeaseForwardCacheOp(m) => {
             InternalMessage::LeaseForwardCacheOp(ForwardCacheOp {
                 correlation_id,

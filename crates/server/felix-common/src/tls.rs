@@ -7,8 +7,16 @@
 //! that is already up. A file that is missing or mid-write keeps the current
 //! identity in place; the next check tries again.
 //!
-//! CA bundles are read once, by [`load_roots`]: trust roots change at a
-//! restart.
+//! A rotated certificate is presented only if it is valid now and, with
+//! [`ReloadingIdentity::keep_names`], covers every DNS name and IP address the
+//! current one does; otherwise the current one stays and the reload reports
+//! [`TlsFileError::Refused`]. A service can
+//! attach an [`IdentityCheck`] on top, which the startup certificate and
+//! every rotated one must pass. [`verify_chain`] is the CA check such a rule
+//! usually wants.
+//!
+//! [`ReloadingClientCa`] does the same for an mTLS listener's client CA, and
+//! [`load_roots`] reads a CA bundle once.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,17 +27,30 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 
 mod binding;
-pub use binding::{PRINCIPAL_URI_PREFIX, check_subject_binding};
+mod client_ca;
+pub use binding::{PRINCIPAL_URI_PREFIX, UriSanError, check_subject_binding, uri_sans_after};
+pub use client_ca::{ClientTrust, ReloadingClientCa};
+mod expiry;
+mod rotation;
+pub use expiry::{ChainExpiry, Presenter, UnreadableCertificate, spread_before};
+pub use rotation::verify_chain;
 
 /// How often services check their certificate files for a rotation.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A rule every certificate must pass before it is presented, at startup and
+/// on each reload: an `Err` says why it is refused.
+pub type IdentityCheck =
+    Arc<dyn Fn(&[CertificateDer<'static>]) -> Result<(), String> + Send + Sync>;
 
 /// A certificate chain and key read from PEM files, swapped whole when the
 /// files change.
 pub struct ReloadingIdentity {
     files: IdentityFiles,
     provider: Arc<CryptoProvider>,
-    current: ArcSwap<Loaded>,
+    current: ArcSwap<LoadedIdentity>,
+    check: Option<IdentityCheck>,
+    keep_names: bool,
 }
 
 impl ReloadingIdentity {
@@ -39,12 +60,36 @@ impl ReloadingIdentity {
     /// unreadable key material is a misconfiguration, not a runtime condition
     /// to retry.
     pub fn load(files: IdentityFiles, provider: Arc<CryptoProvider>) -> Result<Self, TlsFileError> {
-        let loaded = load(&files, &provider)?;
+        Self::load_checked(files, provider, None)
+    }
+
+    /// [`load`](Self::load), with `check` applied to the startup certificate
+    /// and to every rotated one. A rotated certificate that fails it is not
+    /// presented; the current one stays.
+    pub fn load_checked(
+        files: IdentityFiles,
+        provider: Arc<CryptoProvider>,
+        check: Option<IdentityCheck>,
+    ) -> Result<Self, TlsFileError> {
+        let loaded = LoadedIdentity::load(&files, &provider, |chain| run(check.as_ref(), chain))?;
         Ok(Self {
             files,
             provider,
             current: ArcSwap::from_pointee(loaded),
+            check,
+            keep_names: false,
         })
+    }
+
+    /// Refuse a rotated certificate that does not cover every DNS name and IP
+    /// address the current one does, since peers may be dialling any of
+    /// them. Off where the name is the identity and a rotation may correct
+    /// it.
+    pub fn keep_names(self) -> Self {
+        Self {
+            keep_names: true,
+            ..self
+        }
     }
 
     /// Where the certificate is read from.
@@ -60,12 +105,20 @@ impl ReloadingIdentity {
     /// Re-read the files. `Ok(true)` when the certificate changed and the new
     /// one is now presented; an error leaves the current one in place.
     pub fn reload(&self) -> Result<bool, TlsFileError> {
-        let fresh = load(&self.files, &self.provider)?;
-        let changed = fresh.cert != self.current.load().cert;
-        if changed {
-            self.current.store(Arc::new(fresh));
+        let cert = load_pem_certs(self.files.cert_var, &self.files.cert_path)?;
+        let current = self.current.load();
+        if cert == current.cert {
+            return Ok(false);
         }
-        Ok(changed)
+        let fresh = current.rotate(
+            &self.files,
+            cert,
+            &self.provider,
+            self.keep_names,
+            |chain| run(self.check.as_ref(), chain),
+        )?;
+        self.current.store(Arc::new(fresh));
+        Ok(true)
     }
 
     /// Check the files every [`RELOAD_INTERVAL`], for ever. `what` names the
@@ -83,6 +136,12 @@ impl ReloadingIdentity {
                     "{what} TLS certificate rotated; new connections use it",
                 ),
                 Ok(false) => {}
+                // A certificate that reads fine but fails the checks will
+                // not fix itself on the next tick, unlike a half-written one.
+                Err(err @ TlsFileError::Refused { .. }) => tracing::error!(
+                    error = %err,
+                    "refused the rotated {what} TLS certificate; keeping the current one",
+                ),
                 Err(err) => tracing::warn!(
                     error = %err,
                     "could not reload the {what} TLS certificate; keeping the current one",
@@ -92,7 +151,7 @@ impl ReloadingIdentity {
     }
 
     fn key(&self) -> Arc<CertifiedKey> {
-        Arc::clone(&self.current.load().key)
+        self.current.load().key()
     }
 }
 
@@ -152,6 +211,12 @@ pub enum TlsFileError {
         path: String,
         source: rustls::Error,
     },
+    #[error("{var} {path}: {why}")]
+    Refused {
+        var: &'static str,
+        path: String,
+        why: String,
+    },
     #[error("the key in {key_path} does not match the certificate in {cert_path}: {source}")]
     Mismatch {
         cert_path: String,
@@ -186,8 +251,16 @@ pub fn load_pem_certs(
 
 /// Read a CA bundle into a root store.
 pub fn load_roots(var: &'static str, path: &str) -> Result<rustls::RootCertStore, TlsFileError> {
+    roots_from(var, path, &load_pem_certs(var, path)?)
+}
+
+fn roots_from(
+    var: &'static str,
+    path: &str,
+    bundle: &[CertificateDer<'static>],
+) -> Result<rustls::RootCertStore, TlsFileError> {
     let mut roots = rustls::RootCertStore::empty();
-    for cert in load_pem_certs(var, path)? {
+    for cert in bundle.iter().cloned() {
         roots.add(cert).map_err(|source| TlsFileError::Root {
             var,
             path: path.to_string(),
@@ -197,14 +270,78 @@ pub fn load_roots(var: &'static str, path: &str) -> Result<rustls::RootCertStore
     Ok(roots)
 }
 
-/// The certificate and key currently presented.
-struct Loaded {
+/// A certificate chain and the key that matches it, read from disk and
+/// checked. Nothing presents it until a holder swaps it in, so a caller can
+/// check it against other material before committing either.
+pub struct LoadedIdentity {
     cert: Vec<CertificateDer<'static>>,
     key: Arc<CertifiedKey>,
 }
 
-fn load(files: &IdentityFiles, provider: &CryptoProvider) -> Result<Loaded, TlsFileError> {
-    let cert = load_pem_certs(files.cert_var, &files.cert_path)?;
+impl LoadedIdentity {
+    /// Read the certificate and key, refusing a certificate that fails
+    /// `check`.
+    pub fn load(
+        files: &IdentityFiles,
+        provider: &CryptoProvider,
+        check: impl FnOnce(&[CertificateDer<'static>]) -> Result<(), String>,
+    ) -> Result<Self, TlsFileError> {
+        let cert = load_pem_certs(files.cert_var, &files.cert_path)?;
+        certified(files, cert, provider, check)
+    }
+
+    /// `cert`, with the key on disk, as a rotation of this identity. Refused
+    /// unless `cert` is valid now, covers every DNS name and IP address this
+    /// one does when `keep_names` is set, and passes `check`.
+    pub fn rotate(
+        &self,
+        files: &IdentityFiles,
+        cert: Vec<CertificateDer<'static>>,
+        provider: &CryptoProvider,
+        keep_names: bool,
+        check: impl FnOnce(&[CertificateDer<'static>]) -> Result<(), String>,
+    ) -> Result<Self, TlsFileError> {
+        let refused = |why| TlsFileError::Refused {
+            var: files.cert_var,
+            path: files.cert_path.clone(),
+            why,
+        };
+        let leaf = cert
+            .first()
+            .ok_or_else(|| refused("no certificate".to_string()))?;
+        if let Some(why) = rotation::refusal(leaf, &self.cert[0], keep_names) {
+            return Err(refused(why));
+        }
+        certified(files, cert, provider, check)
+    }
+
+    /// The certificate chain, leaf first.
+    pub fn chain(&self) -> &[CertificateDer<'static>] {
+        &self.cert
+    }
+
+    /// The chain and key as rustls presents them.
+    pub fn key(&self) -> Arc<CertifiedKey> {
+        Arc::clone(&self.key)
+    }
+}
+
+fn run(check: Option<&IdentityCheck>, chain: &[CertificateDer<'static>]) -> Result<(), String> {
+    check.map_or(Ok(()), |check| check(chain))
+}
+
+/// `cert` with the key on disk, once it passes `check`.
+fn certified(
+    files: &IdentityFiles,
+    cert: Vec<CertificateDer<'static>>,
+    provider: &CryptoProvider,
+    check: impl FnOnce(&[CertificateDer<'static>]) -> Result<(), String>,
+) -> Result<LoadedIdentity, TlsFileError> {
+    check(&cert).map_err(|why| TlsFileError::Refused {
+        var: files.cert_var,
+        path: files.cert_path.clone(),
+        why,
+    })?;
     let key =
         PrivateKeyDer::from_pem_file(&files.key_path).map_err(|source| TlsFileError::Read {
             var: files.key_var,
@@ -218,7 +355,7 @@ fn load(files: &IdentityFiles, provider: &CryptoProvider) -> Result<Loaded, TlsF
             source,
         }
     })?;
-    Ok(Loaded {
+    Ok(LoadedIdentity {
         cert,
         key: Arc::new(key),
     })

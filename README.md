@@ -1,8 +1,30 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/GetFelix/felix/main/docs/assets/logo.PNG" alt="Felix logo" width="360" />
+  <img src="https://raw.githubusercontent.com/GetFelix/felix/main/docs/assets/felix-yarn.svg" alt="Felix logo" width="360" />
 </p>
 
 Felix is a replicated log over QUIC that serves streams, caches and queues from one system.
+
+**Try it in about a minute.** You need Docker or Podman. This starts a control plane and a broker
+with development credentials, publishes three records and reads them back:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/GetFelix/felix/main/compose.yaml
+docker compose up -d                                   # Podman: PODMAN_COMPOSE_PROVIDER=docker-compose podman compose up -d
+docker compose run --rm felixctl pub orders 'hello' --count 3
+docker compose run --rm felixctl sub orders --from earliest --count 3
+docker compose down -v                                 # when you are done
+```
+
+The `sub` prints `hello` three times and exits. The stack runs the 0.7.3 release images, and its
+credentials are for local use only, see
+[Docker Compose](https://docs.getfelix.dev/deployment/docker-compose/#try-it-in-one-command).
+
+**Next:** the [Quickstart](https://docs.getfelix.dev/getting-started/quickstart/) has the Rust client and a
+three-node cluster, and the rest is at [docs.getfelix.dev](https://docs.getfelix.dev).
+
+**Watch it survive a killed leader.** [See failover on your laptop](https://docs.getfelix.dev/getting-started/failover-on-your-laptop/)
+starts three brokers, kills the leader mid-write, and checks from outside that no acknowledged write was lost
+(`demos/failover/run.sh up`).
 
 - **Fanout.** Each publish is encoded once, however many subscribers read it, and every subscriber has its
   own bounded queue. By default a slow consumer drops records instead of holding up a publisher or anyone else.
@@ -11,24 +33,9 @@ Felix is a replicated log over QUIC that serves streams, caches and queues from 
 - **Replication.** Quorum acknowledgement and fenced failover, with the protocol model-checked
   in TLA+ and fault-injection tests that kill brokers and simulate power loss mid-write.
 
-**Try it in one command.** A control plane, a broker and development credentials, from the released images:
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/GetFelix/felix/main/compose.yaml
-docker compose up                                      # Podman: PODMAN_COMPOSE_PROVIDER=docker-compose podman compose up
-docker compose run --rm felixctl sub orders            # in a second terminal
-docker compose run --rm felixctl pub orders 'hello'    # and a third
-```
-
-The stack prints how to point an installed `felixctl` at it. The credentials are for local use only;
-see [Docker Compose](https://docs.getfelix.dev/deployment/docker-compose/#try-it-in-one-command).
-
-The [Quickstart](https://docs.getfelix.dev/getting-started/quickstart/) goes further, and the rest is at
-[docs.getfelix.dev](https://docs.getfelix.dev).
-
 <p align="center">
   <a href="https://github.com/GetFelix/felix/actions/workflows/ci.yml">
-    <img src="https://github.com/GetFelix/felix/actions/workflows/ci.yml/badge.svg?branch=main&event=push" alt="CI status" />
+    <img src="https://raw.githubusercontent.com/GetFelix/felix/badges-ci/ci.svg" alt="CI status" />
   </a>
   <a href="https://github.com/GetFelix/felix/actions/workflows/coverage.yml">
     <img src="https://raw.githubusercontent.com/GetFelix/felix/badges/coverage.svg" alt="Coverage" />
@@ -55,7 +62,7 @@ The [Quickstart](https://docs.getfelix.dev/getting-started/quickstart/) goes fur
     <img src="https://img.shields.io/badge/rust%20min-1.97-blue" alt="Minimum supported Rust 1.97" />
   </a>
   <a href="rust-toolchain.toml">
-    <img src="https://img.shields.io/badge/rust%20built%20with-1.99.1-blue" alt="Built and tested with Rust 1.99.1" />
+    <img src="https://img.shields.io/badge/rust%20built%20with-1.100.0-blue" alt="Built and tested with Rust 1.100.0" />
   </a>
   <a href="https://docs.getfelix.dev">
     <img src="https://img.shields.io/badge/Documentation-8A2BE2" alt="Documentation" />
@@ -78,8 +85,9 @@ cursor over it. A framed protocol
 (felix-wire) over QUIC streams carries all three, with explicit control over
 multiplexing, batching, and flow control.
 
-Shards are placed across brokers by the control plane, replicated by leader leases
-and log shipping, and survive losing a leader; a publish can be made to wait for a
+Shards are placed across brokers by the control plane, replicated, and survive
+losing a leader. On `main` each durable shard is one Raft group; the 0.7 releases
+replicate by leader leases and log shipping. Either way a publish can be made to wait for a
 quorum of the replica set before it is acknowledged.
 
 Two processes run a cluster: brokers, which hold the data and serve clients over
@@ -157,6 +165,7 @@ subscribe/fanout path and the backpressure/concurrency model function by functio
 In the repository:
 - `ARCHITECTURE.md`: a map of the code, for anyone about to change it
 - `CONTRIBUTING.md`: how to contribute, and how the code is organized
+- `docs/overview.md`: the whole system in ten minutes; start here
 - `docs/architecture.md`: system architecture
 - `docs/protocol.md`: wire protocol specification
 - `docs/control-plane.md`: control plane. It opens with the original Raft sketch, marked as such, then points at the design that was built
@@ -181,8 +190,9 @@ early to keep p99/p999 predictable.
 - Durable log-structured storage with segments, sparse indexes that are always
   rebuilt from the data, torn-tail repair, and a refusal to start on interior
   corruption
-- Replication with leader leases, `Leader` or `Quorum` acknowledgement, and
-  failover to a replica that holds the log
+- Replication with `Leader` or `Quorum` acknowledgement and failover to a
+  replica that holds the log: a Raft group per durable shard on `main`, leader
+  leases and log shipping in the 0.7 releases
 - A log-backed cache, routed to one owner per key and replicated
 - Consumer groups: poll, acknowledge, redeliver, bound the redelivery,
   dead-letter and redrive
@@ -225,7 +235,7 @@ is kept current per capability. Trust it when another page disagrees.
 
 ## Getting Started
 
-You need Rust 1.99.1 and [Task](https://taskfile.dev). Docker or Podman is
+You need Rust 1.100.0 and [Task](https://taskfile.dev). Docker or Podman is
 optional: the compose stack and the TLA+ checker use one (see
 [Docker or Podman](https://docs.getfelix.dev/getting-started/containers/)).
 

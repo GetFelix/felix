@@ -9,6 +9,7 @@
 #     cargo +nightly fuzz run segment_record   -- -max_total_time=300
 #     cargo +nightly fuzz run segment_recovery -- -max_total_time=300
 #     cargo +nightly fuzz run sidecar_state    -- -max_total_time=300
+#     cargo +nightly fuzz run segment_frame    -- -max_total_time=300
 [package]
 name = "felix-storage-fuzz"
 version = "0.0.0"
@@ -34,6 +35,13 @@ bench = false
 [[bin]]
 name = "segment_recovery"
 path = "fuzz_targets/segment_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_frame"
+path = "fuzz_targets/segment_frame.rs"
 test = false
 doc = false
 bench = false

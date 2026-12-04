@@ -24,9 +24,13 @@ use crate::api::types::{
     StreamChangesResponse, StreamCreateRequest, StreamCreateResponse, StreamListResponse,
     StreamSnapshotResponse,
 };
-use crate::auth::bearer::{require_cluster_action, require_tenant_action, tenant_scopes_for};
+use crate::auth::bearer::{
+    Refusal, refused, require_cluster_action, require_tenant_action, tenant_permissions,
+    tenant_scopes_for,
+};
 use crate::auth::rbac::authorize::{
-    ACTION_NODE_VIEW, ACTION_STREAM_MANAGE, ParsedObject, Segment, object_within_scope,
+    ACTION_NODE_VIEW, ACTION_STREAM_CREATE, ACTION_STREAM_MANAGE, ParsedObject, Segment,
+    object_within_scope,
 };
 use crate::model::{
     NodeLifecycle, Stream, StreamKey, StreamPatchRequest, StreamRouting, validate_identifier,
@@ -92,7 +96,7 @@ pub(crate) async fn list_streams(
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
         (status = 400, description = "Invalid request, such as a `mount` that is not a valid topic prefix or is set on a stream that is not durable", body = crate::api::types::ErrorResponse),
         (status = 409, description = "Stream already exists with a different configuration, `jump_hash` routing was asked for before the fleet finalized it, a stream of this name was deleted before the fleet finalized `stream_incarnations`, `mount` overlaps the mount of another stream of the tenant, or a mount needs a newer metadata level than the group has reached", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `not_ready`: the Raft group has not recorded its identity yet, retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; `not_ready`: the Raft group has not recorded its identity yet, retry; or `deleting`: a stream of this name is deleted but its Raft groups have not all stopped, so retry its delete, then the create", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn create_stream(
@@ -101,7 +105,9 @@ pub(crate) async fn create_stream(
     headers: HeaderMap,
     Json(body): Json<StreamCreateRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    require_stream_manage(&state, &tenant_id, &headers, &namespace, &body.stream).await?;
+    StreamCreators::of(&state, &tenant_id, &headers)
+        .await?
+        .check(&tenant_id, &namespace, &body)?;
     validate_stream_request(&body)?;
     ensure_tenant_namespace(&state, &tenant_id, &namespace).await?;
     let asked = body.routing;
@@ -114,6 +120,9 @@ pub(crate) async fn create_stream(
         }
         Err(ref err) if let Some(refusal) = crate::store::reused_name_refusal(err) => {
             Err(api_conflict("conflict", refusal))
+        }
+        Err(ref err) if let Some(refusal) = crate::store::still_deleting_refusal(err) => {
+            Err(crate::api::delete_fence::deleting(refusal))
         }
         Err(ref err)
             if let Some(refusal) = crate::model::mount::refusal(err)
@@ -148,12 +157,23 @@ pub(crate) async fn short_of_brokers(state: &AppState, stream: &Stream) -> Vec<S
     let Ok(nodes) = state.store.list_nodes().await else {
         return Vec::new();
     };
-    // Draining, down and departed nodes are not placed on.
-    let live = nodes
+    short_warning(stream, durable_hosts(&nodes))
+        .into_iter()
+        .collect()
+}
+
+/// The brokers placement may give a durable shard's copy: live, not
+/// internal, and with durable storage. Draining, down and departed nodes are
+/// not placed on.
+pub(crate) fn durable_hosts(nodes: &[crate::model::Node]) -> usize {
+    nodes
         .iter()
-        .filter(|node| node.status.lifecycle == NodeLifecycle::Live && !node.spec.is_internal())
-        .count();
-    short_warning(stream, live).into_iter().collect()
+        .filter(|node| {
+            node.status.lifecycle == NodeLifecycle::Live
+                && !node.spec.is_internal()
+                && node.spec.has_durable_storage()
+        })
+        .count()
 }
 
 /// Logs a warning an actual create produced. A repeated create answers the
@@ -440,9 +460,9 @@ pub(crate) async fn patch_stream(
         ("stream" = String, Path, description = "Stream identifier")
     ),
     responses(
-        (status = 204, description = "Stream deleted"),
+        (status = 204, description = "Stream deleted, and its Raft groups can no longer acknowledge a write: a majority of every voter set its groups could run stopped their members (a target replaced before the control plane reached metadata level 57 is not counted)"),
         (status = 404, description = "Stream or namespace not found", body = crate::api::types::ErrorResponse),
-        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry", body = crate::api::types::ErrorResponse)
+        (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; or `deleting`: the stream is deleted but its Raft groups have not all stopped yet, so retry the delete, which waits on the same fence", body = crate::api::types::ErrorResponse)
     )
 )]
 pub(crate) async fn delete_stream(
@@ -457,11 +477,19 @@ pub(crate) async fn delete_stream(
         namespace,
         stream,
     };
+    let of_key = |fence: &crate::model::StreamDeleteFence| {
+        fence.kind == crate::model::ShardKind::Stream && fence.key() == key
+    };
     match state.store.delete_stream(&key).await {
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(StoreError::NotFound(_)) => Err(api_not_found("stream not found")),
-        Err(err) => Err(api_internal("failed to delete stream", &err)),
+        Ok(_) => {}
+        // A retry of a delete that answered `deleting` waits on its fence.
+        Err(StoreError::NotFound(_))
+            if crate::api::delete_fence::pending(&state, of_key).await? => {}
+        Err(StoreError::NotFound(_)) => return Err(api_not_found("stream not found")),
+        Err(err) => return Err(api_internal("failed to delete stream", &err)),
     }
+    crate::api::delete_fence::await_fences(&state, of_key).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn stream_object(tenant_id: &str, namespace: &str, stream: &str) -> ParsedObject {
@@ -469,6 +497,75 @@ pub(crate) fn stream_object(tenant_id: &str, namespace: &str, stream: &str) -> P
         tenant_id: tenant_id.to_string(),
         namespace: Segment::Exact(namespace.to_string()),
         stream: Segment::Exact(stream.to_string()),
+    }
+}
+
+/// What the caller may create: `stream.manage` scopes, which also allow a
+/// `mount`, and `stream.create` scopes, which do not.
+pub(crate) struct StreamCreators {
+    manage: Vec<ParsedObject>,
+    create: Vec<ParsedObject>,
+}
+
+impl StreamCreators {
+    /// The caller's scopes within `tenant_id`; 403 when it holds neither action.
+    pub(crate) async fn of(
+        state: &AppState,
+        tenant_id: &str,
+        headers: &HeaderMap,
+    ) -> Result<Self, ApiError> {
+        let mut creators = Self {
+            manage: Vec::new(),
+            create: Vec::new(),
+        };
+        for perm in tenant_permissions(state, tenant_id, headers).await? {
+            match perm.action.as_str() {
+                ACTION_STREAM_MANAGE => creators.manage.push(perm.object),
+                // Policy writes take it over stream objects only, but a
+                // bootstrap policy is not checked, and a tenant or namespace
+                // object would contain every stream under it.
+                ACTION_STREAM_CREATE if matches!(perm.object, ParsedObject::Stream { .. }) => {
+                    creators.create.push(perm.object)
+                }
+                _ => {}
+            }
+        }
+        if creators.manage.is_empty() && creators.create.is_empty() {
+            return Err(refused(Refusal::Forbidden, "missing required permission"));
+        }
+        Ok(creators)
+    }
+
+    /// 403 unless the caller may create `body` in `namespace`. A mount claims a
+    /// topic prefix across the whole tenant, so it needs `stream.manage`.
+    pub(crate) fn check(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        body: &StreamCreateRequest,
+    ) -> Result<(), ApiError> {
+        let target = stream_object(tenant_id, namespace, &body.stream);
+        let within = |scopes: &[ParsedObject]| {
+            scopes
+                .iter()
+                .any(|scope| object_within_scope(scope, &target))
+        };
+        if within(&self.manage) {
+            return Ok(());
+        }
+        if !within(&self.create) {
+            return Err(refused(
+                Refusal::Forbidden,
+                &format!("insufficient scope for stream {}", body.stream),
+            ));
+        }
+        if body.mount.is_some() {
+            return Err(refused(
+                Refusal::Forbidden,
+                &format!("a mount on stream {} needs stream.manage", body.stream),
+            ));
+        }
+        Ok(())
     }
 }
 

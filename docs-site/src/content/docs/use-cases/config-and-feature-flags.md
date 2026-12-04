@@ -48,7 +48,7 @@ A retained watch delivers a key's current value and then every change after it. 
 
 `retained_count()` says how many changes make up the starting state. A proxy can hold off serving traffic until it has exactly that many, and zero is a definite answer for an empty prefix. A poller cannot tell a complete table from a partial one.
 
-A consumer that falls behind is told. The watch ends with `Lagged { resume_from }`, and re-watching from that offset is gapless. After a reconnect, `offset + 1` replays exactly what was missed, or the current value of each key if the cache has compacted past it. The staleness check is part of the API, not a timer you write.
+A consumer that falls behind is told. The watch ends with `Lagged { resume_from }`, and re-watching from that offset is gapless. After a reconnect, `offset + 1` replays exactly what was missed, or the current value of each key if the cache has compacted past it. The API does the staleness check, so you do not write a timer.
 
 Each watcher has its own bounded queue, so thousands of watchers do not each need a stream into a consensus store, and you do not build a watch cache in front of one. A watcher that joins late gets the current state of the keys it watches, then the changes that follow.
 
@@ -75,8 +75,8 @@ etcd gives for a compacted revision.
 A watch cannot detect a drop by looking at offsets, because other keys' writes
 make them sparse. So a watch that falls behind its bounded queue is ended with
 `Lagged { resume_from }` instead of silently skipping changes. Re-watching from
-that offset is gapless. A stale local copy is therefore something the API tells
-you, not something you have to infer.
+that offset is gapless. The API tells you when a local copy is stale, so you
+do not have to infer it.
 
 Writers that edit shared values use conditional writes. `cache_put_if` stores a
 value only if the key is absent or still at the version you read, and the check
@@ -85,8 +85,7 @@ routing table cannot overwrite each other.
 
 Declare the cache with `Quorum` consistency and a write is acknowledged once a
 majority of the shard's replicas hold it, so a leader failover cannot take back
-a value a writer was told was stored. Once `lease_free_reads` is finalized, a
-watch on such a cache sees only committed changes.
+a value a writer was told was stored. A watch on such a cache sees only committed changes.
 
 ```mermaid
 sequenceDiagram
@@ -289,14 +288,11 @@ shards into one prefix watch. `watch_cache` opens one watch per shard, and a pre
 watch that names no shard on a multi-shard cache is refused. A one-shard cache avoids the
 question for config.
 
-**`Quorum` reads depend on a fleet feature.** By default a `Quorum` read
-confirms leadership with the owner's lease, which trusts clocks. After an
-operator finalizes the `lease_free_reads` fleet feature it uses a round of
-confirmations from a majority instead. Failover is decided by the control plane,
-so with it down a dead leader is not replaced until it returns, unless an operator has
-turned on replica election (off by default: `FELIX_INTERNAL_ELECTION=true` on every
-broker, then `joint_fence` and `replica_election` finalized) and the shard is a
-`Quorum` one: then its replicas elect a new leader. See [Failover without the control plane](/deployment/failover-without-control-plane/).
+**`Quorum` reads confirm leadership.** A `Quorum` read uses a round of
+confirmations from a majority, so it does not trust clocks. Each shard is a Raft group, so
+its members elect a new leader themselves and a dead leader is replaced
+with the control plane down; see
+[While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 **A cache keeps the latest value, not a history.** It discards superseded values
 when it compacts. Use a durable stream when you need every edit. An in-memory

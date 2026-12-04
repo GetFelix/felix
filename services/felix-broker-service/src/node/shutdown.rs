@@ -39,6 +39,11 @@ pub(super) struct Storage {
     /// Whoever runs the shards the hybrid does not. Its members write logs
     /// the storage provider never opened, so they stop before the flush.
     pub(super) engine_shards: Option<Arc<dyn crate::shards::routing::EngineShards>>,
+    /// Background tasks that can write under the root (cache expiry, the
+    /// Raft restore gate and reports), joined before storage closes.
+    pub(super) writers: TaskTracker,
+    /// Set once the flush is done, before the stop is recorded.
+    pub(super) verdict: super::run_guard::Verdict,
 }
 
 /// Everything a running node has to stop, in the fields the drain reads.
@@ -211,8 +216,8 @@ impl Running {
         // Closing the tracker is what lets `wait()` resolve; without it the wait would
         // hang until the deadline even with no connections left. The publish
         // executors and their completions are tracked here too, so this also waits
-        // for publishes acknowledged on enqueue to be written before replication
-        // is told to catch up and storage is flushed.
+        // for publishes acknowledged on enqueue to be written before storage
+        // is flushed.
         connections.close();
         budget.drain("quic_connections", connections.wait()).await;
 
@@ -233,30 +238,7 @@ impl Running {
             }
         }
 
-        // Nothing is written here any more. Every shard led here goes onto a
-        // follower before shipping stops, and shipping stops before the pool
-        // closes: a record only this broker holds, or a report made after it
-        // can no longer ship, leaves the control plane no follower it may
-        // promote, and the shard never fails over. See docs/replication-design.md.
-        let mut shard_tasks = shard_tasks;
-        if let Some(replication) = shard_tasks
-            .as_mut()
-            .and_then(|tasks| tasks.replication.take())
-        {
-            // Half of what is left at most: a follower that is down may not
-            // come back in time, and deregistering still needs some.
-            let bound = budget.remaining() / 2;
-            if tokio::time::timeout(bound, replication.caught_up())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    "stopping while a shard led here is on no follower in full; \
-                     the control plane cannot promote one until this broker returns",
-                );
-            }
-            budget.drain("replication", replication.stop()).await;
-        }
+        // Nothing is written here any more.
         if let Some(pool) = &peers {
             pool.shutdown().await;
         }
@@ -404,6 +386,11 @@ impl Running {
             }
         }
 
+        sync_shutdown.cancel();
+        storage.writers.close();
+        budget
+            .drain("background_writers", storage.writers.wait())
+            .await;
         let mut engine_closed = true;
         if let Some(engine_shards) = &storage.engine_shards {
             budget
@@ -430,6 +417,12 @@ impl Running {
                 })
                 .await;
         }
+        storage.verdict.decide(
+            !budget
+                .unfinished()
+                .iter()
+                .all(|step| NO_STORE_WRITES.contains(step)),
+        );
         // Step 3c: say the stop was clean, so the next start keeps the storage
         // id. Only when every acknowledged record is known synced: a step cut
         // short may still be writing, and a poisoned log may have dropped pages
@@ -522,7 +515,7 @@ const NO_STORE_WRITES: [&str; 4] = [
 /// during the run (the Raft restore gate, a deferred restore check) already
 /// distrusted every copy, so the record names the id the directory has now:
 /// under the old one the next start would read a crash and rotate again.
-fn record_clean_stop(root: &std::path::Path, id: StorageId) -> Result<()> {
+pub(super) fn record_clean_stop(root: &std::path::Path, id: StorageId) -> Result<()> {
     let current = felix_storage::storage_identity::load(root)
         .ok()
         .flatten()

@@ -7,13 +7,13 @@ use felix_broker::{Broker, StreamHandle};
 
 use super::PublishContext;
 use super::ingress::PublishTarget;
-use super::stream_cache::{StreamHandleCache, push_stream_cache_key};
+use super::stream_cache::{CachedStream, StreamHandleCache, push_stream_cache_key};
 use crate::serving::forward::ForwardTarget;
 use crate::serving::quic::STREAM_CACHE_TTL;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::telemetry::count_publish;
 use crate::shards::lifecycle::fence::FenceGuard;
-use crate::shards::routing::{Dispatch, IngressRouter};
+use crate::shards::routing::{Dispatch, IngressRouter, StreamEngine};
 use crate::shards::{ShardKey, ShardKind};
 
 /// The shard a publish that carries no routing key belongs to.
@@ -49,7 +49,11 @@ pub(crate) async fn resolve_route(
 ) -> PublishRoute {
     // Single-node brokers short-circuit on a null check; a cluster member pays
     // two loads. Either way there is no lock and no await.
-    let Authority { ingress, lease } = authority;
+    let Authority {
+        ingress,
+        lease,
+        engine,
+    } = authority;
 
     // Carried to the claim with the write's place in the fence, entered here
     // so a fence that closes after this point still counts the write.
@@ -58,21 +62,30 @@ pub(crate) async fn resolve_route(
     // A shard another engine runs is held by that engine's term, not by
     // this broker's lease.
     let mut other_engine = false;
+    // Built before dispatch so a cached entry's shard key can be borrowed:
+    // the key is a function of these four values, so even an expired entry's
+    // is right, and a hit builds no strings.
+    push_stream_cache_key(key_scratch, tenant_id, namespace, stream, shard);
+    let make_key = || ShardKey {
+        tenant_id: tenant_id.to_string(),
+        namespace: namespace.to_string(),
+        stream: stream.to_string(),
+        // The shard the caller resolved. Dispatch and the log this publish
+        // lands in must agree on it, or a record is written to one shard's
+        // log and replicated from another's.
+        shard,
+        kind: ShardKind::Stream,
+    };
+    let mut built = None;
+    let key: &ShardKey = match cache.get(key_scratch.as_str()) {
+        Some(cached) => &cached.key,
+        None => built.insert(make_key()),
+    };
     if let Some(ingress) = ingress {
-        let key = ShardKey {
-            tenant_id: tenant_id.to_string(),
-            namespace: namespace.to_string(),
-            stream: stream.to_string(),
-            // The shard the caller resolved. Dispatch and the log this publish
-            // lands in must agree on it, or a record is written to one shard's
-            // log and replicated from another's.
-            shard,
-            kind: ShardKind::Stream,
-        };
         // Held here, before anything is queued or acknowledged, while the
         // shard is between its fence and its cut-over.
-        let (dispatched, guard) = ingress.dispatch_write(&key).await;
-        other_engine = ingress.engine_dispatch(&key).is_some();
+        let (dispatched, guard, engine_runs) = ingress.dispatch_write_engine(key).await;
+        other_engine = engine_runs;
         match dispatched {
             Dispatch::Local { generation: at } => {
                 generation = at;
@@ -104,15 +117,30 @@ pub(crate) async fn resolve_route(
                 ));
             }
         }
+    } else if let Some(engine) = engine
+        && engine.runs_raft()
+    {
+        // A standalone broker's durable shard is a Raft group of one, written
+        // at the term it leads. Nothing else answers for it.
+        match engine.standalone_dispatch(key) {
+            Some(Dispatch::Local { generation: term }) => generation = term,
+            Some(Dispatch::Unavailable(reason)) => {
+                count_publish("unroutable");
+                return PublishRoute::Refused(ClientError::unavailable(
+                    &reason,
+                    reason.to_string(),
+                ));
+            }
+            Some(Dispatch::Forward { .. }) | None => {}
+        }
     }
 
     // The admission fence. Cheap and possibly stale, so it only sheds early --
     // the authoritative check happens again before the record is committed. See
-    // `crate::cluster::lease`. After dispatch, because a shard whose followers
-    // decide its acknowledgements takes writes without the lease.
+    // `crate::cluster::lease`. After dispatch, because a shard a Raft member
+    // runs here takes writes without the lease.
     if let Some(lease) = lease
         && !lease.looks_valid()
-        && !fenced.as_ref().is_some_and(FenceGuard::lease_free)
         && !other_engine
     {
         crate::cluster::lease::metrics::record_refusal(
@@ -124,6 +152,7 @@ pub(crate) async fn resolve_route(
             stream,
             "publish refused: this broker no longer holds a lease on the shards it led",
         );
+        count_publish("unroutable");
         return PublishRoute::Refused(ClientError::fenced(
             "this broker no longer holds a lease on the shards it led",
         ));
@@ -134,12 +163,11 @@ pub(crate) async fn resolve_route(
     // Keyed by shard as well as stream: a broker can own several shards of one
     // stream, they are separate logs, and a cache that ignored the shard would
     // hand a publish for one of them the handle of another.
-    push_stream_cache_key(key_scratch, tenant_id, namespace, stream, shard);
-    if let Some((handle, expires)) = cache.get(key_scratch.as_str())
-        && *expires > Instant::now()
-        && handle.as_ref().is_none_or(StreamHandle::is_active)
+    if let Some(cached) = cache.get(key_scratch.as_str())
+        && cached.expires > Instant::now()
+        && cached.handle.as_ref().is_none_or(StreamHandle::is_active)
     {
-        return PublishRoute::local(handle.clone(), generation, fenced);
+        return PublishRoute::local(cached.handle.clone(), generation, fenced);
     }
     let handle = match broker
         .resolve_stream_handle(tenant_id, namespace, stream, shard)
@@ -155,10 +183,23 @@ pub(crate) async fn resolve_route(
             None
         }
     };
-    cache.insert(
-        key_scratch.clone(),
-        (handle.clone(), Instant::now() + STREAM_CACHE_TTL),
-    );
+    let expires = Instant::now() + STREAM_CACHE_TTL;
+    match cache.get_mut(key_scratch.as_str()) {
+        Some(cached) => {
+            cached.handle = handle.clone();
+            cached.expires = expires;
+        }
+        None => {
+            cache.insert(
+                key_scratch.clone(),
+                CachedStream {
+                    handle: handle.clone(),
+                    expires,
+                    key: built.take().unwrap_or_else(make_key),
+                },
+            );
+        }
+    }
     PublishRoute::local(handle, generation, fenced)
 }
 
@@ -176,6 +217,7 @@ pub(crate) enum PublishRoute {
     /// Another broker owns it.
     Forward(ForwardTarget),
     /// Nobody can take it right now, or the stream does not resolve, and why.
+    /// The router has already counted the refusal, so callers do not.
     Refused(ClientError),
 }
 
@@ -187,7 +229,10 @@ impl PublishRoute {
                 generation,
                 fenced,
             },
-            None => Self::Refused(ClientError::not_found("stream does not resolve")),
+            None => {
+                count_publish("error");
+                Self::Refused(ClientError::not_found("stream does not resolve"))
+            }
         }
     }
 }
@@ -202,6 +247,9 @@ impl PublishRoute {
 pub(crate) struct Authority<'a> {
     pub(crate) ingress: Option<&'a IngressRouter>,
     pub(crate) lease: Option<&'a crate::cluster::lease::LeaseState>,
+    /// Answers for the shards a standalone broker runs on Raft, which have
+    /// no ingress router to route them.
+    pub(crate) engine: Option<&'a StreamEngine>,
 }
 
 /// Which shard a record with this routing key belongs to.
@@ -563,6 +611,7 @@ pub(crate) fn local_shard_key(
 ) -> Option<ShardKey> {
     shard_key_at(
         publish_ctx.ingress.as_deref(),
+        Some(&publish_ctx.engine),
         tenant_id,
         namespace,
         stream,
@@ -571,18 +620,23 @@ pub(crate) fn local_shard_key(
 }
 
 /// [`local_shard_key`] against a router, for callers with no publish context.
+///
+/// A standalone broker has a key only for a shard a Raft group runs, which
+/// is written through the group.
 pub(crate) fn shard_key_at(
     ingress: Option<&IngressRouter>,
+    engine: Option<&StreamEngine>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
     shard: u32,
 ) -> Option<ShardKey> {
-    ingress.map(|_| ShardKey {
+    let key = ShardKey {
         tenant_id: tenant_id.to_string(),
         namespace: namespace.to_string(),
         stream: stream.to_string(),
         shard,
         kind: ShardKind::Stream,
-    })
+    };
+    (ingress.is_some() || engine.is_some_and(|engine| engine.on_raft(&key))).then_some(key)
 }

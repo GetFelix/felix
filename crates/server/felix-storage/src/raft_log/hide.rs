@@ -19,11 +19,12 @@ use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use super::RaftStore;
 use super::purged::{self, Purged};
 use super::snapshot::SnapshotStore;
 use super::writer::io_error;
 use super::{EntryCodec, LogTypes, RaftLog, Shared, generation_of, invalid, term_at, term_of};
-use crate::log::{AppendOnlyLog, Offset};
+use crate::log::Offset;
 use openraft::type_config::alias::CommittedLeaderIdOf;
 
 /// What a purge past the stored snapshot does.
@@ -46,6 +47,10 @@ pub(super) struct Bounds {
     pub(super) on_disk: Option<Purged>,
     /// Always past `on_disk`.
     pub(super) hidden: Option<Purged>,
+    /// The end of an adopted base no snapshot has installed over
+    /// ([`super::adopted`]): no entry below it is shown. Only while nothing
+    /// is purged.
+    pub(super) shown_from: Option<Offset>,
 }
 
 impl Bounds {
@@ -55,7 +60,7 @@ impl Bounds {
     }
 }
 
-impl<C, K> RaftLog<C, K>
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
@@ -90,11 +95,11 @@ where
             return Ok(());
         }
         shared.check_held(stored).await?;
-        shared.remove_through(stored).await
+        shared.remove_through(stored, false).await
     }
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// The snapshot store a hidden purge is measured against, when this log
     /// hides.
     pub(super) fn hides(&self) -> Option<&SnapshotStore> {
@@ -122,7 +127,7 @@ impl<K> Shared<K> {
             return Ok(());
         }
         let held = term_at(log.writer_at(id.index).await.map_err(io_error)?, id.index)?;
-        let asked = term_of(Some(id.generation), id.index)?;
+        let asked = term_of(id.generation, id.index)?;
         if held != asked {
             return Err(invalid(format!(
                 "{}: asked to purge through index {} of term {asked}, but the entry there is of term {held}",
@@ -134,14 +139,50 @@ impl<K> Shared<K> {
     }
 
     /// Purge through `purged` on disk: the id first, then the segments.
-    /// The caller has waited for every append's callback.
-    pub(super) async fn remove_through(&self, purged: Purged) -> io::Result<()> {
+    /// With `behind`, the segments are unlinked behind the caller unless the
+    /// purge empties the log, which resets it here. The caller of a purge
+    /// that may empty the log has waited for every append's callback.
+    pub(super) async fn remove_through(&self, purged: Purged, behind: bool) -> io::Result<()> {
+        self.store_purged(purged).await?;
         let log = &self.log;
+        let first: Offset = purged.index + 1;
+        if first >= log.tail_offset().await.map_err(io_error)? {
+            log.reset_to(first).await.map_err(io_error)
+        } else {
+            if behind {
+                self.removals.behind(log, first);
+                return Ok(());
+            }
+            log.trim_before(first).await.map(drop).map_err(io_error)
+        }
+    }
+
+    /// Put `purged` on disk and in the bounds, removing nothing. Alone it
+    /// leaves every record below the id in place, as a re-formed copy keeps
+    /// its base below the gap.
+    pub(super) async fn store_purged(&self, purged: Purged) -> io::Result<()> {
+        let log = &self.log;
+        // A stopped log refuses the reset a purge past the end needs, so it
+        // takes no new id either.
+        if log.is_poisoned() {
+            return Err(io::Error::other(format!(
+                "{}: the log is stopped",
+                log.label()
+            )));
+        }
         let dir = log.dir().to_path_buf();
+        let adopted = self.bounds.lock().shown_from.is_some();
         // Refused once closed: the directory may already be another log's.
         let writer = log.clone();
         felix_common::blocking::spawn(move || {
-            writer.write_while_open(|| purged::store(&dir, &purged))
+            writer.write_while_open(|| {
+                purged::store(&dir, &purged)?;
+                // After the id: the base is never shown without it.
+                if adopted {
+                    super::adopted::remove(&dir)?;
+                }
+                Ok(())
+            })
         })
         .await
         .map_err(io::Error::other)?
@@ -149,6 +190,7 @@ impl<K> Shared<K> {
         {
             let mut bounds = self.bounds.lock();
             bounds.on_disk = Some(purged);
+            bounds.shown_from = None;
             if bounds
                 .hidden
                 .is_some_and(|hidden| hidden.index <= purged.index)
@@ -156,12 +198,7 @@ impl<K> Shared<K> {
                 bounds.hidden = None;
             }
         }
-        let first: Offset = purged.index + 1;
-        if first >= log.tail_offset().await.map_err(io_error)? {
-            log.reset_to(first).await.map_err(io_error)
-        } else {
-            log.trim_before(first).await.map(drop).map_err(io_error)
-        }
+        Ok(())
     }
 
     /// Purge through `asked`: remove what the stored snapshot covers and
@@ -195,7 +232,7 @@ impl<K> Shared<K> {
             if removable != target {
                 self.check_held(removable).await?;
             }
-            self.remove_through(removable).await?;
+            self.remove_through(removable, false).await?;
         }
         let mut bounds = self.bounds.lock();
         bounds.hidden = bounds
@@ -239,7 +276,7 @@ impl<K> Shared<K> {
             })?;
         if let Some(purge) = purge {
             self.check_held(purge).await?;
-            self.remove_through(purge).await?;
+            self.remove_through(purge, false).await?;
         }
         if first > log.tail_offset().await.map_err(io_error)? {
             log.reset_to(first).await.map_err(io_error)?;

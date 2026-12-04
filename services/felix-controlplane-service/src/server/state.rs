@@ -35,6 +35,12 @@ pub(super) async fn build_state(
     api_shutdown: &CancellationToken,
 ) -> anyhow::Result<(AppState, Option<RaftParts>)> {
     let (store, raft) = open_store(&config, api_shutdown).await?;
+    // The id a member's peers know it by, which is what the leader checks a
+    // forwarded record's `member` against.
+    let member = config
+        .raft
+        .as_ref()
+        .map_or_else(|| "local".to_string(), |raft| raft.node_id.to_string());
 
     let readiness = Arc::new(crate::api::readiness::Readiness::with_lifecycle(
         // The same flag the metrics endpoint reads, so a drain is visible on
@@ -61,10 +67,7 @@ pub(super) async fn build_state(
             store,
             readiness,
             in_flight: Default::default(),
-            placement_wakes: Arc::new(PlacementWakes::new(
-                api_shutdown.child_token(),
-                config.shard_moves.fence_max_lag_records,
-            )),
+            placement_wakes: Arc::new(PlacementWakes::new(api_shutdown.child_token())),
             oidc_validator: UpstreamOidcValidator::new_with_allowed_algorithms(
                 Duration::from_secs(3600),
                 Duration::from_secs(3600),
@@ -73,11 +76,13 @@ pub(super) async fn build_state(
             ),
             bootstrap_enabled: config.bootstrap.enabled,
             bootstrap_tokens: config.bootstrap.accepted_tokens(),
+            operator_token_digests: config.bootstrap.operator_token_digests.clone(),
             node_liveness: config.node_liveness,
             move_policy: config.shard_moves,
             new_cluster: Arc::new(crate::cluster::fleet::NewClusterFinalize::new(
                 api_shutdown.child_token(),
             )),
+            audit: crate::audit::AuditSink::new(member),
         },
         raft,
     ))
@@ -96,6 +101,10 @@ async fn open_store(
         changes_limit: config.changes_limit,
         change_retention_max_rows: config.change_retention_max_rows,
     };
+    // A Raft group warns once its record is known, since the record wins.
+    if config.storage == StorageBackend::Memory {
+        crate::config::warn_if_hybrid(config.shard_engine.as_str());
+    }
     match config.storage {
         StorageBackend::Memory => Ok((
             Arc::new(
@@ -133,6 +142,7 @@ async fn open_store(
                 config.shard_engine.as_str().to_string(),
                 api_shutdown.child_token(),
             ));
+            drop(store.spawn_target_history_start(api_shutdown.child_token()));
             let parts = RaftParts {
                 handle,
                 peer_task,
@@ -146,14 +156,17 @@ async fn open_store(
 /// Bind the peer listener and serve the member on it.
 ///
 /// The Raft routes get a listener of their own, authenticated as peers:
-/// `propose` can replace the whole store, so it must never share the public
-/// API port. It serves before the member has a Raft node, so the member
+/// they carry the log, so they must never share the public API port. Fails
+/// before binding when this member's certificate is not its own. It serves before the member has a Raft node, so the member
 /// answers `standing` from the start and nothing else until the node is
 /// attached.
 async fn serve_peers(
     member: &RaftMember,
     raft_cfg: &RaftBackendConfig,
 ) -> anyhow::Result<(tokio::task::JoinHandle<()>, CancellationToken)> {
+    member
+        .check_peer_security()
+        .context("refusing to start the raft member")?;
     let listener = tokio::net::TcpListener::bind(raft_cfg.peer_bind_addr).await?;
     tracing::info!(
         addr = %listener.local_addr().unwrap_or(raft_cfg.peer_bind_addr),
@@ -163,7 +176,7 @@ async fn serve_peers(
         accepts_next_token = raft_cfg.security.next_token.is_some(),
         "raft peer listener listening"
     );
-    if raft_cfg.security.token.is_none() {
+    if raft_cfg.security.token.is_none() && raft_cfg.security.tls.is_none() {
         tracing::warn!(
             "FELIX_RAFT_INSECURE_PEERS is set: anyone who reaches the raft peer \
              listener can replace the metadata store"

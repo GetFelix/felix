@@ -52,13 +52,6 @@ pub(crate) enum LeaderRequest {
         node_id: String,
         incarnation: u64,
     },
-    /// The leaders a broker cannot reach. A leader that predates it fails
-    /// to read the request, and the suspicion is dropped.
-    Suspicion {
-        node_id: String,
-        incarnation: u64,
-        suspects: std::collections::BTreeSet<String>,
-    },
     ExpireStaleNodes {
         expiry_before_millis: u64,
     },
@@ -75,6 +68,10 @@ pub(crate) enum LeaderRequest {
     RevocationCutoffs {
         tenant_id: String,
         principal_ids: Vec<String>,
+        /// Also answer the assertion cutoffs. A leader that predates them
+        /// ignores this and leaves them out of its answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        assertions: bool,
     },
     /// A refresh token as the leader holds it, read without spending it, so
     /// a refresh does not miss a token this member has not applied yet.
@@ -82,21 +79,24 @@ pub(crate) enum LeaderRequest {
         tenant_id: String,
         token_id: String,
     },
-    /// A shard's assignment as the leader holds it, for a broker that must
-    /// not answer from a view that lags. A leader that predates it fails to
-    /// read it, and the asker answers that no confirmed read is served.
-    ShardAssignment {
-        key: crate::model::ShardKey,
-    },
-    /// Several shards' assignments after one read-index. A leader that
-    /// predates it fails to read it, and the asker reads each shard alone.
-    ShardAssignments {
-        keys: Vec<crate::model::ShardKey>,
-    },
     /// The shard-assignment feed's `next_seq` as the leader holds it, for a
     /// broker that must not take a lagging member's feed as current. A leader
     /// that predates it fails to read it, and the asker answers without one.
     ShardAssignmentHead,
+    /// The delete fences as the leader holds them, behind a read-index: a
+    /// follower that forwarded a delete may not have applied it yet, and
+    /// would read no fence. A leader that predates it fails to read it, and
+    /// the asker refuses to answer the delete.
+    DeleteFences,
+    /// A re-form plan request. Plans are this leader's, for this term. A
+    /// leader that predates it fails to read it, and the asker refuses.
+    Reform {
+        request: crate::store::reform::ReformRequest,
+    },
+    /// The level the leader settles proposals at, behind a fresh read-index,
+    /// for a follower whose own lagging join floor would decide it. A leader
+    /// that predates it fails to read it, and the asker uses its own level.
+    ProposalLevel,
 }
 
 /// The leader's soft state and the rules for judging by it.
@@ -108,6 +108,9 @@ pub(crate) struct SoftState {
     /// expired right after it was told it is alive.
     serial: tokio::sync::Mutex<()>,
     view: Mutex<Option<View>>,
+    /// Re-form plans and the term they were made in. A new term starts
+    /// with none: a plan is only good while its leader leads.
+    reform: Mutex<(u64, Arc<crate::store::reform::ReformPlans>)>,
 }
 
 /// One term's view. Replaced whenever the term moves, so nothing a previous
@@ -120,8 +123,6 @@ struct View {
     /// `since` on the wall clock, which is what listings carry.
     since_millis: u64,
     beats: HashMap<String, Beat>,
-    /// What each broker last said about the leaders it cannot reach.
-    suspicions: HashMap<String, crate::model::NodeSuspicion>,
     /// Nodes (re)registered during this term, and when: a later start for
     /// their silence than `since`.
     registered: HashMap<String, Instant>,
@@ -153,6 +154,7 @@ impl SoftState {
             machine: Arc::clone(&machine),
             serial: tokio::sync::Mutex::new(()),
             view: Mutex::new(None),
+            reform: Mutex::new((0, Default::default())),
         });
         // Weak: the machine outlives nothing it points at.
         let weak: Weak<Self> = Arc::downgrade(&state);
@@ -200,31 +202,43 @@ impl SoftState {
         node
     }
 
-    /// What brokers said this term about the leaders they cannot reach.
-    /// Empty on a follower: placement runs on the leader.
-    pub(crate) fn suspicions(&self) -> Vec<crate::model::NodeSuspicion> {
-        let Ok(term) = self.leading_term() else {
-            return Vec::new();
-        };
-        let view = self.view.lock().expect("soft state lock");
-        view.as_ref()
-            .filter(|view| view.term == term)
-            .map(|view| view.suspicions.values().cloned().collect())
-            .unwrap_or_default()
-    }
-
     async fn dispatch(&self, request: LeaderRequest) -> Result<MetaResult, NotLeader> {
-        self.leading_term()?;
+        let term = self.leading_term()?;
+        // Every answer below reads the applied state, so none is given
+        // before this term's blank entry has applied.
+        self.await_own_blank(term).await?;
         // Judging here ends in `ExpireNodes` and `CheckpointHeartbeats`,
         // which a member at an older level cannot apply. Until every member
-        // can, decline all of it, so the caller keeps heartbeats, expiry and
-        // the lease on the log as the older build does; mixing the two would
+        // can, decline it, so the caller keeps heartbeats and expiry on the
+        // log as the older build does; mixing the two would
         // expire brokers whose heartbeats only this leader has seen.
+        // The lease is judged here at every level: its only write,
+        // `TakePlacementLease`, is one every member applies, and the log
+        // holds no renewals to judge a take by.
+        // Re-form plans and the proposal level write nothing, so need no
+        // level either.
+        let exempt = matches!(
+            request,
+            LeaderRequest::AcquirePlacementLease { .. }
+                | LeaderRequest::ReleasePlacementLease { .. }
+                | LeaderRequest::Reform { .. }
+                | LeaderRequest::ProposalLevel
+        );
         let needs = MetaCommand::ExpireNodes { nodes: Vec::new() }.version();
-        if self.handle.cluster_version().await < needs {
+        if !exempt && self.handle.cluster_version().await < needs {
+            // A deposed leader's answer would send the caller to the log
+            // path: let it ask the new leader instead.
+            let mut view = self.view_in(term)?;
             // Whatever was seen before is not carried into the next time
-            // this is enabled: that starts a fresh window.
-            *self.view.lock().expect("soft state lock") = None;
+            // this is enabled: that starts a fresh window. The lease is
+            // still judged, so its view stays.
+            let kept = view
+                .take()
+                .filter(|view| view.term == term)
+                .and_then(|view| view.lease);
+            if kept.is_some() {
+                view_for(&mut view, term).lease = kept;
+            }
             return Ok(Err(MetaError::Unsupported(format!(
                 "leader soft state needs every member at metadata version {needs}"
             ))));
@@ -233,46 +247,50 @@ impl SoftState {
             LeaderRequest::Heartbeat {
                 node_id,
                 incarnation,
-            } => self.heartbeat(&node_id, incarnation).await,
-            LeaderRequest::Suspicion {
-                node_id,
-                incarnation,
-                suspects,
-            } => {
-                let term = self.leading_term()?;
-                let mut guard = self.view.lock().expect("soft state lock");
-                view_for(&mut guard, term).suspicions.insert(
-                    node_id.clone(),
-                    crate::model::NodeSuspicion {
-                        node_id,
-                        incarnation,
-                        suspects,
-                        reported_at_millis: crate::clock::now_millis(),
-                    },
-                );
-                Ok(Ok(MetaResponse::Unit))
-            }
+            } => self.heartbeat(term, &node_id, incarnation).await,
             LeaderRequest::ExpireStaleNodes {
                 expiry_before_millis,
-            } => self.expire(expiry_before_millis).await,
+            } => self.expire(term, expiry_before_millis).await,
             LeaderRequest::AcquirePlacementLease { holder, ttl_millis } => {
-                self.acquire_lease(&holder, ttl_millis).await
+                self.acquire_lease(term, &holder, ttl_millis).await
             }
-            LeaderRequest::ReleasePlacementLease { holder } => self.release_lease(&holder).await,
+            LeaderRequest::ReleasePlacementLease { holder } => {
+                self.release_lease(term, &holder).await
+            }
             LeaderRequest::RevocationCutoffs {
                 tenant_id,
                 principal_ids,
+                assertions,
             } => {
                 // Read-index first: a deposed leader may be missing the
                 // revocation the asker needs.
                 self.confirm_read().await?;
-                Ok(self
-                    .machine
-                    .store()
-                    .principals_revoked_at(&tenant_id, &principal_ids)
+                let store = self.machine.store();
+                let read = async {
+                    if !assertions {
+                        let cutoffs = store
+                            .principals_revoked_at(&tenant_id, &principal_ids)
+                            .await?;
+                        return Ok(MetaResponse::RevokedAt {
+                            cutoffs,
+                            assertion_cutoffs: None,
+                        });
+                    }
+                    let mut cutoffs = Vec::with_capacity(principal_ids.len());
+                    let mut assertion_cutoffs = Vec::with_capacity(principal_ids.len());
+                    for principal_id in &principal_ids {
+                        let both = store.principal_cutoffs(&tenant_id, principal_id).await?;
+                        cutoffs.push(both.tokens);
+                        assertion_cutoffs.push(both.assertions);
+                    }
+                    Ok(MetaResponse::RevokedAt {
+                        cutoffs,
+                        assertion_cutoffs: Some(assertion_cutoffs),
+                    })
+                };
+                Ok(read
                     .await
-                    .map(|cutoffs| MetaResponse::RevokedAt { cutoffs })
-                    .map_err(Into::into))
+                    .map_err(|err: crate::store::StoreError| err.into()))
             }
             LeaderRequest::PeekRefreshToken {
                 tenant_id,
@@ -287,28 +305,34 @@ impl SoftState {
                     .map(|token| MetaResponse::RefreshToken { token })
                     .map_err(Into::into))
             }
-            LeaderRequest::ShardAssignment { key } => {
+            LeaderRequest::Reform { request } => {
+                let plans = self.reform_plans(term);
+                let store: &dyn ControlPlaneStore = self.machine.store().as_ref();
+                let reply = crate::store::reform::answer(&plans, store, request).await;
+                // Answered from a term that has ended: let the asker find
+                // the leader whose plans these are not.
+                self.leading_in(term)?;
+                Ok(reply
+                    .map(|reply| MetaResponse::Reform { reply })
+                    .map_err(Into::into))
+            }
+            LeaderRequest::ProposalLevel => {
+                let (_, level) = self
+                    .handle
+                    .leader_level(CONFIRM_WITHIN)
+                    .await
+                    .map_err(|_| NotLeader)?;
+                Ok(Ok(MetaResponse::Level { level }))
+            }
+            LeaderRequest::DeleteFences => {
                 self.confirm_read().await?;
                 Ok(self
                     .machine
                     .store()
-                    .get_shard_assignment(&key)
+                    .stream_delete_fences()
                     .await
-                    .map(|assignment| MetaResponse::Assignment { assignment })
+                    .map(|fences| MetaResponse::DeleteFences { fences })
                     .map_err(Into::into))
-            }
-            LeaderRequest::ShardAssignments { keys } => {
-                self.confirm_read().await?;
-                let store = self.machine.store();
-                let mut assignments = Vec::with_capacity(keys.len());
-                for key in &keys {
-                    match store.get_shard_assignment(key).await {
-                        Ok(assignment) => assignments.push(Some(assignment)),
-                        Err(crate::store::StoreError::NotFound(_)) => assignments.push(None),
-                        Err(err) => return Ok(Err(err.into())),
-                    }
-                }
-                Ok(Ok(MetaResponse::Assignments { assignments }))
             }
             LeaderRequest::ShardAssignmentHead => {
                 self.confirm_read().await?;
@@ -325,6 +349,16 @@ impl SoftState {
         }
     }
 
+    /// Wait until this member has applied the blank entry that opened `term`,
+    /// so nothing is judged on state missing what earlier terms committed.
+    async fn await_own_blank(&self, term: u64) -> Result<(), NotLeader> {
+        if self.handle.await_own_blank(term, CONFIRM_WITHIN).await {
+            Ok(())
+        } else {
+            Err(NotLeader)
+        }
+    }
+
     /// A read-index before answering a read, bounded as a heartbeat's is.
     async fn confirm_read(&self) -> Result<(), NotLeader> {
         if self.handle.confirm_leadership_within(CONFIRM_WITHIN).await {
@@ -336,8 +370,12 @@ impl SoftState {
 
     /// Record a heartbeat, then confirm this member still leads before
     /// answering: an answer is a promise the broker builds its lease on.
-    async fn heartbeat(&self, node_id: &str, incarnation: u64) -> Result<MetaResult, NotLeader> {
-        let term = self.leading_term()?;
+    async fn heartbeat(
+        &self,
+        term: u64,
+        node_id: &str,
+        incarnation: u64,
+    ) -> Result<MetaResult, NotLeader> {
         let at_millis = {
             let _serial = self.serial.lock().await;
             let node = match self.machine.store().get_node(node_id).await {
@@ -356,7 +394,7 @@ impl SoftState {
                 return Ok(Ok(MetaResponse::Node { node }));
             }
             let now_millis = crate::clock::now_millis();
-            let mut guard = self.view.lock().expect("soft state lock");
+            let mut guard = self.view_in(term)?;
             let view = view_for(&mut guard, term);
             let beat = view.beats.entry(node_id.to_string()).or_insert(Beat {
                 incarnation,
@@ -396,8 +434,7 @@ impl SoftState {
     /// Mark down every serving node this leader has not heard from since
     /// `expiry_before_millis`, counting the start of its leadership as a
     /// heartbeat from everyone.
-    async fn expire(&self, expiry_before_millis: u64) -> Result<MetaResult, NotLeader> {
-        let term = self.leading_term()?;
+    async fn expire(&self, term: u64, expiry_before_millis: u64) -> Result<MetaResult, NotLeader> {
         let _serial = self.serial.lock().await;
         let nodes = match self.machine.store().list_nodes().await {
             Ok(nodes) => nodes,
@@ -406,7 +443,7 @@ impl SoftState {
         let now_millis = crate::clock::now_millis();
         let now = Instant::now();
         let (stale, checkpoint) = {
-            let mut guard = self.view.lock().expect("soft state lock");
+            let mut guard = self.view_in(term)?;
             let view = view_for(&mut guard, term);
             // Aged on the monotonic clock, then expressed as the wall-clock
             // time the caller's cutoff is in.
@@ -473,37 +510,45 @@ impl SoftState {
             Vec::new()
         } else {
             match self
-                .propose(MetaCommand::ExpireNodes { nodes: stale })
-                .await
+                .propose(term, MetaCommand::ExpireNodes { nodes: stale })
+                .await?
             {
                 Ok(MetaResponse::Nodes { nodes }) => nodes,
                 Ok(_) => return Ok(Err(MetaError::Internal("unexpected expiry answer".into()))),
                 Err(err) => return Ok(Err(err)),
             }
         };
-        if !checkpoint.is_empty()
-            && let Err(err) = self
-                .propose(MetaCommand::CheckpointHeartbeats { beats: checkpoint })
-                .await
-        {
-            // Only listings on followers are behind for it; expiry never
-            // reads the checkpoint on the leader that wrote it.
-            tracing::debug!(error = %err, "could not checkpoint heartbeats");
+        if !checkpoint.is_empty() {
+            let written = self
+                .propose(
+                    term,
+                    MetaCommand::CheckpointHeartbeats { beats: checkpoint },
+                )
+                .await;
+            if !matches!(written, Ok(Ok(_))) {
+                // Only listings on followers are behind for it; expiry never
+                // reads the checkpoint on the leader that wrote it.
+                tracing::debug!(?written, "could not checkpoint heartbeats");
+            }
         }
         Ok(Ok(MetaResponse::Nodes { nodes: expired }))
     }
 
     /// Take or renew the placement lease. A renewal is soft state; only a
     /// change of holder is written, because only that advances the token.
-    async fn acquire_lease(&self, holder: &str, ttl_millis: u64) -> Result<MetaResult, NotLeader> {
-        let term = self.leading_term()?;
+    async fn acquire_lease(
+        &self,
+        term: u64,
+        holder: &str,
+        ttl_millis: u64,
+    ) -> Result<MetaResult, NotLeader> {
         let _serial = self.serial.lock().await;
         let store = self.machine.store();
         let recorded = store.placement_holder().await;
         let ttl = Duration::from_millis(ttl_millis);
         let now = Instant::now();
         let current = {
-            let mut guard = self.view.lock().expect("soft state lock");
+            let mut guard = self.view_in(term)?;
             let view = view_for(&mut guard, term);
             if view.lease.is_none()
                 && let Some(recorded) = &recorded
@@ -521,7 +566,7 @@ impl SoftState {
         };
         match current {
             Some((current, _)) if current == holder && recorded.as_deref() == Some(holder) => {
-                self.set_lease(term, holder, now + ttl);
+                self.set_lease(term, holder, now + ttl)?;
                 Ok(store
                     .placement_token()
                     .await
@@ -534,12 +579,19 @@ impl SoftState {
             Some((_, expires)) if expires > now => Ok(Ok(MetaResponse::NoPlacementLease)),
             _ => {
                 let taken = self
-                    .propose(MetaCommand::TakePlacementLease {
-                        holder: holder.to_string(),
-                    })
-                    .await;
+                    .propose(
+                        term,
+                        MetaCommand::TakePlacementLease {
+                            holder: holder.to_string(),
+                        },
+                    )
+                    .await?;
                 if matches!(taken, Ok(MetaResponse::PlacementLease { .. })) {
-                    self.set_lease(term, holder, Instant::now() + ttl);
+                    // Committed, so answered. If the term has moved since,
+                    // the next leader judges from the holder in the log.
+                    if self.set_lease(term, holder, Instant::now() + ttl).is_err() {
+                        tracing::debug!(term, holder, "lease taken as the term moved");
+                    }
                 }
                 Ok(taken)
             }
@@ -548,11 +600,10 @@ impl SoftState {
 
     /// Let the lease lapse now if `holder` has it. The holder stays named, so
     /// whoever takes it next still advances the token.
-    async fn release_lease(&self, holder: &str) -> Result<MetaResult, NotLeader> {
-        let term = self.leading_term()?;
+    async fn release_lease(&self, term: u64, holder: &str) -> Result<MetaResult, NotLeader> {
         let _serial = self.serial.lock().await;
         let recorded = self.machine.store().placement_holder().await;
-        let mut guard = self.view.lock().expect("soft state lock");
+        let mut guard = self.view_in(term)?;
         let view = view_for(&mut guard, term);
         let holds = match &view.lease {
             Some(lease) => lease.holder == holder,
@@ -567,12 +618,22 @@ impl SoftState {
         Ok(Ok(MetaResponse::Unit))
     }
 
-    fn set_lease(&self, term: u64, holder: &str, expires: Instant) {
-        let mut guard = self.view.lock().expect("soft state lock");
+    fn set_lease(&self, term: u64, holder: &str, expires: Instant) -> Result<(), NotLeader> {
+        let mut guard = self.view_in(term)?;
         view_for(&mut guard, term).lease = Some(LeaseView {
             holder: holder.to_string(),
             expires,
         });
+        Ok(())
+    }
+
+    /// Still leading in `term`, the term [`Self::dispatch`] waited out the
+    /// blank entry of. A later term has not been through that wait.
+    fn leading_in(&self, term: u64) -> Result<(), NotLeader> {
+        match self.leading_term()? == term {
+            true => Ok(()),
+            false => Err(NotLeader),
+        }
     }
 
     fn leading_term(&self) -> Result<u64, NotLeader> {
@@ -584,13 +645,37 @@ impl SoftState {
         }
     }
 
-    async fn propose(&self, command: MetaCommand) -> MetaResult {
-        let bytes = self
+    /// This term's re-form plans, started empty when the term moved.
+    fn reform_plans(&self, term: u64) -> Arc<crate::store::reform::ReformPlans> {
+        let mut held = self.reform.lock().expect("soft state lock");
+        if held.0 != term {
+            *held = (term, Default::default());
+        }
+        Arc::clone(&held.1)
+    }
+
+    /// The view for `term`, locked, while this member still leads `term`.
+    /// Checked under the lock, so no view of an ended term is written over
+    /// a later one, and nothing is judged from it after the term moved:
+    /// any handler can reach here after an await.
+    fn view_in(&self, term: u64) -> Result<std::sync::MutexGuard<'_, Option<View>>, NotLeader> {
+        let guard = self.view.lock().expect("soft state lock");
+        self.leading_in(term)?;
+        Ok(guard)
+    }
+
+    /// Append a decision made in `term`, as leader of `term` only. Never
+    /// forwarded: another leader has not seen what this one judged from.
+    async fn propose(&self, term: u64, command: MetaCommand) -> Result<MetaResult, NotLeader> {
+        match self
             .handle
-            .write(encode_command(&command))
+            .write_as_leader_of(term, encode_command(&command))
             .await
-            .map_err(|err| MetaError::Internal(format!("{err:#}")))?;
-        decode_result(&bytes)?
+        {
+            Ok(Some(bytes)) => Ok(decode_result(&bytes).and_then(|result| result)),
+            Ok(None) => Err(NotLeader),
+            Err(err) => Ok(Err(MetaError::Internal(format!("{err:#}")))),
+        }
     }
 
     /// A node record was replaced or removed; what was seen of the old one
@@ -640,7 +725,6 @@ fn view_for(slot: &mut Option<View>, term: u64) -> &mut View {
             since: now,
             since_millis: crate::clock::now_millis(),
             beats: HashMap::default(),
-            suspicions: HashMap::default(),
             registered: HashMap::default(),
             lease: None,
             last_checkpoint: now,

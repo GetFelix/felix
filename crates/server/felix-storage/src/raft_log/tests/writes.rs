@@ -9,14 +9,13 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::*;
 use crate::StorageError;
-use crate::segment::GENERATION_VERSION;
 
 /// Resolves to what an append's callback was given.
 type Flushed = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// Append, returning the callback's receiver once the append has returned.
-pub(crate) async fn append(
-    raft: &mut RaftLog<Types, Codec>,
+pub(crate) async fn append<S: crate::raft_log::RaftStore>(
+    raft: &mut RaftLog<Types, Codec, S>,
     entries: &[TestEntry],
 ) -> io::Result<Flushed> {
     let (tx, rx) = Types::oneshot();
@@ -28,7 +27,10 @@ pub(crate) async fn append(
 
 /// Append a few entries at a time, waiting for each callback. A batch goes
 /// into one segment whole, so several are what spread a log over segments.
-pub(crate) async fn append_flushed(raft: &mut RaftLog<Types, Codec>, entries: &[TestEntry]) {
+pub(crate) async fn append_flushed<S: crate::raft_log::RaftStore>(
+    raft: &mut RaftLog<Types, Codec, S>,
+    entries: &[TestEntry],
+) {
     for batch in entries.chunks(3) {
         let flushed = append(raft, batch).await.expect("append");
         flushed.await.expect("flush");
@@ -49,26 +51,16 @@ fn mixed() -> Vec<TestEntry> {
 }
 
 /// One append of every kind of entry across two terms reads back as given,
-/// from a log that is v9 from its first segment, and a reopen changes
-/// nothing.
+/// and a reopen changes nothing.
 #[tokio::test]
 async fn an_append_keeps_each_entrys_term_and_kind() {
     let dir = tempdir().expect("dir");
     let mut raft = open(&dir);
-    assert_eq!(
-        raft.disk_log().segments()[0].version,
-        GENERATION_VERSION,
-        "the first segment, before any entry"
-    );
     let entries = mixed();
     append_flushed(&mut raft, &entries).await;
 
     let segments = raft.disk_log().segments();
     assert!(segments.len() > 2, "one segment proves little");
-    assert!(
-        segments.iter().all(|s| s.version == GENERATION_VERSION),
-        "{segments:?}"
-    );
     assert_eq!(all(&raft).await.expect("read"), entries);
     assert_eq!(
         raft.log_state().await.expect("state").last_log_id,
@@ -254,20 +246,10 @@ async fn an_empty_log_starts_at_any_index() {
     drop(raft);
     let mut raft = open(&dir);
     assert_eq!(all(&raft).await.expect("read"), entries);
-    assert_eq!(
-        raft.disk_log().segments()[0].version,
-        GENERATION_VERSION,
-        "a log restarted at a base is still v9"
-    );
 
     // Emptied, it is still not a log that goes back.
     raft.truncate_after(None).await.expect("truncate");
     assert_eq!(raft.log_state().await.expect("state").last_log_id, None);
-    assert_eq!(
-        raft.disk_log().segments()[0].version,
-        GENERATION_VERSION,
-        "an emptied log starts again on v9"
-    );
     assert!(
         append(&mut raft, &[blank(3, 4)]).await.is_err(),
         "below where the log starts"
@@ -450,10 +432,10 @@ async fn a_raft_log_takes_no_retention_bounds() {
     assert!(RaftLog::<Types, Codec>::new(log, Codec).is_err());
 }
 
-/// A directory that held records before it became a Raft log's moves onto
-/// v9 at the first entry, so that entry has a term.
+/// A directory that held records of an unknown writer before it became a
+/// Raft log's takes entries after them, each with its term.
 #[tokio::test]
-async fn an_older_log_moves_onto_v9_at_its_first_entry() {
+async fn a_log_of_unknown_writers_takes_entries_with_terms() {
     let dir = tempdir().expect("dir");
     let plain = LogConfig {
         raft_log: false,
@@ -467,17 +449,8 @@ async fn an_older_log_moves_onto_v9_at_its_first_entry() {
     drop(log);
 
     let mut raft = open(&dir);
-    // A command, which the old segment's format could hold.
     let entries = [normal(4, 1, "a"), normal(4, 2, "b")];
     append_flushed(&mut raft, &entries).await;
-    let versions: Vec<u16> = raft
-        .disk_log()
-        .segments()
-        .iter()
-        .map(|s| s.version)
-        .collect();
-    assert!(versions[0] < GENERATION_VERSION, "{versions:?}");
-    assert_eq!(versions.last(), Some(&GENERATION_VERSION), "{versions:?}");
     assert_eq!(
         raft.reader().try_get_log_entries(1..).await.expect("read"),
         entries
@@ -502,7 +475,7 @@ async fn a_committed_id_is_not_another_terms_entry_at_its_index() {
     let old: Vec<_> = (0..6).map(|index| normal(1, index, "old")).collect();
     append_flushed(&mut raft, &old).await;
     raft.save_committed(Some(log_id(1, 2))).await.expect("save");
-    raft.disk_log().shutdown().await.expect("shutdown");
+    raft.disk_log().flush_as_if_stopping().await.expect("flush");
     let segments = |dir: &TempDir| {
         std::fs::read_dir(dir.path())
             .expect("dir")
@@ -593,7 +566,9 @@ async fn a_lowered_committed_id_is_written_with_its_own_term() {
     crash_point::watch(dir.path(), None);
     let mut raft = open(&dir);
     let steps = crash_point::unwatch(dir.path());
-    assert!(steps >= 4, "the open wrote nothing: {steps} steps");
+    // The slotted file is written in place: before the read, the write
+    // and the sync.
+    assert!(steps >= 3, "the open wrote nothing: {steps} steps");
     assert_eq!(
         raft.read_committed().await.expect("read"),
         Some(log_id(1, 9))

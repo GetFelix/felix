@@ -20,16 +20,14 @@ use crate::api::error::{
     ApiError, api_conflict, api_error, api_internal, api_not_found, api_validation_error,
 };
 use crate::api::streams::{
-    jump_hash_finalized, new_stream, proposes_incarnation, same_stream, stream_key, stream_object,
+    StreamCreators, jump_hash_finalized, new_stream, proposes_incarnation, same_stream, stream_key,
     validate_stream_request,
 };
 use crate::api::types::{
     BatchCache, BatchItemStatus, BatchStream, ResourceBatchRequest, ResourceBatchResponse,
 };
 use crate::auth::bearer::{Refusal, refused, tenant_scopes_for};
-use crate::auth::rbac::authorize::{
-    ACTION_CACHE_MANAGE, ACTION_STREAM_MANAGE, ParsedObject, object_within_scope,
-};
+use crate::auth::rbac::authorize::{ACTION_CACHE_MANAGE, ParsedObject, object_within_scope};
 use crate::model::{Cache, Stream, StreamRouting, validate_identifier};
 use crate::store::StoreError;
 
@@ -142,7 +140,14 @@ pub(crate) async fn create_resources(
         if plan.new_streams.is_empty() && plan.new_caches.is_empty() {
             return Ok((StatusCode::OK, Json(plan.response)));
         }
-        if !state.store.create_resources_ready().await {
+        // A level that cannot be read is the store's retryable 503
+        // `unavailable`, not an upgrade.
+        let ready = state
+            .store
+            .create_resources_ready()
+            .await
+            .map_err(|err| api_internal("create resources", &err))?;
+        if !ready {
             return Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "upgrade_in_progress",
@@ -182,6 +187,9 @@ pub(crate) async fn create_resources(
             Err(ref err) if let Some(refusal) = crate::store::reused_name_refusal(err) => {
                 return Err(api_conflict("conflict", refusal));
             }
+            Err(ref err) if let Some(refusal) = crate::store::still_deleting_refusal(err) => {
+                return Err(crate::api::delete_fence::deleting(refusal));
+            }
             // Something in the batch was created after it was looked at.
             // Nothing was written; look again.
             Err(ref err)
@@ -201,7 +209,8 @@ pub(crate) async fn create_resources(
     ))
 }
 
-/// `stream.manage` and `cache.manage` over every item, checked before
+/// `stream.manage` or `stream.create` over every stream (a mount needs
+/// `stream.manage`) and `cache.manage` over every cache, checked before
 /// anything is read so a refusal says nothing about what exists.
 async fn authorize(
     state: &AppState,
@@ -210,14 +219,12 @@ async fn authorize(
     headers: &HeaderMap,
     body: &ResourceBatchRequest,
 ) -> Result<(), ApiError> {
-    let streams: Vec<(&str, ParsedObject)> = body
-        .streams
-        .iter()
-        .map(|item| {
-            let name = item.stream.as_str();
-            (name, stream_object(tenant_id, namespace, name))
-        })
-        .collect();
+    if !body.streams.is_empty() {
+        let creators = StreamCreators::of(state, tenant_id, headers).await?;
+        for item in &body.streams {
+            creators.check(tenant_id, namespace, item)?;
+        }
+    }
     let caches: Vec<(&str, ParsedObject)> = body
         .caches
         .iter()
@@ -226,24 +233,19 @@ async fn authorize(
             (name, cache_object(tenant_id, namespace, name))
         })
         .collect();
-    for (kind, action, targets) in [
-        ("stream", ACTION_STREAM_MANAGE, streams),
-        ("cache", ACTION_CACHE_MANAGE, caches),
-    ] {
-        if targets.is_empty() {
-            continue;
-        }
-        let scopes = tenant_scopes_for(state, tenant_id, headers, action).await?;
-        for (name, target) in &targets {
-            if !scopes
-                .iter()
-                .any(|scope| object_within_scope(scope, target))
-            {
-                return Err(refused(
-                    Refusal::Forbidden,
-                    &format!("insufficient scope for {kind} {name}"),
-                ));
-            }
+    if caches.is_empty() {
+        return Ok(());
+    }
+    let scopes = tenant_scopes_for(state, tenant_id, headers, ACTION_CACHE_MANAGE).await?;
+    for (name, target) in &caches {
+        if !scopes
+            .iter()
+            .any(|scope| object_within_scope(scope, target))
+        {
+            return Err(refused(
+                Refusal::Forbidden,
+                &format!("insufficient scope for cache {name}"),
+            ));
         }
     }
     Ok(())

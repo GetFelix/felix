@@ -178,7 +178,7 @@ async fn append_v9_kinds(log: &StreamLog, after: &'static str) {
         headers: None,
     })
     .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("v9 append");
 }
@@ -234,7 +234,7 @@ async fn the_event_end_steps_back_over_membership_and_counter_records() {
             headers: None,
         })
         .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("v9 append");
 
@@ -242,67 +242,107 @@ async fn the_event_end_steps_back_over_membership_and_counter_records() {
     assert_eq!(log.event_end(0, 7).await.expect("end"), 5);
 }
 
-/// **Past the gate, events go into v9 and read back as written.** The log
-/// moves onto v9 only at a roll after the gate opens, and a read returns
-/// every event at its own offset, with nothing that is not one.
+/// `marks` as v9 records, each with its payload.
+async fn append_v9_marked(log: &StreamLog, marks: &[(RecordMark, &'static str)]) {
+    let records: Vec<AppendRecord> = marks
+        .iter()
+        .map(|(mark, payload)| AppendRecord {
+            payload: Bytes::from(*payload),
+            timestamp_micros: 1,
+            mark: *mark,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    log.append_at_generation_for_tests(&records, 1)
+        .await
+        .expect("v9 append");
+}
+
+fn cond(position: u32, len: u32) -> RecordMark {
+    RecordMark::CondPiece(felix_storage::log::CondPiece { position, len })
+}
+
+/// **A read never returns part of a conditional batch.** A batch cut by a
+/// blank where its last piece belonged is skipped like the blank, wherever
+/// the read starts; a whole batch reads back whole; a batch the log ends
+/// inside is undecided and not returned. The event end steps back over the
+/// cut and the undecided pieces, so a reader waiting on them does not wait
+/// for records that never come.
 #[tokio::test]
-async fn past_the_gate_a_stream_moves_onto_v9_and_reads_back() {
+async fn a_read_skips_a_cut_conditional_batch_and_stops_before_an_undecided_one() {
     let dir = tempdir().expect("dir");
-    let storage = DurableStorage::open(
-        dir.path(),
-        LogConfig {
-            segment_size_bytes: felix_storage::segment::SEGMENT_HEADER_LEN + 120,
-            ..config()
-        },
-    )
-    .expect("open");
-    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let check = Arc::clone(&open);
-    storage.record_generations_when(move || check.load(std::sync::atomic::Ordering::Acquire));
+    let storage = DurableStorage::open(dir.path(), config()).expect("open");
     let log = storage
         .open_stream("t1", "default", "orders", 0)
         .expect("stream");
-    // A v9 segment stamps a leader's records with the generation it leads at.
-    log.accept_generation(1, Some("a")).await.expect("accept");
-    log.record_generation(1, 0).expect("record");
-    log.lead_at(1);
-    let events: Vec<String> = (0..12).map(|n| format!("e{n}")).collect();
-    for event in &events[..6] {
-        log.append(&payloads(&[event.as_str()]))
-            .await
-            .expect("append");
-    }
-    let versions =
-        |log: &StreamLog| -> Vec<u16> { log.log.segments().iter().map(|s| s.version).collect() };
-    let closed = versions(&log);
-    assert!(
-        closed
-            .iter()
-            .all(|v| *v < felix_storage::segment::GENERATION_VERSION)
-    );
-    open.store(true, std::sync::atomic::Ordering::Release);
-    for event in &events[6..] {
-        log.append(&payloads(&[event.as_str()]))
-            .await
-            .expect("append");
-    }
-    let opened = versions(&log);
+    append_v9_marked(
+        &log,
+        &[
+            (RecordMark::None, "a"),
+            (cond(0, 3), "c0"),
+            (cond(1, 3), "c1"),
+            (RecordMark::GenerationStart, "blank"),
+            (cond(0, 2), "w0"),
+            (cond(1, 2), "w1"),
+            (RecordMark::None, "b"),
+        ],
+    )
+    .await;
+    let seen = |records: Vec<LogRecord>| -> Vec<Offset> {
+        records.into_iter().map(|r| r.offset).collect()
+    };
     assert_eq!(
-        opened.last(),
-        Some(&felix_storage::segment::GENERATION_VERSION),
-        "{opened:?}"
+        seen(log.read_from(0, usize::MAX).await.expect("read")),
+        [0, 4, 5, 6]
     );
-    let read: Vec<(Offset, Bytes)> = log
-        .read_from(0, usize::MAX)
-        .await
-        .expect("read")
-        .into_iter()
-        .map(|r| (r.offset, r.payload))
-        .collect();
-    let written: Vec<(Offset, Bytes)> = events
-        .iter()
-        .enumerate()
-        .map(|(offset, event)| (offset as Offset, Bytes::from(event.clone())))
-        .collect();
-    assert_eq!(read, written);
+    for start in 1..=4 {
+        assert_eq!(
+            seen(log.read_from(start, 1).await.expect("read")),
+            [4, 5],
+            "from {start}: the whole batch, not the cut one"
+        );
+    }
+    assert_eq!(log.event_end(0, 4).await.expect("end"), 1, "past the cut");
+    assert_eq!(log.event_end(0, 7).await.expect("end"), 7);
+
+    // A batch the log ends inside.
+    append_v9_marked(&log, &[(cond(0, 3), "u0"), (cond(1, 3), "u1")]).await;
+    assert_eq!(
+        seen(log.read_from(0, usize::MAX).await.expect("read")),
+        [0, 4, 5, 6]
+    );
+    assert!(log.read_from(7, usize::MAX).await.expect("read").is_empty());
+    let page = log.read_log_from(6, usize::MAX).await.expect("read");
+    assert_eq!(page.next, 7, "the page stops at the undecided batch");
+    assert_eq!(log.event_end(0, 9).await.expect("end"), 7);
+}
+
+/// **A shard opened at a base begins there, and an existing shard keeps the
+/// base of its own first segment**: a replica receiving a shard trimmed
+/// everywhere starts where the surviving records do, and asking again with
+/// another base never rewrites a log that is already there.
+#[tokio::test]
+async fn a_shard_opened_at_a_base_begins_there_and_keeps_it() {
+    let dir = tempdir().expect("dir");
+    let storage = DurableStorage::open(dir.path(), config()).expect("open");
+    let log = storage
+        .open_stream_at("t1", "default", "orders", 0, 100)
+        .expect("stream at 100");
+    assert_eq!(log.tail_offset().await.expect("tail"), 100);
+    let appended = log.append(&payloads(&["a"])).await.expect("append");
+    assert_eq!(appended.first_offset, 100);
+    storage.shutdown().await.expect("shutdown");
+    // A restart: nothing of the first run is left.
+    drop((log, storage));
+
+    let storage = DurableStorage::open(dir.path(), config()).expect("reopen");
+    let again = storage
+        .open_stream_at("t1", "default", "orders", 0, 5)
+        .expect("existing stream");
+    assert_eq!(
+        again.tail_offset().await.expect("tail"),
+        101,
+        "the base on disk wins"
+    );
 }

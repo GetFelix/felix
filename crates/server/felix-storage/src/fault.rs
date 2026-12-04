@@ -21,10 +21,18 @@
 //! - `fsync=fail_once` fails the next flush only, the way Linux reports a
 //!   writeback error once and then lets a retry "succeed". A new
 //!   `generation=<n>` arms it again.
+//! - `fsync_to=segments` or `fsync_to=marks` keeps the flush failure to the
+//!   flush that makes segment appends durable, or to Raft mark flushes. Other
+//!   flushes go through untouched, so a `fail_once` lands on the file a test
+//!   means rather than on whichever flushes first.
 //!
 //! - `write=enospc` or `write=eio` fails every segment write with that error
 //!   until the file changes, and `enospc` fails every preallocation too; `write=eio_once` fails the next one only. A new
-//!   `write_generation=<n>` arms `eio_once` again.
+//!   `write_generation=<n>` arms `eio_once` again. `write_to=segments` or
+//!   `write_to=marks` keeps the write failure to segment appends or to Raft
+//!   mark writes, so a one-off failure lands on the write a test means.
+//! - `rewind=fail` fails the rewind that cuts a failed segment write back
+//!   off, until the file changes.
 //! - `write_delay_ms=<u64>` delays every segment write, the way a write blocks
 //!   once the kernel throttles a process that dirties pages faster than the
 //!   device takes them.
@@ -47,6 +55,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::io::IoSite;
+
 /// Names the storage root a broker runs under the power-loss model.
 pub const POWER_LOSS_ROOT_VAR: &str = "FELIX_STORAGE_POWER_LOSS_ROOT";
 
@@ -62,10 +72,18 @@ static WRITE_DELAY_MICROS: AtomicU64 = AtomicU64::new(0);
 static FSYNC_FAILURE: AtomicU8 = AtomicU8::new(FsyncFailure::None as u8);
 /// A [`WriteFailure`], as its discriminant.
 static WRITE_FAILURE: AtomicU8 = AtomicU8::new(WriteFailure::None as u8);
+/// An [`IoTarget`] for the flush failure, as its discriminant.
+static FSYNC_TARGET: AtomicU8 = AtomicU8::new(IoTarget::Any as u8);
+/// An [`IoTarget`], as its discriminant.
+static WRITE_TARGET: AtomicU8 = AtomicU8::new(IoTarget::Any as u8);
+/// The rewind after a failed segment write fails.
+static REWIND_FAILURE: AtomicBool = AtomicBool::new(false);
 
 static FROM_ENV: Once = Once::new();
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
 static FOLLOWER: Mutex<Option<Follower>> = Mutex::new(None);
+/// Roots under which a directory lock fails; see [`fail_locks_under`].
+static LOCK_FAILURES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Whether flushes fail, and for how long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +108,47 @@ pub(crate) enum WriteFailure {
     Io = 2,
     /// The next write fails with `EIO` and later ones succeed.
     IoOnce = 3,
+}
+
+/// Which writes a [`WriteFailure`] fails, or which flushes a
+/// [`FsyncFailure`] fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum IoTarget {
+    /// Every write through `io::write_all` and segment preallocation, or
+    /// every flush.
+    Any = 0,
+    /// Segment appends and their preallocation, or the flush that makes the
+    /// appends durable.
+    Segments = 1,
+    /// Raft mark writes, or their flushes.
+    Marks = 2,
+}
+
+impl IoTarget {
+    fn load(target: &AtomicU8) -> Self {
+        match target.load(Ordering::Acquire) {
+            x if x == Self::Segments as u8 => Self::Segments,
+            x if x == Self::Marks as u8 => Self::Marks,
+            _ => Self::Any,
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "segments" => Self::Segments,
+            "marks" => Self::Marks,
+            _ => Self::Any,
+        }
+    }
+
+    fn covers(self, site: IoSite) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Segments => site == IoSite::Segment,
+            Self::Marks => site == IoSite::Mark,
+        }
+    }
 }
 
 /// When [`POWER_LOSS_ROOT_VAR`] is set, put that directory under the
@@ -225,21 +284,39 @@ pub(crate) fn refresh() {
     }
     set_fsync_delay(setting.delay);
     set_write_delay(setting.write_delay);
+    // Before the failure, so a flush between the two never takes a one-off
+    // failure meant for another kind of flush.
+    FSYNC_TARGET.store(setting.fsync_to as u8, Ordering::Release);
     if rearms(follower.applied.as_ref(), &setting) {
         set_fsync_failure(setting.failure);
     }
+    // Before the failure, so a write between the two never takes a one-off
+    // failure meant for another kind of write.
+    WRITE_TARGET.store(setting.write_to as u8, Ordering::Release);
     if rearms_write(follower.applied.as_ref(), &setting) {
         set_write_failure(setting.write);
     }
+    REWIND_FAILURE.store(setting.rewind_fails, Ordering::Release);
     follower.applied = Some(setting);
 }
 
-/// The error the next flush should report instead of flushing, if any.
-/// Consumes a [`FsyncFailure::Once`].
-pub(crate) fn injected_failure() -> Option<std::io::Error> {
-    let failing = match FSYNC_FAILURE.load(Ordering::Acquire) {
+/// The error a flush at `site` should report instead of flushing, if any.
+/// Consumes a [`FsyncFailure::Once`] only for a site the flush target covers.
+pub(crate) fn injected_failure(site: IoSite) -> Option<std::io::Error> {
+    take_fsync_failure(&FSYNC_FAILURE, &FSYNC_TARGET, site)
+}
+
+fn take_fsync_failure(
+    failure: &AtomicU8,
+    target: &AtomicU8,
+    site: IoSite,
+) -> Option<std::io::Error> {
+    if !IoTarget::load(target).covers(site) {
+        return None;
+    }
+    let failing = match failure.load(Ordering::Acquire) {
         x if x == FsyncFailure::Always as u8 => true,
-        x if x == FsyncFailure::Once as u8 => FSYNC_FAILURE
+        x if x == FsyncFailure::Once as u8 => failure
             .compare_exchange(
                 FsyncFailure::Once as u8,
                 FsyncFailure::None as u8,
@@ -252,13 +329,24 @@ pub(crate) fn injected_failure() -> Option<std::io::Error> {
     failing.then(eio)
 }
 
-/// The error the next segment write should report, if any. Consumes a
-/// [`WriteFailure::IoOnce`].
-pub(crate) fn injected_write_failure() -> Option<std::io::Error> {
-    match WRITE_FAILURE.load(Ordering::Acquire) {
+/// The error a write at `site` should report, if any. Consumes a
+/// [`WriteFailure::IoOnce`] only for a site the [`IoTarget`] covers.
+pub(crate) fn injected_write_failure(site: IoSite) -> Option<std::io::Error> {
+    take_write_failure(&WRITE_FAILURE, &WRITE_TARGET, site)
+}
+
+fn take_write_failure(
+    failure: &AtomicU8,
+    target: &AtomicU8,
+    site: IoSite,
+) -> Option<std::io::Error> {
+    if !IoTarget::load(target).covers(site) {
+        return None;
+    }
+    match failure.load(Ordering::Acquire) {
         x if x == WriteFailure::NoSpace as u8 => Some(enospc()),
         x if x == WriteFailure::Io as u8 => Some(eio()),
-        x if x == WriteFailure::IoOnce as u8 => WRITE_FAILURE
+        x if x == WriteFailure::IoOnce as u8 => failure
             .compare_exchange(
                 WriteFailure::IoOnce as u8,
                 WriteFailure::None as u8,
@@ -271,9 +359,45 @@ pub(crate) fn injected_write_failure() -> Option<std::io::Error> {
     }
 }
 
+/// The error the rewind after a failed segment write should report, if any.
+pub(crate) fn injected_rewind_failure() -> Option<std::io::Error> {
+    REWIND_FAILURE.load(Ordering::Acquire).then(eio)
+}
+
 /// `ENOSPC` while a full disk is injected, for a reservation of blocks.
 pub(crate) fn injected_no_space() -> Option<std::io::Error> {
-    (WRITE_FAILURE.load(Ordering::Acquire) == WriteFailure::NoSpace as u8).then(enospc)
+    let segments = WRITE_TARGET.load(Ordering::Acquire) != IoTarget::Marks as u8;
+    (segments && WRITE_FAILURE.load(Ordering::Acquire) == WriteFailure::NoSpace as u8).then(enospc)
+}
+
+/// Make taking a log directory's lock fail with `ENOLCK` for every directory
+/// at or below `root`, as on a filesystem without `flock`, until
+/// [`stop_failing_locks_under`]. Scoped to a root, unlike the other faults,
+/// so a test of it leaves the logs of tests running beside it alone.
+pub fn fail_locks_under(root: &std::path::Path) {
+    LOCK_FAILURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(root.to_path_buf());
+}
+
+/// Undo [`fail_locks_under`] for `root`.
+pub fn stop_failing_locks_under(root: &std::path::Path) {
+    LOCK_FAILURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|failing| failing != root);
+}
+
+/// `ENOLCK` when [`fail_locks_under`] covers `dir`.
+pub(crate) fn injected_lock_failure(dir: &std::path::Path) -> Option<std::io::Error> {
+    let failing = LOCK_FAILURES.lock().unwrap_or_else(PoisonError::into_inner);
+    failing.iter().any(|root| dir.starts_with(root)).then(|| {
+        #[cfg(unix)]
+        return std::io::Error::from_raw_os_error(libc::ENOLCK);
+        #[cfg(not(unix))]
+        std::io::Error::other("no locks available")
+    })
 }
 
 /// Whether reading `next` after `applied` sets the failure again.
@@ -328,9 +452,12 @@ pub(crate) struct FileSetting {
     pub(crate) delay: Duration,
     pub(crate) failure: FsyncFailure,
     pub(crate) generation: u64,
+    pub(crate) fsync_to: IoTarget,
     pub(crate) write: WriteFailure,
     pub(crate) write_generation: u64,
+    pub(crate) write_to: IoTarget,
     pub(crate) write_delay: Duration,
+    pub(crate) rewind_fails: bool,
 }
 
 impl Default for FileSetting {
@@ -339,9 +466,12 @@ impl Default for FileSetting {
             delay: Duration::ZERO,
             failure: FsyncFailure::None,
             generation: 0,
+            fsync_to: IoTarget::Any,
             write: WriteFailure::None,
             write_generation: 0,
+            write_to: IoTarget::Any,
             write_delay: Duration::ZERO,
+            rewind_fails: false,
         }
     }
 }
@@ -378,6 +508,9 @@ impl FileSetting {
                         _ => WriteFailure::None,
                     }
                 }
+                "write_to" => setting.write_to = IoTarget::parse(value),
+                "fsync_to" => setting.fsync_to = IoTarget::parse(value),
+                "rewind" => setting.rewind_fails = value == "fail",
                 "write_generation" => setting.write_generation = value.parse().unwrap_or(0),
                 "write_delay_ms" => {
                     if let Ok(ms) = value.parse() {

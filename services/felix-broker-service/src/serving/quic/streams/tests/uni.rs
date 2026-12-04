@@ -18,26 +18,18 @@ async fn uni_loop_publish_and_errors() -> Result<()> {
     let frames = vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
         Ok(Some(binary)),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"a".to_vec(), b"b".to_vec()],
-            request_id: Some(2),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"payload")],
+        ))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+        ))),
         Ok(None),
     ];
     let mut source = TestFrameSource::new(frames);
@@ -111,7 +103,6 @@ async fn uni_loop_breaks_on_enqueue_error() -> Result<()> {
     let (scheduler, _tx, rx) = test_channel(1);
     drop(rx);
     let publish_ctx = PublishContext {
-        shard_status: None,
         ingress: None,
         client_endpoints: None,
         peers: None,
@@ -158,16 +149,12 @@ async fn uni_loop_breaks_on_enqueue_error() -> Result<()> {
 
     let mut source = TestFrameSource::new(vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payload: b"payload".to_vec(),
-            request_id: Some(1),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"payload")],
+        ))),
     ]);
     run_uni_loop(
         &mut source,
@@ -186,16 +173,12 @@ async fn uni_loop_breaks_on_enqueue_error() -> Result<()> {
 
     let mut source = TestFrameSource::new(vec![
         Ok(Some(frame_from_message(auth_message(&auth)))),
-        Ok(Some(frame_from_message(Message::PublishBatch {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: "updates".to_string(),
-            payloads: vec![b"a".to_vec()],
-            request_id: Some(2),
-            ack: Some(felix_wire::AckMode::None),
-            key: None,
-        }))),
+        Ok(Some(binary_publish_batch_frame(
+            "t1",
+            "default",
+            "updates",
+            &[Bytes::from_static(b"a")],
+        ))),
     ]);
     run_uni_loop(
         &mut source,
@@ -312,19 +295,22 @@ fn headers_block() -> Bytes {
 }
 
 fn uni_auth(auth: &AuthFixture, offer_headers: bool) -> Frame {
-    let (client_flags, client_flags_ext) = if offer_headers {
-        felix_wire::offer_flags(felix_wire::KNOWN_FLAGS, felix_wire::EXT_RECORD_HEADERS)
-    } else {
-        (felix_wire::KNOWN_FLAGS, None)
-    };
-    frame_from_message(Message::Auth {
-        tenant_id: auth.tenant_id.clone(),
-        token: auth.token.clone(),
-        client_flags: Some(client_flags),
-        client_features: None,
-        client_features_hi: None,
-        client_flags_ext,
-    })
+    let mut message = felix_wire::baseline_auth(&auth.tenant_id, &auth.token);
+    if offer_headers
+        && let Message::Auth {
+            client_flags,
+            client_flags_ext,
+            ..
+        } = &mut message
+    {
+        let (flags, ext) = felix_wire::offer_flags(
+            felix_wire::CLIENT_BASELINE_FLAGS,
+            felix_wire::EXT_RECORD_HEADERS,
+        );
+        *client_flags = Some(flags);
+        *client_flags_ext = ext;
+    }
+    frame_from_message(message)
 }
 
 async fn in_memory_broker() -> Result<Arc<Broker>> {

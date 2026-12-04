@@ -37,6 +37,7 @@ use std::sync::{Arc, OnceLock};
 use io_uring::{IoUring, opcode, types};
 use tokio::sync::oneshot;
 
+use super::OnFailure;
 use crate::fs::File;
 
 /// How many flushes may be outstanding in the ring at once.
@@ -63,6 +64,9 @@ struct Ring {
     /// An errno the service thread reports in place of its next submit.
     #[cfg(test)]
     submit_fault: Arc<std::sync::atomic::AtomicI32>,
+    /// Makes the service thread panic the next time it reaps.
+    #[cfg(test)]
+    panic_fault: Arc<AtomicBool>,
 }
 
 /// Interrupts the service thread's wait when a request is queued.
@@ -127,10 +131,18 @@ impl Wake {
 /// Owns the file until the completion arrives. A caller that stops waiting
 /// would otherwise close the descriptor under an in-flight sync, and the
 /// kernel could hand the number to an unrelated file.
+///
+/// Dropped unanswered (the service thread unwinding, the channel closing),
+/// its hook runs as a failure. It is declared before `reply` so it drops
+/// first, and the log is stopped before the waiter hears.
 struct Submission {
     file: Arc<File>,
     op: Op,
+    on_failure: Option<OnFailure>,
     reply: oneshot::Sender<io::Result<()>>,
+    /// An errno reported in place of the kernel's result.
+    #[cfg(test)]
+    fail_with: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -142,10 +154,66 @@ enum Op {
     PollReadable,
 }
 
-/// Operations the kernel may still be using, keyed by flush id. The reply is
-/// taken when a submit error fails the waiter early; the file stays until the
-/// completion is reaped.
-type Waiting = HashMap<u64, (Arc<File>, Option<oneshot::Sender<io::Result<()>>>)>;
+/// Operations the kernel may still be using, keyed by flush id.
+type Waiting = HashMap<u64, InFlight>;
+
+/// One operation in the ring. The reply and hook are taken when a submit
+/// error fails it early; the file stays until the completion is reaped.
+struct InFlight {
+    _file: Arc<File>,
+    reply: Option<oneshot::Sender<io::Result<()>>>,
+    on_failure: Option<OnFailure>,
+    #[cfg(test)]
+    fail_with: i32,
+}
+
+impl InFlight {
+    fn complete(&mut self, outcome: io::Result<()>) {
+        if let Some(reply) = self.reply.take() {
+            complete(reply, self.on_failure.take(), outcome);
+        }
+    }
+}
+
+/// An operation dropped before its completion was handled, as when the
+/// service thread panics, fails like one the kernel failed: it may have
+/// failed and used up the file's writeback error.
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.complete(Err(io::Error::other(
+            "the io_uring flusher dropped an fsync without answering it",
+        )));
+    }
+}
+
+/// Report an outcome, running the failure hook first so the log is stopped
+/// before any waiter hears about it, and whether or not one still listens.
+/// The hook is dropped here either way, before the reply.
+fn complete(
+    reply: oneshot::Sender<io::Result<()>>,
+    on_failure: Option<OnFailure>,
+    outcome: io::Result<()>,
+) {
+    if let Some(on_failure) = on_failure {
+        on_failure.answer(&outcome);
+    }
+    let _ = reply.send(outcome);
+}
+
+/// The next fsync of `target` waits on `gate` becoming readable instead,
+/// then fails with `errno`. Holds a flush in the ring as long as a test
+/// likes, and fails it where it is reaped.
+#[cfg(test)]
+pub(crate) fn hold_and_fail_next_fsync(target: Arc<File>, gate: Arc<File>, errno: i32) {
+    *HELD.lock().expect("held") = Some((target, gate, errno));
+}
+
+/// The file whose fsync to hold, the gate to hold it on, and the errno.
+#[cfg(test)]
+type Held = (Arc<File>, Arc<File>, i32);
+
+#[cfg(test)]
+static HELD: std::sync::Mutex<Option<Held>> = std::sync::Mutex::new(None);
 
 /// Whether flushes should go through `io_uring`.
 ///
@@ -195,48 +263,106 @@ pub(crate) fn available() -> bool {
     ring().is_some()
 }
 
+/// For tests that need the ring: whether it is here, skipping otherwise.
+#[cfg(test)]
+pub(crate) fn available_or_required() -> bool {
+    available() || {
+        skip_without_ring();
+        false
+    }
+}
+
+/// Note a test skipped for want of a ring, or panic when
+/// `FELIX_TEST_REQUIRE_IO_URING=1` says CI has one.
+#[cfg(test)]
+pub(crate) fn skip_without_ring() {
+    let required = std::env::var("FELIX_TEST_REQUIRE_IO_URING").is_ok_and(|v| v == "1");
+    assert!(
+        !required,
+        "FELIX_TEST_REQUIRE_IO_URING=1 but io_uring is unavailable"
+    );
+    eprintln!("io_uring is unavailable here; skipping");
+}
+
 /// `fdatasync` the file through the ring.
 ///
 /// `None` means the ring is unavailable and the caller should use its own
-/// fallback.
-pub(crate) async fn fsync(file: Arc<File>) -> Option<io::Result<()>> {
+/// fallback; nothing was attempted and `on_failure` does not run. Otherwise
+/// `on_failure` runs on any failure, even if this future was dropped, and is
+/// dropped no earlier than the ring's answer.
+pub(crate) async fn fsync(file: Arc<File>, on_failure: OnFailure) -> Option<io::Result<()>> {
     // Checked first so a missing ring falls back before the fault hooks run:
-    // the fallback runs them itself.
-    ring()?;
-    // A file in memory has no descriptor to give the ring.
-    super::os_file(&file)?;
+    // the fallback runs them itself. A file in memory has no descriptor to
+    // give the ring.
+    let Some(ring) = ring().filter(|_| super::os_file(&file).is_some()) else {
+        on_failure.withdraw();
+        return None;
+    };
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
         if let Some(delay) = crate::fault::fsync_delay() {
             tokio::time::sleep(delay).await;
         }
-        if let Some(err) = crate::fault::injected_failure() {
-            return Some(Err(err));
+        if let Some(err) = crate::fault::injected_failure(super::IoSite::Segment) {
+            let outcome = Err(err);
+            on_failure.answer(&outcome);
+            return Some(outcome);
         }
     }
     #[cfg(any(test, debug_assertions, feature = "fault-injection"))]
     if let Some(os) = super::os_file(&file) {
         super::power_loss::observe_file(os, super::SyncKind::Uring);
     }
-    submit(file, Op::Fsync).await
+    submit_to(ring, file, Op::Fsync, Some(on_failure)).await
 }
 
 /// Wait through the ring for `file` to become readable.
 #[cfg(test)]
 async fn poll_readable(file: Arc<File>) -> Option<io::Result<()>> {
-    submit_to(ring()?, file, Op::PollReadable).await
+    submit_to(ring()?, file, Op::PollReadable, None).await
 }
 
-async fn submit(file: Arc<File>, op: Op) -> Option<io::Result<()>> {
-    submit_to(ring()?, file, op).await
-}
-
-async fn submit_to(ring: &Ring, file: Arc<File>, op: Op) -> Option<io::Result<()>> {
+async fn submit_to(
+    ring: &Ring,
+    file: Arc<File>,
+    op: Op,
+    mut on_failure: Option<OnFailure>,
+) -> Option<io::Result<()>> {
     let (reply, wait) = oneshot::channel();
+    if let Some(on_failure) = on_failure.as_mut() {
+        on_failure.submitted();
+    }
+    #[allow(unused_mut)]
+    let mut submission = Submission {
+        file,
+        op,
+        reply,
+        on_failure,
+        #[cfg(test)]
+        fail_with: 0,
+    };
+    #[cfg(test)]
+    {
+        let mut held = HELD.lock().expect("held");
+        if matches!(op, Op::Fsync)
+            && let Some((target, gate, errno)) =
+                held.take_if(|(target, ..)| Arc::ptr_eq(target, &submission.file))
+        {
+            drop(target);
+            submission.file = gate;
+            submission.op = Op::PollReadable;
+            submission.fail_with = errno;
+        }
+    }
     // A send failure means the service thread is gone, which is the same
-    // situation as no ring at all.
-    if ring.tx.send(Submission { file, op, reply }).is_err() {
+    // situation as no ring at all. Whatever this log had in the ring went
+    // with the thread and poisoned it before freeing its gate, so a fallback
+    // reached here has no unanswered fsync of this log behind it.
+    if let Err(unsent) = ring.tx.send(submission) {
+        if let Some(on_failure) = unsent.0.on_failure {
+            on_failure.withdraw();
+        }
         return None;
     }
     ring.wake.signal();
@@ -281,6 +407,8 @@ impl Ring {
         let (tx, rx) = std::sync::mpsc::channel::<Submission>();
         #[cfg(test)]
         let submit_fault = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        #[cfg(test)]
+        let panic_fault = Arc::new(AtomicBool::new(false));
         let service = Service {
             uring,
             wake: Arc::clone(&wake),
@@ -289,6 +417,8 @@ impl Ring {
             backlog: VecDeque::new(),
             #[cfg(test)]
             submit_fault: Arc::clone(&submit_fault),
+            #[cfg(test)]
+            panic_fault: Arc::clone(&panic_fault),
         };
         std::thread::Builder::new()
             .name("felix-uring-fsync".into())
@@ -299,6 +429,8 @@ impl Ring {
             wake,
             #[cfg(test)]
             submit_fault,
+            #[cfg(test)]
+            panic_fault,
         })
     }
 }
@@ -313,6 +445,8 @@ struct Service {
     backlog: VecDeque<Submission>,
     #[cfg(test)]
     submit_fault: Arc<std::sync::atomic::AtomicI32>,
+    #[cfg(test)]
+    panic_fault: Arc<AtomicBool>,
 }
 
 impl Service {
@@ -375,15 +509,13 @@ impl Service {
         // Otherwise the ring cannot be trusted to report what happened, and
         // nothing outstanding can be called durable.
         let fail = || Err(io::Error::new(err.kind(), err.to_string()));
-        for (_file, reply) in self.waiting.values_mut() {
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(fail());
-            }
+        for in_flight in self.waiting.values_mut() {
+            in_flight.complete(fail());
         }
         // Never pushed, so these are safe to drop. Failing them now keeps a
         // ring whose slots are all held by failed entries from parking them.
         for submission in self.backlog.drain(..) {
-            let _ = submission.reply.send(fail());
+            complete(submission.reply, submission.on_failure, fail());
         }
     }
 
@@ -394,19 +526,29 @@ impl Service {
             .completion()
             .map(|cqe| (cqe.user_data(), cqe.result()))
             .collect();
+        #[cfg(test)]
+        assert!(
+            !self.panic_fault.swap(false, Ordering::SeqCst),
+            "injected io_uring service thread panic"
+        );
         for &(id, result) in &completions {
             if id == WAKE_ID {
                 self.wake.consume();
                 self.wake.arm(&mut self.uring);
                 continue;
             }
-            if let Some((_file, Some(reply))) = self.waiting.remove(&id) {
-                let outcome = if result < 0 {
+            if let Some(mut in_flight) = self.waiting.remove(&id) {
+                #[cfg(test)]
+                let result = if in_flight.fail_with != 0 {
+                    -in_flight.fail_with
+                } else {
+                    result
+                };
+                in_flight.complete(if result < 0 {
                     Err(io::Error::from_raw_os_error(-result))
                 } else {
                     Ok(())
-                };
-                let _ = reply.send(outcome);
+                });
             }
         }
         completions.len()
@@ -441,7 +583,16 @@ fn push(
     if !pushed {
         return Err(submission);
     }
-    waiting.insert(id, (submission.file, Some(submission.reply)));
+    waiting.insert(
+        id,
+        InFlight {
+            _file: submission.file,
+            reply: Some(submission.reply),
+            on_failure: submission.on_failure,
+            #[cfg(test)]
+            fail_with: submission.fail_with,
+        },
+    );
     Ok(())
 }
 

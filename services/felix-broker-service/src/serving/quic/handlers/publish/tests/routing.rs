@@ -39,6 +39,7 @@ async fn resolve_stream_cached_uses_cached_entry_until_cleared() {
         Authority {
             ingress: None,
             lease: None,
+            engine: None,
         },
         &mut cache,
         &mut key,
@@ -73,6 +74,7 @@ async fn resolve_stream_cached_uses_cached_entry_until_cleared() {
         Authority {
             ingress: None,
             lease: None,
+            engine: None,
         },
         &mut cache,
         &mut key,
@@ -93,6 +95,7 @@ async fn resolve_stream_cached_uses_cached_entry_until_cleared() {
         Authority {
             ingress: None,
             lease: None,
+            engine: None,
         },
         &mut cache,
         &mut key,
@@ -187,6 +190,13 @@ pub(super) fn ingress_with_routing(
                 previous_generation: None,
                 readmitted: Default::default(),
                 targets_withheld: false,
+                raft_formed: None,
+                raft_voters: None,
+                raft_bases: None,
+                raft_seed: None,
+                raft_floor: None,
+                move_reason: None,
+                placed: None,
                 target: None,
             };
             (key, assignment)
@@ -197,7 +207,13 @@ pub(super) fn ingress_with_routing(
         crate::shards::routing::routing_table_from(&assignments, &nodes),
         &nodes,
     );
-    crate::shards::routing::IngressRouter::new(router, Arc::default())
+    // Every shard is led and served here.
+    let ingress = crate::shards::routing::IngressRouter::new(router, Arc::default());
+    for key in assignments.keys() {
+        ingress.fence().open(key, 1);
+    }
+    ingress.publish_servable(assignments.keys().map(|key| (key.clone(), 1)).collect());
+    ingress
 }
 
 /// A publish lands on the shard the stream's own mapping picks, which is the

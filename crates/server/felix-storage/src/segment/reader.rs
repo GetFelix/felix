@@ -9,8 +9,8 @@ use crate::io::read_at;
 use crate::log::{LogRecord, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
-    RecordHeader, RecordKind, SEGMENT_HEADER_LEN, SegmentHeader, decode_record_after,
-    record_header_len,
+    RECORD_HEADER_LEN, RecordHeader, RecordKind, SEGMENT_HEADER_LEN, SegmentHeader,
+    decode_record_after,
 };
 use crate::segment::index::SparseIndex;
 use crate::{Corruption, Result, StorageError};
@@ -36,9 +36,9 @@ pub struct SegmentReader {
     id: SegmentId,
     base_offset: Offset,
     file: File,
-    /// The header's version, read on the first read: it says how long each
-    /// record header is and which kinds the segment may hold.
-    version: OnceLock<u16>,
+    /// Set once the segment header has been read and verified, on the first
+    /// read, so a file of another format is refused before a record is.
+    header_checked: OnceLock<()>,
 }
 
 impl SegmentReader {
@@ -47,7 +47,7 @@ impl SegmentReader {
             id,
             base_offset,
             file: File::open(path)?,
-            version: OnceLock::new(),
+            header_checked: OnceLock::new(),
         })
     }
 
@@ -103,17 +103,13 @@ impl SegmentReader {
             return Ok(());
         }
 
-        let version = self.version(shard_label)?;
-        let header_len = record_header_len(version) as usize;
-        let mut cursor = SegmentCursor::new(&self.file);
+        self.check_header(shard_label)?;
+        let header_len = RECORD_HEADER_LEN as usize;
+        let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
 
         while position < valid_bytes && !budget.is_spent() {
             let header_slice = cursor.slice_at(position, header_len)?;
-            // Decoded at the segment's version, so a trim before v7 or headers
-            // before v8, which no build wrote, are refused here. Recovery
-            // scans only the active segment, so a sealed one can reach here
-            // unchecked.
-            let record_header = RecordHeader::decode_in(header_slice, version).map_err(|err| {
+            let record_header = RecordHeader::decode(header_slice).map_err(|err| {
                 StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(position))
             })?;
             let total_len = record_header.encoded_len();
@@ -180,12 +176,12 @@ impl SegmentReader {
         shard_label: &str,
     ) -> Result<u64> {
         let mut position = index.seek_position(offset);
-        let version = self.version(shard_label)?;
-        let header_len = record_header_len(version) as usize;
-        let mut cursor = SegmentCursor::new(&self.file);
+        self.check_header(shard_label)?;
+        let header_len = RECORD_HEADER_LEN as usize;
+        let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
         while position < valid_bytes {
             let header_slice = cursor.slice_at(position, header_len)?;
-            let record_header = RecordHeader::decode_in(header_slice, version).map_err(|err| {
+            let record_header = RecordHeader::decode(header_slice).map_err(|err| {
                 StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(position))
             })?;
             if record_header.offset >= offset {
@@ -198,9 +194,8 @@ impl SegmentReader {
 
     /// The generation stamped on the record at exactly `offset`, read from
     /// its header alone and checked against the header checksum. Walks from
-    /// `position`, a record boundary at or before it. The outer `None` means
-    /// no record at `offset` lies below `valid_bytes`; the inner one, a
-    /// segment older than v9, whose records keep no generation.
+    /// `position`, a record boundary at or before it. `None` means no record
+    /// at `offset` lies below `valid_bytes`.
     #[cfg(feature = "raft")]
     pub(crate) fn generation_at(
         &self,
@@ -208,13 +203,13 @@ impl SegmentReader {
         offset: Offset,
         valid_bytes: u64,
         shard_label: &str,
-    ) -> Result<Option<Option<u64>>> {
-        let version = self.version(shard_label)?;
-        let header_len = record_header_len(version) as usize;
-        let mut cursor = SegmentCursor::new(&self.file);
+    ) -> Result<Option<u64>> {
+        self.check_header(shard_label)?;
+        let header_len = RECORD_HEADER_LEN as usize;
+        let mut cursor = SegmentCursor::new(&self.file).reading_ahead_to(valid_bytes);
         while position < valid_bytes {
             let header_slice = cursor.slice_at(position, header_len)?;
-            let record_header = RecordHeader::decode_in(header_slice, version).map_err(|err| {
+            let record_header = RecordHeader::decode(header_slice).map_err(|err| {
                 StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(position))
             })?;
             if record_header.offset == offset {
@@ -228,25 +223,24 @@ impl SegmentReader {
         Ok(None)
     }
 
-    /// The segment header's version, read once per reader.
-    fn version(&self, shard_label: &str) -> Result<u16> {
-        if let Some(version) = self.version.get() {
-            return Ok(*version);
+    /// Verify the segment header, once per reader.
+    fn check_header(&self, shard_label: &str) -> Result<()> {
+        if self.header_checked.get().is_some() {
+            return Ok(());
         }
-        self.read_version(shard_label)
+        self.read_header(shard_label)
     }
 
     #[cold]
     #[inline(never)]
-    fn read_version(&self, shard_label: &str) -> Result<u16> {
+    fn read_header(&self, shard_label: &str) -> Result<()> {
         let mut buf = [0u8; SEGMENT_HEADER_LEN as usize];
         let read = read_at(&self.file, &mut buf, 0)?;
-        let version = SegmentHeader::decode(&buf[..read])
-            .map_err(|err: Corruption| {
-                StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(0))
-            })?
-            .version;
-        Ok(*self.version.get_or_init(|| version))
+        SegmentHeader::decode(&buf[..read]).map_err(|err: Corruption| {
+            StorageError::Corruption(err.in_segment(shard_label, self.id).at_position(0))
+        })?;
+        let _ = self.header_checked.set(());
+        Ok(())
     }
 }
 

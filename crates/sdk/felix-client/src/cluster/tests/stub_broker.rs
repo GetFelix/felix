@@ -277,6 +277,12 @@ impl StubBroker {
         self.seen.width_latency.store(millis, Ordering::SeqCst);
     }
 
+    /// Reset the next `count` event streams with nothing written, which is
+    /// what a client sees of a stream reset before it read the hello.
+    pub(super) fn lose_hellos(&self, count: usize) {
+        self.seen.lost_hellos.store(count, Ordering::SeqCst);
+    }
+
     /// The producer id and sequence of each idempotent batch it took.
     pub(super) fn producer_sequences(&self) -> Vec<(u64, u64)> {
         self.seen.producers.lock().unwrap().clone()
@@ -361,6 +367,8 @@ struct Seen {
     /// What each `Auth` offered.
     offers: Arc<Mutex<Vec<Offered>>>,
     named: Arc<Mutex<Vec<Named>>>,
+    /// How many more event streams to reset before their hello is written.
+    lost_hellos: Arc<AtomicUsize>,
 }
 
 impl Default for Seen {
@@ -393,6 +401,7 @@ impl Default for Seen {
             blocks: Arc::default(),
             offers: Arc::default(),
             named: Arc::default(),
+            lost_hellos: Arc::default(),
         }
     }
 }
@@ -438,10 +447,18 @@ async fn serve_stream(
                 .lock()
                 .unwrap()
                 .push(batch.batch.record_headers.clone().unwrap_or_default());
-            seen.batches
-                .lock()
-                .unwrap()
-                .push((batch.batch.key.clone(), batch.batch.payloads.clone()));
+            if batch.batch.shard.is_some() {
+                seen.named.lock().unwrap().push((
+                    "publish_batch",
+                    batch.batch.shard,
+                    batch.batch.payloads.iter().map(|p| p.to_vec()).collect(),
+                ));
+            } else {
+                seen.batches
+                    .lock()
+                    .unwrap()
+                    .push((batch.batch.key.clone(), batch.batch.payloads.clone()));
+            }
             if let Some(producer) = batch.producer {
                 seen.batch_streams
                     .lock()
@@ -491,6 +508,10 @@ async fn serve_stream(
                         felix_wire::EXT_RECORD_HEADERS
                     } else {
                         0
+                    } | if seen.explicit_shard.load(Ordering::SeqCst) {
+                        felix_wire::EXT_PUBLISH_SHARD
+                    } else {
+                        0
                     },
                     client_flags.unwrap_or(0),
                 );
@@ -517,10 +538,13 @@ async fn serve_stream(
                 } else {
                     0
                 };
+                let features_hi = features_hi | felix_wire::BROKER_BASELINE_FEATURES_HI;
+                let extended = extended | felix_wire::FEATURE_EXTENDED;
                 let answer = Message::AuthOk {
-                    server_flags,
+                    server_flags: server_flags | felix_wire::BROKER_BASELINE_FLAGS,
                     server_features: Some(
-                        felix_wire::FEATURE_ERROR_CODES
+                        felix_wire::BROKER_BASELINE_FEATURES
+                            | felix_wire::FEATURE_ERROR_CODES
                             | felix_wire::FEATURE_IDEMPOTENT_PRODUCER
                             | felix_wire::FEATURE_STREAM_SHARDS
                             | felix_wire::FEATURE_SHARD_OWNERS
@@ -544,29 +568,6 @@ async fn serve_stream(
                     producer_id: seen.next_producer.fetch_add(1, Ordering::SeqCst),
                 };
                 write_message(&mut *send.lock().await, answer).await?;
-            }
-            // The script's error is the answer; anything else is success.
-            Message::PublishBatch {
-                payloads,
-                shard,
-                request_id,
-                ..
-            } => {
-                seen.publishes.fetch_add(1, Ordering::SeqCst);
-                seen.named
-                    .lock()
-                    .unwrap()
-                    .push(("publish_batch", shard, payloads));
-                if let Some(request_id) = request_id {
-                    let answer = match script(request_id) {
-                        error @ Message::PublishError { .. } => error,
-                        _ => Message::PublishOk {
-                            request_id,
-                            offset: None,
-                        },
-                    };
-                    write_message(&mut *send.lock().await, answer).await?;
-                }
             }
             // The script's `not_leader` or error is the answer; anything else
             // commits at offset 7.
@@ -783,6 +784,18 @@ async fn serve_stream(
                     _ => None,
                 };
                 write_message(&mut *send.lock().await, answer).await?;
+                let lose = opened.is_some()
+                    && seen
+                        .lost_hellos
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok();
+                if lose {
+                    let mut events = connection.open_uni().await?;
+                    events.reset(quinn::VarInt::from_u32(1))?;
+                    continue;
+                }
                 if let Some(subscription_id) = opened {
                     let mut events = connection.open_uni().await?;
                     write_message(&mut events, Message::EventStreamHello { subscription_id })

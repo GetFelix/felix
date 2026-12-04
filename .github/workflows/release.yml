@@ -64,14 +64,13 @@ env:
   SOURCE_REF: ${{ inputs.ref || inputs.tag || github.ref_name }}
 
 jobs:
-  linux-x86_64:
-    name: Linux x86_64 binaries
-    runs-on: ubuntu-latest
+  # Built on a native Arm runner, like felixctl and the wheels. Only the archive
+  # is made here: server-release collects it so one signed SHA256SUMS covers both.
+  # It builds beside linux-x86_64, so a slow Arm runner never holds that build.
+  linux-aarch64:
+    name: Linux aarch64 binaries
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
-    permissions:
-      contents: write
-      # Keyless signing of SHA256SUMS below.
-      id-token: write
     env:
       CARGO_TERM_COLOR: always
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -94,7 +93,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -105,11 +104,14 @@ jobs:
             -p felix-broker-service --bin felix-broker \
             -p felix-controlplane-service --bin felix-controlplane
 
+      - name: The broker carries no fault injection
+        run: scripts/check_no_fault_injection.sh target/release/felix-broker
+
       - name: Package release archive
         run: |
           set -euxo pipefail
 
-          archive_root="felix-${RELEASE_TAG}-linux-x86_64"
+          archive_root="felix-${RELEASE_TAG}-linux-aarch64"
           mkdir -p "dist/${archive_root}"
 
           cp target/release/felix-broker "dist/${archive_root}/"
@@ -119,35 +121,54 @@ jobs:
           tar -C dist -czf "dist/${archive_root}.tar.gz" "${archive_root}"
           rm -rf "dist/${archive_root}"
 
-          (
-            cd dist
-            sha256sum "${archive_root}.tar.gz" > SHA256SUMS
-          )
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: felix-${{ env.RELEASE_TAG }}-linux-aarch64
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+  linux-x86_64:
+    name: Linux x86_64 binaries
+    # Pinned: the linker and C compiler are part of the output, and the
+    # rebuild must run on the same image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
-      # Keyless: the certificate names this workflow run and is recorded in
-      # the public Rekor log, so there is no key to guard or rotate. A dry
-      # run signs too, so the path is exercised before a tag.
-      - name: Sign the checksums
-        working-directory: dist
-        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
-
-      # Nightly runs this workflow from nightly.yml, so the certificate names
-      # that caller and not this file; only a direct run is checked here.
-      - name: Verify the signature
-        if: ${{ !inputs.nightly }}
-        working-directory: dist
+    steps:
+      - name: A ref other than the tag is only for a dry run
+        if: ${{ inputs.ref != '' && !inputs.dry_run && !inputs.nightly }}
         env:
-          IDENTITY: https://github.com/${{ github.workflow_ref }}
+          REF: ${{ inputs.ref }}
         run: |
-          cosign verify-blob \
-            --bundle SHA256SUMS.sigstore.json \
-            --certificate-identity "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            SHA256SUMS
-          sha256sum --check SHA256SUMS
+          echo "::error::ref=${REF} without dry_run would publish ${RELEASE_TAG} from a commit that is not the tag."
+          exit 1
+
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      # No rust-cache here or in the rebuild: a cache restored from another
+      # path or run is exactly what the byte comparison below must not trust.
+      - name: Record the runner image
+        run: |
+          out="${GITHUB_WORKSPACE}/dist"
+          mkdir -p "$out"
+          { echo "ImageVersion=${ImageVersion:-unknown}"; echo "ImageOS=${ImageOS:-unknown}"
+            cat /etc/os-release; } | tee "$out/felix-${RELEASE_TAG}-linux-x86_64.build.build-env.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the release archive
+        run: scripts/build_server_archive.sh "${RELEASE_TAG}" dist
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
@@ -155,8 +176,7 @@ jobs:
           name: felix-${{ env.RELEASE_TAG }}-linux-x86_64
           path: |
             dist/*.tar.gz
-            dist/SHA256SUMS
-            dist/SHA256SUMS.sigstore.json
+            dist/*.build-env.txt
           if-no-files-found: error
 
       # A tag and a version that disagree ship artifacts labelled with neither,
@@ -190,6 +210,166 @@ jobs:
           python3 scripts/changelog_section.py "${RELEASE_TAG}" > release-notes.md
           echo "--- release notes ---"
           cat release-notes.md
+
+  # The same commit built again, in a different directory on a different runner,
+  # then compared byte for byte. A mismatch means the archive depends on
+  # something other than the source, and nothing is published.
+  linux-x86_64-rebuild:
+    name: Linux x86_64 rebuild
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: A ref other than the tag is only for a dry run
+        if: ${{ inputs.ref != '' && !inputs.dry_run && !inputs.nightly }}
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          echo "::error::ref=${REF} without dry_run would publish ${RELEASE_TAG} from a commit that is not the tag."
+          exit 1
+
+      # A different path from the first build, so a path leaking into the
+      # binaries shows up as a mismatch.
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
+          path: rebuild/src
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Record the runner image
+        run: |
+          out="${GITHUB_WORKSPACE}/rebuild/dist"
+          mkdir -p "$out"
+          { echo "ImageVersion=${ImageVersion:-unknown}"; echo "ImageOS=${ImageOS:-unknown}"
+            cat /etc/os-release; } | tee "$out/felix-${RELEASE_TAG}-linux-x86_64.rebuild.build-env.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the release archive
+        working-directory: rebuild/src
+        run: scripts/build_server_archive.sh "${RELEASE_TAG}" ../dist
+
+      - name: Upload the rebuilt archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: rebuild-felix-${{ env.RELEASE_TAG }}-linux-x86_64
+          path: |
+            rebuild/dist/*.tar.gz
+            rebuild/dist/*.build-env.txt
+          if-no-files-found: error
+
+  reproducible-check:
+    name: Archive is reproducible
+    needs: [linux-x86_64, linux-x86_64-rebuild]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Download both builds
+        uses: actions/download-artifact@v8
+        with:
+          path: builds
+
+      - name: Compare sha256
+        run: |
+          set -euo pipefail
+          name="felix-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          a=$(sha256sum "builds/felix-${RELEASE_TAG}-linux-x86_64/${name}" | cut -d' ' -f1)
+          b=$(sha256sum "builds/rebuild-felix-${RELEASE_TAG}-linux-x86_64/${name}" | cut -d' ' -f1)
+          echo "build:   $a"
+          echo "rebuild: $b"
+          # A floating runner image rolling out between the two jobs shows here.
+          grep -H . builds/*/*.build-env.txt | grep -E "ImageVersion|PRETTY_NAME" || true
+          if [ "$a" != "$b" ]; then
+            echo "::error::two builds of ${RELEASE_TAG} differ; the archive is not reproducible"
+            exit 1
+          fi
+
+  # The release itself: one SHA256SUMS over both server archives, signed once,
+  # then published. Downstream jobs wait on this, not on the builds, so the two
+  # archives build in parallel.
+  server-release:
+    name: Server release
+    needs: [linux-x86_64, linux-aarch64, reproducible-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      # Keyless signing of SHA256SUMS below.
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
+
+      - name: Download the server archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          pattern: felix-${{ env.RELEASE_TAG }}-linux-*
+
+      # One SHA256SUMS for every server archive, signed once below.
+      - name: Checksum the archives
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -l
+          test "$(ls felix-*-linux-*.tar.gz | wc -l)" -eq 2
+          sha256sum felix-*-linux-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless: the certificate names this workflow run and is recorded in
+      # the public Rekor log, so there is no key to guard or rotate. A dry
+      # run signs too, so the path is exercised before a tag.
+      - name: Sign the checksums
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+
+      # Nightly runs this workflow from nightly.yml, so the certificate names
+      # that caller and not this file; only a direct run is checked here.
+      - name: Verify the signature
+        if: ${{ !inputs.nightly }}
+        working-directory: dist
+        env:
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          cosign verify-blob \
+            --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: felix-${{ env.RELEASE_TAG }}-checksums
+          path: |
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+          if-no-files-found: error
+
+      - name: Extract release notes from CHANGELOG.md
+        if: ${{ !inputs.nightly }}
+        run: python3 scripts/changelog_section.py "${RELEASE_TAG}" > release-notes.md
 
       - name: Publish GitHub prerelease
         if: ${{ !inputs.dry_run && !inputs.nightly }}
@@ -239,7 +419,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
       - name: Rust cache
@@ -259,11 +439,11 @@ jobs:
             target/${{ matrix.target }}/release/felixctl.exe
           if-no-files-found: error
 
-  # Needs linux-x86_64 so the release already exists with its notes and
+  # Needs server-release so the release already exists with its notes and
   # prerelease flag; this only adds files to it.
   felixctl-release-assets:
     name: Package felixctl and attach it to the release
-    needs: [felixctl-binaries, linux-x86_64]
+    needs: [felixctl-binaries, server-release]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -575,7 +755,7 @@ jobs:
           driver-opts: image=ghcr.io/getfelix/buildkit:v0.33.1
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -669,7 +849,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -801,7 +981,7 @@ jobs:
   # is actually available first — it is unrelated to the crate name.
   python-release-assets:
     name: Attach wheels to the release
-    needs: [python-wheels, python-sdist, linux-x86_64]
+    needs: [python-wheels, python-sdist, server-release]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -849,7 +1029,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -921,12 +1101,12 @@ jobs:
           ref: ${{ env.SOURCE_REF }}
 
       # Pinned, like every other Rust job here. `@stable` installs the target
-      # on *stable*, and then rust-toolchain.toml switches cargo to 1.99.1,
+      # on *stable*, and then rust-toolchain.toml switches cargo to 1.100.0,
       # which does not have it -- invisible on four legs whose target is the
       # runner's own, and fatal on the one that cross-compiles.
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
       - uses: actions/setup-node@v7
@@ -947,7 +1127,7 @@ jobs:
           python3 -m pip install --require-hashes --only-binary :all: -r scripts/ci/requirements/zigbuild.txt
           python3 -c 'import ziglang, os; print(os.path.dirname(ziglang.__file__))' >> "$GITHUB_PATH"
 
-      # rustc 1.99.1 passes -Wl,--fix-cortex-a53-843419 on aarch64 Linux (1.97.1
+      # rustc 1.100.0 passes -Wl,--fix-cortex-a53-843419 on aarch64 Linux (1.97.1
       # did not) and zig rejects it as an unsupported linker arg. napi 2 has no hook to drop it, so
       # a `zig` ahead of the real one on PATH strips it.
       - name: Strip the unsupported linker arg from zig
@@ -974,7 +1154,7 @@ jobs:
           # Names the toolchain so rustup does not also install the rustfmt and
           # clippy that rust-toolchain.toml lists, which a build does not need
           # and which failed with "detected conflict: 'bin/cargo-fmt'".
-          RUSTUP_TOOLCHAIN: "1.99.1"
+          RUSTUP_TOOLCHAIN: "1.100.0"
           # No RUSTFLAGS here. zig's notice about ignoring -O1 is only a warning.
         run: napi build --platform --release --target ${{ matrix.target }} $ZIG
 
@@ -1000,7 +1180,7 @@ jobs:
 
   typescript-release-assets:
     name: Attach the Node addons to the release
-    needs: [typescript-addon, linux-x86_64]
+    needs: [typescript-addon, server-release]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1062,7 +1242,7 @@ jobs:
   # `npm_stage` remains for staging a version of a package that already exists.
   typescript-publish:
     name: Publish to npm
-    needs: [typescript-release-assets, linux-x86_64]
+    needs: [typescript-release-assets, server-release]
     if: vars.PUBLISH_NPM == 'true' && !inputs.dry_run && !inputs.nightly
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1198,9 +1378,9 @@ jobs:
 
   python-publish:
     name: Publish to PyPI
-    needs: [python-release-assets, linux-x86_64]
+    needs: [python-release-assets, server-release]
     # Off until Felix is meant to be publicly installable. See the note above.
-    # linux-x86_64 holds the release gates (ref only on a dry run, tag matches the tree,
+    # linux-x86_64, which server-release waits on, holds the release gates (ref only on a dry run, tag matches the tree,
     # changelog assembled), so nothing is published without them.
     if: vars.PUBLISH_PYPI == 'true' && !inputs.dry_run && !inputs.nightly
     runs-on: ubuntu-latest
@@ -1265,7 +1445,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1287,11 +1467,11 @@ jobs:
 
   # The prebuilt C libraries for the GitHub release live in their own workflow
   # so an old release can be backfilled without rerunning any publish job.
-  # Called after linux-x86_64 so the release exists; a dry run and a nightly
+  # Called after server-release so the release exists; a dry run and a nightly
   # build and smoke the archives and attach nothing.
   libfelix-archives:
     name: libfelix archives
-    needs: linux-x86_64
+    needs: server-release
     permissions:
       contents: write
     uses: ./.github/workflows/release-capi-archives.yml
@@ -1389,7 +1569,7 @@ jobs:
 
   dotnet-publish:
     name: Publish to NuGet
-    needs: [dotnet-package, linux-x86_64]
+    needs: [dotnet-package, server-release]
     # Off until the nuget.org policy and PUBLISH_NUGET are in place. See the note above.
     if: vars.PUBLISH_NUGET == 'true' && !inputs.dry_run && !inputs.nightly
     runs-on: ubuntu-latest
@@ -1443,7 +1623,7 @@ jobs:
   # The checklist is in docs-site's development/building page.
   crates-publish:
     name: ${{ inputs.dry_run && 'Package crates (dry run, nothing published)' || 'Publish to crates.io' }}
-    needs: [linux-x86_64, python-conformance, typescript-conformance]
+    needs: [server-release, python-conformance, typescript-conformance]
     if: ${{ !inputs.nightly && (vars.PUBLISH_CRATES == 'true' || inputs.dry_run) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1466,7 +1646,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1560,9 +1740,9 @@ jobs:
   site-versions:
     name: Ask getfelix.dev to show this release
     needs:
-      [linux-x86_64, felixctl-release-assets, homebrew-tap, images-merge,
+      [server-release, felixctl-release-assets, homebrew-tap, images-merge,
        python-publish, typescript-publish, dotnet-publish, crates-publish]
-    if: ${{ always() && !inputs.nightly && !inputs.dry_run && needs.linux-x86_64.result == 'success' }}
+    if: ${{ always() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -1584,9 +1764,9 @@ jobs:
   companion-dispatch:
     name: Tell companion repos about this release
     needs:
-      [linux-x86_64, felixctl-release-assets, homebrew-tap, images-merge,
+      [server-release, felixctl-release-assets, homebrew-tap, images-merge,
        python-publish, typescript-publish, dotnet-publish, crates-publish]
-    if: ${{ always() && !inputs.nightly && !inputs.dry_run && needs.linux-x86_64.result == 'success' }}
+    if: ${{ always() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Read companions.txt with the job's own token; the dispatches use the App's.
@@ -1641,7 +1821,7 @@ jobs:
       - name: Create a token scoped to the companions
         id: token
         if: ${{ steps.list.outputs.repos != '' }}
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.FELIX_RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.FELIX_RELEASE_BOT_PRIVATE_KEY }}
@@ -1682,11 +1862,11 @@ jobs:
   docs-redeploy:
     name: Redeploy the docs for this release
     needs:
-      [linux-x86_64, felixctl-release-assets, homebrew-tap, images-merge,
+      [server-release, felixctl-release-assets, homebrew-tap, images-merge,
        python-publish, typescript-publish, dotnet-publish, crates-publish]
     # Only once every publish job succeeded (or was skipped), so the stable docs
     # never point at packages that failed to publish.
-    if: ${{ !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.linux-x86_64.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
+    if: ${{ !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

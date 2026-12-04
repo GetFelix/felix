@@ -1,0 +1,815 @@
+use std::path::{Path, PathBuf};
+
+use tempfile::{TempDir, tempdir};
+
+use super::*;
+use crate::raft_log::entry_frame::{entry_from_frame, frame_from_entry};
+use crate::raft_log::tests::{Codec, TestEntry, Types, blank, membership, normal};
+use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
+
+fn segment_header(first_index: u64, base_offset: u64) -> [u8; FRAME_SEGMENT_HEADER_LEN as usize] {
+    FrameSegmentHeader {
+        base_offset,
+        first_index,
+        created_at_micros: 0,
+    }
+    .encode()
+}
+
+const LABEL: &str = "t/ns/raft/0";
+
+/// Small segments, so a log of a dozen entries spans several.
+fn config() -> FrameLogConfig {
+    FrameLogConfig {
+        segment_bytes: FRAME_SEGMENT_HEADER_LEN + 150,
+        index_spacing_bytes: 48,
+        preallocate: false,
+        repair_checksum_tail: false,
+    }
+}
+
+const START: LogStart = LogStart {
+    index: 1,
+    offset: 1,
+};
+
+fn open(dir: &Path, purged: Option<u64>) -> Result<FrameLog> {
+    FrameLog::open(dir, LABEL, config(), START, purged, &[])
+}
+
+fn open_at(dir: &Path, purged: Option<u64>, start: LogStart) -> Result<FrameLog> {
+    FrameLog::open(dir, LABEL, config(), start, purged, &[])
+}
+
+/// A segment at `first` as a crash during its creation leaves it.
+fn unfinished_segment(dir: &Path, first: u64, bytes: &[u8]) {
+    std::fs::write(segment_path(dir, first), bytes).expect("write");
+}
+
+/// Append `entries`, each at the base offset the log derives, as a leader
+/// and a follower both do.
+fn append(log: &mut FrameLog, entries: &[TestEntry]) -> Result<()> {
+    let mut frames = Vec::new();
+    let mut offset = log.next_offset();
+    for entry in entries {
+        let frame = frame_from_entry::<Types, Codec>(&Codec, entry, offset, 7).expect("frame");
+        offset = offset_after(frame.base_offset, frame.count()).expect("offset");
+        frames.push(frame);
+    }
+    log.append(&frames)
+}
+
+fn entries(log: &FrameLog, from: u64, until: u64) -> Vec<TestEntry> {
+    log.read_range(from, until)
+        .expect("read")
+        .into_iter()
+        .map(|frame| entry_from_frame::<Types, Codec>(&Codec, frame, from).expect("entry"))
+        .collect()
+}
+
+/// `(index, base_offset)` of every entry the log holds from `from`.
+fn bases(log: &FrameLog, from: u64) -> Vec<(u64, u64)> {
+    log.read_range(from, u64::MAX)
+        .expect("read")
+        .iter()
+        .map(|frame| (frame.index, frame.base_offset))
+        .collect()
+}
+
+/// Blanks, membership, trims and commands across terms: every kind of
+/// entry a Raft log writes while a publish is an entry per record.
+fn history(from: u64, to: u64) -> Vec<TestEntry> {
+    (from..=to)
+        .map(|index| match index % 5 {
+            0 => blank(index / 5 + 1, index),
+            1 => membership(index / 5 + 1, index),
+            2 => normal(index / 5 + 1, index, &format!("trim:{}", index / 2)),
+            _ => normal(index / 5 + 1, index, &format!("record {index}")),
+        })
+        .collect()
+}
+
+fn segment_files(dir: &Path) -> Vec<u64> {
+    segment_firsts(dir).expect("list")
+}
+
+/// Drop the last `bytes` of a segment file, as a write a crash did not
+/// finish.
+fn cut_file(path: &Path, bytes: u64) {
+    let len = std::fs::metadata(path).expect("meta").len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open");
+    file.set_len(len - bytes).expect("cut");
+}
+
+fn new_dir() -> TempDir {
+    tempdir().expect("dir")
+}
+
+fn filled(dir: &Path, to: u64) -> FrameLog {
+    let mut log = open(dir, None).expect("open");
+    append(&mut log, &history(1, to)).expect("append");
+    log
+}
+
+/// Append `entries` as a frame store does, so a roll leaves its seal
+/// pending, one at a time until one does. Returns the new segment's first
+/// index.
+fn roll_pending(log: &mut FrameLog, entries: &[TestEntry]) -> u64 {
+    for entry in entries {
+        let frame =
+            frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), 7).expect("frame");
+        assert_eq!(
+            log.append_until_sealed(std::slice::from_ref(&frame))
+                .expect("append"),
+            Wrote::All
+        );
+        if log.sealing().is_some() {
+            return log.next_index() - 1;
+        }
+    }
+    panic!("no roll in {} entries", entries.len());
+}
+
+fn provisional_files(dir: &std::path::Path) -> Vec<String> {
+    crate::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("pending-"))
+        .collect()
+}
+
+#[test]
+fn entries_round_trip_and_reopen_the_same() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    let written = history(1, 20);
+    assert!(segment_files(dir.path()).len() > 2, "the log rolled");
+    assert_eq!(entries(&log, 1, 21), written);
+    assert_eq!(entries(&log, 7, 9), written[6..8].to_vec());
+    log.sync().expect("sync");
+    drop(log);
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(entries(&log, 1, 21), written);
+    assert_eq!((log.next_index(), log.next_offset()), (21, 21));
+    let last = LastEntry {
+        index: 20,
+        generation: 6,
+    };
+    assert_eq!(log.last(), Some(last));
+}
+
+#[test]
+fn every_entry_takes_one_offset_so_offsets_equal_indexes() {
+    let dir = new_dir();
+    let log = filled(dir.path(), 20);
+    let expected: Vec<(u64, u64)> = (1..=20).map(|i| (i, i)).collect();
+    assert_eq!(bases(&log, 1), expected);
+    // A read by offset passes over entries that hold no record: blanks,
+    // membership and trims.
+    let read = log.read_from_offset(5, u64::MAX).expect("read");
+    let indexes: Vec<u64> = read.iter().map(|frame| frame.index).collect();
+    assert_eq!(indexes, vec![8, 9, 13, 14, 18, 19]);
+    assert!(read.iter().all(|frame| frame.base_offset == frame.index));
+}
+
+#[test]
+fn a_frame_stamped_off_the_derived_base_is_refused() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 3);
+    for stamped in [3, 5] {
+        let frame = frame_from_entry::<Types, Codec>(&Codec, &normal(1, 4, "x"), stamped, 7)
+            .expect("frame");
+        let err = log.append(&[frame]).expect_err("refused");
+        assert!(err.to_string().contains("derives 4"), "{err}");
+    }
+    assert_eq!(log.next_index(), 4);
+}
+
+#[test]
+fn a_follower_and_its_leader_agree_on_offsets() {
+    let leader_dir = new_dir();
+    let follower_dir = new_dir();
+    let mut leader = filled(leader_dir.path(), 9);
+    let mut follower = filled(follower_dir.path(), 9);
+    // The follower took entries from a leader whose term lost; the winner
+    // gives their indexes and offsets out again.
+    let lost = [normal(2, 10, "lost"), normal(2, 11, "lost")];
+    append(&mut follower, &lost).expect("lost");
+    let won = [blank(3, 10), membership(3, 11), normal(3, 12, "won")];
+    append(&mut leader, &won).expect("leader");
+
+    follower.truncate_after(Some(9)).expect("truncate");
+    append(&mut follower, &won).expect("follower");
+    follower.sync().expect("sync");
+    drop(follower);
+    let follower = open(follower_dir.path(), None).expect("reopen");
+    assert_eq!(bases(&leader, 1), bases(&follower, 1));
+    assert_eq!(entries(&leader, 1, 13), entries(&follower, 1, 13));
+}
+
+#[test]
+fn truncation_at_and_inside_segments_survives_a_reopen() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    let firsts = segment_files(dir.path());
+    // At a segment's first entry, just before it, inside a segment, and
+    // everything.
+    for kept in [
+        Some(firsts[2]),
+        Some(firsts[2] - 1),
+        Some(firsts[1] + 1),
+        None,
+    ] {
+        log.truncate_after(kept).expect("truncate");
+        let next = kept.map_or(1, |kept| kept + 1);
+        assert_eq!((log.next_index(), log.next_offset()), (next, next));
+        let left = firsts.iter().filter(|&&first| first < next.max(2)).count();
+        assert_eq!(segment_files(dir.path()).len(), left, "after {kept:?}");
+        assert_eq!(log.synced(), kept);
+        drop(log);
+        log = open(dir.path(), None).expect("reopen");
+        assert_eq!(log.next_index(), next);
+        assert_eq!(entries(&log, 1, 21), history(1, next - 1));
+        // The cut leaves room for the entries that replace it.
+        append(&mut log, &history(next, 20)).expect("append again");
+    }
+}
+
+#[test]
+fn truncation_below_the_first_index_is_refused() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.purge_through(5).expect("purge");
+    log.truncate_after(Some(4))
+        .expect_err("below the purged id");
+    // Naming the purged id cuts every entry.
+    log.truncate_after(Some(5)).expect("at the purged id");
+    assert_eq!(log.next_index(), 6);
+    assert_eq!(log.last(), None);
+}
+
+#[test]
+fn a_purge_removes_whole_segments_and_hides_the_rest() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    let firsts = segment_files(dir.path());
+    // Inside the second segment: the first goes, the second stays and its
+    // entries at or below the purge are not read.
+    let purge = firsts[1] + 1;
+    log.purge_through(purge).expect("purge");
+    assert_eq!(segment_files(dir.path()), firsts[1..]);
+    assert_eq!(log.first_index(), purge + 1);
+    assert!(matches!(
+        log.read_range(purge, purge + 1),
+        Err(StorageError::Trimmed { .. })
+    ));
+    let read = log.read_from_offset(0, u64::MAX).expect("read");
+    assert!(read.iter().all(|frame| frame.index > purge));
+    // At a segment boundary: the segment that ends there goes too.
+    log.purge_through(firsts[2] - 1).expect("purge");
+    assert_eq!(segment_files(dir.path()), firsts[2..]);
+    log.sync().expect("sync");
+    drop(log);
+
+    let log = open(dir.path(), Some(firsts[2] - 1)).expect("reopen");
+    assert_eq!(log.first_index(), firsts[2]);
+    assert_eq!(entries(&log, firsts[2], 21), history(firsts[2], 20));
+}
+
+#[test]
+fn an_open_finishes_a_purge_a_crash_interrupted() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    // The purged id reached disk; no segment was removed.
+    let log = open(dir.path(), Some(firsts[2])).expect("reopen");
+    assert_eq!(segment_files(dir.path()), firsts[2..]);
+    assert_eq!(log.first_index(), firsts[2] + 1);
+}
+
+#[test]
+fn a_purge_past_the_end_restarts_at_the_snapshot() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 8);
+    // A snapshot through index 30, whose next offset is 31.
+    log.purge_through(30).expect("purge");
+    assert_eq!(log.last(), None);
+    let below = LogStart {
+        index: 31,
+        offset: 8,
+    };
+    log.restart_at(below)
+        .expect_err("an offset the log gave out");
+    let early = LogStart {
+        index: 30,
+        offset: 31,
+    };
+    log.restart_at(early)
+        .expect_err("not the entry after the purged id");
+    let start = LogStart {
+        index: 31,
+        offset: 31,
+    };
+    log.restart_at(start).expect("restart");
+    assert_eq!(segment_files(dir.path()), vec![31]);
+    append(&mut log, &history(31, 33)).expect("append");
+    assert_eq!(bases(&log, 31), vec![(31, 31), (32, 32), (33, 33)]);
+    log.sync().expect("sync");
+    drop(log);
+
+    let log = open(dir.path(), Some(30)).expect("reopen");
+    assert_eq!((log.next_index(), log.next_offset()), (34, 34));
+    assert_eq!(entries(&log, 31, 34), history(31, 33));
+}
+
+#[test]
+fn a_crash_between_a_restart_and_its_removals_leaves_only_the_restart() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    drop(log);
+    // The new segment is on disk, the old ones are not yet removed.
+    let start = LogStart {
+        index: 41,
+        offset: 41,
+    };
+    create_segment(dir.path(), &config(), start).expect("create");
+
+    let log = open(dir.path(), Some(40)).expect("reopen");
+    assert_eq!(segment_files(dir.path()), vec![41]);
+    assert_eq!((log.next_index(), log.next_offset()), (41, 41));
+}
+
+#[test]
+fn an_open_restarts_a_log_whose_purge_passed_its_end() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 30);
+    log.sync().expect("sync");
+    // The snapshot through 50 is installed and purged, and the power goes
+    // before the restart.
+    log.purge_through(50).expect("purge");
+    drop(log);
+    let start = LogStart {
+        index: 51,
+        offset: 51,
+    };
+    open(dir.path(), Some(50)).expect_err("no snapshot to restart at");
+    let mut log = open_at(dir.path(), Some(50), start).expect("reopen");
+    assert_eq!((log.next_index(), log.next_offset()), (51, 51));
+    assert_eq!(segment_files(dir.path()), vec![51]);
+    append(&mut log, &history(51, 52)).expect("the next entry");
+}
+
+#[test]
+fn a_newest_segment_whose_creation_never_finished_is_removed() {
+    let short = segment_header(0, 0);
+    for bytes in [&[][..], &short[..10], &[0u8; 36][..]] {
+        let dir = new_dir();
+        let mut log = filled(dir.path(), 20);
+        log.sync().expect("sync");
+        let next = log.next_index();
+        drop(log);
+        unfinished_segment(dir.path(), next, bytes);
+
+        let mut log = open(dir.path(), None).expect("reopen");
+        assert!(!segment_path(dir.path(), next).exists());
+        assert_eq!((log.next_index(), log.next_offset()), (next, next));
+        append(&mut log, &history(next, next + 2)).expect("append");
+    }
+    // The first segment of a new log.
+    let dir = new_dir();
+    unfinished_segment(dir.path(), 1, &short[..10]);
+    let log = open(dir.path(), None).expect("open");
+    assert_eq!(log.next_index(), 1);
+}
+
+#[test]
+fn an_unfinished_segment_below_the_newest_fails_the_open() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    unfinished_segment(dir.path(), firsts[1], &segment_header(0, 0)[..10]);
+    open(dir.path(), None).expect_err("only the newest can be unfinished");
+}
+
+#[test]
+fn a_hole_between_segments_fails_the_open() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    drop(log);
+    // At the derived offset, so only the index jumps.
+    let start = LogStart {
+        index: 41,
+        offset: 21,
+    };
+    create_segment(dir.path(), &config(), start).expect("create");
+    // No purge covers the entries between them.
+    let err = open(dir.path(), Some(20)).expect_err("a hole");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
+#[test]
+fn a_segment_whose_base_is_not_derived_fails_the_open() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let next = log.next_index();
+    drop(log);
+    // The next segment follows in index but would give an offset out twice.
+    let start = LogStart {
+        index: next,
+        offset: next - 1,
+    };
+    create_segment(dir.path(), &config(), start).expect("create");
+    let err = open(dir.path(), None).expect_err("not derived");
+    assert!(err.to_string().contains("offset out of order"), "{err}");
+}
+
+#[test]
+fn a_torn_last_entry_is_dropped_whole_and_its_offsets_derived_again() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 18);
+    log.sync().expect("sync");
+    // Written after the sync, and cut short by a crash before the next.
+    let cut = normal(9, 19, "a record that is cut");
+    append(&mut log, &[cut]).expect("append");
+    // It began a segment whose seal is pending, so under a provisional name.
+    assert!(log.sealing().is_some());
+    let path = log.active.path().to_path_buf();
+    drop(log);
+    cut_file(&path, 3);
+
+    let mut log = open(dir.path(), None).expect("reopen");
+    assert_eq!((log.next_index(), log.next_offset()), (19, 19));
+    assert_eq!(log.last().map(|last| last.index), Some(18));
+    assert_eq!(entries(&log, 1, 20), history(1, 18));
+    // The index goes to the entry that replaces it, at the same offset.
+    append(&mut log, &[normal(10, 19, "its replacement")]).expect("append");
+    assert_eq!(bases(&log, 19), vec![(19, 19)]);
+}
+
+#[test]
+fn a_torn_tail_in_a_sealed_segment_fails_the_open() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    let path = segment_path(dir.path(), firsts[0]);
+    let whole = std::fs::read(&path).expect("read");
+    // Cut inside its last frame, which also leaves a hole before the next
+    // segment, and bytes past its last frame, which do not.
+    let cut = whole[..whole.len() - 2].to_vec();
+    let mut longer = whole.clone();
+    longer.extend_from_slice(&[0xAB; 3]);
+    for damaged in [cut, longer] {
+        std::fs::write(&path, &damaged).expect("damage");
+        let err = open(dir.path(), None).expect_err("sealed segments are synced whole");
+        assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+    }
+}
+
+/// Entries wide enough that a hundred of them span several 4 KiB pages,
+/// written in term `term`.
+fn wide(from: u64, to: u64, term: u64) -> Vec<TestEntry> {
+    (from..=to)
+        .map(|index| normal(term, index, &format!("{index}:{}", "w".repeat(300))))
+        .collect()
+}
+
+fn open_wide(dir: &Path, segment_bytes: u64) -> Result<FrameLog> {
+    let config = FrameLogConfig {
+        segment_bytes,
+        ..config()
+    };
+    FrameLog::open(dir, LABEL, config, START, None, &[])
+}
+
+/// A log synced through entry 20 with entries to 40 written after, in one
+/// segment, and where its synced bytes end.
+fn synced_then_written(dir: &Path) -> (PathBuf, u64) {
+    let mut log = open_wide(dir, 1 << 20).expect("open");
+    append(&mut log, &wide(1, 20, 1)).expect("append");
+    log.sync().expect("sync");
+    let synced = log.active.size_bytes();
+    append(&mut log, &wide(21, 40, 1)).expect("unsynced");
+    drop(log);
+    (segment_path(dir, 1), synced)
+}
+
+#[test]
+fn a_lost_page_past_the_durable_mark_is_a_torn_tail_with_frames_after_it() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    // A page the device never got, with whole frames after it.
+    let lost = synced as usize + 100;
+    bytes[lost..lost + 4096].fill(0);
+    assert!(bytes[lost + 4096..].iter().any(|byte| *byte != 0));
+    std::fs::write(&path, &bytes).expect("lose a page");
+
+    let log = open_wide(dir.path(), 1 << 20).expect("a torn tail, not rot");
+    let held = log.next_index() - 1;
+    assert!((20..40).contains(&held), "{held}");
+    assert_eq!(entries(&log, 1, held + 1), wide(1, held, 1));
+}
+
+#[test]
+fn rot_before_the_durable_mark_fails_the_open() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    let at = synced as usize - 100;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+
+    let err = open_wide(dir.path(), 1 << 20).expect_err("synced bytes rotted");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
+#[test]
+fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
+    let dir = new_dir();
+    let mut log = filled(dir.path(), 20);
+    log.sync().expect("sync");
+    let firsts = segment_files(dir.path());
+    drop(log);
+    // Without its index a sealed segment is scanned, and its index rebuilt.
+    std::fs::remove_file(index_path(dir.path(), firsts[0])).expect("remove");
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(entries(&log, 1, 21), history(1, 20));
+    drop(log);
+    assert!(index_path(dir.path(), firsts[0]).exists());
+
+    // Rot in a sealed segment's first frame, before its last index entry, is
+    // found by the read that reaches it.
+    let path = segment_path(dir.path(), firsts[0]);
+    let mut bytes = std::fs::read(&path).expect("read");
+    let at = FRAME_SEGMENT_HEADER_LEN as usize + 46;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+    let log = open(dir.path(), None).expect("opens without reading it");
+    let err = log.read_range(1, 2).expect_err("the read checks it");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
+/// A one-record frame at `index`, at the log's derived base: a plain
+/// record, or with `piece` a conditional batch's piece `(position, len)`.
+fn record_frame(index: u64, piece: Option<(u32, u32)>) -> Frame {
+    use crate::segment::frame::{FrameBody, FrameKind, FrameRecord, PIECE_CONDITIONAL, PieceTag};
+    let kind = match piece {
+        Some((position, len)) => FrameKind::Piece(PieceTag {
+            producer_id: 0,
+            sequence: 0,
+            position,
+            len,
+            flags: PIECE_CONDITIONAL,
+        }),
+        None => FrameKind::Data { producer: None },
+    };
+    Frame {
+        kind,
+        index,
+        generation: 2,
+        base_offset: index,
+        body: FrameBody::Records(vec![FrameRecord {
+            timestamp_micros: 7,
+            payload: bytes::Bytes::from(format!("record {index}")),
+            headers: None,
+            publisher: None,
+        }]),
+    }
+}
+
+fn read_indexes(log: &FrameLog, offset: u64, max_bytes: u64) -> Vec<u64> {
+    log.read_from_offset(offset, max_bytes)
+        .expect("read")
+        .iter()
+        .map(|frame| frame.index)
+        .collect()
+}
+
+#[test]
+fn a_conditional_batch_is_read_by_offset_only_whole() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    let frames = [
+        record_frame(1, None),
+        // Whole.
+        record_frame(2, Some((0, 3))),
+        record_frame(3, Some((1, 3))),
+        record_frame(4, Some((2, 3))),
+        record_frame(5, None),
+        // Cut short by a leader change: its last piece was never appended.
+        record_frame(6, Some((0, 3))),
+        record_frame(7, Some((1, 3))),
+        record_frame(8, None),
+        // Its last piece is not in the log yet.
+        record_frame(9, Some((0, 3))),
+        record_frame(10, Some((1, 3))),
+    ];
+    log.append(&frames).expect("append");
+
+    assert_eq!(read_indexes(&log, 0, u64::MAX), vec![1, 2, 3, 4, 5, 8]);
+    // Starting inside a batch goes back to its first piece to decide it.
+    assert_eq!(read_indexes(&log, 3, u64::MAX), vec![3, 4, 5, 8]);
+    assert_eq!(read_indexes(&log, 7, u64::MAX), vec![8]);
+    // A page that ends inside a batch reads on to its last piece.
+    assert_eq!(read_indexes(&log, 0, 1), vec![1]);
+    assert_eq!(read_indexes(&log, 2, 1), vec![2, 3, 4]);
+    assert_eq!(read_indexes(&log, 9, u64::MAX), Vec::<u64>::new());
+
+    log.append(&[record_frame(11, Some((2, 3)))])
+        .expect("last piece");
+    assert_eq!(read_indexes(&log, 9, u64::MAX), vec![9, 10, 11]);
+
+    // A cut batch followed at once by a whole one, then pieces split by an
+    // entry between them, which no single batch could be.
+    use crate::segment::frame::{FrameBody, FrameKind};
+    let blank = Frame {
+        kind: FrameKind::Blank,
+        index: 17,
+        generation: 2,
+        base_offset: 17,
+        body: FrameBody::Opaque(bytes::Bytes::copy_from_slice(&2u64.to_be_bytes())),
+    };
+    let more = [
+        record_frame(12, Some((0, 3))),
+        record_frame(13, Some((1, 3))),
+        record_frame(14, Some((0, 2))),
+        record_frame(15, Some((1, 2))),
+        record_frame(16, Some((0, 2))),
+        blank,
+        record_frame(18, Some((1, 2))),
+        record_frame(19, None),
+    ];
+    log.append(&more).expect("append");
+    assert_eq!(read_indexes(&log, 12, u64::MAX), vec![14, 15, 19]);
+    assert_eq!(read_indexes(&log, 18, u64::MAX), vec![19]);
+}
+
+#[test]
+fn a_page_that_ends_inside_a_batch_reads_only_the_rest_of_it() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    let plain: Vec<Frame> = (1..10).map(|index| record_frame(index, None)).collect();
+    log.append(&plain).expect("append");
+    // Ten batches of seven, every frame the same size. Pages of six would
+    // end inside a batch until the 42nd frame if each page read a page more.
+    let batches: Vec<Frame> = (0..70u32)
+        .map(|at| record_frame(10 + u64::from(at), Some((at % 7, 7))))
+        .collect();
+    log.append(&batches).expect("append");
+    let frame_len = batches[0].encoded_len();
+
+    let read = read_indexes(&log, 10, 6 * frame_len - 1);
+    assert_eq!(read, (10..17).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_batch_whose_first_pieces_were_purged_reads_as_trimmed() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    let frames = [
+        record_frame(1, Some((0, 3))),
+        record_frame(2, Some((1, 3))),
+        record_frame(3, Some((2, 3))),
+        record_frame(4, None),
+    ];
+    log.append(&frames).expect("append");
+    log.purge_through(1).expect("purge");
+
+    for offset in [0, 2, 3] {
+        let err = log.read_from_offset(offset, u64::MAX).expect_err("trimmed");
+        assert!(
+            matches!(err, StorageError::Trimmed { oldest: 4, .. }),
+            "{offset}: {err:?}"
+        );
+    }
+    assert_eq!(read_indexes(&log, 4, u64::MAX), vec![4]);
+}
+
+#[test]
+fn a_sync_covers_what_was_appended_before_it() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    assert_eq!(log.synced(), None);
+    append(&mut log, &history(1, 4)).expect("append");
+    assert_eq!(log.synced(), None, "written, not synced");
+    log.sync().expect("sync");
+    assert_eq!(log.synced(), Some(4));
+    append(&mut log, &history(5, 20)).expect("append");
+    assert_eq!(log.synced(), Some(4));
+    log.sync().expect("sync");
+    assert_eq!(log.synced(), Some(20));
+    log.truncate_after(Some(10)).expect("truncate");
+    assert_eq!(log.synced(), Some(10));
+}
+
+/// The provisional segment a roll left, as a path.
+fn provisional_segment(dir: &Path) -> std::path::PathBuf {
+    let names: Vec<String> = provisional_files(dir)
+        .into_iter()
+        .filter(|name| parse_provisional_file_name(name).is_some_and(|(_, segment)| segment))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    dir.join(&names[0])
+}
+
+/// **A process crash keeps a provisional segment that follows the newest.**
+/// The seal never finished, but the page cache holds N whole.
+#[test]
+fn a_crash_with_a_seal_pending_keeps_the_new_segment() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1);
+    assert_eq!(entries(&log, 1, last + 1), history(1, last));
+}
+
+/// **A provisional segment the open cannot read stays, and the open fails.**
+/// Taking it for headerless would remove the entries it holds.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_provisional_segment_fails_the_open_and_stays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+    let pending = provisional_segment(dir.path());
+    let mode = |mode| {
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    mode(0o000);
+    if std::fs::read(&pending).is_ok() {
+        // Root reads it anyway: there is no read error to test.
+        mode(0o644);
+        return;
+    }
+
+    let refused = open(dir.path(), None);
+    assert!(pending.exists(), "the open removed what it could not read");
+    assert!(refused.is_err(), "the open went on without the segment");
+    mode(0o644);
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1);
+}
+
+/// **A provisional file removed after the listing is no error.** A closed
+/// store's spare build removes its file once it finishes, which can be
+/// while the next open settles the directory.
+#[test]
+fn a_provisional_file_gone_before_its_read_is_skipped() {
+    let dir = new_dir();
+    let gone = dir.path().join(provisional_file_name(7));
+    assert!(matches!(provisional_header(&gone), Ok(None)));
+}
+
+/// **A crash inside a restart's segment create leaves the old log whole.**
+/// The provisional segment is judged against the newest segment that holds
+/// frames, not the headerless one the restart was creating.
+#[test]
+fn a_crash_creating_a_restart_segment_keeps_a_pending_seal() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+    // `restart_at` crashed in `create_segment`, the header half written.
+    unfinished_segment(
+        dir.path(),
+        last + 100,
+        &segment_header(last + 100, last + 100)[..10],
+    );
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1, "the pending segment was lost");
+    assert_eq!(entries(&log, 1, last + 1), history(1, last));
+}
+
+#[cfg(feature = "sim")]
+mod crash_points;
+
+mod epoch_start;

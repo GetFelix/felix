@@ -2,6 +2,37 @@
 //! leaves alone.
 use super::*;
 
+/// A retired op is answered as unsupported, the same on every member, and
+/// never read as a live command.
+#[test]
+fn a_reserved_op_is_refused_by_name() {
+    for op in RESERVED_OPS {
+        let entry = format!(r#"{{"v":1,"op":"{op}"}}"#);
+        match decode_command(entry.as_bytes()) {
+            Err(MetaError::Unsupported(reason)) => {
+                assert!(reason.contains("retired"), "{op}: {reason}")
+            }
+            other => panic!("{op} decoded: {other:?}"),
+        }
+    }
+}
+
+/// A replica report as a hybrid leader's member proposed it. Answered as
+/// retired, not as a command this build cannot read, and its clock is no
+/// longer rewritten on the way into the log.
+#[test]
+fn a_replica_report_entry_is_retired() {
+    let entry = br#"{"v":1,"op":"record_replica_report","report":{"key":{"tenant_id":"t1","namespace":"ns","stream":"orders","shard":0},"generation":3,"caught_up":["broker-b"],"offsets":{},"reported_at_millis":5},"leader":"broker-a"}"#;
+    match decode_command(entry) {
+        Err(MetaError::Unsupported(reason)) => assert!(
+            reason.contains("record_replica_report was retired"),
+            "{reason}"
+        ),
+        other => panic!("a replica report decoded: {other:?}"),
+    }
+    assert!(restamp(entry, 9_000).is_none());
+}
+
 #[test]
 fn a_heartbeat_is_restamped() {
     // Goes through `encode_command` rather than a hand-written string, so a
@@ -75,113 +106,6 @@ fn restamping_twice_is_the_same_as_once() {
     assert_eq!(once, twice);
 }
 
-/// A replica report carries a clock reading for the same reason a heartbeat
-/// does, and gets the same treatment: the leader's reading, not the
-/// proposer's, is what enters the log.
-#[test]
-fn a_replica_report_is_restamped() {
-    let report = crate::model::ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: crate::model::ShardKey {
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "orders".to_string(),
-            shard: 0,
-            kind: crate::model::ShardKind::Stream,
-        },
-        generation: 4,
-        caught_up: ["broker-b".to_string()].into_iter().collect(),
-        offsets: [("broker-b".to_string(), 10)].into_iter().collect(),
-        reported_at_millis: 111,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let encoded = encode_command(&MetaCommand::RecordReplicaReport {
-        report: report.clone(),
-        leader: Some("broker-a".to_string()),
-        readmit: false,
-    });
-
-    let restamped = restamp(&encoded, 222).expect("a report carries a clock");
-    match decode_command(&restamped).expect("decodes") {
-        MetaCommand::RecordReplicaReport {
-            report: stamped,
-            leader,
-            ..
-        } => {
-            assert_eq!(leader.as_deref(), Some("broker-a"));
-            assert_eq!(stamped.reported_at_millis, 222);
-            assert_eq!(
-                crate::model::ReplicaReport {
-                    reported_at_millis: 111,
-                    drained: false,
-                    ..stamped
-                },
-                report,
-                "something besides the clock changed",
-            );
-        }
-        other => panic!("restamping changed the command: {other:?}"),
-    }
-}
-
-/// A report entry written before the leadership check existed has no
-/// `leader`, and must still decode: it applies unchecked, as it did then.
-#[test]
-fn a_report_without_a_leader_is_the_old_wire_form() {
-    let report = crate::model::ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: crate::model::ShardKey {
-            tenant_id: "t1".to_string(),
-            namespace: "ns".to_string(),
-            stream: "orders".to_string(),
-            shard: 0,
-            kind: crate::model::ShardKind::Stream,
-        },
-        generation: 4,
-        caught_up: Default::default(),
-        offsets: Default::default(),
-        reported_at_millis: 111,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let encoded = encode_command(&MetaCommand::RecordReplicaReport {
-        report,
-        leader: None,
-        readmit: false,
-    });
-    let json: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
-    assert!(json.get("leader").is_none(), "{json}");
-    match decode_command(&encoded).expect("decodes") {
-        MetaCommand::RecordReplicaReport { leader, .. } => assert_eq!(leader, None),
-        other => panic!("decoded as {other:?}"),
-    }
-}
-
 /// A stamped command still decodes to the same command. The id rides beside
 /// it, not instead of it.
 #[test]
@@ -219,6 +143,7 @@ fn an_already_stamped_command_keeps_its_id() {
         tenant_id: "acme".to_string(),
         take_shards: false,
         incarnations: false,
+        fence: false,
     });
     let stamped = stamp_request_id(&encoded, "first").expect("stamps");
     assert!(
@@ -238,6 +163,7 @@ fn an_unstamped_command_has_no_request_id() {
         tenant_id: "acme".to_string(),
         take_shards: false,
         incarnations: false,
+        fence: false,
     });
     assert_eq!(request_id_of(&encoded), None);
     // And it must not appear on the wire at all, so an older peer sees the
@@ -333,13 +259,16 @@ fn a_shard_switch_needs_level_34() {
     assert_eq!(ops, SWITCH_OPS);
     let finalize = MetaCommand::FinalizeFleetFeature {
         feature: felix_common::fleet::SHARD_RAFT.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
     };
     for command in [seal, report, give_up, finalize] {
         assert_eq!(command.version(), 34, "{command:?}");
         // The leader refuses it below the level, however it was proposed.
         let raw = encode_command(&command);
         let switch = !matches!(command, MetaCommand::FinalizeFleetFeature { .. });
-        assert_eq!(depends_on_level(&raw), switch, "{command:?}");
+        assert!(depends_on_level(&raw), "{command:?}");
         if switch {
             assert!(settle_for_level(&raw, 33).is_err(), "{command:?}");
             assert_eq!(settle_for_level(&raw, 34), Ok(None), "{command:?}");
@@ -354,6 +283,9 @@ fn a_shard_switch_needs_level_34() {
         copy_id: 1,
         keep_ordered: false,
         shard_incarnation: None,
+        hold_target: false,
+        group_epoch: None,
+        keep_seed: false,
     });
     // Matched by name too.
     assert_eq!(op_of(&copy_id).as_deref(), Some(COPY_ID_OP));
@@ -370,6 +302,9 @@ fn a_shard_switch_needs_level_34() {
 fn joint_fence_waits_for_the_level_that_keeps_refusals() {
     let finalize = MetaCommand::FinalizeFleetFeature {
         feature: felix_common::fleet::JOINT_FENCE.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
     };
     assert_eq!(finalize.version(), 25);
 }
@@ -483,7 +418,11 @@ fn a_floor_report_is_refused_below_level_38() {
             epoch: 0,
             index: 1,
             term: 1,
+            voters: None,
         }],
+        mark_formed: false,
+        vouched_voters: false,
+        note_leader: false,
     });
     let level = super::super::RAFT_FLOOR_LEVEL;
     assert!(METADATA_VERSION >= level);
@@ -522,4 +461,304 @@ fn ordered_targets_are_kept_from_level_39() {
             "{op}"
         );
     }
+}
+
+/// A finalize settled at level 45 carries `hold_unformed`, so the entry
+/// lifts the join floor to 45 (#2794); below it the field is left off.
+#[test]
+fn a_finalize_carries_the_hold_from_level_45() {
+    let raw = encode_command(&MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::MAJORITY_ACK.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    });
+    assert!(depends_on_level(&raw));
+    assert_eq!(settle_for_level(&raw, 44), Ok(None));
+    let settled = settle_for_level(&raw, 45)
+        .expect("settled")
+        .expect("edited");
+    let (command, level) = decode_command_with_level(&settled).expect("decode");
+    assert!(matches!(
+        command,
+        MetaCommand::FinalizeFleetFeature {
+            hold_unformed: true,
+            hold_formed: false,
+            ..
+        }
+    ));
+    assert_eq!(level, 45);
+    let unsettled = settle_for_level(&settled, 44)
+        .expect("settled")
+        .expect("edited");
+    assert_eq!(decode_command_with_level(&unsettled).expect("decode").1, 2);
+    // From level 46 it carries the formed group's hold too (#2905).
+    let settled = settle_for_level(&raw, 46)
+        .expect("settled")
+        .expect("edited");
+    let (command, level) = decode_command_with_level(&settled).expect("decode");
+    assert!(matches!(
+        command,
+        MetaCommand::FinalizeFleetFeature {
+            hold_unformed: true,
+            hold_formed: true,
+            ..
+        }
+    ));
+    assert_eq!(level, 46);
+}
+
+/// A copy id report settled at level 47 carries `keep_seed`, which lifts
+/// the entry to 47; below it the flag is never added or kept.
+#[test]
+fn a_copy_id_report_keeps_the_seed_from_level_47() {
+    let level = super::super::REFORM_RECORD_LEVEL;
+    assert!(METADATA_VERSION >= level);
+    let raw = encode_command(&MetaCommand::RecordRaftCopyId {
+        key: crate::model::ShardKey {
+            tenant_id: "t".to_string(),
+            namespace: "n".to_string(),
+            stream: "s".to_string(),
+            shard: 0,
+            kind: crate::model::ShardKind::Stream,
+        },
+        node_id: "b".to_string(),
+        node_registered_at_millis: 1,
+        node_incarnation: 1,
+        copy_id: 1,
+        keep_ordered: false,
+        shard_incarnation: Some(1),
+        hold_target: false,
+        group_epoch: None,
+        keep_seed: false,
+    });
+    let settled = settle_for_level(&raw, level)
+        .expect("settled")
+        .expect("edited");
+    let (command, needs) = decode_command_with_level(&settled).expect("decode");
+    assert!(matches!(
+        command,
+        MetaCommand::RecordRaftCopyId {
+            keep_seed: true,
+            ..
+        }
+    ));
+    assert_eq!(needs, level);
+    // Below 47 nothing adds it, and an entry that carries it is refused.
+    let below = settle_for_level(&raw, level - 1)
+        .expect("settled")
+        .expect("edited");
+    let (command, needs) = decode_command_with_level(&below).expect("decode");
+    assert!(matches!(
+        command,
+        MetaCommand::RecordRaftCopyId {
+            keep_seed: false,
+            ..
+        }
+    ));
+    assert!(needs < level);
+    assert!(settle_for_level(&settled, level - 1).is_err());
+    // One this build cannot decode has the flag taken off.
+    let sent = format!(r#"{{"v":1,"op":"{COPY_ID_OP}","keep_seed":true}}"#);
+    let stripped = settle_for_level(sent.as_bytes(), level - 1)
+        .expect("settles")
+        .expect("edited");
+    let json: serde_json::Value = serde_json::from_slice(&stripped).expect("json");
+    assert_eq!(json["keep_seed"], serde_json::Value::Null);
+}
+
+/// Epoch 0 is what a report without an epoch means, so it is written the
+/// same as no epoch and does not lift the entry to level 47.
+#[test]
+fn a_copy_id_report_at_epoch_zero_is_the_old_wire_form() {
+    let report = |group_epoch| {
+        encode_command(&MetaCommand::RecordRaftCopyId {
+            key: crate::model::ShardKey {
+                tenant_id: "t".to_string(),
+                namespace: "n".to_string(),
+                stream: "s".to_string(),
+                shard: 0,
+                kind: crate::model::ShardKind::Stream,
+            },
+            node_id: "b".to_string(),
+            node_registered_at_millis: 1,
+            node_incarnation: 1,
+            copy_id: 1,
+            keep_ordered: false,
+            shard_incarnation: Some(1),
+            hold_target: false,
+            group_epoch,
+            keep_seed: false,
+        })
+    };
+    assert_eq!(report(Some(0)), report(None));
+    let (_, needs) = decode_command_with_level(&report(Some(0))).expect("decode");
+    assert!(needs < super::super::REFORM_RECORD_LEVEL);
+}
+
+/// An audit record is refused below level 49: an older member would refuse
+/// the entry as unknown and diverge from the members that applied it.
+#[test]
+fn an_audit_record_is_refused_below_level_49() {
+    let record = encode_command(&MetaCommand::RecordAudit {
+        entries: vec![crate::audit::AuditEntry {
+            at_ms: 1,
+            member: "1".to_string(),
+            listener: "api".to_string(),
+            peer: None,
+            method: "POST".to_string(),
+            route: "/v1/x".to_string(),
+            path: "/v1/x".to_string(),
+            tenant: None,
+            subject: None,
+            actor: None,
+            cert_sha256: None,
+            credential: "none".to_string(),
+            status: 204,
+            refusal: None,
+            suppressed: 0,
+        }],
+    });
+    let level = super::super::AUDIT_LEVEL;
+    assert!(METADATA_VERSION >= level);
+    assert_eq!(op_of(&record).as_deref(), Some(RECORD_AUDIT_OP));
+    assert!(depends_on_level(&record));
+    let refused = settle_for_level(&record, level - 1).expect_err("below the level");
+    assert!(
+        matches!(
+            decode_result(&refused),
+            Ok(Err(MetaError::Conflict(message))) if message.contains("audit record")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(settle_for_level(&record, level), Ok(None));
+}
+
+/// A group of one's self re-form is refused below level 55 for the same
+/// reason: an older member would keep the old epoch where the others start
+/// the next one.
+#[test]
+fn a_self_reform_epoch_start_is_refused_below_level_55() {
+    let record = encode_command(&MetaCommand::StartAloneEpoch {
+        key: crate::model::ShardKey {
+            tenant_id: "t".to_string(),
+            namespace: "n".to_string(),
+            stream: "s".to_string(),
+            shard: 0,
+            kind: crate::model::ShardKind::Stream,
+        },
+        node_id: "a".to_string(),
+        start: crate::model::ReformEpochStart {
+            incarnation: 1,
+            expected_epoch: 0,
+            planned_floor: None,
+            base: crate::model::RaftEpochBase {
+                base_last: None,
+                first_index: 1,
+            },
+            voters: [("a".to_string(), 7)].into(),
+            dead: Default::default(),
+            starts: Default::default(),
+        },
+    });
+    assert_eq!(op_of(&record).as_deref(), Some(REFORM_ALONE_OP));
+    assert!(depends_on_level(&record));
+    let refused = settle_for_level(&record, 54).expect_err("below the level");
+    assert!(
+        matches!(
+            decode_result(&refused),
+            Ok(Err(MetaError::Conflict(message))) if message.contains("self re-form")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(settle_for_level(&record, 55), Ok(None));
+}
+
+/// Finalizing `raft_alone_reform` raises the group's floor to the level the
+/// command it enables needs, so no member that cannot apply it stays.
+#[test]
+fn finalizing_the_self_reform_needs_level_55() {
+    let finalize = MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::RAFT_ALONE_REFORM.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    };
+    assert_eq!(finalize.version(), 55);
+}
+
+/// An abandon's epoch write is refused below level 56: an older member would
+/// refuse the entry as unknown and keep the lost epoch while the others start
+/// the next.
+#[test]
+fn an_abandon_epoch_start_is_refused_below_level_56() {
+    let record = encode_command(&MetaCommand::AbandonRaftEpoch {
+        key: crate::model::ShardKey {
+            tenant_id: "t".to_string(),
+            namespace: "n".to_string(),
+            stream: "s".to_string(),
+            shard: 0,
+            kind: crate::model::ShardKind::Stream,
+        },
+        start: crate::model::AbandonEpochStart {
+            incarnation: 1,
+            expected_epoch: 0,
+            expected_generation: 1,
+            leader: "b".to_string(),
+            planned_at_millis: 1,
+            offset_gap: 1 << 40,
+        },
+    });
+    assert_eq!(op_of(&record).as_deref(), Some(ABANDON_EPOCH_OP));
+    assert!(depends_on_level(&record));
+    let refused = settle_for_level(&record, 55).expect_err("below the level");
+    assert!(
+        matches!(
+            decode_result(&refused),
+            Ok(Err(MetaError::Conflict(message))) if message.contains("abandon")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(settle_for_level(&record, 56), Ok(None));
+}
+
+/// A re-form's epoch write is refused below level 51: an older member would
+/// refuse the entry as unknown and keep the old epoch while the others start
+/// the next one, and the brokers would then run two different groups.
+#[test]
+fn a_reform_epoch_start_is_refused_below_level_51() {
+    let record = encode_command(&MetaCommand::StartReformedEpoch {
+        key: crate::model::ShardKey {
+            tenant_id: "t".to_string(),
+            namespace: "n".to_string(),
+            stream: "s".to_string(),
+            shard: 0,
+            kind: crate::model::ShardKind::Stream,
+        },
+        start: crate::model::ReformEpochStart {
+            incarnation: 1,
+            expected_epoch: 0,
+            planned_floor: None,
+            base: crate::model::RaftEpochBase {
+                base_last: None,
+                first_index: 1,
+            },
+            voters: [("a".to_string(), 7)].into(),
+            dead: Default::default(),
+            starts: Default::default(),
+        },
+    });
+    let level = super::super::REFORM_EPOCH_LEVEL;
+    assert!(METADATA_VERSION >= level);
+    assert_eq!(op_of(&record).as_deref(), Some(REFORM_EPOCH_OP));
+    assert!(depends_on_level(&record));
+    let refused = settle_for_level(&record, level - 1).expect_err("below the level");
+    assert!(
+        matches!(
+            decode_result(&refused),
+            Ok(Err(MetaError::Conflict(message))) if message.contains("re-form")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(settle_for_level(&record, level), Ok(None));
 }

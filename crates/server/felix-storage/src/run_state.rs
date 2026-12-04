@@ -27,11 +27,8 @@
 //! whatever the fsync mode. See [`record_vouched_unsynced`].
 //!
 //! `<durable root>/record-headers` says the same of a record with a key or
-//! headers block (storage format v8) and `record_headers`. See
+//! headers block and `record_headers`. See
 //! [`record_headers_stored`].
-//!
-//! `<durable root>/record-generations` says the same of a v9 segment and
-//! `record_generations`. See [`record_generations_written`].
 //!
 //! `<durable root>/replaced-storage` says the control plane once registered
 //! this node under another storage id, so this directory may lack copies the
@@ -40,22 +37,28 @@
 //! `<durable root>/rotated-ids` names the ids this directory had before a
 //! crash rotated them while it kept every ballot. See [`record_rotated_id`].
 //!
-//! `<durable root>/copy-trust` names the copies a leader has vouched for
-//! since the last rotation, and the copies this broker led before a crash.
-//! See [`copy_trust`].
+//! `<durable root>/relaxed-crash-id` names the id a relaxed crash or a
+//! restore through Felix's tooling gave the directory, so a standalone
+//! broker can tell that a rotated copy was rotated by one of them, and not
+//! by an operator deleting the id. See [`reform_evidence`].
+//!
+//! `<durable root>/restore-pending` says a restore tool is rotating the id.
+//! No start runs while it is there. See [`rotate_for_restore`].
 //!
 //! `<durable root>/run-token` pairs the directory with a witness outside it,
 //! which a restore cannot bring back. See [`witness`].
 
 mod boot;
-pub mod copy_trust;
+pub(crate) mod rotation;
 pub mod witness;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 
 pub use self::boot::{BootId, this_boot};
+pub use self::rotation::rotate_storage_id;
 use crate::io::sync_dir;
 use crate::storage_identity::{self, Origin, StorageId};
 use crate::{Result, StorageError};
@@ -208,15 +211,78 @@ pub fn begin(
     registered: Option<u64>,
     boot: Option<BootId>,
     repair_pending: impl FnOnce() -> bool,
+    fresh: impl FnMut() -> [u8; 16],
+) -> Result<Begun> {
+    begin_with(
+        root,
+        relaxed,
+        registered,
+        RootCopies::default(),
+        boot,
+        repair_pending,
+        fresh,
+    )
+}
+
+/// The copies of the data root's Raft root sequence kept outside it, which
+/// [`begin_with`] compares the root with before a relaxed crash rotates it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RootCopies<'a> {
+    /// Where the run witness is kept ([`witness::default_dir`]).
+    pub witness_dir: Option<&'a Path>,
+    /// The control plane's copy: the storage id it holds a sequence for,
+    /// and the highest sequence a heartbeat carried for it.
+    pub control_plane: Option<(StorageId, u64)>,
+}
+
+/// [`begin`], with the copies of the root sequence outside the root. When a
+/// relaxed crash rotates the id and the root's mark log is not behind any
+/// copy for the old id, with at least one copy there, the mark log is set
+/// aside rather than removed: a copy minted under the old id then rotates as
+/// a power cut when its copy id and vote still meet its marks, so a re-form
+/// can count its vote. Without a copy, or behind one, the root may have been
+/// put back from a backup, and every copy rotates as a restore. See
+/// `docs/per-shard-raft.md`, "A relaxed crash keeps the marks it can vouch
+/// for".
+pub fn begin_with(
+    root: &Path,
+    relaxed: bool,
+    registered: Option<u64>,
+    copies: RootCopies<'_>,
+    boot: Option<BootId>,
+    repair_pending: impl FnOnce() -> bool,
     mut fresh: impl FnMut() -> [u8; 16],
 ) -> Result<Begun> {
+    // A restore that stopped part way may have put older data back under
+    // the id it had, with no evidence yet; a start would hand out its
+    // offsets again.
+    if crate::fs::try_exists(root.join(RESTORE_PENDING_FILE_NAME)).map_err(StorageError::Io)? {
+        return Err(StorageError::Io(std::io::Error::other(format!(
+            "a restore of the data directory {} did not finish ({RESTORE_PENDING_FILE_NAME} is \
+             there); with the broker stopped, run `felix-broker rotate-storage-id --dir {}` and \
+             start it again",
+            root.display(),
+            root.display(),
+        ))));
+    }
     // A deleted storage-id is a rotation too: start the Raft mark log over
-    // before the new id exists, as `copy_trust::rotate_storage_id` does.
+    // before the new id exists, as `rotate_storage_id` does.
     if storage_identity::load(root)?.is_none() {
-        copy_trust::forget_raft_marks(root)?;
+        rotation::forget_raft_marks(root)?;
     }
     let (loaded, origin) = storage_identity::load_or_create(root, &mut fresh)?;
-    copy_trust::ensure(root, origin == Origin::Created)?;
+    // After the id: a crash in between leaves an id with no record, which
+    // only costs the mint its readmission credit.
+    if origin != Origin::Loaded {
+        record_mint(
+            root,
+            Mint {
+                id: loaded,
+                bound: None,
+            },
+        )?;
+    }
+    remove_retired(root)?;
     // A copy that vouched for unsynced records did so after the run's record
     // was written, so the marker speaks for the last run and for this one.
     // That run's record gets its boot right after the marker. A record still
@@ -249,9 +315,30 @@ pub fn begin(
         };
     let rotate = restored || crashed;
     let id = if rotate {
+        let next = fresh();
+        let relaxed_crash = matches!(last_run, LastRun::Crashed { relaxed: true, .. });
+        // Before the new id: a crash after the rotation but before the
+        // evidence would keep every standalone shard held, with no operator
+        // way out. Evidence naming an id never installed is void, and the
+        // retry's record keeps its chain. A directory older than its
+        // registration is a restore whatever its last run did.
+        if relaxed_crash {
+            record_relaxed_crash(root, loaded, StorageId::from_bytes(next), restored)?;
+        }
+        #[cfg(test)]
+        tests::crash_point(1)?;
+        // Checked now: the control plane's copy for the old id is replaced
+        // at the next heartbeat, and the witness is cleared by a reboot.
+        let keep_marks = relaxed_crash && !restored && marks_vouched(root, loaded, copies);
         // Before the new id: a crash in between must not leave a rotated
         // directory whose copies a later clean start still trusts.
-        let id = copy_trust::rotate_storage_id(root, fresh())?;
+        let id = if keep_marks {
+            rotation::rotate_storage_id_keeping_marks(root, next)?
+        } else {
+            rotation::rotate_storage_id(root, next)?
+        };
+        #[cfg(test)]
+        tests::crash_point(2)?;
         if restored {
             tracing::warn!(
                 previous = %loaded,
@@ -306,6 +393,34 @@ pub fn begin(
         recorded,
         rotated: rotate,
     })
+}
+
+/// Whether the Raft mark log under `root`, with storage id `id`, is at or
+/// above every copy of its root sequence kept outside the root for `id`,
+/// with at least one such copy: the gate's test, made before the rotation
+/// that would start the comparison over. A root sequence of 0 holds no
+/// marks to keep.
+#[cfg(feature = "raft")]
+fn marks_vouched(root: &Path, id: StorageId, copies: RootCopies<'_>) -> bool {
+    let Some(sequence) = crate::raft_copy::sequence_before(root, id).filter(|s| *s > 0) else {
+        return false;
+    };
+    let witnessed = witness::recorded_sequence(root, copies.witness_dir)
+        .filter(|(recorded, _)| *recorded == id)
+        .map(|(_, sequence)| sequence);
+    let control_plane = copies
+        .control_plane
+        .filter(|(held, _)| *held == id)
+        .map(|(_, sequence)| sequence);
+    (witnessed.is_some() || control_plane.is_some())
+        && witnessed.is_none_or(|copy| sequence >= copy)
+        && control_plane.is_none_or(|copy| sequence >= copy)
+}
+
+/// A build without the Raft engine keeps no mark log.
+#[cfg(not(feature = "raft"))]
+fn marks_vouched(_root: &Path, _id: StorageId, _copies: RootCopies<'_>) -> bool {
+    false
 }
 
 /// Push everything the crashed run left in the page cache to the device,
@@ -457,28 +572,6 @@ pub fn has_record_headers(root: &Path) -> Result<bool> {
     crate::fs::try_exists(root.join(RECORD_HEADERS_FILE_NAME)).map_err(StorageError::Io)
 }
 
-/// The record-generations marker's name under the durable root. Not a
-/// directory, so shard discovery passes over it.
-pub const RECORD_GENERATIONS_FILE_NAME: &str = "record-generations";
-
-/// Record, durably, that a log under `root` is about to start a segment in
-/// format v9. Call before the first such segment is created, for the same
-/// reason as [`record_headers_stored`].
-pub fn record_generations_written(root: &Path) -> Result<()> {
-    write_atomically(
-        root,
-        RECORD_GENERATIONS_FILE_NAME,
-        b"record_generations\n",
-        true,
-    )
-}
-
-/// Whether a log under `root` may hold a v9 segment. Only the file's presence
-/// counts: it is renamed into place whole, and never removed.
-pub fn has_record_generations(root: &Path) -> Result<bool> {
-    crate::fs::try_exists(root.join(RECORD_GENERATIONS_FILE_NAME)).map_err(StorageError::Io)
-}
-
 /// The replaced-storage marker's name under the durable root.
 pub const REPLACED_FILE_NAME: &str = "replaced-storage";
 
@@ -539,6 +632,185 @@ const ROTATED_IDS_HEADER: &str = "rotated_ids\n";
 /// How many ids [`record_rotated_id`] keeps, newest first. A set naming an
 /// older one reads as naming a lost copy, which costs a readmission, no more.
 const ROTATED_IDS_KEPT: usize = 16;
+
+/// The name, under the durable root, of the record of the ids relaxed
+/// crashes and restores rotated away. Not a directory, so shard discovery
+/// passes over it.
+pub const RELAXED_CRASH_FILE_NAME: &str = "relaxed-crash-id";
+const RELAXED_CRASH_HEADER: &str = "relaxed_crash\n";
+/// Marks an id in that record that a restore rotated away.
+const RESTORE_TAG: &str = " restore";
+
+/// The name, under the durable root, of the marker [`rotate_for_restore`]
+/// holds while it runs.
+pub const RESTORE_PENDING_FILE_NAME: &str = "restore-pending";
+
+/// An id [`reform_evidence`] names: one a relaxed crash rotated away, or,
+/// with `restore`, one a restore did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rotated {
+    pub id: StorageId,
+    pub restore: bool,
+}
+
+/// Give the data directory at `root` the storage id `fresh` because its
+/// contents were put back from a copy, and record that as the evidence a
+/// standalone broker re-forms on: its groups then start above every offset
+/// they could have given out (`docs/per-shard-raft.md`, "A standalone broker
+/// re-forms itself"). For the restore tools, with the broker stopped.
+///
+/// [`RESTORE_PENDING_FILE_NAME`] is written first and removed last, and
+/// [`begin`] refuses to start while it is there: a crash part way could
+/// otherwise leave restored data under the old id with no evidence. Running
+/// this again finishes it and keeps the evidence of the first run.
+pub fn rotate_for_restore(root: &Path, fresh: [u8; 16]) -> Result<StorageId> {
+    let Some(from) = storage_identity::load(root)? else {
+        // No id: no copy was minted under one, so there is nothing to chain.
+        return rotation::rotate_storage_id(root, fresh);
+    };
+    let marker = format!("restore_pending\n{}\n", from.to_hex());
+    write_atomically(root, RESTORE_PENDING_FILE_NAME, marker.as_bytes(), true)?;
+    #[cfg(test)]
+    tests::crash_point(3)?;
+    record_relaxed_crash(root, from, StorageId::from_bytes(fresh), true)?;
+    #[cfg(test)]
+    tests::crash_point(4)?;
+    let id = rotation::rotate_storage_id(root, fresh)?;
+    #[cfg(test)]
+    tests::crash_point(5)?;
+    remove_record(root, RESTORE_PENDING_FILE_NAME)?;
+    Ok(id)
+}
+/// The newest ids the record keeps whatever is on disk. An older one stays
+/// only while a copy minted under it is ([`minted_ids`]).
+const RELAXED_CRASHES_KEPT: usize = 8;
+
+/// Write the record: the id `to` this crash or restore gave the directory,
+/// then the ids it and the ones before it rotated away, newest first, each
+/// marked when a restore rotated it. A chain that does not end at `from` was
+/// broken by another kind of rotation, so it starts over.
+///
+/// The record is bounded by the copies on disk and not by a count of
+/// crashes: dropping an id a copy still names would hold that shard for
+/// good, since a standalone broker re-forms only a copy minted under an id
+/// in the record.
+fn record_relaxed_crash(root: &Path, from: StorageId, to: StorageId, restore: bool) -> Result<()> {
+    let mut restore = restore;
+    let mut sources = match read_relaxed_crash(root)? {
+        Some((head, sources)) if head == from => sources,
+        // A record for a rotation from `from` that a crash cut short. A
+        // restore's mark stays with the retry.
+        Some((_, mut sources)) if sources.first().is_some_and(|first| first.id == from) => {
+            restore |= sources.remove(0).restore;
+            sources
+        }
+        _ => Vec::new(),
+    };
+    sources.insert(0, Rotated { id: from, restore });
+    if sources.len() > RELAXED_CRASHES_KEPT {
+        match minted_ids(root) {
+            Ok(minted) => {
+                let mut at = 0;
+                sources.retain(|rotated| {
+                    at += 1;
+                    at <= RELAXED_CRASHES_KEPT || minted.contains(&rotated.id)
+                });
+            }
+            // Not knowing which ids are still named, keep them all: a long
+            // record costs bytes, a short one can hold a shard.
+            Err(err) => tracing::warn!(
+                root = %root.display(),
+                error = %err,
+                "could not read every Raft copy's storage id; kept every id relaxed crashes \
+                 rotated away"
+            ),
+        }
+    }
+    let mut body = format!("{RELAXED_CRASH_HEADER}{}\n", to.to_hex());
+    for rotated in &sources {
+        body.push_str(&rotated.id.to_hex());
+        if rotated.restore {
+            body.push_str(RESTORE_TAG);
+        }
+        body.push('\n');
+    }
+    write_atomically(root, RELAXED_CRASH_FILE_NAME, body.as_bytes(), true)
+}
+
+/// The storage id every Raft copy under `root` was minted under: the copies
+/// in shard directories and the ones rotations kept or set aside. Symlinks
+/// are not followed.
+#[cfg(feature = "raft")]
+fn minted_ids(root: &Path) -> std::io::Result<HashSet<StorageId>> {
+    let mut minted = HashSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if let Some(copy) = crate::raft_copy::copy_file::load(&dir)? {
+            minted.insert(copy.minted);
+        }
+        for entry in crate::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(minted)
+}
+
+/// A build without the Raft engine cannot read a copy file, so it drops no
+/// id a Raft build's copy may wait on.
+#[cfg(not(feature = "raft"))]
+fn minted_ids(_root: &Path) -> std::io::Result<HashSet<StorageId>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "built without the Raft engine",
+    ))
+}
+
+fn read_relaxed_crash(root: &Path) -> Result<Option<(StorageId, Vec<Rotated>)>> {
+    let bytes = match crate::fs::read(root.join(RELAXED_CRASH_FILE_NAME)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StorageError::Io(err)),
+    };
+    let decoded = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.strip_prefix(RELAXED_CRASH_HEADER))
+        .and_then(|text| {
+            let mut lines = text.lines();
+            let head = StorageId::from_hex(lines.next()?)?;
+            let sources = lines
+                .map(|line| {
+                    let (hex, restore) = match line.strip_suffix(RESTORE_TAG) {
+                        Some(hex) => (hex, true),
+                        None => (line, false),
+                    };
+                    Some(Rotated {
+                        id: StorageId::from_hex(hex)?,
+                        restore,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((head, sources))
+        });
+    Ok(decoded)
+}
+
+/// The storage ids relaxed crashes and [`rotate_for_restore`] rotated away,
+/// newest first, when the directory's id is still the one the last of them
+/// gave it; empty otherwise. A copy minted under one of them was rotated by
+/// a relaxed crash, which lost at most what a relaxed fsync mode lets a
+/// crash lose, or by a restore the operator chose. Any other rotation after
+/// them changes the id, which voids the record, and a file that does not
+/// decode is no evidence.
+pub fn reform_evidence(root: &Path) -> Result<Vec<Rotated>> {
+    let current = storage_identity::load(root)?;
+    Ok(match read_relaxed_crash(root)? {
+        Some((head, sources)) if Some(head) == current => sources,
+        _ => Vec::new(),
+    })
+}
 
 /// Record, durably, that this directory ran under `id` until a crash rotated
 /// it away and kept every ballot, so a set naming `id` names this directory's
@@ -608,7 +880,7 @@ impl Binding {
     }
 }
 
-/// The directory's last rotation: [`copy_trust::rotate_storage_id`] gave it
+/// The directory's last rotation: [`rotation::rotate_storage_id`] gave it
 /// `to` in place of `from` while the directory's registration was `bound`.
 /// `None` when the directory held no registration it could name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,26 +927,95 @@ pub fn forget_rotation(root: &Path) -> Result<()> {
     remove_record(root, ROTATION_FILE_NAME)
 }
 
+/// The mint record's name under the durable root: an id [`begin`] wrote new
+/// and the registration it was bound to.
+pub const MINT_FILE_NAME: &str = "minted-id";
+const MINT_HEADER: &str = "minted_id\n";
+
+/// An id [`begin`] wrote new, for a wiped directory or in place of a corrupt
+/// id file. `bound` is `None` until the run that wrote it records a dated
+/// registration ([`record_dated_registration`]); a start that did not write
+/// it removes an unbound one, so a mint is never bound by a later run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mint {
+    pub id: StorageId,
+    pub bound: Option<Binding>,
+}
+
+/// Held across a registration's rebinding and a rotation, so a rebinding that
+/// read the mint record before a rotation removed it cannot write it back
+/// under the old id a crash may keep.
+pub(crate) static ID_RECORDS: Mutex<()> = Mutex::new(());
+
+pub(crate) fn record_mint(root: &Path, mint: Mint) -> Result<()> {
+    let body = format!(
+        "{MINT_HEADER}{}\n{}",
+        mint.id.to_hex(),
+        mint.bound.map(Binding::encode).unwrap_or_default()
+    );
+    write_atomically(root, MINT_FILE_NAME, body.as_bytes(), true)
+}
+
+/// What [`begin`] or [`record_dated_registration`] recorded of the id's mint
+/// under `root`. `None` without the file or for one that does not decode.
+pub fn last_mint(root: &Path) -> Result<Option<Mint>> {
+    let Some(body) = read_text(root, MINT_FILE_NAME)? else {
+        return Ok(None);
+    };
+    Ok(body.strip_prefix(MINT_HEADER).and_then(|body| {
+        let mut lines = body.lines();
+        let id = StorageId::from_hex(lines.next()?)?;
+        let mut rest = lines.peekable();
+        let bound = match rest.peek() {
+            None => None,
+            Some(_) => Some(Binding::decode(rest)?),
+        };
+        Some(Mint { id, bound })
+    }))
+}
+
+/// Remove the mint record under `root`, durably.
+pub fn forget_mint(root: &Path) -> Result<()> {
+    remove_record(root, MINT_FILE_NAME)
+}
+
 /// [`record_registration`] for a registration the control plane dated, which
 /// a rotation can then be bound to ([`registration_binding`]).
 ///
-/// The rotation record moves first: one bound to the registration just
-/// before this one, under the id the directory has now, is bound to this
-/// one. A crash before the registration record leaves the directory reading
-/// as older than its registration, which rotates it again.
+/// The rotation and mint records move first: one bound to the registration
+/// just before this one, under the id the directory has now, is bound to this
+/// one. An unbound mint record is bound to this one too: only the run that
+/// minted the id keeps it unbound that long. A crash before the registration
+/// record leaves the directory reading as older than its registration, which
+/// rotates it again.
 pub fn record_dated_registration(root: &Path, registration: Binding) -> Result<()> {
+    let _rotation = ID_RECORDS.lock();
+    let current = storage_identity::load(root)?;
+    let follows = |bound: Binding| {
+        bound.registered_at_millis == registration.registered_at_millis
+            && bound.incarnation.checked_add(1) == Some(registration.incarnation)
+    };
     if let Some(rotation) = last_rotation(root)?
-        && storage_identity::load(root)? == Some(rotation.to)
-        && rotation.bound.is_some_and(|bound| {
-            bound.registered_at_millis == registration.registered_at_millis
-                && bound.incarnation.checked_add(1) == Some(registration.incarnation)
-        })
+        && current == Some(rotation.to)
+        && rotation.bound.is_some_and(follows)
     {
         record_rotation(
             root,
             Rotation {
                 bound: Some(registration),
                 ..rotation
+            },
+        )?;
+    }
+    if let Some(mint) = last_mint(root)?
+        && current == Some(mint.id)
+        && mint.bound.is_none_or(follows)
+    {
+        record_mint(
+            root,
+            Mint {
+                bound: Some(registration),
+                ..mint
             },
         )?;
     }
@@ -904,14 +1245,29 @@ pub fn watch_poison(root: &Path) {
             watched.push(root.to_path_buf());
         }
     }
-    if crate::disk_log::any_log_poisoned() {
-        forget_watched();
+    if poisoned_in_process(root) {
+        forget_watched(root);
     }
 }
 
-/// [`forget_boot`] on every directory [`watch_poison`] was given.
-pub(crate) fn forget_watched() {
+/// [`forget_boot`] on every directory [`watch_poison`] was given, after a
+/// failure on `poisoned`, a path under one of them or anywhere else in the
+/// process.
+pub(crate) fn forget_watched(poisoned: &Path) {
+    #[cfg(feature = "sim")]
+    let broker = crate::fs::root_of(poisoned);
+    #[cfg(feature = "sim")]
+    if let Some(tree) = broker.as_deref().and_then(crate::fs::tree_at) {
+        tree.note_poisoned();
+    }
+    #[cfg(not(feature = "sim"))]
+    let _ = poisoned;
     for root in WATCHED.lock().iter() {
+        // A simulation runs many brokers in one process, one per root.
+        #[cfg(feature = "sim")]
+        if crate::fs::root_of(root) != broker {
+            continue;
+        }
         if let Err(err) = forget_boot(root) {
             tracing::error!(
                 root = %root.display(),
@@ -921,6 +1277,19 @@ pub(crate) fn forget_watched() {
             );
         }
     }
+}
+
+/// Whether a log of the process `root`'s broker runs in was poisoned. Under a
+/// simulation that is the broker of `root`'s simulated root, since it last
+/// booted.
+fn poisoned_in_process(root: &Path) -> bool {
+    #[cfg(feature = "sim")]
+    if let Some(broker) = crate::fs::root_of(root) {
+        return crate::fs::tree_at(&broker).is_some_and(|tree| tree.poisoned());
+    }
+    #[cfg(not(feature = "sim"))]
+    let _ = root;
+    crate::disk_log::any_log_poisoned()
 }
 
 /// What the record under `root` says, judged against the id now there.
@@ -1034,6 +1403,50 @@ fn write(root: &Path, record: &[u8], durable: bool) -> Result<()> {
     write_atomically(root, FILE_NAME, record, durable)
 }
 
+/// The root files the retired hybrid engine kept: `copy-trust`, which named
+/// the copies a leader had vouched for, and `copy-trust-kept`, with their
+/// temporaries. Nothing reads them; a start removes them unread.
+const RETIRED_FILE_NAMES: &[&str] = &[
+    "copy-trust",
+    "copy-trust.tmp",
+    "copy-trust-kept",
+    "copy-trust-kept.tmp",
+];
+
+/// Remove the [`RETIRED_FILE_NAMES`] under `root`, synced with the
+/// directory when one was there.
+///
+/// Not on a root that still holds hybrid shard data in any store: a rollback
+/// to 0.7 would read a missing `copy-trust` as a fresh one and forget which
+/// copies it doubted. The broker refuses such a root before it gets here; this
+/// covers any caller that does not. The scan of every shard directory runs
+/// only when a retired file is there to remove.
+fn remove_retired(root: &Path) -> Result<()> {
+    let mut any = false;
+    for name in RETIRED_FILE_NAMES {
+        any |= crate::fs::try_exists(root.join(name)).map_err(StorageError::Io)?;
+    }
+    if !any {
+        return Ok(());
+    }
+    #[cfg(feature = "raft")]
+    if crate::raft_copy::hybrid_data_under(root)?.is_some() {
+        return Ok(());
+    }
+    let mut removed = false;
+    for name in RETIRED_FILE_NAMES {
+        match crate::fs::remove_file(root.join(name)) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+    }
+    if removed {
+        crate::io::sync_dir(root).map_err(StorageError::Io)?;
+    }
+    Ok(())
+}
+
 /// A crash leaves the old record or the new one, never a mix. With `durable`
 /// the record and the rename are synced.
 ///
@@ -1078,7 +1491,7 @@ pub(crate) fn durable_change<T>(
         // What this broker vouched for may now be lost like a poisoned log's
         // acknowledged records, so it is treated as one.
         crate::disk_log::note_lost_durability();
-        forget_watched();
+        forget_watched(dir);
     }
     result
 }

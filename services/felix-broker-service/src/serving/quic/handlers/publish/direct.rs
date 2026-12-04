@@ -86,7 +86,12 @@ pub async fn resolve_publish(
     let mut scratch = String::new();
     let route = resolve_route(
         broker,
-        Authority { ingress, lease },
+        // Its callers are cluster members, which route through `ingress`.
+        Authority {
+            ingress,
+            lease,
+            engine: None,
+        },
         &mut cache,
         &mut scratch,
         tenant_id,
@@ -102,7 +107,7 @@ pub async fn resolve_publish(
             fenced,
         } => Ok(Resolution::Local(LocalTarget {
             handle,
-            shard: shard_key_at(ingress, tenant_id, namespace, stream, shard),
+            shard: shard_key_at(ingress, None, tenant_id, namespace, stream, shard),
             generation,
             fenced,
         })),
@@ -147,9 +152,12 @@ pub async fn publish_direct(
     {
         let proposed =
             proposed.map_err(|refused| DirectPublishError::NotWritten(refused.into_anyhow()))?;
-        return proposed
-            .complete()
-            .await
+        // The delivery is finished here too, rather than on a task spawned
+        // for it, before the caller hears.
+        let mut answer = None;
+        proposed.complete_then(|result| answer = Some(result)).await;
+        return answer
+            .expect("answered")
             .map_err(|err| DirectPublishError::OutcomeUnknown(err.into()));
     }
     let mut held = fenced;
@@ -172,6 +180,7 @@ pub async fn publish_direct(
         |result| answer = Some(result),
     )
     .await;
+    let answer = answer.map(|result| fence::answer(ingress, shard.as_ref(), generation, result));
     match answer {
         Some(Ok(first)) => Ok(first),
         Some(Err(err)) => Err(DirectPublishError::OutcomeUnknown(err)),

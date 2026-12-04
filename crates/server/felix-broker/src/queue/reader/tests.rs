@@ -797,7 +797,7 @@ async fn a_claim_from_before_a_new_term_is_still_settled() {
     assert_eq!(payloads(&first), ["a", "b", "c"]);
     fx.reader.reset_shard(T, NS, S, 0).await;
     // What the serving layer does before a settle.
-    fx.reader.inherit_below(&key, 4).await.expect("inherit");
+    fx.reader.inherit_below(&key, 4, 0).await.expect("inherit");
 
     // Out of order: 2 is held until 1 closes the run.
     fx.reader
@@ -928,7 +928,7 @@ async fn a_group_steps_over_membership_and_counter_records() {
         headers: None,
     };
     fx.log
-        .append_v9_for_tests(
+        .append_at_generation_for_tests(
             &[
                 record(felix_storage::log::RecordMark::Membership, b"set"),
                 record(felix_storage::log::RecordMark::CounterDelta, b"add"),
@@ -1085,4 +1085,36 @@ async fn a_committed_ack_marks_its_shard_appended() {
         appended.take().contains(slot),
         "the ack did not mark the shard"
     );
+}
+
+/// The normalized set finds a shard by a borrowed group key whatever the
+/// group, and only when every part of the shard's name matches.
+#[test]
+fn a_normalized_shard_is_found_by_a_borrowed_key() {
+    let key = |tenant: &str, namespace: &str, stream: &str, shard: u32, group: &str| GroupKey {
+        tenant_id: tenant.to_string(),
+        namespace: namespace.to_string(),
+        stream: stream.to_string(),
+        shard,
+        group: group.to_string(),
+    };
+    let mut set: HashSet<NormalizedShard> = HashSet::default();
+    set.insert(NormalizedShard {
+        tenant_id: T.to_string(),
+        namespace: NS.to_string(),
+        stream: S.to_string(),
+        shard: 1,
+    });
+    assert!(set.contains(&key(T, NS, S, 1, G) as &dyn ShardName));
+    assert!(set.contains(&key(T, NS, S, 1, "other") as &dyn ShardName));
+    for other in [
+        key("t2", NS, S, 1, G),
+        key(T, "ns2", S, 1, G),
+        key(T, NS, "s2", 1, G),
+        key(T, NS, S, 2, G),
+        // Parts that concatenate alike are still different shards.
+        key("t1n", "s", S, 1, G),
+    ] {
+        assert!(!set.contains(&other as &dyn ShardName), "{other:?}");
+    }
 }

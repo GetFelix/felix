@@ -18,7 +18,10 @@ pub(crate) struct FakeLink {
     statuses: Arc<Mutex<HashMap<&'static str, StatusCode>>>,
     floors: Arc<Mutex<Vec<Vec<felix_replication::controlplane_link::RaftFloor>>>>,
     copy_ids: Arc<Mutex<Vec<felix_replication::controlplane_link::RaftCopyId>>>,
+    reform_reports: Arc<Mutex<Vec<serde_json::Value>>>,
+    reform_alone: Arc<Mutex<Vec<serde_json::Value>>>,
     failing: Arc<Mutex<std::collections::HashSet<&'static str>>>,
+    delays: Arc<Mutex<HashMap<&'static str, Duration>>>,
 }
 
 impl FakeLink {
@@ -28,7 +31,7 @@ impl FakeLink {
     }
 
     /// Answer `call` with an empty body and this status.
-    #[cfg_attr(not(feature = "sim"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn status(self, call: &'static str, status: StatusCode) -> Self {
         self.statuses.lock().unwrap().insert(call, status);
         self
@@ -38,6 +41,14 @@ impl FakeLink {
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn fail(self, call: &'static str) -> Self {
         self.failing.lock().unwrap().insert(call);
+        self
+    }
+
+    /// Answer `call` only after `delay`, as a control plane that is slow to
+    /// answer.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) fn delay(self, call: &'static str, delay: Duration) -> Self {
+        self.delays.lock().unwrap().insert(call, delay);
         self
     }
 
@@ -51,6 +62,12 @@ impl FakeLink {
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn copy_ids(&self) -> Vec<felix_replication::controlplane_link::RaftCopyId> {
         self.copy_ids.lock().unwrap().clone()
+    }
+
+    /// Each reform-reports body, in the order it was sent.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
+    pub(crate) fn reform_reports(&self) -> Vec<serde_json::Value> {
+        self.reform_reports.lock().unwrap().clone()
     }
 
     /// Answer `call` by its reply again, not by a status set earlier.
@@ -132,15 +149,6 @@ impl ControlPlaneLink for FakeLink {
         self.answer("assignment_changes")
     }
 
-    async fn replica_status(
-        &self,
-        _: Option<&str>,
-        _: &str,
-        _: &(impl Serialize + Sync),
-    ) -> Result<LinkResponse> {
-        self.answer("replica_status")
-    }
-
     async fn report_raft_floors(
         &self,
         _: Option<&str>,
@@ -158,24 +166,39 @@ impl ControlPlaneLink for FakeLink {
         report: &felix_replication::controlplane_link::RaftCopyId,
     ) -> Result<LinkResponse> {
         self.copy_ids.lock().unwrap().push(report.clone());
+        let delay = self
+            .delays
+            .lock()
+            .unwrap()
+            .get("report_raft_copy_id")
+            .copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.answer("report_raft_copy_id")
     }
 
-    async fn confirmed_assignment(
-        &self,
-        _: Option<&str>,
-        _: &felix_router::ShardKey,
-        _: Duration,
-    ) -> Result<LinkResponse> {
-        self.answer("confirmed_assignment")
+    async fn reform_surveys(&self, _: Option<&str>, _: &str) -> Result<LinkResponse> {
+        self.answer("reform_surveys")
     }
 
-    async fn confirmed_assignments(
+    async fn reform_reports(
         &self,
         _: Option<&str>,
-        _: &[felix_router::ShardKey],
-        _: Duration,
+        _: &str,
+        body: &serde_json::Value,
     ) -> Result<LinkResponse> {
-        self.answer("confirmed_assignments")
+        self.reform_reports.lock().unwrap().push(body.clone());
+        self.answer("reform_reports")
+    }
+
+    async fn reform_alone(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        body: &serde_json::Value,
+    ) -> Result<LinkResponse> {
+        self.reform_alone.lock().unwrap().push(body.clone());
+        self.answer("reform_alone")
     }
 }

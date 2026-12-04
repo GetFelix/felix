@@ -21,24 +21,22 @@
 //! The design is in `docs/per-shard-raft.md`, "Group and member identity",
 //! and the rules are the ones `docs/formal/FelixRaftIdentity.tla` checks.
 
-mod copy_file;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the re-form command, not built yet, calls it")
-)]
-mod epoch_file;
+mod alone;
+mod base_discard;
+mod base_pull;
+pub(crate) mod copy_file;
+pub(crate) mod epoch_file;
+mod fresh_epoch;
 mod gate;
 mod judge;
 mod marks;
 mod placement_ack;
 mod reclaim;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the re-form command, not built yet, calls it")
-)]
 mod reform;
 mod report;
+mod restore;
 mod rotated_by;
+mod staging;
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "the re-form command, not built yet, calls it")
@@ -47,12 +45,12 @@ mod start;
 mod stop_file;
 #[cfg(test)]
 pub(crate) mod tests;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the re-form command, not built yet, calls it")
-)]
 mod vouch;
+mod wire;
 
+pub use alone::{Alone, AlonePlan, Aloned, EpochRecord, LocalRecord, ReadCopy};
+pub use base_discard::{BaseDiscard, MAX_BASE_DISCARDS, discard_wait, request_discard};
+pub use base_pull::{BaseCheck, Mismatch};
 pub use copy_file::CopyFile;
 #[allow(
     unused_imports,
@@ -60,18 +58,22 @@ pub use copy_file::CopyFile;
 )]
 pub(crate) use epoch_file::{EpochAt, EpochFile};
 pub use epoch_file::{EpochBase, EpochLogId};
+pub use fresh_epoch::{FreshEpoch, abandon_start_due, write_fresh_epoch};
 pub use gate::{Behind, ControlPlaneCopy, Evidence, Gate, GatePassed, Unchecked, check};
 pub use judge::{
     CopyRoot, KeptCopy, OpenedCopy, RotateReason, Rotation, highest_reserved,
-    holds_log_without_copy, kept_copies, reached_before,
+    holds_log_without_copy, hybrid_data_under, hybrid_log_under, kept_copies, reached_before,
 };
+pub(crate) use marks::sequence_before;
 pub use marks::{CopyMarks, MarkLog};
 pub use placement_ack::{
     MAX_PLACEMENT_ACK_AHEAD, ack_placement_incarnation, acked_placement_incarnation,
     all_acked_placement_incarnation, copy_delete_is_void, placement_ack_in_bound,
     restored_placement_incarnation,
 };
-pub use reclaim::{CurrentCopy, HeldCopy, HeldReason, KeptReport, reclaim_kept};
+pub use reclaim::{
+    CurrentCopy, HeldCopy, HeldReason, HeldReservations, KeptReport, ReservationRead, reclaim_kept,
+};
 #[allow(
     unused_imports,
     reason = "the re-form command, not built yet, uses them"
@@ -80,24 +82,34 @@ pub(crate) use reform::{
     BrokerCopies, CopyRead, KeptLog, kept_logs, read_copies, read_copy, read_kept,
 };
 pub use report::{MembershipReader, VoterSets, build_report};
+pub use restore::restore_copy;
 #[allow(
     unused_imports,
     reason = "the re-form command, not built yet, uses them"
 )]
 pub(crate) use rotated_by::RotatedBy;
+pub use staging::{Staging, StagingStore, discard as discard_staged};
+pub use start::{ADOPTING, GapFold, adopt_staged, start_due, started_in};
 #[allow(
     unused_imports,
     reason = "the re-form command, not built yet, uses them"
 )]
 pub(crate) use start::{AcceptLoss, CopyStart, LossNotAccepted, Role, Start, building, start_copy};
 pub use stop_file::{StoppedCopy, stop, stopped};
-pub use vouch::{BrokerReport, GroupRecord, VoterId};
+#[cfg(test)]
+pub(crate) use vouch::plan_reform;
+pub use vouch::{
+    BrokerReport, DEFAULT_OFFSET_GAP, GroupRecord, MAX_OFFSET_GAP, MIN_OFFSET_GAP,
+    RESTORE_OFFSETS_PER_MILLI, RestoreAt, VoterId,
+};
 #[allow(
     unused_imports,
     reason = "the re-form command, not built yet, uses them"
 )]
-pub(crate) use vouch::{
-    Key, Marked, ReformPlan, Refused, Source, Voter, VoterSource, plan_reform, probes,
+pub(crate) use vouch::{Key, Marked, ReformPlan, Refused, Source, Voter, VoterSource, probes};
+pub use wire::{
+    PlanView, REPORT_VERSION, SurveyStep, VersionMismatch, WireBase, WireCopy, WireFloor,
+    WireReport, WireRotated, WireStart, first_probes, plan_starts, survey_step,
 };
 
 use std::path::Path;
@@ -106,10 +118,19 @@ use std::time::Duration;
 
 use crate::raft_log::LogPoint;
 
-/// The group epoch of the copy in `dir`: how many re-forms its log went
-/// through, from `raft-epoch`, and 0 for a copy that never re-formed.
-pub fn group_epoch(dir: &Path) -> std::io::Result<u64> {
-    Ok(epoch_file::load(dir)?.map_or(0, |file| file.epoch()))
+/// The group epoch `dir`'s `raft-epoch` names: how many re-forms the
+/// copy's log went through. `None` when the copy has no `raft-epoch`, which
+/// is epoch 0 only while the group never re-formed: a learner placed fresh
+/// in a later epoch and a restore older than the epoch have none either.
+/// See `docs/per-shard-raft.md`, "A copy's group epoch".
+pub fn group_epoch(dir: &Path) -> std::io::Result<Option<u64>> {
+    Ok(epoch_file::load(dir)?.map(|file| file.epoch()))
+}
+
+/// The base the copy in `dir` started its latest epoch from, `None` at
+/// epoch 0. A voter serves a learner's pull of the base from it.
+pub fn latest_base(dir: &Path) -> std::io::Result<Option<EpochBase>> {
+    Ok(epoch_file::load(dir)?.and_then(|file| file.bases.last().copied()))
 }
 
 /// A saved vote as the marks keep it: the generation (term plus one), the

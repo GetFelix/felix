@@ -1,13 +1,12 @@
 //! The log every store in this crate is built on: offsets, records, and the
 //! [`AppendOnlyLog`] trait that [`crate::DiskLog`] implements.
 
+pub mod conditional;
 mod config;
 #[cfg(test)]
 mod tests;
 
-pub use config::{
-    FsyncMode, GenerationGate, LogConfig, OffloadTarget, Retention, RetentionHold, SealedFileCache,
-};
+pub use config::{FsyncMode, LogConfig, OffloadTarget, Retention, RetentionHold, SealedFileCache};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -80,12 +79,10 @@ pub struct AppendRecord {
     pub timestamp_micros: u64,
     pub mark: RecordMark,
     /// The principal that published the record, stored with it. At most
-    /// [`crate::segment::format::MAX_PUBLISHER_BYTES`]; a record with one
-    /// needs storage format v6, so a log moves onto it only when it writes one.
+    /// [`crate::segment::format::MAX_PUBLISHER_BYTES`].
     pub publisher: Option<Bytes>,
     /// The record's key and headers, already encoded. Storage keeps the bytes
-    /// as given. A record with them needs storage format v8, so a log moves
-    /// onto it only when it writes one. Boxed so a record without them is
+    /// as given. Boxed so a record without them is
     /// no larger than before: records are moved one by one on every append.
     pub headers: Option<Box<Bytes>>,
 }
@@ -109,6 +106,12 @@ pub enum RecordMark {
     /// entry per record, and a leader change can put other records between
     /// them. v9 only.
     Piece(BatchPiece),
+    /// A record of a conditional batch on a Raft log, kept at its expected
+    /// offset. A leader change can commit only a prefix of such a batch, so a
+    /// reader treats the record as data only once the batch's last record is
+    /// in the log; see [`conditional`] and `docs/storage-format.md`,
+    /// "Conditional batches". v9 only.
+    CondPiece(CondPiece),
     /// A leader's first record at its generation, written before it serves.
     /// It is what lets the leader's quorum mark cover records it inherited;
     /// no reader outside replication ever sees it. The payload is the
@@ -125,26 +128,25 @@ pub enum RecordMark {
     /// below it in the background. Storage does not check that `floor` is
     /// at or below the record's own offset; the caller must. The payload is
     /// the trimming caller's headers, in the broker's layout. [`AppendOnlyLog::read_range`] skips the record;
-    /// [`AppendOnlyLog::read_range_with_trims`] returns it. Needs a v7
-    /// segment, so a log moves onto v7 only when it writes one. See
+    /// [`AppendOnlyLog::read_range_with_trims`] returns it. See
     /// `docs/storage-format.md`, "Trim records".
     Trim { floor: Offset },
     /// A change to the shard's replica set, committed through the log. The
-    /// payload is the engine's. Only a v9 segment holds one, and nothing
-    /// writes one yet.
+    /// payload is the engine's. Only a Raft log writes one, for each
+    /// membership entry.
     Membership,
     /// A signed add to a counter, for a cache shard whose counters share its
-    /// log. The payload is the counter store's. v9 only, and nothing writes
+    /// log. The payload is the counter store's. Nothing writes
     /// one yet.
     CounterDelta,
     /// The running sum of every counter, written when counter deltas are
-    /// compacted. The payload is the counter store's. v9 only, and nothing
+    /// compacted. The payload is the counter store's. Nothing
     /// writes one yet.
     CounterCheckpoint,
     /// A consumer group's write on a Raft stream shard: an acknowledgement
     /// run closing, a dead letter, a seek, a delete. Every member folds them
     /// in log order into the same group table. The payload is the broker's
-    /// (`GroupEntry`). v9 only, and only a Raft log takes one.
+    /// (`GroupEntry`). Only a Raft log takes one.
     Group,
 }
 
@@ -169,16 +171,41 @@ pub struct BatchPiece {
     pub len: u32,
 }
 
+/// A record's place in a conditional batch. A batch of `len` records takes
+/// consecutive offsets, the record at `position` the batch's first offset
+/// plus `position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CondPiece {
+    /// The record's place in the batch, from zero.
+    pub position: u32,
+    /// Records in the whole batch. Never zero, and above `position`.
+    pub len: u32,
+}
+
+impl CondPiece {
+    /// Whether this is the batch's last record.
+    pub fn is_last(&self) -> bool {
+        self.position.checked_add(1) == Some(self.len)
+    }
+}
+
 impl RecordMark {
     /// Whether a client reads the record: an event or cache entry, or a
     /// commit record holding one. Generation-start, trim, membership,
     /// counter and group records belong to storage and replication, and every client
     /// read skips them. A skipped record keeps its offset, so a reader sees
     /// the gap and can tell it from a drop; see `docs/storage-format.md`,
-    /// "Record kinds".
+    /// "Record kinds". A conditional piece is data only once its batch is
+    /// whole, which takes the records after it: see
+    /// [`conditional`].
     pub fn is_data(&self) -> bool {
         match self {
-            Self::None | Self::Opens(_) | Self::Continues | Self::Piece(_) | Self::Commit => true,
+            Self::None
+            | Self::Opens(_)
+            | Self::Continues
+            | Self::Piece(_)
+            | Self::CondPiece(_)
+            | Self::Commit => true,
             Self::GenerationStart
             | Self::Trim { .. }
             | Self::Membership
@@ -188,11 +215,13 @@ impl RecordMark {
         }
     }
 
-    /// Whether only a v9 segment may hold the record.
+    /// Whether only a Raft log may write the record: replication of a
+    /// stream log cannot carry it.
     pub fn needs_generation(&self) -> bool {
         matches!(
             self,
             Self::Piece(_)
+                | Self::CondPiece(_)
                 | Self::Membership
                 | Self::CounterDelta
                 | Self::CounterCheckpoint
@@ -323,9 +352,8 @@ pub struct LogRecord {
     /// Boxed for the same reason as [`AppendRecord::headers`].
     pub headers: Option<Box<Bytes>>,
     /// The generation of the leader that wrote the record, kept in its
-    /// header from segment format v9. `None` for a record in an older
-    /// segment.
-    pub generation: Option<u64>,
+    /// header, or [`UNKNOWN_WRITER`].
+    pub generation: u64,
 }
 
 /// The files a shard's log keeps open while it is not being read: the active
@@ -338,14 +366,15 @@ pub struct LogRecord {
 /// cost per shard. The broker's open-file check counts this for each shard.
 pub const FDS_PER_SHARD_LOG: usize = 6;
 
-/// The generation a v9 segment stamps on a record whose writer nobody knows:
-/// one a sender held in an older segment, where no generation was kept. It
-/// is never compared: it neither raises nor breaks the floor. Generation 0 is
-/// also a shard's first, which loses nothing: no record precedes it.
+/// The generation stamped on a record whose writer nobody vouches for: every
+/// append to a log that is not a Raft log, and a copied record whose sender
+/// did not know its writer. It is never compared: it neither raises nor
+/// breaks the floor. Generation 0 is also a shard's first, which loses
+/// nothing: no record precedes it.
 pub const UNKNOWN_WRITER: u64 = 0;
 
-/// Which generation wrote the records of a batch, for a log whose segment
-/// stamps each record with one (format v9). An older segment ignores it.
+/// Which generation wrote the records of a batch. Every record is stamped
+/// with one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WrittenBy {
     /// This log's own leader: the generation it leads at
@@ -360,7 +389,8 @@ pub enum WrittenBy {
     /// [`UNKNOWN_WRITER`] covers records whose writer the sender did not know.
     Writers(Vec<Epoch>),
     /// Records copied from a sender that did not say which generations wrote
-    /// them. A v9 segment refuses them.
+    /// them. A Raft log refuses them; any other log stamps them
+    /// [`UNKNOWN_WRITER`].
     Unknown,
 }
 
@@ -385,8 +415,6 @@ pub struct SegmentDescriptor {
     pub base_offset: Offset,
     pub last_offset: Offset,
     pub size_bytes: u64,
-    /// The layout version in the segment header, which sets the record header size.
-    pub version: u16,
 }
 
 /// Names one shard's log. Caches and counters reuse it, with the cache or

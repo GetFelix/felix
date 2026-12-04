@@ -21,19 +21,24 @@ use openraft::raft::{VoteRequest, VoteResponse};
 use openraft::{Config, SnapshotPolicy, Vote};
 use tokio_util::sync::CancellationToken;
 
+use super::executor::GroupThreads;
 use super::group::driver::MembershipProgress;
 use super::group::placed::{self, Placement};
 use super::group::{self, Group, Timers};
+use super::install::Unsendable;
 use super::membership::Target;
-use super::network::{Addressee, RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request};
+use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request};
 use super::propose::Clock;
 use super::reach::Reach;
 use super::ticker;
 use super::types::{GroupId, MemberId, ShardTypes};
-use crate::driver::WriteFence;
+use crate::engine::WriteFence;
 use crate::engine::{EngineHost, Host};
-use crate::quorum::ShardServing;
 use crate::{ShardKey, ShardKind};
+
+mod admission;
+
+pub(crate) use admission::Admission;
 
 /// How often a kept-copy reclaim that waits only on a commit save looks
 /// again. A Raft log saves its commit at most this often.
@@ -52,6 +57,10 @@ pub struct RuntimeConfig {
     /// out at the first timer check after this has passed, so with the
     /// default tick a busy leader sends one every 250 ms.
     pub heartbeat: Duration,
+    /// The longest a call to a peer waits for its answer. See
+    /// [`Self::peer_deadline`], which also keeps it under the election
+    /// timeout.
+    pub max_peer_deadline: Duration,
     /// How often it sends one once the group is idle: no entry sent for
     /// [`Self::idle_after`]. A follower of an idle leader waits three of
     /// these before it may stand, so a dead leader of an idle group is
@@ -111,6 +120,30 @@ pub struct RuntimeConfig {
     /// drains in a quarter of `election_min`. 0 takes the bound off.
     /// See `docs/per-shard-raft.md`, "Many groups electing at once".
     pub max_elections_at_once: usize,
+    /// How many group threads run the groups' openraft tasks, a few groups
+    /// to each, so wakes inside a group stay on one thread. `0` runs them
+    /// on the runtime each group is opened on. Defaults to
+    /// one per four cores, at most 8, and none under eight cores. See
+    /// docs/per-shard-raft.md, "Group threads".
+    pub group_threads: usize,
+    /// How many threads run cache groups, apart from the stream groups.
+    /// `0` places them as stream groups are placed. Defaults to as many as
+    /// `group_threads`, and one from four cores up where stream groups get
+    /// none.
+    pub cache_threads: usize,
+    /// How long a leader holds an append that carries only a new commit
+    /// index, for the next append to carry it instead. With no write after
+    /// a commit, followers learn it this much later. Shorter than
+    /// `heartbeat`. See docs/per-shard-raft.md, "A commit goes on the next
+    /// append".
+    pub commit_hold: Duration,
+    /// How long a heartbeat waits for others to the same broker, so the
+    /// heartbeats of every group handed off within it go as one message.
+    /// Appends that carry entries never wait. It only ages a leader's lease:
+    /// the lease counts from when openraft handed the heartbeat off, before
+    /// this wait. Shorter than `heartbeat`; zero sends each on its own. See
+    /// docs/per-shard-raft.md, "Heartbeats sent together".
+    pub beat_window: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -118,6 +151,7 @@ impl Default for RuntimeConfig {
         Self {
             tick: Duration::from_millis(50),
             heartbeat: Duration::from_millis(200),
+            max_peer_deadline: Duration::from_millis(800),
             idle_heartbeat: Duration::from_secs(2),
             idle_after: Duration::from_secs(5),
             election_min: Duration::from_secs(1),
@@ -135,6 +169,10 @@ impl Default for RuntimeConfig {
             append_entries: 1024,
             placement: Placement::default(),
             max_elections_at_once: 64,
+            group_threads: default_group_threads(),
+            cache_threads: default_cache_threads(),
+            commit_hold: Duration::from_millis(1),
+            beat_window: Duration::from_millis(1),
         }
     }
 }
@@ -166,15 +204,96 @@ pub struct ElectionLoad {
 /// last piece's answer waits for the install as well.
 pub(super) const SNAPSHOT_PIECE_MILLIS: u64 = 10_000;
 
+/// One group thread per four cores the process may use, at most 8.
+///
+/// Under eight cores there are none. The broker runtime already runs a
+/// worker per core, so a group thread there is one more runnable thread
+/// than the machine has cores, and with so few workers there are few
+/// cross-worker wakes for it to save.
+pub(crate) fn default_group_threads() -> usize {
+    group_threads_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+pub(crate) fn group_threads_for(cores: usize) -> usize {
+    if cores < 8 { 0 } else { (cores / 4).min(8) }
+}
+
+/// `count` group threads, or none. A broker that cannot start them runs its
+/// groups on its own runtime, which is slower but the same otherwise.
+fn start_group_threads(count: usize) -> Option<GroupThreads> {
+    if count == 0 {
+        return None;
+    }
+    GroupThreads::start(count)
+        .inspect_err(|err| {
+            tracing::warn!(error = %err, count, "could not start Raft group threads, so groups run on the broker runtime");
+        })
+        .ok()
+}
+
+pub(crate) fn default_cache_threads() -> usize {
+    cache_threads_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+/// As many cache group threads as stream group threads, and one from four
+/// cores up where stream groups have none. Separate threads keep a cache's
+/// core from queueing behind stream groups opened in bulk, which left lease
+/// reads waiting seconds (#3470, #3577). Under four cores every group shares
+/// the broker runtime, which has too few workers to give one up.
+pub(crate) fn cache_threads_for(cores: usize) -> usize {
+    match group_threads_for(cores) {
+        0 if cores >= 4 => 1,
+        threads => threads,
+    }
+}
+
+/// Cache groups' own threads, or none when `count` is 0. Tenants size
+/// caches themselves, so they are not assumed few.
+fn start_cache_threads(count: usize) -> Option<GroupThreads> {
+    if count == 0 {
+        return None;
+    }
+    GroupThreads::start_named(count, "felix-raft-group-cache")
+        .inspect_err(|err| {
+            tracing::warn!(error = %err, "could not start the Raft cache group threads, so cache groups share the stream groups' threads");
+        })
+        .ok()
+}
+
 fn wall_clock_micros() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |now| now.as_micros() as u64)
 }
 
 impl RuntimeConfig {
+    /// How long a leader waits for a follower's answer to an append or a
+    /// heartbeat, and a follower for its leader's to a written report,
+    /// before it gives the call up and tries again. A shard cannot commit
+    /// over a link whose round trip is longer.
+    ///
+    /// It is [`Self::max_peer_deadline`], 800 ms by default, cut to the
+    /// shortest election timeout less one heartbeat where that is shorter,
+    /// and never under the heartbeat. The lease is not stretched by it: it
+    /// counts from when a message was handed off, never from its answer.
+    pub fn peer_deadline(&self) -> Duration {
+        self.max_peer_deadline
+            .min(self.election_min.saturating_sub(self.heartbeat))
+            .max(self.heartbeat)
+    }
+
     pub(crate) fn raft(&self, kind: ShardKind) -> Result<Config, InvalidTimers> {
         if self.tick.is_zero() {
             return Err(InvalidTimers("the tick interval is zero".into()));
+        }
+        if self.commit_hold >= self.heartbeat {
+            return Err(InvalidTimers(
+                "the commit hold is not shorter than the heartbeat".into(),
+            ));
+        }
+        if self.beat_window >= self.heartbeat {
+            return Err(InvalidTimers(
+                "the heartbeat window is not shorter than the heartbeat".into(),
+            ));
         }
         if self.idle_heartbeat < self.heartbeat {
             return Err(InvalidTimers(
@@ -190,7 +309,10 @@ impl RuntimeConfig {
         let millis = |duration: Duration| duration.as_millis() as u64;
         Config {
             cluster_name: "felix-shard".into(),
-            heartbeat_interval: millis(self.heartbeat),
+            // openraft paces nothing by this with its tick off: the node
+            // ticker sends each heartbeat (`Group::tick`). What is left is
+            // the deadline openraft gives every append and heartbeat.
+            heartbeat_interval: millis(self.peer_deadline()),
             election_timeout_min: millis(self.election_min),
             election_timeout_max: millis(self.election_max),
             max_payload_entries: self.append_entries,
@@ -409,6 +531,19 @@ pub struct GroupStatus {
     pub membership: MembershipProgress,
 }
 
+/// A leader's replication to one other member of its group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowerProgress {
+    pub member: MemberId,
+    /// False for a learner, which copies the log without voting.
+    pub voter: bool,
+    /// The last entry the leader knows this member holds. `None` until the
+    /// member's first answer.
+    pub matched: Option<u64>,
+    /// The member answered lately, by the leader's own heartbeat window.
+    pub live: bool,
+}
+
 enum Slot {
     /// Reserved by an open that is still starting the member.
     Opening,
@@ -450,6 +585,9 @@ pub(crate) struct Registry {
     /// How long this broker's vote saves take, for the election bound.
     pub(crate) vote_saves: Arc<ticker::VoteSaves>,
     election_load: parking_lot::Mutex<ElectionLoad>,
+    /// Shard lookups by [`Self::get`] and [`Self::holds`], for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) lookups: AtomicU64,
     /// Makes the ticker's next interval panic.
     #[cfg(test)]
     pub(crate) trip_ticker: std::sync::atomic::AtomicBool,
@@ -485,10 +623,18 @@ impl Registry {
     }
 
     pub(super) fn get(&self, shard: &ShardKey) -> Option<Arc<Group>> {
+        #[cfg(any(test, feature = "testing"))]
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         match self.slots.read().by_shard.get(shard) {
             Some(Slot::Open(group)) => Some(Arc::clone(group)),
             _ => None,
         }
+    }
+
+    fn holds(&self, shard: &ShardKey) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        matches!(self.slots.read().by_shard.get(shard), Some(Slot::Open(_)))
     }
 }
 
@@ -512,6 +658,8 @@ struct Inner {
     registry: Arc<Registry>,
     /// Who is told when a shard opens and closes here.
     host: OnceLock<Arc<dyn EngineHost>>,
+    /// See [`GroupRuntime::report_cache_changes`].
+    cache_changes: OnceLock<Arc<dyn felix_storage::CacheObserver>>,
     /// The clock cache shards opened from here on stamp by.
     clock: parking_lot::RwLock<Clock>,
     stop: CancellationToken,
@@ -521,10 +669,37 @@ struct Inner {
     mark_roots: parking_lot::Mutex<Vec<MarkLog>>,
     placement: Placement,
     placed_budget: Arc<placed::Budget>,
+    /// The members this broker's leaders could not send a snapshot to.
+    unsendable: Arc<Unsendable>,
     /// See [`GroupRuntime::ack_incarnation`].
     acked: Arc<AtomicU64>,
     /// Copies a re-form stopped, by shard: no member runs on them.
     stopped: parking_lot::Mutex<BTreeMap<ShardKey, StoppedMember>>,
+    /// See [`GroupRuntime::admit`].
+    admitted: parking_lot::Mutex<BTreeMap<ShardKey, Arc<Admission>>>,
+    /// See [`GroupRuntime::admit_until`].
+    admitted_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// See [`GroupRuntime::stand_after`].
+    stands_after: OnceLock<CancellationToken>,
+    /// See [`RuntimeConfig::group_threads`].
+    threads: Option<GroupThreads>,
+    /// See [`start_cache_threads`].
+    cache_threads: Option<GroupThreads>,
+    /// The runtime this one was started on: the broker's. Work that must
+    /// not hold up a group thread runs here, such as follower fanout.
+    home: Option<tokio::runtime::Handle>,
+}
+
+impl Inner {
+    /// A place for a new group of `kind`: cache groups on their own thread,
+    /// stream groups on theirs. `None` runs it on the broker runtime.
+    fn place(&self, kind: ShardKind) -> Option<super::executor::Placed> {
+        let threads = match kind {
+            ShardKind::Cache => self.cache_threads.as_ref().or(self.threads.as_ref()),
+            ShardKind::Stream => self.threads.as_ref(),
+        };
+        threads.map(GroupThreads::place)
+    }
 }
 
 /// A copy an open found stopped, which rejoins once a leader is heard
@@ -567,16 +742,18 @@ impl GroupRuntime {
                     started,
                     tick: config.tick.as_millis() as u64,
                     heartbeat: config.heartbeat.as_millis() as u64,
+                    peer_deadline: config.peer_deadline(),
                     idle_heartbeat: config.idle_heartbeat.as_millis() as u64,
                     idle_after: config.idle_after.as_millis() as u64,
                     election_min: config.election_min.as_millis() as u64,
                     election_max: config.election_max.as_millis() as u64,
                     lease: config.lease.as_millis() as u64,
                     max_elections_at_once: config.max_elections_at_once,
+                    commit_hold: config.commit_hold,
                 },
                 raft: Arc::new(config.raft(ShardKind::Stream)?),
                 raft_cache: Arc::new(config.raft(ShardKind::Cache)?),
-                transport,
+                transport: super::beats::Beats::for_config(transport, &config),
                 clock: parking_lot::RwLock::new(Arc::new(wall_clock_micros)),
                 registry: Arc::new(Registry {
                     slots: parking_lot::RwLock::default(),
@@ -586,17 +763,27 @@ impl GroupRuntime {
                     reach: Arc::new(Reach::new(started, config.heartbeat)),
                     vote_saves: Arc::default(),
                     election_load: parking_lot::Mutex::default(),
+                    #[cfg(any(test, feature = "testing"))]
+                    lookups: AtomicU64::new(0),
                     #[cfg(test)]
                     trip_ticker: std::sync::atomic::AtomicBool::new(false),
                 }),
                 host: OnceLock::new(),
+                cache_changes: OnceLock::new(),
                 stop: CancellationToken::new(),
                 ticker: parking_lot::Mutex::new(None),
                 mark_roots: parking_lot::Mutex::default(),
                 placed_budget: Arc::new(placed::Budget::new(&config.placement)),
+                unsendable: Arc::default(),
                 acked: Arc::default(),
                 stopped: parking_lot::Mutex::default(),
+                admitted: parking_lot::Mutex::default(),
+                admitted_until: parking_lot::Mutex::default(),
+                stands_after: OnceLock::new(),
                 placement: config.placement,
+                threads: start_group_threads(config.group_threads),
+                cache_threads: start_cache_threads(config.cache_threads),
+                home: tokio::runtime::Handle::try_current().ok(),
             }),
         })
     }
@@ -608,12 +795,18 @@ impl GroupRuntime {
     ///
     /// Call it before the first [`Self::open_copy`]: a group opened earlier
     /// reports to nobody. Only the first call counts.
-    pub fn report_to<S, F>(&self, serving: Arc<S>, fence: Arc<F>)
+    pub fn report_to<F>(&self, fence: Arc<F>)
     where
-        S: ShardServing + ?Sized + 'static,
         F: WriteFence + ?Sized + 'static,
     {
-        self.set_host(Arc::new(Host::new(serving, fence)));
+        self.set_host(Arc::new(Host::new(fence)));
+    }
+
+    /// Tell `observer` of every change a cache shard's applied entries make
+    /// here, for cache watches. Call it before the first
+    /// [`Self::open_copy`], as [`Self::report_to`]. Only the first call counts.
+    pub fn report_cache_changes(&self, observer: Arc<dyn felix_storage::CacheObserver>) {
+        let _ = self.inner.cache_changes.set(observer);
     }
 
     #[cfg(test)]
@@ -623,6 +816,16 @@ impl GroupRuntime {
 
     pub(crate) fn set_host(&self, host: Arc<dyn EngineHost>) {
         let _ = self.inner.host.set(host);
+    }
+
+    /// Members opened from here on vote and replicate but do not stand,
+    /// take their old leadership back or take a transfer until `registered`
+    /// is cancelled. For a broker that opens its members before it has
+    /// registered: it serves no client yet, so a group it led would serve
+    /// nobody while a peer that could lead it waits. Only the first call
+    /// counts.
+    pub fn stand_after(&self, registered: CancellationToken) {
+        let _ = self.inner.stands_after.set(registered);
     }
 
     pub(crate) fn start_ticker(&self) {
@@ -650,9 +853,21 @@ impl GroupRuntime {
     /// broker opens its members through [`Self::open_copy`].
     #[cfg(any(test, feature = "testing"))]
     pub async fn open(&self, group: GroupId, copy: u64, log: DiskLog) -> Result<(), OpenError> {
+        self.open_in_epoch(group, 0, copy, log).await
+    }
+
+    /// As [`Self::open`], for a copy of re-form epoch `reform_epoch`.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn open_in_epoch(
+        &self,
+        group: GroupId,
+        reform_epoch: u64,
+        copy: u64,
+        log: DiskLog,
+    ) -> Result<(), OpenError> {
         let reserved = self.reserve(&group)?;
         let member = MemberId::new(self.inner.broker.clone(), copy);
-        self.start_member(reserved, group, member, log, None, false)
+        self.start_member(reserved, group, reform_epoch, member, log, None, false)
             .await
     }
 
@@ -697,7 +912,7 @@ impl GroupRuntime {
         let log = opened.log;
         let earlier = {
             let (dir, spacing) = (dir.to_path_buf(), kept_config.index_spacing_bytes);
-            tokio::task::spawn_blocking(move || reached_before(&dir, spacing))
+            felix_common::blocking::spawn(move || reached_before(&dir, spacing))
                 .await
                 .map_err(std::io::Error::other)
                 .flatten()
@@ -710,6 +925,22 @@ impl GroupRuntime {
                 return Err(OpenError::Log(err));
             }
             earlier => earlier,
+        };
+        // Read once the open has taken the directory: a rotation carries
+        // `raft-epoch` into the fresh one.
+        let reform_epoch = {
+            let dir = dir.to_path_buf();
+            felix_common::blocking::spawn(move || felix_storage::raft_copy::group_epoch(&dir))
+                .await
+                .map_err(std::io::Error::other)
+                .flatten()
+        };
+        let reform_epoch = match reform_epoch {
+            Ok(epoch) => epoch.unwrap_or(0),
+            Err(err) => {
+                let _ = log.close().await;
+                return Err(OpenError::Log(err));
+            }
         };
         // A kept copy that cannot be read may hold the group's records.
         let kept_unreadable = earlier.is_err();
@@ -728,6 +959,7 @@ impl GroupRuntime {
             .start_member(
                 reserved,
                 group,
+                reform_epoch,
                 member.clone(),
                 log.clone(),
                 Some(opened.marks),
@@ -848,10 +1080,15 @@ impl GroupRuntime {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is one fact the start needs"
+    )]
     async fn start_member(
         &self,
         mut reserved: Reserved<'_>,
         group: GroupId,
+        reform_epoch: u64,
         member: MemberId,
         log: DiskLog,
         marks: Option<CopyMarks>,
@@ -864,14 +1101,24 @@ impl GroupRuntime {
             clock: Arc::clone(&inner.clock.read()),
             placement: inner.placement.clone(),
             placed_budget: Arc::clone(&inner.placed_budget),
+            unsendable: Arc::clone(&inner.unsendable),
             acked: Arc::clone(&inner.acked),
+            cache_changes: inner.cache_changes.get().cloned(),
+            stands_after: inner.stands_after.get().cloned(),
+            thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {
             ShardKind::Stream => &inner.raft,
             ShardKind::Cache => &inner.raft_cache,
         };
+        // Every member on the root shares its mark writes, so they run here,
+        // not on the thread of the member that asked (#3503).
+        if let (Some(marks), Some(home)) = (&marks, &inner.home) {
+            marks.mark_log().run_on(home.clone());
+        }
         let group = Group::open(
             group,
+            reform_epoch,
             member,
             log,
             marks.map(|marks| (marks, inner.log_mark)),
@@ -1110,6 +1357,7 @@ impl GroupRuntime {
     ) -> Result<Reply, Refused> {
         let request = RaftRequest {
             group: group.id.clone(),
+            reform_epoch: group.reform_epoch,
             to: member,
             beat: super::network::Beat::default(),
             report: crate::raft::network::Ask::Nothing,
@@ -1129,6 +1377,41 @@ impl GroupRuntime {
             Ok(answer) => answer.map(|RaftReply(reply)| reply),
             Err(_) => Err(Refused::Unreachable(format!("nothing within {within:?}"))),
         }
+    }
+
+    /// Why `shard`'s member here stopped, if its core stopped on a storage
+    /// error. Such a member answers nothing until it is closed and opened
+    /// again: openraft never restarts a core. The open recovers the copy from
+    /// disk as after a crash, so it rejoins with only what its disk holds.
+    /// See `docs/per-shard-raft.md`, "A member that stops on a storage error".
+    pub fn storage_failure(&self, shard: &ShardKey) -> Option<String> {
+        self.inner.registry.get(shard)?.storage_failure()
+    }
+
+    /// True when this broker's member of `shard`, a learner of a re-formed
+    /// stream, has staged the base below the gap. The caller must close it
+    /// and open it again through [`Self::open_copy`], which adopts the base
+    /// before the log opens; until then the member refuses the gap snapshot.
+    pub fn base_staged(&self, shard: &ShardKey) -> bool {
+        self.inner
+            .registry
+            .get(shard)
+            .is_some_and(|group| group.base_staged())
+    }
+
+    /// The voter sets of the last membership in this broker's member of
+    /// `shard`, committed or not (one, or two while a change is joint;
+    /// learners are in none), with the entry that membership is from. Empty
+    /// sets and `None` for a copy that holds no membership yet. Read for a
+    /// backup point only, so it is not part of [`Self::status`].
+    pub fn voter_sets(
+        &self,
+        shard: &ShardKey,
+    ) -> Option<(Vec<BTreeSet<MemberId>>, Option<LogPoint>)> {
+        self.inner
+            .registry
+            .get(shard)
+            .map(|group| group.voter_sets())
     }
 
     /// The brokers that vote in `shard`'s group, as this member's log has
@@ -1158,6 +1441,7 @@ impl GroupRuntime {
                 // A slot still opening is its open's to place or free.
                 Some((_, Slot::Opening)) | None => return false,
             };
+            group.release();
             slots
                 .by_shard
                 .insert(Arc::clone(&shard), Slot::Closing(Arc::clone(&group)));
@@ -1218,7 +1502,25 @@ impl GroupRuntime {
     /// preference only: the group still elects whoever it can. False if
     /// the preference is not new, or the shard has no group here.
     pub fn prefer(&self, shard: &ShardKey, broker: &str) -> bool {
-        self.group(shard).is_some_and(|group| group.prefer(broker))
+        self.prefer_as(shard, broker, false)
+    }
+
+    /// [`Self::prefer`], saying whether an operator move named `broker`.
+    /// An operator's preference is handed over even while a voter is not
+    /// answering, as long as the caught-up voters are a majority.
+    pub fn prefer_as(&self, shard: &ShardKey, broker: &str, by_operator: bool) -> bool {
+        self.group(shard)
+            .is_some_and(|group| group.prefer(broker, by_operator))
+    }
+
+    /// Each placement transfer this broker's member of `shard` asked: the
+    /// term it gave up and the broker it asked to take over. Empty if the
+    /// shard has no group here.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn placed_transfers(&self, shard: &ShardKey) -> Vec<(u64, String)> {
+        self.group(shard)
+            .map(|group| group.placed_transfers.lock().clone())
+            .unwrap_or_default()
     }
 
     /// The most placement transfers this broker ever had in flight at once.
@@ -1244,7 +1546,10 @@ impl GroupRuntime {
                 .filter_map(|slot| match slot {
                     // A member being closed is stopped by its close too.
                     // Both wait for the same stop.
-                    Slot::Open(group) | Slot::Closing(group) => Some(group),
+                    Slot::Open(group) | Slot::Closing(group) => {
+                        group.release();
+                        Some(group)
+                    }
                     Slot::Opening => None,
                 })
                 .collect();
@@ -1265,6 +1570,11 @@ impl GroupRuntime {
                 }
             }
             Err(_) => tracing::warn!("the last batched log marks timed out"),
+        }
+        // Not left to Drop: a broker's leading host holds this runtime, so
+        // Inner may never drop.
+        for threads in [&inner.threads, &inner.cache_threads].into_iter().flatten() {
+            threads.stop();
         }
     }
 
@@ -1301,8 +1611,9 @@ impl GroupRuntime {
     /// past the copy's last entry is what lets the next open rejoin it: a
     /// majority without the copy committed it, so the group goes on without
     /// it and a re-run of the re-form needs none of its votes. A leader that
-    /// only proves an election may still need the copy.
-    fn stopped_member(&self, group: &GroupId, to: &MemberId, body: &Request) -> bool {
+    /// only proves an election may still need the copy, and one from a
+    /// broker not `placed` in the group's epoch proves nothing.
+    fn stopped_member(&self, group: &GroupId, to: &MemberId, body: &Request, placed: bool) -> bool {
         let mut held = self.inner.stopped.lock();
         let Some(found) = held.get_mut(&*group.shard) else {
             return false;
@@ -1310,7 +1621,8 @@ impl GroupRuntime {
         if found.group != *group || found.member != *to {
             return false;
         }
-        if let Request::Append(append) = body
+        if placed
+            && let Request::Append(append) = body
             && append.vote.is_committed()
             && let Some(commit) = &append.leader_commit
         {
@@ -1319,36 +1631,55 @@ impl GroupRuntime {
         true
     }
 
-    /// Hand a peer's message to the member it names.
-    pub async fn handle(&self, request: RaftRequest) -> Result<RaftReply, Refused> {
-        let RaftRequest {
-            group,
-            to,
-            beat,
-            report,
-            body,
-            deadline: _,
-        } = request;
-        match self.inner.registry.get(&group.shard) {
-            // Another epoch or another copy of this shard is another member.
-            Some(member) if member.id == group && member.member == to => {
-                member.handle(body, beat, report).await.map(RaftReply)
-            }
-            Some(member) if member.id == group && member.member.broker == to.broker => {
-                let copy = member.member.copy;
-                Err(Refused::OtherCopy(Box::new(Addressee { group, to }), copy))
-            }
-            _ if self.stopped_member(&group, &to, &body) => Err(Refused::Stopped(
-                Box::new(Addressee { group, to }),
-                "a re-form stopped this copy".to_owned(),
-            )),
-            _ => Err(Refused::NoSuchMember(Box::new(Addressee { group, to }))),
-        }
-    }
-
     /// This broker's member of `shard`'s group, if it has one.
     pub fn status(&self, shard: &ShardKey) -> Option<GroupStatus> {
         self.inner.registry.get(shard).map(|group| group.status())
+    }
+
+    /// The re-form epoch this broker's member of `shard` was opened at, fixed
+    /// for the member's life. `None` when it has no member.
+    pub fn reform_epoch(&self, shard: &ShardKey) -> Option<u64> {
+        self.inner
+            .registry
+            .get(shard)
+            .map(|group| group.reform_epoch)
+    }
+
+    /// Replication to every other member of `shard`'s group, while this
+    /// broker's member leads it. `None` when it does not.
+    pub fn followers(&self, shard: &ShardKey) -> Option<Vec<FollowerProgress>> {
+        self.inner.registry.get(shard)?.followers()
+    }
+
+    /// Whether this broker holds a member of `shard`: exactly when
+    /// [`Self::status`] is `Some`. Per-message paths ask this, since a
+    /// status clones the member's whole Raft metrics.
+    pub fn holds(&self, shard: &ShardKey) -> bool {
+        self.inner.registry.holds(shard)
+    }
+
+    /// Every group this broker holds an open member of, whatever placement
+    /// or the copy id report says of it.
+    pub fn held_groups(&self) -> Vec<GroupId> {
+        self.inner
+            .registry
+            .ticked()
+            .iter()
+            .map(|group| group.id.clone())
+            .collect()
+    }
+
+    /// [`GroupStatus::leader`]`.is_some()` for this broker's member of
+    /// `shard`, without building the status. `None` when it holds none.
+    pub fn hears_leader(&self, shard: &ShardKey) -> Option<bool> {
+        self.group(shard).map(|group| group.hears_leader())
+    }
+
+    /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`] of this
+    /// broker's member of `shard`, without building the status. `None` when
+    /// it holds none. For per-message paths such as routing a forward.
+    pub fn leader_hint(&self, shard: &ShardKey) -> Option<(Option<MemberId>, u64)> {
+        self.group(shard).map(|group| group.leader_hint())
     }
 
     /// Whether this broker holds a member of `shard` that does not lead it
@@ -1378,6 +1709,21 @@ impl GroupRuntime {
         }
     }
 
+    /// [`Self::led_commits`], with each group's voters when its membership
+    /// is committed and not joint. The control plane checks a set change
+    /// against them (`docs/per-shard-raft.md`, "Changing a formed group's set").
+    pub fn led_reports(&self) -> Vec<(GroupId, LogPoint, Option<BTreeSet<MemberId>>)> {
+        self.inner
+            .registry
+            .ticked()
+            .iter()
+            .filter_map(|group| {
+                let (at, voters) = group.led_report()?;
+                Some((group.id.clone(), at, voters))
+            })
+            .collect()
+    }
+
     /// The committed log id of every group this broker leads.
     pub fn led_commits(&self) -> Vec<(GroupId, LogPoint)> {
         self.inner
@@ -1386,6 +1732,13 @@ impl GroupRuntime {
             .iter()
             .filter_map(|group| Some((group.id.clone(), group.led_commit()?)))
             .collect()
+    }
+
+    /// The furthest entry `shard`'s member acknowledged while it leads,
+    /// with the term it leads: [`Group::led_acked`]. What a backup point
+    /// reads.
+    pub fn led_acked(&self, shard: &ShardKey) -> Option<(u64, LogPoint)> {
+        self.group(shard)?.led_acked()
     }
 
     /// What `shard`'s log holds, as it changes: written as soon as an
@@ -1402,6 +1755,33 @@ impl GroupRuntime {
             .registry
             .get(shard)
             .map(|group| group.positions())
+    }
+
+    /// The broker runtime, or the current one if this was built outside a
+    /// runtime.
+    pub(crate) fn home(&self) -> tokio::runtime::Handle {
+        self.inner
+            .home
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current)
+    }
+
+    /// How many groups run on each group thread. Empty without them.
+    #[cfg(test)]
+    pub(crate) fn group_thread_loads(&self) -> Vec<usize> {
+        self.inner
+            .threads
+            .as_ref()
+            .map_or_else(Vec::new, GroupThreads::placed)
+    }
+
+    /// How many groups run on each cache group thread. Empty without them.
+    #[cfg(test)]
+    pub(crate) fn cache_thread_loads(&self) -> Vec<usize> {
+        self.inner
+            .cache_threads
+            .as_ref()
+            .map_or_else(Vec::new, GroupThreads::placed)
     }
 
     /// How many groups are open here.
@@ -1436,6 +1816,18 @@ impl GroupRuntime {
         self.inner.registry.get(shard)
     }
 
+    /// How many times a shard was looked up in this runtime's registry.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn lookups(&self) -> u64 {
+        self.inner.registry.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Record bytes the tail caches of this broker's logs hold.
+    #[cfg(test)]
+    pub(crate) fn tail_cache_bytes(&self) -> u64 {
+        self.inner.registry.tail_budget.held()
+    }
+
     /// The shards the ticker visits, in its order.
     #[cfg(test)]
     pub(crate) fn ticked_shards(&self) -> Vec<ShardKey> {
@@ -1449,6 +1841,11 @@ impl GroupRuntime {
     #[cfg(test)]
     pub(crate) fn reach(&self) -> &Reach {
         &self.inner.registry.reach
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.inner.registry
     }
 
     #[cfg(test)]

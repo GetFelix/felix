@@ -162,6 +162,30 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::get(api::nodes::dead::list_dead),
         )
         .route(
+            "/v1/raft/reform/plans",
+            axum::routing::post(api::raft_reform::create_plan),
+        )
+        .route(
+            "/v1/raft/reform/plans/{plan_id}",
+            axum::routing::get(api::raft_reform::get_plan),
+        )
+        .route(
+            "/v1/raft/reform/plans/{plan_id}/apply",
+            axum::routing::post(api::raft_reform::apply_plan),
+        )
+        .route(
+            "/v1/nodes/{node_id}/reform/surveys",
+            axum::routing::get(api::raft_reform::surveys),
+        )
+        .route(
+            "/v1/nodes/{node_id}/reform/reports",
+            axum::routing::post(api::raft_reform::reports),
+        )
+        .route(
+            "/v1/nodes/{node_id}/reform/alone",
+            axum::routing::post(api::raft_reform::start_alone),
+        )
+        .route(
             "/v1/nodes/{node_id}/declare-dead",
             axum::routing::post(api::nodes::dead::declare_dead),
         )
@@ -178,10 +202,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/nodes/{node_id}/heartbeat",
             axum::routing::post(api::nodes::reports::report_health),
-        )
-        .route(
-            "/v1/nodes/{node_id}/replica-status",
-            axum::routing::post(api::nodes::reports::report_replica_status),
         )
         .route(
             "/v1/nodes/{node_id}/raft-copy-id",
@@ -218,11 +238,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/shard-assignments/snapshot",
             axum::routing::get(api::shard_assignments::shard_assignment_snapshot),
-        )
-        .route(
-            "/v1/shard-assignments/confirmed",
-            axum::routing::get(api::shard_assignments::confirmed_shard_assignment)
-                .post(api::shard_assignments::confirmed_shard_assignments),
         )
         .route(
             "/v1/shard-assignments/changes",
@@ -314,6 +329,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/tenants/{tenant_id}/signing-keys/{kid}/activate",
             axum::routing::post(auth::signing_keys::activate_signing_key),
         )
+        .route("/v1/audit", axum::routing::get(crate::audit::list_audit))
         .route("/v1/openapi.json", axum::routing::get(openapi_json))
         .layer(trace_layer)
         .layer(axum::middleware::from_fn_with_state(
@@ -323,7 +339,8 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The bootstrap listener's router: tenant auth initialization and nothing else.
+/// The bootstrap listener's router: tenant auth initialization and the
+/// operator's import and Raft floor waiver.
 pub fn build_bootstrap_router(state: AppState) -> Router {
     bootstrap_routes()
         .layer(TraceLayer::new_for_http())
@@ -343,11 +360,29 @@ pub fn build_bootstrap_router_with_dev_tokens(state: AppState) -> Router {
 }
 
 fn bootstrap_routes() -> Router<AppState> {
-    Router::new().route(
-        "/internal/bootstrap/tenants/{tenant_id}/initialize",
-        axum::routing::post(api::bootstrap::initialize),
-    )
+    Router::new()
+        .route(
+            "/internal/bootstrap/tenants/{tenant_id}/initialize",
+            axum::routing::post(api::bootstrap::initialize),
+        )
+        // The operator's whole-store and loss-accepting operations live here,
+        // never on the Raft peer listener, so no member can do them for
+        // another.
+        .route(
+            "/internal/bootstrap/import-state",
+            axum::routing::post(api::bootstrap::import_state)
+                // An export is the whole store; the default 2 MiB is far
+                // too small for one.
+                .layer(axum::extract::DefaultBodyLimit::max(IMPORT_BODY_LIMIT)),
+        )
+        .route(
+            "/internal/bootstrap/raft/waive-lost",
+            axum::routing::post(api::bootstrap::waive_lost),
+        )
 }
+
+/// The largest export the import route reads.
+const IMPORT_BODY_LIMIT: usize = 512 * 1024 * 1024;
 
 /// The OpenAPI document. Felix serves no UI for it; any OpenAPI viewer can be
 /// pointed at this URL.

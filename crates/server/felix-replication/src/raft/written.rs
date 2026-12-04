@@ -3,9 +3,12 @@
 //! fsync on commit.
 //!
 //! The count here releases a publisher's acknowledgement and nothing else.
-//! The commit index and the read bound rest on fsynced positions. Votes
-//! compare written logs, which is what keeps such a record from being cut
-//! by a candidate without it. See
+//! The commit index and the read bound rest on flushed positions. On a
+//! broker that fsyncs on commit that means fsynced. Once the fleet has
+//! finalized `raft_written_commit`, a relaxed broker's adapter reports an
+//! append flushed when it is written, so there they move on a written
+//! majority. Votes compare written logs, which is what keeps such a
+//! record from being cut by a candidate without it. See
 //! `docs/per-shard-raft.md`, "Two signals from one append", and
 //! `docs/formal/FelixRaftWritten.tla`.
 
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use felix_storage::raft_log::LogPoint;
 use felix_storage::waiters::Queue;
+use openraft::type_config::alias::LogIdOf;
 use openraft::{Raft, ServerState};
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -33,8 +37,6 @@ pub(crate) struct Reports {
     /// once a publisher has waited on one, so a shard whose writes never
     /// wait this way costs its followers no message.
     wanted: AtomicBool,
-    /// This member's log counts its written entries toward the commit.
-    written_commit: bool,
     heard: watch::Sender<Vec<(MemberId, LogPoint)>>,
     /// `ranks[n - 1]` wakes the waits that need `n` senders at or past
     /// their entry, keyed by the `n`th furthest position heard. A write
@@ -63,23 +65,29 @@ pub(crate) enum Look {
 }
 
 impl Reports {
-    /// `written_commit`: this member's log counts written entries toward
-    /// the commit ([`RaftLog::written_commit`](felix_storage::raft_log::RaftLog::written_commit)).
-    pub(crate) fn new(written_commit: bool) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             wanted: AtomicBool::new(false),
-            written_commit,
             heard: watch::Sender::default(),
             ranks: Mutex::new(Vec::new()),
         }
     }
 
+    /// A `Quorum` write is about to wait on reports, so appends ask for
+    /// them from here on. Called when the wait is made, not from inside
+    /// it: a write that commits before its wait is first polled never
+    /// reaches the count, and the next write's appends would still go out
+    /// unasked and be acknowledged only at their commit.
+    pub(crate) fn want(&self) {
+        self.wanted.store(true, Ordering::Relaxed);
+    }
+
     /// What a leader's append that carries entries asks the follower for.
     pub(crate) fn ask(&self) -> Ask {
-        match (self.wanted.load(Ordering::Relaxed), self.written_commit) {
-            (false, _) => Ask::Nothing,
-            (true, false) => Ask::Written,
-            (true, true) => Ask::WrittenIfStrict,
+        if self.wanted.load(Ordering::Relaxed) {
+            Ask::Written
+        } else {
+            Ask::Nothing
         }
     }
 
@@ -111,6 +119,18 @@ impl Reports {
         if moved {
             self.advance();
         }
+    }
+
+    /// `from` answered an append with success through `last`. openraft
+    /// answers only once the log has taken the entries through `last`
+    /// (written on a written-commit log, fsynced on any other), so the
+    /// answer says what a report would, for that log id.
+    pub(crate) fn answered(&self, from: &MemberId, last: &LogIdOf<ShardTypes>) {
+        let at = LogPoint {
+            term: last.leader_id.term,
+            index: last.index,
+        };
+        self.heard(from.clone(), at);
     }
 
     /// Moves every rank to the reports now held. Each rank advances on
@@ -149,7 +169,7 @@ impl Reports {
         at: LogPoint,
     ) {
         use openraft::async_runtime::watch::WatchReceiver;
-        self.wanted.store(true, Ordering::Relaxed);
+        self.want();
         let mut metrics = raft.metrics();
         loop {
             let wrote = self

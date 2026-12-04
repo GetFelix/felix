@@ -11,20 +11,17 @@ use crate::serving::quic::client_error::ClientError;
 ///
 /// A shard this broker owns but whose lease has lapsed is refused like a
 /// write: another broker may be leading it, and a reader here would follow a
-/// log that one has moved past. The refusal is retryable. A shard whose
-/// readers need no lease ([`ShardFence::sessions_lease_free`]) is served
-/// anyway: they only ever see its committed mark. A shard this broker learned
-/// has a newer leader is refused too.
+/// log that one has moved past. The refusal is retryable.
 ///
 /// A Raft shard is served on its leader once the term is open there, and on
 /// a follower that knows its leader, from the log up to what it committed.
-/// A member that knows no leader redirects or refuses, as for a write.
+/// A member that knows no leader refuses retryably. A broker with no member
+/// redirects to the leader placement names, and so does one whose leaderless
+/// member placement has moved off it.
 ///
 /// This is checked before a reader registers, so it cannot see an ending that
 /// lands between it and the registration. [`stopped_serving`] is the check
 /// that can, made once the reader is registered.
-///
-/// [`ShardFence::sessions_lease_free`]: crate::shards::lifecycle::fence::ShardFence::sessions_lease_free
 ///
 /// A redirect needs the owner's *client-facing* address, which is a different
 /// listener from the one brokers forward to each other on and is known only
@@ -49,8 +46,6 @@ pub(crate) fn redirect_for(
     kind: crate::shards::ShardKind,
     peer_features: u32,
 ) -> Option<Message> {
-    use crate::shards::routing::dispatch;
-
     let key = crate::shards::ShardKey {
         tenant_id: tenant_id.to_string(),
         namespace: namespace.to_string(),
@@ -63,7 +58,10 @@ pub(crate) fn redirect_for(
     if ingress.is_some_and(|ingress| ingress.engine_serves_reads(&key)) {
         return None;
     }
-    let dispatched = match dispatch(ingress, &key) {
+    let dispatched = match ingress.map_or(
+        crate::shards::routing::Dispatch::Local { generation: 0 },
+        |ingress| ingress.dispatch(&key),
+    ) {
         // Like a cut-off follower, a leader nobody answers serves no reader.
         crate::shards::routing::Dispatch::Local { .. }
             if ingress.is_some_and(|ingress| ingress.engine_leads_unheard(&key)) =>
@@ -71,20 +69,38 @@ pub(crate) fn redirect_for(
             crate::shards::routing::Dispatch::Unavailable(crate::shards::routing::Reason::NotReady)
         }
         // The engine's hint may name a dead leader. A reader needs the heard
-        // one, so a member that has not heard it answers retryably instead.
+        // one, so a member that has not heard it answers retryably instead,
+        // unless placement has moved the shard off this broker: then the
+        // forward names the placed leader, as with no member here.
         crate::shards::routing::Dispatch::Forward { .. }
-            if ingress.is_some_and(|ingress| ingress.engine_dispatch(&key).is_some()) =>
+            if ingress.is_some_and(|ingress| {
+                ingress.engine_holds(&key)
+                    && !ingress.engine_placed_elsewhere(&key)
+                    && ingress.engine_dispatch(&key).is_some()
+            }) =>
         {
             crate::shards::routing::Dispatch::Unavailable(crate::shards::routing::Reason::NotReady)
+        }
+        // With no member here the redirect names the broker placement made
+        // leader, as the hybrid's does, and refuses one the cluster reports
+        // down rather than send the client to it.
+        crate::shards::routing::Dispatch::Forward { node_id, .. }
+            if ingress.is_some_and(|ingress| ingress.node_live(&node_id) == Some(false)) =>
+        {
+            crate::shards::routing::Dispatch::Unavailable(
+                crate::shards::routing::Reason::OwnerUnavailable(
+                    felix_router::Unavailable::LeaderNotLive { node_id }.to_string(),
+                ),
+            )
         }
         dispatched => dispatched,
     };
     // A shard another engine runs is held by that engine's term. This
-    // broker's lease and the hybrid's fence say nothing about it.
-    if let crate::shards::routing::Dispatch::Local { generation } = dispatched
+    // broker's lease says nothing about it.
+    if let crate::shards::routing::Dispatch::Local { .. } = dispatched
         && let Some(ingress) = ingress
         && ingress.engine_dispatch(&key).is_none()
-        && let Some(refusal) = read_refusal(ingress.fence(), &key, generation)
+        && let Some(refusal) = read_refusal(ingress.fence())
     {
         return Some(refusal);
     }
@@ -142,26 +158,16 @@ pub(crate) fn stopped_serving(
     if fence.is_closed(key) {
         return Some(moved_away(key));
     }
-    match crate::shards::routing::dispatch(Some(ingress), key) {
-        crate::shards::routing::Dispatch::Local { generation } => {
-            read_refusal(fence, key, generation)
-        }
+    match ingress.dispatch(key) {
+        crate::shards::routing::Dispatch::Local { .. } => read_refusal(fence),
         // The routes trail the fence, which already answered for a release.
         _ => None,
     }
 }
 
-/// Why reads of `key`, served here at `generation`, must be refused, if they
-/// must.
-fn read_refusal(
-    fence: &crate::shards::lifecycle::fence::ShardFence,
-    key: &crate::shards::ShardKey,
-    generation: u64,
-) -> Option<Message> {
-    if fence.is_deposed(key, generation) {
-        return Some(moved_away(key));
-    }
-    if !fence.lease_valid() && !fence.sessions_lease_free(key, generation) {
+/// Why reads of a shard served here must be refused, if they must.
+fn read_refusal(fence: &crate::shards::lifecycle::fence::ShardFence) -> Option<Message> {
+    if !fence.lease_valid() {
         use crate::cluster::lease::metrics;
         metrics::record_refusal(metrics::BOUNDARY_READ);
         return Some(

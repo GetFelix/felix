@@ -99,7 +99,13 @@ async fn a_cluster_client_follows_a_group_redirect_to_the_leader() {
 }
 
 /// A record claimed through the owner is not handed out again while the claim
-/// stands, no matter which broker is asked.
+/// stands, however often the group is polled.
+///
+/// The check is on offsets, not on a later poll being empty. A `Leader`
+/// stream answers a publish before it commits and a poll hands out only what
+/// has, so the first poll can return the harness's start-up probe alone and
+/// the next one the record published here: two polls with work in them and
+/// nothing handed out twice (#3122).
 #[tokio::test]
 #[serial]
 async fn a_claimed_record_is_not_reissued_by_the_cluster() {
@@ -111,20 +117,35 @@ async fn a_claimed_record_is_not_reissued_by_the_cluster() {
         .await
         .expect("publish");
 
-    let first = cluster
-        .group_poll_via(&owner, STREAM, 0, GROUP, 10)
-        .await
-        .expect("poll");
-    assert!(!first.is_empty());
-
-    let second = cluster
-        .group_poll_via(&owner, STREAM, 0, GROUP, 10)
-        .await
-        .expect("poll");
-    assert!(
-        second.is_empty(),
-        "a record held by one consumer was handed to another",
-    );
+    // Claims stand for the broker's default 30s, far longer than this runs.
+    let mut handed_out = std::collections::BTreeMap::new();
+    let mut polls_after_ours = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while polls_after_ours < 5 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the published record was never handed out; got {handed_out:?}",
+        );
+        let records = cluster
+            .group_poll_records_via(&owner, STREAM, 0, GROUP, 10)
+            .await
+            .expect("poll");
+        for record in records {
+            let payload = String::from_utf8_lossy(&record.payload).into_owned();
+            if let Some(earlier) = handed_out.insert(record.offset, payload.clone()) {
+                panic!(
+                    "offset {} ({payload:?}) was handed out twice while its claim stood; \
+                     first as {earlier:?}, already out: {handed_out:?}",
+                    record.offset,
+                );
+            }
+        }
+        if handed_out.values().any(|payload| payload == "once") {
+            polls_after_ours += 1;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    cluster.shutdown().await;
 }
 
 /// **A group's position survives losing the broker that led its shard**
@@ -146,7 +167,12 @@ async fn a_group_position_survives_a_leader_failover() {
     .await
     .expect("start cluster");
 
-    let owner = cluster.owner(STREAM).await.expect("owner");
+    // The broker that serves the shard, which on Raft is the elected
+    // member rather than placement's name for it.
+    let owner = cluster
+        .serving_leader(STREAM, std::time::Duration::from_secs(30))
+        .await
+        .expect("owner");
     for job in ["one", "two", "three"] {
         cluster
             .publish_via(&owner, STREAM, job.as_bytes().to_vec())
@@ -156,7 +182,7 @@ async fn a_group_position_survives_a_leader_failover() {
 
     // Consume and finish everything.
     let claimed = cluster
-        .group_poll_via(&owner, STREAM, 0, GROUP, 10)
+        .group_poll_records_via(&owner, STREAM, 0, GROUP, 10)
         .await
         .expect("poll");
     assert!(!claimed.is_empty(), "nothing to consume");
@@ -164,9 +190,11 @@ async fn a_group_position_survives_a_leader_failover() {
     // all of them. That count is what a fresh group should see afterwards, and
     // what this one should not.
     let finished = claimed.len();
-    for offset in 0..finished as u64 {
+    // The offsets handed out, not 0..finished: on a Raft shard the log's own
+    // entries take offsets too, and a settle naming one is refused.
+    for record in &claimed {
         cluster
-            .group_ack_via(&owner, STREAM, 0, GROUP, offset)
+            .group_ack_via(&owner, STREAM, 0, GROUP, record.offset)
             .await
             .expect("ack");
     }
@@ -188,17 +216,10 @@ async fn a_group_position_survives_a_leader_failover() {
         .into_iter()
         .filter(|node| node != &owner)
         .collect();
-    let promoted = felix_cluster::wait::until(
-        std::time::Duration::from_secs(30),
-        "a new leader for the stream",
-        || async {
-            cluster.place_shards().await;
-            matches!(cluster.owner(STREAM).await, Ok(next) if next != owner)
-        },
-    )
-    .await;
-    assert!(promoted.is_ok(), "no replica was promoted");
-    let leader = cluster.owner(STREAM).await.expect("new owner");
+    let leader = cluster
+        .promoted_leader(STREAM, &owner, std::time::Duration::from_secs(30))
+        .await
+        .expect("no replica was promoted");
     assert!(survivors.contains(&leader));
 
     // Waiting on a *different* group, deliberately. Polling the group under
@@ -259,7 +280,12 @@ async fn a_dead_letter_survives_a_leader_failover() {
     .await
     .expect("start cluster");
 
-    let owner = cluster.owner(STREAM).await.expect("owner");
+    // The broker that serves the shard, which on Raft is the elected
+    // member rather than placement's name for it.
+    let owner = cluster
+        .serving_leader(STREAM, std::time::Duration::from_secs(30))
+        .await
+        .expect("owner");
     cluster
         .publish_via(&owner, STREAM, b"poison".to_vec())
         .await
@@ -295,17 +321,10 @@ async fn a_dead_letter_survives_a_leader_failover() {
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     cluster.kill_node(&owner).expect("kill the owner");
 
-    let promoted = felix_cluster::wait::until(
-        std::time::Duration::from_secs(30),
-        "a new leader for the stream",
-        || async {
-            cluster.place_shards().await;
-            matches!(cluster.owner(STREAM).await, Ok(next) if next != owner)
-        },
-    )
-    .await;
-    assert!(promoted.is_ok(), "no replica was promoted");
-    let leader = cluster.owner(STREAM).await.expect("new owner");
+    let leader = cluster
+        .promoted_leader(STREAM, &owner, std::time::Duration::from_secs(30))
+        .await
+        .expect("no replica was promoted");
 
     // Being named owner and serving groups are different moments.
     let listed = felix_cluster::wait::until(

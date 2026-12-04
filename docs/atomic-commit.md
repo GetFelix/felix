@@ -240,6 +240,8 @@ needs a distributed transaction (two-phase commit or a coordinator with
 commit and abort markers, recovery of in-doubt transactions, and readers that
 skip uncommitted records), and it would add latency to every transactional
 write. It is not built. A commit that would need it is refused, never split.
+A design for commits across shards is in
+[cross-shard-commit.md](cross-shard-commit.md).
 
 **Caches.** The state a commit writes is the stream shard's own state, read
 with `state_get`. It is not a Felix cache. A cache is a separate log with
@@ -286,9 +288,7 @@ moved past; a state read is `state_get`, answered with `state_value`. A client s
 to a broker that advertised `FEATURE_ATOMIC_COMMIT`. See
 [`protocol.md`](protocol.md).
 
-The record is marked with bit 28 of the record header and lives only in a
-segment written at storage format v5, so a build that predates it refuses
-the segment instead of misreading it. Replication carries the mark as
+The record is marked with bit 28 of the record header. Replication carries the mark as
 `ProducerMark::Commit`. See [`storage-format.md`](storage-format.md).
 
 A cluster member accepts commits only once the fleet has finalized the

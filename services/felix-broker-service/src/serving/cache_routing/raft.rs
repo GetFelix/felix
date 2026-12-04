@@ -32,6 +32,14 @@ pub(crate) enum NotServed {
     /// For a write, an unknown outcome: it may still commit.
     #[error(transparent)]
     Commit(#[from] CommitError),
+    /// A put or an add the shard refused because its state is at its
+    /// bound. Nothing was written.
+    #[cfg(feature = "raft")]
+    #[error(
+        "the cache shard {0} is full: delete keys or let them expire before writing more; \
+         nothing was written"
+    )]
+    Full(String),
     #[cfg(feature = "raft")]
     #[error("the Raft cache shard answered {0}")]
     Unexpected(String),
@@ -45,9 +53,28 @@ impl NotServed {
             Self::Refused(refused) => refused.into_anyhow(),
             Self::Commit(err) => ClientError::from_anyhow(&err.into()).into(),
             #[cfg(feature = "raft")]
+            Self::Full(_) => ClientError::cache_full(self.to_string()).into(),
+            #[cfg(feature = "raft")]
             Self::Unexpected(_) => ClientError::internal(self.to_string()).into(),
         }
     }
+}
+
+/// The answer for a cache or counter operation routed here on a broker
+/// whose durable caches all live on Raft groups, when no member of `shard`
+/// is open yet: at startup, or before placement reaches this broker. The
+/// hybrid stores must not take it, since nothing would ever serve what they
+/// wrote. Retryable: the member opens on a later feed pass.
+pub(crate) fn not_open(shard: &ShardKey) -> anyhow::Error {
+    use crate::serving::quic::client_error::ClientError;
+    ClientError::unavailable(
+        &crate::shards::routing::Reason::NotReady,
+        format!(
+            "the Raft group of {}/{}/{} shard {} is not open on this broker yet; retry",
+            shard.tenant_id, shard.namespace, shard.stream, shard.shard
+        ),
+    )
+    .into()
 }
 
 /// Apply `request` for `key` to `shard`'s Raft group, at the `term` routing
@@ -97,7 +124,13 @@ async fn on_group(
         outcome: Some(ForwardCacheOutcome { applied, version }),
         ..Answered::default()
     };
-    let unexpected = |reply: CacheReply| NotServed::Unexpected(format!("{reply:?}"));
+    let unexpected = |reply: CacheReply| match reply {
+        CacheReply::Full => NotServed::Full(format!(
+            "{}/{}/{} shard {}",
+            shard.tenant_id, shard.namespace, shard.stream, shard.shard
+        )),
+        other => NotServed::Unexpected(format!("{other:?}")),
+    };
     Ok(match request {
         CacheRequest::Put { value, ttl_ms } => {
             let op = put(value, *ttl_ms, CacheCondition::None);

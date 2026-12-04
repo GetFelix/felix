@@ -39,7 +39,10 @@ impl Save {
     async fn run(self, log: &DiskLog) -> Result<GenerationCheck> {
         match self {
             Self::Accept(generation, leader) => log.accept_generation(generation, leader).await,
-            Self::Commit(generation, leader) => log.commit_vote_for_tests(generation, leader).await,
+            Self::Commit(generation, leader) => log
+                .save_vote(generation, leader, true)
+                .await
+                .map(|()| GenerationCheck::Current),
             Self::Vote(generation, leader, committed) => log
                 .save_vote(generation, leader, committed)
                 .await

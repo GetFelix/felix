@@ -19,6 +19,9 @@
 // compiled in when asked for.
 #[cfg(feature = "demo")]
 pub mod demo;
+mod scope;
+
+pub(crate) use scope::Scope;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,8 +31,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dashmap::DashMap;
 use felix_authz::{
-    AuthzError, AuthzResult, FelixTokenVerifier, Jwks, PermissionMatcher, TenantId, TenantKeyCache,
-    TenantKeyStore, TenantVerificationKey,
+    Action, AuthzError, AuthzResult, FelixTokenVerifier, Jwks, PermissionMatcher, TenantId,
+    TenantKeyCache, TenantKeyStore, TenantVerificationKey,
 };
 use felix_broker::Broker;
 use jsonwebtoken::Algorithm;
@@ -51,9 +54,16 @@ pub struct BrokerAuth {
     /// Checks a forwarded client chain against `FELIX_TLS_CLIENT_CA`, as the
     /// client listeners do in the handshake.
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    /// When a client chain ends, against `FELIX_TLS_CLIENT_CA` (empty without
+    /// one).
+    client_chains: felix_common::tls::ChainExpiry,
     /// Without it this broker neither mints nor accepts lease tokens.
     lease: Option<Arc<LeaseTokens>>,
 }
+
+/// The clock skew allowed on a token's `exp`, both when it is accepted and
+/// when what it opened is ended.
+const TOKEN_LEEWAY_SECS: i64 = 60;
 
 impl BrokerAuth {
     pub fn new(controlplane_url: String) -> Self {
@@ -65,14 +75,20 @@ impl BrokerAuth {
             key_cache.clone(),
         ));
         let verifier = Arc::new(
-            FelixTokenVerifier::new("felix-auth", "felix-broker", 60, key_store.clone())
-                .with_cache(key_cache),
+            FelixTokenVerifier::new(
+                "felix-auth",
+                "felix-broker",
+                TOKEN_LEEWAY_SECS.unsigned_abs(),
+                key_store.clone(),
+            )
+            .with_cache(key_cache),
         );
         Self {
             verifier,
             key_store,
             bind_subject: false,
             client_verifier: None,
+            client_chains: client_chains(None),
             lease: None,
         }
     }
@@ -81,14 +97,20 @@ impl BrokerAuth {
     pub fn with_key_store(key_store: Arc<ControlPlaneKeyStore>) -> Self {
         let key_cache = key_store.key_cache.clone();
         let verifier = Arc::new(
-            FelixTokenVerifier::new("felix-auth", "felix-broker", 60, key_store.clone())
-                .with_cache(key_cache),
+            FelixTokenVerifier::new(
+                "felix-auth",
+                "felix-broker",
+                TOKEN_LEEWAY_SECS.unsigned_abs(),
+                key_store.clone(),
+            )
+            .with_cache(key_cache),
         );
         Self {
             verifier,
             key_store,
             bind_subject: false,
             client_verifier: None,
+            client_chains: client_chains(None),
             lease: None,
         }
     }
@@ -112,6 +134,83 @@ impl BrokerAuth {
         self
     }
 
+    /// The roots client chains were verified with, so a chain's end is read
+    /// from its validated path. Without them every certificate that could be
+    /// an intermediate counts.
+    pub(crate) fn with_client_roots(mut self, roots: Option<Arc<rustls::RootCertStore>>) -> Self {
+        self.client_chains = client_chains(roots);
+        self
+    }
+
+    /// When a client chain stops being valid; see [`ChainExpiry::not_after`].
+    ///
+    /// [`ChainExpiry::not_after`]: felix_common::tls::ChainExpiry::not_after
+    pub(crate) fn client_chain_ends(
+        &self,
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+    ) -> Result<Option<i64>, felix_common::tls::UnreadableCertificate> {
+        self.client_chains.not_after(chain)
+    }
+
+    /// When a connection under `chain` must close; see
+    /// [`ChainExpiry::close_at`]. No spread: the credential ends then too.
+    ///
+    /// [`ChainExpiry::close_at`]: felix_common::tls::ChainExpiry::close_at
+    pub(crate) fn client_chain_close_at(
+        &self,
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+    ) -> Option<i64> {
+        self.client_chains
+            .close_at(chain, std::time::Duration::ZERO)
+    }
+
+    /// [`bound_by_certificate`] with the end of `chain`, refusing a chain
+    /// whose leaf cannot be read.
+    fn bound_by_chain(
+        &self,
+        context: &mut AuthContext,
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+    ) -> Result<()> {
+        context.revocable = self.ending_with_chain(context.revocable.clone(), chain)?;
+        Ok(())
+    }
+
+    /// `revocable`, ending by the end of `chain` too. Refuses a chain that has
+    /// already ended or whose leaf cannot be read.
+    fn ending_with_chain(
+        &self,
+        revocable: Revocable,
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+    ) -> Result<Revocable> {
+        match self.client_chain_ends(chain) {
+            Ok(Some(not_after)) => ending_with_certificate(revocable, not_after),
+            Ok(None) => Ok(revocable),
+            Err(_) => Err(anyhow::Error::new(CredentialRefused(
+                "token refused: the client certificate does not parse".to_string(),
+            ))),
+        }
+    }
+
+    /// What ends a connection that holds no credential but whose client
+    /// presented `chain`: the chain's end, exactly as it bounds a token.
+    /// Refuses the chain as [`Self::authenticate_peer`] would.
+    pub(crate) fn chain_only(
+        &self,
+        tenant_id: &str,
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+    ) -> Result<Revocable> {
+        // No principal, so nothing can revoke it: its own empty revocations
+        // never move, and only the chain's end ends it.
+        let unrevocable = Revocable::new(
+            Arc::new(Revocations::default()),
+            tenant_id.to_string(),
+            String::new(),
+            None,
+            0,
+        );
+        self.ending_with_chain(unrevocable, chain)
+    }
+
     /// Mint and accept lease tokens with these keys.
     pub fn with_lease_tokens(mut self, lease: Option<Arc<LeaseTokens>>) -> Self {
         self.lease = lease;
@@ -133,6 +232,9 @@ impl BrokerAuth {
         peer_certs: Option<&[rustls::pki_types::CertificateDer<'_>]>,
     ) -> Result<AuthContext> {
         let mut context = self.authenticate(tenant_id, token).await?;
+        if let Some(chain) = peer_certs {
+            self.bound_by_chain(&mut context, chain)?;
+        }
         if self.bind_subject {
             felix_common::tls::check_subject_binding(
                 peer_certs,
@@ -170,7 +272,28 @@ impl BrokerAuth {
         token: &str,
         client_chain: Option<&[bytes::Bytes]>,
     ) -> Result<AuthContext> {
-        let context = self.authenticate(tenant_id, token).await?;
+        let mut context = self.authenticate(tenant_id, token).await?;
+        // Only ever shortens what the token opens, so it is safe to apply
+        // before the chain is verified, or when it is not verified at all.
+        if let Some(chain) = client_chain {
+            let chain: Vec<_> = chain
+                .iter()
+                .map(|cert| rustls::pki_types::CertificateDer::from(cert.as_ref()))
+                .collect();
+            match self.client_chain_ends(&chain) {
+                Ok(Some(not_after)) => bound_by_certificate(&mut context, not_after)?,
+                Ok(None) => {}
+                // A binding broker trusts the chain, so it must know when it
+                // ends. Otherwise the chain is ignored.
+                Err(_) if self.bind_subject => {
+                    return Err(anyhow::Error::new(CredentialRefused(
+                        "token refused: the forwarded client certificate does not parse"
+                            .to_string(),
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
         if !self.bind_subject {
             return Ok(context);
         }
@@ -251,20 +374,20 @@ impl BrokerAuth {
             actor.clone(),
             claims.iat,
         );
-        if lease_token {
-            revocable = revocable.ending_at(
-                claims
-                    .exp
-                    .saturating_add(crate::serving::lease::LEEWAY_SECS),
-            );
-        }
+        // Everything the token opens ends at its `exp`, with the same leeway
+        // it was accepted under, so no stream outlives its credential.
+        let leeway = if lease_token {
+            crate::serving::lease::LEEWAY_SECS
+        } else {
+            TOKEN_LEEWAY_SECS
+        };
+        revocable = revocable.ending_at(claims.exp.saturating_add(leeway));
         if revocable.is_revoked() {
             return Err(anyhow::Error::new(Revoked));
         }
         Ok(AuthContext {
-            tenant_id: tenant_id.to_string(),
-            matcher,
-            token: token.to_string(),
+            scope: Scope::new(tenant_id.to_string(), matcher),
+            token: Arc::from(token),
             publisher: publisher_of(&claims.sub),
             subject: claims.sub,
             actor,
@@ -277,14 +400,53 @@ impl BrokerAuth {
     }
 }
 
+/// End what `context` opens by the client certificate's `notAfter` too, and
+/// refuse it if that has passed: the handshake checked the certificate once,
+/// but a long-lived connection can open a stream after it expired.
+fn bound_by_certificate(context: &mut AuthContext, not_after: i64) -> Result<()> {
+    context.revocable = ending_with_certificate(context.revocable.clone(), not_after)?;
+    Ok(())
+}
+
+fn ending_with_certificate(revocable: Revocable, not_after: i64) -> Result<Revocable> {
+    let revocable = revocable.ending_at(not_after);
+    if revocable.has_ended() {
+        return Err(anyhow::Error::new(CredentialRefused(
+            "token refused: the client certificate has expired".to_string(),
+        )));
+    }
+    Ok(revocable)
+}
+
+fn client_chains(roots: Option<Arc<rustls::RootCertStore>>) -> felix_common::tls::ChainExpiry {
+    felix_common::tls::ChainExpiry::new(
+        roots.unwrap_or_else(|| Arc::new(rustls::RootCertStore::empty())),
+        &crate::serving::tls::provider(),
+        felix_common::tls::Presenter::Client,
+    )
+}
+
 /// Tenant scope plus the permission matcher from a verified token.
+///
+/// The tenant and matcher are behind [`Self::tenant_id`] and
+/// [`Self::matcher`], so a context cannot be given a narrower matcher while
+/// keeping the publish grants its old one allowed:
+///
+/// ```compile_fail
+/// use felix_broker_service::serving::auth::AuthContext;
+/// fn narrow(ctx: AuthContext, matcher: felix_authz::PermissionMatcher) -> AuthContext {
+///     AuthContext { matcher, ..ctx }
+/// }
+/// ```
 #[derive(Clone)]
 pub struct AuthContext {
-    pub tenant_id: String,
-    pub matcher: PermissionMatcher,
+    /// The tenant and grants, read through [`Self::tenant_id`] and
+    /// [`Self::matcher`]; private to [`Scope`] so the publish grants it
+    /// remembers always belong to its matcher.
+    pub(crate) scope: Scope,
     /// The token itself, kept so a request this broker forwards carries it
     /// and the owner can verify it again. Never logged.
-    pub token: String,
+    pub token: Arc<str>,
     /// The principal the token was issued to (`sub`).
     pub subject: String,
     /// Who may present the token for `subject` (`act.sub`), when the control
@@ -306,6 +468,19 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
+    pub fn tenant_id(&self) -> &str {
+        self.scope.tenant_id()
+    }
+
+    pub fn matcher(&self) -> &PermissionMatcher {
+        self.scope.matcher()
+    }
+
+    /// [`Scope::allows_stream`].
+    pub(crate) fn allows_stream(&self, action: Action, namespace: &str, stream: &str) -> bool {
+        self.scope.allows_stream(action, namespace, stream)
+    }
+
     /// This connection as a publisher.
     pub(crate) fn publishing_as(&self) -> crate::serving::quic::handlers::publish::PublishAs {
         crate::serving::quic::handlers::publish::PublishAs {

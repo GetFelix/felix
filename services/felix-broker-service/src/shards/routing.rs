@@ -78,6 +78,12 @@ pub enum Reason {
     /// Deliberately not `Local`: serving now would acknowledge a write against
     /// a log that is not yet recovered.
     NotReady,
+    /// This node's copy of a Raft shard was stopped by a storage error.
+    /// Retryable like [`Self::NotReady`]: another copy takes over, or this
+    /// one rejoins once it is reopened. The error is not in the message: it
+    /// can name the broker's data paths, so it goes to the broker log and
+    /// `shard_inspect` only.
+    CopyStopped,
     /// This node's routing view is behind the caller's.
     Stale { have: u64, wanted: u64 },
     /// The shard is moving to another broker and has not cut over yet.
@@ -95,7 +101,7 @@ impl Reason {
         match self {
             Self::NotAssigned => wire::NOT_ASSIGNED,
             Self::OwnerUnavailable(_) => wire::OWNER_UNAVAILABLE,
-            Self::NotReady => wire::NOT_READY,
+            Self::NotReady | Self::CopyStopped => wire::NOT_READY,
             Self::Stale { .. } => wire::STALE,
             Self::Moving => wire::MOVING,
             Self::RegionNotRoutable { .. } => wire::REGION_NOT_ROUTABLE,
@@ -109,6 +115,10 @@ impl std::fmt::Display for Reason {
             Self::NotAssigned => write!(f, "shard is not assigned to any broker"),
             Self::OwnerUnavailable(detail) => write!(f, "shard owner is unavailable: {detail}"),
             Self::NotReady => write!(f, "this broker is still opening the shard"),
+            Self::CopyStopped => write!(
+                f,
+                "this broker's copy of the shard was stopped by a storage error"
+            ),
             Self::Stale { have, wanted } => {
                 write!(
                     f,
@@ -132,7 +142,11 @@ impl std::fmt::Display for Reason {
 /// the hot path for a lookup that is two loads.
 pub type ServableShards = HashMap<ShardKey, u64>;
 
-pub use super::engine::{RaftIdempotentPublish, RaftPublish, RaftRefusal, StreamEngine};
+pub(crate) use super::engine::RaftShard;
+pub(crate) use super::engine::leave_stores_to_engines;
+pub use super::engine::{
+    CommittedReads, RaftIdempotentPublish, RaftPublish, RaftRefusal, StreamEngine,
+};
 
 /// Resolves ingress requests against cluster ownership.
 ///
@@ -150,6 +164,9 @@ pub struct IngressRouter {
     /// Routes for the shards the hybrid does not run. They never reach the
     /// view, so they are asked for first.
     engine_shards: std::sync::OnceLock<Arc<dyn EngineShards>>,
+    /// The in-memory shards serving here, which every view's servable set
+    /// includes.
+    memory: std::sync::OnceLock<Arc<super::memory::MemoryShards>>,
     /// Runs inside [`IngressRouter::publish`] just before the view is stored,
     /// so a test can land a change between the read and the store. Held while
     /// the hook runs, so a hook must not call `publish` itself.
@@ -184,6 +201,7 @@ impl IngressRouter {
             fence,
             hold: MoveHold::disabled(),
             engine_shards: std::sync::OnceLock::new(),
+            memory: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
         }
@@ -195,11 +213,57 @@ impl IngressRouter {
         let _ = self.engine_shards.set(engine_shards);
     }
 
+    /// Serve the shards `memory` holds as well as the lifecycle's. Only the
+    /// first call counts.
+    pub(crate) fn set_memory(&self, memory: Arc<super::memory::MemoryShards>) {
+        let _ = self.memory.set(memory);
+    }
+
+    /// The in-memory shards released from this broker and closed here, for
+    /// the heartbeat. Empty until the feed runs.
+    pub(crate) fn released_memory_shards(&self) -> Vec<(ShardKey, u64)> {
+        self.memory
+            .get()
+            .map(|memory| memory.released())
+            .unwrap_or_default()
+    }
+
     /// Where another engine sends `key`, when one runs it here. A local
     /// answer has no place in the hybrid's fence and needs no broker lease.
+    ///
+    /// A forward into a region this broker has no bridge to is refused, as
+    /// the hybrid's routes refuse it: region policy does not depend on which
+    /// engine runs the shard.
     pub(crate) fn engine_dispatch(&self, key: &ShardKey) -> Option<Dispatch> {
         let nodes = |broker: &str| self.router.node_addr(broker);
-        self.engine_shards.get()?.dispatch(key, &nodes)
+        let dispatch = self.engine_shards.get()?.dispatch(key, &nodes)?;
+        if let Dispatch::Forward { node_id, .. } = &dispatch
+            && let Some(node) = self.router.node(node_id)
+            && !self.router.routes_to_region(&node.region)
+        {
+            return Some(Dispatch::Unavailable(Reason::RegionNotRoutable {
+                region: node.region,
+            }));
+        }
+        Some(dispatch)
+    }
+
+    /// [`EngineShards::elected_leader`] of the engine that runs `key` here.
+    pub(crate) fn engine_elected_leader(&self, key: &ShardKey) -> Option<String> {
+        self.engine_shards.get()?.elected_leader(key)
+    }
+
+    /// Whether another engine holds a member of `key` on this broker.
+    pub(crate) fn engine_holds(&self, key: &ShardKey) -> bool {
+        self.engine_shards
+            .get()
+            .is_some_and(|engine| engine.holds(key))
+    }
+
+    /// Whether the cluster last reported `node_id` able to serve. `None` for
+    /// a node the catalog does not name.
+    pub(crate) fn node_live(&self, node_id: &str) -> Option<bool> {
+        self.router.node(node_id).map(|node| node.live)
     }
 
     /// Whether another engine serves `key`'s readers here without leading it.
@@ -214,6 +278,21 @@ impl IngressRouter {
         self.engine_shards
             .get()
             .is_some_and(|engine| engine.leads_unheard(key))
+    }
+
+    /// [`EngineShards::placed_elsewhere`] of the engine that runs `key` here.
+    pub(crate) fn engine_placed_elsewhere(&self, key: &ShardKey) -> bool {
+        self.engine_shards
+            .get()
+            .is_some_and(|engine| engine.placed_elsewhere(key))
+    }
+
+    /// [`EngineShards::backup_members`] of the engine that runs shards here.
+    pub(crate) fn engine_backup_members(&self) -> Vec<BackupMember> {
+        self.engine_shards
+            .get()
+            .map(|engine| engine.backup_members())
+            .unwrap_or_default()
     }
 
     /// Hold writes to a moving shard under `hold` rather than refusing them.
@@ -400,17 +479,43 @@ impl IngressRouter {
     ///
     /// A shard between its fence and its cut-over is held until the routes
     /// show where it went, then dispatched there; see [`hold`]. So is one this
-    /// broker has just taken and is still fencing. A local answer
+    /// broker has just taken and is still opening. A local answer
     /// comes with the write's place in the fence, entered here so a fence that
     /// closes before the write claims its offsets still counts it and the move
     /// waits for it.
     pub(crate) async fn dispatch_write(&self, key: &ShardKey) -> (Dispatch, Option<FenceGuard>) {
+        let (dispatch, fenced, _) = self.dispatch_write_by(key).await;
+        (dispatch, fenced)
+    }
+
+    /// [`Self::dispatch_write`], and whether another engine runs `key` here:
+    /// what [`Self::engine_dispatch`]`.is_some()` would answer right after,
+    /// without a second dispatch when the first already asked the engine.
+    pub(crate) async fn dispatch_write_engine(
+        &self,
+        key: &ShardKey,
+    ) -> (Dispatch, Option<FenceGuard>, bool) {
+        let (dispatch, fenced, by) = self.dispatch_write_by(key).await;
+        let other_engine = match by {
+            AnsweredBy::Engine => true,
+            AnsweredBy::View { waited: false } => false,
+            // The engine may have taken the shard during the wait.
+            AnsweredBy::View { waited: true } => self.engine_dispatch(key).is_some(),
+        };
+        (dispatch, fenced, other_engine)
+    }
+
+    async fn dispatch_write_by(
+        &self,
+        key: &ShardKey,
+    ) -> (Dispatch, Option<FenceGuard>, AnsweredBy) {
         // Not held through an election: the group answers who leads next,
         // and the client's retry finds it.
         if let Some(dispatch) = self.engine_dispatch(key) {
-            return (dispatch, None);
+            return (dispatch, None, AnsweredBy::Engine);
         }
         let mut held = None;
+        let mut waited = false;
         loop {
             let changed = self.fence.changed().notified();
             tokio::pin!(changed);
@@ -421,10 +526,18 @@ impl IngressRouter {
             let dispatch = self.dispatch_in(&view, key);
             let moving = match &dispatch {
                 Dispatch::Local { generation } => match self.fence.admit(key, *generation) {
-                    Ok(fenced) => return (settled(held, dispatch), Some(fenced)),
+                    Ok(fenced) => {
+                        return (
+                            settled(held, dispatch),
+                            Some(fenced),
+                            AnsweredBy::View { waited },
+                        );
+                    }
                     // No move to wait out: the write goes on without a place
                     // in the fence and is refused when it tries to enter it.
-                    Err(Fenced::LeaseLapsed) => return (settled(held, dispatch), None),
+                    Err(Fenced::LeaseLapsed) => {
+                        return (settled(held, dispatch), None, AnsweredBy::View { waited });
+                    }
                     // The lifecycle closed the fence and the view that says
                     // why is a moment behind it.
                     Err(Fenced::NotServing) => true,
@@ -438,20 +551,21 @@ impl IngressRouter {
                 _ => draining(&view, key),
             };
             if !moving {
-                return (settled(held, dispatch), None);
+                return (settled(held, dispatch), None, AnsweredBy::View { waited });
             }
             if held.is_none() {
                 match self.hold.begin() {
                     Ok(hold) => held = Some(hold),
-                    Err(_) => return (gave_up(dispatch), None),
+                    Err(_) => return (gave_up(dispatch), None, AnsweredBy::View { waited }),
                 }
             }
             let deadline = held.as_ref().map(hold::Held::deadline).expect("held");
+            waited = true;
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 if let Some(hold) = held.take() {
                     hold.timed_out();
                 }
-                return (gave_up(dispatch), None);
+                return (gave_up(dispatch), None, AnsweredBy::View { waited });
             }
         }
     }
@@ -510,19 +624,16 @@ impl IngressRouter {
         }
     }
 
-    /// Whether this broker has just taken `key` and is opening or fencing it,
-    /// which usually takes a round trip. `Active` too: the lifecycle settles
-    /// the fence a moment before the servable set that says so is published.
+    /// Whether this broker has just taken `key` and is opening it, which
+    /// usually takes a round trip. `Active` too: the lifecycle opens the shard
+    /// a moment before the servable set that says so is published.
     /// Not an open held for a retry (it keeps its error): that waits for
     /// descriptors to free up, which is no round trip, so it is refused now.
     fn taking_over(&self, key: &ShardKey) -> bool {
-        self.fence.awaiting_promotion(key).is_some()
-            || self.fence.phase_of(key).is_some_and(|record| {
-                matches!(
-                    record.phase,
-                    Phase::Opening | Phase::Fencing | Phase::Active
-                ) && !(record.phase == Phase::Opening && record.error.is_some())
-            })
+        self.fence.phase_of(key).is_some_and(|record| {
+            matches!(record.phase, Phase::Opening | Phase::Active)
+                && !(record.phase == Phase::Opening && record.error.is_some())
+        })
     }
 
     fn dispatch_in(&self, view: &View, key: &ShardKey) -> Dispatch {
@@ -565,30 +676,24 @@ impl IngressRouter {
         }
     }
 
-    fn store(&self, view: View) {
+    fn store(&self, mut view: View) {
+        // Every publish goes through here, the lifecycle's own included, so
+        // none leaves the in-memory shards out.
+        if let Some(memory) = self.memory.get() {
+            view.servable.extend(memory.servable());
+        }
         self.view.store(Arc::new(view));
         self.fence.changed().notify_waiters();
     }
 }
 
-impl felix_replication::quorum::ShardServing for IngressRouter {
-    fn replicated(&self, key: &ShardKey) -> bool {
-        IngressRouter::replicated(self, key)
-    }
-
-    fn generation(&self, key: &ShardKey) -> Option<u64> {
-        IngressRouter::generation(self, key)
-    }
-
-    fn lease_valid(&self) -> bool {
-        self.fence.lease_valid()
-    }
-
-    fn record_ack_refusal(&self) {
-        crate::cluster::lease::metrics::record_refusal(
-            crate::cluster::lease::metrics::BOUNDARY_ACK,
-        );
-    }
+/// What answered a write's dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnsweredBy {
+    /// Another engine that runs the shard here.
+    Engine,
+    /// The routes and the fence, after waiting out a move or not.
+    View { waited: bool },
 }
 
 /// Whether `key`'s leader in `view` has been fenced for a move.
@@ -621,12 +726,18 @@ fn gave_up(dispatch: Dispatch) -> Dispatch {
 /// cluster.
 ///
 /// `None` is a single-node broker: no identity, no assignments, nothing to
-/// resolve against. Everything is local, exactly as it was before clustering
-/// existed, and it costs one branch.
+/// resolve against. Everything is local, at the term of the shard's Raft
+/// group of one when `engine` runs it on one.
 #[inline]
-pub fn dispatch(ingress: Option<&IngressRouter>, key: &ShardKey) -> Dispatch {
+pub fn dispatch(
+    ingress: Option<&IngressRouter>,
+    engine: &StreamEngine,
+    key: &ShardKey,
+) -> Dispatch {
     match ingress {
-        None => Dispatch::Local { generation: 0 },
+        None => engine
+            .standalone_dispatch(key)
+            .unwrap_or(Dispatch::Local { generation: 0 }),
         Some(ingress) => ingress.dispatch(key),
     }
 }
@@ -635,10 +746,11 @@ pub fn dispatch(ingress: Option<&IngressRouter>, key: &ShardKey) -> Dispatch {
 /// [`IngressRouter::dispatch_write`].
 pub(crate) async fn dispatch_write(
     ingress: Option<&IngressRouter>,
+    engine: &StreamEngine,
     key: &ShardKey,
 ) -> (Dispatch, Option<FenceGuard>) {
     match ingress {
-        None => (Dispatch::Local { generation: 0 }, None),
+        None => (dispatch(None, engine, key), None),
         Some(ingress) => ingress.dispatch_write(key).await,
     }
 }
@@ -672,8 +784,17 @@ pub fn routing_table_from<A: std::hash::BuildHasher, N: std::hash::BuildHasher>(
     assignments: &std::collections::HashMap<ShardKey, crate::shards::watch::ShardAssignment, A>,
     nodes: &std::collections::HashMap<String, felix_router::NodeRef, N>,
 ) -> felix_router::RoutingTable {
+    routing_table_of(assignments.values(), nodes)
+}
+
+/// [`routing_table_from`] for any set of assignments, so a caller can filter
+/// one without copying the map it holds.
+fn routing_table_of<'a, N: std::hash::BuildHasher>(
+    assignments: impl Iterator<Item = &'a crate::shards::watch::ShardAssignment>,
+    nodes: &std::collections::HashMap<String, felix_router::NodeRef, N>,
+) -> felix_router::RoutingTable {
     felix_router::RoutingTable::build_with(
-        assignments.values().map(|assignment| felix_router::Placed {
+        assignments.map(|assignment| felix_router::Placed {
             key: to_router_key(&assignment.key),
             leader: assignment.leader.clone(),
             // While a change is pending the route names the new set, as it
@@ -715,120 +836,40 @@ pub fn routing_table_from<A: std::hash::BuildHasher, N: std::hash::BuildHasher>(
     )
 }
 
-/// `assignments` with the leaderships the replicas elected laid over them
-/// (`felix_replication::election`): the lifecycle opens one this broker
-/// stood for as a promotion, and the routes send its followers' clients and
-/// batches to it. Each stands until the control plane names its generation
-/// or a newer one.
-fn with_elected(
-    mut assignments: felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    elections: &felix_replication::election::Elections,
-) -> felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment> {
-    if elections.is_empty() {
-        return assignments;
-    }
-    let by_router_key: HashMap<felix_router::ShardKey, ShardKey> = assignments
-        .keys()
-        .map(|key| (to_router_key(key), key.clone()))
-        .collect();
-    let elected = elections.overlay(|key| {
-        by_router_key
-            .get(key)
-            .and_then(|key| assignments.get(key))
-            .map(|assignment| felix_replication::election::Named {
-                generation: assignment.generation,
-                incarnation: assignment.incarnation,
-                leader: assignment.leader.clone(),
-            })
-    });
-    for (key, elected) in elected {
-        let Some(assignment) = by_router_key
-            .get(&key)
-            .and_then(|key| assignments.get_mut(key))
-        else {
-            continue;
-        };
-        // The route below hides the control plane's set, which a candidate
-        // must still compare its own with.
-        let ids = if assignment.member_storage_ids.is_empty() {
-            &assignment.fence_storage_ids
-        } else {
-            &assignment.member_storage_ids
-        };
-        elections.note_recorded(
-            key.clone(),
-            felix_replication::election::Recorded {
-                generation: assignment.generation,
-                leader: assignment.leader.clone(),
-                members: std::iter::once(&assignment.leader)
-                    .chain(&assignment.replicas)
-                    .map(|node| (node.clone(), ids.get(node).cloned()))
-                    .collect(),
-                pending: assignment.pending_set.is_some(),
-            },
-        );
-        assignment.replicas = elected
-            .set
-            .members
-            .iter()
-            .map(|member| member.node.clone())
-            .filter(|node| *node != elected.leader)
-            .collect();
-        assignment.member_storage_ids = elected
-            .set
-            .members
-            .iter()
-            .filter_map(|member| Some((member.node.clone(), member.storage?.to_hex())))
-            .collect();
-        assignment.leader = elected.leader;
-        assignment.generation = elected.generation;
-        assignment.state = "active".to_string();
-        assignment.successor = None;
-        assignment.fence_storage_ids.clear();
-        assignment.pending_set = None;
-    }
-    assignments
-}
-
-/// The shards `after` names `local` a follower of, by key and incarnation,
-/// that `before`, the assignments the feed last applied, did not. Nothing
-/// while `before` is empty, as in the first view after a start, whose
-/// copies mostly hold promises already and would each start a read for
-/// nothing. A shard's creation naming `local` is left out too, since that
-/// copy skips the read (`ReplicaHandler::created_here`).
-fn newly_named<'a>(
-    before: &'a felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    after: &'a felix_common::random::HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    local: &'a str,
-) -> impl Iterator<Item = (felix_router::ShardKey, u64)> + 'a {
-    let follows = move |assignment: &crate::shards::watch::ShardAssignment| {
-        assignment.leader != local
-            && (assignment.successor.as_deref() == Some(local)
-                || assignment.replicas.iter().any(|node| node == local)
-                || assignment
-                    .pending_set
-                    .as_ref()
-                    .is_some_and(|pending| pending.replicas.iter().any(|node| node == local)))
-    };
-    after
-        .values()
-        .filter(move |assignment| {
-            !before.is_empty()
-                && follows(assignment)
-                && !(assignment.generation == 1
-                    && assignment.incarnation != 0
-                    && assignment.member_storage_ids.contains_key(local))
-                && !before
-                    .get(&assignment.key)
-                    .is_some_and(|was| was.incarnation == assignment.incarnation && follows(was))
-        })
-        .map(|assignment| (to_router_key(&assignment.key), assignment.incarnation))
-}
-
 /// The shards an engine took in one pass, each with its stream's key mapping.
 pub type Taken = Vec<(ShardKey, felix_wire::routing::ShardRouting)>;
 
+/// One member another engine runs on this broker, as a backup point reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupMember {
+    pub key: ShardKey,
+    /// The stream or cache incarnation the group runs.
+    pub incarnation: u64,
+    /// This member, as its group's membership names it.
+    pub member: felix_replication::raft::MemberId,
+    /// The member's current term.
+    pub term: u64,
+    /// The voter sets of the last membership in the member's log: one, or
+    /// two while a change is joint. A backup point needs a majority of
+    /// each to answer before it trusts the newest term it sees.
+    pub voter_sets: Vec<std::collections::BTreeSet<felix_replication::raft::MemberId>>,
+    /// The entry that membership is from, so the collector can tell which
+    /// of several members' memberships is the newest.
+    pub membership_at: Option<felix_replication::raft::LogPoint>,
+    /// One past the furthest entry this member acknowledged (its commit
+    /// index, or a write answered before its commit), while it leads `term`
+    /// and serves it. Every write acknowledged before the read is below it.
+    pub committed_end: Option<u64>,
+    /// The term of the entry below `committed_end`, set with it. A restore
+    /// checks the copy's entry there against it.
+    pub end_term: Option<u64>,
+}
+
 /// Shards an engine other than the hybrid runs on this broker.
+///
+/// No method has a default: a wrapper such as `EngineMatch` that left one
+/// out would answer for the engine it wraps with nothing, and the caller
+/// could not tell that from an engine with nothing to say.
 pub trait EngineShards: Send + Sync {
     /// Take this engine's shards out of `assignments` and bring its members
     /// here in line with them. What is left is the hybrid's. Returns every
@@ -856,38 +897,53 @@ pub trait EngineShards: Send + Sync {
         nodes: &dyn Fn(&str) -> Option<SocketAddr>,
     ) -> Option<Dispatch>;
 
+    /// The other broker the member of `key` here follows as its group's
+    /// elected leader, for a client that connects to the leader itself
+    /// (Kafka) rather than being forwarded. Unlike [`Self::dispatch`], not
+    /// filtered by whether this broker may forward there or knows its
+    /// address, and never a hop through a broker that only knows the leader.
+    /// `None` when no member here follows another broker.
+    fn elected_leader(&self, key: &ShardKey) -> Option<String>;
+
     /// Whether `key`'s subscribers and readers are served on this broker
     /// although it does not lead the shard: from the engine's log, up to
     /// what the engine committed here.
-    fn serves_reads(&self, _key: &ShardKey) -> bool {
-        false
-    }
+    fn serves_reads(&self, key: &ShardKey) -> bool;
+
+    /// Whether this broker holds a member of `key`'s group. A broker with
+    /// none routes by placement alone.
+    fn holds(&self, key: &ShardKey) -> bool;
 
     /// Whether this broker leads `key` but no majority answered it lately.
     /// Its commit index has stopped, so it serves no reader.
-    fn leads_unheard(&self, _key: &ShardKey) -> bool {
-        false
-    }
+    fn leads_unheard(&self, key: &ShardKey) -> bool;
+
+    /// Whether this broker holds a member of `key` that hears no leader while
+    /// placement names only other brokers. Requests for it are routed by
+    /// placement, as on a broker that holds no member.
+    fn placed_elsewhere(&self, key: &ShardKey) -> bool;
+
+    /// Every member this engine runs here, for a backup point: its term, and
+    /// its committed end while it leads and serves that term.
+    fn backup_members(&self) -> Vec<BackupMember>;
 
     /// Hands over the feed's wake, for an engine that learns something
     /// between passes that the next pass must act on.
-    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
+    fn wake_with(&self, wake: Arc<tokio::sync::Notify>);
 
     /// Hands over the broker's lease, whose heartbeats bring the
     /// assignment feed's head.
-    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
+    fn follow_lease(&self, lease: Arc<crate::cluster::lease::LeaseState>);
 
     /// Called after each [`Self::take`] with the view it was given: the
     /// instant the request that fetched it started, and the feed sequence
     /// it reached.
-    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
+    fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>);
 
     /// Stop every member and close its log. The broker calls it once, when
     /// it stops, before storage is flushed. False when a log failed to
     /// close, here or earlier, so the stop may have left it unsynced.
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async { true })
-    }
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 }
 
 /// The cluster state one task keeps in step. Grouped because they are only ever
@@ -910,18 +966,14 @@ pub struct FeedState {
     /// Priors are read only once `joint_fence` is finalized here, so they are
     /// built only then.
     pub joint_fence: Option<Arc<felix_common::fleet::FleetGate>>,
-    /// Starts a copy's confirmed read as soon as the assignments name it a
-    /// follower, before the routes are even published, so the read is
-    /// usually done before the leader's first request.
-    pub prefetch: Option<felix_replication::confirmed::Prefetch>,
-    /// Leaderships the replicas elected, laid over the control plane's
-    /// assignments. Notifies `assignments_changed` when it changes.
-    pub elections: Option<Arc<felix_replication::election::Elections>>,
     /// Node addresses to route by until the first catalog read lands: those
     /// a start from the control-plane view kept. Empty otherwise.
     pub nodes: HashMap<String, felix_router::NodeRef>,
     /// Whoever runs the shards the hybrid does not. `None` when it runs all.
     pub engine_shards: Option<Arc<dyn EngineShards>>,
+    /// Takes every stream shard `engine_shards` left, on a broker whose
+    /// durable shards run on Raft: those are the in-memory ones.
+    pub(crate) memory: Option<Arc<super::memory::MemoryShards>>,
 }
 
 /// What the feed needs to read the node catalog.
@@ -964,10 +1016,9 @@ pub fn spawn_feed<L: ControlPlaneLink>(
         assignments_changed,
         routes_changed,
         joint_fence,
-        prefetch,
-        elections,
         nodes,
         engine_shards,
+        memory,
     } = state;
     // Seeded with the kept addresses, so a first read that fails still leaves
     // the feed something to route by.
@@ -1043,13 +1094,13 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 }
                 None => Taken::new(),
             };
-            let assignments = match &elections {
-                Some(elections) => with_elected(assignments, elections),
-                None => assignments,
+            // After the Raft engine took the durable ones, so only in-memory
+            // shards are left to take. None of them reaches the lifecycle
+            // below.
+            let in_memory = match &memory {
+                Some(memory) => memory.take(&mut assignments),
+                None => HashMap::default(),
             };
-            if let Some(prefetch) = &prefetch {
-                prefetch.named(newly_named(&applied, &assignments, ingress.local_node_id()));
-            }
 
             // Shards new to this pass are routed as they open, not when the
             // whole pass is done: a bulk create opens hundreds one after
@@ -1076,6 +1127,12 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 &mut early,
             )
             .await;
+            if let Some(memory) = &memory {
+                memory.apply(&in_memory).await;
+                // Routed like any other shard, so every broker forwards to
+                // the owner.
+                assignments.extend(in_memory);
+            }
             let newest = Arc::clone(&fetched.borrow_and_update());
             if !Arc::ptr_eq(&newest, &catalog) {
                 catalog = newest;
@@ -1213,7 +1270,7 @@ fn early_assignments(
 struct EarlyAdditions {
     routes: HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
     /// The new shards in `routes`.
-    added: Vec<ShardKey>,
+    added: felix_common::random::HashSet<ShardKey>,
     /// The new shards' priors.
     priors: HashMap<felix_router::ShardKey, felix_router::PriorSet>,
 }
@@ -1268,16 +1325,14 @@ impl crate::shards::lifecycle::PassProgress for EarlyRoutes<'_> {
         // sees, and hundreds of shards still opening would hold its pass
         // slots while their followers open copies, starving shards that
         // already take writes.
-        let mut routes = early.routes.clone();
-        for key in &early.added {
-            let waiting = routes.get(key).is_some_and(|assignment| {
-                assignment.leader == self.local
-                    && early_servable.get(key) != Some(&assignment.generation)
-            });
-            if waiting {
-                routes.remove(key);
-            }
-        }
+        // Filtered as the table is built, not by copying the map: this runs
+        // under the lifecycle lock, and the map holds every shard (#2133).
+        let routes = early.routes.iter().filter(|(key, assignment)| {
+            let waiting = early.added.contains(*key)
+                && assignment.leader == self.local
+                && early_servable.get(*key) != Some(&assignment.generation);
+            !waiting
+        });
         let mut priors = self.published_priors.clone();
         priors.extend(
             early
@@ -1286,7 +1341,8 @@ impl crate::shards::lifecycle::PassProgress for EarlyRoutes<'_> {
                 .map(|(key, prior)| (key.clone(), prior.clone())),
         );
         self.ingress.publish(
-            routing_table_from(&routes, self.catalog).with_priors(priors),
+            routing_table_of(routes.map(|(_, assignment)| assignment), self.catalog)
+                .with_priors(priors),
             self.catalog,
             early_servable,
         );

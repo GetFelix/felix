@@ -58,6 +58,7 @@ async fn setup() -> (App, Arc<InMemoryStore>, TenantSigningKeys) {
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: LIVENESS,
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -66,6 +67,7 @@ async fn setup() -> (App, Arc<InMemoryStore>, TenantSigningKeys) {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     (build_router(state).into_service(), store, keys)
 }
@@ -457,7 +459,13 @@ async fn seed_shards(store: &InMemoryStore) {
                 switch: None,
                 raft_copy_ids: Default::default(),
                 raft_target: None,
+                raft_target_counter: 0,
                 raft_floor: None,
+                raft_formed: None,
+                raft_voters: None,
+                raft_seed: None,
+                raft_bases: None,
+                raft_leader: None,
                 raft_ordered: None,
             })
             .await
@@ -594,7 +602,13 @@ async fn shard_assignments_carry_the_streams_routing() {
                 switch: None,
                 raft_copy_ids: Default::default(),
                 raft_target: None,
+                raft_target_counter: 0,
                 raft_floor: None,
+                raft_formed: None,
+                raft_voters: None,
+                raft_seed: None,
+                raft_bases: None,
+                raft_leader: None,
                 raft_ordered: None,
             })
             .await

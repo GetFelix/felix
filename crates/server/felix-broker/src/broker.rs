@@ -106,6 +106,9 @@ pub struct Broker {
     streams: RwLock<HashMap<StreamKey, StreamMetadata, RandomState>>,
     // Each stream's MQTT mount, kept in step with `streams` under its lock.
     mounts: mounts::Mounts,
+    // The streams in `streams` registered as in memory, kept in step with it
+    // under its lock so the log opens can check durability without an await.
+    in_memory_streams: std::sync::RwLock<hashbrown::HashSet<StreamKey, RandomState>>,
     // Map of cache key -> metadata for existence checks.
     caches: RwLock<HashMap<CacheKey, CacheMetadata, RandomState>>,
     // Map of tenant id -> active marker.
@@ -188,6 +191,7 @@ pub struct Broker {
     /// Whether a shard on Raft stores publishers and record headers, once
     /// the node says. Unset stores neither.
     raft_record_headers: std::sync::OnceLock<NodeGate>,
+    raft_conditional_batches: std::sync::OnceLock<NodeGate>,
     /// The data directory's head-trim marker is known to be on disk.
     head_trim_marked: std::sync::atomic::AtomicBool,
     /// Serializes the first marker write: it goes through one temporary file.
@@ -245,6 +249,9 @@ impl Broker {
             topics: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             streams: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             mounts: Default::default(),
+            in_memory_streams: std::sync::RwLock::new(hashbrown::HashSet::with_hasher(
+                felix_common::random::hash_state(),
+            )),
             caches: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             tenants: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             namespaces: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
@@ -277,6 +284,7 @@ impl Broker {
             head_trims: std::sync::OnceLock::new(),
             raft_head_trims: std::sync::OnceLock::new(),
             raft_record_headers: std::sync::OnceLock::new(),
+            raft_conditional_batches: std::sync::OnceLock::new(),
             head_trim_marked: std::sync::atomic::AtomicBool::new(false),
             head_trim_marking: tokio::sync::Mutex::new(()),
             headers_marked: std::sync::atomic::AtomicBool::new(false),
@@ -292,10 +300,10 @@ impl Broker {
 
     /// Store each durable record's publisher whenever `gate` says so.
     ///
-    /// Asked on every durable publish. A record with a publisher needs
-    /// storage format v6, which an older build refuses to open, so the node
-    /// turns this on only once that is acceptable: in a cluster when the
-    /// fleet has finalized `publisher_principal`. Only the first call counts.
+    /// Asked on every durable publish. A record with a publisher is one
+    /// an older build in the fleet refuses, so the node turns this on only
+    /// once that is acceptable: in a cluster when the fleet has finalized
+    /// `publisher_principal`. Only the first call counts.
     pub fn record_publishers_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.record_publishers.set(NodeGate(Arc::new(gate)));
     }
@@ -305,23 +313,10 @@ impl Broker {
         self.record_publishers.get().is_some_and(|gate| (gate.0)())
     }
 
-    /// Let durable stream logs start new segments in storage format v9, and
-    /// save committed votes, whenever `gate` says so. A build that predates
-    /// v9 refuses such a log, so a cluster member says yes only once its
-    /// fleet has finalized `record_generations`. Asked only when a log rolls
-    /// onto a new segment. Only the first call counts, and a broker without
-    /// durable storage ignores it.
-    pub fn record_generations_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
-        if let Some(storage) = &self.durable_storage {
-            storage.record_generations_when(gate);
-        }
-    }
-
     /// Accept record headers on publishes whenever `gate` says so.
     ///
     /// Asked on every durable publish. A durable record with headers is
-    /// storage format v8, which an older build refuses to open, so a cluster
-    /// member says yes only when its fleet has finalized `record_headers`.
+    /// one an older build in the fleet refuses, so a cluster member says yes only when its fleet has finalized `record_headers`.
     /// Only the first call counts.
     pub fn record_headers_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.record_headers.set(NodeGate(Arc::new(gate)));
@@ -596,6 +591,27 @@ impl Broker {
             .is_some_and(|gate| (gate.0)())
     }
 
+    /// Let a shard on Raft take conditional publishes of several records
+    /// whenever `gate` says so. Only the first call counts.
+    ///
+    /// Until it is called such a publish is
+    /// [`BrokerError::NotOnEngineStream`]: each record is a conditional
+    /// piece, an entry a member that predates them refuses, and a record
+    /// kind its log refuses to read. So the node says the fleet has
+    /// finalized `raft_conditional_batches`.
+    pub fn allow_raft_conditional_batches_when(
+        &self,
+        gate: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let _ = self.raft_conditional_batches.set(NodeGate(Arc::new(gate)));
+    }
+
+    pub(crate) fn raft_conditional_batches_allowed(&self) -> bool {
+        self.raft_conditional_batches
+            .get()
+            .is_some_and(|gate| (gate.0)())
+    }
+
     /// Put the data directory's head-trim marker on disk before the first
     /// trim is written, so the node can refuse a fleet that has not
     /// finalized `head_trim` (`felix_storage::run_state::head_trimmed`).
@@ -619,30 +635,6 @@ impl Broker {
             // Typed, so running out of descriptors answers as retryable.
             .map_err(BrokerError::from)?;
         self.head_trim_marked.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Put the head-trim marker on disk before a replicated batch holding a
-    /// trim record is stored here: a follower, a promoted leader taking
-    /// records, and a shard's new copy all store trims without going through
-    /// [`Broker::trim_before_at`]. Once the marker is down this is one atomic
-    /// load; before, a scan of the batch's marks.
-    pub async fn mark_head_trimmed_for(
-        &self,
-        marks: &[felix_wire::internal::ProducerMark],
-    ) -> Result<()> {
-        if self
-            .head_trim_marked
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        if marks
-            .iter()
-            .any(|mark| matches!(mark, felix_wire::internal::ProducerMark::Trim { .. }))
-        {
-            self.mark_head_trimmed().await?;
-        }
         Ok(())
     }
 
@@ -671,20 +663,6 @@ impl Broker {
         .map_err(|err| BrokerError::Storage(format!("record the record-headers marker: {err}")))?
         .map_err(BrokerError::from)?;
         self.headers_marked.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Put the record-headers marker on disk before a replicated batch whose
-    /// records carry header blocks is stored here, as a follower, a promoted
-    /// leader catching up or a shard's new copy all do without going through
-    /// [`Broker::claim_publish`].
-    pub async fn mark_headers_stored_for(
-        &self,
-        headers: Option<&[Option<bytes::Bytes>]>,
-    ) -> Result<()> {
-        if headers.is_some_and(|headers| headers.iter().any(Option::is_some)) {
-            self.mark_headers_stored().await?;
-        }
         Ok(())
     }
 

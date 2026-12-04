@@ -2,20 +2,6 @@
 //!
 //! Defines shared payload shapes for the control-plane REST API and OpenAPI
 //! schema generation.
-// A leader's account of which replicas hold a shard's log.
-//
-// The shapes a broker sends live in felix-common, so a field renamed here and
-// not there cannot be a silent mismatch — both sides compile against one
-// definition. Re-exported rather than mirrored, for the same reason.
-//
-// A report is sent by the shard's *leader*, because it is the only party that
-// knows both ends of the comparison: its own tail, and how far each follower
-// has acknowledged. A follower knows where it is, not whether that is caught up.
-pub use felix_common::membership::{
-    ReplicaOffset, ReplicaStatusRequest, ReplicaStatusResponse, ReportOutcome, ShardReplicaStatus,
-    ShardReportOutcome,
-};
-
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -348,10 +334,6 @@ pub struct NodeHeartbeatRequest {
     /// Carried so a heartbeat that was delayed past a restart is rejected
     /// rather than counted for the process that replaced it.
     pub incarnation: u64,
-    /// Leaders of shards this broker follows that have stopped answering its
-    /// pings. Absent from a broker that suspects nobody, or predates it.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub suspects: std::collections::BTreeSet<String>,
     /// Asks for `assignment_seq` in the answer. Absent from a broker that
     /// does not need it, or predates it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -366,6 +348,36 @@ pub struct NodeHeartbeatRequest {
     /// Raft root open, or that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_incarnation: Option<u64>,
+    /// `registered_at_millis` from the reporting process's registration.
+    /// Sending it says the broker understands `register_again`. Absent
+    /// from a broker that predates it, which is never told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_at_millis: Option<u64>,
+    /// Deleted stream incarnations this broker holds no member of and opens
+    /// none of again, answering the `stream_fences` it was given. Absent from
+    /// a broker with none, or that predates it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_streams: Vec<crate::model::StreamTombstone>,
+    /// As `stopped_streams`, for the `cache_fences` it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_caches: Vec<crate::model::CacheTombstone>,
+    /// In-memory stream shards released from this broker that it has
+    /// closed, each at the release's generation. Placement names the
+    /// successor only once one is reported. Absent from a broker with none,
+    /// or that predates it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_shards: Vec<ReleasedShard>,
+}
+
+/// An in-memory stream shard a broker closed after the control plane
+/// released it, at the release's generation.
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+pub struct ReleasedShard {
+    pub tenant_id: String,
+    pub namespace: String,
+    pub stream: String,
+    pub shard: u32,
+    pub generation: u64,
 }
 
 /// A data root's storage id and last synced root sequence, as a heartbeat
@@ -405,6 +417,21 @@ pub struct NodeHeartbeatResponse {
     /// broker acknowledges it on disk before its next heartbeat reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_incarnation: Option<u64>,
+    /// The beat came from above the node record's incarnation, as one does
+    /// after a restore put back a record older than the broker's last
+    /// registration. The broker registers again, keeping its lease, so its
+    /// reports count as the record's process. Only for a live node whose
+    /// beat sent the record's `registered_at_millis`; left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register_again: bool,
+    /// Deleted stream incarnations whose delete waits on this broker's word
+    /// that its members stopped. The broker answers with `stopped_streams`
+    /// once it has applied the delete and closed them. Left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_fences: Vec<crate::model::StreamTombstone>,
+    /// As `stream_fences`, for deleted caches. Left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_fences: Vec<crate::model::CacheTombstone>,
 }
 
 /// A broker claiming its identity on boot.
@@ -670,14 +697,6 @@ pub struct ShardAssignmentSnapshotResponse {
     pub next_seq: u64,
 }
 
-/// One shard's assignment, read no earlier than every write acknowledged
-/// before the request.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ConfirmedShardAssignmentResponse {
-    /// Absent when the shard has no assignment.
-    pub assignment: Option<RoutedShardAssignment>,
-}
-
 /// A seal leader's report of its shard's seal.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SealReportRequest {
@@ -714,6 +733,11 @@ pub struct RaftCopyIdRequest {
     /// from the hybrid. Needs metadata version 41.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_incarnation: Option<u64>,
+    /// The group epoch the copy runs, from its `raft-epoch` file; absent
+    /// means 0. A report for another epoch than the shard's is refused.
+    /// Needs metadata version 47.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_epoch: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -753,18 +777,6 @@ pub struct SealGiveUpResponse {
     pub given_up: bool,
 }
 
-/// Several shards to read as `GET /v1/shard-assignments/confirmed` reads one.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ConfirmedShardAssignmentsRequest {
-    pub keys: Vec<crate::model::ShardKey>,
-}
-
-/// One answer per requested shard, in the request's order.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct ConfirmedShardAssignmentsResponse {
-    pub items: Vec<ConfirmedShardAssignmentResponse>,
-}
-
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ShardAssignmentChangesResponse {
     pub items: Vec<RoutedShardAssignmentChange>,
@@ -785,6 +797,10 @@ pub enum ShardMoveStep {
     /// A copy is being added to bring the shard back to its replication
     /// factor; leadership stays.
     Restoring,
+    /// A Raft shard's leadership is being handed to another member of its
+    /// set, as an operator asked. `leader` is the member the group last
+    /// reported leading.
+    Leading,
 }
 
 /// One move or follower replacement in progress.
@@ -808,16 +824,6 @@ pub struct ShardMove {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_millis: Option<u64>,
     pub generation: u64,
-    /// How many records the destination is behind the leader, from the
-    /// leader's latest report at this generation. Absent without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lag_records: Option<u64>,
-    /// The leader's latest report at this generation names the destination
-    /// caught up.
-    pub caught_up: bool,
-    /// The fenced leader has reported that it stopped and its logs are level
-    /// on the destination; the next pass cuts over.
-    pub drained: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -895,35 +901,14 @@ pub struct ShardReplication {
     pub leader: String,
     /// The replication factor the stream or cache asks for.
     pub desired_replicas: u32,
-    /// Copies on a serving broker, the leader's included. A copy still being
-    /// added does not count until it is seated.
+    /// Copies on a serving broker that the shard's group reports voting,
+    /// the leader's included. A learner does not count.
     pub current_replicas: u32,
     /// `current_replicas < desired_replicas`.
     pub under_replicated: bool,
     /// Members of the replica set whose broker is not serving.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<String>,
-    /// Members of the replica set whose broker is serving but whose leader
-    /// has stopped shipping to them. Not counted in `current_replicas`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub halted: Vec<HaltedReplica>,
-    /// The broker a copy is being added on, while a restore is under way.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restoring: Option<String>,
-}
-
-/// A copy of a shard its leader has stopped shipping to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct HaltedReplica {
-    pub node_id: String,
-    /// `diverged` or `needs_bootstrap`; the broker's `/replication/halted`
-    /// says what each means and what to do about it.
-    pub reason: String,
-    /// The generation the leader reported it at.
-    pub generation: u64,
-    /// When a report first named it halted, on the store's clock. Placement
-    /// replaces the copy once it has been halted for the restore delay.
-    pub since_millis: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

@@ -51,13 +51,28 @@ pub(super) async fn on_raft(
         kind: ShardKind::Stream,
     };
     let Some(groups) = publish_ctx.engine.raft_groups(&key) else {
+        // A durable stream on a Raft broker lives only on its group. Before
+        // the member opens, the hybrid path would open a stream log and group
+        // state of its own that nothing serves.
+        if publish_ctx.engine.runs_raft()
+            && broker
+                .stream_metadata(tenant_id, namespace, stream)
+                .await
+                .is_some_and(|metadata| metadata.durable)
+        {
+            return Err(ClientError::unavailable(
+                &crate::shards::routing::Reason::NotReady,
+                format!(
+                    "the Raft group of {tenant_id}/{namespace}/{stream} shard {shard} is not open on this broker yet; retry"
+                ),
+            ));
+        }
         return Ok(None);
     };
     if publish_ctx.ingress.is_some()
         && !publish_ctx
             .engine
-            .marks()
-            .is_some_and(|marks| marks.fleet_supports(felix_common::fleet::RAFT_CONSUMER_GROUPS))
+            .fleet_supports(felix_common::fleet::RAFT_CONSUMER_GROUPS)
     {
         return Err(ClientError::new(
             felix_wire::ErrorCode::InvalidRequest,
@@ -68,9 +83,11 @@ pub(super) async fn on_raft(
     // A write is routed as a publish is, at the term it would be proposed
     // at; the reader then proposes only at a term a read index confirmed.
     let dispatched = if writes {
-        dispatch_write(publish_ctx.ingress.as_deref(), &key).await.0
+        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key)
+            .await
+            .0
     } else {
-        dispatch(publish_ctx.ingress.as_deref(), &key)
+        dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key)
     };
     match dispatched {
         Dispatch::Local { .. } => {}
@@ -107,7 +124,8 @@ impl OnRaft {
     }
 
     /// One past the last committed record: nothing above the commit index
-    /// is handed out or sought to.
+    /// is handed out or sought to. Read it only after a read index, or it
+    /// misses a publish acknowledged before its commit.
     fn committed(&self, publish_ctx: &PublishContext) -> Result<u64, ClientError> {
         publish_ctx
             .engine
@@ -116,10 +134,24 @@ impl OnRaft {
             .map_err(|_| crate::shards::lifecycle::fence::Fenced::NotServing.into())
     }
 
+    /// The tail, held to what this member has applied. Call it after a read
+    /// index ([`Self::confirmed_end`] or a group read), or a publish
+    /// acknowledged before the call can be above it.
     async fn read_end(&self, publish_ctx: &PublishContext) -> Result<u64, ClientError> {
         let committed = self.committed(publish_ctx)?;
         let tail = self.log.tail_offset().await.map_err(storage)?;
         Ok(tail.min(committed))
+    }
+
+    /// [`Self::read_end`] after a read index, so it covers every publish
+    /// acknowledged before the call. Fails, retryably, when no majority
+    /// confirms this leader in time.
+    async fn confirmed_end(&self, publish_ctx: &PublishContext) -> Result<u64, ClientError> {
+        self.groups
+            .confirm(&self.key, self.deadline())
+            .await
+            .map_err(broker)?;
+        self.read_end(publish_ctx).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -142,7 +174,14 @@ impl OnRaft {
             // covers a claim lapsing or a nack, which nothing signals.
             let mut on_append = super::armed(appended.as_ref());
             let polled = async {
-                let committed = self.committed(publish_ctx).map_err(|err| (err, true))?;
+                // The reader asks for the bound once its read index is
+                // applied, so a record acknowledged before this poll is
+                // below it, as it is for a stream read.
+                let committed = || {
+                    self.committed(publish_ctx).map_err(|_| {
+                        BrokerError::StateNotReadable(felix_broker::NotReadable::Refused)
+                    })
+                };
                 self.groups
                     .poll_below(
                         &self.key,
@@ -188,9 +227,14 @@ impl OnRaft {
         group: &str,
     ) -> Result<(), ClientError> {
         let deadline = self.deadline();
-        self.inherit(deadline).await?;
+        let claimed = self.inherit(offset, deadline).await?;
+        super::refuse_non_record(Some(&self.log), offset, claimed).await?;
         let settled = match action {
-            Settle::Ack => self.groups.ack(&self.key, offset, deadline).await,
+            Settle::Ack => self
+                .groups
+                .ack(&self.key, offset, deadline)
+                .await
+                .map_err(retryable_ack),
             Settle::Nack { delay, attempts } => {
                 self.groups
                     .nack_after(&self.key, offset, attempts, delay, Instant::now(), deadline)
@@ -217,7 +261,8 @@ impl OnRaft {
         attempts: u32,
         by: Duration,
     ) -> Result<(), ClientError> {
-        self.inherit(self.deadline()).await?;
+        let claimed = self.inherit(offset, self.deadline()).await?;
+        super::refuse_non_record(Some(&self.log), offset, claimed).await?;
         let extended = self
             .groups
             .extend(
@@ -233,11 +278,12 @@ impl OnRaft {
     }
 
     /// A claim handed out before this term is still the consumer's to
-    /// settle, as on the hybrid.
-    async fn inherit(&self, deadline: Instant) -> Result<(), ClientError> {
+    /// settle, as on the hybrid. Returns whether `offset` is a claim the
+    /// group holds.
+    async fn inherit(&self, offset: u64, deadline: Instant) -> Result<bool, ClientError> {
         let tail = self.log.tail_offset().await.map_err(storage)?;
         self.groups
-            .inherit_below(&self.key, tail, deadline)
+            .inherit_below(&self.key, tail, offset, deadline)
             .await
             .map_err(broker)
     }
@@ -287,7 +333,10 @@ impl OnRaft {
         if_new: bool,
     ) -> Result<felix_broker::Seek, ClientError> {
         let earliest = self.log.readable_base();
-        let latest = self.read_end(publish_ctx).await?;
+        // The tail a client sees is the records' end (see `describe`); the
+        // group entries past it hold no record, so latest stops there too.
+        let end = self.confirmed_end(publish_ctx).await?;
+        let latest = publish_ctx.engine.records_end(&self.shard, end);
         let offset = super::seek_offset(start, earliest, latest, self.key.shard)?;
         self.groups
             .seek(&self.key, offset, if_new, self.deadline())
@@ -299,16 +348,23 @@ impl OnRaft {
         &self,
         publish_ctx: &PublishContext,
     ) -> Result<(felix_broker::GroupSnapshot, u64), ClientError> {
-        let snapshot = self
+        let mut snapshot = self
             .groups
             .describe(&self.key, self.deadline())
             .await
             .map_err(broker)?;
         // Group writes are entries of the shard's log but hold no record, so
-        // the tail stops before the trailing ones: a group that has settled
-        // everything shows no lag, as on the hybrid.
+        // the tail stops before the trailing ones, as on the hybrid. A poll
+        // settles the trailing ones too, so the cursor can pass that point;
+        // it then reports the records' end, which is still true of it. The
+        // describe ran a read index, so the end covers every acknowledged
+        // publish.
         let end = self.read_end(publish_ctx).await?;
-        Ok((snapshot, publish_ctx.engine.records_end(&self.shard, end)))
+        let records_end = publish_ctx.engine.records_end(&self.shard, end);
+        if let Some(committed) = snapshot.committed.as_mut() {
+            *committed = (*committed).min(records_end);
+        }
+        Ok((snapshot, records_end))
     }
 
     pub(super) async fn delete(&self) -> Result<bool, ClientError> {
@@ -339,6 +395,24 @@ pub(super) fn moved(err: &BrokerError) -> bool {
         err,
         BrokerError::StateNotReadable(felix_broker::NotReadable::Refused)
     )
+}
+
+/// An ack whose entries may still commit, answered as retryable rather than
+/// outcome unknown: acking a record again is harmless (it writes nothing new,
+/// or an ack the table already holds), so the client resends it. The codes
+/// are the ones a read-index failure before the write gives.
+pub(super) fn retryable_ack(err: BrokerError) -> BrokerError {
+    match err {
+        BrokerError::WriteUnsettled {
+            timed_out: true, ..
+        } => BrokerError::ProposalsStalled {
+            waited: Duration::ZERO,
+        },
+        BrokerError::WriteUnsettled { .. } => {
+            BrokerError::StateNotReadable(felix_broker::NotReadable::Refused)
+        }
+        other => other,
+    }
 }
 
 fn broker(err: BrokerError) -> ClientError {

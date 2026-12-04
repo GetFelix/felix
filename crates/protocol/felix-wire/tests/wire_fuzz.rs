@@ -320,6 +320,7 @@ fn a_damaged_frame_with_record_headers_never_panics_or_returns_a_bad_block() {
         binary::encode_publish_batch_bytes_with_headers(
             None,
             None,
+            None,
             Some(b"k"),
             "t",
             "n",
@@ -330,6 +331,7 @@ fn a_damaged_frame_with_record_headers_never_panics_or_returns_a_bad_block() {
         .expect("publish"),
         binary::encode_publish_batch_bytes_with_headers(
             Some((5, AckMode::PerBatch)),
+            None,
             None,
             None,
             "t",
@@ -439,7 +441,7 @@ fn an_internal_message_decodes_to_exactly_what_was_on_the_wire_or_not_at_all() {
         let hello = InternalMessage::Hello(felix_wire::internal::Hello {
             correlation_id: rng.next_u64(),
             node_id: "broker-a".to_string(),
-            capabilities: Some(felix_wire::internal::PeerCapabilities::FENCE),
+            capabilities: Some(felix_wire::internal::PeerCapabilities::PING),
         });
         let mut bytes = hello.encode().expect("encode").to_vec();
         if !bytes.is_empty() {

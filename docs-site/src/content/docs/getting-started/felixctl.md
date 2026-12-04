@@ -39,7 +39,7 @@ brew uninstall felixctl     # and `brew untap getfelix/tap` to drop the tap
 From crates.io, which puts `felixctl` in `~/.cargo/bin`:
 
 ```bash
-cargo install felixctl --version 0.7.2
+cargo install felixctl --version 0.7.3
 ```
 
 A preview has to be named with `--version`, because cargo skips pre-releases
@@ -53,7 +53,7 @@ archive is `felixctl-<tag>-<target>.tar.gz` (`.zip` on Windows) with a
 pages in `man/`:
 
 ```bash
-tag=v0.7.2 target=aarch64-apple-darwin
+tag=v0.7.3 target=aarch64-apple-darwin
 base=https://github.com/GetFelix/felix/releases/download/$tag
 curl -fsSLO "$base/felixctl-$tag-$target.tar.gz"
 curl -fsSLO "$base/felixctl-$tag-$target.tar.gz.sha256"
@@ -67,7 +67,7 @@ written mode `0600`, so run as your own user to read a mounted one:
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$HOME/.config/felixctl:/home/felix/.config/felixctl" \
-  ghcr.io/getfelix/felixctl:0.7.2 stream ls
+  ghcr.io/getfelix/felixctl:0.7.3 stream ls
 ```
 
 With rootless Podman, use `--userns=keep-id` in place of `--user`, so the
@@ -137,8 +137,8 @@ felixctl pub orders 'hello'
 ```
 
 The publisher reports the offset the record was written at, when the broker's
-acknowledgement carries one (see below), and the subscriber prints `hello`. Read a cache key, see where the stream lives,
-and run a short benchmark:
+acknowledgement carries one (see below), and the subscriber prints `hello`.
+Now read a cache key, see where the stream lives, and run a short benchmark:
 
 ```bash
 felixctl cache put users alice 'online'
@@ -170,8 +170,8 @@ felixctl context rm prod
 
 `context add` saves the connection flags given on its command line and nothing
 from the environment. Relative file paths are saved as absolute ones. The file
-is written readable only by you, because a context can hold a token, and a key
-it does not recognise is an error rather than ignored.
+is written readable only by you, because a context can hold a token. A key it
+does not recognise is an error.
 
 Each setting comes from the first of: a flag, its environment variable, the
 context. `--context` or `FELIX_CONTEXT` picks a context other than the current
@@ -192,8 +192,8 @@ one.
 | `--server-name` | `FELIX_SERVER_NAME` | TLS server name, by default the first broker's host name or `localhost` |
 | `--alpn` | | Offer the `felix/1` ALPN, which a broker with `FELIX_TLS_REQUIRE_ALPN` needs |
 
-Brokers and the control plane accept different tokens: a broker refuses a
-token carrying control-plane actions. That is why there are two.
+Brokers and the control plane accept different tokens, because a broker
+refuses a token carrying control-plane actions.
 
 Certificates are always checked. Without `--ca-file` the platform trust store
 is used, which suits a broker serving a certificate from a public CA. A broker
@@ -413,7 +413,7 @@ broker's own retention bounds:
 | `--durable` | `true` | `false` keeps records in memory only |
 | `--retention-secs`, `--retention-bytes` | broker's bound | Age and per-shard size bounds |
 | `--region` | anywhere | Region the stream's data stays in, fixed at creation |
-| `--routing` | `modulo` | `jump-hash` once the `jump_hash_routing` fleet feature is finalized |
+| `--routing` | cluster default | `modulo` or `jump-hash`. Without the flag a stream gets `jump-hash` once the `jump_hash_routing` fleet feature is finalized, `modulo` before |
 
 `cache create` takes `--shards`, `--replication`, `--consistency` and
 `--display-name`. Creating a stream or cache that already exists with the
@@ -565,7 +565,7 @@ current tenant and need a control-plane token with `rbac.view`,
 A change reaches brokers in the next token the principal is issued.
 
 `policy add` checks the object against the
-[object grammar](/features/security/#rbac-object-grammar-and-delegation)
+[object grammar](/security/authentication/#rbac-object-grammar-and-delegation)
 before sending it, and stops with status 2 and the reason when it does not
 fit: an object for another tenant, a `*` over a named stream, a cache key with
 a `*` anywhere but the end, or a key object with an action other than
@@ -609,7 +609,7 @@ advertises. A broker that cannot be reached is listed under `unreachable`, and
 nothing is said on its behalf. When the leader answers, each replica's row is
 the leader's account of it: the next offset it ships, the lag behind the tail,
 whether it took the fence, and its state (`shipping`, `stalled`, `copying`,
-`rebuilding`, `halted` with its reason, or `fencing`). With `--json` each
+`rebuilding`, or `halted` with its reason). With `--json` each
 replica also carries its own view under `own`: its phase, generation and tail.
 
 Without `--shard` every shard of the stream is shown, one block (or one JSON
@@ -675,7 +675,7 @@ an offset. See
 Every `inspect` command needs a broker token allowed `node.view` on
 `cluster:*`, which no tenant grant reaches. A broker from before inspection
 does not answer it, and felixctl says `broker ADDR does not support inspect`
-rather than guessing. [Diagnosing a cluster](/deployment/diagnosing/) goes
+instead of guessing. [Diagnosing a cluster](/deployment/diagnosing/) goes
 through what to look for, symptom by symptom.
 
 ## Tools that run on the server host
@@ -685,13 +685,13 @@ felixctl data inspect segments /var/lib/felix/data
 felixctl data restore-point --point nightly.backup-point.json --node broker-1
 ```
 
-Some tools have to read a broker's data directory, which only the broker knows
-how to do. `felixctl` runs them for you so there is one command line to learn:
+Some tools have to read a broker's data directory, and only the broker knows
+how to do that. `felixctl` runs them for you so there is one command line to learn:
 `data inspect` and `data restore-point` run `felix-broker inspect` and
 `felix-broker restore-point`. Everything after the
 subcommand name is passed through unchanged (`--help` and `--json` included, so
-`felixctl data inspect --help` shows the broker's usage), the program's output is yours, and
-`felixctl` exits with its status.
+`felixctl data inspect --help` shows the broker's usage). You get the program's
+output, and `felixctl` exits with its status.
 
 They run on the machine that holds the data, so `felix-broker` has to be
 installed there. `felixctl` looks for the
@@ -723,7 +723,7 @@ against a cluster you are allowed to load.
 
 ## Output and exit status
 
-Text is for reading; `--json` is for scripts. With `--json`, single results
+Text is for reading and `--json` is for scripts. With `--json`, single results
 are one JSON object, `sub`, `cache watch` and `group poll` print one object per line, and an
 error goes to stderr as `{"error": "...", "exit": N}`.
 

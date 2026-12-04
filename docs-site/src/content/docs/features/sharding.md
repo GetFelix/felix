@@ -4,7 +4,7 @@ description: How Felix splits a stream into shards, how a record finds its shard
 ---
 
 A stream can be split into **shards**. Each shard is its own ordered log with
-its own leader broker and its own replicas. This page explains how records are
+its own leader broker and its own replicas. This page covers how records are
 spread over shards, what order you can rely on, and how to choose a key and a
 shard count.
 
@@ -23,7 +23,7 @@ A stream with four shards is four logs that share a name. Each shard has:
 
 Shards exist for two reasons. They spread load, because four shards can be led
 by four different brokers, so one busy stream is not limited to one machine.
-And they keep order where it matters: records that share a key always land on
+They also keep order where it matters: records that share a key always land on
 the same shard, so they stay in order relative to each other.
 
 ## How a record finds its shard
@@ -106,11 +106,10 @@ sends the record straight to that shard's leader. See
 so there is nothing to spread. This is by design.
 
 That is fine when the stream has one shard, or when you want a single total
-order for the whole stream and the load fits on one broker.
-
-It is not fine when you created several shards to get more throughput. If
-you never pass a key, shards 1, 2 and 3 stay empty and shard 0's leader does
-all the work. Pass a key whenever a stream has more than one shard.
+order for the whole stream and the load fits on one broker. If you created
+several shards to get more throughput, it is a problem: with no key, shards 1, 2
+and 3 stay empty and shard 0's leader does all the work. Pass a key whenever a
+stream has more than one shard.
 
 ## Ordering
 
@@ -139,14 +138,14 @@ everything, use a single-shard stream.
 
 ## Choosing a key and a shard count
 
-A good key has two properties. It **spreads**: there are many distinct values,
-and no single value carries a large share of the traffic. User ids, order ids
-and device ids usually do. And it is **stable**: the same entity always uses the
-same key, so its records stay together and in order.
+A good key has two properties. It spreads: there are many distinct values, and
+no single value carries a large share of the traffic. User ids, order ids and
+device ids usually do. It is also stable: the same entity always uses the same
+key, so its records stay together and in order.
 
 Watch for hot keys. If one tenant or one device produces half of all records,
-its shard does half the work no matter how many shards there are. A key only
-spreads load as well as its busiest value allows.
+its shard does half the work no matter how many shards there are. A key spreads
+load only as well as its busiest value allows.
 
 Choose the key by what must stay in order. If an order's events must be
 processed in sequence, key by order id. If a user's events must be, key by user
@@ -258,12 +257,13 @@ flowchart TB
 ```
 
 Each shard replicates on its own. Its leader sends records to that shard's
-followers. A stream created with `--consistency quorum` acknowledges a publish once a majority of that
-shard's copies hold it. When a leader fails, only that shard's leadership
-changes, and its generation goes up. The other shards carry on. (The default,
-`leader`, acknowledges once the leader alone has the record.) See
+followers. A stream created with `--consistency quorum` acknowledges a publish
+once a majority of that shard's copies hold it. (The default, `leader`,
+acknowledges once the leader alone has the record.) When a leader fails, only
+that shard's leadership changes, and its generation goes up. The other shards
+carry on. See
 [System design](/architecture/system-design/#clustered) and
-[Failover without the control plane](/deployment/failover-without-control-plane/).
+[While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 Shards also move. Placement moves them off a draining broker and from a broker
 leading more than its share to one leading less. A move stages the new broker
@@ -311,7 +311,7 @@ and [Redirects](/api/broker-api/#redirects).
 
 ## How readers see shards
 
-**A subscription reads one shard.** A plain `subscribe` reads shard 0.
+A subscription reads one shard. A plain `subscribe` reads shard 0.
 `subscribe_shard` reads one shard you name. `subscribe_sharded` opens one
 subscription per shard and merges them into one stream of events, so you can
 read the whole stream from one place. As above, `client` is the cluster
@@ -334,20 +334,20 @@ while let Some(item) = stream.next().await {
 ```
 
 The merged stream keeps each shard's order and promises nothing across shards.
-If one shard cannot be opened, `subscribe_sharded` fails rather than quietly
+If one shard cannot be opened, `subscribe_sharded` fails instead of quietly
 reading part of the stream.
 
-**Offsets are per shard.** Offset 10 on shard 0 and offset 10 on shard 3 are
+Offsets are per shard. Offset 10 on shard 0 and offset 10 on shard 3 are
 different records. To resume a sharded subscription, save a map from shard to
 last offset (`positions()`) and pass it to `resubscribe_sharded`. See
 [Resume a sharded stream](/clients/resilient-clients/#resume-a-sharded-stream).
 
-**A consumer group is bound to one shard.** Acks, redelivery and the group's
+A consumer group is bound to one shard. Acks, redelivery and the group's
 position belong to that shard and replicate with it. To work a multi-shard queue,
 `group_sharded` polls every shard in turn and sends each ack to the shard its
 record came from. See [Work queues](/use-cases/work-queues/) and
 [Queues](/features/queues/).
 
-**Caches are sharded too.** A cache key picks a cache shard the same way a
+Caches are sharded too. A cache key picks a cache shard the same way a
 routing key picks a stream shard, always with modulo, and each cache shard has
 one leader. See [Distributed cache](/features/cache/).

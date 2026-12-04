@@ -10,9 +10,8 @@ use felix_controlplane_service::auth::idp_registry::IdpIssuerConfig;
 use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use felix_controlplane_service::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeLifecycle, NodePatchRequest, ReplicaReport, ShardAssignment,
-    ShardAssignmentChange, ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant,
-    TenantChange,
+    Node, NodeChange, NodeLifecycle, NodePatchRequest, ShardAssignment, ShardAssignmentChange,
+    ShardKey, Stream, StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 use felix_controlplane_service::store::{
     AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, Snapshot, StoreError, StoreResult,
@@ -83,6 +82,7 @@ async fn harness(region_id: &str) -> Harness {
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -91,6 +91,7 @@ async fn harness(region_id: &str) -> Harness {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     Harness {
         app: build_router(state).into_service(),
@@ -1041,6 +1042,22 @@ impl ControlPlaneStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
+    async fn stream_delete_fences(
+        &self,
+    ) -> StoreResult<Vec<felix_controlplane_service::model::StreamDeleteFence>> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        _node_id: &str,
+        _kind: felix_controlplane_service::model::ShardKind,
+        _key: &StreamKey,
+        _incarnation: u64,
+    ) -> StoreResult<bool> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
     async fn stream_changes(&self, _since: u64) -> StoreResult<ChangeSet<StreamChange>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
@@ -1113,6 +1130,28 @@ impl ControlPlaneStore for FailingStore {
     async fn declared_dead(
         &self,
     ) -> StoreResult<Vec<felix_controlplane_service::model::DeclaredDead>> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn record_audit(
+        &self,
+        _entries: Vec<felix_controlplane_service::audit::AuditEntry>,
+    ) -> StoreResult<bool> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn audit_records(
+        &self,
+        _after: u64,
+        _limit: usize,
+    ) -> StoreResult<felix_controlplane_service::audit::AuditPage> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn reform(
+        &self,
+        _request: felix_controlplane_service::store::reform::ReformRequest,
+    ) -> StoreResult<felix_controlplane_service::store::reform::ReformReply> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
@@ -1202,15 +1241,6 @@ impl ControlPlaneStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
-    async fn adopt_elected_leader(
-        &self,
-        _key: &ShardKey,
-        _expected_generation: u64,
-        _elected: felix_controlplane_service::model::ElectedLeader,
-    ) -> StoreResult<felix_controlplane_service::store::AssignmentWrite> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
     async fn seal_shard(
         &self,
         _key: &ShardKey,
@@ -1241,13 +1271,6 @@ impl ControlPlaneStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
-    async fn confirmed_shard_assignment(
-        &self,
-        _key: &ShardKey,
-    ) -> StoreResult<felix_controlplane_service::store::ConfirmedAssignment> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
     async fn confirmed_shard_assignment_head(&self) -> StoreResult<Option<u64>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
@@ -1272,32 +1295,6 @@ impl ControlPlaneStore for FailingStore {
     }
 
     async fn delete_shard_assignment(&self, _key: &ShardKey) -> StoreResult<()> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
-    async fn record_replica_report_with(
-        &self,
-        _report: ReplicaReport,
-        _leader: &str,
-        _readmits: bool,
-    ) -> StoreResult<felix_controlplane_service::store::ReportWrite> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
-    async fn record_suspicion(
-        &self,
-        _suspicion: felix_controlplane_service::model::NodeSuspicion,
-    ) -> StoreResult<()> {
-        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
-    }
-
-    async fn list_suspicions(
-        &self,
-    ) -> StoreResult<Vec<felix_controlplane_service::model::NodeSuspicion>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
@@ -1342,6 +1339,10 @@ impl ControlPlaneStore for FailingStore {
         _since: u64,
     ) -> StoreResult<ChangeSet<ShardAssignmentChange>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        tokio::sync::watch::channel(0).1
     }
 
     async fn tenant_exists(&self, _tenant_id: &str) -> StoreResult<bool> {
@@ -1561,6 +1562,21 @@ impl AuthStore for FailingStore {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
 
+    async fn claim_jti(
+        &self,
+        _issuer: &str,
+        _jti: &str,
+        _issued_at: i64,
+        _until: i64,
+        _now_secs: i64,
+    ) -> StoreResult<felix_controlplane_service::auth::jti::JtiClaim> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn used_jtis(&self) -> StoreResult<felix_controlplane_service::auth::jti::UsedJtiState> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
     async fn revoke_principals(
         &self,
         _tenant_id: &str,
@@ -1588,6 +1604,23 @@ impl AuthStore for FailingStore {
     ) -> StoreResult<Option<i64>> {
         Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
     }
+
+    async fn revoke_principals_explicitly(
+        &self,
+        _tenant_id: &str,
+        _principal_ids: Vec<String>,
+        _revoked_at: i64,
+    ) -> StoreResult<()> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
+
+    async fn principal_cutoffs(
+        &self,
+        _tenant_id: &str,
+        _principal_id: &str,
+    ) -> StoreResult<felix_controlplane_service::store::PrincipalCutoffs> {
+        Err(StoreError::Unexpected(anyhow::anyhow!("fail")))
+    }
 }
 
 /// Health answers 503 when the store does not, and it must probe the *real*
@@ -1612,6 +1645,7 @@ async fn system_health_reports_unavailable_on_store_failure() {
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::StoreProbe(
@@ -1622,6 +1656,7 @@ async fn system_health_reports_unavailable_on_store_failure() {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -1669,6 +1704,7 @@ async fn tenant_endpoints_report_internal_error_on_store_failure() {
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -1677,6 +1713,7 @@ async fn tenant_endpoints_report_internal_error_on_store_failure() {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -1751,6 +1788,7 @@ async fn stream_and_cache_endpoints_report_internal_error_after_scope_checks() {
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -1759,6 +1797,7 @@ async fn stream_and_cache_endpoints_report_internal_error_after_scope_checks() {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -1889,6 +1928,7 @@ async fn stream_and_cache_create_report_not_found_when_store_reports_missing_nam
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -1897,6 +1937,7 @@ async fn stream_and_cache_create_report_not_found_when_store_reports_missing_nam
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -1960,6 +2001,7 @@ async fn bootstrap_initialize_reports_internal_error_when_signing_key_ensure_fai
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: true,
         bootstrap_tokens: vec!["secret".to_string()],
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -1968,6 +2010,7 @@ async fn bootstrap_initialize_reports_internal_error_when_signing_key_ensure_fai
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_bootstrap_router(state).into_service();

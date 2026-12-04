@@ -1,5 +1,6 @@
 //! Exporting and importing the whole store, for Raft snapshots and `migrate`.
 use felix_common::random::HashMap;
+use std::sync::Arc;
 
 use super::{InMemoryStore, NodeState, PlacementState, ShardState};
 use crate::model::{
@@ -121,15 +122,38 @@ impl InMemoryStore {
             moves_paused: *self.moves_paused.read().await,
             fleet_enabled,
             declared_dead,
-            replica_reports: super::shards::sorted_replica_reports(self).await,
+            audit: self.audit.read().await.clone(),
             placement_token,
             placement_holder,
             refresh_tokens,
             principal_revocations: self.revocations.read().await.sorted_rows(),
+            used_jtis: self.used_jtis.read().await.export(),
             stream_tombstones: super::streams::stream_tombstones(self).await,
             cache_tombstones: super::caches::cache_tombstones(self).await,
             deleted_stream_names: super::streams::deleted_stream_names(self).await,
             deleted_cache_names: super::caches::deleted_cache_names(self).await,
+            stream_fences: super::delete_fences::all(self).await,
+            issued_targets: {
+                let mut issued: Vec<_> =
+                    self.shards.read().await.issued.values().cloned().collect();
+                issued.sort_by(|a, b| {
+                    (
+                        a.key.kind == crate::model::ShardKind::Cache,
+                        &a.key.tenant_id,
+                        &a.key.namespace,
+                        &a.key.stream,
+                        a.key.shard,
+                    )
+                        .cmp(&(
+                            b.key.kind == crate::model::ShardKind::Cache,
+                            &b.key.tenant_id,
+                            &b.key.namespace,
+                            &b.key.stream,
+                            b.key.shard,
+                        ))
+                });
+                issued
+            },
             cluster_identity: self.identity.read().await.clone(),
             unplaced,
             root_sequences: self
@@ -167,6 +191,7 @@ impl InMemoryStore {
         }
         let capacity = self.config.change_window();
 
+        *self.audit.write().await = state.audit;
         *self.tenants.write().await = state.tenants.into_iter().collect();
         *self.namespaces.write().await = state.namespaces.into_iter().collect();
         *self.streams.write().await = state.streams.into_iter().collect();
@@ -187,6 +212,11 @@ impl InMemoryStore {
         *self.caches.write().await = state.caches.into_iter().collect();
         *self.deleted_stream_names.write().await = state.deleted_stream_names.into_iter().collect();
         *self.deleted_cache_names.write().await = state.deleted_cache_names.into_iter().collect();
+        *self.stream_fences.write().await = state
+            .stream_fences
+            .into_iter()
+            .map(|fence| ((fence.kind, fence.key()), fence))
+            .collect();
         *self.cache_tombstones.write().await = state
             .cache_tombstones
             .into_iter()
@@ -217,7 +247,15 @@ impl InMemoryStore {
                 holder: state.placement_holder,
                 expires_at_millis: 0,
             },
+            written: Arc::clone(&shards.written),
+            records_targets: shards.records_targets,
+            issued: state
+                .issued_targets
+                .into_iter()
+                .map(|issued| (issued.key.clone(), issued))
+                .collect(),
         };
+        shards.wake();
         // Under the shard lock, so a reader that sees the restored records
         // also sees the raised incarnation: the feed stamps a target with
         // the incarnation it reads around them.
@@ -240,11 +278,6 @@ impl InMemoryStore {
         *self.moves_paused.write().await = state.moves_paused;
         *self.identity.write().await = state.cluster_identity;
         *self.root_sequences.write().await = state.root_sequences.into_iter().collect();
-        *self.replica_reports.write().await = state
-            .replica_reports
-            .into_iter()
-            .map(|report| (report.key.clone(), report))
-            .collect();
         *self.refresh_tokens.write().await = state
             .refresh_tokens
             .into_iter()
@@ -252,6 +285,7 @@ impl InMemoryStore {
             .collect();
         *self.revocations.write().await =
             super::revocations::Revocations::from_rows(state.principal_revocations);
+        *self.used_jtis.write().await = crate::auth::jti::UsedJtis::import(state.used_jtis);
         // The derived-key cache may hold keys the imported state replaced —
         // an --overwrite restore in a live process would otherwise keep
         // verifying tokens against a world that no longer exists.

@@ -85,9 +85,8 @@ admin's client token against the API. So the API refuses `felix-broker` tokens,
 and a caller asks exchange or refresh for `"audience": "felix-controlplane"`
 when it wants to call the API.
 
-`FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE=true` makes the API accept
-broker-audience tokens as well, for the length of a migration (see
-[Upgrading](#upgrading-to-scoped-groups-and-audiences)).
+There is no switch to accept broker-audience tokens as well (see
+[Scoped groups and audiences](#scoped-groups-and-audiences)).
 
 ## Principal Normalization
 
@@ -129,6 +128,9 @@ Actions:
   over `cluster:*` for the tenant catalog (create, list, delete)
 - `ns.manage`, `stream.manage`, `cache.manage`: the control plane's resource
   API, over the namespace, stream or cache being changed
+- `stream.create`: create the streams under a stream object and nothing else;
+  never in a broker token. See
+  [Create-only grants](security/rbac.md#create-only-grants)
 - `stream.publish`, `stream.subscribe`
 - `stream.trim`: a conditional head trim (`trim_before`) over the stream.
   See [Head trims](#head-trims)
@@ -255,7 +257,10 @@ Example:
    - `iss` matches a tenant-allowed issuer
    - signature using JWKS (cached with TTL; see below for unknown `kid`s)
    - `exp/nbf` with clock skew
+   - `iat` is present, a number, and not later than now plus the clock skew
    - `aud` matches configured audiences
+   - `iat` is after the principal's last explicit revocation plus the clock
+     skew, if it has one (see [Revoking a principal](#revoking-a-principal))
 4) Control plane derives `principal_id` and loads RBAC policies/groupings for the tenant.
 5) Effective permissions are computed from Casbin and expanded for inheritance.
 6) Optional request filters reduce the permission set. `requested` keeps only
@@ -268,7 +273,11 @@ Example:
    narrows each one separately, so one token can subscribe to one stream and
    publish to another. See [Narrowing by pairs](#narrowing-by-pairs).
 7) A Felix access token is minted for the requested `audience`, along with a
-   refresh token, and both are returned.
+   refresh token, and both are returned. The access token expires
+   `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` from now or at the upstream token's
+   `exp`, whichever is sooner, so a 60-second IdP token gives a Felix token
+   good for at most 60 seconds. How long the refresh token lasts, and whether
+   there is one, is in [Refresh lifetime](#refresh-lifetime).
 
 If no permissions remain, the exchange returns `403`. The one exception is a
 delegating gateway's connection-only token; see
@@ -413,6 +422,50 @@ every record, so there is no grace period for them.
 is stolen and *never used*; one that is used produces a replay, which ends the
 chain immediately.
 
+### Refresh lifetime
+
+A chain that `/token/exchange` starts from an IdP token has a fixed end. Each
+refresh hands back a replacement that expires when the chain's first token
+did, so `refresh_expires_in` counts down across rotations and a chain that
+refreshes every few minutes still ends on schedule. An access token a refresh
+mints expires by the chain's end too. Once it ends, the holder exchanges a new
+IdP token.
+
+Every other chain slides: each refresh starts a full
+`FELIX_REFRESH_TOKEN_TTL_SECONDS` again. That covers a broker's node credential
+and anything else minted with no IdP token behind it, such as a development
+token from the bootstrap listener. A broker has no IdP to go back to, so a
+fixed end would drop it out of the cluster once the first token ran out. A
+sliding chain still ends if it goes unused for a whole TTL.
+
+Chains written before every Raft member reached metadata level 59 slide too,
+since an older member would drop the fixed end. So does an exchanged chain
+started while the group was still below 59.
+
+The exchange picks the chain's length as the shortest of:
+
+- `FELIX_REFRESH_TOKEN_TTL_SECONDS`, the global default;
+- the issuer's `refresh_ttl_seconds`, if set (see
+  [Admin API](#admin-api-preferred));
+- the IdP token's `felix_refresh_ttl` claim, if present: a non-negative
+  integer number of seconds.
+
+So an issuer can shorten the chain for one token, or for all of its tokens,
+but never lengthen it past the global setting. A `felix_refresh_ttl` that is
+not a non-negative integer (a string, a negative or fractional number, `null`)
+refuses the exchange with `401`. Ignoring it would hand out the longer default
+the issuer asked to avoid.
+
+If the result is 0, the exchange issues no refresh token: the response leaves
+out `refresh_token` and `refresh_expires_in`, and the caller exchanges a fresh
+IdP token when the access token runs out. This suits short-lived agent
+credentials, where an IdP token meant to last five minutes should not become a
+month of Felix access. A client that requires `refresh_token` in every
+exchange answer must be updated before its issuer is set to 0.
+
+An issuer without `refresh_ttl_seconds`, whose tokens carry no
+`felix_refresh_ttl`, gets the global default, as before.
+
 To cut off a principal without waiting out any token's expiry, revoke it.
 Every refresh chain it holds ends at once, and so does every broker stream its
 broker tokens opened (see [Revoking a principal](#revoking-a-principal)):
@@ -434,6 +487,51 @@ revoked, the broker sessions are not, and the call is safe to repeat once the
 upgrade finishes. Removing the principal's groupings stops the next refresh
 too, and ends its chain. `"principal_id": "*"` revokes the broker tokens of
 every principal of the tenant.
+
+### When a credential expires
+
+No stream outlives the credentials it was opened with. Every stream a token
+opened, on every listener, ends when the token expires: at its `exp` plus the
+60 seconds of clock-skew leeway it was accepted under (2 seconds for a lease
+token). MQTT is stricter and disconnects at the bare `exp` (`token_expired`). A stream on a connection with a client certificate also ends at the
+certificate's `notAfter`, if that comes first: the earliest of the leaf and
+the intermediates on its verified path to a trusted CA. The CA itself and any
+extra certificate the client sent that is not on that path do not count, and
+a client certificate the broker cannot parse is refused.
+
+The stream ends as a revoked one does: the broker sends code `revoked` as the
+last frame of a subscription, cache watch or control stream, closes a publish
+stream, disconnects an MQTT client with `Not authorized`, and refuses the next
+Kafka request. A Kafka connection closes then too, idle or in a long-poll
+fetch. A Kafka or MQTT connection on its anonymous-tenant dev switch has no
+token, but if its client presented a certificate it still closes at that
+certificate's `notAfter`, by the same rule, and the broker refuses any
+request or packet it sends after that. A certificate that has already ended
+or cannot be parsed is refused when the connection starts. A connection with
+no certificate has nothing to end it and stays open. The broker also closes a QUIC client connection at its
+certificate's `notAfter`, with application close code `2` and reason
+`credential expired`, and refuses any stream opened on it after that.
+
+The broker's own clock decides, the same clock that checked the credential
+when it was accepted. A broker clock that runs fast ends streams early; one
+that runs slow lets them run late by the same amount.
+
+A token cannot be swapped on an open stream: a second `Auth` is refused. A
+client keeps working by fetching a fresh token, or renewing its certificate,
+before the old one expires, and opening a new connection with it. The Rust
+client's token provider (see [In the Rust client](#in-the-rust-client)) is
+asked again when it reconnects. A client that holds one connection for longer
+than its token lives should expect it to end and reconnect.
+
+Broker-to-broker connections on the internal port follow the same rule: each
+side closes the connection when the other side's certificate passes
+`notAfter` (close code `5`, `peer certificate expired`), and the next dial
+presents the renewed certificate. Each connection closes at a random time in
+the last 30 seconds before `notAfter` (at most a quarter of the time it has
+left), so brokers whose certificates were issued together do not all drop
+their links at once. Rotate node certificates well before `notAfter`. The
+Raft peer transport does not yet re-read its certificate without a restart
+([#2815](https://github.com/GetFelix/felix/issues/2815)).
 
 ### Revoking a principal
 
@@ -490,7 +588,35 @@ some rights gets a token minted under the current rules from its next refresh
 and opens its streams again with it. Token times are whole seconds, so the
 control plane holds a mint that falls in the same second as a revocation of
 its principal until that second has passed (at most two seconds, for clock
-skew between members). `/token/delegate` refuses a subject token issued at or
+skew between members).
+
+There are two kinds of cutoff. Every revocation records the first, which
+ends the broker tokens Felix minted. Only `refresh-tokens/revoke` records the
+second, because only that call says the principal itself must be cut off:
+
+- An RBAC removal or an issuer change takes back rights, not the identity.
+  Exchange holds the mint until the cutoff's second has passed and mints a
+  token with the current rules, from any IdP token that is still valid.
+- After `refresh-tokens/revoke`, `/token/exchange` refuses, with `401`, an IdP
+  token whose `iat` is at or before the revocation plus the IdP clock skew
+  (60 s). An IdP token taken before the revocation, even one with time left,
+  mints no access token and no refresh chain. To exchange again, the client
+  needs an IdP token issued more than 60 s after the revocation. With
+  `"principal_id": "*"` this holds for every principal of the tenant.
+
+An IdP token without a numeric `iat` is never exchanged, whether or not its
+principal has a cutoff.
+
+An exchange checks the cutoff again once its refresh token is stored, and ends
+that chain if a revocation landed in between. `refresh-tokens/revoke` records
+the cutoff before it ends the principal's chains, so a chain an exchange
+stores after them is caught by that second check.
+
+Under Raft the second kind needs every member at metadata version 53. Below
+it, `refresh-tokens/revoke` records only the first, as older builds do, and
+an exchange from an IdP token issued before it still succeeds.
+
+`/token/delegate` refuses a subject token issued at or
 before a revocation of its subject or of the caller, and a caller whose own
 token was issued at or before a revocation of it. `actor_token` on
 `/token/exchange` is checked the same way (see
@@ -539,7 +665,14 @@ read that fails fails the request, before a refresh token is spent. While the
 leader predates that read, a member reads its own state, and its apply lag
 adds to the window below.
 
-That leaves clock skew. A token minted just before a revocation, on a member
+An IdP's `iat` is the IdP's clock, not a member's. The 60 s skew is added to
+an explicit revocation's cutoff, not taken off it: an IdP clock up to 60 s
+ahead of the member that took the revocation would otherwise stamp a token
+issued before the revocation with an `iat` after it. Erring this way costs a
+fresh login up to 60 s of `401`s after an explicit revocation; erring the
+other way would let a token from before it through.
+
+That leaves clock skew between members. A token minted just before a revocation, on a member
 whose clock runs `d` seconds ahead of the member that took the revocation, can
 carry an `iat` up to `d` seconds after the cutoff and survive it. A member
 whose clock is behind fails the other way: once the two-second mint wait runs
@@ -723,12 +856,10 @@ sequenceDiagram
     G->>B: Auth with the delegated token over the gateway's certificate
 ```
 
-A subject token without `may_act` is refused too, unless the control plane
-runs with `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS=true`. That switch lets
-any holder of `token.delegate` delegate any `may_act`-less broker token of the
-tenant it has, which is how delegation behaved before `may_act`; turn it on
-only while gateways move to `actor_token`, and off again after. A token whose
-`may_act` names another actor is refused either way.
+A subject token without `may_act` is refused too, as is one whose `may_act`
+names another actor. `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS`, which let a
+`may_act`-less token through, is retired with the 0.8 baseline and changes
+nothing.
 
 Under the Raft store the actor is kept with the refresh token as a metadata
 version 6 field. Until every control-plane member reports that version, an
@@ -761,8 +892,8 @@ Content-Type: application/json
   any revocation of the caller, and current RBAC must still grant the caller
   `token.delegate`. The caller's IdP groups are not known here, so a grant
   to an IdP group counts for a caller whose token carries the permission when
-  the group's issuer is one the tenant trusts (a bare legacy group name only
-  while `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS` is on). Removing such a
+  the group's issuer is one the tenant trusts (a bare group name never
+  counts). Removing such a
   grant, or the issuer, revokes the whole tenant, which the revocation check
   catches. A caller refused for either reason gets `403` with code
   `actor_refused`; mint a new `felix-controlplane` token and try again.
@@ -948,12 +1079,11 @@ A lease token is a Felix token with a few differences:
 
 ### Session end
 
-Other tokens are checked when a stream opens, and an open stream outlives
-the token. A lease token's streams do not: every stream it opened, on every
-listener, ends 2 seconds after its `exp`, the same way a revocation ends it
-(code `revoked`). Otherwise a node could keep writing over an open stream
-long after it lost the lease. The Kafka listener checks the same end time at
-each request and closes the connection after it.
+Every stream a lease token opened, on every listener, ends 2 seconds after
+its `exp`, the same way a revocation ends it (code `revoked`). Otherwise a
+node could keep writing over an open stream long after it lost the lease.
+The Kafka listener closes the connection at the same end time. Other tokens end the same way, with their own 60 second
+leeway (see [When a credential expires](#when-a-credential-expires)).
 
 ### The lease key
 
@@ -1262,8 +1392,9 @@ A tenant admin can register a new issuer that no other tenant trusts. Three
 things additionally require `tenant.manage:cluster:*`:
 
 - changing anything that decides which tokens an existing issuer accepts or
-  who they identify: `jwks_url`, `discovery_url`, `jwks`, `single_use_jti`,
-  `max_token_lifetime_seconds`, `audiences`,
+  who they identify, or how long they keep a principal signed in: `jwks_url`,
+  `discovery_url`, `jwks`, `single_use_jti`, `max_token_lifetime_seconds`,
+  `refresh_ttl_seconds`, `audiences`,
   `claim_mappings.subject_claim` or `claim_mappings.groups_claim`. Re-posting
   the same settings needs nothing more;
 - registering an issuer that another tenant already trusts, such as a shared
@@ -1318,24 +1449,56 @@ Notes:
   key, switch the IdP over, then remove the old one. Adding a key revokes
   nobody; removing one revokes the whole tenant, like any narrowing.
 - `single_use_jti` (default `false`) makes each upstream token exchangeable
-  once. It needs `max_token_lifetime_seconds` of at most 600 (`400`
-  otherwise), and the control plane holds a token to that bound whatever the
-  stored config says. The `jti` is recorded until the token's `exp` plus the
-  clock skew, and a second exchange, or a token with no `jti`, is refused with
-  `401`. The record is **in memory in each control plane replica**, kept per
-  issuer, freed when the issuer is deleted or stops asking for single use and
-  swept once a minute for issuers gone quiet: an issuer holds at most 10,000
-  unexpired entries, a `jti` is at most 128 bytes, and, when full,
-  refuses only its own new tokens (rather than forgetting a `jti` that could
-  be replayed), so one tenant's issuer cannot starve another's. Two limits
-  follow. Replicas do not share it, so with several replicas behind one
-  address a replay that lands on a replica that has not seen the token
-  succeeds, and single use holds per replica. And it does not outlive the
-  process, so a replica refuses any token issued before it started instead of
-  trusting a record it no longer has; the IdP's next token works.
+  once across the whole control plane. It needs `max_token_lifetime_seconds`
+  of at most 600 (`400` otherwise), and the control plane holds a token to
+  that bound whatever the stored config says. A second exchange, or a token
+  with no `jti`, is refused with `401`. How it works:
+  - On the Raft metadata store, an exchange writes the token's `jti` to the
+    metadata log and answers only once that write has committed. Concurrent
+    exchanges of one token, on any replicas, are ordered by the log, and the
+    first to apply wins; the others are refused. If the write fails or times
+    out the exchange is refused, even though the write may still commit
+    later, which only uses the token up. A replica answers from what the log
+    decided, never from its own copy of the record, so a lagging follower or
+    a deposed leader cannot accept a replay: a deposed leader cannot commit,
+    and its exchanges fail.
+  - The record is part of the replicated state, so it survives restarts,
+    leader changes and a snapshot install. Routing exchanges to the leader
+    would not be enough: a new leader would know nothing of the tokens the old
+    one accepted.
+  - A `jti` is kept until the token's `exp` plus the clock skew. Old entries
+    are dropped when a later claim applies, by the clock that claim carries,
+    so every replica drops the same ones. The record keeps a horizon that
+    only moves forward, and a claim for a token whose `exp` plus skew is
+    behind it is refused. A replica whose clock is ahead can refuse a token
+    that is still valid elsewhere, but it cannot open a replay window for one
+    whose clock is behind.
+  - An issuer holds at most 10,000 unexpired entries and a `jti` is at most
+    128 bytes. When full, an issuer refuses only its own new tokens rather
+    than forgetting a `jti` that could be replayed, so one tenant's issuer
+    cannot starve another's. Entries stay until they expire, even if the
+    issuer is deleted or stops asking for single use.
+  - Every member must be at metadata level 58 before such a token exchanges.
+    Until then the exchange is refused with `409`, during a rolling upgrade
+    for example. Issuers without `single_use_jti` write nothing and are not
+    affected.
+  - A control plane on the in-memory store, serving alone, loses the record
+    when it restarts, so it refuses any token issued before it started; the
+    IdP's next token works.
+  - Turning `single_use_jti` on takes effect on each replica once that
+    replica applies the change, the same as every other issuer setting
+    (deleting an issuer has the same window).
 - A tenant trusts at most 16 issuers: adding a seventeenth, or bootstrapping with more, is refused with `400`. A tenant already over the bound keeps working and can edit its issuers.
 - `max_token_lifetime_seconds` (1 to 86400, default unset) refuses a token
   whose `exp - iat` is larger.
+- `refresh_ttl_seconds` (default unset) caps the refresh chain an exchange of
+  this issuer's tokens starts; `0` issues no refresh token. It never raises the
+  chain past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. See
+  [Refresh lifetime](#refresh-lifetime). Like the other lifetime settings,
+  changing it on an issuer already trusted needs `tenant.manage:cluster:*`,
+  so a tenant admin cannot lift an operator's 0. On the Raft metadata store a write that sets
+  it, to 0 included, needs every member at metadata level 59 and is refused
+  with `409` until then. Existing chains keep the length they started with.
 - A cluster that runs on the Raft metadata store applies `jwks`,
   `single_use_jti` and `max_token_lifetime_seconds` from metadata level 43, so
   an older member cannot drop them; a write that sets one waits until every
@@ -1428,6 +1591,10 @@ Response:
 }
 ```
 
+`expires_in` is shorter than the access TTL when the IdP token expires
+sooner. `refresh_token` and `refresh_expires_in` are absent when the refresh
+lifetime comes to 0; see [Refresh lifetime](#refresh-lifetime).
+
 ### Token Refresh
 
 ```
@@ -1457,6 +1624,10 @@ Response:
   "refresh_expires_in": 2592000
 }
 ```
+
+For a chain an exchange started, `refresh_expires_in` is the time left on the
+chain, and rotation never moves its end. Other chains, such as a broker's node
+credential, get a full TTL on every refresh.
 
 **Store the replacement before using the new access token.** The token you
 presented is already spent; losing the replacement means re-exchanging.
@@ -1513,33 +1684,15 @@ and `rbac.assignment.manage` over every policy of the role for a grouping (a
 role with no policies needs tenant scope). A removed grant stops working at
 the holder's next refresh, since refresh re-evaluates RBAC.
 
-## Upgrading to scoped groups and audiences
+## Scoped groups and audiences
 
-Two changes need operator action.
-
-**Group names.** Groupings written against bare IdP group names
-(`group:ops`) stop matching, because exchange now produces
-`group:<issuer>#ops`. For each such grouping, add the scoped form for every
-issuer that should carry the group, then remove the bare one:
-
-```
-POST   /v1/tenants/t1/rbac/groupings  {"user": "group:https://login.example.com#ops", "role": "role:operator"}
-DELETE /v1/tenants/t1/rbac/groupings  {"user": "group:ops", "role": "role:operator"}
-```
-
-`FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS=true` links the bare names as well
-while this is under way. It keeps the hole scoping closes open, so turn it off
-once the groupings are moved. Refresh tokens issued before the upgrade record
-bare names and lose their group-derived grants at their next refresh unless the
-switch is on; their holders re-exchange.
-
-**Audiences.** Every caller of the API needs a `felix-controlplane` token:
-exchange with `"audience": "felix-controlplane"`. That includes each broker's
-node credential (`FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE`); an
-upgraded broker's refresh loop asks for the right audience itself, but the
-first token has to be minted with it. To upgrade without an outage, set
-`FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE=true` on the control plane, upgrade,
-re-provision credentials, then remove it.
+Groupings name IdP groups by their scoped form, `group:<issuer>#<name>`, and
+every caller of the API, each broker's node credential included
+(`FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE`), needs a `felix-controlplane`
+token. A bare `group:ops` grouping matches no one. The switches that bridged a
+migration to both (`FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS`,
+`FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE`) are retired with the 0.8 baseline:
+set, each is reported at start and changes nothing.
 
 Rule removal and key rotation add Raft commands. On the Raft backend, those
 routes answer 409 until every control-plane member runs a build that has

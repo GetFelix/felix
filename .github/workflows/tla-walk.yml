@@ -1,15 +1,12 @@
 name: TLA+ walks
 
 # Long random walks over replica-set changes, in TLC's simulation mode. The
-# per-push `formal` job in ci.yml checks every behaviour up to small bounds:
-# a move or two and a promotion or two. These lift the bounds and sample
-# behaviours hundreds of steps long instead (the inherited-name families keep
-# their exhaustive bounds, which are too big to check exhaustively), which is
-# sampling, not proof: a
-# pass means nothing was found. Each walked negative twin must still find
-# its violation within the budget, the same expectation model as ci.yml.
-# The election and spares twins are fixed-trace replays in ci.yml instead.
-# A pull request that changes the walks runs them too. See
+# per-push `formal` job in ci.yml checks every behaviour up to small bounds.
+# These configurations are too big to check exhaustively, so they are sampled
+# instead: sampling, not proof, so a pass means nothing was found. Each walked
+# negative twin must still find its violation within the budget, the same
+# expectation model as ci.yml. A pull request that changes the walks runs
+# them too. See
 # docs/formal/README.md, "Long random walks".
 #
 # The same nightly run also checks, exhaustively, the configurations too big
@@ -40,12 +37,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/tla-walk.yml
-      - docs/formal/FelixShardWalk*.cfg
-      - docs/formal/FelixShardFenced*NamesByInheritance.cfg
-      - docs/formal/FelixShardFenced*InheritedCounts.cfg
-      - docs/formal/FelixShardShortCopy*.cfg
-      - docs/formal/FelixShardElectUncleanContinuingDoubtedFull.cfg
-      - docs/formal/FelixShard.tla
+      - docs/formal/FelixCrossShardCommit*
 
 permissions:
   contents: read
@@ -68,45 +60,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - family: spares
-            configs: FelixShardWalkSpares
-          - family: moves
-            configs: FelixShardWalkMoves FelixShardWalkMovesDestination
-          - family: handoff
-            configs: FelixShardWalkHandoff FelixShardWalkHandoffNoWait
-          - family: election
-            configs: FelixShardWalkElect
-          - family: swap
-            configs: FelixShardWalkElectSwap FelixShardWalkElectSwapNoJoint
-          - family: rename
-            configs: FelixShardWalkElectRename FelixShardWalkElectRenameUnfenced
-          # Inherited names with promotions on suspicion: too big to finish
-          # exhaustively, so sampled. Each family's witness stands in for a twin: it
-          # must still reach an inherited count at the same bounds.
-          - family: inherited-crash
-            configs: FelixShardFencedCrashNamesByInheritance FelixShardFencedCrashInheritedCounts
-          - family: inherited-wipe
-            configs: FelixShardFencedWipeNamesByInheritance FelixShardFencedWipeInheritedCounts FelixShardFencedLeaderCrashNamesByInheritance FelixShardFencedLeaderCrashInheritedCounts
-          # A crashed leader's refusal and its set-of-two exception: past 30M
-          # distinct states exhaustively.
-          # Split so each job's pass configurations fit its hour.
-          # The registered Doubted with one client write: past six hours
-          # exhaustively, so sampled.
-          - family: unclean-continuing
-            configs: FelixShardElectUncleanContinuingDoubtedFull
-          - family: short-copy-seat
-            configs: FelixShardShortCopySeat FelixShardShortCopySeatAnySet
-          - family: short-copy-keys
-            configs: FelixShardShortCopySeatAnyKeys FelixShardShortCopyStaged
-          - family: short-copy-staged-votes
-            configs: FelixShardShortCopyStagedVotes FelixShardShortCopyStagedVotesSetOnly
-          # Two re-form twins that found no violation in 235M and 458M
-          # distinct states exhaustively (#2729). A walk reaches a violation
-          # fast if one is reachable. Not finding one is reported, not a
-          # failure, until the twins are shown to violate or dropped.
-          - family: reform-gate-twins
-            configs: FelixRaftWrittenReformGateOpen FelixRaftWrittenCommitsReformJointDeadOneSet
-            report-only: true
+          # The cross-shard commit design (docs/cross-shard-commit.md), not
+          # built yet. Each twin drops one rule and must find its violation.
+          - family: cross-shard
+            configs: FelixCrossShardCommit FelixCrossShardCommitLive
+          - family: cross-shard-twins-a
+            configs: FelixCrossShardCommitNoFirstWins FelixCrossShardCommitReleaseOnTimeout FelixCrossShardCommitTrimUndone FelixCrossShardCommitNoFence
+          - family: cross-shard-twins-b
+            configs: FelixCrossShardCommitWriteCheckEarly FelixCrossShardCommitApplyWithoutLock FelixCrossShardCommitNoTokenCheck
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -147,6 +108,50 @@ jobs:
           path: target/tla/walk/
           retention-days: 14
 
+  # The two re-form configurations that ran six hours on a runner with no
+  # violation (run 45097934400, #2729). The directed twin
+  # (FelixRaftWrittenCommitsReformJointDeadOneSetDirected) is what shows the
+  # gate is needed; these only widen the search, so they are reported, not
+  # required, and never run on a pull request.
+  exhaustive-open:
+    name: Check ${{ matrix.config }}
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - FelixRaftWrittenCommitsReformJointDead
+          - FelixRaftWrittenCommitsReformJointDeadOneSet
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+
+      - name: Scratch disk for TLC
+        run: |
+          mkdir -p "$RUNNER_TEMP/tlc"
+          echo "TLC_SCRATCH_DIR=$RUNNER_TEMP/tlc" >> "$GITHUB_ENV"
+
+      # Not registered in check_tla.sh, so each is held to a pass. A red
+      # JointDeadOneSet is a trace it found, the one the directed twin pins.
+      - name: Model-check
+        env:
+          CONFIG: ${{ matrix.config }}
+        run: scripts/check_tla.sh "$CONFIG"
+
   # Exhaustive checks of the configurations the per-push job cannot fit, each
   # in its own job: the longest take hours on a four-core runner.
   # Not on pull requests: hours of runner time for a change to the walks.
@@ -160,64 +165,25 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - FelixShardElectSwapKeep0
-          - FelixShardElectSwapKeep0Stood
-          - FelixShardElectSwapKeep1Stood
-          - FelixShardElectSwapKeep2Stood
-          - FelixShardElectSwapDrop0StoodSeveralDest
-          - FelixShardElectSwapDrop1StoodSeveralDest
-          - FelixShardElectSwapDrop2Stood
-          - FelixShardElectSwapFlipKeep0
-          - FelixShardElectSwapFlipDrop0
-          - FelixShardElectSwapFlipKeep0StoodOneDest
-          - FelixShardElectSwapFlipKeep1StoodOneDest
-          - FelixShardElectSwapFlipDrop0StoodOneDest
-          - FelixShardElectSwapFlipDrop1StoodOneDest
-          - FelixShardElectSwapFlipKeep0StoodOneOther
-          - FelixShardElectSwapFlipKeep0StoodSeveralDest
-          - FelixShardElectSwapFlipKeep1StoodSeveralDest
-          - FelixShardElectSwapFlipDrop0StoodSeveralDest
-          - FelixShardElectSwapFlipDrop1StoodSeveralDest
-          - FelixShardElectSwapFlipJoinLags
-          - FelixShardElectWipeNonVoterWipesLeader
-          - FelixShardElectWipeNonVoterTwice
-          - FelixShardElectWipeNonVoterFailover
-          - FelixShardElectWipeNonVoterFailoverWipesLeader
-          - FelixShardElectWipeNonVoterSetless
-          - FelixShardElectWipeNonVoterGroups
-          - FelixShardElectHandoff
-          - FelixShardElectAdoptTwoWrites
-          - FelixShardElectAdoptFailoverSame0Gen4
-          - FelixShardElectAdoptFailoverApart0Gen4
-          - FelixShardElectAdoptFailoverApart1Gen4
-          - FelixShardElectAdoptFailoverSame1Gen2
-          - FelixShardElectAdoptFailoverSame1Gen4
-          - FelixShardElectRenameKeep0StoodOneDest
-          - FelixShardElectRenameKeep1StoodOneDest
-          - FelixShardElectRenameDrop0StoodOneDest
-          - FelixShardElectRenameDrop1StoodOneDest
-          - FelixShardElectRenameDrop0StoodSeveralDest
-          - FelixShardElectRenameKeep1StoodSeveralDest
-          - FelixShardElectRenameKeep0StoodSeveralDest
-          - FelixShardElectRenameDrop0StoodOneOther
-          - FelixShardFencedAckTwoPromotions
-          - FelixShardFencedAckSeatLonger
-          - FelixShardFencedAckMove
-          - FelixShardFencedAckStagedMove
-          - FelixShardFencedAckMoveCancel
-          - FelixShardCpLiveSkippedGeneration
-          - FelixShardUnifiedReadmitFull
-          - FelixShardUnifiedDropEvidencedFull
           - FelixRaftPlacementFull
+          - FelixRaftPlacementFullC1
+          - FelixRaftReplace
           - FelixRaftPlacementRewindSpare
+          - FelixRaftPlacementDirectTerms
           - FelixRaftWrittenFailover
           - FelixRaftReformTwoReformsOldRestore
+          - FelixRaftReformTwoReformsOldRestoreCut1
           - FelixRaftReformKeptTerms
-          # The two passes that check OffsetNeverReused across a joint change
-          # and with five voters. Neither finished in 4 h 53 min on a runner
-          # (#2729); two siblings filled the runner's disk, hence the cleanup.
+          - FelixRaftReformKeptPurgeSmall
+          # Pipelined appends: 3 h 25 min, 3 h 37 min and 1 h 12 min on a
+          # runner.
+          - FelixRaftPipeline
+          - FelixRaftPipelineWide
+          - FelixRaftPipelineCrashBlank
+          # The pass that checks OffsetNeverReused across a joint change. It
+          # did not finish in six hours on a runner (#2729); two siblings
+          # filled the runner's disk, hence the cleanup.
           - FelixRaftWrittenCommitsReformJointCutDead
-          - FelixRaftWrittenReformVouchDeadFive
     steps:
       - name: Checkout
         uses: actions/checkout@v7

@@ -23,10 +23,9 @@ fn context(leader: &Leader) -> PublishContext {
         Arc::clone(&leader.broker),
         &BrokerConfig::default(),
         ClusterContext {
-            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                None,
-                Some(Arc::clone(&leader.ingress)),
-            )),
+            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
+                Arc::clone(&leader.ingress),
+            ))),
             ..ClusterContext::default()
         },
     )
@@ -175,6 +174,32 @@ async fn an_ack_after_the_lease_lapses_is_refused() {
     assert_eq!(committed(&leader).await, Some(1), "renewed, the ack lands");
 }
 
+/// An ack that moved the cursor under the lease, whose lease lapsed before
+/// the answer, may be missing from a successor's copy of the group: its
+/// outcome is unknown, and it is not acknowledged.
+#[tokio::test]
+async fn an_ack_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
+    let (leader, publish_ctx) = claimed_one().await;
+    let _lease = leader.hold_lease();
+    leader.ingress.fence().lapse_lease_at_answer();
+
+    let unknown = settle(
+        &leader.broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        0,
+        GROUP,
+        0,
+        Settle::Ack,
+    )
+    .await
+    .expect_err("acknowledged after the lease lapsed");
+    assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
+}
+
 /// **A claim made before the shard moved here is still settled.** The
 /// tracker is in memory and does not move with the shard, so the new leader
 /// never saw the claim; every claim its predecessor made is below the tail it
@@ -273,73 +298,263 @@ async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
     assert_eq!(committed(&leader).await, None, "the cursor moved");
 }
 
-/// **A group on a `Quorum` stream reads only to the quorum mark.** A record
-/// past it can be lost at failover and its offset reused; a group that had
-/// consumed it would skip whatever the next leader writes there.
+/// **A settle aimed at a log entry that is not a record is refused** (#2784).
+/// The poll passes over a generation start without handing it out, so an ack,
+/// nack, dead letter or extension naming its offset is answered as an offset
+/// never handed out, not as done.
 #[tokio::test]
-async fn a_quorum_group_poll_stops_at_the_quorum_mark() {
+async fn a_settle_for_a_generation_start_is_refused() {
     let leader = Leader::start().await;
+    let publish_ctx = context(&leader);
+    let (_, log, _) = reader_and_log(&leader.broker, &publish_ctx, TENANT, NAMESPACE, DURABLE, 0)
+        .await
+        .expect("served here");
+    let log = log.expect("a durable log");
     leader
         .broker
         .publish_batch(
             TENANT,
             NAMESPACE,
-            leader::QUORUM,
+            DURABLE,
             0,
-            &[
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"b"),
-                Bytes::from_static(b"c"),
-            ],
+            &[Bytes::from_static(b"first"), Bytes::from_static(b"second")],
         )
         .await
         .expect("publish");
-    let marks = Arc::new(felix_replication::quorum::QuorumMarks::new());
-    let publish_ctx = build_publish_context(
-        Arc::clone(&leader.broker),
-        &BrokerConfig::default(),
-        ClusterContext {
-            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                Some(Arc::clone(&marks)),
-                Some(Arc::clone(&leader.ingress)),
-            )),
-            ..ClusterContext::default()
-        },
+    // Last in the log: a publish after an append outside the publish path
+    // would wait on offsets the sequencer never handed out.
+    let mark = log
+        .append_generation_start(leader::GENERATION)
+        .await
+        .expect("generation start");
+    let claimed = poll(
+        &leader.broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        0,
+        GROUP,
+        10,
+        Duration::ZERO,
+        None,
+        None,
+    )
+    .await
+    .expect("polled");
+    let offsets: Vec<u64> = claimed.iter().map(|c| c.offset).collect();
+    assert_eq!(offsets, vec![mark - 2, mark - 1], "the mark is skipped");
+
+    let before = committed(&leader).await;
+    assert_refused_as_never_handed_out(
+        &leader.broker,
+        &publish_ctx,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        mark,
+    )
+    .await;
+    assert_eq!(committed(&leader).await, before, "the cursor moved");
+}
+
+/// **Every record of a producer's batch can be settled** (#2784). The
+/// later records of a batch carry `Continues` marks; they are records, so a
+/// settle for one is never refused as a log entry, even when the group holds
+/// no claim on it and the log is read to tell.
+#[tokio::test]
+async fn a_settle_for_any_record_of_a_batch_is_taken() {
+    let leader = Leader::start().await;
+    let publish_ctx = context(&leader);
+    let (_, log, _) = reader_and_log(&leader.broker, &publish_ctx, TENANT, NAMESPACE, DURABLE, 0)
+        .await
+        .expect("served here");
+    let log = log.expect("a durable log");
+    let handle = leader
+        .broker
+        .resolve_stream_handle(TENANT, NAMESPACE, DURABLE, 0)
+        .await
+        .expect("handle");
+    let payloads = [b"a", b"b", b"c"].map(|p| Bytes::from_static(p));
+    leader
+        .broker
+        .publish_batch_idempotent(
+            &handle,
+            7,
+            0,
+            &payloads,
+            felix_broker::SequenceReuse::Refuse,
+        )
+        .await
+        .expect("publish");
+    let claimed = poll(
+        &leader.broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        0,
+        GROUP,
+        10,
+        Duration::ZERO,
+        None,
+        None,
+    )
+    .await
+    .expect("polled");
+    assert_eq!(claimed.len(), 3);
+    let marks: Vec<_> = log
+        .read_log_from(claimed[0].offset, usize::MAX)
+        .await
+        .expect("read")
+        .records
+        .iter()
+        .map(|r| r.mark)
+        .collect();
+    assert!(
+        matches!(
+            marks[..],
+            [
+                felix_storage::log::RecordMark::Opens(_),
+                felix_storage::log::RecordMark::Continues,
+                felix_storage::log::RecordMark::Continues
+            ]
+        ),
+        "{marks:?}"
     );
-    let poll_once = || {
-        poll(
-            &leader.broker,
-            &publish_ctx,
+    settle_each_twice(
+        &leader.broker,
+        &publish_ctx,
+        TENANT,
+        NAMESPACE,
+        DURABLE,
+        &log,
+        &claimed,
+    )
+    .await;
+}
+
+/// Extend, ack and ack again each of `claimed`, all answered `ok`. The second
+/// ack names a record the group no longer holds a claim on, so it is the one
+/// that asks the log what the offset holds.
+async fn settle_each_twice(
+    broker: &Broker,
+    publish_ctx: &PublishContext,
+    tenant: &str,
+    namespace: &str,
+    stream: &str,
+    log: &felix_broker::StreamLog,
+    claimed: &[felix_wire::GroupRecord],
+) {
+    for record in claimed {
+        let offset = record.offset;
+        assert!(
+            !log.holds_no_client_record(offset)
+                .await
+                .expect("classified"),
+            "record {offset} taken for a log entry"
+        );
+        extend(
+            broker,
+            publish_ctx,
             None,
-            TENANT,
-            NAMESPACE,
-            leader::QUORUM,
+            tenant,
+            namespace,
+            stream,
             0,
             GROUP,
-            10,
-            Duration::ZERO,
-            None,
-            None,
+            offset,
+            record.attempts,
+            Duration::from_secs(5),
         )
-    };
-    let take = || async {
-        poll_once()
+        .await
+        .unwrap_or_else(|err| panic!("extend {offset}: {err:?}"));
+        for round in ["ack", "second ack"] {
+            settle(
+                broker,
+                publish_ctx,
+                None,
+                tenant,
+                namespace,
+                stream,
+                0,
+                GROUP,
+                offset,
+                Settle::Ack,
+            )
             .await
-            .expect("poll")
-            .into_iter()
-            .map(|record| record.offset)
-            .collect::<Vec<_>>()
-    };
+            .unwrap_or_else(|err| panic!("{round} of {offset}: {err:?}"));
+        }
+    }
+}
 
-    // No mark at this generation yet: refused, as a shard not served here is,
-    // so the consumer retries rather than reads from zero.
-    let refused = poll_once().await.expect_err("polled with no mark");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-    marks.publish(&leader::stream_key(leader::QUORUM), leader::GENERATION, 2);
-    assert_eq!(take().await, vec![0, 1]);
-    assert!(take().await.is_empty(), "handed out past the mark");
-    marks.publish(&leader::stream_key(leader::QUORUM), leader::GENERATION, 3);
-    assert_eq!(take().await, vec![2]);
+/// Every settle and an extension at `offset` is refused as an offset never
+/// handed out.
+async fn assert_refused_as_never_handed_out(
+    broker: &Broker,
+    publish_ctx: &PublishContext,
+    tenant: &str,
+    namespace: &str,
+    stream: &str,
+    offset: u64,
+) {
+    for finish in [
+        Settle::Ack,
+        Settle::Nack {
+            delay: Duration::ZERO,
+            attempts: None,
+        },
+        Settle::Nack {
+            delay: Duration::from_secs(5),
+            attempts: Some(1),
+        },
+        Settle::DeadLetter,
+    ] {
+        let refused = settle(
+            broker,
+            publish_ctx,
+            None,
+            tenant,
+            namespace,
+            stream,
+            0,
+            GROUP,
+            offset,
+            finish,
+        )
+        .await
+        .expect_err("settled a log entry that is not a record");
+        assert_eq!(
+            (refused.code(), refused.retry()),
+            (
+                &felix_wire::ErrorCode::InvalidRequest,
+                felix_wire::RetryClass::Fatal
+            ),
+            "offset {offset}, {finish:?}: {refused:?}"
+        );
+    }
+    let refused = extend(
+        broker,
+        publish_ctx,
+        None,
+        tenant,
+        namespace,
+        stream,
+        0,
+        GROUP,
+        offset,
+        1,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("extended a log entry that is not a record");
+    assert_eq!(
+        refused.code(),
+        &felix_wire::ErrorCode::InvalidRequest,
+        "extend at {offset}: {refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -731,142 +946,6 @@ async fn a_seek_lands_inside_the_log() {
     assert_eq!(committed(&leader).await, Some(0));
 }
 
-/// A seek or describe admitted while this broker led the shard, which then
-/// moved to a route with no replicas before the read: refused, not answered
-/// as offset zero. A seek to `latest` would otherwise rewind the group to
-/// the start, and the group moves with the shard.
-#[tokio::test]
-async fn the_read_end_of_a_shard_no_longer_served_here_is_refused() {
-    let mut leader = Leader::start().await;
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            leader::QUORUM,
-            0,
-            &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
-        )
-        .await
-        .expect("publish");
-    let marks = Arc::new(felix_replication::quorum::QuorumMarks::new());
-    marks.publish(&leader::stream_key(leader::QUORUM), leader::GENERATION, 2);
-    let publish_ctx = build_publish_context(
-        Arc::clone(&leader.broker),
-        &BrokerConfig::default(),
-        ClusterContext {
-            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                Some(Arc::clone(&marks)),
-                Some(Arc::clone(&leader.ingress)),
-            )),
-            ..ClusterContext::default()
-        },
-    );
-    let (_, log, owned) = reader_and_log(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        leader::QUORUM,
-        0,
-    )
-    .expect("served here");
-    assert_eq!(
-        read_end(&leader.broker, &publish_ctx, &owned, &log)
-            .await
-            .expect("read end"),
-        2
-    );
-
-    // The successor leads it with no replicas.
-    leader.cut_over(&leader::stream_key(leader::QUORUM));
-    let refused = read_end(&leader.broker, &publish_ctx, &owned, &log)
-        .await
-        .expect_err("answered for a shard served elsewhere");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-}
-
-/// Right after a failover onto this broker it has no mark at its generation
-/// yet. A seek to `latest`, and a describe, are refused with a retriable
-/// code rather than answered with zero, which would rewind the group to the
-/// start of the log.
-#[tokio::test]
-async fn a_seek_to_latest_is_refused_until_the_new_generation_has_a_mark() {
-    let leader = Leader::start().await;
-    leader
-        .broker
-        .publish_batch(
-            TENANT,
-            NAMESPACE,
-            leader::QUORUM,
-            0,
-            &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
-        )
-        .await
-        .expect("publish");
-    let key = leader::stream_key(leader::QUORUM);
-    // The last mark is the previous leader's.
-    let marks = Arc::new(felix_replication::quorum::QuorumMarks::new());
-    marks.publish(&key, leader::GENERATION - 1, 2);
-    let publish_ctx = build_publish_context(
-        Arc::clone(&leader.broker),
-        &BrokerConfig::default(),
-        ClusterContext {
-            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                Some(Arc::clone(&marks)),
-                Some(Arc::clone(&leader.ingress)),
-            )),
-            ..ClusterContext::default()
-        },
-    );
-    let seek_latest = || {
-        seek(
-            &leader.broker,
-            &publish_ctx,
-            None,
-            TENANT,
-            NAMESPACE,
-            leader::QUORUM,
-            0,
-            GROUP,
-            StartPosition::Latest,
-            false,
-        )
-    };
-
-    let refused = seek_latest().await.expect_err("seeked with no mark");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-    let refused = describe(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        leader::QUORUM,
-        0,
-        GROUP,
-    )
-    .await
-    .expect_err("described with no mark");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-
-    marks.publish(&key, leader::GENERATION, 2);
-    let (_, log, owned) = reader_and_log(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        leader::QUORUM,
-        0,
-    )
-    .expect("served here");
-    assert_eq!(
-        read_end(&leader.broker, &publish_ctx, &owned, &log)
-            .await
-            .expect("read end"),
-        2
-    );
-}
-
 #[tokio::test]
 async fn describe_reports_the_tail_and_the_claims() {
     let (leader, publish_ctx) = claimed_one().await;
@@ -913,6 +992,106 @@ async fn group_reads_after_the_lease_lapses_are_refused() {
         .expect("listed on a renewed lease");
 }
 
+/// **Group operations on an in-memory stream leave no stream log behind.**
+/// Each used to open the shard's log, and a log on disk is how an in-memory
+/// stream comes to be served as durable (#3136). They answer as over an
+/// empty log instead.
+#[tokio::test]
+async fn group_operations_on_an_in_memory_stream_open_no_log() {
+    let leader = Leader::start().await;
+    let publish_ctx = context(&leader);
+    let broker = &leader.broker;
+    let on_disk = || {
+        broker.durable_storage().expect("storage").stream_on_disk(
+            TENANT,
+            NAMESPACE,
+            leader::EPHEMERAL,
+            0,
+        )
+    };
+    broker
+        .publish(TENANT, NAMESPACE, leader::EPHEMERAL, "kept nowhere".into())
+        .await
+        .expect("publish");
+
+    let claimed = poll(
+        broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        leader::EPHEMERAL,
+        0,
+        GROUP,
+        1,
+        Duration::ZERO,
+        None,
+        None,
+    )
+    .await
+    .expect("poll");
+    assert!(
+        claimed.is_empty(),
+        "an in-memory stream handed out a record"
+    );
+    assert!(!on_disk(), "a poll opened the log");
+
+    let landed = seek(
+        broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        leader::EPHEMERAL,
+        0,
+        GROUP,
+        StartPosition::Latest,
+        false,
+    )
+    .await
+    .expect("seek");
+    assert_eq!(landed.offset, 0);
+    assert!(!on_disk(), "a seek opened the log");
+
+    let (_, tail) = describe_here(&leader, &publish_ctx, leader::EPHEMERAL)
+        .await
+        .expect("describe");
+    assert_eq!(tail, 0);
+    dead_letters_here(&leader, &publish_ctx, leader::EPHEMERAL)
+        .await
+        .expect("dead letters");
+    settle(
+        broker,
+        &publish_ctx,
+        None,
+        TENANT,
+        NAMESPACE,
+        leader::EPHEMERAL,
+        0,
+        GROUP,
+        0,
+        Settle::Ack,
+    )
+    .await
+    .expect_err("acked a record nobody was handed");
+    assert!(
+        delete(
+            broker,
+            &publish_ctx,
+            None,
+            TENANT,
+            NAMESPACE,
+            leader::EPHEMERAL,
+            0,
+            GROUP,
+        )
+        .await
+        .expect("delete"),
+        "the seek left no group to delete"
+    );
+    assert!(!on_disk(), "a group operation opened the log");
+}
+
 async fn describe_here(
     leader: &Leader,
     publish_ctx: &PublishContext,
@@ -945,311 +1124,6 @@ async fn dead_letters_here(
         GROUP,
     )
     .await
-}
-
-/// Counts the rounds a group operation confirms leadership with. Each one
-/// succeeds unless `deposed` is set, as when a newer coordinator has opened.
-#[derive(Default)]
-struct Confirms {
-    rounds: std::sync::atomic::AtomicUsize,
-    deposed: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl felix_replication::quorum::LeadershipCheck for Confirms {
-    async fn confirm(
-        &self,
-        _key: &ShardKey,
-        _generation: u64,
-    ) -> Result<(), felix_replication::quorum::QuorumError> {
-        self.rounds
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.deposed.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(felix_replication::quorum::QuorumError::LeadershipLost {
-                what: "read",
-                detail: "a newer coordinator opened",
-            });
-        }
-        Ok(())
-    }
-}
-
-/// A follower that stores every batch it is sent.
-struct Accepting;
-
-impl felix_replication::peer::PeerRequester for Accepting {
-    async fn request(
-        &self,
-        _node_id: &str,
-        _addr: std::net::SocketAddr,
-        message: felix_wire::internal::InternalMessage,
-    ) -> Result<felix_wire::internal::InternalMessage, felix_replication::peer::PeerError> {
-        use felix_wire::internal::{InternalMessage, ReplicateOk};
-        let (InternalMessage::ReplicateRecords(batch)
-        | InternalMessage::ReplicateCacheRecords(batch)
-        | InternalMessage::ReplicateCounterRecords(batch)) = message
-        else {
-            panic!("the driver sent {:?}", message.kind());
-        };
-        Ok(InternalMessage::ReplicateOk(ReplicateOk {
-            correlation_id: 0,
-            durable_offset: batch.first_offset + batch.payloads.len() as u64,
-            learner: false,
-        }))
-    }
-}
-
-/// A restarted `Quorum` leader in a fleet that reads by round, with two
-/// records published and its fleet gate not yet told anything.
-struct ByRound {
-    leader: Leader,
-    fleet: Arc<felix_common::fleet::FleetGate>,
-    marks: Arc<felix_replication::quorum::QuorumMarks>,
-    confirms: Arc<Confirms>,
-    publish_ctx: PublishContext,
-}
-
-impl ByRound {
-    async fn start() -> Self {
-        let leader = Leader::start().await;
-        leader
-            .broker
-            .publish_batch(
-                TENANT,
-                NAMESPACE,
-                leader::QUORUM,
-                0,
-                &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
-            )
-            .await
-            .expect("publish");
-        let fleet = Arc::new(felix_common::fleet::FleetGate::for_this_build());
-        let marks = Arc::new(felix_replication::quorum::QuorumMarks::with_fleet(
-            Arc::clone(&fleet),
-        ));
-        let confirms = Arc::new(Confirms::default());
-        marks.set_read_check(Arc::clone(&confirms) as _, false);
-        marks.publish(&leader::stream_key(leader::QUORUM), leader::GENERATION, 2);
-        let publish_ctx = build_publish_context(
-            Arc::clone(&leader.broker),
-            &BrokerConfig::default(),
-            ClusterContext {
-                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                    Some(Arc::clone(&marks)),
-                    Some(Arc::clone(&leader.ingress)),
-                )),
-                ..ClusterContext::default()
-            },
-        );
-        Self {
-            leader,
-            fleet,
-            marks,
-            confirms,
-            publish_ctx,
-        }
-    }
-
-    /// What registration does: take the fleet's answer, which reads by round.
-    fn register(&self) {
-        use felix_common::fleet::{GENERATION_START, LEASE_FREE_READS, MAJORITY_ACK};
-        self.fleet.restart(
-            [GENERATION_START, MAJORITY_ACK, LEASE_FREE_READS]
-                .iter()
-                .map(|feature| feature.name()),
-        );
-    }
-
-    /// One replication pass against this leader's real fence.
-    async fn pass(&self) {
-        use felix_common::random::HashMap;
-        felix_replication::driver::replicate_once_with(
-            &Accepting,
-            &self.leader.broker,
-            &self.leader.router,
-            self.leader.ingress.fence().as_ref(),
-            &felix_replication::promotion::NoGate,
-            &self.marks,
-            None,
-            &mut HashMap::default(),
-            &mut HashMap::default(),
-            &mut HashMap::default(),
-            &mut HashMap::default(),
-            &felix_replication::Rebuilds::disabled(),
-            &felix_replication::MoveThrottle::unlimited(),
-        )
-        .await;
-    }
-
-    async fn take(&self) -> Result<Vec<GroupRecord>, ClientError> {
-        poll(
-            &self.leader.broker,
-            &self.publish_ctx,
-            None,
-            TENANT,
-            NAMESPACE,
-            leader::QUORUM,
-            0,
-            GROUP,
-            1,
-            Duration::ZERO,
-            None,
-            None,
-        )
-        .await
-    }
-}
-
-/// A restarted leader holds a lease before its first replication pass, while
-/// placement may still promote a follower on the report its previous process
-/// left. In a fleet that reads by round, group state on the lease alone would
-/// then be acknowledged and lost, so it waits for the pass.
-#[tokio::test]
-async fn group_state_waits_for_the_first_pass_in_a_fleet_that_reads_by_round() {
-    use felix_replication::driver::WriteFence;
-
-    let shard = ByRound::start().await;
-    shard.register();
-    let _lease = shard.leader.hold_lease();
-    let key = leader::stream_key(leader::QUORUM);
-
-    let refused = shard
-        .take()
-        .await
-        .expect_err("claimed on the lease before the first pass");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-
-    // A pass that left the shard on the lease: the lease serves it again.
-    WriteFence::passed(
-        shard.leader.ingress.fence().as_ref(),
-        &key,
-        leader::GENERATION,
-    );
-    assert_eq!(shard.take().await.expect("claimed on the lease").len(), 1);
-}
-
-/// **A pass made before registration answered decides nothing.** Replication
-/// starts before the broker registers, so its first pass can see an empty
-/// fleet and leave the shard on the lease. Once registration adopts a fleet
-/// that reads by round and the lease is granted, that pass must not let group
-/// writes through on the lease: placement may already be promoting on the
-/// previous process's report. Only a pass after adoption does.
-#[tokio::test]
-async fn a_pass_before_registration_does_not_open_group_writes_to_the_lease() {
-    let shard = ByRound::start().await;
-    shard.pass().await;
-    shard.register();
-    let _lease = shard.leader.hold_lease();
-
-    let refused = shard
-        .take()
-        .await
-        .expect_err("claimed on the lease after a pass that saw no fleet");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-
-    shard.pass().await;
-    assert_eq!(shard.take().await.expect("claimed after a pass").len(), 1);
-}
-
-/// **After a pass that reads by round, group writes confirm by a round and
-/// need no lease.**
-#[tokio::test]
-async fn a_by_round_pass_confirms_group_writes_by_a_round() {
-    let shard = ByRound::start().await;
-    shard.register();
-    let lease = shard.leader.hold_lease();
-    shard.pass().await;
-    lease.surrender();
-
-    assert_eq!(
-        shard
-            .take()
-            .await
-            .expect("claimed by a round without the lease")
-            .len(),
-        1
-    );
-    assert!(
-        shard
-            .confirms
-            .rounds
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0,
-        "the write was not confirmed by a round",
-    );
-}
-
-/// **In a fleet that reads by round, a deposed leader refuses group reads.**
-/// Without the lease, only a round shows no newer coordinator has opened, so
-/// describe and dead letters confirm by one and refuse when it fails.
-#[tokio::test]
-async fn a_deposed_leader_refuses_group_reads_in_a_fleet_that_reads_by_round() {
-    let shard = ByRound::start().await;
-    shard.register();
-    let lease = shard.leader.hold_lease();
-    shard.pass().await;
-    lease.surrender();
-    let before = shard
-        .confirms
-        .rounds
-        .load(std::sync::atomic::Ordering::SeqCst);
-
-    describe_here(&shard.leader, &shard.publish_ctx, leader::QUORUM)
-        .await
-        .expect("described by a round without the lease");
-    dead_letters_here(&shard.leader, &shard.publish_ctx, leader::QUORUM)
-        .await
-        .expect("listed by a round without the lease");
-    assert_eq!(
-        shard
-            .confirms
-            .rounds
-            .load(std::sync::atomic::Ordering::SeqCst)
-            - before,
-        2,
-        "each read confirms by a round",
-    );
-
-    shard
-        .confirms
-        .deposed
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let refused = describe_here(&shard.leader, &shard.publish_ctx, leader::QUORUM)
-        .await
-        .expect_err("a deposed leader described the group");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::LeadershipLost);
-    let refused = dead_letters_here(&shard.leader, &shard.publish_ctx, leader::QUORUM)
-        .await
-        .expect_err("a deposed leader listed dead letters");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::LeadershipLost);
-}
-
-/// A group read is bounded by the engine's mark at the served generation.
-/// Built without marks the bound would be `None` and a group could read past
-/// what a majority holds.
-#[tokio::test]
-async fn a_group_read_bound_comes_from_the_mark_at_the_served_generation() {
-    let leader = Leader::start().await;
-    let marks = Arc::new(felix_replication::quorum::QuorumMarks::new());
-    let publish_ctx = build_publish_context(
-        Arc::clone(&leader.broker),
-        &BrokerConfig::default(),
-        ClusterContext {
-            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(
-                Some(Arc::clone(&marks)),
-                Some(Arc::clone(&leader.ingress)),
-            )),
-            ..ClusterContext::default()
-        },
-    );
-    let owned = Owned {
-        key: leader::stream_key(leader::QUORUM),
-        generation: leader::GENERATION,
-        by_round: std::sync::atomic::AtomicBool::new(false),
-    };
-    marks.publish(&owned.key, leader::GENERATION, 5);
-    let bound = committed_bound(&leader.broker, &publish_ctx, &owned).await;
-    assert_eq!(bound.expect("readable"), Some(5));
 }
 
 /// **A poll waiting on a Raft shard is woken by a commit, not by its
@@ -1305,6 +1179,282 @@ async fn a_waiting_raft_poll_is_woken_by_a_commit() {
     EngineShards::shutdown(&*shards).await;
 }
 
+/// **On Raft, a settle aimed at one of the group's own entries is refused**
+/// (#2784). Group entries take log indices; a poll passes over them, which
+/// moves the tracker's high water past them, and they were never handed out.
+#[cfg(feature = "raft")]
+#[tokio::test]
+async fn a_raft_settle_for_a_group_entry_is_refused() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let publish_ctx = build_publish_context(
+        Arc::clone(&broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::new(fixture::engine(&shards)),
+            ..ClusterContext::default()
+        },
+    );
+    let poll_here = async |max| {
+        poll(
+            &broker,
+            &publish_ctx,
+            None,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+        .expect("polled")
+    };
+    let first = fixture::write_batch(&shards, &orders, 1, 0, 0, 1, &[b"first"]).await;
+    let claimed = poll_here(1).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].offset, first);
+    // The poll's own creation and claim entries come right after the record.
+    let entry = first + 1;
+    // Not yet passed by any poll.
+    assert_refused_as_never_handed_out(&broker, &publish_ctx, "t1", "ns", "orders", entry).await;
+
+    let second = fixture::write_batch(&shards, &orders, 2, 0, 0, 1, &[b"second"]).await;
+    let claimed = poll_here(10).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].offset, second, "the group entries are skipped");
+    // Passed by the poll, so below the tracker's high water.
+    assert_refused_as_never_handed_out(&broker, &publish_ctx, "t1", "ns", "orders", entry).await;
+
+    // Both records are still the consumer's to finish.
+    for offset in [first, second] {
+        settle(
+            &broker,
+            &publish_ctx,
+            None,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+            offset,
+            Settle::Ack,
+        )
+        .await
+        .expect("acked a record");
+    }
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **On Raft, every record of a whole batch can be settled, and the pieces
+/// of a cut conditional batch cannot** (#2784). A settle in the middle of a
+/// whole conditional batch reads the log from that piece, and the rule must
+/// still find the batch whole; a producer batch's later records carry `Piece`
+/// marks. The cut batch's pieces are skipped by the poll and never handed out.
+#[cfg(feature = "raft")]
+#[tokio::test]
+async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+    use felix_storage::log::RecordMark;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let publish_ctx = build_publish_context(
+        Arc::clone(&broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::new(fixture::engine(&shards)),
+            ..ClusterContext::default()
+        },
+    );
+    let log = broker
+        .resolve_stream_handle("t1", "ns", "orders", 0)
+        .await
+        .expect("handle")
+        .log()
+        .cloned()
+        .expect("a durable log");
+    let whole = fixture::write_cond(&shards, &orders, 0, 3, &[b"c0", b"c1", b"c2"]).await;
+    let produced = fixture::write_batch(&shards, &orders, 5, 0, 0, 3, &[b"p0", b"p1", b"p2"]).await;
+    let cut = fixture::write_cond(&shards, &orders, 0, 3, &[b"x0", b"x1"]).await;
+    // Anything but the next piece cuts the batch above.
+    let after = fixture::write_batch(&shards, &orders, 6, 0, 0, 1, &[b"after"]).await;
+    assert_eq!(
+        (whole[0] + 3, produced + 3, cut[1] + 1),
+        (produced, cut[0], after),
+        "the writes are not one run"
+    );
+
+    // A poll may stop where its page ends inside a batch; the next one
+    // reads on from there.
+    let mut claimed = Vec::new();
+    while claimed
+        .last()
+        .is_none_or(|c: &felix_wire::GroupRecord| c.offset < after)
+    {
+        let more = poll(
+            &broker,
+            &publish_ctx,
+            None,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+            10,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+        .expect("polled");
+        assert!(!more.is_empty(), "the poll stopped short: {claimed:?}");
+        claimed.extend(more);
+    }
+    let offsets: Vec<u64> = claimed.iter().map(|c| c.offset).collect();
+    let mut expected = whole.clone();
+    expected.extend([produced, produced + 1, produced + 2, after]);
+    assert_eq!(offsets, expected, "the cut pieces are skipped");
+    let read = log.read_log_from(produced, usize::MAX).await.expect("read");
+    assert!(
+        matches!(
+            read.records[..3].iter().map(|r| r.mark).collect::<Vec<_>>()[..],
+            [
+                RecordMark::Opens(_),
+                RecordMark::Piece(_),
+                RecordMark::Piece(_)
+            ]
+        ),
+        "{:?}",
+        read.records
+    );
+
+    settle_each_twice(&broker, &publish_ctx, "t1", "ns", "orders", &log, &claimed).await;
+    for piece in cut {
+        assert!(
+            log.holds_no_client_record(piece).await.expect("classified"),
+            "cut piece {piece} taken for a record"
+        );
+        assert_refused_as_never_handed_out(&broker, &publish_ctx, "t1", "ns", "orders", piece)
+            .await;
+    }
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **A Raft group that settled everything reports no lag.** A poll claims
+/// past the group's own entries trailing the last record, so its ack moves
+/// the cursor above the records' end; the tail is never below the cursor.
+#[cfg(feature = "raft")]
+#[tokio::test]
+async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let publish_ctx = build_publish_context(
+        Arc::clone(&broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::new(fixture::engine(&shards)),
+            ..ClusterContext::default()
+        },
+    );
+    fixture::write_batch(&shards, &orders, 1, 0, 0, 1, &[b"first"]).await;
+    fixture::write_batch(&shards, &orders, 2, 0, 0, 1, &[b"second"]).await;
+    let poll_ack = async |max| {
+        let claimed = poll(
+            &broker,
+            &publish_ctx,
+            None,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+        .expect("polled");
+        assert_eq!(claimed.len(), 1);
+        settle(
+            &broker,
+            &publish_ctx,
+            None,
+            "t1",
+            "ns",
+            "orders",
+            0,
+            GROUP,
+            claimed[0].offset,
+            Settle::Ack,
+        )
+        .await
+        .expect("acked");
+    };
+    poll_ack(1).await;
+    // Claims the second record and the group entries written after it.
+    poll_ack(10).await;
+
+    let (snapshot, tail) = describe(&broker, &publish_ctx, "t1", "ns", "orders", 0, GROUP)
+        .await
+        .expect("described");
+    let committed = snapshot.committed.expect("a cursor");
+    assert!(committed <= tail, "committed {committed} above tail {tail}");
+
+    // A group placed at latest now stands where describe says it does.
+    let late = "late-group";
+    let placed = seek(
+        &broker,
+        &publish_ctx,
+        None,
+        "t1",
+        "ns",
+        "orders",
+        0,
+        late,
+        StartPosition::Latest,
+        false,
+    )
+    .await
+    .expect("sought");
+    let (snapshot, tail) = describe(&broker, &publish_ctx, "t1", "ns", "orders", 0, late)
+        .await
+        .expect("described");
+    assert_eq!(
+        snapshot.committed,
+        Some(placed.offset),
+        "latest vs describe"
+    );
+    assert_eq!(placed.offset, tail, "latest is the records' end");
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// **A waiting Raft poll swallows only a leadership move.** Any other failure
 /// after the first read reaches the consumer instead of passing as an empty
 /// answer.
@@ -1335,4 +1485,37 @@ fn a_later_poll_failure_is_swallowed_only_for_a_leadership_move() {
         )
         .is_err()
     );
+}
+
+/// **An ack the broker cannot say committed is retryable**, with the codes a
+/// failed read index before it gives: acking again is harmless. Other group
+/// writes stay outcome unknown.
+#[cfg(feature = "raft")]
+#[test]
+fn an_unsettled_ack_is_retryable() {
+    use felix_broker::BrokerError;
+    use felix_wire::{ErrorCode, RetryClass};
+    for (timed_out, stalled) in [
+        (
+            true,
+            BrokerError::ProposalsStalled {
+                waited: std::time::Duration::ZERO,
+            },
+        ),
+        (
+            false,
+            BrokerError::StateNotReadable(felix_broker::NotReadable::Refused),
+        ),
+    ] {
+        let unsettled = BrokerError::WriteUnsettled {
+            timed_out,
+            detail: "cut".into(),
+        };
+        let raw = ClientError::from_broker(&unsettled, "raw");
+        assert_eq!(raw.retry(), RetryClass::OutcomeUnknown);
+        let acked = ClientError::from_broker(&super::raft::retryable_ack(unsettled), "m");
+        assert_eq!(acked.code(), &ErrorCode::ShardUnavailable);
+        assert_eq!(acked.retry(), RetryClass::Retry, "timed out: {timed_out}");
+        assert_eq!(acked, ClientError::from_broker(&stalled, "m"));
+    }
 }

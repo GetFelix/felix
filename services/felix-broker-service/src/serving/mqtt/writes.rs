@@ -27,7 +27,6 @@ use felix_broker::{Attribution, Broker, BrokerError, PublishOutcome, SequenceReu
 use felix_mqtt::{Refusal, Unwritten, WriteBatch, WriteError, Writes};
 use felix_replication::engine::{CommitError, Engine};
 use felix_replication::peer::{PeerPool, PeerRequester};
-use felix_replication::quorum::QuorumError;
 use felix_wire::internal::{AckMode, ErrorCode, ForwardProducer, PeerCapabilities};
 
 use crate::cluster::client_endpoints::ClientEndpoints;
@@ -281,7 +280,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 incarnation,
             },
             _,
-        ) = dispatch_write(ingress, key).await
+        ) = dispatch_write(ingress, &self.engine, key).await
         else {
             return None;
         };
@@ -390,7 +389,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             return self.send_on_raft(batch, key, handle, term, deadline).await;
         }
         let ingress = self.engine.serving().map(|ingress| &**ingress);
-        let (permit, generation) = match dispatch_write(ingress, key).await {
+        let (permit, generation) = match dispatch_write(ingress, &self.engine, key).await {
             (Dispatch::Local { .. }, _) if on_raft => return Sent::Leaderless,
             (Dispatch::Local { generation }, mut held) => {
                 match fence::enter_or_keep(&mut held, ingress, Some(key), generation) {
@@ -460,13 +459,23 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 .await_commit(handle, shard, &outcome, generation, wait)
                 .await;
             if let Err(err) = quorum {
-                return match err.downcast_ref::<QuorumError>() {
-                    Some(QuorumError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
+                return match err.downcast_ref::<CommitError>() {
+                    Some(CommitError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
                     // Whoever leads now holds the batch or does not; sent
                     // again, it is answered from the log either way.
                     _ => Sent::Unanswered("leadership_lost"),
                 };
             }
+        }
+        // Closed and reported since this write came in: a successor may be
+        // answering for the shard now.
+        if ingress.is_some_and(|ingress| !ingress.fence().answerable(key, generation)) {
+            return Sent::Refused(Refusal::NotOwner);
+        }
+        // The lease lapsed after the claim: a successor may already own the
+        // shard without this batch. Sent again under its sequence, it settles.
+        if ingress.is_some_and(|ingress| ingress.fence().answer_lease().is_err()) {
+            return Sent::Unanswered("lease_lapsed");
         }
         Sent::Written
     }
@@ -619,7 +628,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             &key,
             ack,
             ForwardCredential {
-                token: credential.expose().to_string(),
+                token: std::sync::Arc::from(credential.expose()),
                 client_chain: credential.client_chain().cloned(),
             },
             payloads.to_vec(),

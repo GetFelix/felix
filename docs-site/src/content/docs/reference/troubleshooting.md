@@ -2,7 +2,7 @@
 title: "Troubleshooting Guide"
 ---
 
-The failures people hit, what each one means, and how to confirm it. Log lines
+Each section covers a failure people hit, what it means and how to confirm it. Log lines
 and errors are quoted as the broker prints them. For a running cluster with a
 shard that will not serve, a follower that falls behind, or a client that is
 refused, [Diagnosing a cluster](/deployment/diagnosing/) goes symptom by
@@ -69,9 +69,9 @@ not share a port, and that is refused at startup. Any other conflict is an
 
 A torn record at the end of the newest segment is repaired at startup. Damage
 anywhere else is fatal, and the error names the shard, segment and position:
-refusing to start beats silently losing acknowledged records. A segment
-written by a newer build is refused the same way, which is why a storage format
-upgrade does not roll back. See
+the broker refuses to start rather than silently lose acknowledged records. A
+segment of a version this build does not read, older or newer, is refused the
+same way, which is why a storage format upgrade does not roll back. See
 [Durable Storage](/architecture/durable-storage/) and
 [Upgrades](/deployment/upgrades/#storage-format-the-one-that-does-not-roll-back).
 
@@ -82,7 +82,7 @@ clients see `overloaded` with nothing written. `felix_storage_full_total`
 counts them. Each new log reserves a whole segment up front
 (`FELIX_DURABLE_SEGMENT_BYTES`, 256 MiB by default), and a stream shard with
 consumer groups has three logs, so a disk can fill on the first group poll of
-a new shard. Free space or lower the segment size; nothing needs repairing.
+a new shard. Free space or lower the segment size. Nothing needs repairing.
 
 ## Clients cannot connect
 
@@ -160,15 +160,43 @@ which metadata group it is. The first message means the node token lacks
 older release: upgrade every control-plane member before the brokers. The
 broker keeps retrying either way and starts once the control plane answers.
 
-### This broker runs another shard engine
+### FELIX_SHARD_ENGINE=hybrid is refused
 
 ```
-ERROR this broker runs shard engine hybrid but the cluster was formed with raft; set FELIX_SHARD_ENGINE=raft on this broker (the control plane's record does not change)
+FELIX_SHARD_ENGINE=hybrid is refused
 ```
 
-The control plane records the cluster's shard engine when the cluster forms,
-and a broker whose engine differs refuses to start. Set `FELIX_SHARD_ENGINE` on
-the broker to the engine the message names.
+Raft is the only shard engine. A broker or control plane started with
+`FELIX_SHARD_ENGINE=hybrid` stops at start. Remove the variable, or set it to
+`raft`; any other set value is logged as retired and ignored. A cluster
+whose control plane recorded `hybrid` when it formed cannot be migrated: form a
+new cluster on empty data directories. See
+[Retired variables](/reference/environment-variables/#retired-variables).
+
+### This broker cannot run Raft
+
+```
+ERROR this broker has a cluster identity (FELIX_NODE_ID), so its durable stream shards run on Raft, but it needs the broker-internal listener (FELIX_INTERNAL_BIND)
+```
+
+A broker with a node id registers with the control plane, which places
+shards on it beside brokers that run Raft, so it runs Raft or does not start.
+Give it the setting the message names: the internal listener
+(`FELIX_INTERNAL_BIND`), or a build with the `raft` cargo feature, which
+release builds have. Durable storage is not required: a broker without
+`FELIX_DURABLE_STORAGE_DIR` joins and is given only in-memory stream shards.
+
+### A broker without durable storage stops at registration
+
+```
+ERROR the control plane refused this identity; the broker is not a cluster member error=node broker-4 has no durable storage (FELIX_DURABLE_STORAGE_DIR) and the control plane at ... predates brokers without it
+```
+
+The control plane is from a release that would place durable shards on a
+broker with no disk. Upgrade every control-plane member, or give the broker
+durable storage. A control plane that knows such brokers but has a member
+below metadata level 54 refuses the registration with 409 until that member
+is upgraded.
 
 ### A peer is refused
 
@@ -182,32 +210,21 @@ without peer mTLS) and `the peer's certificate does not parse`.
 
 ### Replication has stopped for a replica
 
-`felix_broker_replication_halted` counts the replicas a leader has stopped
-shipping to. Which ones, and why, is on the leader's metrics port:
+Raft reports a stopped copy on the broker that holds it:
+`felix_broker_raft_shards_stopped_on_storage_error` counts copies a storage
+error such as a failed fsync stopped, and the `FelixRaftShardStopped` alert
+fires when it stays above zero. The broker reopens the copy under a new copy id
+once the disk takes writes, and the count clears when the copy hears a leader.
+To see which shard and why, run `felixctl inspect shard` against that broker:
+the role is `none`, and the detail names the term and the error.
 
-```bash
-curl -s http://broker-1:8080/replication/halted
-```
+On the leader, `felixctl inspect shard` lists every other member as `shipping`
+or `stalled`. A member behind the leader's trimmed log is sent a snapshot, so it
+is not a halt and needs no rebuild.
 
-Each entry names the shard, the follower's node, the generation, how far the
-follower got, a `reason` and a `remedy`:
-
-| `reason` | Meaning |
-| --- | --- |
-| `diverged` | The follower holds different bytes at an offset the leader also holds. Its copy has to be rebuilt. |
-| `needs_bootstrap` | The follower needs records retention has already removed from the leader, and holds records of its own. Its copy has to be rebuilt. |
-| `fenced` | The follower knows a newer generation, so this broker no longer leads. It clears when the assignment feed catches up. If it persists, this broker is cut off from the control plane. |
-
-The leader rebuilds `diverged` and `needs_bootstrap` followers itself, as many
-at once as `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT` allows (default `1`;
-`0` leaves them all to an operator). The entry clears once the rebuild is done.
-
-The control plane sees the same halts through the leader's replica reports:
-`felixctl placement replication` lists them in `HALTED`, and
-`felix_shard_replicas_halted` counts them. Placement never moves a shard onto a
-halted copy, and replaces a copy that stays halted for
-`FELIX_SHARD_RESTORE_AFTER_MS`. A move to one by hand is refused with
-`destination_halted`.
+A value that stays above zero is a copy that cannot catch up. With one replica,
+or when every copy stopped, the shard needs a re-form. Check the disk either
+way. `GET /replication/halted` is not fed on Raft and stays empty.
 
 ### `shard_unavailable`
 
@@ -260,7 +277,7 @@ a jump in offsets is a drop. See [Publish/Subscribe](/features/pubsub/), and
 
 ## Memory
 
-Flow-control windows times connections bound in-flight data. To use less:
+In-flight data is bounded by the flow-control windows times the number of connections. To use less memory, lower them:
 
 ```bash
 export FELIX_CACHE_CONN_RECV_WINDOW="134217728"        # 128 MiB
@@ -291,7 +308,7 @@ use `/ready` for readiness and `/live` for liveness.
 
 ### A shard directory was deleted, emptied or restored on its own
 
-Do not do this. Stop the broker and replace or wipe its whole data directory
+Don't. Stop the broker and replace or wipe its whole data directory
 instead, so the broker gets a new storage id and rejoins through the readmission
 rules. The broker keeps its storage id, copy trust and kept ballots at the data
 directory root, so after a single shard directory changes it still reports that
@@ -314,7 +331,7 @@ In Kubernetes, `securityContext.fsGroup: 65532` does the same.
 ### CrashLoopBackOff
 
 The reason is in the previous container's log, and it is usually one of the
-startup refusals above:
+startup refusals above.
 
 ```bash
 kubectl logs felix-broker-0 -n felix --previous

@@ -1,4 +1,4 @@
-//! A [`DiskLog`] read as an openraft log: one record is one entry, the
+//! A log of records read as an openraft log: one record is one entry, the
 //! record's offset is the entry's index, and the generation in the record's
 //! header gives its term.
 //!
@@ -6,7 +6,8 @@
 //! purge and the vote) and [`LogReader`] its `RaftLogReader`.
 //! [`SnapshotStore`] keeps a group's snapshot for the state machine that
 //! runs beside the log. The design is in `docs/replication-engine.md`,
-//! "Raft log on the segment store".
+//! "Raft log on the segment store". [`memory::MemLog`] is the same contract
+//! kept in memory, for groups whose data does not outlive the process.
 //!
 //! These rules hold everywhere in this module:
 //!
@@ -32,15 +33,33 @@
 //!
 //! openraft types stay inside this module and the engine that drives it.
 
+pub(crate) mod adopted;
 mod codec;
+pub mod entry_frame;
 mod flush_queue;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used once Raft groups open on frame logs")
+)]
+pub(crate) mod frame_copy;
+pub mod frame_log;
+pub(crate) mod frame_store;
 pub(crate) mod held;
 mod hide;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "memory groups, not built yet, open it")
+)]
+pub(crate) mod memory;
 pub(crate) mod purged;
 mod reader;
+mod removal;
 pub(crate) mod reserved;
 pub(crate) mod snapshot;
+mod synced;
 pub(crate) use crate::state_file;
+mod slow;
+mod store;
 mod tail_cache;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -50,6 +69,8 @@ mod written;
 
 pub use crate::disk_log::CarriedFloor;
 pub use codec::EntryCodec;
+pub(crate) use codec::{LogEntry, record_from_entry};
+pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 /// The leader id in a log id: for this log, the term. Named in the bounds
 /// of everything generic over [`LogTypes`].
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
@@ -71,6 +92,7 @@ use openraft::type_config::alias::LogIdOf;
 
 use self::flush_queue::FlushQueue;
 use self::hide::{Bounds, Covering, PastSnapshot};
+pub(crate) use self::store::RaftStore;
 use self::tail_cache::Tail;
 use crate::DiskLog;
 use crate::disk_log::WriterAt;
@@ -114,10 +136,11 @@ where
 {
 }
 
-/// A [`DiskLog`] as an openraft log. Cheap to clone; every clone and every
-/// [`LogReader`] reads the same log.
-pub struct RaftLog<C, K> {
-    shared: Arc<Shared<K>>,
+/// A log of records as an openraft log, kept in a [`DiskLog`] unless `S`
+/// names another store. Cheap to clone; every clone and every [`LogReader`]
+/// reads the same log.
+pub struct RaftLog<C, K, S: RaftStore = DiskLog> {
+    shared: Arc<Shared<K, S>>,
     types: std::marker::PhantomData<fn() -> C>,
 }
 
@@ -173,8 +196,8 @@ impl Positions {
     }
 }
 
-struct Shared<K> {
-    log: DiskLog,
+struct Shared<K, S: RaftStore = DiskLog> {
+    log: S,
     codec: K,
     positions: Positions,
     /// The last purged entry.
@@ -184,7 +207,15 @@ struct Shared<K> {
     covering: std::sync::OnceLock<Covering>,
     /// Appends whose callback has not fired. A truncation waits for it to
     /// empty.
-    flushes: FlushQueue,
+    flushes: FlushQueue<S>,
+    /// Purged segments still to unlink, behind the purges that asked.
+    removals: removal::Removals,
+    /// Times each of openraft's calls once [`RaftLog::warn_slow_calls`] set
+    /// a threshold.
+    slow: slow::SlowCalls,
+    /// Written-commit appends that wait for nothing but a sync to raise
+    /// `flushed`.
+    synced: synced::Synced,
     /// The newest entries, so replication reads them without the segments.
     tail: Arc<Tail>,
     /// Holds the next paged read after its first page: the read signals the
@@ -210,6 +241,9 @@ struct Shared<K> {
     /// Told when each vote save begins and ends, once
     /// [`RaftLog::time_vote_saves`] set it.
     vote_timer: std::sync::OnceLock<Arc<dyn VoteTimer>>,
+    /// Set by [`RaftLog::stop_retrying`]: a write the disk refuses fails at
+    /// once instead of waiting for the disk.
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 
 /// Told when each vote save begins and how long it took, its wait for the
@@ -230,7 +264,7 @@ struct Marking {
     exact: bool,
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// Put the data root's head-trim marker on disk before this log stores
     /// a trim entry, on every member alike, so that a copy holding one
     /// refuses a fleet that has not finalized `head_trim`
@@ -280,7 +314,7 @@ impl<K> Shared<K> {
     }
 }
 
-impl<C, K> Clone for RaftLog<C, K> {
+impl<C, K, S: RaftStore> Clone for RaftLog<C, K, S> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
@@ -321,21 +355,63 @@ where
     /// As [`Self::new`], with this log's tail cache counted against `budget`
     /// instead of the process's. Every log of one broker shares one.
     pub fn with_tail_budget(log: DiskLog, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
-        if !log.config().raft_log {
+        Self::over(log, codec, budget)
+    }
+
+    /// The log underneath.
+    pub fn disk_log(&self) -> &DiskLog {
+        &self.shared.log
+    }
+}
+
+impl<C, K> RaftLog<C, K, FrameStore>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    /// Use `store`, a log of batch frames, as a Raft log, with the rules
+    /// [`RaftLog::new`] states for a [`DiskLog`]. No group opens on one yet.
+    pub fn on_frames(store: FrameStore, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        Self::over(store, codec, budget)
+    }
+
+    /// The frame log underneath.
+    pub fn frame_store(&self) -> &FrameStore {
+        &self.shared.log
+    }
+}
+
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    /// [`RaftLog::with_tail_budget`] over any store.
+    pub(crate) fn over(log: S, codec: K, budget: Arc<TailBudget>) -> io::Result<Self> {
+        if !log.is_raft_log() {
             return Err(invalid(format!(
                 "{} was not opened as a Raft log",
                 log.label()
             )));
         }
-        let written_commit = log.config().fsync_mode != FsyncMode::OnCommit;
+        let written_commit = log.fsync_mode() != FsyncMode::OnCommit;
         if written_commit && !crate::run_state::rotates_on_crash(log.dir()) {
             return Err(invalid(format!(
                 "{} is a Raft log under {:?} on a root whose run does not rotate on a crash; it must fsync on commit",
                 log.label(),
-                log.config().fsync_mode
+                log.fsync_mode()
             )));
         }
         let purged = purged::load(log.dir())?;
+        // The purged id the install wrote ends an adopted base's hiding;
+        // a crash before the mark went leaves it behind.
+        let adopted = adopted::held(log.dir())?;
+        if adopted && purged.is_some() {
+            adopted::remove(log.dir())?;
+        }
+        let shown_from = (adopted && purged.is_none()).then(|| log.tail_now());
         let mut reserved = reserved::load(log.dir())?;
         // Raft counts every entry it finds at start as flushed, so the
         // reservation covers them before the log is handed over, in every
@@ -351,27 +427,43 @@ where
             reserved = Some(next);
         }
         Ok(Self {
-            shared: Arc::new(Shared {
-                log,
-                codec,
-                positions: Positions::default(),
-                bounds: parking_lot::Mutex::new(Bounds {
-                    on_disk: purged,
-                    hidden: None,
-                }),
-                covering: std::sync::OnceLock::new(),
-                flushes: FlushQueue::default(),
-                tail: Tail::new(budget),
-                #[cfg(test)]
-                pause_after_page: parking_lot::Mutex::new(None),
-                #[cfg(test)]
-                segment_reads: std::sync::atomic::AtomicU64::new(0),
-                marking: std::sync::OnceLock::new(),
-                written_commit,
-                reserved: tokio::sync::Mutex::new(reserved),
-                trim_marked: std::sync::atomic::AtomicBool::new(false),
-                headers_marked: std::sync::atomic::AtomicBool::new(false),
-                vote_timer: std::sync::OnceLock::new(),
+            shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<K, S>>| {
+                // Weak: the log holds the hook, and the hook must not keep
+                // this adapter alive.
+                let shared = shared.clone();
+                let told = written_commit
+                    && log.on_durable(move || {
+                        if let Some(shared) = shared.upgrade() {
+                            shared.on_synced();
+                        }
+                    });
+                Shared {
+                    log,
+                    codec,
+                    positions: Positions::default(),
+                    bounds: parking_lot::Mutex::new(Bounds {
+                        on_disk: purged,
+                        hidden: None,
+                        shown_from,
+                    }),
+                    covering: std::sync::OnceLock::new(),
+                    flushes: FlushQueue::default(),
+                    removals: removal::Removals::default(),
+                    slow: slow::SlowCalls::default(),
+                    synced: synced::Synced::new(told),
+                    tail: Tail::new(budget),
+                    #[cfg(test)]
+                    pause_after_page: parking_lot::Mutex::new(None),
+                    #[cfg(test)]
+                    segment_reads: std::sync::atomic::AtomicU64::new(0),
+                    marking: std::sync::OnceLock::new(),
+                    written_commit,
+                    reserved: tokio::sync::Mutex::new(reserved),
+                    trim_marked: std::sync::atomic::AtomicBool::new(false),
+                    headers_marked: std::sync::atomic::AtomicBool::new(false),
+                    vote_timer: std::sync::OnceLock::new(),
+                    stopping: tokio::sync::watch::Sender::new(false),
+                }
             }),
             types: std::marker::PhantomData,
         })
@@ -460,22 +552,35 @@ where
         Arc::new(move || shared.first_index())
     }
 
-    /// Wait until every append's callback has fired, syncing the log first
-    /// when it commits on a written majority. Call once the member has
-    /// stopped and before closing the log: a flush still queued at the close
-    /// would otherwise end with [`crate::StorageError::Closed`] instead of
-    /// its real result.
-    pub async fn drain_flushes(&self) -> io::Result<()> {
-        self.shared.drain_flushes().await
+    /// Stop holding writes the disk refused: one waiting for the disk now
+    /// fails with the disk's error, and so does any later one. Call before
+    /// stopping the member, whose stop otherwise waits out the retry.
+    pub fn stop_retrying(&self) {
+        self.shared.stopping.send_replace(true);
     }
 
-    /// The log underneath.
-    pub fn disk_log(&self) -> &DiskLog {
-        &self.shared.log
+    /// Wait until every append's callback has fired, syncing the log first
+    /// when it commits on a written majority, and until every purge's
+    /// segment removal has finished. Call once the member has stopped and
+    /// before closing the log: a flush still queued at the close would
+    /// otherwise end with [`crate::StorageError::Closed`] instead of its real
+    /// result, and a removal would be left for the next purge.
+    pub async fn drain_flushes(&self) -> io::Result<()> {
+        self.shared.drain_flushes().await?;
+        self.shared.removals.settled().await;
+        Ok(())
+    }
+
+    /// Warn, at most every ten seconds, and count in
+    /// `felix_storage_raft_log_slow_calls_total`, each call openraft makes
+    /// into this log that takes longer than `threshold`. The first call sets
+    /// it; a later one is ignored.
+    pub fn warn_slow_calls(&self, threshold: std::time::Duration) {
+        self.shared.slow.set(threshold);
     }
 
     /// A reader of this log. It sees entries appended after it was made.
-    pub fn reader(&self) -> LogReader<C, K> {
+    pub fn reader(&self) -> LogReader<C, K, S> {
         LogReader::new(Arc::clone(&self.shared))
     }
 
@@ -558,7 +663,7 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
     purged::load(dir)?
         .map(|purged| {
             Ok(LogPoint {
-                term: term_of(Some(purged.generation), purged.index)?,
+                term: term_of(purged.generation, purged.index)?,
                 index: purged.index,
             })
         })
@@ -567,9 +672,14 @@ pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>
 
 /// The last entry `log` holds as a Raft log, or the purged id when it holds
 /// none above it. What a member opening the directory would report as its
-/// last log id.
-pub(crate) async fn last_point(log: &DiskLog) -> io::Result<Option<LogPoint>> {
+/// last log id: none for an adopted base no install has purged over.
+pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoint>> {
     let purged = purged::load(log.dir())?;
+    // The base is hidden from openraft, so no mark may claim it: a discard
+    // that drops it would read as a log below its mark.
+    if purged.is_none() && adopted::held(log.dir())? {
+        return Ok(None);
+    }
     let first = match purged {
         Some(purged) => log.base_offset().max(purged.index + 1),
         None => log.base_offset(),
@@ -582,7 +692,7 @@ pub(crate) async fn last_point(log: &DiskLog) -> io::Result<Option<LogPoint>> {
         _ => purged
             .map(|purged| {
                 Ok(LogPoint {
-                    term: term_of(Some(purged.generation), purged.index)?,
+                    term: term_of(purged.generation, purged.index)?,
                     index: purged.index,
                 })
             })
@@ -590,7 +700,7 @@ pub(crate) async fn last_point(log: &DiskLog) -> io::Result<Option<LogPoint>> {
     }
 }
 
-impl<K> Shared<K> {
+impl<K, S: RaftStore> Shared<K, S> {
     /// Wait for every queued flush. On a written-commit log a queued flush
     /// waits for a sync it does not start, and under `None` none comes, so
     /// this syncs first.
@@ -599,7 +709,21 @@ impl<K> Shared<K> {
             self.log.sync().await.map_err(writer::io_error)?;
         }
         self.flushes.drained().await;
+        self.forget_synced();
         Ok(())
+    }
+
+    /// Raise `flushed` to `last` unless it is already there. Flushes can
+    /// answer out of order, so it only rises.
+    fn raise_flushed(&self, last: Option<LogPoint>) {
+        self.positions.send_modify(|at| {
+            if at
+                .flushed
+                .is_none_or(|f| last.is_some_and(|last| last.index > f.index))
+            {
+                at.flushed = last;
+            }
+        });
     }
 
     /// Raise the reservation, synced, to [`reserved::STEP`] past `index`
@@ -611,7 +735,7 @@ impl<K> Shared<K> {
         }
         let next = index.saturating_add(reserved::STEP);
         let dir = self.log.dir().to_path_buf();
-        tokio::task::spawn_blocking(move || reserved::store(&dir, next))
+        felix_common::blocking::spawn(move || reserved::store(&dir, next))
             .await
             .map_err(io::Error::other)??;
         *reserved = Some(next);
@@ -620,13 +744,16 @@ impl<K> Shared<K> {
 
     /// The index of the first entry the log holds or will hold: one past the
     /// purged id, or where the oldest segment starts when nothing was
-    /// purged. Records below it are never read as entries.
+    /// purged, and never below an adopted base's end. Records below it are
+    /// never read as entries.
     fn first_index(&self) -> Offset {
         let base = self.log.base_offset();
-        match self.bounds.lock().purged() {
+        let bounds = self.bounds.lock();
+        let first = match bounds.purged() {
             Some(purged) => base.max(purged.index + 1),
             None => base,
-        }
+        };
+        first.max(bounds.shown_from.unwrap_or(0))
     }
 
     fn purged_id<C>(&self) -> io::Result<Option<LogIdOf<C>>>
@@ -638,7 +765,7 @@ impl<K> Shared<K> {
             return Ok(None);
         };
         Ok(Some(log_id::<C>(
-            term_of(Some(purged.generation), purged.index)?,
+            term_of(purged.generation, purged.index)?,
             purged.index,
         )))
     }
@@ -668,17 +795,12 @@ pub fn term_of_generation(generation: u64) -> Option<u64> {
 }
 
 /// The term of the record at `offset`, from the generation in its header.
-fn term_of(generation: Option<u64>, offset: Offset) -> io::Result<u64> {
-    match generation {
-        None => Err(invalid(format!(
-            "the record at offset {offset} is in a segment that keeps no generation, so it has no term"
-        ))),
-        Some(generation) => term_of_generation(generation).ok_or_else(|| {
-            invalid(format!(
-                "the writer of the record at offset {offset} is unknown, so it has no term"
-            ))
-        }),
-    }
+fn term_of(generation: u64, offset: Offset) -> io::Result<u64> {
+    term_of_generation(generation).ok_or_else(|| {
+        invalid(format!(
+            "the writer of the record at offset {offset} is unknown, so it has no term"
+        ))
+    })
 }
 
 fn term_at(writer: WriterAt, offset: Offset) -> io::Result<u64> {
@@ -686,8 +808,7 @@ fn term_at(writer: WriterAt, offset: Offset) -> io::Result<u64> {
         WriterAt::Absent => Err(invalid(format!(
             "the log holds no record at offset {offset}"
         ))),
-        WriterAt::Unstamped => term_of(None, offset),
-        WriterAt::Generation(generation) => term_of(Some(generation), offset),
+        WriterAt::Generation(generation) => term_of(generation, offset),
     }
 }
 

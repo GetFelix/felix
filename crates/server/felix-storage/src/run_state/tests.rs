@@ -11,6 +11,14 @@ fn counter(start: u8) -> impl FnMut() -> [u8; 16] {
     }
 }
 
+/// The ids of [`reform_evidence`].
+fn relaxed_crash_sources(root: &Path) -> Result<Vec<StorageId>> {
+    Ok(reform_evidence(root)?
+        .into_iter()
+        .map(|rotated| rotated.id)
+        .collect())
+}
+
 const PERIODIC: bool = true;
 const ON_COMMIT: bool = false;
 
@@ -21,6 +29,16 @@ thread_local! {
     pub(super) static SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Make `forget_boot`'s in-place cut fail.
     pub(super) static CUT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The point in `begin`'s rotation where an injected crash stops it.
+    static CRASH_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Stop `begin` as a crash at `point` would.
+pub(super) fn crash_point(point: u8) -> Result<()> {
+    if CRASH_AT.with(std::cell::Cell::get) == point {
+        return Err(StorageError::Io(std::io::Error::other("injected crash")));
+    }
+    Ok(())
 }
 
 fn syncs() -> u32 {
@@ -246,11 +264,45 @@ fn a_watched_directory_forgets_its_boot_on_poison() {
     let mut fresh = counter(0);
     let first = begin_in(dir.path(), PERIODIC, BOOT, &mut fresh);
     watch_poison(dir.path());
-    forget_watched();
+    forget_watched(dir.path());
     assert_eq!(
         read(dir.path(), first.id).expect("read"),
         relaxed_crash(None)
     );
+}
+
+/// The brokers of a simulation share one process, so a poisoned log forgets
+/// the boot of its own broker's root only. Another broker's strict run, then
+/// or later, still keeps its id after a crash, until its own log is poisoned.
+#[cfg(feature = "sim")]
+#[test]
+fn a_simulated_broker_forgets_only_its_own_boot_on_poison() {
+    let base = std::env::temp_dir().join(format!("felix-run-state-poison-{}", std::process::id()));
+    let (poisoned, other, later) = (base.join("b1"), base.join("b2"), base.join("b3"));
+    let mut fresh = counter(0);
+    let mut started = Vec::new();
+    for root in [&poisoned, &other] {
+        crate::sim_fs::register_root(root);
+        started.push(begin_in(root, ON_COMMIT, BOOT, &mut fresh).id);
+        watch_poison(root);
+    }
+    forget_watched(&poisoned.join("shards/s0"));
+    crate::sim_fs::register_root(&later);
+    let late = begin_in(&later, ON_COMMIT, BOOT, &mut fresh).id;
+    watch_poison(&later);
+    let strict = LastRun::Crashed {
+        relaxed: false,
+        boot: None,
+    };
+    let found = (
+        read(&poisoned, started[0]).expect("read"),
+        read(&other, started[1]).expect("read"),
+        read(&later, late).expect("read"),
+    );
+    for root in [&poisoned, &other, &later] {
+        crate::sim_fs::unregister_root(root);
+    }
+    assert_eq!(found, (relaxed_crash(None), strict, strict));
 }
 
 /// A poisoned `OnCommit` run names no boot, but its page cache is as
@@ -827,7 +879,7 @@ fn an_unreadable_rotated_ids_record_claims_no_id() {
 fn a_deleted_storage_id_starts_the_raft_marks_over() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut fresh = counter(0);
-    let marks = dir.path().join(copy_trust::RAFT_MARKS);
+    let marks = dir.path().join(rotation::RAFT_MARKS);
     begin_on(dir.path(), ON_COMMIT, &mut fresh);
     std::fs::write(&marks, b"marks").expect("marks");
     mark_clean(
@@ -889,7 +941,7 @@ fn dated(registered_at_millis: u64, incarnation: u64) -> Binding {
 }
 
 fn rotate(root: &Path, fresh: u8) -> StorageId {
-    copy_trust::rotate_storage_id(root, [fresh; 16]).expect("rotate")
+    rotation::rotate_storage_id(root, [fresh; 16]).expect("rotate")
 }
 
 /// **A rotation is bound to the registration the directory held then, and a
@@ -989,4 +1041,419 @@ fn an_undecodable_rotation_record_reads_as_none() {
     }
     std::fs::write(root.join(ROTATION_FILE_NAME), [0xff, 0xfe]).expect("write");
     assert_eq!(last_rotation(root).expect("read"), None);
+}
+
+/// **A start that writes the id new records the mint unbound, and the
+/// registrations after it bind it** (#2552): the first dated one binds it,
+/// and from then on only the next one rebinds it, as for a rotation. A start
+/// that loads the id writes no record, and a rotation removes it.
+#[test]
+fn a_new_id_records_a_mint_that_its_registrations_bind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let begun = begin(root, ON_COMMIT, None, None, || false, counter(0)).expect("begin");
+    assert_eq!(begun.origin, Origin::Created);
+    let mint = || last_mint(root).expect("read");
+    assert_eq!(
+        mint(),
+        Some(Mint {
+            id: begun.id,
+            bound: None
+        })
+    );
+
+    record_registration(root, 3).expect("an undated registration");
+    assert_eq!(mint().expect("record").bound, None);
+    record_dated_registration(root, dated(70, 4)).expect("register");
+    assert_eq!(mint().expect("record").bound, Some(dated(70, 4)));
+    record_dated_registration(root, dated(70, 6)).expect("skips one");
+    assert_eq!(mint().expect("record").bound, Some(dated(70, 4)));
+    record_dated_registration(root, dated(70, 5)).expect("the next one");
+    assert_eq!(mint().expect("record").bound, Some(dated(70, 5)));
+
+    mark_clean(root, begun.id).expect("stop");
+    let loaded = begin(root, ON_COMMIT, Some(5), None, || false, counter(20)).expect("loaded");
+    assert_eq!(loaded.id, begun.id);
+    assert_eq!(
+        mint().expect("record").bound,
+        Some(dated(70, 5)),
+        "a loaded id writes none"
+    );
+
+    // A rotation ends the mint's credit, and the record goes before the new id.
+    rotate(root, 9);
+    assert_eq!(mint(), None);
+}
+
+/// **A corrupt id file replaced is a mint too**, and its record replaces
+/// one an earlier mint left.
+#[test]
+fn a_replaced_corrupt_id_records_a_mint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let first = begin(root, ON_COMMIT, None, None, || false, counter(0)).expect("begin");
+    record_dated_registration(root, dated(70, 1)).expect("register");
+    std::fs::write(root.join(storage_identity::FILE_NAME), b"garbage").expect("damage");
+    let second = begin(root, ON_COMMIT, Some(1), None, || false, counter(10)).expect("begin");
+    assert_eq!(second.origin, Origin::ReplacedCorrupt);
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        last_mint(root).expect("read"),
+        Some(Mint {
+            id: second.id,
+            bound: None
+        })
+    );
+}
+
+/// **A mint record that does not decode reads as none.**
+#[test]
+fn an_undecodable_mint_record_reads_as_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = StorageId::from_bytes([3; 16]);
+    let read = |body: &str| {
+        std::fs::write(root.join(MINT_FILE_NAME), body).expect("write");
+        last_mint(root).expect("read")
+    };
+    let whole = format!(
+        "minted_id\n{}\nregistered_at=70\nincarnation=4\n",
+        id.to_hex()
+    );
+    assert_eq!(
+        read(&whole),
+        Some(Mint {
+            id,
+            bound: Some(dated(70, 4))
+        })
+    );
+    for damaged in [
+        "minted_id\n".to_owned(),
+        format!("minted_id\n{}\nregistered_at=70\n", id.to_hex()),
+        format!("{whole}more\n"),
+        whole.replacen("minted_id", "minted", 1),
+    ] {
+        assert_eq!(read(&damaged), None, "{damaged:?}");
+    }
+}
+
+/// A relaxed machine crash leaves the evidence a standalone broker re-forms
+/// on: the id it rotated away.
+#[test]
+fn a_relaxed_crash_records_the_id_it_rotated_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+    assert!(relaxed_crash_sources(dir.path()).expect("read").is_empty());
+    let second = begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
+    assert!(second.rotated);
+    assert_eq!(
+        relaxed_crash_sources(dir.path()).expect("read"),
+        vec![first.id]
+    );
+}
+
+/// Crashes in a row chain, so a shard not opened in between still counts.
+#[test]
+fn crashes_in_a_row_chain_their_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+    let second = begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
+    let third = begin_in(dir.path(), PERIODIC, BOOT, &mut fresh);
+    assert!(third.rotated);
+    assert_eq!(
+        relaxed_crash_sources(dir.path()).expect("read"),
+        vec![second.id, first.id]
+    );
+}
+
+/// A Raft copy in `dir` minted under `minted`.
+#[cfg(feature = "raft")]
+fn copy_minted_under(dir: &Path, minted: StorageId) {
+    crate::fs::create_dir_all(dir).expect("shard dir");
+    let copy = crate::raft_copy::copy_file::CopyFile { copy: 1, minted };
+    crate::raft_copy::copy_file::store(dir, &copy).expect("copy file");
+}
+
+/// However many crashes follow, the record keeps an id a copy on disk was
+/// minted under, in a shard directory or kept beside one. An id no copy
+/// names goes once it is older than the newest few, so the record is bounded
+/// by the copies on disk (#3119).
+#[test]
+#[cfg(feature = "raft")]
+fn a_long_crash_loop_keeps_the_ids_copies_were_minted_under() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+    copy_minted_under(&dir.path().join("shards").join("0"), first.id);
+    let second = begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
+    let third = begin_in(dir.path(), PERIODIC, BOOT, &mut fresh);
+    copy_minted_under(&dir.path().join(".kept").join("1.7"), third.id);
+    let mut ids = vec![first.id, second.id, third.id];
+    for n in 0..3 * RELAXED_CRASHES_KEPT {
+        let boot = if n % 2 == 0 { REBOOTED } else { BOOT };
+        ids.push(begin_in(dir.path(), PERIODIC, boot, &mut fresh).id);
+    }
+    let sources = relaxed_crash_sources(dir.path()).expect("read");
+    assert!(sources.contains(&first.id), "{sources:?}");
+    assert!(sources.contains(&third.id), "{sources:?}");
+    assert!(!sources.contains(&second.id), "{sources:?}");
+    // The newest ids rotated away, newest first, then the two still named.
+    let newest: Vec<_> = ids
+        .iter()
+        .rev()
+        .skip(1)
+        .take(RELAXED_CRASHES_KEPT)
+        .collect();
+    assert_eq!(
+        sources
+            .iter()
+            .take(RELAXED_CRASHES_KEPT)
+            .collect::<Vec<_>>(),
+        newest
+    );
+    assert_eq!(sources.len(), RELAXED_CRASHES_KEPT + 2);
+}
+
+/// A copy file that cannot be read keeps the whole record: which ids are
+/// still named is unknown, and dropping one could hold a shard.
+#[test]
+#[cfg(feature = "raft")]
+fn an_unreadable_copy_keeps_every_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    begin_on(dir.path(), PERIODIC, &mut fresh);
+    let shard = dir.path().join("shards").join("0");
+    crate::fs::create_dir_all(&shard).expect("shard dir");
+    std::fs::write(
+        shard.join(crate::raft_copy::copy_file::FILE_NAME),
+        b"damaged",
+    )
+    .expect("write");
+    let crashes = 2 * RELAXED_CRASHES_KEPT;
+    for n in 0..crashes {
+        let boot = if n % 2 == 0 { REBOOTED } else { BOOT };
+        begin_in(dir.path(), PERIODIC, boot, &mut fresh);
+    }
+    assert_eq!(
+        relaxed_crash_sources(dir.path()).expect("read").len(),
+        crashes
+    );
+}
+
+/// A clean stop and an `OnCommit` crash keep the id, so neither leaves
+/// evidence.
+#[test]
+fn a_clean_stop_and_an_on_commit_crash_leave_no_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), ON_COMMIT, &mut fresh);
+    let second = begin_in(dir.path(), ON_COMMIT, REBOOTED, &mut fresh);
+    assert!(!second.rotated);
+    assert!(relaxed_crash_sources(dir.path()).expect("read").is_empty());
+    mark_clean(dir.path(), first.id).expect("mark clean");
+    begin_on(dir.path(), PERIODIC, &mut fresh);
+    assert!(relaxed_crash_sources(dir.path()).expect("read").is_empty());
+}
+
+/// A restore or an operator rotation after the crash changes the id, which
+/// voids the record, and a crash after it starts the chain over.
+#[test]
+fn a_later_rotation_voids_the_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    begin_on(dir.path(), PERIODIC, &mut fresh);
+    begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
+    let operator = rotation::rotate_storage_id(dir.path(), [200; 16]).expect("rotate");
+    assert!(relaxed_crash_sources(dir.path()).expect("read").is_empty());
+    begin_on(dir.path(), PERIODIC, &mut fresh);
+    assert_eq!(
+        relaxed_crash_sources(dir.path()).expect("read"),
+        vec![operator]
+    );
+}
+
+/// A clean restart after the crash keeps the id and the evidence, so a
+/// re-form the first start did not finish is still owed.
+#[test]
+fn a_clean_restart_keeps_the_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+    let crashed = begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
+    mark_clean(dir.path(), crashed.id).expect("mark clean");
+    let again = begin_on(dir.path(), PERIODIC, &mut fresh);
+    assert_eq!(again.id, crashed.id);
+    assert_eq!(
+        relaxed_crash_sources(dir.path()).expect("read"),
+        vec![first.id]
+    );
+}
+
+/// A crash on either side of a relaxed crash's rotation leaves the evidence
+/// whole, so the next start still names every id the crashes rotated away.
+#[test]
+fn a_crash_during_the_rotation_keeps_the_evidence() {
+    for point in [1, 2] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut fresh = counter(0);
+        let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+        let second = begin_in(dir.path(), PERIODIC, REBOOTED, &mut fresh);
+        CRASH_AT.with(|at| at.set(point));
+        let cut = begin(dir.path(), PERIODIC, None, BOOT, no_repair, &mut fresh);
+        CRASH_AT.with(|at| at.set(0));
+        assert!(cut.is_err(), "point {point}");
+        let again = Some(BootId::from_bytes([3; 16]));
+        let third = begin_in(dir.path(), PERIODIC, again, &mut fresh);
+        assert!(third.rotated, "point {point}");
+        let sources = relaxed_crash_sources(dir.path()).expect("read");
+        assert!(sources.contains(&second.id), "point {point}: {sources:?}");
+        assert!(sources.contains(&first.id), "point {point}: {sources:?}");
+    }
+}
+
+/// A restore through the tools leaves the evidence a standalone broker
+/// re-forms on, marked as a restore, and a start's rotation after it keeps
+/// the chain.
+#[test]
+fn a_restore_records_the_id_it_rotated_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), ON_COMMIT, &mut fresh);
+    mark_clean(dir.path(), first.id).expect("clean");
+    let restored = rotate_for_restore(dir.path(), fresh()).expect("restore");
+    assert!(!dir.path().join(RESTORE_PENDING_FILE_NAME).exists());
+    assert_eq!(
+        reform_evidence(dir.path()).expect("read"),
+        vec![Rotated {
+            id: first.id,
+            restore: true
+        }]
+    );
+    // The run record names the old id, so the start rotates once more.
+    let next = begin_on(dir.path(), ON_COMMIT, &mut fresh);
+    assert!(next.rotated);
+    assert_eq!(
+        reform_evidence(dir.path()).expect("read"),
+        vec![
+            Rotated {
+                id: restored,
+                restore: false
+            },
+            Rotated {
+                id: first.id,
+                restore: true
+            },
+        ]
+    );
+}
+
+/// **A crash part way through a restore's rotation refuses every start**
+/// until the tool is run again, which keeps the evidence of the first run:
+/// before the evidence, before the rotation, and before the marker goes.
+#[test]
+fn a_crash_during_a_restore_refuses_the_start_until_it_is_run_again() {
+    for point in [3, 4, 5] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut fresh = counter(0);
+        let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+        mark_clean(dir.path(), first.id).expect("clean");
+        CRASH_AT.with(|at| at.set(point));
+        let cut = rotate_for_restore(dir.path(), fresh());
+        CRASH_AT.with(|at| at.set(0));
+        assert!(cut.is_err(), "point {point}");
+
+        let refused = begin(dir.path(), PERIODIC, None, BOOT, no_repair, &mut fresh)
+            .expect_err("a start while the restore is unfinished");
+        assert!(
+            refused.to_string().contains("rotate-storage-id"),
+            "point {point}: {refused}"
+        );
+
+        rotate_for_restore(dir.path(), fresh()).expect("run again");
+        begin_on(dir.path(), PERIODIC, &mut fresh);
+        let evidence = reform_evidence(dir.path()).expect("read");
+        assert!(
+            evidence.contains(&Rotated {
+                id: first.id,
+                restore: true
+            }),
+            "point {point}: {evidence:?}"
+        );
+    }
+}
+
+/// A directory older than its registration is a restore even when its last
+/// run was a relaxed crash, so the evidence a standalone broker re-forms on
+/// says so, and a re-form starts above every offset the backup could miss.
+#[test]
+fn a_restored_directory_whose_last_run_crashed_relaxed_is_recorded_as_a_restore() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let first = begin_on(dir.path(), PERIODIC, &mut fresh);
+    record_registration(dir.path(), 1).expect("registration");
+    // The run crashes, and the directory comes back from before the node
+    // registered again.
+    let next = begin(
+        dir.path(),
+        PERIODIC,
+        Some(2),
+        REBOOTED,
+        no_repair,
+        &mut fresh,
+    )
+    .expect("begin");
+    assert!(next.rotated);
+    assert_eq!(
+        reform_evidence(dir.path()).expect("read"),
+        vec![Rotated {
+            id: first.id,
+            restore: true
+        }]
+    );
+}
+
+/// **A data directory with the hybrid's `copy-trust` files starts**, and the
+/// start removes them without reading them.
+#[test]
+fn a_start_removes_the_retired_copy_trust_files_unread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
+    mark_clean(dir.path(), begun.id).expect("stop");
+    for name in RETIRED_FILE_NAMES {
+        std::fs::write(dir.path().join(name), b"\xffnot a copy-trust record").expect("write");
+    }
+    let again = begin_on(dir.path(), PERIODIC, &mut fresh);
+    assert_eq!(again.id, begun.id, "a clean stop keeps the id");
+    for name in RETIRED_FILE_NAMES {
+        assert!(!dir.path().join(name).exists(), "{name} was kept");
+    }
+}
+
+/// **A start on a root that still holds hybrid shard data, in any store,
+/// leaves its `copy-trust` files as they are**: the broker refuses that root,
+/// and a rollback to 0.7 needs the marks in them.
+#[cfg(feature = "raft")]
+#[test]
+fn a_start_on_a_hybrid_root_keeps_the_copy_trust_files() {
+    for store in ["", "caches", "groups", "dead-letters", "counters"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard = dir.path().join(store).join("t_ns_s_0");
+        std::fs::create_dir_all(&shard).expect("shard");
+        std::fs::write(shard.join("00000000000000000000.log"), b"x").expect("segment");
+        let mut fresh = counter(0);
+        let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
+        mark_clean(dir.path(), begun.id).expect("stop");
+        let record = b"copy_trust\nunkept all\n";
+        for name in RETIRED_FILE_NAMES {
+            std::fs::write(dir.path().join(name), record).expect("write");
+        }
+        begin_on(dir.path(), PERIODIC, &mut fresh);
+        for name in RETIRED_FILE_NAMES {
+            let kept = std::fs::read(dir.path().join(name)).expect("kept");
+            assert_eq!(kept, record, "{store:?}: {name}");
+        }
+    }
 }

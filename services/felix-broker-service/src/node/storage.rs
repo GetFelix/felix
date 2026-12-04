@@ -18,6 +18,10 @@ use crate::config::{BrokerConfig, DurableStorageConfig};
 /// the broker over them. Without durable storage everything but the cache is
 /// left out and the cache lives in memory.
 ///
+/// Durable storage comes with the lock on its root ([`lock_root`]), taken
+/// before anything read or wrote there and held by the caller for as long as
+/// the broker runs.
+///
 /// Also returns the data directory's storage id, read before the broker
 /// registers so the control plane and peers only ever see the id of the data
 /// it serves; whether this start rotated it: after a crash that may have
@@ -25,24 +29,24 @@ use crate::config::{BrokerConfig, DurableStorageConfig};
 /// control plane's record of this node, names a later incarnation than the
 /// one the directory recorded; whether `registered` names another
 /// storage id; and what the directory kept of its ballots ([`Kept`]).
-pub(crate) fn open(
-    config: &BrokerConfig,
-    registered: Option<&Registered>,
-) -> Result<(Broker, Option<DurableStorage>, StorageId, bool, bool, Kept)> {
-    open_with(config, DurableStorageConfig::from_env()?, registered)
-}
-
-/// [`open`] with the durable settings given rather than read from the
-/// environment.
 pub(crate) fn open_with(
     config: &BrokerConfig,
-    durable_config: Option<DurableStorageConfig>,
+    durable: Option<(DurableStorageConfig, &felix_storage::disk_log::RootLock)>,
     registered: Option<&Registered>,
 ) -> Result<(Broker, Option<DurableStorage>, StorageId, bool, bool, Kept)> {
     // Test-only: the cluster harness's power loss. Armed before any store
     // opens, since the model takes what is already on disk as durable.
     #[cfg(debug_assertions)]
     felix_storage::fault::arm_power_loss_from_env().context("arm the simulated power loss")?;
+    if let Some((durable, lock)) = &durable {
+        anyhow::ensure!(
+            lock.dir() == durable.root,
+            "{} is opened under the lock on {}",
+            durable.root.display(),
+            lock.dir().display()
+        );
+    }
+    let durable_config = durable.map(|(durable, _)| durable);
     // Before any store opens: a store's recovery is the first write of this
     // run, and the record that a run is under way must already be on disk.
     let (storage_id, unclean, replaced, kept) = match &durable_config {
@@ -184,6 +188,16 @@ pub(crate) fn open_with(
     Ok((broker, durable_storage, storage_id, unclean, replaced, kept))
 }
 
+/// Lock the data directory at `root` for this process, creating it if it is
+/// not there. Taken before anything reads or writes there: a second broker
+/// on the directory would otherwise write its run record, and may rotate the
+/// storage id, under the first. A filesystem that cannot lock a directory
+/// fails here too, so the broker does not start on it.
+pub(crate) fn lock_root(root: &Path) -> Result<felix_storage::disk_log::RootLock> {
+    felix_storage::disk_log::RootLock::take(root)
+        .with_context(|| format!("lock the data directory {}", root.display()))
+}
+
 /// Start a run on `root` and say what it started under: the storage id,
 /// whether it was rotated, and whether the control plane last registered
 /// this node under another id, now or at any start on this directory since.
@@ -215,7 +229,11 @@ fn start_run(
     // is what tells a crash of this directory from a lost copy.
     let before = felix_storage::storage_identity::load(root)
         .with_context(|| format!("read the storage id under {}", root.display()))?;
-    let begun = begin_run(root, log, registered.map(|r| r.incarnation))?;
+    let copies = felix_storage::run_state::RootCopies {
+        witness_dir: witness,
+        control_plane: registered.and_then(|r| r.root_sequence),
+    };
+    let begun = begin_run_with(root, log, registered.map(|r| r.incarnation), copies)?;
     felix_storage::run_state::witness::witness(
         root,
         witness,
@@ -240,6 +258,8 @@ fn start_run(
             before.as_deref() == Some(prior) || rotated.iter().any(|id| id.to_hex() == prior)
         });
     let rotation = last_rotation(root, begun.id, begun.rotated, registered)?;
+    let minted_now = begun.origin != felix_storage::storage_identity::Origin::Loaded;
+    let mint = last_mint(root, begun.id, minted_now, registered)?;
     let kept = Kept {
         promises: begun.rotated && !restored && own_id && !lost,
         // A record from before storage ids cannot tell this directory from a
@@ -252,9 +272,11 @@ fn start_run(
         // without one no set can readmit it.
         readmits: registered.is_some_and(|r| r.storage_id.is_some()),
         minted: begun.rotated
-            || begun.origin != felix_storage::storage_identity::Origin::Loaded
-            || credits(rotation, registered),
+            || minted_now
+            || credits(rotation, registered)
+            || credits_mint(mint, registered),
         rotation,
+        mint,
         deferred: false,
     };
     // Before the new id registers: a set written since names that one, and
@@ -297,6 +319,59 @@ fn last_rotation(
     Ok(kept)
 }
 
+/// The record of the start that wrote the directory's id `id` new, if one
+/// did and it still counts. This start keeps the one it just wrote
+/// (`minted_now`), unbound until this run registers. Any other start removes
+/// an unbound record, since only the run that minted the id may bind it: a
+/// crash before that registration loses the credit, which costs only a
+/// readmission. A bound record is removed when it names another id or the
+/// control plane's record gives it no credit ([`credits_mint`]).
+fn last_mint(
+    root: &Path,
+    id: StorageId,
+    minted_now: bool,
+    registered: Option<&Registered>,
+) -> Result<Option<felix_storage::run_state::Mint>> {
+    let context = || format!("read the mint record under {}", root.display());
+    let recorded = felix_storage::run_state::last_mint(root).with_context(context)?;
+    let kept = recorded.filter(|mint| {
+        let checked = registered.is_some_and(|r| r.storage_id.is_some());
+        mint.id == id
+            && (minted_now
+                || (mint.bound.is_some() && (!checked || credits_mint(Some(*mint), registered))))
+    });
+    if kept.is_none() {
+        felix_storage::run_state::forget_mint(root)
+            .with_context(|| format!("remove the mint record under {}", root.display()))?;
+    }
+    Ok(kept)
+}
+
+/// Whether `mint` still says no set names the directory's id from before it
+/// was written: the control plane names the minted id under the registration
+/// the mint was bound to, or the next one, as [`credits`] reads a rotation's.
+/// An unbound mint is never credited.
+fn credits_mint(
+    mint: Option<felix_storage::run_state::Mint>,
+    registered: Option<&Registered>,
+) -> bool {
+    let Some((mint, registered)) = mint.zip(registered) else {
+        return false;
+    };
+    registered.storage_id.as_deref() == Some(mint.id.to_hex().as_str())
+        && bound_to(mint.bound, registered)
+}
+
+/// Whether the control plane's record is the registration `bound` names, or
+/// the next one under the same node record.
+fn bound_to(bound: Option<felix_storage::run_state::Binding>, registered: &Registered) -> bool {
+    bound.is_some_and(|bound| {
+        registered.registered_at_millis == Some(bound.registered_at_millis)
+            && (registered.incarnation == bound.incarnation
+                || Some(registered.incarnation) == bound.incarnation.checked_add(1))
+    })
+}
+
 /// Whether `rotation` minted the directory's id with no registration since
 /// that the directory did not record: the control plane names the id it
 /// rotated from or to, under the node record the rotation was bound to, at
@@ -320,16 +395,14 @@ fn credits(
         .storage_id
         .as_deref()
         .is_some_and(|prior| prior == rotation.to.to_hex() || prior == rotation.from.to_hex());
-    names
-        && rotation.bound.is_some_and(|bound| {
-            registered.registered_at_millis == Some(bound.registered_at_millis)
-                && (registered.incarnation == bound.incarnation
-                    || Some(registered.incarnation) == bound.incarnation.checked_add(1))
-        })
+    names && bound_to(rotation.bound, registered)
 }
 
-/// What a start found its directory kept of the ballots it took.
+/// What a start found its directory kept of the ballots it took. Only
+/// `promises` is read outside tests: the rest fed the hybrid's fence answers,
+/// and goes with the records `start_run` keeps for them (#2263).
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Kept {
     /// An unclean start whose crash kept every ballot: the flag
     /// [`start_run`]'s documentation describes.
@@ -348,22 +421,27 @@ pub(crate) struct Kept {
     /// no set written before it names the id. A lost copy with no recorded
     /// floor is readmitted only then. A rotation during an earlier run counts
     /// while the control plane's record shows no registration since that
-    /// this directory did not record ([`credits`]).
+    /// this directory did not record ([`credits`]), and so does an id an
+    /// earlier start wrote new once that run's registration bound it
+    /// ([`credits_mint`]).
     pub(crate) minted: bool,
     /// The rotation that gave the directory its id, for the deferred restore
     /// check to decide `minted` by.
     pub(crate) rotation: Option<felix_storage::run_state::Rotation>,
+    /// The start that wrote the directory's id new, for the same.
+    pub(crate) mint: Option<felix_storage::run_state::Mint>,
     /// A start from the view that kept it: what a fence answer attests is
     /// decided by the deferred restore check ([`Self::checked`]), and is
     /// nothing until then.
     pub(crate) deferred: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Kept {
     /// What a fence answer may attest as kept, or readmitted. A start from the view has not
     /// checked the directory against the control plane, and a restored one
-    /// reads as kept until it has (`CountsForgotten`, `TrustsRegistered` in
-    /// `docs/formal/FelixShardUnified.tla`), so such a run attests nothing.
+    /// reads as kept until it has (`FelixRaftIdentityNoRestoreCheck.cfg` shows
+    /// the loss without that check), so such a run attests nothing.
     pub(crate) fn attested(self, from_view: bool) -> Self {
         Self {
             promises: self.promises,
@@ -385,7 +463,9 @@ impl Kept {
         Self {
             ballots: self.ballots && registered.is_none_or(|r| r.storage_id.is_some()),
             readmits: registered.is_some_and(|r| r.storage_id.is_some()),
-            minted: self.minted || credits(self.rotation, registered),
+            minted: self.minted
+                || credits(self.rotation, registered)
+                || credits_mint(self.mint, registered),
             deferred: false,
             ..self
         }
@@ -476,16 +556,21 @@ pub(crate) fn storage_id(root: Option<&Path>) -> Result<StorageId> {
 /// counted, and a directory older than the node's last registration may hold
 /// fewer than they counted, so either comes back with a new id. On Linux a
 /// process crash in the same boot keeps it. See `felix_storage::run_state`.
-fn begin_run(
+///
+/// `copies` are the copies of the Raft root sequence kept outside the root,
+/// which decide whether a relaxed crash keeps the Raft marks.
+fn begin_run_with(
     root: &Path,
     log: &felix_storage::log::LogConfig,
     registered: Option<u64>,
+    copies: felix_storage::run_state::RootCopies<'_>,
 ) -> Result<felix_storage::run_state::Begun> {
     let relaxed = felix_storage::run_state::relaxed(&log.fsync_mode);
-    let begun = felix_storage::run_state::begin(
+    let begun = felix_storage::run_state::begin_with(
         root,
         relaxed,
         registered,
+        copies,
         this_boot_of(root),
         || felix_storage::inspect::any_repair_pending(root, log),
         fresh_storage_id,
@@ -500,6 +585,16 @@ fn begin_run(
         );
     }
     Ok(begun)
+}
+
+/// [`begin_run_with`] with no copy of the root sequence.
+#[cfg(test)]
+fn begin_run(
+    root: &Path,
+    log: &felix_storage::log::LogConfig,
+    registered: Option<u64>,
+) -> Result<felix_storage::run_state::Begun> {
+    begin_run_with(root, log, registered, Default::default())
 }
 
 /// Where run witnesses are kept. See `felix_storage::run_state::witness`.
@@ -520,13 +615,8 @@ pub(crate) fn this_boot() -> Option<felix_storage::run_state::BootId> {
     felix_storage::run_state::this_boot()
 }
 
-/// The boot the machine holding `root` is in. A simulated directory has its
-/// own, which changes when a simulated power cut is rebooted.
+/// The boot the machine holding `root` is in.
 pub(crate) fn this_boot_of(root: &Path) -> Option<felix_storage::run_state::BootId> {
-    #[cfg(feature = "sim")]
-    if let Ok(boot) = felix_storage::sim_fs::boot_id(root) {
-        return Some(boot);
-    }
     let _ = root;
     this_boot()
 }
@@ -546,20 +636,23 @@ pub(crate) fn mark_clean_stop(root: &Path, id: StorageId) -> Result<()> {
 }
 
 /// Give the data directory under `root` a new storage id, for when its
-/// contents have become an older copy of themselves.
+/// contents have become an older copy of themselves: the restore tools. It
+/// records the restore, so a standalone broker re-forms each group above
+/// every offset it could have given out after the copy was taken.
 pub(crate) fn rotate_storage_id(root: &Path) -> Result<StorageId> {
-    rotate_storage_id_after(root, |_| Ok(()))
+    felix_storage::run_state::rotate_for_restore(root, fresh_storage_id())
+        .with_context(|| format!("write a new storage id under {}", root.display()))
 }
 
-/// [`rotate_storage_id`], running `before` with the new id first.
+/// Give the data directory under `root` a new storage id, running `before`
+/// with the new id first. Unlike [`rotate_storage_id`] it records no restore.
 pub(crate) fn rotate_storage_id_after(
     root: &Path,
     before: impl FnOnce(StorageId) -> Result<()>,
 ) -> Result<StorageId> {
     let fresh = fresh_storage_id();
     before(StorageId::from_bytes(fresh))?;
-    // Through copy-trust, so every copy on the directory is distrusted first.
-    felix_storage::run_state::copy_trust::rotate_storage_id(root, fresh)
+    felix_storage::run_state::rotate_storage_id(root, fresh)
         .with_context(|| format!("write a new storage id under {}", root.display()))
 }
 

@@ -27,15 +27,14 @@ pub const SEED_VAR: &str = "FELIX_HISTORY_SEED";
 /// How long the nemesis runs, in seconds.
 pub const DURATION_VAR: &str = "FELIX_HISTORY_DURATION_SECS";
 
-/// Which replication path the brokers take: `lease` or `lease-free`.
-pub const MODE_VAR: &str = "FELIX_HISTORY_MODE";
-
 /// Which faults a long run injects: `all` for every single fault kind (the
 /// default), or `adversarial` for the compound ones on four brokers.
 pub const NEMESIS_VAR: &str = "FELIX_HISTORY_NEMESIS";
 
-/// The fleet features the lease-free mode finalizes.
-pub const LEASE_FREE_FEATURES: &[&str] = &[
+/// The fleet features a campaign finalizes once the cluster is up. There is
+/// one mode: the hybrid's lease and lease-free paths went with it, and a Raft
+/// group has one way to acknowledge and read.
+pub const FEATURES: &[&str] = &[
     "generation_start",
     "majority_ack",
     "lease_free_reads",
@@ -43,18 +42,12 @@ pub const LEASE_FREE_FEATURES: &[&str] = &[
     ATOMIC_COMMIT,
 ];
 
-/// Finalized in every mode, so the workload can commit. It changes no
-/// acknowledgement or read path, only whether a commit is accepted.
+/// Finalized so the workload can commit. It changes no acknowledgement or
+/// read path, only whether a commit is accepted.
 pub const ATOMIC_COMMIT: &str = "atomic_commit";
 
-/// What a nemesis that needs elections finalizes on top of
-/// [`LEASE_FREE_FEATURES`].
+/// What a nemesis that needs elections finalizes on top of [`FEATURES`].
 const ELECTION_FEATURES: &[fleet::FleetFeature] = &[fleet::JOINT_FENCE, fleet::REPLICA_ELECTION];
-
-/// How long a follower takes to suspect a silent leader when brokers elect.
-/// Short, so a campaign spends its time on elections rather than on the
-/// detector.
-const SUSPECT_AFTER_MS: &str = "1000";
 
 /// How long every broker has to turn the finalized features on.
 const FEATURES_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,61 +59,26 @@ const PLACEMENT_INTERVAL: Duration = Duration::from_millis(500);
 /// How long taking a list's base or final read may take, faults healed.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Which path `Quorum` writes and reads take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Only [`ATOMIC_COMMIT`] finalized: acknowledgements and reads rest on
-    /// the leader's lease.
-    Lease,
-    /// [`LEASE_FREE_FEATURES`] finalized once the cluster is up: writes are
-    /// acknowledged by a majority at the leader's generation and cache reads
-    /// confirm leadership by a majority round.
-    LeaseFree,
-}
-
-impl Mode {
-    /// `FELIX_HISTORY_MODE`, or `default` when it is unset.
-    pub fn from_env(default: Mode) -> Result<Self> {
-        match std::env::var(MODE_VAR) {
-            Err(_) => Ok(default),
-            Ok(value) => match value.as_str() {
-                "lease" => Ok(Mode::Lease),
-                "lease-free" => Ok(Mode::LeaseFree),
-                _ => bail!("{MODE_VAR}={value:?} is not `lease` or `lease-free`"),
-            },
-        }
-    }
-
-    pub fn features(self) -> &'static [&'static str] {
-        match self {
-            Mode::Lease => &[ATOMIC_COMMIT],
-            Mode::LeaseFree => LEASE_FREE_FEATURES,
-        }
-    }
-}
-
-impl std::fmt::Display for Mode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Mode::Lease => "lease",
-            Mode::LeaseFree => "lease-free",
-        })
-    }
-}
-
 /// What to run.
 #[derive(Debug, Clone)]
 pub struct Campaign {
     pub seed: u64,
-    pub mode: Mode,
     /// How long the nemesis runs. The clients start before it and stop after.
     pub duration: Duration,
     /// How many brokers. Every list and the cache have three replicas, so a
     /// fourth broker is one a replica set can change to.
     pub nodes: usize,
     pub clients: usize,
-    /// One single-shard `Quorum` stream per list.
+    /// One single-shard stream per list, `Quorum` unless it is in
+    /// [`Self::leader_lists`].
     pub lists: Vec<String>,
+    /// The lists that are `Leader` streams.
+    pub leader_lists: BTreeSet<String>,
+    /// How many live subscribers follow each list, each on its own.
+    pub subscribers_per_list: usize,
+    /// Read every list from every broker after each fault's recovery and
+    /// once more before the final reads, recorded as reads.
+    pub read_every_broker: bool,
     /// A single-shard `Quorum` cache, and the keys the clients use as
     /// registers.
     pub cache: String,
@@ -136,13 +94,8 @@ pub struct Campaign {
 
 impl Campaign {
     /// A campaign with the given defaults, overridden by
-    /// `FELIX_HISTORY_SEED`, `FELIX_HISTORY_DURATION_SECS` and
-    /// `FELIX_HISTORY_MODE`.
-    pub fn from_env(
-        default_seed: u64,
-        default_duration: Duration,
-        default_mode: Mode,
-    ) -> Result<Self> {
+    /// `FELIX_HISTORY_SEED` and `FELIX_HISTORY_DURATION_SECS`.
+    pub fn from_env(default_seed: u64, default_duration: Duration) -> Result<Self> {
         let seed = match std::env::var(SEED_VAR) {
             Err(_) => default_seed,
             Ok(value) if value == "random" => random_seed(),
@@ -160,11 +113,13 @@ impl Campaign {
         };
         Ok(Self {
             seed,
-            mode: Mode::from_env(default_mode)?,
             duration,
             nodes: 3,
             clients: 6,
             lists: (0..3).map(|i| format!("history-{i}")).collect(),
+            leader_lists: BTreeSet::new(),
+            subscribers_per_list: 1,
+            read_every_broker: false,
             cache: "history-cache".to_string(),
             keys: (0..3).map(|i| format!("k{i}")).collect(),
             op_timeout: Duration::from_secs(10),
@@ -179,6 +134,18 @@ impl Campaign {
     /// meant to run against.
     pub fn with_spare_broker(mut self) -> Self {
         self.nodes = 4;
+        self
+    }
+
+    /// Add a `Leader` list `name`, followed by two subscribers per list, and
+    /// read every list from every broker after each recovery: what the
+    /// offset-reuse campaign needs, since rule 22 is the one rule that judges
+    /// a `Leader` list's readers.
+    pub fn with_leader_list(mut self, name: &str) -> Self {
+        self.lists.push(name.to_string());
+        self.leader_lists.insert(name.to_string());
+        self.subscribers_per_list = 2;
+        self.read_every_broker = true;
         self
     }
 
@@ -198,8 +165,7 @@ impl Campaign {
             }
         }
         if nemesis.needs_election() {
-            // The brokers report the election features only when told to,
-            // and offer ELECTION only with the internal switch on.
+            // The brokers report the election features only when told to.
             let reported = fleet::IMPLEMENTED
                 .iter()
                 .chain(&[
@@ -212,12 +178,7 @@ impl Campaign {
                 .collect::<Vec<_>>()
                 .join(",");
             for (name, value) in [
-                ("FELIX_INTERNAL_ELECTION", "true".to_string()),
                 ("FELIX_TEST_FLEET_FEATURES", reported),
-                (
-                    "FELIX_LEADER_SUSPECT_AFTER_MS",
-                    SUSPECT_AFTER_MS.to_string(),
-                ),
                 // A publish waiting on the dead leader's quorum gives up soon
                 // enough for the client to try the elected one.
                 ("FELIX_PUBLISH_QUORUM_TIMEOUT_MS", "2000".to_string()),
@@ -230,7 +191,13 @@ impl Campaign {
             streams: self
                 .lists
                 .iter()
-                .map(|list| StreamSpec::quorum(list, 1, 3))
+                .map(|list| {
+                    let mut spec = StreamSpec::quorum(list, 1, 3);
+                    if self.leader_lists.contains(list) {
+                        spec.consistency = "Leader".to_string();
+                    }
+                    spec
+                })
                 .collect(),
             caches: vec![CacheSpec::quorum(&self.cache, 1, 3)],
             proxy_links: nemesis.needs_proxy_links(),
@@ -241,23 +208,20 @@ impl Campaign {
         }
     }
 
-    /// Start the cluster for `nemesis` and finalize the mode's fleet
-    /// features, returning once every broker has turned them on. A nemesis
-    /// that needs elections also gets `replica_election`, lease-free only.
+    /// Start the cluster for `nemesis` and finalize [`FEATURES`], returning
+    /// once every broker has turned them on. A nemesis that needs elections
+    /// also gets `replica_election`.
     pub async fn start(&self, nemesis: &impl Nemesis) -> Result<Cluster> {
         let election = nemesis.needs_election();
-        if election && self.mode == Mode::Lease {
-            bail!("electing among replicas needs the lease-free mode");
-        }
         let cluster = Cluster::start(self.cluster_config(nemesis)).await?;
-        let mut features = self.mode.features().to_vec();
+        let mut features = FEATURES.to_vec();
         if election {
             features.extend(ELECTION_FEATURES.iter().map(|feature| feature.name()));
         }
         cluster
             .finalize_fleet_features(&features, FEATURES_TIMEOUT)
             .await
-            .with_context(|| format!("mode {}: the fleet features did not turn on", self.mode))?;
+            .context("the fleet features did not turn on")?;
         if election {
             self.keep_sets(&cluster).await?;
         }
@@ -349,7 +313,11 @@ impl Campaign {
             lists.insert(
                 list.clone(),
                 ListSpec {
-                    consistency: Consistency::Quorum,
+                    consistency: if self.leader_lists.contains(list) {
+                        Consistency::Leader
+                    } else {
+                        Consistency::Quorum
+                    },
                     base,
                 },
             );
@@ -358,7 +326,9 @@ impl Campaign {
         let subscribers = Subscribers::start(
             cluster,
             workload,
-            lists.iter().map(|(list, spec)| (list.clone(), spec.base)),
+            lists.iter().flat_map(|(list, spec)| {
+                std::iter::repeat_n((list.clone(), spec.base), self.subscribers_per_list)
+            }),
         );
 
         let clients: Vec<_> = (0..self.clients)
@@ -381,6 +351,9 @@ impl Campaign {
             client.await.context("a client task panicked")?;
         }
         result?;
+        if self.read_every_broker {
+            workload.read_on_every_broker(self.clients + 1).await;
+        }
 
         let mut final_reads = std::collections::BTreeMap::new();
         for list in &self.lists {
@@ -424,12 +397,16 @@ impl Campaign {
         rng: &mut Rng,
         opens: &mut BTreeSet<Opened>,
     ) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + self.duration;
+        let start = tokio::time::Instant::now();
         loop {
             let quiet = rng.between(self.quiet.0, self.quiet.1);
-            if tokio::time::Instant::now() + quiet >= deadline {
-                tokio::time::sleep_until(deadline).await;
-                return Ok(());
+            let next = tokio::time::Instant::now() + quiet;
+            match self.round_at(next - start, nemesis.satisfied()) {
+                Round::Fault => {}
+                Round::StopAt(at) => {
+                    tokio::time::sleep_until(start + at).await;
+                    return Ok(());
+                }
             }
             tokio::time::sleep(quiet).await;
 
@@ -443,6 +420,7 @@ impl Campaign {
                         Ok(led) => led,
                         Err(err) => {
                             workload.fault(format!("could not {fault}: {err:#}"));
+                            nemesis.outcome(&fault, false);
                             continue;
                         }
                     }
@@ -457,6 +435,7 @@ impl Campaign {
                 let healed = fault.heal(cluster).await;
                 workload.set_addrs(cluster.broker_addrs());
                 after_failed_inject(fault.kind(), err, healed, &fault)?;
+                nemesis.outcome(&fault, false);
             } else {
                 if let Fault::ElectWithoutControlPlane { node, .. } = &fault {
                     let elected =
@@ -479,6 +458,7 @@ impl Campaign {
                     .with_context(|| format!("heal {fault}"))?;
                 workload.set_addrs(cluster.broker_addrs());
                 workload.fault(format!("healed {fault}"));
+                nemesis.outcome(&fault, true);
             }
             // Nothing is drawn from `rng` here, so the check does not change
             // which faults a seed picks.
@@ -486,9 +466,27 @@ impl Campaign {
                 .await
                 .with_context(|| format!("after {fault}"))?;
             workload.fault(format!("every shard serving {} later", millis_of(took)));
+            if self.read_every_broker {
+                workload.read_on_every_broker(self.clients + 1).await;
+            }
             if nemesis.needs_election() {
                 super::leaders::read(cluster, opens);
             }
+        }
+    }
+
+    /// Whether a fault whose quiet spell ends `elapsed` into the run still
+    /// fits. Up to the duration it does when it ends before it; past that,
+    /// only while the nemesis is not yet satisfied, and never beyond twice
+    /// the duration, so a fault that can never be injected ends the run.
+    fn round_at(&self, elapsed: Duration, satisfied: bool) -> Round {
+        let cap = self.duration * 2;
+        if satisfied && elapsed >= self.duration {
+            Round::StopAt(self.duration)
+        } else if elapsed >= cap {
+            Round::StopAt(cap)
+        } else {
+            Round::Fault
         }
     }
 
@@ -509,6 +507,13 @@ impl Campaign {
                 })
                 .collect();
             found.sort_by_key(|view| view.shard);
+            // Placement names a Raft shard's leader but cannot make the group
+            // elect it, so faults aimed at a leader follow the elected one.
+            if let Ok((leader, _)) = cluster.raft_serving(kind, name).await {
+                for view in found.iter_mut().filter(|view| view.shard == 0) {
+                    view.leader.clone_from(&leader);
+                }
+            }
             shards.extend(found);
         }
         let mut leaders = Vec::new();
@@ -549,7 +554,11 @@ async fn settled_read(
             let last = &last;
             async move {
                 let attempt = async {
-                    let owner = cluster.shard_owner_of("stream", list, 0).await?;
+                    let owner = cluster
+                        .raft_serving("stream", list)
+                        .await
+                        .map_err(|why| anyhow!(why))?
+                        .0;
                     let node = cluster
                         .node(&owner)
                         .ok_or_else(|| anyhow!("unknown leader {owner}"))?;
@@ -578,6 +587,15 @@ async fn settled_read(
 
 fn millis_of(elapsed: Duration) -> String {
     millis(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// What [`Campaign::unleash`] does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Round {
+    /// Wait out the quiet spell, then pick and inject a fault.
+    Fault,
+    /// Stop once this long into the run.
+    StopAt(Duration),
 }
 
 fn random_seed() -> u64 {

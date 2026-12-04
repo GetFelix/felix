@@ -23,6 +23,12 @@ pub mod internal;
 pub mod routing;
 
 pub use client::ack_durability::{AckCopies, AckDurability, AckFsync, AckPoint};
+pub use client::baseline::{
+    BROKER_BASELINE_FEATURES, BROKER_BASELINE_FEATURES_HI, BROKER_BASELINE_FLAGS,
+    CLIENT_BASELINE_FEATURES, CLIENT_BASELINE_FEATURES_HI, CLIENT_BASELINE_FLAGS, baseline_auth,
+    baseline_auth_ok, broker_missing_baseline, client_missing_baseline,
+};
+pub use client::binary;
 pub use client::error_code::{
     ErrorCode, ErrorDetail, RetryClass, feature_reason, shard_unavailable_reason, trim_reason,
 };
@@ -42,7 +48,7 @@ pub use client::features::{
     peer_features_hi, supports_feature,
 };
 pub use client::flags::{
-    EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
+    EXT_PUBLISH_SHARD, EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
     FLAG_BINARY_PUBLISH_ACK, FLAG_BINARY_PUBLISH_ACK_CODE, FLAG_BINARY_PUBLISH_ACK_DETAIL,
     FLAG_BINARY_PUBLISH_ACK_OFFSET, FLAG_BINARY_PUBLISH_ACK_OWNER, FLAG_BINARY_PUBLISH_ACKED,
     FLAG_BINARY_PUBLISH_BATCH, FLAG_BINARY_PUBLISH_IDEMPOTENT, FLAG_BINARY_PUBLISH_KEYED,
@@ -53,10 +59,10 @@ pub use client::flags::{
 pub use client::frame::{CLIENT_ALPN, Frame, FrameHeader, MAGIC, VERSION};
 pub use client::message::{
     AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupRecord, InspectedAssignment,
-    InspectedFence, InspectedLease, InspectedReplica, InspectedSubscription, LeaseToken, Message,
-    PublishRefusalReason, ShardInspection, ShardKind, ShardOwner, StartPosition, StateChange,
-    StreamRecord, SubscriptionCursor, SubscriptionFilter, UnknownRequest,
+    InspectedFence, InspectedLease, InspectedRaft, InspectedReplica, InspectedStop,
+    InspectedSubscription, LeaseToken, Message, PublishRefusalReason, ShardInspection, ShardKind,
+    ShardOwner, StartPosition, StateChange, StreamRecord, SubscriptionCursor, SubscriptionFilter,
+    UnknownRequest,
 };
 pub use client::record_headers::{RESERVED_HEADER_PREFIX, RecordHeaders};
-pub use client::{binary, text};
 pub use error::{Error, Result};

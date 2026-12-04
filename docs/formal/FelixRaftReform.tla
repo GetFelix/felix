@@ -66,8 +66,44 @@
 (* (SelfStart): it is the only placed broker, so no other disk can hold a  *)
 (* newer record.                                                           *)
 (*                                                                         *)
+(* With Alone, a standalone broker's group of one re-forms itself after a  *)
+(* relaxed crash: a power cut rotates the copy as a restore (a new storage *)
+(* id) and its saved commit can lag what it synced, since it is written at *)
+(* most once a second. "whole" vouches for each copy's whole log, as no    *)
+(* other disk can hold a newer record; "commit" keeps the usual rule, cut  *)
+(* to the saved commit, and loses synced records (KeptLossBound).          *)
+(* The plan, the stop, the epoch write and the start are separate steps,   *)
+(* so a second power cut can fall between any two of them or after a       *)
+(* finished re-form. A cut after the write and before the start rotates    *)
+(* the copy the epoch named: here it starts as a learner and the group     *)
+(* re-forms once more. The broker instead replaces its unstarted plan      *)
+(* under the same epoch. Both read the same kept copies and start above    *)
+(* the same reservations, and nothing was served under the unstarted one.  *)
+(*                                                                         *)
 (* Membership inside an epoch changes through a joint configuration, and a *)
 (* member uses the newest membership in its log, committed or not.         *)
+(*                                                                         *)
+(* With Purges, a copy with kept copies can snapshot its committed prefix  *)
+(* (Snapshot) and purge its log up to the snapshot (Purge, issue 2689).    *)
+(* The snapshot's metadata holds the newest membership at or below the     *)
+(* snapshot's last index, which can be above the purge point. The re-form  *)
+(* reads the memberships above the purge point from the log and that one   *)
+(* from the snapshot (ReadCfgIdx, raft_copy/report.rs epoch_memberships).  *)
+(* A purge hides the older ones. With OrdersLost the control plane can     *)
+(* lose its list of ordered targets (LoseOrdered), and the re-form then    *)
+(* has only the seed and what the copies it read hold.                     *)
+(*                                                                         *)
+(* With Abandon, an operator gives the log up when every copy is gone      *)
+(* ("Abandoning a lost group"). In one store step, refused unless every    *)
+(* broker placed in the epoch or named by the assignment is declared dead, *)
+(* the control plane writes the next epoch with an empty base and no       *)
+(* source copy, on one live broker. Its first index is above the floor,    *)
+(* above every earlier epoch's first index and on the restore time line.   *)
+(* A broker declared dead can come back with its copy as it was            *)
+(* (Comeback). Two broker guards go with it: only a blank copy that is the *)
+(* new epoch's one voter starts it, at the first index and never from      *)
+(* index 0, and a copy behind an abandoned epoch does not open, so it      *)
+(* takes no step.                                                          *)
 (*                                                                         *)
 (* Checked:                                                                *)
 (*                                                                         *)
@@ -82,8 +118,9 @@
 (*                         With Kept a loss is any record no copy read     *)
 (*                         vouched for; KeptLossBound bounds that.         *)
 (*   KeptLossBound      -- with Kept, in an unmarked group where no vote   *)
-(*                         read is above every entry read, no record a     *)
-(*                         read copy holds below its epoch's cap is lost.  *)
+(*                         that a majority reached is above every entry    *)
+(*                         read, no record a read copy holds below its     *)
+(*                         epoch's cap is lost.                            *)
 (*   StateMachineSafety -- no index is committed with two different        *)
 (*                         entries, in one epoch or across epochs, except  *)
 (*                         over a documented loss.                         *)
@@ -104,6 +141,18 @@
 (*   PlacedIsRecorded   -- every broker a membership of the current epoch  *)
 (*                         names is in the control plane's record of the   *)
 (*                         brokers placed in the epoch.                    *)
+(*   AbandonedNotLed    -- no live broker leads an epoch behind an         *)
+(*                         abandoned one: with OneLeaderPerTerm, the shard *)
+(*                         has one leader.                                 *)
+(*   LossReported       -- the jump in offsets at an epoch's start is      *)
+(*                         reported whole: offsets from the base's next    *)
+(*                         offset to the floor as lost in re-form, the     *)
+(*                         rest as skipped by re-form. Every acknowledged  *)
+(*                         record the base lost below the floor is in the  *)
+(*                         lost part, and nothing above the floor is.      *)
+(*   ReservedCovers     -- every offset a copy counted toward a commit is  *)
+(*                         below a reservation that copy synced, so no     *)
+(*                         re-form gives it out again. An action property. *)
 (*                                                                         *)
 (* Each knob removes one rule:                                             *)
 (*                                                                         *)
@@ -131,6 +180,65 @@
 (*   CutToCommit        -- a cut base ends at the saved commit index even  *)
 (*                         on a copy whose last log id has the floor's     *)
 (*                         epoch and term.                                 *)
+(*                                                                         *)
+(*   Abandon            -- "off", or "on" for the design. Each other value *)
+(*                         removes one rule: "outside" checks the dead set *)
+(*                         in a step before the write, "floor" puts the    *)
+(*                         first index just above the floor, "zero" has    *)
+(*                         the blank copy form from index 0, and "open"    *)
+(*                         lets a copy behind the abandoned epoch open.    *)
+(*                                                                         *)
+(* Five more are set by override in a cfg, so the other cfgs stay as they  *)
+(* are:                                                                    *)
+(*                                                                         *)
+(*   Campaigns      -- FALSE, or CampaignsOn: a voter can stand for        *)
+(*                     election and lose, keeping the vote it gave itself  *)
+(*                     (Campaign).                                         *)
+(*   LoneVoteCounts -- FALSE, or LoneVoteCountsOn: removes a rule. Every   *)
+(*                     vote read counts toward T, not only one a majority  *)
+(*                     of some voter set reached (#3351).                  *)
+(*   Purges         -- FALSE, or PurgesOn: a copy can snapshot and purge   *)
+(*                     its log below the snapshot (Snapshot, Purge).       *)
+(*   OrdersLost     -- FALSE, or OrdersLostOn: the control plane marks the *)
+(*                     epoch's ordered targets lost (LoseOrdered), as an   *)
+(*                     import or the list's cap does. vouch.rs then marks  *)
+(*                     the plan (voter_sets), and is_alone reads no        *)
+(*                     ordered target.                                     *)
+(*   EarlierBound   -- FALSE, or EarlierBoundOn: an epoch's first index is *)
+(*                     at or above every earlier epoch's, as the code      *)
+(*                     holds it (raft_copy/vouch.rs, plan_reform_as; the   *)
+(*                     control plane's start_reformed_epoch). Without it a *)
+(*                     copy rotated below an earlier base starts the group *)
+(*                     by itself under an index that epoch served (#3410). *)
+(*                     With Batch the bound is on unless EarlierNotBound.  *)
+(*                                                                         *)
+(* Batch entries (docs/raft-batch-entries-design.md) are set by override   *)
+(* too. Without them every entry takes one offset and the offset is the    *)
+(* index, as the code does today:                                          *)
+(*                                                                         *)
+(*   Batch           -- FALSE, or BatchOn: a record entry holds 1 to       *)
+(*                      MaxBatch records, a new leader appends a blank     *)
+(*                      entry, and blank, membership and gap entries take  *)
+(*                      no offset. An entry's offset is derived from the   *)
+(*                      log: where the entry before it ends. The floor and *)
+(*                      every reservation carry an offset beside the       *)
+(*                      index, and an epoch starts at a first index and a  *)
+(*                      first offset, each the highest of its own bounds.  *)
+(*                      A jump in offsets the index padding does not carry *)
+(*                      is one more gap entry that takes the jump, where   *)
+(*                      the frame stamps it on the epoch's first entry.    *)
+(*   MaxBatch        -- 1, or MaxBatchTwo.                                 *)
+(*   OffsetBounds    -- "offsets" is the design. Each other value removes  *)
+(*                      a rule: "index" keeps reservations in indexes and  *)
+(*                      starts the epoch's offsets at its first index, as  *)
+(*                      step 4 of the design does; "base" starts them at   *)
+(*                      the base's next offset, as a member that derives   *)
+(*                      the start from its base instead of the epoch       *)
+(*                      record would.                                      *)
+(*   LostNotReported -- removes a rule: the whole jump is reported as      *)
+(*                      skipped by re-form, none of it as lost.            *)
+(*   EarlierNotBound -- removes a rule: an epoch's first index and first   *)
+(*                      offset are not held above every earlier epoch's.   *)
 (*                                                                         *)
 (* Three constants are not knobs:                                          *)
 (*                                                                         *)
@@ -199,9 +307,11 @@ CONSTANTS
     FloorIndexOnly,
     CutToCommit,
     Kept,               \* rotations keep every copy whole, and the re-form reads them all
+    Alone,              \* "off", "whole" or "commit": a group of one re-forms itself
     Reserve,            \* "every", "leader" or "none": who reserves before its write counts
     MaxCuts,
-    MaxReturns
+    MaxReturns,
+    Abandon             \* "off", "on", or a knob: "outside", "floor", "zero", "open"
 
 VARIABLES
     ep,         \* group epoch of the broker's member
@@ -229,10 +339,11 @@ VARIABLES
     writes, steps, places, rotations, rejoins, restarts,
     keptLogs,   \* the copies a broker's rotations kept (Kept)
     synced,     \* how far the current copy's log is on disk (Kept)
-    reserve,    \* the index the current copy reserved, synced (Kept)
-    cuts, returns
+    reserve,    \* the index and next offset the current copy reserved, synced (Kept)
+    cuts, returns,
+    snap        \* the current copy's snapshot: its last index (at) and the purge point (pg) (Purges)
 
-diskVars == <<keptLogs, synced, reserve, cuts, returns>>
+diskVars == <<keptLogs, synced, reserve, cuts, returns, snap>>
 
 vars == <<ep, cid, term, role, log, commit, match, retired, boot, msgs,
           cpEpoch, cpMem, ordered, placed, everPlaced, dead, cpFloor, plans, forms, acked, lost,
@@ -244,6 +355,10 @@ Sets(c) == {c.o, c.n}
 Voters(c) == c.o \cup c.n
 Named(c) == {m[1] : m \in Voters(c)}
 InitConfig == Simple({<<b, 0>> : b \in InitBrokers})
+
+\* In `ordered`, the mark that epoch e's list of targets was lost (LoseOrdered).
+LostMark == Simple({})
+OrderedLost(e) == [e |-> e, v |-> LostMark] \in ordered
 
 \* First voters the membership change does not single out are interchangeable.
 Symm == Permutations(InitBrokers \ {ChangeOut, ChangeIn})
@@ -262,16 +377,56 @@ CommonPrefix(s, t) ==
 
 Has(l, x) == x.i <= Len(l) /\ l[x.i] = x.ent
 
+\* Batch entries, set by override in a cfg (see the header).
+Batch == FALSE
+BatchOn == TRUE
+MaxBatch == 1
+MaxBatchTwo == 2
+OffsetBounds == "offsets"
+OffsetBoundsIndex == "index"
+OffsetBoundsBase == "base"
+LostNotReported == FALSE
+EarlierNotBound == FALSE
+
+\* Snapshot purges and a lost list of ordered targets, set by override in a
+\* cfg (see the header).
+Purges == FALSE
+PurgesOn == TRUE
+OrdersLost == FALSE
+OrdersLostOn == TRUE
+NoSnap == [at |-> 0, pg |-> 0]
+Yes == TRUE
+
+\* What an entry that holds no record takes.
+ZeroN == IF Batch THEN 0 ELSE 1
+
+RECURSIVE SumN(_)
+SumN(l) == IF l = <<>> THEN 0 ELSE Head(l).n + SumN(Tail(l))
+
+\* The offset after a log, and the offset of entry i: where the entry
+\* before it ends. Without Batch every entry takes one, so it is the index.
+NextOffOf(l) == IF Batch THEN 1 + SumN(l) ELSE Len(l) + 1
+Off(l, i) == NextOffOf(SubSeq(l, 1, i - 1))
+
 \* A log id: an index, and the epoch and term of the entry there.
 LogId(l, i) == [i |-> i, e |-> l[i].e, t |-> l[i].t]
-NoFloor == [i |-> 0, e |-> 0, t |-> 0]
+\* The floor adds the next offset after the entry.
+FloorAt(l, i) == [i |-> i, e |-> l[i].e, t |-> l[i].t, o |-> NextOffOf(SubSeq(l, 1, i))]
+NoFloor == [i |-> 0, e |-> 0, t |-> 0, o |-> 1]
 \* A gap a later re-form padded up to the floor stands for the floor's entry:
 \* everything up to it is that epoch's base, which is committed.
 HoldsFloor(l) ==
     \/ cpFloor.i = 0
     \/ /\ cpFloor.i <= Len(l)
-       /\ \/ LogId(l, cpFloor.i) = cpFloor
+       /\ \/ LogId(l, cpFloor.i) = [i |-> cpFloor.i, e |-> cpFloor.e, t |-> cpFloor.t]
           \/ l[cpFloor.i].k = "gap" /\ l[cpFloor.i].e > cpFloor.e
+
+\* A reservation: an index and the next offset past it. "index" keeps only
+\* the index and reads it as an offset.
+NoRes == [i |-> 0, o |-> 1]
+ResAt(l, i) ==
+    [i |-> i, o |-> IF OffsetBounds = "index" THEN i + 1 ELSE NextOffOf(SubSeq(l, 1, i))]
+RaiseRes(r, x) == [i |-> Max(r.i, x.i), o |-> Max(r.o, x.o)]
 
 LastKey(l) == IF Len(l) = 0 THEN <<0, 0>> ELSE <<l[Len(l)].e, l[Len(l)].t>>
 KeyLess(k1, k2) == k1[1] < k2[1] \/ (k1[1] = k2[1] /\ k1[2] < k2[2])
@@ -318,8 +473,20 @@ AckQuorum(c, l, Q) ==
         2 * Cardinality({m \in S : m[1] \in Q /\ (m[1] = l => m = Mid(l))})
             > Cardinality(S)
 
+Abandoned(f) == "abandon" \in f.why
+
+\* A copy that holds nothing: no entry, no vote, no stop marker.
+Blank(b) == log[b] = <<>> /\ term[b] = 0 /\ ~retired[b]
+
+\* A copy whose epoch is behind an abandoned one is never opened. The blank
+\* copy the abandoned epoch names as its voter is the one that starts it.
+Fenced(b) ==
+    /\ Abandon # "open"
+    /\ \E f \in forms :
+        Abandoned(f) /\ f.e > ep[b] /\ ~(Mid(b) \in f.voters /\ Blank(b))
+
 \* A broker declared dead takes no step, unless the declaration is wrong.
-Alive(b) == DeadRuns \/ b \notin dead
+Alive(b) == (DeadRuns \/ b \notin dead) /\ ~Fenced(b)
 
 Init ==
     /\ ep = [b \in Brokers |-> 0]
@@ -348,8 +515,9 @@ Init ==
     /\ rotations = 0 /\ rejoins = 0 /\ restarts = 0
     /\ keptLogs = [b \in Brokers |-> {}]
     /\ synced = [b \in Brokers |-> 0]
-    /\ reserve = [b \in Brokers |-> 0]
+    /\ reserve = [b \in Brokers |-> NoRes]
     /\ cuts = 0 /\ returns = 0
+    /\ snap = [b \in Brokers |-> NoSnap]
 
 cpVars == <<cpEpoch, cpMem, ordered, placed, everPlaced, dead, cpFloor, plans, forms, lost>>
 counters == <<writes, steps, places, rotations, rejoins, restarts>>
@@ -373,18 +541,41 @@ Elect(b, Q) ==
                     IF q = b THEN "leader" ELSE IF q \in Q THEN "follower" ELSE role[q]]
     /\ match' = [match EXCEPT ![b] = [f \in Brokers |-> 0]]
     /\ elected' = elected \cup {[e |-> ep[b], t |-> term[b] + 1, b |-> b]}
-    /\ UNCHANGED <<ep, cid, log, commit, retired, boot, msgs, acked>>
+    \* With Batch the new leader's blank entry, which takes no offset.
+    /\ log' = IF Batch
+              THEN [log EXCEPT ![b] = Append(@, [e |-> ep[b], t |-> term[b] + 1, k |-> "blank", v |-> 0, n |-> 0])]
+              ELSE log
+    /\ UNCHANGED <<ep, cid, commit, retired, boot, msgs, acked>>
     /\ UNCHANGED <<cpVars, counters>>
     /\ UNCHANGED diskVars
 
 Leads(l) == role[l] = "leader" /\ ~retired[l] /\ Alive(l)
 
+Campaigns == FALSE
+CampaignsOn == TRUE
+
+\* A voter stands for election and loses. Its vote for itself in the next
+\* term is persisted though no quorum followed, so a vote can sit above
+\* every entry with no leader behind it (#3351).
+Campaign(b) ==
+    /\ Campaigns
+    /\ Alive(b)
+    /\ ~retired[b]
+    /\ role[b] = "follower"
+    /\ term[b] < MaxTerm
+    /\ Mid(b) \in Voters(Config(b))
+    /\ term' = [term EXCEPT ![b] = @ + 1]
+    /\ UNCHANGED <<ep, cid, role, log, commit, match, retired, boot, msgs, acked, elected>>
+    /\ UNCHANGED <<cpVars, counters>>
+    /\ UNCHANGED diskVars
+
 ClientWrite(l) ==
     /\ Leads(l)
     /\ writes < MaxWrites
     /\ writes' = writes + 1
-    /\ log' = [log EXCEPT ![l] =
-                Append(@, [e |-> ep[l], t |-> term[l], k |-> "rec", v |-> writes + 1])]
+    /\ \E n \in 1..MaxBatch :
+        log' = [log EXCEPT ![l] =
+                Append(@, [e |-> ep[l], t |-> term[l], k |-> "rec", v |-> writes + 1, n |-> n])]
     /\ UNCHANGED <<ep, cid, term, role, commit, match, retired, boot, msgs, acked, elected>>
     /\ UNCHANGED <<cpVars, steps, places, rotations, rejoins, restarts>>
     /\ UNCHANGED diskVars
@@ -411,9 +602,10 @@ ProposeChange(l) ==
        IN /\ l # out
           /\ c.o = c.n =>
                 (in \in placed /\ ep[in] = ep[l] /\ Mid(in) \notin c.o)
-          /\ ordered' = ordered \cup {[e |-> ep[l], v |-> next]}
+          /\ ordered' = IF OrderedLost(ep[l]) THEN ordered
+                         ELSE ordered \cup {[e |-> ep[l], v |-> next]}
           /\ log' = [log EXCEPT ![l] =
-                        Append(@, [e |-> ep[l], t |-> term[l], k |-> "cfg", v |-> next])]
+                        Append(@, [e |-> ep[l], t |-> term[l], k |-> "cfg", v |-> next, n |-> ZeroN])]
     /\ steps' = steps + 1
     /\ UNCHANGED <<ep, cid, term, role, commit, match, retired, boot, msgs, acked, elected>>
     /\ UNCHANGED <<cpEpoch, cpMem, placed, everPlaced, dead, cpFloor, plans, forms, lost, writes, places, rotations, rejoins, restarts>>
@@ -425,7 +617,8 @@ ProposeChange(l) ==
 Written(f, new) ==
     /\ synced' = IF Kept THEN [synced EXCEPT ![f] = Min(@, Len(CommonPrefix(log[f], new)))]
                  ELSE synced
-    /\ reserve' = IF Kept /\ Reserve = "every" THEN [reserve EXCEPT ![f] = Max(@, Len(new))]
+    /\ reserve' = IF Kept /\ Reserve = "every"
+                  THEN [reserve EXCEPT ![f] = RaiseRes(@, ResAt(new, Len(new)))]
                   ELSE reserve
 
 \* What a follower's log is after an append carrying the sender's log. It
@@ -458,7 +651,7 @@ Replicate(l, f) ==
     /\ term' = [term EXCEPT ![f] = term[l]]
     /\ role' = [role EXCEPT ![f] = "follower"]
     /\ UNCHANGED <<ep, cid, retired, boot, msgs, acked, elected>>
-    /\ UNCHANGED <<cpVars, counters, keptLogs, cuts, returns>>
+    /\ UNCHANGED <<cpVars, counters, keptLogs, cuts, returns, snap>>
 
 Send(l) ==
     /\ Leads(l)
@@ -485,7 +678,7 @@ Receive(f, m) ==
     /\ term' = [term EXCEPT ![f] = m.t]
     /\ role' = [role EXCEPT ![f] = "follower"]
     /\ UNCHANGED <<ep, cid, commit, match, retired, boot, msgs, acked, elected>>
-    /\ UNCHANGED <<cpVars, counters, keptLogs, cuts, returns>>
+    /\ UNCHANGED <<cpVars, counters, keptLogs, cuts, returns, snap>>
 
 Commit(l, i) ==
     /\ Leads(l)
@@ -496,13 +689,14 @@ Commit(l, i) ==
     /\ AckQuorum(Config(l), l, {l} \cup {f \in Brokers \ {l} : match[l][f] >= i})
     /\ commit' = [commit EXCEPT ![l] = i]
     /\ acked' = acked \cup
-            {[e |-> ep[l], t |-> term[l], i |-> j, ent |-> log[l][j]] :
+            {[e |-> ep[l], t |-> term[l], i |-> j, o |-> Off(log[l], j), ent |-> log[l][j]] :
                 j \in (commit[l] + 1)..i}
-    /\ cpFloor' = IF Floor = "exact" /\ i > cpFloor.i THEN LogId(log[l], i) ELSE cpFloor
-    /\ reserve' = IF Kept /\ Reserve # "none" THEN [reserve EXCEPT ![l] = Max(@, i)] ELSE reserve
+    /\ cpFloor' = IF Floor = "exact" /\ i > cpFloor.i THEN FloorAt(log[l], i) ELSE cpFloor
+    /\ reserve' = IF Kept /\ Reserve # "none"
+                  THEN [reserve EXCEPT ![l] = RaiseRes(@, ResAt(log[l], i))] ELSE reserve
     /\ UNCHANGED <<ep, cid, term, role, log, match, retired, boot, msgs, elected>>
     /\ UNCHANGED <<cpEpoch, cpMem, ordered, placed, everPlaced, dead, plans, forms, lost, counters>>
-    /\ UNCHANGED <<keptLogs, synced, cuts, returns>>
+    /\ UNCHANGED <<keptLogs, synced, cuts, returns, snap>>
 
 \* A leader that no longer hears a quorum steps down.
 StepDown(l) ==
@@ -544,7 +738,7 @@ NewCopy(b, kept) ==
 \* then a broker declared dead and a lost disk can be every copy that
 \* counted a record, the documented residual of a trailing floor.
 ReplacedReserve(b) == reserve
-LostReserve(b) == [reserve EXCEPT ![b] = 0]
+LostReserve(b) == [reserve EXCEPT ![b] = NoRes]
 
 \* With Kept a rotation renames the whole copy into a kept copy, with the
 \* vote it held, why it rotated and its reservation, and the broker starts
@@ -552,13 +746,18 @@ LostReserve(b) == [reserve EXCEPT ![b] = 0]
 \* older vote; only a power cut keeps the newest vote.
 KeptCopy(b, l, t, by) ==
     [e |-> ep[b], cid |-> cid[b], log |-> l, commit |-> Min(commit[b], Len(l)),
-     vote |-> <<ep[b], t>>, by |-> by, res |-> reserve[b]]
+     vote |-> <<ep[b], t>>, by |-> by, res |-> reserve[b],
+     sn |-> Min(snap[b].at, Len(l)), pg |-> Min(snap[b].pg, Len(l))]
 
-KeepCopy(b, l, t, by) ==
-    /\ keptLogs' = [keptLogs EXCEPT ![b] = @ \cup {KeptCopy(b, l, t, by)}]
+\* A kept copy whose saved commit is `s`.
+KeepCopyAt(b, l, t, by, s) ==
+    /\ keptLogs' = [keptLogs EXCEPT ![b] = @ \cup {[KeptCopy(b, l, t, by) EXCEPT !.commit = s]}]
     /\ NewCopy(b, <<>>)
     /\ synced' = [synced EXCEPT ![b] = 0]
-    /\ reserve' = [reserve EXCEPT ![b] = 0]
+    /\ reserve' = [reserve EXCEPT ![b] = NoRes]
+    /\ snap' = [snap EXCEPT ![b] = NoSnap]
+
+KeepCopy(b, l, t, by) == KeepCopyAt(b, l, t, by, Min(commit[b], Len(l)))
 
 \* A restore whose kept copy is later reclaimed: a new empty copy and no
 \* kept copy of the old id, so the old copy's vote is gone (#2671). The
@@ -570,6 +769,7 @@ ReplaceDisk(b) ==
     /\ NewCopy(b, <<>>)
     /\ synced' = [synced EXCEPT ![b] = 0]
     /\ reserve' = ReplacedReserve(b)
+    /\ snap' = [snap EXCEPT ![b] = NoSnap]
     /\ UNCHANGED keptLogs
 
 \* The shard directory is lost, or restored from an older copy: the copy id
@@ -582,7 +782,7 @@ Rotate(b, n) ==
     /\ IF Kept
        THEN \/ \E t \in 0..term[b] : KeepCopy(b, SubSeq(log[b], 1, n), t, "restore")
             \/ n = 0 /\ ReplaceDisk(b)
-       ELSE NewCopy(b, SubSeq(log[b], 1, n)) /\ UNCHANGED <<keptLogs, synced, reserve>>
+       ELSE NewCopy(b, SubSeq(log[b], 1, n)) /\ UNCHANGED <<keptLogs, synced, reserve, snap>>
     /\ UNCHANGED <<cpVars, writes, steps, places, rejoins, restarts, cuts, returns>>
 
 \* The current copy's log reaches the disk.
@@ -592,7 +792,43 @@ Sync(b) ==
     /\ synced[b] < Len(log[b])
     /\ synced' = [synced EXCEPT ![b] = Len(log[b])]
     /\ UNCHANGED <<ep, cid, term, role, log, commit, match, retired, boot, msgs, acked, elected>>
-    /\ UNCHANGED <<cpVars, counters, keptLogs, reserve, cuts, returns>>
+    /\ UNCHANGED <<cpVars, counters, keptLogs, reserve, cuts, returns, snap>>
+
+\* A snapshot of the committed prefix, through any index up to the saved
+\* commit. Its metadata holds the newest membership at or below it.
+Snapshot(b, s) ==
+    /\ Purges
+    /\ Kept
+    /\ Alive(b)
+    /\ s \in (snap[b].at + 1)..commit[b]
+    /\ snap' = [snap EXCEPT ![b].at = s]
+    /\ UNCHANGED <<ep, cid, term, role, log, commit, match, retired, boot, msgs, acked, elected>>
+    /\ UNCHANGED <<cpVars, counters, keptLogs, synced, reserve, cuts, returns>>
+
+\* The copy purges its log through any index its snapshot covers. Entries
+\* stay in `log`: only the re-form's read of memberships sees the purge
+\* (ReadCfgIdx). The code refuses a report of a copy purged past its
+\* snapshot, so the model never makes one.
+Purge(b, i) ==
+    /\ Purges
+    /\ Kept
+    /\ Alive(b)
+    /\ i \in (snap[b].pg + 1)..snap[b].at
+    /\ snap' = [snap EXCEPT ![b].pg = i]
+    /\ UNCHANGED <<ep, cid, term, role, log, commit, match, retired, boot, msgs, acked, elected>>
+    /\ UNCHANGED <<cpVars, counters, keptLogs, synced, reserve, cuts, returns>>
+
+\* The control plane marks the epoch's list of ordered targets lost: an
+\* import of an older backup (ExportedState::lose_ordered) or the list's
+\* cap (RAFT_ORDERED_CAP). A lost list is never read, and no later target
+\* is added to it.
+LoseOrdered ==
+    /\ OrdersLost
+    /\ ~OrderedLost(cpEpoch)
+    /\ ordered' = ordered \cup {[e |-> cpEpoch, v |-> LostMark]}
+    /\ UNCHANGED <<cpEpoch, cpMem, placed, everPlaced, dead, cpFloor, plans, forms, lost>>
+    /\ UNCHANGED <<ep, cid, term, role, log, commit, match, retired, boot, msgs, acked, elected>>
+    /\ UNCHANGED <<counters, diskVars>>
 
 \* A power cut on a relaxed broker: the copy loses some of its unsynced
 \* tail and rotates (the log is below its mark). It keeps its term and vote.
@@ -602,7 +838,12 @@ PowerCutRotate(b, n) ==
     /\ cuts < MaxCuts
     /\ cuts' = cuts + 1
     /\ n \in synced[b]..Len(log[b])
-    /\ KeepCopy(b, SubSeq(log[b], 1, n), term[b], "power-cut")
+    /\ IF Alone = "off"
+       THEN KeepCopy(b, SubSeq(log[b], 1, n), term[b], "power-cut")
+       \* A standalone broker's relaxed crash mints a new storage id, so the
+       \* copy rotates as a restore, with a saved commit that can lag.
+       ELSE \E s \in 0..Min(commit[b], n) :
+                KeepCopyAt(b, SubSeq(log[b], 1, n), term[b], "restore", s)
     /\ UNCHANGED <<cpVars, writes, steps, places, rotations, rejoins, restarts, returns>>
 
 \* A broker declared dead comes back under a new storage id: its current copy
@@ -681,7 +922,7 @@ ReportFloor(l) ==
     /\ Leads(l)
     /\ ep[l] = cpEpoch
     /\ commit[l] > cpFloor.i
-    /\ cpFloor' = LogId(log[l], commit[l])
+    /\ cpFloor' = FloorAt(log[l], commit[l])
     /\ UNCHANGED brokerVars
     /\ UNCHANGED <<cpEpoch, cpMem, ordered, placed, everPlaced, dead, plans, forms, lost, counters>>
     /\ UNCHANGED diskVars
@@ -765,26 +1006,67 @@ Stop(b) ==
     /\ UNCHANGED <<cpVars, counters>>
     /\ UNCHANGED diskVars
 
-Gap(e) == [e |-> e, t |-> 0, k |-> "gap", v |-> 0]
+Gap(e) == [e |-> e, t |-> 0, k |-> "gap", v |-> 0, n |-> ZeroN]
 
 PadTo(base, n, e) ==
     IF n <= Len(base) THEN base ELSE base \o [j \in 1..(n - Len(base)) |-> Gap(e)]
 
+FloorOff == IF Floor = "none" THEN 1 ELSE cpFloor.o
+
+MaxIn(X) == CHOOSE x \in X : \A y \in X : y <= x
+
+\* The base padded to the first index less one, and with Batch to the first
+\* offset: the highest of `offs` and the padded base's next offset.
+StartPad(base, n, offs, e) ==
+    LET p == PadTo(base, n, e)
+        first == CASE OffsetBounds = "index" -> Max(Len(p) + 1, NextOffOf(p))
+                   [] OffsetBounds = "base" -> NextOffOf(p)
+                   [] OTHER -> MaxIn({NextOffOf(p)} \cup offs)
+    IN IF Batch /\ first > NextOffOf(p)
+       THEN Append(p, [Gap(e) EXCEPT !.n = first - NextOffOf(p)])
+       ELSE p
+
+EarlierBound == FALSE
+EarlierBoundOn == TRUE
+
+\* An epoch starts at or above every earlier epoch's first index, and with
+\* Batch its first offset, as raft_copy/vouch.rs does. Without Batch the
+\* bound is on only with EarlierBound, so those state spaces stay as they were.
+EarlierOn == IF Batch THEN ~EarlierNotBound ELSE EarlierBound
+EarlierIndex ==
+    IF EarlierOn THEN MaxIn({Len(f.base) : f \in forms} \cup {0}) ELSE 0
+EarlierOffs == IF Batch /\ EarlierOn THEN {f.first : f \in forms} ELSE {}
+
 \* Offsets up to the floor are not given out again.
-Pad(base, e) == IF Floor = "none" THEN base ELSE PadTo(base, cpFloor.i, e)
+Pad(base, e) ==
+    IF Floor = "none" THEN StartPad(base, EarlierIndex, EarlierOffs, e)
+    ELSE StartPad(base, Max(cpFloor.i, EarlierIndex), {cpFloor.o} \cup EarlierOffs, e)
+
+\* The split of the jump in offsets at the epoch's start: below lostEnd it
+\* is lost in re-form, above it skipped by re-form.
+LostEnd(baseNext, first) ==
+    IF LostNotReported THEN baseNext ELSE Max(baseNext, Min(FloorOff, first))
+
+\* Without Batch the floor's offset is not kept on the record, so the
+\* configurations without it keep their state spaces.
+FormFloorOff == IF Batch THEN FloorOff ELSE 0
+FormLostEnd(baseNext, first) == IF Batch THEN LostEnd(baseNext, first) ELSE 0
 
 \* why and held are for the checks only: which rules of the vouch decided
 \* something, and the acknowledged records KeptLossBound says must survive.
 WriteForm(e, base, padded, voters, cut, marked, why, held) ==
     LET f == [e |-> e + 1, base |-> padded, end |-> Len(base), voters |-> voters,
-              cut |-> cut, marked |-> marked, why |-> why, held |-> held]
+              cut |-> cut, marked |-> marked, why |-> why, held |-> held,
+              baseNext |-> NextOffOf(base), first |-> NextOffOf(padded),
+              floorOff |-> FormFloorOff,
+              lostEnd |-> FormLostEnd(NextOffOf(base), NextOffOf(padded))]
     IN /\ f \notin forms
        /\ forms' = forms \cup {f}
        /\ cpEpoch' = e + 1
        /\ cpMem' = Simple(voters)
        \* Everything at or below the base is served as committed from here.
        /\ acked' = acked \cup
-            {[e |-> e + 1, t |-> 0, i |-> j, ent |-> base[j]] : j \in 1..Len(base)}
+            {[e |-> e + 1, t |-> 0, i |-> j, o |-> Off(base, j), ent |-> base[j]] : j \in 1..Len(base)}
 
 \* The compare-and-swap is the caller's guard on e. A record is a documented
 \* loss if no disk holds it, or the base was cut and no disk that holds it
@@ -838,16 +1120,33 @@ Reform(p, pick) ==
 \* and kept, and takes the longest prefix one of them vouches for.
 Copies(b) ==
     {[e |-> ep[b], cid |-> cid[b], log |-> log[b], commit |-> commit[b],
-      vote |-> <<ep[b], term[b]>>, by |-> "current", res |-> reserve[b]]} \cup keptLogs[b]
+      vote |-> <<ep[b], term[b]>>, by |-> "current", res |-> reserve[b],
+      sn |-> snap[b].at, pg |-> snap[b].pg]}
+        \cup keptLogs[b]
 
 MaxKey(K) == CHOOSE k \in K : \A j \in K : ~KeyLess(k, j)
 MinOf(X) == CHOOSE x \in X : \A y \in X : x <= y
 MaxOf(X) == CHOOSE x \in X : \A y \in X : y <= x
 
-\* T: the highest key of any vote read, of any entry read, and of the floor.
-\* Only a voter of epoch E raises a term of E, so T is sound when every
-\* broker placed in E has its epoch-E vote read.
-Top(R) == MaxKey({c.vote : c \in R} \cup {LastKey(c.log) : c \in R} \cup {<<cpFloor.e, cpFloor.t>>})
+LoneVoteCounts == FALSE
+LoneVoteCountsOn == TRUE
+
+\* The membership entries of epoch E the re-form reads from copy c: those
+\* above its purge point from the log, and the snapshot's own, the newest
+\* at or below the snapshot's last index (raft_copy/report.rs,
+\* epoch_memberships).
+ReadCfgIdx(c, E) ==
+    LET below == {j \in 1..Min(c.sn, Len(c.log)) : c.log[j].k = "cfg"}
+        meta == IF below = {} THEN {} ELSE {MaxOf(below)}
+    IN {j \in CfgIdx(c.log, E) : j > c.pg} \cup {j \in meta : c.log[j].e = E}
+
+\* A mutant read for a cfg to override ReadCfgIdx with: the log alone,
+\* without the snapshot's membership.
+ReadCfgIdxLogOnly(c, E) == {j \in CfgIdx(c.log, E) : j > c.pg}
+
+\* Every voter set of E the membership entries of the copies in R hold,
+\* purged or not.
+HeldSets(E, R) == UNION {UNION {Sets(c.log[j].v) : j \in CfgIdx(c.log, E)} : c \in R}
 
 \* An epoch-e copy agrees with today's log only up to the lowest base end of
 \* the epochs after e: above it each later epoch put its gap and entries.
@@ -861,8 +1160,15 @@ Cap(e, E) ==
 \* placed brokers: a placed broker need not be a voter.
 VoterSets(E, R) ==
     (IF E = 0 THEN {InitConfig.o} ELSE {f.voters : f \in {g \in forms : g.e = E}})
-        \cup UNION {Sets(o.v) : o \in {x \in ordered : x.e = E}}
-        \cup UNION {UNION {Sets(c.log[j].v) : j \in CfgIdx(c.log, E)} : c \in R}
+        \cup (IF OrderedLost(E) THEN {} ELSE UNION {Sets(o.v) : o \in {x \in ordered : x.e = E}})
+        \cup UNION {UNION {Sets(c.log[j].v) : j \in ReadCfgIdx(c, E)} : c \in R}
+
+\* What a re-form's read records for NeverHidesMembership and
+\* NeverPurgeHidesEntry: a voter set a read copy holds that the re-form
+\* does not know, and a membership entry a purge hid from the read.
+ReadMisses(E, R) ==
+    (IF HeldSets(E, R) \subseteq VoterSets(E, R) THEN {} ELSE {"missed"})
+        \cup (IF \A c \in R : CfgIdx(c.log, E) \subseteq ReadCfgIdx(c, E) THEN {} ELSE {"hidden"})
 
 \* A member's epoch-E vote is read when the re-form read the copy it gave it
 \* from, current or kept by a power cut, and its broker is not dead and has
@@ -874,10 +1180,33 @@ VoteRead(m, E, R) ==
     /\ ~\E k \in keptLogs[m[1]] : k.e = E /\ k.by = "restore"
     /\ \E c \in R \cap Copies(m[1]) : c.e = E /\ (VoteByBroker \/ c.cid = m[2]) /\ c.by \in {"current", "power-cut"}
 
+\* Member m of E voted at or above key k, or its vote is not read. Any copy
+\* of its broker counts, which can only count more.
+VotedFrom(m, k, E, R) ==
+    \/ ~VoteRead(m, E, R)
+    \/ \E c \in R \cap Copies(m[1]) : ~KeyLess(c.vote, k)
+
+\* A majority of some voter set of E voted at or above k. A term that no
+\* majority reached elected nobody, so no entry carries it.
+Reached(k, E, R) ==
+    \E V \in VoterSets(E, R) : 2 * Cardinality({m \in V : VotedFrom(m, k, E, R)}) > Cardinality(V)
+
+\* T: the highest key of any entry read, of the floor, and of any vote read
+\* that a majority reached (all of them with `any`). Only a voter of epoch E
+\* raises a term of E, so T is sound when every broker placed in E has its
+\* epoch-E vote read. Reached is asked only of a vote above every entry and
+\* the floor, as no other vote can raise T; it is the costly part to check.
+Top(E, R, any) ==
+    LET low == MaxKey({LastKey(c.log) : c \in R} \cup {<<cpFloor.e, cpFloor.t>>})
+    IN MaxKey({low} \cup {c.vote : c \in {x \in R : KeyLess(low, x.vote)
+                                                 /\ (any \/ Reached(x.vote, E, R))}})
+
 \* The epoch-E mark: the votes not read are a majority of some voter set of
-\* E, so an election of E may have taken none the re-form read.
+\* E, so an election of E may have taken none the re-form read. A lost list
+\* of ordered targets marks it too (vouch.rs, voter_sets).
 Marked(E, R) ==
-    \E V \in VoterSets(E, R) : 2 * Cardinality({m \in V : ~VoteRead(m, E, R)}) > Cardinality(V)
+    \/ OrderedLost(E)
+    \/ \E V \in VoterSets(E, R) : 2 * Cardinality({m \in V : ~VoteRead(m, E, R)}) > Cardinality(V)
 
 \* A copy vouches for its saved commit, for the floor's index if it holds the
 \* floor's entry, and for its whole log if the group is unmarked and its last
@@ -900,16 +1229,20 @@ ReformKept(p, src) ==
     LET e == p.e
         S == DOMAIN p.facts
         R == UNION {Copies(b) : b \in S}
-        T == Top(R)
+        T == Top(e, R, LoneVoteCounts)
         mk == Marked(e, R)
-        V(c) == VouchK(c, e, T, mk)
+        \* One broker, placed alone, in every voter set of the epoch.
+        one == /\ Alone # "off"
+               /\ Cardinality(Placed) = 1 /\ S = Placed /\ dead = {}
+               /\ \A Vs \in VoterSets(e, R) : \A m \in Vs : m[1] \in S
+        V(c) == IF one /\ Alone = "whole" THEN Min(Cap(c.e, e), Len(c.log)) ELSE VouchK(c, e, T, mk)
         base == SubSeq(src.log, 1, V(src))
         voters == {<<b, cid[b]>> : b \in {x \in S : \E c \in Copies(x) : IsPrefix(base, c.log)}}
-        top == Max(Len(base), Max(IF Floor = "none" THEN 0 ELSE cpFloor.i,
-                                   MaxOf({c.res : c \in R})))
-        \* Unmarked, and no vote read is above every entry read.
-        tEntry == ~mk /\ T = MaxKey({LastKey(c.log) : c \in R})
-        held == IF tEntry
+        top == Max(Max(Len(base), EarlierIndex),
+                   Max(IF Floor = "none" THEN 0 ELSE cpFloor.i, MaxOf({c.res.i : c \in R})))
+        \* Unmarked, and no vote a majority reached is above every entry read.
+        tEntry == ~mk /\ Top(e, R, FALSE) = MaxKey({LastKey(c.log) : c \in R})
+        held == IF tEntry \/ one
                 THEN {x \in acked \ lost : x.e <= e /\ \E c \in R : Has(c.log, x) /\ x.i <= Cap(c.e, e)}
                 ELSE {}
     IN /\ Kept
@@ -921,7 +1254,8 @@ ReformKept(p, src) ==
        /\ ReportNotPromise \/ \A b \in S : ep[b] = e => retired[b]
        /\ \A c \in R : V(c) <= V(src)
        /\ voters # {}
-       /\ WriteForm(e, base, PadTo(base, top, e + 1), voters, TRUE, mk, Decided(R, e, T, mk), held)
+       /\ WriteForm(e, base, StartPad(base, top, {FloorOff} \cup {c.res.o : c \in R} \cup EarlierOffs, e + 1),
+                     voters, TRUE, mk, Decided(R, e, T, mk) \cup ReadMisses(e, R), held)
        /\ lost' = lost \cup
             {x \in acked : x.e <= e /\ \A c \in R : ~Has(c.log, x) \/ x.i > V(c)}
        \* The next epoch's record leaves out the dead.
@@ -949,15 +1283,115 @@ SelfStart(b) ==
     /\ UNCHANGED <<placed, ordered, dead, cpFloor, plans, elected, counters>>
     /\ UNCHANGED diskVars
 
+--------------------------------------------------------------------------------
+\* Abandoning a lost group (services/felix-controlplane-service,
+\* model/shard/raft_reform/abandon.rs).
+
+\* The restore time line, as an oracle: above every offset given out so far.
+\* The design argues it from the clock, which FelixRaftRestoreRepeated.tla
+\* checks. The floor alone is not enough: it trails the commits.
+Line ==
+    1 + MaxOf({x.i : x \in acked} \cup {Len(log[b]) : b \in Brokers}
+                \cup {Len(m.log) : m \in msgs} \cup {0})
+
+\* An epoch's first index is one past its padded base. The code starts on
+\* the line and refuses unless it is a full gap above the floor and every
+\* earlier first index. The model assumes the control-plane clocks agree,
+\* so the line is never behind, and does not check that refusal; the Max
+\* only keeps the index above both.
+AbandonFirst ==
+    IF Abandon = "floor" THEN cpFloor.i + 1
+    ELSE Max(Line, Max(cpFloor.i + 1, MaxOf({Len(f.base) + 2 : f \in forms} \cup {0})))
+
+\* The same in offsets, with Batch: above every offset given out so far, the
+\* floor and every earlier epoch's first offset.
+LineOff ==
+    MaxOf({x.o + x.ent.n : x \in acked} \cup {NextOffOf(log[b]) : b \in Brokers}
+            \cup {NextOffOf(m.log) : m \in msgs} \cup {1})
+
+AbandonFirstOff ==
+    IF Abandon = "floor" THEN FloorOff
+    ELSE Max(LineOff, Max(FloorOff, MaxOf({f.first + 1 : f \in forms} \cup {0})))
+
+AbandonBase == StartPad(<<>>, AbandonFirst - 1, {AbandonFirstOff}, cpEpoch + 1)
+
+\* The brokers whose copies an abandon gives up.
+Stranded == everPlaced \cup placed
+
+NoCopy == [b \in {} |-> 0]
+
+\* With "outside", the dead set is checked in a step of its own, kept as a
+\* plan that reads no copy.
+AbandonCheck(e) ==
+    /\ Abandon = "outside"
+    /\ ~Kept
+    /\ e = cpEpoch
+    /\ e < MaxEpoch
+    /\ Cardinality(plans) < MaxPlans
+    /\ Stranded \subseteq dead
+    /\ [e |-> e, facts |-> NoCopy] \notin plans
+    /\ plans' = plans \cup {[e |-> e, facts |-> NoCopy]}
+    /\ UNCHANGED brokerVars
+    /\ UNCHANGED <<cpEpoch, cpMem, ordered, placed, everPlaced, dead, cpFloor, forms, lost, counters>>
+    /\ UNCHANGED diskVars
+
+\* One compare and swap: the dead check, the empty base and its first index,
+\* and the placement on l alone. l's first copy id report seeds the epoch;
+\* here that is l's copy now. Every record the group held is a documented
+\* loss, unless a stranded broker is not dead at the write.
+AbandonEpoch(e, l) ==
+    LET f == [e |-> e + 1, base |-> AbandonBase, end |-> 0,
+              voters |-> {Mid(l)}, cut |-> FALSE, marked |-> FALSE,
+              why |-> {"abandon"}, held |-> {},
+              baseNext |-> 1, first |-> NextOffOf(AbandonBase), floorOff |-> FormFloorOff,
+              lostEnd |-> FormLostEnd(1, NextOffOf(AbandonBase))]
+    IN /\ Abandon # "off"
+       /\ ~Kept
+       /\ e = cpEpoch
+       /\ e < MaxEpoch
+       /\ IF Abandon = "outside" THEN [e |-> e, facts |-> NoCopy] \in plans
+          ELSE Stranded \subseteq dead
+       /\ l \notin dead
+       /\ f \notin forms
+       /\ forms' = forms \cup {f}
+       /\ cpEpoch' = e + 1
+       /\ cpMem' = Simple({Mid(l)})
+       /\ lost' = lost \cup
+            {x \in acked : x.e <= e /\ \A b \in Stranded \ dead : ~Has(log[b], x)}
+       /\ placed' = {l}
+       /\ everPlaced' = {l}
+       \* The floor is kept.
+       /\ UNCHANGED brokerVars
+       /\ UNCHANGED <<ordered, dead, cpFloor, plans, counters>>
+       /\ UNCHANGED diskVars
+
+\* A broker declared dead comes back with its copy as it was: a declaration
+\* answers for the disk the operator saw, not for what is restored later.
+Comeback(b) ==
+    /\ Abandon # "off"
+    /\ ~Kept
+    /\ b \in dead
+    /\ returns < MaxReturns
+    /\ returns' = returns + 1
+    /\ dead' = dead \ {b}
+    /\ UNCHANGED brokerVars
+    /\ UNCHANGED <<cpEpoch, cpMem, ordered, placed, everPlaced, cpFloor, plans, forms, lost, counters>>
+    /\ UNCHANGED <<keptLogs, synced, reserve, cuts, snap>>
+
 \* A voter held the base, so its log is the base and the gap. Anyone else
 \* keeps what agrees with the base and is a learner. A broker declared dead
-\* is refused.
+\* is refused. Only the blank voter starts an abandoned epoch: it is
+\* reserved through the first index less one, and its first entry lands at
+\* the first index ("zero" forms it from index 0 instead).
 StartEpoch(b, f) ==
     /\ f \in forms
     /\ f.e = cpEpoch
     /\ f.e > ep[b]
     /\ b \notin dead
-    /\ LET new == IF Mid(b) \in f.voters THEN f.base ELSE CommonPrefix(log[b], f.base)
+    /\ ~Fenced(b)
+    /\ Abandoned(f) => Mid(b) \in f.voters /\ Blank(b)
+    /\ LET new == IF Abandoned(f) /\ Abandon = "zero" THEN <<>>
+                  ELSE IF Mid(b) \in f.voters THEN f.base ELSE CommonPrefix(log[b], f.base)
        IN /\ log' = [log EXCEPT ![b] = new]
           /\ commit' = [commit EXCEPT ![b] = Len(new)]
     /\ ep' = [ep EXCEPT ![b] = f.e]
@@ -967,7 +1401,8 @@ StartEpoch(b, f) ==
     /\ boot' = [boot EXCEPT ![b] = Simple(f.voters)]
     \* The start syncs the copy and reserves up to the epoch's first index.
     /\ synced' = IF Kept THEN [synced EXCEPT ![b] = Len(log'[b])] ELSE synced
-    /\ reserve' = IF Kept THEN [reserve EXCEPT ![b] = Max(@, Len(f.base))] ELSE reserve
+    /\ reserve' = IF Kept THEN [reserve EXCEPT ![b] = RaiseRes(@, ResAt(f.base, Len(f.base)))] ELSE reserve
+    /\ snap' = [snap EXCEPT ![b] = NoSnap]
     /\ UNCHANGED <<cid, match, msgs, acked, elected>>
     /\ UNCHANGED <<cpVars, counters, keptLogs, cuts, returns>>
 
@@ -977,15 +1412,19 @@ Next ==
     \/ \E l, f \in Brokers : Replicate(l, f)
     \/ \E f \in Brokers : \E m \in msgs : Receive(f, m)
     \/ \E l \in Brokers : \E i \in 1..Len(log[l]) : Commit(l, i)
-    \/ \E b \in Brokers : StepDown(b) \/ Restart(b) \/ RetiredRejoins(b)
+    \/ \E b \in Brokers : StepDown(b) \/ Restart(b) \/ RetiredRejoins(b) \/ Campaign(b)
     \/ \E b \in Brokers : \E n \in 0..Len(log[b]) : Rotate(b, n) \/ PowerCutRotate(b, n)
     \/ \E b \in Brokers : Sync(b) \/ Return(b)
+    \/ \E b \in Brokers : \E i \in 1..Len(log[b]) : Snapshot(b, i) \/ Purge(b, i)
+    \/ LoseOrdered
     \/ \E b \in Brokers : Place(b) \/ Unplace(b) \/ CpObserve(b) \/ ReportFloor(b)
     \/ \E b \in Brokers : DeclareDead(b) \/ Stop(b) \/ SelfStart(b)
     \/ \E e \in 0..cpEpoch : \E S \in SUBSET Brokers : Plan(e, S)
     \/ \E p \in plans : \E pick \in Brokers : Reform(p, pick)
     \/ \E p \in plans : \E b \in DOMAIN p.facts : \E c \in Copies(b) : ReformKept(p, c)
     \/ \E b \in Brokers : \E f \in forms : StartEpoch(b, f)
+    \/ AbandonCheck(cpEpoch)
+    \/ \E l \in Brokers : AbandonEpoch(cpEpoch, l) \/ Comeback(l)
 
 Spec == Init /\ [][Next]_vars
 
@@ -996,6 +1435,7 @@ TypeOK ==
     /\ ep \in [Brokers -> 0..MaxEpoch]
     /\ cid \in [Brokers -> 0..(MaxRotations + MaxRejoins + MaxCuts + MaxReturns)]
     /\ \A b \in Brokers : synced[b] <= Len(log[b])
+    /\ \A b \in Brokers : snap[b].pg <= snap[b].at /\ snap[b].at <= commit[b]
     /\ term \in [Brokers -> 0..MaxTerm]
     /\ role \in [Brokers -> {"follower", "leader"}]
     /\ retired \in [Brokers -> BOOLEAN]
@@ -1003,7 +1443,7 @@ TypeOK ==
     /\ placed \subseteq Brokers
     /\ everPlaced \subseteq Brokers
     /\ dead \subseteq Brokers
-    /\ cpFloor \in [i : Nat, e : 0..MaxEpoch, t : 0..MaxTerm]
+    /\ cpFloor \in [i : Nat, e : 0..MaxEpoch, t : 0..MaxTerm, o : Nat]
     /\ \A p \in plans : p.e \in 0..MaxEpoch /\ DOMAIN p.facts \subseteq Brokers
     /\ \A b \in Brokers : commit[b] <= Len(log[b])
     /\ lost \subseteq acked
@@ -1029,8 +1469,54 @@ StateMachineSafety ==
         (x.i = y.i /\ x.ent # y.ent /\ IsRecord(x) /\ IsRecord(y))
             => (x \in lost \/ y \in lost)
 
+\* The offsets [x.o, x.o + n) an acknowledged entry holds. A gap holds none.
+HoldsOffsets(x) == IsRecord(x) /\ x.ent.n > 0
+Overlap(x, y) == x.o < y.o + y.ent.n /\ y.o < x.o + x.ent.n
+
 OffsetNeverReused ==
-    \A x, y \in acked : (x.i = y.i /\ IsRecord(x) /\ IsRecord(y)) => x.ent = y.ent
+    \A x, y \in acked : (HoldsOffsets(x) /\ HoldsOffsets(y) /\ Overlap(x, y))
+        => x.ent = y.ent /\ x.o = y.o
+
+\* The jump in offsets at an epoch's start, from its base's next offset to
+\* its first offset, is split at lostEnd: lost in re-form below it, skipped
+\* by re-form above it. None of it is reported as nothing, only offsets the
+\* floor saw committed are reported lost, and every acknowledged record the
+\* base lost below the floor is.
+LossReported ==
+    Batch => \A f \in forms :
+        /\ f.baseNext <= f.lostEnd /\ f.lostEnd <= f.first
+        /\ f.lostEnd <= Max(f.baseNext, f.floorOff)
+        /\ \A x \in acked :
+            (/\ x.e < f.e /\ x.t > 0 /\ HoldsOffsets(x) /\ ~Has(f.base, x)
+             /\ f.baseNext <= x.o /\ x.o < f.floorOff)
+                => x.o + x.ent.n <= f.lostEnd
+
+\* What each copy of b reserved: the current one and every kept one.
+ReservedBy(b) == {reserve[b]} \cup {k.res : k \in keptLogs[b]}
+
+\* A commit counts the leader's copy and every voter it recorded a match
+\* for. Each of them has reserved past the entries counted, in offsets, by
+\* the end of the step, on the copy that counted or on one it rotated to.
+ReservedCovers ==
+    [][\A l \in Brokers :
+        (role[l] = "leader" /\ commit'[l] > commit[l] /\ acked' # acked) =>
+            \A b \in {l} \cup {f \in Brokers \ {l} : match[l][f] >= commit'[l]} :
+                \E r \in ReservedBy(b)' : r.o >= NextOffOf(SubSeq(log[l], 1, commit'[l]))]_vars
+
+\* An epoch starts above every offset an acknowledged record of an earlier
+\* epoch holds, unless its base holds that record. OffsetNeverReused fails
+\* only after the epoch writes and commits there; this fails when the epoch
+\* is written, so a config can stop at the last re-form (EarlierShape).
+StartAboveEarlier ==
+    \A f \in forms : \A x \in acked :
+        (x.e < f.e /\ HoldsOffsets(x) /\ ~Has(f.base, x)) => x.o + x.ent.n <= f.first
+
+\* With Kept, a copy that started an epoch reserved through its first index
+\* and first offset, and a rotation carries that on. A re-form that reads
+\* such a copy starts above every earlier epoch without the earlier bound.
+StartedReservesFirst ==
+    Kept => \A f \in forms : \A b \in Brokers :
+        ep[b] = f.e => \E r \in ReservedBy(b) : r.i >= Len(f.base) /\ r.o >= f.first
 
 NothingLost == lost = {}
 
@@ -1039,9 +1525,9 @@ ElectedGroupLeftAlone ==
             \A l \in Brokers : ~(Leads(l) /\ ep[l] = ep[b])]_vars
 
 \* With Kept, AckedSurvive allows any record the vouch rule left out. This
-\* bounds it: in an unmarked group where no vote read is above every entry
-\* read, no acknowledged record a read copy holds below its epoch's cap is
-\* lost.
+\* bounds it: in an unmarked group where no vote a majority of some voter set
+\* reached is above every entry read, or in a group of one under Alone, no acknowledged record a read
+\* copy holds below its epoch's cap is lost.
 KeptLossBound ==
     [][\A f \in forms' \ forms : f.held \cap lost' = {}]_vars
 
@@ -1057,6 +1543,12 @@ BootIsRecorded ==
 PlacedIsRecorded ==
     /\ placed \subseteq everPlaced
     /\ \A b \in Brokers : ep[b] = cpEpoch => EverNamed(b) \subseteq everPlaced
+
+\* Not Leads: that has the fence in it.
+AbandonedNotLed ==
+    \A b \in Brokers :
+        (role[b] = "leader" /\ ~retired[b] /\ (DeadRuns \/ b \notin dead))
+            => ~\E f \in forms : Abandoned(f) /\ f.e > ep[b]
 
 \* Witnesses: each is an invariant that must fail.
 
@@ -1103,8 +1595,8 @@ NeverPadsByReserve ==
     ~/\ cuts = 2
      /\ \E f \in forms : f.e = 2 /\ Len(f.base) > Max(f.end, cpFloor.i)
      /\ \E b \in Brokers : \E k \in keptLogs[b] :
-            /\ k.by = "power-cut" /\ k.res > Len(k.log)
-            /\ \E x \in acked : x.e = k.e /\ x.t > 0 /\ x.i = k.res
+            /\ k.by = "power-cut" /\ k.res.i > Len(k.log)
+            /\ \E x \in acked : x.e = k.e /\ x.t > 0 /\ x.i = k.res.i
 
 \* The cap of an epoch lowers what a copy of it vouches for.
 NeverCaps == \A f \in forms : "cap" \notin f.why
@@ -1121,6 +1613,35 @@ NeverKeepsAcrossOldRestore ==
         /\ \E b \in Brokers : \E k \in keptLogs[b] : k.e = 0 /\ k.by = "restore"
         /\ dead # {}
         /\ \E j \in 1..Len(f.base) : f.base[j].k = "rec" /\ f.base[j].e = 1
+
+\* A group of one re-forms itself, starts the new epoch, loses that copy to a
+\* second relaxed crash, and re-forms again keeping an epoch-1 record. Epoch
+\* 2 then commits a record of its own.
+NeverReformsAloneTwice ==
+    ~/\ \E b \in Brokers : \E k0, k1 \in keptLogs[b] : k0.e = 0 /\ k1.e = 1
+     /\ \E f \in forms : f.e = 2 /\ \E j \in 1..Len(f.base) : f.base[j].k = "rec" /\ f.base[j].e = 1
+     /\ \E x \in acked : x.e = 2 /\ x.t > 0
+
+\* The copy a self re-form made the voter loses a relaxed crash after the
+\* epoch is written and before it starts, and the group re-forms again and
+\* commits.
+NeverRecoversFromCutBeforeStart ==
+    ~/\ \E b \in Brokers : \E f \in forms : \E k \in keptLogs[b] :
+            f.e = 1 /\ k.e = 0 /\ <<b, k.cid>> \in f.voters
+     /\ \E x \in acked : x.e = 2 /\ x.t > 0
+
+\* An abandoned epoch commits a record of its own.
+NeverAbandonCommits ==
+    ~\E x \in acked : \E f \in forms : Abandoned(f) /\ x.e = f.e /\ x.t > 0
+
+\* Every voter set that a membership entry in a copy the re-form read holds,
+\* purged or not, is one the re-form knew: the seed, an ordered target, or
+\* a membership it read.
+NeverHidesMembership == \A f \in forms : "missed" \notin f.why
+
+\* A witness: no re-form read a copy whose purge hid one of the epoch's
+\* membership entries from it.
+NeverPurgeHidesEntry == \A f \in forms : "hidden" \notin f.why
 
 \* A learner that no membership names holds a record.
 NeverLearnerHolds ==
@@ -1151,4 +1672,48 @@ OldKeptShape ==
     /\ dead' \ dead # {} => cpEpoch = 0
     /\ returns' # returns => cpEpoch = 1
     /\ elected' # elected => cpEpoch = 0
+
+\* The shape of the KeptEarlier configs (#3423). Epoch 0 writes and elects;
+\* epoch 1 elects nobody, so all it serves is its base. Epoch 0 declares at
+\* most one broker dead, before anyone is elected: two dead there can be
+\* every copy that counted a record, the documented residual of a trailing
+\* floor. Faults that move a reservation (a power cut, a rotation, a
+\* return) wait for epoch 1, and nothing runs once the last epoch is
+\* written: StartAboveEarlier is decided at that write.
+EarlierShape ==
+    /\ cpEpoch < MaxEpoch
+    /\ writes' # writes => cpEpoch = 0
+    /\ elected' # elected => cpEpoch = 0
+    /\ (cpEpoch = 0 /\ dead' # dead) => dead = {} /\ elected = {}
+    /\ <<cuts', rotations', returns'>> # <<cuts, rotations, returns>> => cpEpoch = 1
+
+\* The KeptEarlier configs stop at depth 22 (CONSTRAINT). Every trace that
+\* reaches the second re-form with one write, one return, one rotation and
+\* the dead declarations fits in it; the AllDeadNoEarlier violation is at 14.
+EarlierDepth == TLCGet("level") <= 22
+
+\* The shape of the KeptPurge configs (issue 2689): a write only before the
+\* move; once the move is done the list of ordered targets can be lost
+\* (with OrdersLost), before any snapshot; a snapshot only to the saved
+\* commit, and only once the list is lost; the faults only after some copy
+\* purged. They stop at depth 25 (PurgeDepth), which holds a move, a lost
+\* list, a snapshot and a purge on every copy, and a re-form.
+PurgeShape ==
+    /\ writes' # writes => steps = 0
+    /\ (ordered' # ordered /\ steps' = steps) =>
+            steps = MaxChangeSteps /\ snap = [b \in Brokers |-> NoSnap]
+    /\ snap' # snap =>
+            /\ steps = MaxChangeSteps
+            /\ OrdersLost => OrderedLost(0)
+            /\ \A b \in Brokers : snap'[b].at \in {snap[b].at, commit[b]}
+    /\ <<rotations', cuts', dead'>> # <<rotations, cuts, dead>> =>
+            \E b \in Brokers : snap[b].pg > 0
+PurgeDepth == TLCGet("level") <= 25
+
+\* The small KeptPurge config: no power cut, so nothing reads `synced` and
+\* the copies never sync, and a shallower bound.
+PurgeShapeSmall ==
+    /\ PurgeShape
+    /\ (log' = log /\ ep' = ep) => synced' = synced
+PurgeDepthSmall == TLCGet("level") <= 21
 ================================================================================

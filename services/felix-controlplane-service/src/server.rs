@@ -116,6 +116,8 @@ where
     if config.api_tls.as_ref().is_some_and(|tls| tls.bind_subject) {
         app = crate::auth::cert_binding::bind_subjects(app);
     }
+    // Outside the subject binding, so its refusals are recorded too.
+    let app = crate::audit::audited(app, state.clone(), "api");
 
     let bootstrap_task = if config.bootstrap.enabled {
         let bootstrap_addr = config.bootstrap.bind_addr;
@@ -129,6 +131,7 @@ where
         } else {
             build_bootstrap_router(state.clone())
         };
+        let bootstrap_app = crate::audit::audited(bootstrap_app, state.clone(), "bootstrap");
         let api_shutdown = api_shutdown.clone();
         // Loaded before the task spawns: unreadable key material is a
         // misconfiguration that must fail startup, not a log line inside a
@@ -137,7 +140,7 @@ where
             .bootstrap
             .tls
             .as_ref()
-            .map(tls::load_server_config)
+            .map(|paths| tls::bootstrap_server_config(paths, &api_shutdown))
             .transpose()?;
         Some(tokio::spawn(async move {
             match tokio::net::TcpListener::bind(bootstrap_addr).await {
@@ -152,15 +155,24 @@ where
                     );
                     match bootstrap_tls {
                         Some(tls) => {
-                            tls::serve_tls("bootstrap", listener, bootstrap_app, tls, api_shutdown)
-                                .await;
+                            tls::serve_tls(
+                                "bootstrap",
+                                listener,
+                                bootstrap_app,
+                                tls,
+                                None,
+                                api_shutdown,
+                            )
+                            .await;
                         }
                         None => {
-                            let _ = axum::serve(listener, bootstrap_app.into_make_service())
-                                .with_graceful_shutdown(
-                                    async move { api_shutdown.cancelled().await },
-                                )
-                                .await;
+                            let _ = axum::serve(
+                                listener,
+                                bootstrap_app
+                                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                            )
+                            .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
+                            .await;
                         }
                     }
                 }
@@ -177,15 +189,9 @@ where
     let api_tls = match &config.api_tls {
         Some(paths) => {
             let identity = tls::load_api_identity(paths)?;
-            let client_roots = tls::load_api_client_roots(paths)?;
-            let server_config = tls::api_server_config(Arc::clone(&identity), client_roots)?;
-            let reload_shutdown = api_shutdown.clone();
-            drop(tokio::spawn(async move {
-                tokio::select! {
-                    _ = reload_shutdown.cancelled() => {}
-                    _ = identity.reload_periodically("API") => {}
-                }
-            }));
+            let client_ca = tls::load_api_client_roots(paths)?;
+            let server_config = tls::api_server_config(Arc::clone(&identity), client_ca.clone())?;
+            tls::spawn_reload("API", identity, client_ca, &api_shutdown);
             Some(server_config)
         }
         None => None,
@@ -219,13 +225,16 @@ where
         let api_shutdown = api_shutdown.clone();
         match api_tls {
             Some(server_config) => tokio::spawn(async move {
-                tls::serve_tls("api", listener, app, server_config, api_shutdown).await;
+                tls::serve_tls("api", listener, app, server_config, None, api_shutdown).await;
                 Ok(())
             }),
             None => tokio::spawn(
-                axum::serve(listener, app.into_make_service())
-                    .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
-                    .into_future(),
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
+                .into_future(),
             ),
         }
     };
@@ -264,6 +273,7 @@ where
         peer_shutdown,
         metrics_task,
         second_signal,
+        audit: state.audit.clone(),
     }
     .drain()
     .await

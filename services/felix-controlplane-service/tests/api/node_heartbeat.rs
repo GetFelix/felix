@@ -91,6 +91,7 @@ async fn app_with(store: Arc<InMemoryStore>) -> axum::routing::RouterIntoService
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: false,
         bootstrap_tokens: Vec::new(),
+        operator_token_digests: Vec::new(),
         node_liveness: LIVENESS,
         readiness: std::sync::Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             std::sync::Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -99,6 +100,7 @@ async fn app_with(store: Arc<InMemoryStore>) -> axum::routing::RouterIntoService
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     };
     build_router(state).into_service()
 }
@@ -763,7 +765,7 @@ async fn a_malformed_storage_id_is_a_bad_request() {
 }
 
 /// What a new cluster finalizes, in the order the enabled set answers it.
-const NEW_CLUSTER: [&str; 18] = [
+const NEW_CLUSTER: [&str; 21] = [
     "atomic_commit",
     "cache_incarnations",
     "fenced_caches",
@@ -773,7 +775,10 @@ const NEW_CLUSTER: [&str; 18] = [
     "jump_hash_routing",
     "lease_free_reads",
     "majority_ack",
+    "raft_abandon",
+    "raft_alone_reform",
     "raft_atomic_commit",
+    "raft_conditional_batches",
     "raft_consumer_groups",
     "raft_follower_read",
     "raft_head_trim",
@@ -1007,10 +1012,11 @@ async fn a_new_cluster_with_an_older_broker_stays_unfinalized() {
     assert_eq!(enabled, serde_json::json!([]));
 }
 
-/// **A cluster with streams is not new.** Upgraded from a release before
-/// incarnations, it keeps finalizing to the operator.
+/// **Streams created before the first broker do not make a cluster old**,
+/// as a seed job that runs before the brokers come up does. The first
+/// registration answers with the new-cluster set (#1774).
 #[tokio::test]
-async fn a_store_with_streams_is_not_finalized_on_registration() {
+async fn a_store_seeded_before_its_first_broker_is_finalized_on_registration() {
     let store = store();
     let token = fleet_token(&store).await;
     scope(&store).await;
@@ -1018,6 +1024,38 @@ async fn a_store_with_streams_is_not_finalized_on_registration() {
     let app = app_with(Arc::clone(&store)).await;
 
     let enabled = register_current(&app, &token, "broker-a", 7001).await;
+    assert_eq!(enabled, serde_json::json!(NEW_CLUSTER));
+}
+
+/// **A cluster that placed a shard is not new**: a broker may hold its data,
+/// so finalizing stays the operator's.
+#[tokio::test]
+async fn a_store_that_placed_a_shard_is_not_finalized_on_registration() {
+    let store = store();
+    let token = fleet_token(&store).await;
+    scope(&store).await;
+    store.create_stream(orders()).await.expect("create");
+    store
+        .register_node(node("broker-a"))
+        .await
+        .expect("earlier broker");
+    let assignment = serde_json::from_value(serde_json::json!({
+        "tenant_id": "t1",
+        "namespace": "ns",
+        "stream": "orders",
+        "shard": 0,
+        "leader": "broker-a",
+        "generation": 0,
+        "state": "assigning",
+    }))
+    .expect("assignment");
+    store
+        .put_shard_assignment(assignment)
+        .await
+        .expect("placed");
+    let app = app_with(Arc::clone(&store)).await;
+
+    let enabled = register_current(&app, &token, "broker-b", 7002).await;
     assert_eq!(enabled, serde_json::json!([]));
 }
 
@@ -1168,4 +1206,144 @@ async fn a_heartbeat_reports_the_placement_acknowledgement_and_hears_the_incarna
     beat(serde_json::json!({ "incarnation": 3, "placement_incarnation": 7 })).await;
     let acks = store.placement_acks().await.expect("acks");
     assert_eq!(acks[0].1.incarnation, 2, "{acks:?}");
+}
+
+/// After a restore of a backup taken before the broker last registered, the
+/// record is below the running process. Only that process, sending the
+/// record's registration time, is told to register again, and its placement
+/// acknowledgements count once it has. A process below the record is
+/// refused and gains nothing, and a broker that sends no registration time
+/// gets the answer it always did.
+#[tokio::test]
+async fn a_broker_ahead_of_a_restored_record_is_told_to_register_again() {
+    let store = store();
+    store
+        .register_node(node("broker-a"))
+        .await
+        .expect("register");
+    let token = fleet_token(&store).await;
+    let send = |method: &'static str, uri: &'static str, body: serde_json::Value| {
+        let (store, token) = (Arc::clone(&store), token.clone());
+        async move {
+            let response = app_with(store)
+                .await
+                .oneshot(authed(&token, method, uri, body))
+                .await
+                .expect("request");
+            let status = response.status();
+            let body: serde_json::Value = read_json(response).await;
+            (status, body)
+        }
+    };
+    let beat = |body: serde_json::Value| send("POST", "/v1/nodes/broker-a/heartbeat", body);
+    let gate = || {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .placement_acked_by(&["broker-a".to_string()])
+                .await
+                .expect("gate")
+        }
+    };
+
+    // The backup holds the node at incarnation 0; the broker registers twice
+    // more before the restore, and runs as incarnation 2.
+    let mut backup =
+        serde_json::to_value(store.export_state().await).expect("exported state serializes");
+    for _ in 0..2 {
+        store
+            .register_node(node("broker-a"))
+            .await
+            .expect("register");
+    }
+    backup["placement_incarnation"] = 1.into();
+    store
+        .import_state(serde_json::from_value(backup).expect("state"))
+        .await
+        .expect("import");
+    assert_eq!(
+        store
+            .get_node("broker-a")
+            .await
+            .expect("node")
+            .status
+            .incarnation,
+        0
+    );
+
+    // Ahead, with the record's registration time: told, and its
+    // acknowledgement does not count yet.
+    let (status, answer) = beat(serde_json::json!({
+        "incarnation": 2,
+        "registered_at_millis": 1,
+        "placement_incarnation": 1,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["register_again"], true, "{answer}");
+    assert!(!gate().await);
+
+    // A broker that predates the field gets today's answer.
+    let (_, answer) =
+        beat(serde_json::json!({ "incarnation": 2, "placement_incarnation": 1 })).await;
+    let mut keys: Vec<&str> = answer
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "expiry_timeout_ms",
+            "fleet_features",
+            "heartbeat_interval_ms",
+            "lifecycle",
+            "node_id",
+            "placement_incarnation",
+        ],
+        "{answer}"
+    );
+
+    // Another registration time is another record's process: not told.
+    let (_, answer) =
+        beat(serde_json::json!({ "incarnation": 2, "registered_at_millis": 9 })).await;
+    assert!(answer.get("register_again").is_none(), "{answer}");
+
+    // The broker registers again, as incarnation 1. A late beat of the
+    // process before it is now below the record: refused, and it changes
+    // nothing.
+    store
+        .register_node(node("broker-a"))
+        .await
+        .expect("register again");
+    let (status, answer) = beat(serde_json::json!({
+        "incarnation": 0,
+        "registered_at_millis": 1,
+        "placement_incarnation": 1,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.get("register_again").is_none(), "{answer}");
+    assert!(!gate().await);
+
+    // The re-registered process is not told, and its acknowledgement
+    // opens the gate.
+    let (status, answer) = beat(serde_json::json!({
+        "incarnation": 1,
+        "registered_at_millis": 1,
+        "placement_incarnation": 1,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(answer.get("register_again").is_none(), "{answer}");
+    assert!(gate().await);
+
+    // A draining node is not told: registering would set it live.
+    let (status, _) = send("POST", "/v1/nodes/broker-a/drain", serde_json::Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, answer) =
+        beat(serde_json::json!({ "incarnation": 5, "registered_at_millis": 1 })).await;
+    assert!(answer.get("register_again").is_none(), "{answer}");
 }

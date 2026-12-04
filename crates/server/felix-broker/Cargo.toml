@@ -19,9 +19,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
-felix-common = { path = "../felix-common", version = "0.8.0-preview.2", features = ["blocking", "hasher"] }
-felix-storage = { path = "../felix-storage", version = "0.8.0-preview.2" }
-felix-wire = { path = "../../protocol/felix-wire", version = "0.8.0-preview.2" }
+felix-common = { path = "../felix-common", version = "0.8.0-preview.3", features = ["blocking", "hasher"] }
+felix-storage = { path = "../felix-storage", version = "0.8.0-preview.3" }
+felix-wire = { path = "../../protocol/felix-wire", version = "0.8.0-preview.3" }
 arc-swap = "1.8"
 ahash = { workspace = true }
 hashbrown = { workspace = true }
@@ -31,13 +31,14 @@ parking_lot = { workspace = true }
 default = []
 telemetry = []
 perf_debug = []
-# Exposes `StreamLog::append_v9_for_tests` to other crates' tests in release.
+# Exposes `StreamLog::append_at_generation_for_tests` to other crates' tests in release.
 fault-injection = ["felix-storage/fault-injection"]
-# Exposes `RaftGroups::tracked` to other crates' tests.
+# Exposes `RaftGroups::tracked` and `timer_probe` to other crates' tests.
 test-support = []
 
 [dev-dependencies]
-felix-storage = { path = "../felix-storage", version = "0.8.0-preview.2", features = ["fault-injection"] }
+tokio = { workspace = true, features = ["test-util"] }
+felix-storage = { path = "../felix-storage", version = "0.8.0-preview.3", features = ["fault-injection"] }
 tempfile = { workspace = true }
 serial_test = { workspace = true }
 

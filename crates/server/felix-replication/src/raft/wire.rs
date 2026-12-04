@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use felix_storage::raft_log::LogPoint;
-use felix_wire::internal::MAX_IDENT_BYTES;
+use felix_wire::internal::{MAX_IDENT_BYTES, RaftLayouts};
 use openraft::entry::RaftEntry;
 use openraft::impls::leader_id_std::LeaderId;
 use openraft::raft::{
@@ -25,15 +25,39 @@ use openraft::{EntryPayload, LogId, StoredMembership, Vote};
 use super::codec::invalid;
 use super::membership::TargetVersion;
 use super::network::{Addressee, Ask, Beat, RaftReply, RaftRequest, Refused, Reply, Request};
-use super::types::{Command, GroupId, MemberId, Membership, ProducerMark, ShardTypes};
+use super::types::{Command, CondPlace, GroupId, MemberId, Membership, ProducerMark, ShardTypes};
 use crate::{ShardKey, ShardKind};
 
 /// The first byte of every body. A reader refuses any other, so a peer
 /// on another layout is refused by name rather than misread. 2 added the
 /// report byte to the request header, 3 the data of a snapshot, 4 the target
 /// version to a membership, 5 the piece entry, 6 the send number after the
-/// gap.
-const LAYOUT: u8 = 6;
+/// gap, 7 the sender's re-form epoch after the group.
+const LAYOUT: u8 = 7;
+
+/// The layouts this build reads and writes, which it states in the peer
+/// handshake. A sender writes only [`LAYOUT`], so it sends to a peer whose
+/// range holds it and to no other.
+pub(crate) const LAYOUTS: RaftLayouts = match RaftLayouts::new(LAYOUT, LAYOUT) {
+    Some(layouts) => layouts,
+    None => panic!("LAYOUT is not a layout"),
+};
+
+/// What a peer that offers `RAFT` and states no layouts is taken to read:
+/// the layout every build had when the handshake started carrying them.
+/// Frozen, whatever [`LAYOUT`] becomes. A peer read wrongly this way still
+/// refuses the body at its first byte, so nothing is misread.
+pub(crate) const UNSTATED_LAYOUTS: RaftLayouts = match RaftLayouts::new(6, 6) {
+    Some(layouts) => layouts,
+    None => panic!("6 is a layout"),
+};
+
+/// The layout to send a peer in: the highest both read. `None` when they
+/// share none, and nothing may be sent. `theirs` is `None` for a peer that
+/// stated none.
+pub(crate) fn choose_layout(ours: RaftLayouts, theirs: Option<RaftLayouts>) -> Option<u8> {
+    ours.common(theirs.unwrap_or(UNSTATED_LAYOUTS))
+}
 
 /// The second byte of a request: which message it is.
 const APPEND: u8 = 1;
@@ -48,6 +72,14 @@ const WRITTEN: u8 = 7;
 /// Sent only once the fleet finalized `raft_follower_read`, so a peer that
 /// predates it is never asked.
 const READ_INDEX: u8 = 8;
+/// Many groups' heartbeats for members on one broker, each a whole body of
+/// its own. Sent only to a peer that offered `RAFT_BEATS`.
+pub(crate) const BEATS: u8 = 9;
+/// A peer that predates it refuses it, and the asking member asks again
+/// later: a mark is never needed for safety.
+const WATCHED: u8 = 10;
+/// Sent only to a peer that offered `RAFT_BASE_PULL`.
+const BASE_PULL: u8 = 11;
 
 /// The second byte of an answer.
 const APPENDED: u8 = 1;
@@ -56,17 +88,29 @@ const SNAPSHOT_TAKEN: u8 = 3;
 const TRANSFERRED: u8 = 4;
 const WRITTEN_TAKEN: u8 = 5;
 const READ_INDEX_TAKEN: u8 = 6;
+/// The answer to `BEATS`: one answer body for each heartbeat, in order.
+const BEATS_TAKEN: u8 = 7;
+const WATCHED_TAKEN: u8 = 8;
+const BASE_TAKEN: u8 = 9;
 const UNREACHABLE: u8 = 16;
 const NO_SUCH_MEMBER: u8 = 17;
 const STOPPED: u8 = 18;
 const NO_SNAPSHOTS: u8 = 19;
 const OTHER_COPY: u8 = 20;
+/// Only inside `BEATS_TAKEN`, which only a peer that offered `RAFT_BEATS`
+/// is sent.
+const SLOW: u8 = 21;
 
 /// Most members one voter set or the learners may name. Far more than a
 /// shard's copies; it bounds what a peer can make this broker allocate.
 const MAX_MEMBERS: usize = 64;
 /// Most voter sets: two during a joint change.
 const MAX_CONFIGS: usize = 2;
+/// The most heartbeats one `BEATS` body holds.
+pub(crate) const MAX_BEATS: usize = 512;
+/// The fewest bytes one heartbeat takes inside a `BEATS` body: its length,
+/// then at least the fixed part of a request header.
+const MIN_BEAT_BYTES: usize = 4 + 23;
 /// Longest reason a refusal carries. Longer ones are cut.
 const MAX_REASON_BYTES: usize = 1024;
 /// Smallest encoded entry: a log id and a payload tag.
@@ -127,7 +171,7 @@ pub(crate) fn append_deadline(deadline: Duration, body: &Request) -> Duration {
 }
 
 /// What one entry costs an append's budget.
-fn entry_bytes(entry: &EntryOf<ShardTypes>) -> usize {
+pub(crate) fn entry_bytes(entry: &EntryOf<ShardTypes>) -> usize {
     ENTRY_OVERHEAD
         + match &entry.payload {
             EntryPayload::Normal(command) => command_bytes(command),
@@ -169,8 +213,25 @@ pub(crate) fn fit(request: &mut RaftRequest) {
     rpc.entries.truncate(keep);
 }
 
+/// Room for everything in a request but its entries and snapshot data.
+const REQUEST_HEAD_BYTES: usize = 256;
+
+/// What [`encode_request`] reserves, so a large append is written into one
+/// buffer instead of one regrown from empty.
+fn request_capacity(request: &RaftRequest) -> usize {
+    let shard = &*request.group.shard;
+    let names = shard.tenant_id.len() + shard.namespace.len() + shard.stream.len();
+    REQUEST_HEAD_BYTES
+        + names
+        + match &request.body {
+            Request::Append(rpc) => rpc.entries.iter().map(entry_bytes).sum(),
+            Request::Snapshot { data, .. } => data.len(),
+            _ => 0,
+        }
+}
+
 pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
-    let mut buf = BytesMut::new();
+    let mut buf = BytesMut::with_capacity(request_capacity(request));
     buf.put_u8(LAYOUT);
     buf.put_u8(match &request.body {
         Request::Append(rpc) if rpc.entries.is_empty() => APPEND,
@@ -181,20 +242,20 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
         Request::TransferLeader(_) => TRANSFER_LEADER,
         Request::Written { .. } => WRITTEN,
         Request::ReadIndex => READ_INDEX,
+        Request::Watched => WATCHED,
+        Request::BasePull { .. } => BASE_PULL,
     });
     // At a fixed place, so a listener reads it without reading the rest.
     buf.put_u32(u32::try_from(request.deadline.as_millis()).unwrap_or(u32::MAX));
     put_group(&mut buf, &request.group)?;
+    buf.put_u64(request.reform_epoch);
     put_member(&mut buf, &request.to)?;
     buf.put_u64(request.beat.gap);
     buf.put_u64(request.beat.seq);
-    // 0 and 1 read as the boolean older builds take. Only a written-commit
-    // log sends 2, and that needs the fleet to finalize `raft_written_commit`,
-    // which no build without this byte reports.
+    // 0 and 1 read as the boolean older builds take.
     buf.put_u8(match request.report {
         Ask::Nothing => 0,
         Ask::Written => 1,
-        Ask::WrittenIfStrict => 2,
     });
     match &request.body {
         Request::Append(rpc) => {
@@ -245,9 +306,41 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
             buf.put_u64(at.term);
             buf.put_u64(at.index);
         }
-        Request::ReadIndex => {}
+        Request::BasePull {
+            from,
+            start,
+            max_bytes,
+            max_count,
+        } => {
+            put_member(&mut buf, from)?;
+            buf.put_u64(*start);
+            buf.put_u32(*max_bytes);
+            buf.put_u32(*max_count);
+        }
+        Request::ReadIndex | Request::Watched => {}
     }
     Ok(buf.freeze())
+}
+
+/// The key a listener orders an append that carries entries by: its group,
+/// re-form epoch and member, the one lane its leader sends on. `None` for
+/// any other message, or one that does not read.
+pub(crate) fn order_key(body: &Bytes) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut buf = body.clone();
+    expect_layout(&mut buf).ok()?;
+    if take_u8(&mut buf).ok()? != APPEND_ENTRIES {
+        return None;
+    }
+    take_u32(&mut buf).ok()?;
+    let start = body.len() - buf.remaining();
+    take_group(&mut buf).ok()?;
+    take_u64(&mut buf).ok()?;
+    take_member(&mut buf).ok()?;
+    let end = body.len() - buf.remaining();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body[start..end].hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 pub(crate) fn decode_request(mut buf: Bytes) -> io::Result<RaftRequest> {
@@ -255,15 +348,18 @@ pub(crate) fn decode_request(mut buf: Bytes) -> io::Result<RaftRequest> {
     let tag = take_u8(&mut buf)?;
     let deadline = Duration::from_millis(u64::from(take_u32(&mut buf)?));
     let group = take_group(&mut buf)?;
+    let reform_epoch = take_u64(&mut buf)?;
     let to = take_member(&mut buf)?;
     let beat = Beat {
         gap: take_u64(&mut buf)?,
         seq: take_u64(&mut buf)?,
+        alone: false,
     };
     let report = match take_u8(&mut buf)? {
         0 => Ask::Nothing,
-        1 => Ask::Written,
-        2 => Ask::WrittenIfStrict,
+        // 2 is what older written-commit leaders sent. They asked only
+        // followers that fsync first; reporting anyway is what they lacked.
+        1 | 2 => Ask::Written,
         other => return Err(invalid(format!("{other} is not a report ask"))),
     };
     let body = match tag {
@@ -346,11 +442,19 @@ pub(crate) fn decode_request(mut buf: Bytes) -> io::Result<RaftRequest> {
             }
         }
         READ_INDEX => Request::ReadIndex,
+        WATCHED => Request::Watched,
+        BASE_PULL => Request::BasePull {
+            from: take_member(&mut buf)?,
+            start: take_u64(&mut buf)?,
+            max_bytes: take_u32(&mut buf)?,
+            max_count: take_u32(&mut buf)?,
+        },
         other => return Err(invalid(format!("{other} is not a Raft request"))),
     };
     expect_empty(&buf)?;
     Ok(RaftRequest {
         group,
+        reform_epoch,
         to,
         beat,
         report,
@@ -405,6 +509,15 @@ fn put_reply(buf: &mut BytesMut, reply: &Result<RaftReply, Refused>) -> io::Resu
             }
         }
         Ok(RaftReply(Reply::Written)) => buf.put_u8(WRITTEN_TAKEN),
+        Ok(RaftReply(Reply::Watched)) => buf.put_u8(WATCHED_TAKEN),
+        Ok(RaftReply(Reply::Base { floor, entries })) => {
+            buf.put_u8(BASE_TAKEN);
+            buf.put_u64(*floor);
+            buf.put_u32(len_u32(entries.len())?);
+            for entry in entries {
+                put_entry(buf, entry)?;
+            }
+        }
         Ok(RaftReply(Reply::ReadIndex { index })) => {
             buf.put_u8(READ_INDEX_TAKEN);
             match index {
@@ -437,6 +550,11 @@ fn put_reply(buf: &mut BytesMut, reply: &Result<RaftReply, Refused>) -> io::Resu
             put_addressee(buf, to)?;
             buf.put_u64(*copy);
         }
+        // Shed never leaves the sender; `Slow` is what a peer would read.
+        Err(Refused::Slow(to) | Refused::Shed(to)) => {
+            buf.put_u8(SLOW);
+            put_addressee(buf, to)?;
+        }
     }
     Ok(())
 }
@@ -465,6 +583,19 @@ pub(crate) fn decode_reply(mut buf: Bytes) -> io::Result<Result<RaftReply, Refus
             other => return Err(invalid(format!("{other} is not a transfer outcome"))),
         })),
         WRITTEN_TAKEN => Ok(Reply::Written),
+        WATCHED_TAKEN => Ok(Reply::Watched),
+        BASE_TAKEN => {
+            let floor = take_u64(&mut buf)?;
+            let count = take_count(&mut buf, MIN_ENTRY_BYTES)?;
+            if count > super::base_pull::MAX_BASE_ENTRIES as usize {
+                return Err(invalid(format!("{count} base entries in one answer")));
+            }
+            let mut entries = Vec::with_capacity(entry_room(count, buf.remaining()));
+            for _ in 0..count {
+                entries.push(take_entry(&mut buf)?);
+            }
+            Ok(Reply::Base { floor, entries })
+        }
         READ_INDEX_TAKEN => Ok(Reply::ReadIndex {
             index: match take_u8(&mut buf)? {
                 0 => None,
@@ -483,10 +614,134 @@ pub(crate) fn decode_reply(mut buf: Bytes) -> io::Result<Result<RaftReply, Refus
             let to = take_addressee(&mut buf)?;
             Err(Refused::OtherCopy(to, take_u64(&mut buf)?))
         }
+        SLOW => Err(Refused::Slow(take_addressee(&mut buf)?)),
         other => return Err(invalid(format!("{other} is not a Raft answer"))),
     };
     expect_empty(&buf)?;
     Ok(reply.map(RaftReply))
+}
+
+/// Whether `body` is a `BEATS` body, by its second byte.
+pub(crate) fn is_beats(body: &[u8]) -> bool {
+    body.get(1) == Some(&BEATS)
+}
+
+/// Heartbeats for members on one broker as one body: the layout byte, the
+/// tag, the longest of their deadlines where every request names one, the
+/// receiver's wait in microseconds, a count, then each heartbeat's whole
+/// body behind its length.
+pub(crate) fn encode_beats(beats: &[RaftRequest], wait: Duration) -> io::Result<Bytes> {
+    if beats.is_empty() || beats.len() > MAX_BEATS {
+        return Err(invalid(format!(
+            "{} heartbeats do not go in one body",
+            beats.len()
+        )));
+    }
+    let deadline = beats
+        .iter()
+        .map(|beat| beat.deadline)
+        .max()
+        .unwrap_or_default();
+    let mut buf = BytesMut::with_capacity(
+        16 + beats
+            .iter()
+            .map(|beat| 4 + request_capacity(beat))
+            .sum::<usize>(),
+    );
+    buf.put_u8(LAYOUT);
+    buf.put_u8(BEATS);
+    buf.put_u32(u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX));
+    buf.put_u32(u32::try_from(wait.as_micros()).unwrap_or(u32::MAX));
+    buf.put_u16(beats.len() as u16);
+    for beat in beats {
+        if !matches!(&beat.body, Request::Append(rpc) if rpc.entries.is_empty()) {
+            return Err(invalid("only a heartbeat goes in a heartbeats body".into()));
+        }
+        let body = encode_request(beat)?;
+        buf.put_u32(len_u32(body.len())?);
+        buf.extend_from_slice(&body);
+    }
+    Ok(buf.freeze())
+}
+
+/// The heartbeats in a `BEATS` body, how long to wait for the rest once
+/// the first has answered, and the longest of their deadlines (zero where
+/// one names none). Anything but a heartbeat inside refuses the whole body.
+pub(crate) fn decode_beats(mut buf: Bytes) -> io::Result<(Vec<RaftRequest>, Duration, Duration)> {
+    expect_layout(&mut buf)?;
+    if take_u8(&mut buf)? != BEATS {
+        return Err(invalid("not a heartbeats body".into()));
+    }
+    let deadline = Duration::from_millis(u64::from(take_u32(&mut buf)?));
+    let wait = Duration::from_micros(u64::from(take_u32(&mut buf)?));
+    let count = usize::from(take_u16(&mut buf)?);
+    if count == 0 || count > MAX_BEATS {
+        return Err(invalid(format!("{count} heartbeats do not go in one body")));
+    }
+    if buf.remaining() < count * MIN_BEAT_BYTES {
+        return Err(short());
+    }
+    let mut beats = Vec::with_capacity(count);
+    for _ in 0..count {
+        let body = take_block(&mut buf)?;
+        let beat = decode_request(body)?;
+        if !matches!(&beat.body, Request::Append(rpc) if rpc.entries.is_empty()) {
+            return Err(invalid("a heartbeats body holds something else".into()));
+        }
+        beats.push(beat);
+    }
+    expect_empty(&buf)?;
+    Ok((beats, wait, deadline))
+}
+
+/// One answer body for each heartbeat of a `BEATS` body, in its order.
+pub(crate) fn encode_beats_reply(answers: &[Result<RaftReply, Refused>]) -> Bytes {
+    let mut buf = BytesMut::new();
+    buf.put_u8(LAYOUT);
+    buf.put_u8(BEATS_TAKEN);
+    buf.put_u16(answers.len() as u16);
+    for answer in answers {
+        let body = encode_reply(answer);
+        buf.put_u32(body.len() as u32);
+        buf.extend_from_slice(&body);
+    }
+    buf.freeze()
+}
+
+/// The answers to a `BEATS` body of `count` heartbeats. Any other count is
+/// refused: an answer must not be matched to the wrong group.
+pub(crate) fn decode_beats_reply(
+    mut buf: Bytes,
+    count: usize,
+) -> io::Result<Vec<Result<RaftReply, Refused>>> {
+    if buf.get(1) != Some(&BEATS_TAKEN) {
+        // The whole body refused, as one it could not read is.
+        return match decode_reply(buf)? {
+            Err(refused) => {
+                let reason = refused.to_string();
+                Ok((0..count)
+                    .map(|_| Err(Refused::Unreachable(reason.clone())))
+                    .collect())
+            }
+            Ok(_) => Err(invalid(
+                "a heartbeats body was answered with one answer".into(),
+            )),
+        };
+    }
+    expect_layout(&mut buf)?;
+    buf.advance(1);
+    let answered = usize::from(take_u16(&mut buf)?);
+    if answered != count {
+        return Err(invalid(format!(
+            "{answered} answers came back for {count} heartbeats"
+        )));
+    }
+    let mut answers = Vec::with_capacity(count);
+    for _ in 0..count {
+        answers.push(decode_reply(take_block(&mut buf)?)?);
+    }
+    expect_empty(&buf)?;
+    Ok(answers)
 }
 
 fn put_append_result(buf: &mut BytesMut, result: &AppendResult<ShardTypes>) -> io::Result<()> {
@@ -580,6 +835,13 @@ const ENTRY_COMMIT: u8 = 8;
 /// a build without it refuses the entry rather than store the write as a
 /// client record that no group table folds.
 const ENTRY_GROUP: u8 = 9;
+/// A record of a conditional batch of more than one record: a flag byte
+/// (1 when the batch's expected offset follows, 0 for a piece read back
+/// from the log), the offset, then the piece's position and the batch's
+/// length, each a u32, then laid out as [`ENTRY_RECORD`]. A new tag so a
+/// build without it refuses the entry rather than store a piece as a plain
+/// record its readers would show apart from the rest of its batch.
+const ENTRY_COND_PIECE: u8 = 10;
 /// [`ENTRY_ATTRIBUTED`] flags.
 const HAS_PUBLISHER: u8 = 1;
 const HAS_HEADERS: u8 = 2;
@@ -617,6 +879,34 @@ fn put_entry(buf: &mut BytesMut, entry: &EntryOf<ShardTypes>) -> io::Result<()> 
             }
             // A record of no producer's batch keeps the layout it always had.
             match (command.producer, command.expected) {
+                _ if let Some(cond) = command.cond => {
+                    if command.group
+                        || command.commit
+                        || command.trim.is_some()
+                        || command.producer.is_some()
+                    {
+                        return Err(invalid(
+                            "a conditional piece names a group, a commit, a trim or a producer"
+                                .to_string(),
+                        ));
+                    }
+                    if cond.len < 2 || cond.position >= cond.len {
+                        return Err(invalid(format!(
+                            "piece {} of {} is no conditional batch's",
+                            cond.position, cond.len
+                        )));
+                    }
+                    buf.put_u8(ENTRY_COND_PIECE);
+                    match command.expected {
+                        Some(expected) => {
+                            buf.put_u8(1);
+                            buf.put_u64(expected);
+                        }
+                        None => buf.put_u8(0),
+                    }
+                    buf.put_u32(cond.position);
+                    buf.put_u32(cond.len);
+                }
                 _ if command.group
                     && (command.commit
                         || command.trim.is_some()
@@ -716,7 +1006,12 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
             let tag = take_u8(buf)?;
             if !matches!(
                 tag,
-                ENTRY_RECORD | ENTRY_SEQUENCED | ENTRY_PIECE | ENTRY_CONDITIONAL | ENTRY_COMMIT
+                ENTRY_RECORD
+                    | ENTRY_SEQUENCED
+                    | ENTRY_PIECE
+                    | ENTRY_CONDITIONAL
+                    | ENTRY_COMMIT
+                    | ENTRY_COND_PIECE
             ) {
                 return Err(invalid(format!("{tag} is not a record a publisher names")));
             }
@@ -726,7 +1021,7 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
             EntryOf::<ShardTypes>::new_normal(log_id, command)
         }
         tag @ (ENTRY_RECORD | ENTRY_SEQUENCED | ENTRY_PIECE | ENTRY_CONDITIONAL | ENTRY_TRIM
-        | ENTRY_COMMIT | ENTRY_GROUP) => {
+        | ENTRY_COMMIT | ENTRY_GROUP | ENTRY_COND_PIECE) => {
             EntryOf::<ShardTypes>::new_normal(log_id, take_command(buf, tag)?)
         }
         2 => {
@@ -745,9 +1040,29 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
 
 /// A record entry's body after its tag `tag`.
 fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
-    let expected = match tag {
-        ENTRY_CONDITIONAL => Some(take_u64(buf)?),
-        _ => None,
+    let (expected, cond) = match tag {
+        ENTRY_CONDITIONAL => (Some(take_u64(buf)?), None),
+        ENTRY_COND_PIECE => {
+            let expected = match take_u8(buf)? {
+                0 => None,
+                1 => Some(take_u64(buf)?),
+                other => return Err(invalid(format!("{other} is not a piece's offset flag"))),
+            };
+            let cond = CondPlace {
+                position: take_u32(buf)?,
+                len: take_u32(buf)?,
+            };
+            // The same shape the log's codec stores, so a frame no leader
+            // sends is refused here rather than at the follower's append.
+            if cond.len < 2 || cond.position >= cond.len {
+                return Err(invalid(format!(
+                    "piece {} of {} is no conditional batch's",
+                    cond.position, cond.len
+                )));
+            }
+            (expected, Some(cond))
+        }
+        _ => (None, None),
     };
     let trim = match tag {
         ENTRY_TRIM => Some(take_u64(buf)?),
@@ -786,6 +1101,7 @@ fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
         publisher: None,
         headers: None,
         written: None,
+        cond,
     })
 }
 

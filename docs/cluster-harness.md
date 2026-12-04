@@ -274,6 +274,14 @@ broker, both ways, while it keeps running and heartbeating. They work through
 the broker's test-only partition file (`FELIX_PEER_PARTITION_FILE`), so a
 severed request fails at once rather than timing out.
 
+Only debug brokers and brokers built with felix-broker-service's
+`fault-injection` feature read that file. A release broker has no partition
+code and ignores the variable. Every harness build in `Taskfile.yml` and CI
+passes `--features fault-injection`, so an optimised harness run keeps it too.
+Before writing a partition, the harness checks that the broker binary carries
+the partition code, and fails the test if it does not. A partition test can
+therefore never pass against a broker that severed nothing.
+
 ### The fault API
 
 Every fault above, and the ones below, is also a value. `Cluster::inject`
@@ -303,12 +311,20 @@ cluster.heal_all().await?;
 | `Refuse { node, peers }` | `node`'s own requests to `peers` fail at once | Partition file |
 | `Suspend { node }` | `SIGSTOP`: alive, silent, holding its lease | Signal |
 | `Clock { process, fault }` | Time stepped (`StepMillis`, forward only on a broker) or running at a `Rate` | Clock fault file |
-| `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once (`FailOnce`) | Storage fault file |
-| `Write { node, fault }` | Segment writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO` (`IoOnce`) | Storage fault file |
+| `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once: the next flush of any file (`FailOnce`), the next segment flush (`SegmentFailOnce`) or the next mark flush (`MarkFailOnce`) | Storage fault file |
+| `Write { node, fault }` | Segment and Raft mark writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO`: the next write of either kind (`IoOnce`), the next segment append (`SegmentIoOnce`) or the next mark write (`MarkIoOnce`) | Storage fault file |
+| `WithholdVoter { to, voter }` | A Raft leader sends `to` no membership entry with `voter` among its voters, and no entry after one | Withhold file |
 
 An endpoint is a broker (`Endpoint::node(id)`) or the control plane. A fault
 naming a broker the cluster does not have, or a link fault on a cluster
 started without proxies, is an error rather than a no-op.
+
+The partition, clock and storage faults are files the broker re-reads while
+it runs. The harness replaces such a file by rename, so the broker reads the
+old contents or the new ones. Written in place, the file is empty for a
+moment, and an empty partition file severs nothing: a leader cut off from the
+group could hear the newer term in that moment, and a test of the cut would
+then be testing something else.
 
 `Suspend` signals the broker's process alone. Brokers start no children, so
 that is the whole of it, and they stay in the harness's process group so a
@@ -382,7 +398,8 @@ because cluster tests are `#[serial]`.
 The fault seam is compiled into debug builds and builds with felix-common's
 `fault-injection` feature. A plain release build has no such module: it reads
 the real clocks directly and ignores `FELIX_CLOCK_FAULT_FILE`. The brokers the
-harness starts are debug builds; to skew the in-process control plane from an
+harness starts are debug builds or built with `--features fault-injection`; to
+skew the in-process control plane from an
 optimised test build, enable felix-cluster's `fault-injection` feature, or a
 control-plane clock fault is an error.
 
@@ -416,27 +433,35 @@ alike:
 ```text
 fsync_delay_ms=300   # each flush waits first
 fsync=fail           # every flush fails with EIO; or fail_once for the next one only
+fsync_to=segments    # only the flushes that make segment appends durable fail; or marks; any by default
 generation=1         # a new value arms fail_once again
 ```
 
 A failure is reported instead of flushing; the dirty pages are not dropped.
-The fault is process-wide: `fail_once` fails whichever flush on that broker
-comes next, on any of its logs.
+The fault is process-wide: without `fsync_to`, `fail_once` fails whichever
+flush on that broker comes next, on any of its logs. A failed Raft mark flush
+stops the member, and it opens again once the mark file is rewritten from the
+marks it last synced, so its later acknowledgements are sound. A test that
+means to fail a log's own flush sets `fsync_to=segments` (`SegmentFailOnce`).
 
 The same file fails segment writes, the one `write` each appended batch
-makes, whether the broker leads the log or follows it:
+makes, whether the broker leads the log or follows it, and Raft mark writes:
 
 ```text
-write=enospc         # every segment write fails with ENOSPC; or eio
-write=eio_once       # the next segment write fails with EIO, later ones succeed
+write=enospc         # every segment and mark write fails with ENOSPC; or eio
+write=eio_once       # the next such write fails with EIO, later ones succeed
+write_to=segments    # only segment appends fail; or marks; any by default
 write_generation=1   # a new value arms eio_once again
+rewind=fail          # the rewind after a failed write fails too, poisoning the log
 write_delay_ms=200   # each segment write waits first, like a throttled write()
 ```
 
 A failed write lands the first half of its batch and then reports, as a disk
 that fills mid-write does, so the test exercises the writer's rewind rather
-than a write that did nothing. Index writes, flushes and the small metadata
-files are not affected. The file is re-read on the next write or flush once
+than a write that did nothing. A failed mark write stops every Raft member
+on the broker until the mark file is rewritten, so a test of one failed
+append sets `write_to=segments`. Index writes, flushes and the other small
+metadata files are not affected. The file is re-read on the next write or flush once
 50 ms have passed.
 
 The same file cuts the power, for a broker started with
@@ -480,8 +505,16 @@ fail on the disk.
 > `a_retry_after_a_failed_fsync_is_not_trusted` -- after one failed fsync the
 > log stays stopped, though the next fsync would succeed.
 
-> `a_quorum_leader_with_a_failed_fsync_does_not_ack` -- a `Quorum` leader whose
-> own flush fails does not acknowledge, whatever its followers hold.
+> `a_quorum_leader_whose_fsync_fails_first_does_not_ack` -- a `Quorum` leader
+> whose fsync fails before either follower has synced the record does not
+> acknowledge it, and its copy stops.
+
+> `a_quorum_ack_after_the_leaders_fsync_failed_is_held_by_the_followers` -- a
+> `Quorum` ack means a majority fsynced the record, and the two followers are
+> a majority without the leader. When they sync it before the leader's own
+> fsync fails, the publish is acknowledged and the leader's copy stops. With
+> the old leader stopped, the new leader holds the record at the acked offset,
+> and still does after both followers restart.
 
 > `a_full_disk_fails_the_publish_and_leaves_no_trace` -- a publish whose write
 > hits `ENOSPC` is refused as `storage`, `outcome_unknown`; after healing the
@@ -501,9 +534,30 @@ fail on the disk.
 
 All three files are read only when their variable is set. The harness sets
 them for every broker it starts and writes them only to inject a fault. A
-release build compiles the clock and storage seams out and ignores their
-files; the partition file is honoured in any build, and a deployment that does
-not set it pays nothing for it.
+release build without `fault-injection` compiles all three seams out and
+ignores their files.
+
+#### Voter changes
+
+`WithholdVoter { to, voter }` holds a Raft voter change open. Every broker
+gets the same line in its withhold file (`FELIX_RAFT_WITHHOLD_FILE`), so
+whichever broker leads the group sends `to` no membership entry that has
+`voter` among its voters. Entries after that one are held back too, since a
+member takes entries in order. An append cut down to nothing fails as
+unreachable, and openraft retries it until the fault is healed.
+
+A seat move changes one voter at a time, so with the grown voter set kept
+from enough members it is written on the leader and never committed. That is
+the window `raft_shards/window.rs` kills the old leader and the destination
+in. Slowing a member's fsync cannot hold it open: the group storms on its
+vote saves and elects no one.
+
+The leader counts what the fault did, by member:
+`felix_broker_raft_fault_withheld_total{to}` for each append it cut, and
+`felix_broker_raft_fault_change_delivered_total{to}` for each append that
+carried such a voter change whole and was acknowledged past it. A test waits
+on both to know the window is open. Like the partition, the harness checks
+that the broker binary carries the code before it writes the file.
 
 #### Older and newer brokers
 
@@ -526,12 +580,6 @@ their pre-votes out together. A release build ignores it.
 > and finalizing is refused while it serves. Upgraded again, the feature is
 > finalized and every gate opens; after that the old build is refused, and
 > the upgraded one rejoins with the gate open.
-
-`ClusterConfig::joint_fence` turns joint fences on. A broker reports
-`joint_fence` once `FELIX_INTERNAL_ELECTION` is on, so every broker offers
-`ELECTION`, and `Cluster::start` finalizes the feature with the rest, after
-`generation_start` and `majority_ack`, before it returns. It needs a debug-build broker, since a
-release build ignores `FELIX_TEST_FLEET_FEATURES`.
 
 ## The failover demo
 
@@ -613,30 +661,43 @@ being discarded, so that reason exists to be quoted.
 ### Raft shards
 
 `tests/raft_shards.rs` runs durable stream shards on per-shard Raft
-(`FELIX_SHARD_ENGINE=raft`), and so do the Kafka and MQTT failover tests in
+(the only engine), and so do the Kafka and MQTT failover tests in
 `tests/failures` whose names end in `on_a_raft_shard...`. They return at once unless
-`FELIX_TEST_RAFT_SHARDS=1` is set, because they need a broker built with the
-`raft` cargo feature and the default build has none:
+`FELIX_TEST_RAFT_SHARDS=1` is set; CI runs them in their own job. The default
+broker build includes the Raft engine.
+
+Raft is the only shard engine, and the harness starts every broker and the
+control plane on it. `FELIX_TEST_SHARD_ENGINE=hybrid` panics at the first
+cluster start: the hybrid cannot start (`docs/hybrid-retirement.md`). Unset or
+`raft` runs Raft. A cluster starts new, so the control plane finalizes the
+new-cluster fleet features at the first registration; `ClusterConfig::upgraded_fleet`
+starts it as an upgraded fleet instead, with none finalized. `Cluster::wait_for_replication`
+waits for the member that leads the stream's shard 0 (each broker's
+`shard_inspect` answer carries its member's role, leader and log index) and
+for a majority of the group to hold the log through the leader's last entry.
+CI runs every suite on Raft, which gates a merge.
 
 ```bash
-cargo build -p felix-broker-service --bin felix-broker --features raft
+cargo build -p felix-broker-service --bin felix-broker
 FELIX_TEST_RAFT_SHARDS=1 cargo test -p felix-cluster --test raft_shards
 FELIX_TEST_RAFT_SHARDS=1 cargo test -p felix-cluster --test failures -- on_a_raft_shard
 ```
-
-A cluster with any Raft broker gets a Raft control plane too, unless
-`ClusterConfig::control_plane_engine` names one: a broker refuses a control
-plane whose identity names another engine, and a Raft group forms only on a
-target the control plane stores, which a hybrid control plane never does.
 
 Build the broker without the feature again before running the other cluster
 tests. In CI the `cluster-raft` job ("Cluster tests (Raft shards)") does
 both steps on every code change. It reports and does not gate a merge yet.
 
-`Cluster::start` normally waits for every replicated shard's leader to
-report its replicas to the control plane. A cluster whose brokers run Raft
-skips that wait: a Raft shard reports none, and the start still waits for a
-publish to be accepted.
+A Raft start waits last for the first hand-overs. The broker that forms a
+group leads its first term and then hands over to the broker placement
+names ([per-shard-raft.md](per-shard-raft.md), "Leaders follow placement").
+Until that lands, `Cluster::owner` names a broker that does not lead yet, the
+leader a test reads can move, and a publish sent during the election is
+refused as not ready. So `Cluster::start` calls
+`Cluster::await_raft_leaders_placed` (60 s) and fails, naming the shard, if a
+hand-over does not land (#3157). A test about the hand-over itself sets
+`ClusterConfig::pending_raft_hand_overs` to start without the wait. A stream
+made later with `Cluster::create_stream` is not covered: call
+`await_raft_leaders_placed` once it is placed.
 
 `Cluster::create_stream` creates a stream on a running cluster and waits for
 nothing. A test that needs a shard placed on fewer brokers than its stream
@@ -663,14 +724,18 @@ hundreds of shards still serves a small, latency-critical one on time. It
 guards against the failure behind #1760: at felixd's scale, a lease cache's
 renewals waited longer than the lease TTL while every broker stayed up, no
 leader changed and nothing was logged at ERROR. (felixd is a workload runner
-built on Felix that keeps its leases in a Felix cache.) Three causes were found:
+built on Felix that keeps its leases in a Felix cache.) The causes found in
+0.7's replication engine are gone with it. Two were found on Raft:
 
-- Each broker's replication driver ships at most 16 shards at a time (its
-  pass slots), and it kept giving those slots to the same busy shards (#1794).
-- A follower's request to a broker could wait on a control-plane read, which
-  held up every other request on the same broker-to-broker connection (#1791).
-- The fences a leader sends to confirm a read waited behind the fences of newly
-  promoted shards on that connection (#1796).
+- Opening each new shard's copy synced its directory, copy file and
+  log on a runtime worker, one shard after another. Every task queued on that
+  worker, the peer transport's included, waited out the fsyncs, and the
+  canary's reads, a heartbeat round each, took 2 to 2.8 s (#3032).
+- A cache group's core shared a thread with stream groups being
+  opened, and answered the read's heartbeats late (#3470). Cache groups got
+  threads of their own, but only where stream groups had them, and those
+  start at eight cores. On the 4-core CI runner the lease cache was back on
+  the broker runtime, and reads took up to 2.7 s (#3577).
 
 The test starts three brokers with the fleet features felixd finalizes and a
 one-shard `Quorum` cache with three replicas, `leases`. A canary renews four
@@ -724,8 +789,8 @@ because the entry has expired, whatever the timings were.
 
 Reads stay under 0.4 s on a saturated runner. Starvation looks different: the
 canary's renewals and reads time out at 5 to 6 s, several rounds in a row.
-Without the #1799 and #1800 fixes, reads queued behind other shards' fences
-took 2.5 to 2.7 s. Without the #1801 fix they took 5 to 6 s.
+With copies opened on a runtime worker (#3032), a few reads in each run took 2
+to 2.8 s.
 
 The idle samples are printed next to the loaded ones for comparison but are
 not judged, because one slow idle sample on a busy runner says nothing about
@@ -739,10 +804,7 @@ the load.
 `scale-nightly.yml` can also run the per-PR variant on dispatch, with
 `variant=per-pr`.
 
-The appended count matters more than the stream count. Starvation needs more
-shards with work on one leader than the replication driver's 16 pass slots.
-Both variants append to 96 streams, about 32 per leader, twice the slots. At 32
-appended (about 11 per leader) a broker without the #1794 fix still passed.
+Both variants append to 96 streams, about 32 per leader.
 
 Run them locally with:
 
@@ -765,7 +827,7 @@ as dispatch inputs, plus `variant` (`nightly` or `per-pr`).
 ### Reading a failure
 
 Every run prints one line, pass or fail, and a failure adds a second. These are
-the per-PR size on a broker without the #1794 fix:
+the per-PR size on a starved broker:
 
 ```text
 lease canary: Load { streams: 600, appended: 96, hold: 30s }: created in 371.4ms; appends 2503 ok, 6661 failed; renewals idle [n=21 p50=6.8ms p99=29.3ms max=29.3ms] loaded [n=31 p50=63.9ms p99=5.2s max=5.2s] bound 4.0s; reads idle [n=21 p50=4.5ms p99=6.1ms max=6.1ms] loaded [n=31 p50=17.6ms p99=6.0s max=6.0s] bound 2.0s; 4 lapse(s)
@@ -775,24 +837,43 @@ the lease canary failed: 4 lease(s) lapsed: lease-0 renewal 14 (gone on the read
 Requests give up after 5 to 6 s, so a slowest sample of 5 to 6 s means
 requests that waited about as long as a lease lives.
 
-`idle` is the quiet phase and `loaded` everything sent after the first create. A
-failure adds the problems and each broker's `quorum wait timed out` warnings.
-Those name the shard that waited and two counters: `driver_scan` is how many
-times the leader's replication driver has scanned its shards, and
-`shard_last_scan` is the scan that last gave this shard a pass. A gap of
-hundreds of scans with both followers caught up means the shard never got a
-pass slot, which is the #1794 shape. Long waits with no such gap point at the
-peer lanes (#1791, #1796) or at the leader's apply. Failed appends are not
-judged: a stream still being placed refuses for a while.
+`idle` is the quiet phase and `loaded` everything sent after the first create.
+Failed appends are not judged: a stream still being placed refuses for a while.
 
 A failed nightly run opens an issue labelled `scale-nightly`, or comments on
 the open one, with the summary line; the next green run closes it. Its
 `scale-logs-*` artifact holds every broker's log.
 
+
+## Failover at scale
+
+`crates/testing/felix-cluster/tests/scale/failover_heal.rs` checks that every
+shard a killed broker led serves again, with many shards on one leader. It
+starts three brokers and 300 `Quorum` streams with three replicas, while a
+client keeps publishing to every stream every 200 ms. It kills the broker that
+leads the most shards, and fails when any of that broker's shards takes no
+publish within 90 s of the kill, or any shard takes none within 45 s of the
+broker's restart. The groups elect their own leaders, so the broker to kill is
+read from the members' own reports, not from placement.
+
+The test is `#[ignore]`. `.github/workflows/scale-nightly.yml` runs it on
+dispatch with `variant=failover`, on a release build; `gate-failover.yml` runs it against the last
+release for the failover gate. Run it by hand with:
+
+```bash
+cargo build --release -p felix-broker-service --bin felix-broker
+cargo test --release -p felix-cluster --test scale -- --include-ignored --nocapture \
+  failover_heal::
+```
+
+`FELIX_SCALE_STREAMS` changes the stream count without a rebuild. Each run
+prints a `failover heal:` line for the outage and for the restart, with the
+p50, p99 and slowest time to a first publish and the shards still silent.
+
 ## Fault campaigns
 
 `felix_cluster::history` runs clients against `Quorum` streams and a `Quorum`
-cache, on the lease or lease-free path, while a nemesis
+cache while a nemesis
 kills, pauses and partitions brokers at random, and with
 `RandomNemesis::all_faults` also injects the link, clock and disk faults
 above through `Cluster::inject`. It then checks the recorded history for lost,
@@ -803,18 +884,18 @@ built from this crate's `Fault` values. See
 [the history checker](history-checker.md).
 
 One of its faults, `ElectWithoutControlPlane`, tests leader election among
-replicas. It needs the `replica_election` feature, so only
-`RandomNemesis::election()` picks it, and the campaign then starts brokers
-with election on. The fault waits until the chosen leader's shards have a
-caught-up replica, calls `crash_control_plane`, then `kill_node`s the
-leader. While the control plane stays down, the campaign waits up to 20s for
-another broker to log opening each of those shards at a later generation and
-take a probe. Healing may `start_node_unready` the killed broker first, then
+replicas, and `RandomNemesis::election()` picks it. The fault waits until the
+chosen leader's shards each have a leader with a majority holding its commit
+index, calls `crash_control_plane`, then `kill_node`s the leader. While the
+control plane stays down, the campaign waits up to 20s for another member to
+lead each of those shards at a later term, take a probe, and log its open at
+that term. Healing may `start_node_unready` the killed broker first, then
 calls `recover_control_plane` and waits for the broker. The campaign also
 reads every broker's log for the shards each one opened, so the checker can
-fail a run where two brokers opened one shard at the same generation. The
-whole sequence is in "Elections without the control plane" in the history
-checker doc.
+fail a run where two brokers opened one shard in the same term. It reads
+leadership from each member's own report rather than placement. The whole
+sequence is in "Elections without the control plane" and "Liveness" in the
+history checker doc.
 
 ## The conformance suite
 
@@ -872,6 +953,18 @@ let cluster = Cluster::start(ClusterConfig::default()).await?;
 let (owner, non_owner) = cluster.owner_and_non_owner("orders").await?;
 cluster.publish_via(&non_owner, "orders", payload).await?;
 ```
+
+To read back what a broker holds, use `Cluster::whole_replay_on` (or
+`whole_replay_of_shard`), not a loop over `next_event` that stops at the first
+thing that is not an event. A broker that is still settling can end a replay
+part way through the history: a follower refused its read index, a leader whose
+term is not open yet. It ends the event stream with `shard_moved`, and the
+client is meant to resume. The records read up to then are a prefix, and a test that asserts on
+them reports acknowledged records as lost when none were (#3112).
+`replay::drain` returns an error for a subscription that was lost or ended, and
+`whole_replay_on` starts the replay again until one runs to its end. A helper
+that reads until it has the records it wants and retries otherwise is fine as
+it is.
 
 `Cluster::metric` reads a counter or gauge from one broker's `/metrics`, and
 returns `None` when it was never recorded, which for a counter is the

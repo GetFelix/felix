@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::log::SegmentDescriptor;
-use crate::segment::format::{SEGMENT_HEADER_LEN, record_header_len};
+use crate::segment::format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN};
 
 /// Environment variable naming the compaction budget, in bytes per second.
 pub(crate) const BYTES_PER_SEC_ENV: &str = "FELIX_STORAGE_COMPACTION_BYTES_PER_SEC";
@@ -134,6 +134,17 @@ impl Compactor {
         }
     }
 
+    /// End every pass where it stands, as a dying process would, so a test
+    /// can open the logs again with nothing still writing to them.
+    #[cfg(test)]
+    pub(crate) async fn kill(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock());
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// Park every pass at its next budget check until [`Compactor::release`].
     /// Stands in for a compaction that is arbitrarily slow.
     #[cfg(test)]
@@ -153,7 +164,7 @@ pub(crate) fn payload_bytes(segment: &SegmentDescriptor) -> u64 {
     let records = segment.last_offset + 1 - segment.base_offset;
     segment
         .size_bytes
-        .saturating_sub(SEGMENT_HEADER_LEN + records * record_header_len(segment.version))
+        .saturating_sub(SEGMENT_HEADER_LEN + records * RECORD_HEADER_LEN)
 }
 
 fn configured_bytes_per_sec() -> u64 {

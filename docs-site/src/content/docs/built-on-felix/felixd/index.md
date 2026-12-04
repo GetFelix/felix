@@ -32,48 +32,48 @@ something is not built, a page says so and links the felixd issue.
 
 ## What runs today
 
-- **Agents.** `felixd agent` watches the `workloads` cache, claims the lease of
+- Agents. `felixd agent` watches the `workloads` cache, claims the lease of
   each workload nobody holds and runs it while the lease holds. Several agents
   spread the workloads between them. When a node stops renewing, another node
   claims its workloads within one lease TTL (10 seconds by default).
-- **Exactly-once output.** A new owner writes a claim record to the workload's
+- Exactly-once output. A new owner writes a claim record to the workload's
   output stream before it does anything else. A node that was frozen past its
   lease and wakes up finds its writes refused, even if the new owner has not
   written an output yet. Lost answers, partial batches and crashes between an
   append and its answer do not duplicate or drop an output.
-- **Snapshots and resume.** The workload's state is saved in chunks, only the
+- Snapshots and resume. The workload's state is saved in chunks, only the
   chunks that changed are written again, and a new owner restores the latest
   snapshot and runs the inputs after it.
-- **Replay.** `felixd replay` rebuilds a workload as of an input offset or a
+- Replay. `felixd replay` rebuilds a workload as of an input offset or a
   time. With `--diff` it compares a replay with the recorded outputs, and with
   `--module` it runs a different module over the recorded inputs, which checks
   an upgrade before it goes live.
-- **Checking.** `felixd check` replays each workload over its input and
+- Checking. `felixd check` replays each workload over its input and
   reports gaps, duplicates, records out of order, epoch regressions and outputs
   that differ.
-- **Pipelines and several inputs.** A workload can read another workload's
+- Pipelines and several inputs. A workload can read another workload's
   output, or several streams at once. The holder records the order it stepped
   them in, so a new owner, a replay and `felixd check` see the same order.
   Pipelines survive failover at every stage.
-- **Operations.** `felixd ps` shows every workload's state and holder and how
+- Operations. `felixd ps` shows every workload's state and holder and how
   far behind it is. `felixd drain` hands a node's workloads over before you
   stop it. Agents expose Prometheus metrics, and `felixd agent` releases its
   leases on SIGTERM as well as Ctrl-C. A scheduler, itself a felixd workload,
   can assign workloads to nodes, with first claim wins as the fallback.
-- **Roles and admission.** `felixd init` sets up a namespace with roles for nodes,
+- Roles and admission. `felixd init` sets up a namespace with roles for nodes,
   submitters and a workload called admission, which decides who may run what by the
   publisher of each request. Without it an operator submits directly.
-- **Trimming history.** Old snapshots, merge log records and inputs can be
+- Trimming history. Old snapshots, merge log records and inputs can be
   deleted below every reader's floor. See
   [Running felixd](/built-on-felix/felixd/running/#trimming-history) for what it needs.
-- **Workload contract.** Named and keyed outputs, rejection of a single input
+- Workload contract. Named and keyed outputs, rejection of a single input
   without failing the workload, chunked snapshots and the authenticated
   publisher of each input. These pages teach contract 0.3, and felixd still runs 0.2.
-- **Release binaries and operator docs.** Releases have builds for Linux and
+- Release binaries and operator docs. Releases have builds for Linux and
   macOS, a compose file starts a three-node cluster, and
   [`docs/operating.md`](https://github.com/GetFelix/felixd/blob/main/docs/operating.md)
   covers running one.
-- **A formal model and tests that kill nodes.** A TLA+ model of the lease,
+- A formal model and tests that kill nodes. A TLA+ model of the lease,
   fence, snapshot and failure paths is checked in CI. A three-node failover test
   that keeps killing the node holding the most leases runs on every pull
   request and ends with `felixd check`.
@@ -109,7 +109,7 @@ or stream in one tenant and namespace. A node can lose its disk and rejoin.
 | Snapshots | A durable single-shard stream per workload |
 | Surviving a broker's loss | `Quorum` streams and caches |
 | Replay to a time | `offset_for_time` and range reads |
-| What each node may write | [RBAC](/features/security/) grants on the node's token |
+| What each node may write | [RBAC](/security/authentication/) grants on the node's token |
 
 [How it works](/built-on-felix/felixd/how-it-works/) follows a workload through
 these.
@@ -124,14 +124,14 @@ writes exactly what the new owner would have, so the new owner skips past it.
 Replay rebuilds a past state by running the recorded inputs again. A program
 that could behave differently the second time breaks all three.
 
-WebAssembly is how felixd enforces that rather than asks for it. A workload may
+WebAssembly lets felixd enforce that instead of asking for it. A workload may
 import nothing, so it has no clock, randomness, files or network, and anything
 it needs from outside, the current time included, arrives as an input record.
 Wasm floating point is deterministic apart from NaN bit patterns, which the
 runtime canonicalizes. Each call runs under a fuel limit and a memory limit, and
 the same module runs on any CPU in the cluster.
 
-Wasm is where felixd starts, not the only kind of program the design runs.
+Wasm is only where felixd starts.
 Programs that need the outside world come later, with every response recorded
 as an input so they replay exactly. Existing native binaries come after that,
 with checkpoint and restart instead of replay. Neither exists yet.
@@ -143,7 +143,7 @@ log. Every change to the system would be a durable, ordered record: what should
 run, where it runs, what each program received and what it produced. Everything
 else would be derived from that log and could be rebuilt from it. That is what
 would make failover, migration, time travel and an audit trail one mechanism
-rather than four features.
+instead of four features.
 
 The design lists the steps: deterministic workloads (what exists now), then
 placement decided through records on the log, then services that answer

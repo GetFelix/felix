@@ -14,7 +14,6 @@
 //! engine marker last, so a marked directory has all of it on disk and an
 //! unmarked one is started again from the beginning.
 
-pub mod seal;
 #[cfg(test)]
 mod tests;
 
@@ -24,9 +23,9 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::ballot::{self, Ballot};
+use super::dir_lock::DirLock;
 use super::engine_marker;
 use super::replica_state::{self, ReplicaState};
-use super::set;
 use crate::log::{AppendOnlyLog, LogConfig, LogRecord, Offset, ReadRange, RecordMark};
 use crate::raft_log::{
     SnapshotId, SnapshotStore, StoredSnapshot, store_purged, term_of_generation,
@@ -159,11 +158,8 @@ impl SwitchBase {
         if take(4) != SEAL_MAGIC || take(1) != [SEAL_VERSION] || generation == 0 {
             return None;
         }
-        // The header's generation must agree where the segment keeps one.
-        if record
-            .generation
-            .is_some_and(|stamped| stamped != generation)
-        {
+        // The header's generation must agree.
+        if record.generation != generation {
             return None;
         }
         let start = word(take(8));
@@ -324,6 +320,7 @@ fn hash_mark(hash: &mut Sha256, mark: RecordMark) {
             (u64::from(piece.position) << 32) | u64::from(piece.len),
         ),
         RecordMark::Group => (10, 0, 0, 0),
+        RecordMark::CondPiece(piece) => (11, u64::from(piece.position), u64::from(piece.len), 0),
     };
     hash.update([kind]);
     for word in [a, b, c] {
@@ -364,11 +361,13 @@ fn hash_bytes(hash: &mut Sha256, bytes: Option<&[u8]>) {
 /// 3. Write the snapshot, then the purged id at the base.
 /// 4. Write the vote at the base's term for this member, and the commit at
 ///    the base.
-/// 5. Remove the hybrid's replica-set file.
+/// 5. Remove the files the hybrid kept that Raft does not (`retired`).
 /// 6. Write the engine marker with the base.
 ///
 /// No log may have the directory open: the caller closes the hybrid's
-/// first.
+/// first. The directory is locked before the marker is read and stays
+/// locked to the last step, so another open is refused with
+/// [`io::ErrorKind::ResourceBusy`] meanwhile.
 ///
 /// A crash anywhere before 6 leaves an unmarked directory, and calling
 /// this again redoes every step with the same result. A directory already
@@ -397,6 +396,7 @@ pub async fn start_voter(
             snapshot.last, base.offset
         )));
     }
+    let lock = DirLock::take(dir)?;
     match engine_marker::read_marker(dir, label)? {
         None => {}
         Some(Some(found)) if found == (base.generation, base.offset) => return Ok(Ok(())),
@@ -416,12 +416,14 @@ pub async fn start_voter(
             return Ok(Err(NotAVoter::SideDiffers { log }));
         }
     }
-    if let Err(not) = check_and_cut(dir, label, hybrid, base).await? {
-        return Ok(Err(not));
-    }
+    let lock = match check_and_cut(dir, label, hybrid, base, lock).await? {
+        (Ok(()), lock) => lock,
+        (Err(not), _) => return Ok(Err(not)),
+    };
     crash_point(1)?;
     write_member_state(dir, label, base, term, vote_for, snapshot).await?;
     engine_marker::mark_switched(dir, base.generation, base.offset)?;
+    drop(lock);
     Ok(Ok(()))
 }
 
@@ -442,7 +444,8 @@ pub(crate) async fn side_holds(log: &DiskLog, range: &SideRange) -> Result<bool>
 async fn check_side_dir(side: &SideDir<'_>, range: &SideRange) -> Result<bool> {
     let log = DiskLog::open(side.dir, side.label, without_retention(side.config.clone()))?;
     let held = side_holds(&log, range).await;
-    let shut = log.shutdown().await;
+    // Closed, so the directory's lock is free for the next step's open.
+    let shut = log.close().await;
     let held = held?;
     shut?;
     Ok(held)
@@ -467,8 +470,9 @@ async fn check_and_cut(
     label: &str,
     hybrid: LogConfig,
     base: &SwitchBase,
-) -> Result<std::result::Result<(), NotAVoter>> {
-    let log = DiskLog::open(dir, label, without_retention(hybrid))?;
+    lock: DirLock,
+) -> Result<(std::result::Result<(), NotAVoter>, DirLock)> {
+    let log = DiskLog::open_holding(dir, label, without_retention(hybrid), None, lock)?;
     let checked = check(dir, &log, base).await;
     let cut = match checked {
         Ok(Ok(())) => match retain_between_check_and_cut(&log).await {
@@ -477,11 +481,11 @@ async fn check_and_cut(
         },
         _ => Ok(()),
     };
-    let shut = log.shutdown().await;
+    let shut = log.close_keeping_lock().await;
     let checked = checked?;
     cut?;
-    shut?;
-    Ok(checked)
+    let lock = shut?.ok_or_else(|| invalid(format!("{label}: closed under the switch")))?;
+    Ok((checked, lock))
 }
 
 async fn check(
@@ -522,7 +526,7 @@ async fn check(
     let is_seal = at_base.first().is_some_and(|record| {
         record.offset == base.offset
             && record.mark == RecordMark::GenerationStart
-            && record.generation == Some(base.generation)
+            && record.generation == base.generation
     });
     if !is_seal {
         return Ok(Err(NotAVoter::NotTheSeal {
@@ -595,7 +599,7 @@ async fn write_member_state(
         },
     )?;
     crash_point(5)?;
-    set::remove(dir)?;
+    super::retired::remove(dir)?;
     crash_point(6)?;
     Ok(())
 }

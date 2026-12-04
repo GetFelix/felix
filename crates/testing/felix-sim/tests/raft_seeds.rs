@@ -8,8 +8,9 @@
 //! `FELIX_SIM_SEEDS` pick the seeds and `FELIX_SIM_CLOCKS=bounded` skews the
 //! members' timers. `FELIX_SIM_WIPE=1` and `FELIX_SIM_RESTORE=1` add disk
 //! faults: a member stopped, a shard directory or data root wiped or put
-//! back, and the member started again. `each_raft_seed_runs_the_same_twice`
-//! takes the same variables.
+//! back, and the member started again. `FELIX_SIM_POWER_LOSS=1` or
+//! `relaxed`, alone or with `FELIX_SIM_MAJORITY_CUT=1`, cut members' power
+//! instead. `each_raft_seed_runs_the_same_twice` takes the same variables.
 
 use std::time::Duration;
 
@@ -53,11 +54,17 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
         .faults
         .iter()
         .filter(|f| f.what.starts_with("wipe ") || f.what.starts_with("restore "))
-        .count();
+        .count()
+        + outcome.power.cuts;
     if outcome.terms_led <= shards as usize {
         Some(format!(
             "leadership never moved ({} terms led)",
             outcome.terms_led
+        ))
+    } else if outcome.terms_opened <= shards as usize {
+        Some(format!(
+            "no shard opened in a second term ({} terms opened)",
+            outcome.terms_opened
         ))
     } else if outcome.deliveries.len() < MIN_DELIVERIES {
         Some(format!("{} live deliveries", outcome.deliveries.len()))
@@ -67,6 +74,10 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
         Some(format!("{reads} reads"))
     } else if faults < MIN_FAULTS {
         Some(format!("{faults} faults"))
+    } else if outcome.leases == Some(0) {
+        Some("no member passed the lease check, so none was judged".into())
+    } else if disks.together() && outcome.power.together == 0 {
+        Some("no members lost power together".into())
     } else if disks != Disks::Off && replaced == 0 {
         let skipped: Vec<&str> = history
             .faults
@@ -88,13 +99,32 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
 }
 
 /// Run `seed` and say what failed, if anything did, with the whole outcome.
-fn failure(seed: u64, clocks: Clocks, disks: Disks) -> Option<String> {
-    let config = RaftSimConfig {
-        clocks,
-        disks,
-        ..RaftSimConfig::default()
-    };
-    let shards = config.shards;
+fn failure(seed: u64, clocks: Clocks, disks: Disks, leader_change: bool) -> Option<String> {
+    run_checked(seed, clocks, disks, leader_change).err()
+}
+
+/// Run `seed` and hand back its outcome, or say what failed with the whole
+/// outcome.
+fn run_checked(
+    seed: u64,
+    clocks: Clocks,
+    disks: Disks,
+    leader_change: bool,
+) -> Result<RaftOutcome, String> {
+    checked(
+        seed,
+        RaftSimConfig {
+            clocks,
+            disks,
+            leader_change,
+            ..RaftSimConfig::default()
+        },
+    )
+}
+
+/// [`run_checked`] with the whole config.
+fn checked(seed: u64, config: RaftSimConfig) -> Result<RaftOutcome, String> {
+    let (clocks, disks, shards) = (config.clocks, config.disks, config.shards);
     let outcome = run_seed(seed, config);
     println!("{outcome}");
     let why = if outcome.passed() {
@@ -102,13 +132,16 @@ fn failure(seed: u64, clocks: Clocks, disks: Disks) -> Option<String> {
     } else {
         Some(format!("failed: {}", outcome.first_failure()))
     };
-    why.map(|why| format!("raft seed {seed} ({clocks:?}, {disks:?}) {why}\n{outcome}"))
+    match why {
+        Some(why) => Err(format!(
+            "raft seed {seed} ({clocks:?}, {disks:?}) {why}\n{outcome}"
+        )),
+        None => Ok(outcome),
+    }
 }
 
-fn check(seed: u64, clocks: Clocks, disks: Disks) {
-    if let Some(failure) = failure(seed, clocks, disks) {
-        panic!("{failure}");
-    }
+fn check(seed: u64, clocks: Clocks, disks: Disks) -> RaftOutcome {
+    run_checked(seed, clocks, disks, false).unwrap_or_else(|failure| panic!("{failure}"))
 }
 
 #[test]
@@ -147,6 +180,50 @@ fn raft_seed_1_with_restores() {
     check(1, Clocks::Off, Disks::Restore);
 }
 
+/// A leader elected just before the final reads had not opened its shard
+/// yet, and the run reported no leader to read from. The final reads now
+/// wait for an open leader like the recovery check does. The seed's cuts
+/// also tear appends, so it shows torn tails are repaired on Raft.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_1233_with_power_loss() {
+    let power = check(1233, Clocks::Off, Disks::PowerLoss).power;
+    assert!(
+        power.torn > 0 && power.repaired == power.torn,
+        "no torn tail to judge, or one left unrepaired: {power:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_920_with_majority_cuts() {
+    check(920, Clocks::Off, Disks::MajorityCut);
+}
+
+/// A simulation's brokers share this process, and so do the tests. A log
+/// poisoned in one run must not make a later run's power cuts rotate copies,
+/// as one process's poison does on every root it holds.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn a_failed_flush_leaves_a_later_runs_power_cuts_alone() {
+    let config = RaftSimConfig {
+        failed_flush: true,
+        ..RaftSimConfig::default()
+    };
+    let poisoned = run_seed(1, config);
+    assert!(poisoned.passed(), "{}", poisoned.first_failure());
+    check(1233, Clocks::Off, Disks::PowerLoss);
+}
+
 /// One shard's directory wiped on a majority at once leaves no copy that
 /// may vote under its old id, so the shard stalls until an operator
 /// re-forms it (#2350). Nothing acknowledged is reported lost, the other
@@ -161,6 +238,7 @@ fn a_majority_wipe_stalls_its_shard_and_loses_nothing() {
     let config = RaftSimConfig {
         disks: Disks::WipeMajority,
         nemesis: Duration::from_secs(20),
+        leader_change: false,
         ..RaftSimConfig::default()
     };
     let outcome = run_seed(1, config);
@@ -239,12 +317,27 @@ fn clocks() -> Clocks {
     }
 }
 
+/// The disk faults the environment asks for, with the variables of the
+/// hybrid's modes: `FELIX_SIM_POWER_LOSS=1` or `relaxed`, and
+/// `FELIX_SIM_MAJORITY_CUT=1`, alone on fsync on commit.
 fn disks() -> Disks {
     let set = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");
+    let power = std::env::var("FELIX_SIM_POWER_LOSS").ok();
+    let relaxed = power.as_deref() == Some("relaxed");
     if set("FELIX_SIM_RESTORE") {
         Disks::Restore
     } else if set("FELIX_SIM_WIPE") {
         Disks::Wipe
+    } else if set("FELIX_SIM_MAJORITY_CUT") {
+        if relaxed {
+            Disks::MajorityCutRelaxed
+        } else {
+            Disks::MajorityCut
+        }
+    } else if relaxed {
+        Disks::RelaxedPowerLoss
+    } else if power.as_deref() == Some("1") {
+        Disks::PowerLoss
     } else {
         Disks::Off
     }
@@ -314,7 +407,7 @@ fn raft_seeds() {
     let count = env("FELIX_SIM_SEEDS", 4);
     // Every seed runs, so one batch says which seeds a change breaks.
     let failures: Vec<String> = (start..start + count)
-        .filter_map(|seed| failure(seed, clocks, disks))
+        .filter_map(|seed| failure(seed, clocks, disks, true))
         .collect();
     assert!(
         failures.is_empty(),
@@ -322,4 +415,49 @@ fn raft_seeds() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Seed 1 with a leader change and majority relaxed cuts, on runtime seeds
+/// 76 and 94. A placement hand-over opened term 6 after the final log was
+/// read, and the run judged that open against the older log (#3126).
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_1_opens_after_the_final_read() {
+    for runtime_seed in [76, 94] {
+        let config = RaftSimConfig {
+            disks: Disks::MajorityCutRelaxed,
+            runtime_seed: Some(runtime_seed),
+            ..RaftSimConfig::default()
+        };
+        if let Err(failure) = checked(1, config) {
+            panic!("runtime seed {runtime_seed}: {failure}");
+        }
+    }
+}
+
+/// Seed `FELIX_SIM_SEED` (default 1) with majority relaxed cuts, once per
+/// runtime seed: `FELIX_SIM_RUNTIME_SEEDS` of them from
+/// `FELIX_SIM_RUNTIME_SEED_START`. Reaches interleavings that a seed alone
+/// does not.
+#[test]
+#[ignore = "a search over runtime seeds; run with --cfg tokio_unstable"]
+fn raft_runtime_seeds() {
+    let start = env("FELIX_SIM_RUNTIME_SEED_START", 0);
+    let count = env("FELIX_SIM_RUNTIME_SEEDS", 1);
+    let seed = env("FELIX_SIM_SEED", 1);
+    let mut failures = Vec::new();
+    for runtime_seed in start..start + count {
+        let config = RaftSimConfig {
+            disks: Disks::MajorityCutRelaxed,
+            runtime_seed: Some(runtime_seed),
+            ..RaftSimConfig::default()
+        };
+        if let Err(failure) = checked(seed, config) {
+            failures.push(format!("runtime seed {runtime_seed}: {failure}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

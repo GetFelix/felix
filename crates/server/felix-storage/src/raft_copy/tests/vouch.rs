@@ -96,6 +96,7 @@ fn record(
         // id [`copy`] gives.
         seed: Some(set(placed)),
         ordered: Some(Vec::new()),
+        restore: None,
     }
 }
 
@@ -140,6 +141,86 @@ fn a_kept_vote_above_every_entry_cuts_to_the_floor() {
     assert!(plan.needs_accept_loss());
     assert_eq!(plan.first_index, 2, "past the reservations that counted W");
     assert_eq!(plan.voters.len(), 3);
+}
+
+/// #3351: `a` led t1 and wrote three entries, `b` and `c` lost power with
+/// only the first, and `a` then stood for election alone in t2 and lost.
+/// Its t2 vote is the highest key read, but no majority voted at or above
+/// t2, so t2 elected nobody and holds no entry. T is t1 and `a` vouches for
+/// its whole log.
+#[test]
+fn a_lone_candidates_vote_never_cuts_the_tail() {
+    let rec = record(&["a", "b", "c"], &[], &[], None);
+    let cut = |name| {
+        kept(
+            copy(name, &[1], Some(0), Some(1)),
+            RotatedBy::PowerCut { to: 1 },
+        )
+    };
+    let plan = plan(
+        &rec,
+        vec![
+            ("a", report(copy("a", &[1, 1, 1], Some(0), Some(2)), vec![])),
+            ("b", report(blank(), vec![cut("b")])),
+            ("c", report(blank(), vec![cut("c")])),
+        ],
+    );
+    assert_eq!(plan.marked, None);
+    assert_eq!(plan.top, (0, 1));
+    assert_eq!(plan.base_end(), 3, "a keeps every entry");
+    assert!(!plan.cut_by_vote);
+    assert!(!plan.needs_accept_loss());
+}
+
+/// The same with `c` declared dead: its vote is unknown, so with `a` it can
+/// be the majority that elected t2, and `a` is cut to its saved commit.
+#[test]
+fn a_lone_vote_counts_when_an_unknown_vote_can_make_the_majority() {
+    let rec = record(&["a", "b", "c"], &["c"], &[], None);
+    let b = kept(
+        copy("b", &[1], Some(0), Some(1)),
+        RotatedBy::PowerCut { to: 1 },
+    );
+    let plan = plan(
+        &rec,
+        vec![
+            ("a", report(copy("a", &[1, 1, 1], Some(0), Some(2)), vec![])),
+            ("b", report(blank(), vec![b])),
+        ],
+    );
+    assert_eq!(plan.marked, None);
+    assert_eq!(plan.top, (0, 2));
+    assert_eq!(plan.base_end(), 1, "cut to the saved commit");
+    assert!(plan.cut_by_vote);
+}
+
+/// The #3351 trace, but `a` also reads a membership naming only itself, as
+/// a copy with no `raft-epoch` adds every membership it holds. In that set
+/// `a`'s vote is a majority, so t2 counts and `a` is cut to its saved
+/// commit. Cautious: it costs the unsaved tail, never safety (#3357).
+#[test]
+fn a_one_voter_membership_makes_a_lone_vote_count() {
+    let rec = record(&["a", "b", "c"], &[], &[], None);
+    let cut = |name| {
+        kept(
+            copy(name, &[1], Some(0), Some(1)),
+            RotatedBy::PowerCut { to: 1 },
+        )
+    };
+    let mut a = report(copy("a", &[1, 1, 1], Some(0), Some(2)), vec![]);
+    a.memberships = Some(vec![set(&["a"])]);
+    let plan = plan(
+        &rec,
+        vec![
+            ("a", a),
+            ("b", report(blank(), vec![cut("b")])),
+            ("c", report(blank(), vec![cut("c")])),
+        ],
+    );
+    assert_eq!(plan.marked, None);
+    assert_eq!(plan.top, (0, 2));
+    assert_eq!(plan.base_end(), 1, "cut to the saved commit");
+    assert!(plan.needs_accept_loss());
 }
 
 /// The same with `b` and `c` restored from before t2: their votes say t1,
@@ -904,4 +985,440 @@ fn a_reform_carries_the_highest_floor_read() {
     );
     assert_eq!(plan.floor, floor(5, 5, b"five"));
     assert!(plan.first_index >= 6, "first index {}", plan.first_index);
+}
+
+/// The record the control plane builds at epoch 0 from level 47: the seed
+/// is the epoch's first target and every target ordered since is on
+/// `ordered`, here a second one after c's copy was wiped before the group
+/// formed. With every broker alive and read, nothing is marked; the same
+/// record without a seed (written below the level) is marked.
+#[test]
+fn a_recorded_seed_with_every_broker_read_is_unmarked() {
+    let mut rec = record(&["a", "b", "c"], &[], &[], floor(1, 0, 1));
+    let rewiped: BTreeSet<_> = [("a", 1), ("b", 1), ("c", 2)].into_iter().collect();
+    rec.ordered = Some(vec![set(&["a", "b", "c"]), rewiped]);
+    let mut c2 = copy("c", &[1, 1], Some(1), Some(1));
+    c2.copy = Some(2);
+    let reports = || {
+        vec![
+            ("a", report(copy("a", &[1, 1], Some(1), Some(1)), vec![])),
+            ("b", report(copy("b", &[1, 1], Some(1), Some(1)), vec![])),
+            ("c", report(c2.clone(), vec![])),
+        ]
+    };
+    let plan = plan(&rec, reports());
+    assert_eq!(plan.marked, None);
+    assert!(!plan.needs_accept_loss());
+
+    rec.seed = None;
+    let reports: BTreeMap<_, _> = reports().into_iter().collect();
+    let unseeded = plan_reform(&rec, &reports).expect("a plan");
+    assert_eq!(unseeded.marked, Some(Marked::Unknown(VoterSource::Seed)));
+}
+
+/// A whole-cluster restore as `FelixRaftRestore.tla` has it: `a` was the
+/// leader, its directory was copied and cut back to the point at 6, `b` and
+/// `c` lost their copies. The restored floor names index 3 and the copy
+/// reserved up to 7.
+fn restored_trio(
+    restore: RestoreAt,
+) -> (
+    GroupRecord<&'static str>,
+    Vec<(&'static str, BrokerReport<&'static str>)>,
+) {
+    let mut rec = record(&["a", "b", "c"], &[], &[], floor(3, 0, 1));
+    rec.restore = Some(restore);
+    let cut = kept(
+        reserved(copy("a", &[1; 6], Some(5), Some(1)), 7),
+        RotatedBy::Restore,
+    );
+    let reports = vec![
+        ("a", report(blank(), vec![cut])),
+        ("b", report(blank(), vec![])),
+        ("c", report(blank(), vec![])),
+    ];
+    (rec, reports)
+}
+
+/// A restore at `end` with `gap`, planned at the Unix epoch, so the time
+/// line adds nothing past the gap.
+fn restore_from(end: u64, gap: u64) -> RestoreAt {
+    RestoreAt {
+        end,
+        gap,
+        planned_at_millis: 0,
+    }
+}
+
+const R: u64 = RESTORE_OFFSETS_PER_MILLI;
+
+/// The fastest a shard is taken to give out offsets: half the time line's
+/// slope.
+const RATE: u64 = R / 2;
+
+/// The first index `restored_trio` plans for `restore`.
+fn restored_first(restore: RestoreAt) -> u64 {
+    let (rec, reports) = restored_trio(restore);
+    plan(&rec, reports).first_index
+}
+
+/// The last offset an epoch starting at `first` at `start` gives out by
+/// `now`, at the fastest rate allowed.
+fn last_given(first: u64, start: u64, now: u64) -> u64 {
+    first + RATE * (now - start)
+}
+
+#[test]
+fn a_restore_starts_its_epoch_past_the_point_plus_the_gap() {
+    let (rec, reports) = restored_trio(restore_from(6, DEFAULT_OFFSET_GAP));
+    let plan = plan(&rec, reports);
+    assert_eq!(plan.base_end(), 6);
+    assert_eq!(plan.first_index, DEFAULT_OFFSET_GAP);
+    assert_eq!(plan.offset_gap, Some(DEFAULT_OFFSET_GAP));
+    assert!(
+        plan.needs_accept_loss(),
+        "the rotated copies' votes are unknown"
+    );
+
+    let at = RestoreAt {
+        planned_at_millis: 1_000,
+        ..restore_from(6, DEFAULT_OFFSET_GAP)
+    };
+    assert_eq!(restored_first(at), R * 1_000 + DEFAULT_OFFSET_GAP);
+}
+
+/// `FelixRaftRestoreLeaderMoved`: `a` stopped leading after the point and
+/// fell behind, `b` and `c` acknowledged 6..=9, and `a`'s directory was
+/// copied with its reservation still at 7. Neither restored file knows of
+/// 8 or 9, so a restore planned with no time line would give out 8 again;
+/// one whose line does not clear the restored floor is refused instead. The
+/// lost cluster gave those out before the plan, below the line.
+#[test]
+fn a_leader_that_moved_after_the_point_is_below_the_time_line() {
+    let acked_after = 6..=9;
+    let (rec, reports) = restored_trio(restore_from(6, 0));
+    let reports: BTreeMap<_, _> = reports.into_iter().collect();
+    assert_eq!(
+        plan_reform(&rec, &reports),
+        Err(Refused::LineBehind {
+            line: 0,
+            given: 3,
+            gap: 0
+        })
+    );
+
+    let at = RestoreAt {
+        planned_at_millis: 1_800_000_000_000,
+        ..restore_from(6, 0)
+    };
+    assert!(restored_first(at) > *acked_after.end());
+}
+
+/// Fable's first case: restore backup B, take backup A 17 hours later
+/// from the restored epoch (so A ends past B's end plus 2^40), restore A,
+/// then restore B again an hour after that. B's second epoch starts on the
+/// time line, past everything A's epoch gave out.
+#[test]
+fn an_older_backup_restored_after_a_newer_one_starts_past_it() {
+    let t0 = 1_800_000_000_000;
+    let hour = 3_600_000;
+    let b = RestoreAt {
+        end: 6,
+        gap: DEFAULT_OFFSET_GAP,
+        planned_at_millis: t0,
+    };
+    let b_first = restored_first(b);
+    let a_taken = t0 + 17 * hour;
+    let a_end = last_given(b_first, t0, a_taken);
+    assert!(a_end >= b.end + DEFAULT_OFFSET_GAP);
+
+    let t1 = a_taken + 60_000;
+    let a_first = RestoreAt {
+        end: a_end,
+        gap: DEFAULT_OFFSET_GAP,
+        planned_at_millis: t1,
+    }
+    .first_index()
+    .unwrap()
+    .max(a_end + 1);
+    let t2 = t1 + hour;
+    let again = restored_first(RestoreAt {
+        planned_at_millis: t2,
+        ..b
+    });
+    let given = last_given(a_first, t1, t2);
+    assert!(again > given, "{again} <= {given}");
+}
+
+/// Fable's second case: two drills of one backup. The point's time comes
+/// from the operator's host, which may run ahead of the control plane;
+/// the first index never reads it, so the drills differ by their plan
+/// times alone.
+#[test]
+fn two_drills_of_one_backup_never_share_an_offset() {
+    let backup = restore_from(6, DEFAULT_OFFSET_GAP);
+    let t1 = 1_800_000_000_000;
+    let first = restored_first(RestoreAt {
+        planned_at_millis: t1,
+        ..backup
+    });
+    let t2 = t1 + 60_000;
+    let second = restored_first(RestoreAt {
+        planned_at_millis: t2,
+        ..backup
+    });
+    let given = last_given(first, t1, t2);
+    assert!(second > given, "{second} <= {given}");
+}
+
+/// The control-plane leader that plans the second restore runs a slower
+/// clock. A skew of `s` on each plan costs `4 s` of true time between the
+/// restores at half the line's slope; a second restore 20 minutes later
+/// with clocks 5 minutes off either way still starts past the first epoch.
+#[test]
+fn a_slower_leader_clock_within_the_bound_starts_past_the_first() {
+    let t1 = 1_800_000_000_000;
+    let skew = 5 * 60_000;
+    let between = 4 * skew + 1;
+    let first = restored_first(RestoreAt {
+        planned_at_millis: t1 + skew,
+        ..restore_from(6, DEFAULT_OFFSET_GAP)
+    });
+    let t2 = t1 + between;
+    let second = restored_first(RestoreAt {
+        planned_at_millis: t2 - skew,
+        ..restore_from(6, DEFAULT_OFFSET_GAP)
+    });
+    let given = last_given(first, t1, t2);
+    assert!(second > given, "{second} <= {given}");
+}
+
+#[test]
+fn a_plan_time_past_the_last_index_refuses() {
+    let late = RestoreAt {
+        planned_at_millis: u64::MAX / R + 1,
+        ..restore_from(6, 0)
+    };
+    let (rec, reports) = restored_trio(late);
+    let reports: BTreeMap<_, _> = reports.into_iter().collect();
+    assert_eq!(
+        plan_reform(&rec, &reports),
+        Err(Refused::RestoreTooLate {
+            planned_at_millis: late.planned_at_millis
+        })
+    );
+}
+
+/// A copy cut anywhere but the point is refused rather than re-formed: below
+/// it drops acknowledged records, above it keeps ones the point left out.
+#[test]
+fn a_restore_whose_base_misses_the_point_refuses() {
+    for point in [5, 7] {
+        let (rec, reports) = restored_trio(restore_from(point, DEFAULT_OFFSET_GAP));
+        let reports: BTreeMap<_, _> = reports.into_iter().collect();
+        assert_eq!(
+            plan_reform(&rec, &reports),
+            Err(Refused::NotAtPoint { base_end: 6, point })
+        );
+    }
+}
+
+#[test]
+fn a_gap_past_the_last_index_refuses() {
+    let (rec, reports) = restored_trio(RestoreAt {
+        planned_at_millis: 1,
+        ..restore_from(6, u64::MAX - 5)
+    });
+    let reports: BTreeMap<_, _> = reports.into_iter().collect();
+    assert!(matches!(
+        plan_reform(&rec, &reports),
+        Err(Refused::RestoreTooLate { .. })
+    ));
+}
+
+/// The control plane wrote the restore's epoch and went down before every
+/// copy opened it, so the operator plans again without naming the point.
+/// The written base carries the gap, and the next epoch starts past it.
+#[test]
+fn the_gap_outlives_a_crash_mid_restore() {
+    let first = 6 + DEFAULT_OFFSET_GAP;
+    let bases = [EpochBase {
+        base_last: Some(EpochLogId {
+            index: 5,
+            epoch: 0,
+            term: 1,
+        }),
+        first_index: first,
+    }];
+    let rec = record(&["a", "b", "c"], &[], &bases, None);
+    let a = at_epoch(copy("a", &[1; 6], Some(5), Some(1)), &bases);
+    let plan = plan(
+        &rec,
+        vec![
+            ("a", report(a, vec![])),
+            ("b", report(blank(), vec![])),
+            ("c", report(blank(), vec![])),
+        ],
+    );
+    assert_eq!(plan.base_end(), 6);
+    assert_eq!(plan.first_index, first);
+    assert_eq!(plan.offset_gap, None);
+}
+
+/// A restore whose record holds an earlier epoch on the time line: `a`'s
+/// copy comes from a backup taken before that epoch, cut at the point 6.
+fn restore_after_line_epoch(
+    earlier_first: u64,
+    restore: RestoreAt,
+) -> Result<u64, Refused<&'static str>> {
+    let bases = [EpochBase {
+        base_last: floor(5, 0, 1),
+        first_index: earlier_first,
+    }];
+    let mut rec = record(&["a", "b", "c"], &[], &bases, None);
+    rec.restore = Some(restore);
+    let cut = kept(copy("a", &[1; 6], Some(5), Some(1)), RotatedBy::Restore);
+    let reports: BTreeMap<_, _> = [
+        ("a", report(blank(), vec![cut])),
+        ("b", report(blank(), vec![])),
+        ("c", report(blank(), vec![])),
+    ]
+    .into_iter()
+    .collect();
+    plan_reform(&rec, &reports).map(|plan| plan.first_index)
+}
+
+/// The earlier epoch was planned on a clock 2 minutes ahead, and the next
+/// restore comes 2 minutes and 1 ms later on a correct clock. Its line is
+/// only 1 ms above the earlier first index, while that epoch can have given
+/// out 2 minutes of offsets past it. Being above the earlier first index is
+/// not enough: the restore is refused until the line is a full gap past it,
+/// and then it clears everything that epoch gave out.
+#[test]
+fn a_restore_after_an_epoch_planned_on_a_fast_clock_waits_for_a_full_gap() {
+    let t0 = 1_800_000_000_000;
+    let ahead = 2 * 60_000;
+    let earlier = R * (t0 + ahead) + DEFAULT_OFFSET_GAP;
+    let at = |now: u64| RestoreAt {
+        end: 6,
+        gap: DEFAULT_OFFSET_GAP,
+        planned_at_millis: now,
+    };
+    let soon = t0 + ahead + 1;
+    assert_eq!(
+        restore_after_line_epoch(earlier, at(soon)),
+        Err(Refused::LineBehind {
+            line: earlier + R,
+            given: earlier,
+            gap: DEFAULT_OFFSET_GAP
+        }),
+        "{} offsets of the earlier epoch would be given out again",
+        last_given(earlier, t0, soon) - (earlier + R)
+    );
+    let gap_millis = MIN_OFFSET_GAP / R;
+    let later = t0 + ahead + gap_millis + 1;
+    assert!(restore_after_line_epoch(earlier, at(later - 1)).is_err());
+    let first = restore_after_line_epoch(earlier, at(later)).expect("a plan");
+    assert!(first > last_given(earlier, t0, later));
+}
+
+/// Every mix of an earlier epoch's gap, this restore's gap and the earlier
+/// clock running ahead by up to `MIN_OFFSET_GAP / R` (about four minutes):
+/// the first plan the bound lets through starts past everything the earlier
+/// epoch gave out, and the wait is bounded. An earlier gap larger than this
+/// restore's is the case a full gap above the earlier first index alone
+/// lets through 18 hours on with half a terabyte of offsets reused.
+#[test]
+fn the_first_restore_the_line_lets_through_clears_the_earlier_epoch() {
+    let t0 = 1_800_000_000_000;
+    let gaps = [MIN_OFFSET_GAP, 1 << 36, MAX_OFFSET_GAP];
+    let skew_bound = MIN_OFFSET_GAP / R;
+    for ahead in [0, skew_bound / 2, skew_bound] {
+        for earlier_gap in gaps {
+            for gap in gaps {
+                let earlier = R * (t0 + ahead) + earlier_gap;
+                let at = |elapsed: u64| RestoreAt {
+                    end: 6,
+                    gap,
+                    planned_at_millis: t0 + elapsed,
+                };
+                let (mut low, mut high) = (0, 1 << 30);
+                assert!(restore_after_line_epoch(earlier, at(high)).is_ok());
+                while low + 1 < high {
+                    let mid = (low + high) / 2;
+                    match restore_after_line_epoch(earlier, at(mid)) {
+                        Ok(_) => high = mid,
+                        Err(Refused::LineBehind { .. }) => low = mid,
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+                let first = restore_after_line_epoch(earlier, at(high)).expect("a plan");
+                let given = last_given(earlier, t0, t0 + high);
+                assert!(
+                    first > given,
+                    "ahead {ahead} ms, gaps {earlier_gap} then {gap}: \
+                     {first} <= {given} after {high} ms"
+                );
+                assert!(high <= ahead + 2 * (MAX_OFFSET_GAP / R), "waited {high} ms");
+            }
+        }
+    }
+}
+
+/// A floor reported near the line refuses the restore like an earlier
+/// epoch's first index does: the floor is below what the epoch gave out.
+#[test]
+fn a_restore_waits_for_the_line_to_clear_the_floor() {
+    let now = 1_800_000_000_000;
+    let line = R * now + DEFAULT_OFFSET_GAP;
+    let mut rec = record(&["a", "b", "c"], &[], &[], None);
+    rec.offset_floor = Some(line - MIN_OFFSET_GAP);
+    rec.restore = Some(RestoreAt {
+        end: 6,
+        gap: DEFAULT_OFFSET_GAP,
+        planned_at_millis: now,
+    });
+    let cut = kept(copy("a", &[1; 6], Some(5), Some(1)), RotatedBy::Restore);
+    let reports: BTreeMap<_, _> = [
+        ("a", report(blank(), vec![cut])),
+        ("b", report(blank(), vec![])),
+        ("c", report(blank(), vec![])),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        plan_reform(&rec, &reports),
+        Err(Refused::LineBehind {
+            line,
+            given: line - MIN_OFFSET_GAP,
+            gap: DEFAULT_OFFSET_GAP
+        })
+    );
+}
+
+/// The refusal says how long until the line clears, that a short gap is
+/// what makes a wait long, and points at the clock only when the wait is
+/// longer than agreeing clocks need.
+#[test]
+fn a_line_behind_says_how_long_to_wait() {
+    use crate::raft_copy::vouch::line_behind_reason;
+    let given = R * 1_800_000_000_000 + DEFAULT_OFFSET_GAP;
+    // Planned in the same millisecond as the epoch it follows: 2^18 ms, the
+    // 4.4 minutes the docs give.
+    let why = line_behind_reason(given, DEFAULT_OFFSET_GAP, given);
+    assert!(why.contains("clears in about 4.4 min"), "{why}");
+    assert!(!why.contains("default gap"), "{why}");
+    assert!(!why.contains("clock"), "{why}");
+    // The same moment with the smallest gap: about 37 hours, all of it the
+    // gap's doing.
+    let short = given - DEFAULT_OFFSET_GAP + MIN_OFFSET_GAP;
+    let why = line_behind_reason(short, MIN_OFFSET_GAP, given);
+    assert!(why.contains("clears in about 37.3 h"), "{why}");
+    assert!(why.contains("which the default gap avoids"), "{why}");
+    assert!(!why.contains("clock"), "{why}");
+    // A clock an hour behind the one that planned the epoch.
+    let behind = given - R * 3_600_000;
+    let why = line_behind_reason(behind, DEFAULT_OFFSET_GAP, given);
+    assert!(why.contains("clears in about 64.4 min"), "{why}");
+    assert!(why.contains("check that this clock is not behind"), "{why}");
 }

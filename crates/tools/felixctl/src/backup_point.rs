@@ -62,18 +62,31 @@ impl BackupPoint<'_> {
         for _ in 0..COLLECTION_ATTEMPTS {
             let snapshot = assignment_snapshot(admin).await?;
             let nodes = node_addresses(admin).await?;
-            let mut shards = Vec::new();
-            let mut leaders: BTreeMap<&str, Vec<&Assignment>> = BTreeMap::new();
-            for assignment in &snapshot.items {
-                leaders
-                    .entry(assignment.leader.as_str())
-                    .or_default()
-                    .push(assignment);
-            }
-            for (leader, assigned) in leaders {
-                let url = broker_url(leader, &nodes, &self.brokers, self.metrics_port)?;
-                shards.extend(collect_from(&http, leader, &url, &assigned).await?);
-            }
+            // A Raft shard's leader is whichever member won its election, not
+            // the broker placement names, so every broker is asked.
+            let mut ids: Vec<&str> = nodes.iter().map(|n| n.node_id.as_str()).collect();
+            ids.extend(self.brokers.keys().map(String::as_str));
+            ids.extend(snapshot.items.iter().map(|a| a.leader.as_str()));
+            ids.sort_unstable();
+            ids.dedup();
+            let urls = ids
+                .iter()
+                .map(|id| {
+                    Ok((
+                        id.to_string(),
+                        broker_url(id, &nodes, &self.brokers, self.metrics_port)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (urls, http) = (&urls, &http);
+            let round = move || async move {
+                let mut answers = Vec::new();
+                for (id, url) in urls {
+                    answers.push((id.clone(), fetch_offsets(http, url).await));
+                }
+                answers
+            };
+            let mut shards = collect_rounds(round, &snapshot.items, BROKER_BACKOFF).await?;
             let after = assignment_snapshot(admin).await?;
             if leadership_changed(&snapshot.items, &after.items) {
                 continue;
@@ -124,6 +137,10 @@ pub(crate) struct PointShard {
     /// answered. Left out when 0, a stream from before incarnations.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) incarnation: u64,
+    /// For a Raft shard, the term of the entry below the records offset.
+    /// A restore refuses a copy whose entry there is of another term.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) end_term: Option<u64>,
     pub(crate) logs: PointLogs,
 }
 
@@ -185,7 +202,8 @@ pub(crate) async fn run(
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.backup-point.json", args.name)));
-    std::fs::write(&file, serde_json::to_string_pretty(&manifest)?)
+    tokio::fs::write(&file, serde_json::to_string_pretty(&manifest)?)
+        .await
         .mark(Exit::Failure, format!("write {}", file.display()))?;
     if out.json {
         return out.json_value(&serde_json::json!({
@@ -307,6 +325,38 @@ struct BrokerOffsets {
     shards: Vec<BrokerShard>,
     #[serde(default)]
     skipped: Vec<BrokerSkipped>,
+    /// Every Raft member the broker holds, with its term.
+    #[serde(default)]
+    raft_members: Vec<RaftMember>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RaftMember {
+    tenant_id: String,
+    namespace: String,
+    name: String,
+    shard: u32,
+    kind: String,
+    term: u64,
+    /// This member, as its group's membership names it. Absent from a
+    /// broker that predates it, whose answer then counts toward no majority.
+    #[serde(default)]
+    member: Option<Voter>,
+    /// The voter sets of the last membership in the member's log: one, or
+    /// two while a change is joint.
+    #[serde(default)]
+    voters: Vec<Vec<Voter>>,
+    /// `[term, index]` of the entry that membership is from.
+    #[serde(default)]
+    membership_at: Option<[u64; 2]>,
+}
+
+/// A group member: a broker and the copy of the shard it holds. A broker
+/// that lost its copy comes back as another member, which is not a voter.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+struct Voter {
+    broker: String,
+    copy: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,6 +370,13 @@ struct BrokerShard {
     /// Absent from a broker that predates incarnations.
     #[serde(default)]
     incarnation: u64,
+    /// `raft` when the Raft engine runs the shard: `generation` is then the
+    /// leader's term.
+    #[serde(default)]
+    engine: Option<String>,
+    /// The term of the entry below `records`, from a Raft leader.
+    #[serde(default)]
+    end_term: Option<u64>,
     logs: PointLogs,
 }
 
@@ -333,29 +390,203 @@ struct BrokerSkipped {
     reason: String,
 }
 
-/// Ask `leader` until it has an answer for every shard assigned to it.
-async fn collect_from(
-    http: &reqwest::Client,
-    leader: &str,
-    url: &str,
-    assigned: &[&Assignment],
-) -> Result<Vec<PointShard>> {
-    let mut backoff = BROKER_BACKOFF;
+type Key<'a> = (&'a str, &'a str, &'a str, &'a str, u32);
+
+/// Every broker's answer in one round, or why it gave none.
+type Round = Vec<(String, Result<BrokerOffsets>)>;
+
+/// Ask every broker, round after round, until every assigned shard has an
+/// entry. Which shards the Raft engine runs is decided again each round
+/// from that round's answers: a shard no broker listed a Raft member of
+/// yet would otherwise be sent to placement's leader for good, which never
+/// leads it (#2995).
+async fn collect_rounds<F, Fut>(
+    mut round: F,
+    assigned: &[Assignment],
+    backoff: Duration,
+) -> Result<Vec<PointShard>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Round>,
+{
+    let mut backoff = backoff;
     let mut last = String::new();
     for attempt in 1..=BROKER_ATTEMPTS {
-        match fetch_offsets(http, url).await {
-            Ok(offsets) => match match_leader(leader, assigned, &offsets) {
-                Ok(shards) => return Ok(shards),
-                Err(missing) => last = missing.join(", "),
-            },
-            Err(err) => last = format!("{err:#}"),
+        match match_round(assigned, &round().await) {
+            Ok(shards) => return Ok(shards),
+            Err(missing) => last = missing.join(", "),
         }
         if attempt < BROKER_ATTEMPTS {
             tokio::time::sleep(backoff).await;
             backoff *= 2;
         }
     }
-    bail!("{leader} ({url}) had no committed offsets to give for: {last}")
+    bail!("no committed offsets to give for: {last}")
+}
+
+/// The point from one round of answers: each Raft shard from its leader at
+/// the newest term, each other shard from placement's leader. A broker
+/// that did not answer is left out: a Raft shard it leads has no leader
+/// this round, and a hybrid shard it leads is missing.
+fn match_round(assigned: &[Assignment], round: &Round) -> Result<Vec<PointShard>, Vec<String>> {
+    let answers: Vec<(String, &BrokerOffsets)> = round
+        .iter()
+        .filter_map(|(id, answer)| answer.as_ref().ok().map(|offsets| (id.clone(), offsets)))
+        .collect();
+    let raft = raft_keys(assigned, &answers);
+    let (on_raft, hybrid): (Vec<&Assignment>, Vec<&Assignment>) =
+        assigned.iter().partition(|a| raft.contains(&a.key()));
+    let mut missing = Vec::new();
+    let mut shards = match_raft(&on_raft, &answers).unwrap_or_else(|gone| {
+        missing.extend(gone);
+        Vec::new()
+    });
+    let mut leaders: BTreeMap<&str, Vec<&Assignment>> = BTreeMap::new();
+    for assignment in hybrid {
+        leaders
+            .entry(assignment.leader.as_str())
+            .or_default()
+            .push(assignment);
+    }
+    for (leader, assigned) in leaders {
+        match round
+            .iter()
+            .find(|(id, _)| id == leader)
+            .map(|(_, answer)| answer)
+        {
+            Some(Ok(offsets)) => match match_leader(leader, &assigned, offsets) {
+                Ok(found) => shards.extend(found),
+                Err(gone) => missing.extend(gone.into_iter().map(|m| format!("{m} on {leader}"))),
+            },
+            Some(Err(err)) => missing.push(format!("{leader}: {err:#}")),
+            None => missing.push(format!("{leader}: not asked")),
+        }
+    }
+    if missing.is_empty() {
+        Ok(shards)
+    } else {
+        Err(missing)
+    }
+}
+
+/// The assignments some broker holds a Raft member of.
+fn raft_keys<'a>(
+    assigned: &'a [Assignment],
+    answers: &[(String, &BrokerOffsets)],
+) -> std::collections::HashSet<Key<'a>> {
+    assigned
+        .iter()
+        .map(Assignment::key)
+        .filter(|key| {
+            answers.iter().any(|(_, offsets)| {
+                offsets
+                    .raft_members
+                    .iter()
+                    .any(|m| (&*m.tenant_id, &*m.namespace, &*m.kind, &*m.name, m.shard) == *key)
+            })
+        })
+        .collect()
+}
+
+/// Each Raft shard's entry, from the broker that leads it at the highest
+/// term any member reported, once a majority of each of the shard's voter
+/// sets answered (see [`majority_answered`]). A broker leading at a lower
+/// term may be deposed without knowing it, and its commit index may then
+/// miss a write the newer leader acknowledged.
+fn match_raft(
+    assigned: &[&Assignment],
+    answers: &[(String, &BrokerOffsets)],
+) -> Result<Vec<PointShard>, Vec<String>> {
+    let mut shards = Vec::new();
+    let mut missing = Vec::new();
+    for assignment in assigned {
+        let key = assignment.key();
+        let members: Vec<&RaftMember> = answers
+            .iter()
+            .flat_map(|(_, offsets)| &offsets.raft_members)
+            .filter(|m| (&*m.tenant_id, &*m.namespace, &*m.kind, &*m.name, m.shard) == key)
+            .collect();
+        if let Err(short) = majority_answered(&members) {
+            missing.push(format!(
+                "{}/{}/{}/{} ({}): {short}",
+                assignment.tenant_id,
+                assignment.namespace,
+                assignment.stream,
+                assignment.shard,
+                assignment.kind
+            ));
+            continue;
+        }
+        let newest = members.iter().map(|m| m.term).max().unwrap_or(0);
+        let led = answers.iter().find_map(|(broker, offsets)| {
+            offsets
+                .shards
+                .iter()
+                .find(|s| {
+                    s.engine.as_deref() == Some("raft")
+                        && s.generation == newest
+                        && (&*s.tenant_id, &*s.namespace, &*s.kind, &*s.name, s.shard) == key
+                })
+                .map(|found| (broker, found))
+        });
+        match led {
+            Some((broker, found)) => shards.push(PointShard {
+                tenant_id: assignment.tenant_id.clone(),
+                namespace: assignment.namespace.clone(),
+                name: assignment.stream.clone(),
+                shard: assignment.shard,
+                kind: assignment.kind.clone(),
+                leader: broker.clone(),
+                generation: assignment.generation,
+                incarnation: found.incarnation,
+                end_term: found.end_term,
+                logs: found.logs,
+            }),
+            None => missing.push(format!(
+                "{}/{}/{}/{} ({}): no member serves term {newest} as leader",
+                assignment.tenant_id,
+                assignment.namespace,
+                assignment.stream,
+                assignment.shard,
+                assignment.kind
+            )),
+        }
+    }
+    if missing.is_empty() {
+        Ok(shards)
+    } else {
+        Err(missing)
+    }
+}
+
+/// Whether the answering `members` of one shard include a majority of each
+/// voter set of its newest membership: the one from the latest entry any of
+/// them holds. Every answer is read after the barrier and terms only grow,
+/// so a majority intersects the voters that elected any leader that
+/// acknowledged a write before it, and the newest term is seen. A joint
+/// membership needs both majorities. A learner, or a copy that came back
+/// under a new id, is in no voter set and counts for nothing.
+fn majority_answered(members: &[&RaftMember]) -> Result<(), String> {
+    let Some(newest) = members
+        .iter()
+        .filter(|m| !m.voters.is_empty())
+        .max_by_key(|m| m.membership_at)
+    else {
+        return Err("no answering member reports its voters".to_string());
+    };
+    let answered: std::collections::BTreeSet<&Voter> =
+        members.iter().filter_map(|m| m.member.as_ref()).collect();
+    for set in &newest.voters {
+        let set: std::collections::BTreeSet<&Voter> = set.iter().collect();
+        let heard = set.intersection(&answered).count();
+        if heard * 2 <= set.len() {
+            return Err(format!(
+                "{heard} of its {} voters answered; a point needs a majority",
+                set.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn fetch_offsets(http: &reqwest::Client, url: &str) -> Result<BrokerOffsets> {
@@ -415,6 +646,7 @@ fn match_leader(
                     leader: leader.to_string(),
                     generation: assignment.generation,
                     incarnation: found.incarnation,
+                    end_term: None,
                     logs: found.logs,
                 });
             }
@@ -437,7 +669,6 @@ fn match_leader(
 /// Whether any shard's leader or generation differs between two reads, or
 /// a shard came or went.
 fn leadership_changed(before: &[Assignment], after: &[Assignment]) -> bool {
-    type Key<'a> = (&'a str, &'a str, &'a str, &'a str, u32);
     fn index(items: &[Assignment]) -> HashMap<Key<'_>, (&str, u64)> {
         items
             .iter()

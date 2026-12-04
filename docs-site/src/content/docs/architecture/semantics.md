@@ -84,11 +84,10 @@ exactly-once: a consumer can still see a record twice on redelivery, and
 end-to-end exactly-once would also need transactional coordination across the
 log and the consumer's own state, and deduplication on receive. Deduplication
 has to live in the application regardless, because only the application knows
-what makes two records the same. Deduplicate there, keyed on
-something the record carries.
+what makes two records the same. Key it on something the record carries.
 
 :::caution[Two fields on a stream are declared and not enforced]
-`kind` is the one most likely to mislead: creating a stream with `kind: Queue`
+`kind` is the one most likely to mislead. Creating a stream with `kind: Queue`
 does not make it a queue, and does not stop it being subscribed to normally.
 Consumer groups work over any durable stream. `retention` does apply: a bound
 the stream sets wins, and the broker-wide `FELIX_DURABLE_RETENTION_*` settings
@@ -129,7 +128,10 @@ means the record is written, keep the default or use `Quorum`.
 
 An ack sent on enqueue does not make the record readable yet either. A history
 read, a replay or a consumer-group poll sent right after it can miss the record
-until it is written. A durable stream's default ack has no such gap. A client of
+until it is written. A durable stream's default ack has no such gap: on Raft a
+history read, a replay or a consumer-group poll sent after any ack the broker
+gives once the record is written waits for the record to commit and includes
+it. A client of
 a broker that opted out can ask for commit acks on its own connections
 (`ack_on_commit: true` in its `ClientConfig`).
 
@@ -143,49 +145,38 @@ counts as a member that has not answered. It can delay an acknowledgement, or
 hold every one back until the node list loads when a majority is missing, but
 it never makes one easier to reach.
 
-`Quorum` does *not* change how the record is stored. The record is written the same way, to the
-same log, with the same fsync policy. What changes is what the acknowledgement
-**means**:
+`Quorum` does not change how the record is stored. It is written the same way, to the
+same log, with the same fsync policy. Only what the acknowledgement
+**means** changes:
 
 > A `Quorum` acknowledgement survives losing the leader. A `Leader`
 > acknowledgement is a promise only that one broker can keep.
 
 #### How `Quorum` is enforced
 
-The rule depends on which fleet features an operator has finalized (see
-[Upgrades](/deployment/upgrades/) for the runbooks).
+Every shard is a Raft group of its copies. A `Quorum` write is acknowledged when
+the commit index has passed it and the entry there has the term it was written
+at, which means a majority of the copies holds it. Nothing on that path asks the
+control plane anything, though the broker's lease from it is still checked
+when the write is admitted. On a `Periodic` or `None` stream the
+answer goes out as soon as a majority has written the record, or at the commit
+if that comes first. See [Broker-Control Plane
+partition](#failure-scenarios-and-behavior) for what a lapsed lease refuses.
 
-**By default**, the replication driver reports to the control plane which
-replicas hold each record, and the quorum mark that releases an acknowledgement
-moves only after that report has landed. The leader also re-checks its lease
-before it answers. The ordering closes the one interleaving a model check of
-the promotion protocol (`task tla:check`) finds and no injected fault reaches:
-a leader that acknowledges a write and dies before the control plane learns
-who holds it. `FelixShard.tla` explores 5.38M distinct states of this design
-without a violation. With the ordering removed it loses an acknowledged record
-in a second.
+Any majority that elects a later leader includes a copy with the record, and
+that copy refuses a candidate whose log is behind its own, so an acknowledged
+record survives a change of leader. A new leader serves only once the first
+entry of its term has committed. See [`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md),
+"Acknowledging a write" and "When a leader opens".
 
-**With `majority_ack` finalized** (it needs `generation_start` too), a `Quorum`
-stream acknowledges a write once a majority of its replicas has answered that
-it holds it at the leader's generation. Neither the report nor the lease is on
-the path, and every new leader, promoted or taking over at a move's
-cut-over or hand-back, fences a majority and takes the furthest log before it
-serves. A leader cut off from the control plane keeps acknowledging
-what its followers hold. `Leader` streams and caches keep the report and the
-lease.
-
-**With `lease_free_reads` finalized** as well, a get or counter get on a
-replicated `Quorum` cache confirms leadership with a round instead of the
-lease; [Cache Semantics](#consistency-model) describes it. Subscriptions,
-replay, Kafka fetches and cache watches on a replicated `Quorum` shard no
-longer stop when the lease lapses: they only ever see the committed mark, which
-a replaced leader cannot overstate. They end when the broker learns it was
-replaced (a replica refuses it for a newer leader) or when no majority has
-confirmed it for a lease duration. A consumer-group poll, ack, nack or
-dead-letter change on such a shard is confirmed by the same round before it is
-acknowledged, so a replaced coordinator cannot acknowledge one. A cache write the owner's storage refuses is
-answered as an error and never acknowledged, so a read cannot miss a write it
-was told succeeded.
+Reads are bounded by the commit index at every consistency level, so
+subscriptions, replay, Kafka fetches and cache watches only ever see committed
+records, which a replaced leader cannot overstate. A get or counter get on a
+replicated cache, and a cache watch, first confirm leadership with a read-index
+round ([Cache Semantics](#consistency-model) describes it). A consumer-group
+poll takes its bound after the same wait, and an atomic-commit state read
+takes the round before it reads the value. Only a shard with no Raft group, an
+in-memory stream or cache, checks the broker's control-plane lease on a read.
 
 #### What each one costs
 
@@ -203,37 +194,35 @@ While it waits, retention does not reach those records. On a `Quorum` stream
 retention never deletes past the last acknowledged record, so a long outage
 can hold a stream's log above its size bound until a majority is back.
 
-Losing the leader does not stop a `Quorum` stream the same way. A follower that
-holds every record up to the quorum mark holds everything a client was told is
-stored, so it may be promoted even when the leader died holding newer records no
-follower had yet. Those were never acknowledged, and an idempotent producer
-sends them again to the new leader.
+Losing the leader does not stop a `Quorum` stream the same way. The followers
+elect a new leader without the control plane, and a copy that holds every
+record up to the commit index holds everything a client was told is stored.
+Records the old leader had not replicated were never acknowledged, and an
+idempotent producer sends them again to the new leader.
 
 `Leader` is one round trip instead of two, and it moves the moment you find out.
-When the leader dies, the control plane promotes a follower only if the
-leader's last replica report showed it caught up. Records the leader
-acknowledged after that report may be lost: the promoted follower keeps
-whatever had reached it by then, and the shard opens without the rest. With no follower reported caught up, the shard stays unavailable until
-the old leader returns with its disk.
+A `Leader` publish is acknowledged from the leader's own log while its lease
+holds, and as a `Quorum` one when it does not. The followers elect a new leader,
+so the shard stays available, and what a lost leader acknowledged alone on its
+lease is lost.
 
-So the trade is more than timing. `Quorum` never loses an acknowledged record
-to a failover, and it tells you about a problem at publish time, while you
-still hold the record. `Leader` can lose records acknowledged since the
-last report, and it tells you at failover time, when the only copy may be on a
-broker that is gone.
+`Quorum` never loses an acknowledged record to a failover, and it tells you
+about a problem at publish time, while you still hold the record. `Leader` can
+lose records acknowledged on the leader's lease alone, and it tells you at
+failover time, when the only copy may be on a broker that is gone.
 
 [`task cluster:consistency`](/demos/cluster-consistency/) runs
-this: the same fault put to both, on a real three-node cluster.
+this: the same fault put to both, on real three-node clusters.
 
 **What a reader sees of a `Quorum` stream.** A consumer group and a Kafka
-consumer read only up to the shard's quorum mark, the committed high-water
+consumer read only up to the shard's commit index, the committed high-water
 mark: a record past it can be lost at failover and its offset reused by the
 next leader. A `Leader` stream's readers see everything durable on the leader.
 Plain subscriptions are gated the same way: live delivery waits for
-the mark, the replay ring holds only committed records (after a restart too,
+the commit index, the replay ring holds only committed records (after a restart too,
 and a follower that drops a dead leader's uncommitted records drops them from
 the ring as well), and history for a resumed subscription is read up to the
-mark.
+commit index.
 
 ### Message Ordering
 
@@ -320,11 +309,7 @@ graph TB
     style S3 fill:#c8e6c9,stroke:#334155,color:#111827
 ```
 
-**Isolation mechanism**:
-
 Each subscription has its own bounded queue and its own QUIC stream.
-
-**Buffer behavior**:
 
 - Each subscriber has `subscriber_queue_capacity` buffer slots (default: 512)
   and holds at most `subscriber_queue_max_bytes` of payload in them (default:
@@ -378,7 +363,7 @@ sequenceDiagram
     participant S1 as Fast Subscriber
     participant S2 as Slow Subscriber
     
-    P->>B: publish_batch
+    P->>B: publish batch
     B-->>P: ack (immediate)
     B->>F: dequeue for fanout
     par Independent fanout
@@ -477,26 +462,16 @@ with `shard_unavailable` (reason `fenced`) once the lease lapses.
 
 **`Quorum`.** A put, delete or counter add is acknowledged once a majority of
 the shard's replica set holds it, and only while the owner still holds its
-lease. A get or counter get takes its value, waits until a majority holds
-everything up to the tail it read, and then confirms the owner still leads, so
-a value it returns is one a failover cannot take back. A write that does not
-reach a majority in time fails with `quorum_timeout`, and one whose owner
-loses the shard first fails with `leadership_lost`. Both mean the outcome is
-unknown, not that the write failed.
+lease. A get or counter get confirms the owner still leads and takes its value
+after that, so a value it returns is one a failover cannot take back. A write
+that does not reach a majority in time fails with `quorum_timeout`, and one
+whose owner loses the shard first fails with `leadership_lost`. Both mean the
+outcome is unknown, not that the write failed.
 
-By default that confirmation is the lease, which is only as safe as the
-brokers' clocks. Once an operator finalizes `lease_free_reads` (with
-`majority_ack` and `generation_start`), a read of a replicated `Quorum` cache
-confirms instead with one round of fences at the owner's generation, answered
-by a majority after the read began. That makes the read linearizable without
-relying on clocks. A broker that stands for election
-(`FELIX_INTERNAL_ELECTION=true`) checks both the lease and the round until it
-hears of that finalize, because its replicas could elect a successor without
-waiting out its lease. Setting `FELIX_QUORUM_READS=lease` on a broker keeps its
-reads on the lease. Cache writes keep the lease in every mode: `majority_ack`
-applies to `Quorum` streams only. Cache watches on a replicated `Quorum` cache
-keep going through a lapsed lease once `lease_free_reads` is finalized, since
-they deliver only what the control plane has recorded as committed.
+The confirmation is a read-index round: the leader asks a majority whether it
+still leads, after the read began. That makes the read linearizable without
+relying on clocks ([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md), "Reads"). A cache watch
+takes the same round and then delivers only committed changes.
 
 At every level one owner applies each key's changes in order, so there are no
 torn writes. `cache_put_if` and `cache_delete_if` write only when the key is
@@ -596,21 +571,19 @@ watch the key (`watch_cache`); see [Cache](/features/cache/).
 
 ### Existence Enforcement
 
-**Wire protocol requirement**: All data-plane operations must specify tenant and namespace.
+Every data-plane operation must specify a tenant and namespace.
 
 ```json
 {
-  "type": "publish",
+  "type": "subscribe",
   "tenant_id": "acme-corp",
   "namespace": "production",
   "stream": "orders",
-  "payload": "..."
+  "start": "latest"
 }
 ```
 
-**Broker validation**:
-
-The broker enforces tenant/namespace existence:
+The broker checks that the tenant and namespace exist:
 
 1. Broker syncs metadata from control plane
 2. Broker maintains local registry of valid tenant/namespace pairs
@@ -646,8 +619,8 @@ not launder the credential it arrived with.
 - Cache operations
 - Control plane operations
 
-Per-tenant quotas are a separate thing, and only the publish rate is
-enforced; see below.
+Per-tenant quotas are separate, and only the publish rate is enforced; see
+below.
 
 ### Quota Enforcement
 
@@ -676,28 +649,27 @@ quotas:
 
 Within a single broker:
 
-- **Publish-fanout ordering**: On a durable stream, fanout happens after the
-  commit settles the order, so messages fan out in that order. On an
-  in-memory stream fanout is not ordered against concurrent publishes:
-  two publishers racing can append in one order and fan out in the other, so
-  two subscribers of the same in-memory stream can see that pair differently
-- **Cache consistency**: Single-writer per key (no torn writes)
-- **Subscription isolation**: Independent queues prevent crosstalk
+- On a durable stream, fanout happens after the commit settles the order, so
+  messages fan out in that order. On an in-memory stream fanout is not ordered
+  against concurrent publishes: two publishers racing can append in one order
+  and fan out in the other, so two subscribers of the same in-memory stream can
+  see that pair differently
+- A cache key has a single writer, so there are no torn writes
+- Subscriptions have independent queues, so they do not affect each other
 
 ### Multi-Broker Consistency
 
 In a clustered deployment:
 
-- **Shard leadership**: Only one leader per shard. A leader acknowledges and
-  serves reads only while it holds a lease, so a superseded broker stops
-  rather than discovering the fact later. Two exceptions: a `Quorum` stream
-  under `majority_ack` acknowledges on its followers' answers instead, and a
-  `Quorum` cache read under `lease_free_reads` confirms with a round (see
+- Each shard has only one leader per Raft term. A broker admits writes only
+  while it holds a lease from the control plane, so a superseded broker stops
+  instead of finding out later. A `Quorum` write is acknowledged on its
+  followers' answers, and a cache read confirms leadership with a round (see
   [How `Quorum` is enforced](#how-quorum-is-enforced))
-- **Metadata consistency**: strongly consistent, because it lives in an embedded Raft group. A Raft member that comes back with a wiped volume withholds its vote until it has caught up, so it cannot help elect a leader missing an acknowledged write (see [Raft metadata](/architecture/metadata-raft/))
-- **Cross-shard ordering**: Not guaranteed. Ordering is per key, because a key
+- Metadata is strongly consistent, because it lives in an embedded Raft group. A Raft member that comes back with a wiped volume withholds its vote until it has caught up, so it cannot help elect a leader missing an acknowledged write (see [Raft metadata](/architecture/metadata-raft/))
+- Ordering across shards is not guaranteed. Ordering is per key, because a key
   always resolves to the same shard and a shard is one log on one leader
-- **Cache consistency**: One owner per key, with `Leader` or `Quorum`
+- A cache key has one owner, with `Leader` or `Quorum`
   acknowledgement per cache. See [Cache Semantics](#consistency-model)
 
 ## Failure Scenarios and Behavior
@@ -721,19 +693,16 @@ In a clustered deployment:
 - Broker continues serving with cached metadata
 - New stream creation fails
 - Its lease lapses after the control plane's expiry window. From then on it
-  refuses writes to `Leader` streams and caches, and ends their readers, since
-  another broker may lead those shards by now
-- A `Leader` shard's single writer rests on that lease. A deposed leader
-  suspended past the lease margins, or one whose monotonic clock runs slow
-  against the control plane's, can acknowledge a write its successor never
-  sees. A clock step cannot, since neither side reads a wall clock. A
-  `Quorum` stream with `majority_ack`, or cache with `fenced_caches` as well,
-  acknowledges only what a majority holds, so it is not exposed
-- With `majority_ack` finalized, a replicated `Quorum` stream keeps taking
-  writes, acknowledged by its followers. With `lease_free_reads` as well, its
-  subscribers, cache watches and consumer groups keep going: they end only
-  once a replica refuses the broker for a newer leader, or no majority has
-  confirmed it for a lease duration, and clients then find the new leader as
+  refuses writes, cache and counter gets, and reads bounded by a replicated
+  shard's committed offset, since another broker may lead those shards by now
+- A `Leader` write is acknowledged on the leader's own log while its Raft
+  leader lease holds. A deposed leader suspended past the lease margins, or one
+  whose monotonic clock runs slow against its peers', can acknowledge a write
+  its successor never sees. A clock step cannot, since neither side reads a
+  wall clock. A `Quorum` write is acknowledged only on what a majority holds,
+  so it is not exposed
+- The shard itself is unaffected: its followers elect a new leader without the
+  control plane if this broker was the leader, and clients then find it as
   they do after a move
 - Broker reconciles when connection restored
 
@@ -770,6 +739,12 @@ and clients see less of it than of one:
   `Connection` watch must be reopened by the caller.
 - **Nothing acknowledged is lost.** Group positions, dead letters, counters
   and idempotent producers' sequences move with the shard.
+- **An in-memory stream is never served by two brokers.** It has nothing to
+  copy, so the old owner stops taking writes, closes the shard and says so,
+  and only then does the new owner open it, empty. That costs about one
+  heartbeat interval, during which publishes are held. A write still
+  unanswered two seconds after the close is refused, though it may already
+  have reached the old owner's subscribers.
 
 See [Adding, draining and removing brokers](/deployment/scaling/#what-clients-see).
 
@@ -839,7 +814,7 @@ assert!(fast_count >= expected_count);
 | **Message ordering** | Per shard | Configurable cross-shard |
 | **Subscriber isolation** | Yes | None |
 | **Single-writer fencing** | `publish_if`, and `commit` with `expected_offset`: written only at the shard's next offset, atomic with the claim | Per-key version preconditions on a commit; writer epochs |
-| **Cache** | Routed to one owner, replicated; `Leader` or `Quorum` per cache, covering puts, deletes and counter adds; linearizable `Quorum` reads with `lease_free_reads`; conditional put and delete by version | Multi-key transactions |
+| **Cache** | Routed to one owner, replicated; `Leader` or `Quorum` per cache, covering puts, deletes and counter adds; linearizable `Quorum` reads; conditional put and delete by version | Multi-key transactions |
 | **TTL precision** | Absent on read the moment it passes, against an absolute expiry; a log-backed cache's leader writes the delete once a second | Exact-time expiry deletes |
 | **Durability** | Per stream: ephemeral, or `Leader` or `Quorum` acknowledgement | None |
 | **Authorization** | Tenant-scoped tokens, RBAC per resource, OIDC exchange | None |
@@ -881,6 +856,6 @@ something the record carries.
 
 :::tip[Design for Semantics]
 Design your application for the semantics Felix provides. Where a guarantee is
-missing, build it in the application or choose a different tool; do not assume
+missing, build it in the application or choose a different tool. Do not assume
 it will arrive.
 :::

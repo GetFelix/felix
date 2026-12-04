@@ -36,9 +36,22 @@ struct Calls {
     placement_incarnation: Option<u64>,
     /// The feed head an answer carries when the beat asks for it.
     assignment_seq: Option<u64>,
+    /// When set, registrations carry this `registered_at_millis`, and a beat
+    /// that sends it back from an incarnation in `ahead_of_record` is told
+    /// to register again, as one from above a restored record is.
+    registered_at_millis: Option<u64>,
+    ahead_of_record: BTreeSet<u64>,
+    /// The stream and cache fences every answer carries.
+    stream_fences: Vec<serde_json::Value>,
+    cache_fences: Vec<serde_json::Value>,
 }
 
 type Shared = Arc<Mutex<Calls>>;
+
+/// The `registered_at_millis` the last heartbeat sent.
+fn body_at(calls: &Calls) -> Option<u64> {
+    calls.heartbeat_bodies.last()?["registered_at_millis"].as_u64()
+}
 
 fn stub_control_plane(state: Shared) -> axum::Router {
     axum::Router::new()
@@ -46,17 +59,22 @@ fn stub_control_plane(state: Shared) -> axum::Router {
             "/v1/nodes",
             post(
                 |State(state): State<Shared>, Json(body): Json<serde_json::Value>| async move {
-                    let (incarnation, fleet, interval) = {
+                    let (incarnation, fleet, interval, at) = {
                         let mut calls = state.lock().expect("lock");
                         calls.registrations.push(body);
                         (
                             calls.registrations.len() as u64 - 1,
                             calls.fleet_features.clone(),
                             calls.heartbeat_interval_ms.unwrap_or(20),
+                            calls.registered_at_millis,
                         )
                     };
+                    let mut status = json!({ "incarnation": incarnation, "lifecycle": "live" });
+                    if let Some(at) = at {
+                        status["registered_at_millis"] = at.into();
+                    }
                     Json(json!({
-                        "node": { "status": { "incarnation": incarnation, "lifecycle": "live" } },
+                        "node": { "status": status },
                         "heartbeat_interval_ms": interval,
                         "expiry_timeout_ms": 60,
                         "fleet_features": fleet,
@@ -111,6 +129,18 @@ fn stub_control_plane(state: Shared) -> axum::Router {
                     });
                     if let Some(told) = calls.placement_incarnation {
                         answer["placement_incarnation"] = told.into();
+                    }
+                    if !calls.stream_fences.is_empty() {
+                        answer["stream_fences"] = calls.stream_fences.clone().into();
+                    }
+                    if !calls.cache_fences.is_empty() {
+                        answer["cache_fences"] = calls.cache_fences.clone().into();
+                    }
+                    if calls.registered_at_millis.is_some()
+                        && body_at(&calls) == calls.registered_at_millis
+                        && calls.ahead_of_record.contains(&incarnation)
+                    {
+                        answer["register_again"] = true.into();
                     }
                     if let Some(seq) = calls.assignment_seq
                         && calls.heartbeat_bodies.last().expect("pushed")["want_assignment_seq"]
@@ -175,6 +205,7 @@ fn config() -> MembershipConfig {
         region: "us-west-2".to_string(),
         zone: None,
         internal: false,
+        durable_storage: true,
         region_bridges: Vec::new(),
         features: Default::default(),
     }
@@ -293,6 +324,28 @@ async fn registration_sends_the_internal_role_label() {
     let _ = handle.await;
 }
 
+/// A broker without durable storage says so with a label.
+#[tokio::test]
+async fn a_diskless_broker_registers_its_label() {
+    let calls: Shared = Arc::default();
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let credential = crate::cluster::credential::NodeCredential::new("a-node-token");
+    let diskless = MembershipConfig {
+        durable_storage: false,
+        ..config()
+    };
+
+    register(&link(&client, &base_url), &diskless, &credential, None)
+        .await
+        .expect("register");
+    let sent = calls.lock().expect("lock").registrations.clone();
+    assert_eq!(sent[0]["labels"]["felix.dev/node-storage"], "none");
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
 #[tokio::test]
 async fn registration_sends_the_storage_id_as_hex_when_one_is_set() {
     let calls: Shared = Arc::default();
@@ -382,7 +435,6 @@ async fn heartbeats_carry_the_registered_incarnation() {
             std::time::Duration::from_secs(30),
         )),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
     ));
 
     // Wait for a few beats rather than a fixed sleep.
@@ -439,7 +491,6 @@ async fn the_first_heartbeat_does_not_wait_an_interval() {
         Arc::new(AtomicU64::new(0)),
         Arc::clone(&lease),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
     ));
 
     for _ in 0..300 {
@@ -457,81 +508,13 @@ async fn the_first_heartbeat_does_not_wait_an_interval() {
     let _ = handle.await;
 }
 
-/// **A new suspicion goes out at once, not an interval later.** The control
-/// plane promotes on it, so waiting for the next beat would add the whole
-/// interval to a failover. With nothing suspected the field is left out.
-#[tokio::test]
-async fn a_suspicion_is_sent_without_waiting_for_the_next_beat() {
-    let calls: Shared = Arc::new(Mutex::new(Calls {
-        heartbeat_interval_ms: Some(60_000),
-        ..Calls::default()
-    }));
-    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
-    let client = build_test_client().expect("client");
-    let mut registration = register(
-        &link(&client, &base_url),
-        &config(),
-        &crate::cluster::credential::NodeCredential::new("a-node-token"),
-        None,
-    )
-    .await
-    .expect("register");
-    registration.heartbeat_interval_ms = 60_000;
-
-    let suspects = Arc::new(felix_replication::suspicion::Suspects::default());
-    let shutdown = CancellationToken::new();
-    let beating = tokio::spawn(run_heartbeat(
-        link(&client, &base_url),
-        registration,
-        shutdown.clone(),
-        Arc::new(AtomicU64::new(0)),
-        Arc::new(crate::cluster::lease::LeaseState::new(
-            std::time::Duration::from_secs(30),
-        )),
-        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::clone(&suspects),
-    ));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // Only the startup beat, which has nothing to report.
-    let startup = calls.lock().expect("lock").heartbeat_bodies.clone();
-    assert_eq!(startup.len(), 1, "{startup:?}");
-    assert!(startup[0].get("suspects").is_none(), "{startup:?}");
-
-    suspects.publish(["broker-b".to_string()].into_iter().collect());
-    for _ in 0..200 {
-        if calls.lock().expect("lock").heartbeat_bodies.len() > 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let bodies = calls.lock().expect("lock").heartbeat_bodies.clone();
-    assert_eq!(bodies.len(), 2, "{bodies:?}");
-    assert_eq!(bodies[1]["suspects"], json!(["broker-b"]));
-
-    suspects.publish(Default::default());
-    for _ in 0..200 {
-        if calls.lock().expect("lock").heartbeat_bodies.len() > 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let bodies = calls.lock().expect("lock").heartbeat_bodies.clone();
-    assert_eq!(bodies.len(), 3, "{bodies:?}");
-    assert!(bodies[2].get("suspects").is_none(), "{bodies:?}");
-
-    shutdown.cancel();
-    beating.await.expect("heartbeat task");
-    let _ = stop.send(());
-    let _ = handle.await;
-}
-
 /// The heartbeat carries the open Raft root's storage id and synced root
 /// sequence once the root opens, read fresh on every beat, and leaves the
 /// field out before, so an older control plane reads the body it always did.
 #[tokio::test]
 async fn the_heartbeat_carries_the_root_sequence_once_the_root_opens() {
     let calls: Shared = Arc::new(Mutex::new(Calls {
-        heartbeat_interval_ms: Some(60_000),
+        heartbeat_interval_ms: Some(300),
         ..Calls::default()
     }));
     let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
@@ -544,10 +527,9 @@ async fn the_heartbeat_carries_the_root_sequence_once_the_root_opens() {
     )
     .await
     .expect("register");
-    registration.heartbeat_interval_ms = 60_000;
+    registration.heartbeat_interval_ms = 300;
     let root = registration.root.clone();
 
-    let suspects = Arc::new(felix_replication::suspicion::Suspects::default());
     let shutdown = CancellationToken::new();
     let beating = tokio::spawn(run_heartbeat(
         link(&client, &base_url),
@@ -558,7 +540,6 @@ async fn the_heartbeat_carries_the_root_sequence_once_the_root_opens() {
             std::time::Duration::from_secs(30),
         )),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::clone(&suspects),
     ));
     let beats = |n: usize| {
         let calls = Arc::clone(&calls);
@@ -582,8 +563,6 @@ async fn the_heartbeat_carries_the_root_sequence_once_the_root_opens() {
         move || (id, sequence.load(Ordering::Acquire))
     }));
     sequence.store(6, Ordering::Release);
-    // A new suspicion sends a beat now rather than a minute later.
-    suspects.publish(["broker-b".to_string()].into_iter().collect());
     let bodies = beats(2).await;
     assert_eq!(
         bodies[1]["root"],
@@ -628,7 +607,6 @@ async fn the_heartbeat_reports_a_placement_incarnation_only_once_it_is_on_disk()
             std::time::Duration::from_secs(30),
         )),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
     ));
     let reported = |want: u64| {
         let calls = Arc::clone(&calls);
@@ -740,7 +718,6 @@ async fn the_heartbeat_asks_for_the_head_while_a_led_shard_wants_it() {
         Arc::new(AtomicU64::new(0)),
         Arc::clone(&lease),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
     ));
     let beats = || calls.lock().expect("lock").heartbeat_bodies.clone();
     for _ in 0..400 {
@@ -805,7 +782,6 @@ async fn heartbeat_failures_are_counted_and_then_recovered_from() {
             std::time::Duration::from_secs(30),
         )),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
     ));
 
     for _ in 0..400 {
@@ -993,8 +969,6 @@ async fn a_control_plane_answering_down_is_not_hammered() {
             30,
         ))),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
-        Arc::default(),
         tokio::sync::watch::channel(None).0,
         None,
         Some(data.path().to_path_buf()),
@@ -1042,8 +1016,6 @@ async fn a_broker_marked_down_registers_again_and_resumes_heartbeating() {
         shutdown.clone(),
         Arc::clone(&lease),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
-        Arc::default(),
         tokio::sync::watch::channel(None).0,
         None,
         Some(data.path().to_path_buf()),
@@ -1083,6 +1055,139 @@ async fn a_broker_marked_down_registers_again_and_resumes_heartbeating() {
         felix_storage::run_state::Recorded::At(1),
         "each registration is recorded in the data directory",
     );
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+/// A control plane restored from a backup older than this broker's last
+/// registration holds a lower incarnation, and asks the broker to register
+/// again. It does, and keeps its lease the whole time: the answer that asked
+/// renewed it, and a registration never surrenders it.
+#[tokio::test]
+async fn a_broker_ahead_of_a_restored_record_registers_again_holding_its_lease() {
+    let calls: Shared = Arc::new(Mutex::new(Calls {
+        registered_at_millis: Some(1_700_000_000_000),
+        ahead_of_record: BTreeSet::from([0]),
+        ..Calls::default()
+    }));
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let serving = CancellationToken::new();
+    serving.cancel();
+    let shutdown = CancellationToken::new();
+    let lease = Arc::new(crate::cluster::lease::LeaseState::new(Duration::from_secs(
+        30,
+    )));
+    let data = tempfile::tempdir().expect("tempdir");
+
+    let task = spawn(
+        link(&client, &base_url),
+        config(),
+        crate::cluster::credential::NodeCredential::new("a-node-token"),
+        serving,
+        shutdown.clone(),
+        Arc::clone(&lease),
+        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
+        tokio::sync::watch::channel(None).0,
+        None,
+        Some(data.path().to_path_buf()),
+        None,
+        Default::default(),
+    );
+
+    // Valid from the first answer on, and never invalid after it.
+    let mut held_since_first = false;
+    for _ in 0..500 {
+        let valid = lease.is_valid_now();
+        assert!(
+            !held_since_first || valid,
+            "the lease lapsed during the re-registration",
+        );
+        held_since_first |= valid;
+        let beats_at_new = calls
+            .lock()
+            .expect("lock")
+            .heartbeats
+            .iter()
+            .filter(|at| **at == 1)
+            .count();
+        if beats_at_new >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown.cancel();
+    task.handle.await.expect("membership task");
+
+    {
+        let calls = calls.lock().expect("lock");
+        assert_eq!(
+            calls.registrations.len(),
+            2,
+            "expected one registration after being asked: {:?}",
+            calls.heartbeats,
+        );
+        assert!(
+            calls.heartbeats.iter().filter(|at| **at == 1).count() >= 3,
+            "heartbeats should carry the new incarnation: {:?}",
+            calls.heartbeats,
+        );
+        assert!(
+            calls
+                .heartbeat_bodies
+                .iter()
+                .all(|body| body["registered_at_millis"] == 1_700_000_000_000u64),
+            "every beat offers the field",
+        );
+    }
+    assert!(lease.is_valid_now(), "the lease is still held");
+    assert!(!task.fatal.is_cancelled());
+    assert_eq!(
+        felix_storage::run_state::read_registration(data.path()).expect("read"),
+        felix_storage::run_state::Recorded::At(1),
+    );
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+/// A control plane that gave no registration time hears no
+/// `registered_at_millis`, so the beat is the body it always was.
+#[tokio::test]
+async fn a_beat_offers_register_again_only_with_a_registration_time() {
+    let calls: Shared = Arc::default();
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let serving = CancellationToken::new();
+    serving.cancel();
+    let shutdown = CancellationToken::new();
+    let task = spawn(
+        link(&client, &base_url),
+        config(),
+        crate::cluster::credential::NodeCredential::new("a-node-token"),
+        serving,
+        shutdown.clone(),
+        Arc::new(crate::cluster::lease::LeaseState::new(Duration::from_secs(
+            30,
+        ))),
+        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
+        tokio::sync::watch::channel(None).0,
+        None,
+        None,
+        None,
+        Default::default(),
+    );
+    for _ in 0..300 {
+        if !calls.lock().expect("lock").heartbeats.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown.cancel();
+    task.handle.await.expect("membership task");
+    let first = calls.lock().expect("lock").heartbeat_bodies[0].clone();
+    assert_eq!(first, json!({ "incarnation": 0 }));
 
     let _ = stop.send(());
     let _ = handle.await;
@@ -1130,7 +1235,6 @@ async fn a_stalled_heartbeat_is_abandoned_within_the_lease() {
         Arc::clone(&failures),
         lease,
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
     ));
 
     let started = std::time::Instant::now();
@@ -1231,7 +1335,6 @@ async fn heartbeats_open_the_fleet_gate_and_never_close_it() {
             std::time::Duration::from_secs(30),
         )),
         Arc::clone(&fleet),
-        Arc::default(),
     ));
 
     let beats = || calls.lock().expect("lock").heartbeats.len();
@@ -1432,8 +1535,6 @@ async fn join_with(calls: &Shared, data: &std::path::Path) -> MembershipTask {
             30,
         ))),
         Arc::new(felix_common::fleet::FleetGate::for_this_build()),
-        Arc::default(),
-        Arc::default(),
         tokio::sync::watch::channel(None).0,
         None,
         Some(data.to_path_buf()),
@@ -1624,19 +1725,11 @@ fn a_directory_behind_the_control_plane_is_a_restore() {
         incarnation: 5,
         storage_id: Some(id.to_hex()),
     };
-    // The running broker's record of which copies it trusts.
-    let trust =
-        felix_storage::run_state::copy_trust::CopyTrust::open_live(dir.path()).expect("trust");
-    assert!(trust.trusted(b"a copy"));
     let judged = judge_directory(dir.path(), id, Some(&registered), None).expect("judge");
     let Directory::Restored { rotated } = judged else {
         panic!("not a restore: {judged:?}");
     };
     assert_ne!(rotated, id);
-    assert!(
-        !trust.trusted(b"a copy"),
-        "the rotation distrusts every copy at once"
-    );
     assert_eq!(
         felix_storage::storage_identity::load(dir.path()).expect("load"),
         Some(rotated)
@@ -1763,8 +1856,6 @@ async fn join_from_view(
             30,
         ))),
         Arc::new(felix_common::fleet::FleetGate::for_this_build()),
-        Arc::default(),
-        Arc::default(),
         tokio::sync::watch::channel(None).0,
         Some(id),
         Some(data.to_path_buf()),
@@ -2036,22 +2127,6 @@ async fn the_refusal_names_the_missing_feature() {
     assert!(!reason.contains("head_trim"), "{reason}");
 }
 
-/// A directory that started a v9 segment joins only a fleet that has
-/// finalized `record_generations`.
-#[tokio::test]
-async fn a_directory_with_a_v9_segment_waits_for_record_generations() {
-    let data = tempfile::tempdir().expect("tempdir");
-    felix_storage::run_state::record_generations_written(data.path()).expect("mark");
-    let reason = join_refusal(Some(data.path()), &std::collections::BTreeSet::new())
-        .await
-        .expect("refused");
-    assert!(reason.contains("record_generations"), "{reason}");
-    let finalized = [felix_common::fleet::RECORD_GENERATIONS.name().to_string()]
-        .into_iter()
-        .collect();
-    assert_eq!(join_refusal(Some(data.path()), &finalized).await, None);
-}
-
 /// Registration, the lookup and a lifecycle call each go through the link
 /// alone; an unset reply reads as an outage, not a refusal.
 #[tokio::test]
@@ -2126,8 +2201,6 @@ async fn heartbeats_continue_while_every_runtime_worker_is_blocked() {
             30,
         ))),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
-        Arc::default(),
         tokio::sync::watch::channel(None).0,
         None,
         None,
@@ -2203,7 +2276,6 @@ async fn a_stopped_runtime_stops_the_heartbeat() {
             30,
         ))),
         Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
-        Arc::default(),
         Some(pulse),
     ));
 
@@ -2224,4 +2296,161 @@ async fn a_stopped_runtime_stops_the_heartbeat() {
         after, before,
         "heartbeats went out after the runtime stopped"
     );
+}
+
+/// **A broker reports a deleted stream's members stopped only as its check
+/// confirms them**: nothing before the check is set, and only the fences the
+/// check returns after (#3433).
+#[tokio::test]
+async fn the_heartbeat_answers_stream_fences_the_check_confirms() {
+    let fence = |stream: &str| json!({ "tenant_id": "t1", "namespace": "ns", "stream": stream, "incarnation": 2 });
+    let cache =
+        json!({ "tenant_id": "t1", "namespace": "ns", "cache": "sessions", "incarnation": 4 });
+    let calls: Shared = Arc::new(Mutex::new(Calls {
+        stream_fences: vec![fence("gone"), fence("still-open")],
+        cache_fences: vec![cache.clone()],
+        ..Calls::default()
+    }));
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let registration = register(
+        &link(&client, &base_url),
+        &config(),
+        &crate::cluster::credential::NodeCredential::new("a-node-token"),
+        None,
+    )
+    .await
+    .expect("register");
+    let slot = registration.root.clone();
+    let shutdown = CancellationToken::new();
+    let beating = tokio::spawn(run_heartbeat(
+        link(&client, &base_url),
+        registration,
+        shutdown.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(crate::cluster::lease::LeaseState::new(
+            std::time::Duration::from_secs(30),
+        )),
+        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
+    ));
+    let beats = |at_least: usize| {
+        let calls = Arc::clone(&calls);
+        async move {
+            for _ in 0..400 {
+                let bodies = calls.lock().expect("lock").heartbeat_bodies.clone();
+                if bodies.len() >= at_least {
+                    return bodies;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("fewer than {at_least} beats");
+        }
+    };
+    let before = beats(3).await;
+    assert!(
+        before
+            .iter()
+            .all(|body| body.get("stopped_streams").is_none()),
+        "{before:?}"
+    );
+
+    assert!(slot.set_stop_check(Arc::new(|asked: Vec<Fence>| {
+        Box::pin(async move {
+            asked
+                .into_iter()
+                .filter(|fence| match fence {
+                    Fence::Stream(fence) => fence.stream == "gone",
+                    Fence::Cache(_) => true,
+                })
+                .collect::<Vec<_>>()
+        })
+    })));
+    let after = beats(before.len() + 3).await;
+    let last = after.last().expect("a beat");
+    assert_eq!(last["stopped_streams"], json!([fence("gone")]), "{last}");
+    assert_eq!(last["stopped_caches"], json!([cache]), "{last}");
+
+    shutdown.cancel();
+    beating.await.expect("heartbeat task");
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+/// **A broker reports the in-memory shards released from it that it has
+/// closed**, nothing while it has none, in a body the control plane reads.
+#[tokio::test]
+async fn the_heartbeat_reports_released_in_memory_shards() {
+    let calls: Shared = Arc::new(Mutex::new(Calls::default()));
+    let (base_url, stop, handle) = serve(Arc::clone(&calls)).await;
+    let client = build_test_client().expect("client");
+    let registration = register(
+        &link(&client, &base_url),
+        &config(),
+        &crate::cluster::credential::NodeCredential::new("a-node-token"),
+        None,
+    )
+    .await
+    .expect("register");
+    let slot = registration.root.clone();
+    let shutdown = CancellationToken::new();
+    let beating = tokio::spawn(run_heartbeat(
+        link(&client, &base_url),
+        registration,
+        shutdown.clone(),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(crate::cluster::lease::LeaseState::new(
+            std::time::Duration::from_secs(30),
+        )),
+        Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new())),
+    ));
+    let beats = |at_least: usize| {
+        let calls = Arc::clone(&calls);
+        async move {
+            for _ in 0..400 {
+                let bodies = calls.lock().expect("lock").heartbeat_bodies.clone();
+                if bodies.len() >= at_least {
+                    return bodies;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("fewer than {at_least} beats");
+        }
+    };
+    let before = beats(3).await;
+    assert!(
+        before
+            .iter()
+            .all(|body| body.get("released_shards").is_none()),
+        "{before:?}"
+    );
+
+    let released = ReleasedShard {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "ticks".to_string(),
+        shard: 2,
+        generation: 9,
+    };
+    let listed = released.clone();
+    assert!(slot.set_released(Arc::new(move || vec![listed.clone()])));
+    let after = beats(before.len() + 3).await;
+    let last = after.last().expect("a beat").clone();
+    let read: felix_controlplane_service::api::types::NodeHeartbeatRequest =
+        serde_json::from_value(last.clone()).expect("the control plane reads the beat");
+    assert_eq!(
+        read.released_shards,
+        vec![felix_controlplane_service::api::types::ReleasedShard {
+            tenant_id: released.tenant_id,
+            namespace: released.namespace,
+            stream: released.stream,
+            shard: released.shard,
+            generation: released.generation,
+        }],
+        "{last}"
+    );
+
+    shutdown.cancel();
+    beating.await.expect("heartbeat task");
+    let _ = stop.send(());
+    let _ = handle.await;
 }

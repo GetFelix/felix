@@ -244,7 +244,6 @@ export FELIX_BROKER_METRICS_BIND="0.0.0.0:8080"
 - `/live`: always `ok` while the process runs
 - `/ready`: `ok`, or 503 `draining` once shutdown starts
 - `/metrics`: Prometheus metrics
-- `/replication/halted`: replicas that stopped replicating, as JSON
 - `/backup/offsets`: the committed offset of every log, for backups
 
 ## Control Plane
@@ -332,9 +331,9 @@ export FELIX_CONTROLPLANE_SYNC_INTERVAL_MS="10000" # Slow polling
 
 **Description**: Lets a cluster member with durable storage start while the
 control plane is down, from the control-plane view kept in its data
-directory, so it rejoins its shards' elections during the outage. It votes
-and follows its shards' leaders, but stands for election and serves clients
-only once it registers. Used
+directory. It opens its storage during the outage, rejoins its shards' Raft
+groups as soon as the control plane answers, and serves clients once it
+registers. Used
 only when the startup lookup found the control plane down (no answer or a
 5xx, never a 401 or another 4xx) and the directory qualifies; otherwise the
 broker waits for the control plane as it does with the switch off. The
@@ -371,7 +370,7 @@ export FELIX_CONTROLPLANE_STARTUP_WAIT_MS="10000"
 ## Lease Tokens
 
 Brokers mint lease tokens for lease holders; see
-[Lease tokens](/features/security/#lease-tokens).
+[Lease tokens](/security/authentication/#lease-tokens).
 
 ### `FELIX_LEASE_TOKEN_KEY_FILE`
 
@@ -431,10 +430,12 @@ it is queued.
   commit
 - `0`, `false`, `no`, `off`: ack on accept for every stream. This
   is faster, but an acknowledged record can be lost if the broker crashes, or
-  its cluster lease lapses, before the record is written
+  its cluster lease lapses, before the record is written. The ack can also
+  arrive before the record is readable, so a read or a subscription from an
+  offset right after the ack may not find it yet
 - any other value: logged as a warning, and the default is kept
 
-A shard on Raft (`FELIX_SHARD_ENGINE=raft`) ignores this setting: its publishes
+A shard on Raft ignores this setting: its publishes
 are always answered after they commit.
 
 **Example**:
@@ -473,8 +474,6 @@ that ask can be told it. In a cluster this has no effect: finalizing the
 export FELIX_RECORD_PUBLISHERS="true"
 ```
 
-A record with its publisher is storage format v6, which an older broker
-refuses to open, so turning this on is a one-way step for the data directory.
 Each record grows by the principal's length plus one byte.
 
 ### `FELIX_RECORD_HEADERS`
@@ -482,7 +481,7 @@ Each record grows by the principal's length plus one byte.
 **Description**: On a broker outside a cluster, accept record headers (a key
 and named headers) from clients that send them. Set it to `false` to refuse
 every publish that carries headers (`feature_not_enabled`, reason
-`record_headers`), so the logs stay at storage format v7. Subscribers still
+`record_headers`). Subscribers still
 read headers a log already holds, so turning it off later does not hide them.
 In a cluster this has no effect: headers are a fleet feature, and a cluster
 member does not enable them until its fleet has finalized `record_headers`.
@@ -498,10 +497,6 @@ member does not enable them until its fleet has finalized `record_headers`.
 ```bash
 export FELIX_RECORD_HEADERS="false"
 ```
-
-A record with headers is storage format v8, which an older broker refuses to
-open, so the first such publish is a one-way step for the data directory. Turn
-this off first if you may need to run an older broker on the same data.
 
 ### `FELIX_MAX_FRAME_BYTES`
 
@@ -1509,7 +1504,7 @@ Raising it above 6,550 on Linux will stall delivery. Linux UDP GSO packs a whole
 
 The default is `4096` rather than 6,550 because quinn's batch size is private to it, and 6,550 breaks the moment it rises. 4,096 also measured fastest on Linux. macOS has no GSO and no such limit.
 
-**Type**: Positive integer (bytes, clamped to 1200–65527)
+**Type**: Positive integer (bytes, clamped to 1200 to 65527)
 
 **Default**: `4096` (`16384` on macOS)
 
@@ -1526,7 +1521,7 @@ The guaranteed size is 16,336 bytes on macOS and 4,096 elsewhere (both capped by
 
 The loopback path also requires the socket's granted UDP buffers to reach ~1 MiB. That threshold is a proxy for "this host has been tuned", not a burst-headroom calculation. Hosts where Linux silently clamps `SO_RCVBUF` to a stock `net.core.rmem_max` (~208 KB) keep the RFC-safe default. Raise `rmem_max`/`wmem_max` to enable it. Setting `FELIX_INITIAL_MTU` explicitly disables the loopback special case and applies to every path.
 
-**Type**: Positive integer (bytes, clamped to 1200–65527)
+**Type**: Positive integer (bytes, clamped to 1200 to 65527)
 
 **Default**: `1200` (loopback peers: `16336` on macOS, `4096` elsewhere)
 
@@ -1575,7 +1570,7 @@ export FELIX_UDP_RECV_BUFFER="8388608"
 
 **Description**: Largest UDP datagram the endpoint accepts (receive side). Must be at least the peer's discovered MTU or large datagrams are rejected.
 
-**Type**: Positive integer (bytes, clamped to 1200–65527)
+**Type**: Positive integer (bytes, clamped to 1200 to 65527)
 
 **Default**: `65527`
 
@@ -1585,7 +1580,7 @@ export FELIX_MAX_UDP_PAYLOAD="65527"
 
 ### `FELIX_IO_RUNTIME_THREADS`
 
-**Description**: Size of the dedicated QUIC I/O runtime pool. Quinn's driver tasks (endpoint receive loop, per-connection transmit/ACK loops) do a bounded slice of work per poll and reschedule themselves, so their scheduler re-poll latency is the transport's throughput ceiling. Felix therefore runs them on a pool of single-threaded runtimes isolated from application tasks, assigned by role: server endpoints spread across every runtime but the last, client endpoints share the last. `0` disables the isolation and runs drivers on the application runtime. A larger pool cannot make a single endpoint faster (an endpoint's driver is one task on one runtime), and it splits endpoints that talk to each other onto separate threads, which measured 5–6× slower.
+**Description**: Size of the dedicated QUIC I/O runtime pool. Quinn's driver tasks (endpoint receive loop, per-connection transmit/ACK loops) do a bounded slice of work per poll and reschedule themselves, so their scheduler re-poll latency is the transport's throughput ceiling. Felix therefore runs them on a pool of single-threaded runtimes isolated from application tasks, assigned by role: server endpoints spread across every runtime but the last, client endpoints share the last. `0` disables the isolation and runs drivers on the application runtime. A larger pool cannot make a single endpoint faster (an endpoint's driver is one task on one runtime), and it splits endpoints that talk to each other onto separate threads, which measured 5 to 6× slower.
 
 :::caution[A macOS optimization, off by default elsewhere]
 The ceiling this pool removes is specific to macOS. On Linux the same
@@ -1827,9 +1822,7 @@ export FELIX_SHUTDOWN_HANDOFF_TIMEOUT_MS="0"       # Fail over instead, e.g. a s
 ```
 
 **Note**: Spent before `FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS`, and inside the platform's
-kill deadline, so `terminationGracePeriodSeconds` must cover both. Moves are paced by
-`FELIX_SHARD_MOVES_MAX_CONCURRENT` and `FELIX_SHARD_MOVES_MAX_PER_NODE` like any
-other. See [Graceful Shutdown](/deployment/graceful-shutdown/#handing-shards-off).
+kill deadline, so `terminationGracePeriodSeconds` must cover both. See [Graceful Shutdown](/deployment/graceful-shutdown/#handing-shards-off).
 
 ### `FELIX_INTERNAL_MAX_INBOUND_CONNECTIONS`
 
@@ -1856,6 +1849,18 @@ never be the one that applies.
 **Type**: Integer
 
 **Default**: `16`
+
+### `MIMALLOC_ALLOW_THP`
+
+**Description**: Whether the broker's allocator (mimalloc) may use transparent huge pages. Many idle shards spread small long-lived objects across pages, and 2 MiB pages multiply resident memory. The broker turns huge pages off at start-up unless this variable is set, in which case mimalloc follows it. mimalloc's other `MIMALLOC_*` variables work as its documentation describes. Linux only.
+
+**Type**: `0` or `1`
+
+**Default**: unset, which the broker treats as `0`
+
+```bash
+export MIMALLOC_ALLOW_THP="1"   # opt back in to huge pages
+```
 
 ## Configuration File
 
@@ -2057,11 +2062,8 @@ export FELIX_DURABLE_FSYNC_MODE="on_commit"
 NVMe), amortised across concurrent publishers by group commit. `periodic` adds
 no measurable append latency at all. Under `periodic` and `none` a broker that
 crashes (anything but a clean SIGTERM stop) starts again under a new storage
-id, and its leaders copy each shard it follows again; under `on_commit` it
-keeps its id. A leader that crashes that way does not lead its replicated
-shards from the shorter log: it gives them up, and the control plane promotes
-a follower that holds at least what it kept or, when every follower holds
-less, names it again ([#1295](https://github.com/GetFelix/felix/issues/1295)).
+id, and each of its shard copies rejoins its Raft group as a new member that
+the leader catches up; under `on_commit` it keeps its id.
 
 ### `FELIX_DURABLE_FSYNC_INTERVAL_MS`
 
@@ -2320,6 +2322,25 @@ over all data on disk. The active segment is always fully scanned regardless, an
 every read verifies the records it returns, so bit rot in cold data is still
 caught, just when it is read rather than at boot.
 
+## Retired variables
+
+These were read by the hybrid shard engine and were retired with it. A broker
+or control plane that finds one set logs at start that it is retired and has
+no effect, and otherwise ignores it, so an old manifest still starts. The one
+exception is `FELIX_SHARD_ENGINE` set to anything but `raft`, which stops
+startup: nobody should believe they still run the hybrid. Moving from 0.7 is
+on [Upgrading to 0.8](/release-notes/upgrading-to-0-8/).
+
+| Variable | What it did |
+| --- | --- |
+| `FELIX_SHARD_ENGINE` | Chose between Raft and the hybrid. Raft is the only engine; see the rows above |
+| `FELIX_INTERNAL_FENCE`, `FELIX_UNIFIED_FENCE` | Turned the hybrid's promotion fence, and its count by attestation, off |
+| `FELIX_INTERNAL_ELECTION` | Opted a broker into the hybrid's replica elections |
+| `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT`, `FELIX_REPLICATION_REBUILD_BYTES_PER_SEC`, `FELIX_SHARD_MOVE_BYTES_PER_SEC` | Limited the hybrid's follower rebuilds and move copies. A Raft member that falls behind, or a move's destination, is sent a snapshot, and no limit applies to it |
+| `FELIX_LEADER_SUSPECT_AFTER_MS`, `FELIX_SHARD_SUSPECT_AFTER_MS`, `FELIX_ELECTION_DEFER_FOR_MS` | Timed the hybrid's suspicion of a leader and its elections. A Raft group's election timeout does this |
+| `FELIX_SHARD_FENCE_TIMEOUT_MS`, `FELIX_SHARD_PENDING_SET_TIMEOUT_MS`, `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_STUCK_LEADER_MS`, `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | Bounded the control plane's fences, pending sets, promotions and renames for hybrid shards. The config file keys of the same names are retired too: a file that sets one still loads, and the key is logged as retired |
+| `FELIX_SHARD_MOVES_MAX_CONCURRENT`, `FELIX_SHARD_MOVES_MAX_PER_NODE`, `FELIX_SHARD_MOVE_TIMEOUT_MS`, `FELIX_SHARD_RESTORE_STALL_MS` | Paced and timed the hybrid's move and restore copies. A Raft group changes its own members, and placement starts a bounded number of leader changes and replacements per pass. The config file keys `max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms` and `shard_restore_stall_ms` are retired with them |
+
 ## Next Steps
 
 - **Full configuration details**: [Configuration Reference](/reference/configuration/)
@@ -2341,40 +2362,42 @@ absent. They are listed in that script rather than here.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FELIX_CONTROLPLANE_BIND` | `0.0.0.0:8443` | Address the control-plane API listens on. |
-| `FELIX_CONTROLPLANE_TLS_CERT` | unset | PEM certificate chain the API listener serves. Set with the key below, or neither. Without them the API is plain HTTP and startup warns. Re-read every 30s, so a renewal on disk reaches the next handshake. The Raft peer listener is separate and has its own `FELIX_RAFT_TLS_CERT`, `_KEY` and `_CA`. |
+| `FELIX_CONTROLPLANE_TLS_CERT` | unset | PEM certificate chain the API listener serves. Set with the key below, or neither. Without them the API is plain HTTP and startup warns. Re-read every 30s, so a renewal on disk reaches the next handshake. Write the new files and rename them over these; a rotated certificate that is not valid now by the local clock, or drops a DNS name or IP address the old one covered, is refused and the old one kept. To rename the listener or move its IP, restart. The Raft peer listener is separate and has its own `FELIX_RAFT_TLS_CERT`, `_KEY` and `_CA`. |
 | `FELIX_CONTROLPLANE_TLS_KEY` | unset | PEM private key for `FELIX_CONTROLPLANE_TLS_CERT`. |
-| `FELIX_CONTROLPLANE_TLS_CLIENT_CA` | unset | PEM CA bundle. When set, the API listener refuses the TLS handshake to any client that does not present a certificate chaining to it, so a stolen token is no use from a host without such a certificate. Needs `FELIX_CONTROLPLANE_TLS_CERT` and `_KEY`. Read once at startup. Certificates are checked against the CA only: no CRL or OCSP, so revoke by rotating the CA. The API's `/v1/system/ready` and `/live` then need a certificate too, so point probes at `/ready` and `/live` on `FELIX_CONTROLPLANE_METRICS_BIND`, which run the same checks and never ask for one. Brokers present one with `FELIX_CONTROLPLANE_CLIENT_CERT` and `_KEY`. Config file key: `tls.client_ca_path`; a file `tls` block without it keeps this one. |
+| `FELIX_CONTROLPLANE_TLS_CLIENT_CA` | unset | PEM CA bundle. When set, the API listener refuses the TLS handshake to any client that does not present a certificate chaining to it, so a stolen token is no use from a host without such a certificate. Needs `FELIX_CONTROLPLANE_TLS_CERT` and `_KEY`. Re-read every 30 s; replace it by writing a new file and renaming it over this one. A new bundle is not checked against the brokers' certificates, so one that leaves out their CA locks them out at once. Certificates are checked against the CA only: no CRL or OCSP, so revoke by rotating the CA. The API's `/v1/system/ready` and `/live` then need a certificate too, so point probes at `/ready` and `/live` on `FELIX_CONTROLPLANE_METRICS_BIND`, which run the same checks and never ask for one. Brokers present one with `FELIX_CONTROLPLANE_CLIENT_CERT` and `_KEY`. Config file key: `tls.client_ca_path`; a file `tls` block without it keeps this one. |
 | `FELIX_CONTROLPLANE_TLS_CLIENT_CERT_BIND_SUBJECT` | `false` | `true` also requires a bearer token's subject, or its actor, to be the principal the client certificate was issued to: a `felix:principal:<sub>` URI SAN, or a DNS or IP SAN the subject matches. Same rules as the broker's `FELIX_TLS_CLIENT_CERT_BIND_SUBJECT`. Requests without a bearer token are not affected, except token refresh (below). Token exchange carries the identity provider's token, so there the check applies to the principal the exchange resolves, or to the gateway named by `actor_token`. Token refresh carries no bearer, so there the certificate must be issued to the refresh token's principal or its gateway actor; any other certificate gets `401` and the refresh token is not spent. Needs `FELIX_CONTROLPLANE_TLS_CLIENT_CA`. Config file key: `tls.bind_subject`; a file `tls` block keeps this one when it is `true`, so the environment's `true` wins over a file's `false`. |
 | `FELIX_CONTROLPLANE_API_UI` | `off` | `off` or `scalar`. `scalar` serves an API reference page at the path below, loading its script from a CDN, so the browser needs internet access. An unrecognised value stops startup. Config file key: `api_ui`. |
 | `FELIX_CONTROLPLANE_API_UI_PATH` | `/api` | Where the reference page is served. A plain path that is not under `/v1`. Read only when the page is on. Config file key: `api_ui_path`. |
 | `FELIX_CONTROLPLANE_METRICS_BIND` | `0.0.0.0:8080` | Separate address for the metrics endpoint. |
 | `FELIX_CONTROLPLANE_CONFIG` | unset | Path to a YAML config file. Values in the file override the environment. |
 | `FELIX_CONTROLPLANE_STORAGE_BACKEND` | inferred | `memory` or `raft`. Unset, it is `raft` when `FELIX_RAFT_NODE_ID`, `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_PEERS` are set, and `memory` otherwise. `memory` loses everything on restart. The removed `postgres` value, like `FELIX_CONTROLPLANE_POSTGRES_URL` being set at all, stops startup with an error; any other unrecognised value is treated as unset. |
-| `FELIX_SHARD_ENGINE` | `hybrid` | `hybrid` or `raft`: the shard engine a new cluster is formed for. The metadata group records it once, when it forms, together with a random group id, and never changes it. After that the record wins: an instance configured differently logs a warning and keeps running, and `GET /v1/cluster/identity` reports the recorded engine. Any other value stops startup. A YAML file may set `shard_engine`. The in-memory backend has no group and reports this value as is. |
+| `FELIX_SHARD_ENGINE` | unset | Retired: shards run only on Raft. `hybrid` stops startup with a message saying so; `raft` or unset start, and a set value is reported at start as retired. The metadata group records the engine, `raft`, once, when it forms, together with a random group id, and `GET /v1/cluster/identity` reports it. A group that recorded `hybrid` on an older build is logged as an error at start: no broker of this build joins it, so start every member again on an empty data directory. A YAML file's `shard_engine` key is read the same way. |
 | `FELIX_CONTROLPLANE_CHANGES_LIMIT` | `1000` | Maximum changes returned by one changefeed page. |
 | `FELIX_CONTROLPLANE_CHANGE_RETENTION_MAX_ROWS` | `10000` | Bounds the retained change feeds. Smaller means a watcher can fall behind sooner and need a fresh snapshot. |
 | `FELIX_CONTROLPLANE_OIDC_ALLOWED_ALGORITHMS` | `ES256,RS256` | Comma-separated JWS algorithms accepted from an upstream IdP: any of `ES256`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`. Setting it replaces the default, so it can narrow it. |
 | `FELIX_CONTROLPLANE_OIDC_ALLOW_INSECURE_HTTP` | `false` | Allow plain-HTTP IdP discovery and JWKS URLs on any host. Without it only `https` is accepted, plus `http` on a loopback host. For development: a JWKS fetched over plain HTTP can be replaced in transit, and whoever replaces it can mint tokens for the tenant. Also implies `FELIX_CONTROLPLANE_OIDC_ALLOW_PRIVATE_IDP`. |
 | `FELIX_CONTROLPLANE_OIDC_ALLOW_PRIVATE_IDP` | `false` | Allow IdP discovery and JWKS URLs that are, or resolve to, private, link-local or unique-local addresses. Without it those are refused (loopback is always allowed), so an issuer config cannot make the control plane fetch from internal services or a cloud metadata endpoint. |
-| `FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE` | `false` | Also accept `aud: felix-broker` tokens on the control plane's API, which otherwise takes only `felix-controlplane` ones. For migrating callers. It lets a broker replay a client's token against the API. |
-| `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS` | `false` | Also link each IdP group under its bare name (`group:{name}`) as well as its issuer-scoped one (`group:{issuer}#{name}`), while groupings are migrated. It lets any IdP the tenant trusts claim any bare group name, so turn it off afterwards. |
-| `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS` | `false` | Let `/token/delegate` take a subject token with no `may_act` claim. Any holder of `token.delegate` can then delegate any such broker token of the tenant it gets hold of, a stolen one included, so turn it on only while gateways move to sending `actor_token` on exchange. A token whose `may_act` names another caller is refused either way. |
-| `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` | `900` | Lifetime of a Felix access token minted by the token exchange. The default is short to limit blast radius if a token leaks. Prefer refresh over raising it: a long-running process should refresh rather than hold one long-lived bearer token. |
+| `FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE` | unset | Retired with the 0.8 API baseline: a set value is reported at start and changes nothing. The API takes only `felix-controlplane` tokens, so a broker cannot replay a client's token against it. |
+| `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS` | unset | Retired with the 0.8 API baseline: a set value is reported at start and changes nothing. IdP groups are linked only under their issuer-scoped name (`group:{issuer}#{name}`). |
+| `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS` | unset | Retired with the 0.8 API baseline: a set value is reported at start and changes nothing. `/token/delegate` refuses a subject token with no `may_act` claim. |
+| `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` | `900` | Lifetime of a Felix access token minted by the token exchange, or less when the upstream IdP token expires sooner. The default is short to limit the damage if a token leaks. Raise refresh frequency, not the TTL: a long-running process should refresh its token instead of holding a long-lived one. |
 | `FELIX_REFRESH_REUSE_GRACE_SECONDS` | `30` | How long after a refresh token is spent a retry with it, with the right secret, still gets a working token while its replacement is unused, instead of revoking the chain. Covers a refresh whose answer was lost and two concurrent refreshes. Replay detection is blind for this long. `0` turns it off. |
-| `FELIX_REFRESH_TOKEN_TTL_SECONDS` | `2592000` | Lifetime of a refresh token (30 days). This is how a long-running process stays authenticated without standing IdP credentials. Refresh tokens are single-use and rotate on every refresh, so this bounds a stolen and never used token. One that is used produces a replay, which revokes its whole chain immediately. |
+| `FELIX_REFRESH_TOKEN_TTL_SECONDS` | `2592000` | Lifetime of a refresh chain (30 days). A chain an IdP token started through `/token/exchange` counts it from the exchange, and rotation never extends it. Other chains, such as a broker's node credential, start it again on every refresh. An issuer's `refresh_ttl_seconds` or a token's `felix_refresh_ttl` claim can shorten it, never lengthen it. This is how a long-running process stays authenticated without standing IdP credentials. Refresh tokens are single-use and rotate on every refresh, so this bounds a stolen and never used token. One that is used produces a replay, which revokes its whole chain immediately. |
 | `FELIX_RAFT_NODE_ID` | unset | This instance's id in the metadata Raft group (see [Metadata Raft](/architecture/metadata-raft/)). `FELIX_RAFT_NODE_ID`, `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_PEERS` together select the raft backend, or startup fails on a partial set. |
 | `FELIX_RAFT_DATA_DIR` | unset | Where the Raft log, vote, and snapshots live. Must survive restarts: it is what makes a restart a rejoin rather than a fresh member. |
 | `FELIX_RAFT_PEERS` | unset | The initial group as `id=host:port,...` of every member's Raft peer listener (`FELIX_RAFT_BIND_ADDR`). Identical on every member. Each id and each address may appear once. |
-| `FELIX_RAFT_BIND_ADDR` | unset | Required under raft. Where this member serves the Raft RPCs. A listener of its own, never the API port: the `propose` route can replace the whole metadata store. Keep it reachable from the other members only. |
+| `FELIX_RAFT_BIND_ADDR` | unset | Required under raft. Where this member serves the Raft RPCs. A listener of its own, never the API port: it carries the metadata log. Keep it reachable from the other members only. |
 | `FELIX_RAFT_CLUSTER_ID` | unset | Required under raft. Names the group, like etcd's cluster token. Recorded in the data dir on first start. A member refuses to start on a data dir recorded under another id, and peers refuse requests carrying another id. |
-| `FELIX_RAFT_PEER_TOKEN` | unset | Required under raft, at least 32 characters, identical on every member. Every Raft request must carry it, and it is compared in constant time. It is the cluster-admin credential: whoever holds it can replace the store, so keep it in a Secret and give it to nothing but the members and the `migrate import` tool. |
-| `FELIX_RAFT_PEER_TOKEN_NEXT` | unset | The token being rolled in during a [peer token rotation](/features/security/#rotating-the-raft-peer-token). Accepted on inbound Raft requests, never sent. At least 32 characters, and only valid beside `FELIX_RAFT_PEER_TOKEN`. |
-| `FELIX_RAFT_PEER_TOKEN_PREVIOUS` | unset | The token being retired during a [peer token rotation](/features/security/#rotating-the-raft-peer-token). Accepted on inbound Raft requests, never sent. At least 32 characters, and only valid beside `FELIX_RAFT_PEER_TOKEN`. Remove it once `felix_meta_raft_peer_token_accepted_total{token="previous"}` stops growing. |
-| `FELIX_RAFT_INSECURE_PEERS` | `false` | `true` lets a raft member start without `FELIX_RAFT_PEER_TOKEN`. For a throwaway local group only. Anyone who reaches the peer listener can then replace the store. |
+| `FELIX_RAFT_PEER_TOKEN` | unset | At least 32 characters, identical on every member. Required under raft unless `FELIX_RAFT_TLS_CERT`, `_KEY` and `_CA` are set. When set, every Raft request must carry it, compared in constant time. Alone it is an insecure fallback: it says the caller is some member, never which, so any holder can speak as any member, and the member logs a warning at startup. Keep it in a Secret. |
+| `FELIX_RAFT_PEER_TOKEN_NEXT` | unset | The token being rolled in during a [peer token rotation](/security/hardening/#rotating-the-raft-peer-token). Accepted on inbound Raft requests, never sent. At least 32 characters, and only valid beside `FELIX_RAFT_PEER_TOKEN`. |
+| `FELIX_RAFT_PEER_TOKEN_PREVIOUS` | unset | The token being retired during a [peer token rotation](/security/hardening/#rotating-the-raft-peer-token). Accepted on inbound Raft requests, never sent. At least 32 characters, and only valid beside `FELIX_RAFT_PEER_TOKEN`. Remove it once `felix_meta_raft_peer_token_accepted_total{token="previous"}` stops growing. |
+| `FELIX_RAFT_INSECURE_PEERS` | `false` | `true` lets a raft member start with neither peer TLS nor `FELIX_RAFT_PEER_TOKEN`. For a throwaway local group only. Anyone who reaches the peer listener can then speak as any member. |
 | `FELIX_RAFT_INITIAL_CLUSTER_STATE` | `existing` | `new` lets an empty member form a brand-new group once every configured member answers, is empty and has recorded that this member is forming; a member that does not answer, or that runs a release without the record, blocks it. `existing` never forms one, so members that lost their volumes wait instead of starting an empty control plane. Set `new` for the first start of a cluster only. |
-| `FELIX_RAFT_TLS_CERT` | unset | PEM certificate this member presents on the peer listener and to its peers. Set with `FELIX_RAFT_TLS_KEY` and `FELIX_RAFT_TLS_CA` to turn on peer mTLS. A partial set fails startup. The certificate must name the host each member reaches it by in `FELIX_RAFT_PEERS`. |
+| `FELIX_RAFT_TLS_CERT` | unset | PEM certificate this member presents on the peer listener and to its peers. Set with `FELIX_RAFT_TLS_KEY` and `FELIX_RAFT_TLS_CA` to turn on peer mTLS. A partial set fails startup. It must name the host each member reaches it by in `FELIX_RAFT_PEERS`, and carry exactly one URI SAN `felix:principal:raft-member:<cluster_id>:<member_id>`. A member refuses to start under, or rotate to, a certificate that does not verify against `FELIX_RAFT_TLS_CA`, names another member, or is revoked. Re-read every 30 s with the key and CA; write new files and rename them over these. A rotated certificate must also cover every name and IP the old one did; restart to change them. See [Raft member certificates](/security/hardening/#raft-member-certificates). |
 | `FELIX_RAFT_TLS_KEY` | unset | PEM private key for `FELIX_RAFT_TLS_CERT`. |
-| `FELIX_RAFT_TLS_CA` | unset | PEM CA bundle. Peers must present a certificate signed by it, and only it is trusted for the servers this member connects to. |
+| `FELIX_RAFT_TLS_CA` | unset | PEM CA bundle. Peers must present a certificate signed by it, and only it is trusted for the servers this member connects to. Re-read every 30 s; write a new file and rename it over this one. A bundle that verifies neither this member's own certificate nor the new one on disk is refused and the current one kept. |
+| `FELIX_RAFT_TLS_REVOKED` | unset | Comma-separated SHA-256 fingerprints (hex, colons allowed) of member certificates to refuse even though the CA signed them. Set the same list on every member. Use it after wiping a member: issue a certificate for the new incarnation and revoke the old one. A member refuses requests carrying a listed certificate and refuses to connect to a peer serving one. Read at startup only; for a list that changes without a restart use `FELIX_RAFT_TLS_REVOKED_FILE`. A malformed entry fails startup. |
+| `FELIX_RAFT_TLS_REVOKED_FILE` | unset | A file of more such fingerprints, separated by commas, spaces or newlines; `#` starts a comment. Re-read every 30 s with the peer certificates and CA, so a revocation needs no restart. A missing or malformed file fails startup; a later bad read keeps the current list, and so does a file read back blank after it listed fingerprints, or one that lists nothing, which is what a half-written file looks like. To clear the list, leave the line `# felix: none`. Write a new file and rename it over this one. |
 | `FELIX_RAFT_HEARTBEAT_MS` | `150` | Leader heartbeat interval within the metadata group. |
 | `FELIX_RAFT_ELECTION_TIMEOUT_MIN_MS` | `600` | Lower edge of the election window. Must exceed the heartbeat. A window at or below it elects against healthy leaders, and startup refuses it. |
 | `FELIX_RAFT_ELECTION_TIMEOUT_MAX_MS` | `1200` | Upper edge of the election window. Must exceed the minimum. |
@@ -2382,7 +2405,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_RAFT_LOGS_KEPT_BEHIND_SNAPSHOT` | `100` | Entries kept behind the snapshot so a briefly-lagging member catches up from the log rather than a snapshot install. |
 | `FELIX_RAFT_SNAPSHOT_MAX_BYTES` | `1073741824` | Largest snapshot, in bytes, this member accepts from a peer. A larger one is refused before its data is read, and a built snapshot past half of it is logged as an error. Set the same value on every member. |
 | `FELIX_RAFT_WRITE_TIMEOUT_MS` | `10000` | Overall budget for one proposal, elections and forwarding included. "No quorum" becomes an error at this bound rather than a hang, and the API answers it `503 unavailable`. |
-| `FELIX_RAFT_FLOOR_REPORT_AFTER_MS` | `60000` | How long a member that lost its volume blocks, when more members lost theirs than the group survives, before it logs an error, sets `felix_meta_raft_floor_blocked` and accepts a `waive-lost` waiver. See [Metadata Raft](/architecture/metadata-raft/). |
+| `FELIX_RAFT_FLOOR_REPORT_AFTER_MS` | `60000` | How long a member that lost its volume blocks, when more members lost theirs than the group survives, before it logs an error, sets `felix_meta_raft_floor_blocked` and accepts a waiver from `POST /internal/bootstrap/raft/waive-lost` on the bootstrap listener. See [Metadata Raft](/architecture/metadata-raft/). |
 | `FELIX_READINESS_TIMEOUT_MS` | `2000` | Longest a readiness check may take before it counts as a failure. Keep it below the prober's own timeout so the reason is reported rather than lost. |
 | `FELIX_READINESS_CACHE_TTL_MS` | `1000` | How long a readiness answer is reused. Bounds probe cost regardless of how many probers there are, and bounds how long recovery takes to become visible. |
 | `FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS` | `25000` | Budget for draining in-flight requests after SIGTERM before tasks are cancelled. |
@@ -2411,9 +2434,10 @@ absent. They are listed in that script rather than here.
 | `FELIX_BOOTSTRAP_ENABLED` | `false` | Enables the first-run bootstrap endpoints. Leave off once credentials exist. |
 | `FELIX_BOOTSTRAP_TOKEN` | unset | Token the bootstrap endpoints require. |
 | `FELIX_BOOTSTRAP_TOKEN_PREVIOUS` | unset | The token being rotated out, still accepted alongside the current one so a rotation is a rolling deploy rather than an outage. Requires `FELIX_BOOTSTRAP_TOKEN`. |
+| `FELIX_OPERATOR_TOKEN_SHA256` | unset | Comma-separated SHA-256 digests (hex) of the operator token, which `POST /internal/bootstrap/import-state` and `POST /internal/bootstrap/raft/waive-lost` require in `X-Felix-Operator-Token`. The bootstrap token is not enough for them. Members hold only the digest, so a compromised member cannot present the token until it has been sent one; treat the token as spent once used and replace the digest. Unset, those routes answer `403`. A malformed digest fails startup. |
 | `FELIX_BOOTSTRAP_BIND_ADDR` | `127.0.0.1:9095` | Restricts bootstrap to a separate listener. |
 | `FELIX_BOOTSTRAP_DEV_TOKENS` | `false` | Development only. The bootstrap listener also serves `POST /internal/bootstrap/tenants/{tenant}/dev-token`, which mints a Felix token for any principal of an initialized tenant with no identity provider. Startup fails unless bootstrap is enabled on a loopback `FELIX_BOOTSTRAP_BIND_ADDR`. |
-| `FELIX_BOOTSTRAP_TLS_CERT` | unset | PEM certificate chain the bootstrap listener presents. All three TLS variables together, or startup fails. A partial set is a misconfiguration, not "TLS off". |
+| `FELIX_BOOTSTRAP_TLS_CERT` | unset | PEM certificate chain the bootstrap listener presents. All three TLS variables together, or startup fails. A partial set is a misconfiguration, not "TLS off". The certificate, key and CA are re-read every 30 s; write new files and rename them over these. A rotated certificate must be valid now and cover every name and IP the old one did; restart to change them. A new client CA is not checked, so one that leaves out the brokers' CA locks them out. |
 | `FELIX_BOOTSTRAP_TLS_KEY` | unset | PEM private key for the bootstrap listener's certificate. |
 | `FELIX_BOOTSTRAP_TLS_CLIENT_CA` | unset | PEM CA bundle. Only clients presenting a certificate signed by it can complete the TLS handshake with the bootstrap listener. |
 
@@ -2425,7 +2449,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_NODE_ADVERTISE_ADDR` | unset | Address peers should reach this broker on. |
 | `FELIX_CLIENT_ADVERTISE_ADDR` | unset | `host:port` *clients* should reach it on, when it differs from the peer address. A DNS name is fine: clients resolve it each time they connect, so it survives the broker moving to a new IP, and check the broker's certificate against the name. A value that is not `host:port` fails startup. |
 | `FELIX_NODE_ZONE` | unset | Failure domain this broker is in within its region, such as an availability zone or a rack, sent with its registration as the node's `zone`. Placement puts each shard's copies in different zones wherever a broker with room is in one the shard lacks, and moves and drains keep that spread. Unset (or blank) means no zone: the broker is treated as sharing a zone with no other. Takes effect when the broker next registers. |
-| `FELIX_NODE_ROLE` | unset | `internal` registers this broker with the label `felix.dev/node-role=internal`, which placement treats as a hard constraint: no stream or cache shard is placed on it by creation, balancing, failover or restore, an operator move onto it is refused with `internal_node`, and a shard already on it is moved off. For machines that must serve no tenant traffic. Unset or blank is an ordinary broker; any other value fails startup. Once recorded the role is not cleared by re-registering without it (refused with 409, the broker does not serve) or by label edits; an operator clears it with `PATCH /v1/nodes/{id}` `{"internal": false}` under `node.manage` on `cluster:*`. A registration is refused until every control-plane member supports the role. Takes effect when the broker next registers. |
+| `FELIX_NODE_ROLE` | unset | `internal` registers this broker with the label `felix.dev/node-role=internal`, which placement treats as a hard constraint: no stream or cache shard is placed on it by creation, balancing, failover or restore, an operator move onto it is refused with `internal_node`, and a shard already on it is moved off: a Raft group's follower there is replaced by another broker through the group's membership change, and stays, with a warning and the `felix_shards_on_internal_nodes` gauge, while no broker can take its place. For machines that must serve no tenant traffic. Unset or blank is an ordinary broker; any other value fails startup. Once recorded the role is not cleared by re-registering without it (refused with 409, the broker does not serve) or by label edits; an operator clears it with `PATCH /v1/nodes/{id}` `{"internal": false}` under `node.manage` on `cluster:*`. A registration is refused until every control-plane member supports the role. Takes effect when the broker next registers. |
 | `FELIX_KAFKA_LISTEN` | unset | `ip:port` the Kafka-protocol listener binds (Kafka consumers and producers). Unset turns the listener off. See [Kafka compatibility](/features/kafka/). |
 | `FELIX_KAFKA_ADVERTISE_ADDR` | `FELIX_KAFKA_LISTEN` | `host:port` Kafka clients are told to connect to for this broker (in Metadata responses). A hostname is fine. Registered as the node's `kafka_addr`, and ignored while `FELIX_KAFKA_LISTEN` is unset. |
 | `FELIX_KAFKA_TLS` | `true` | Serve TLS on the Kafka listener with the broker's client certificate, so clients connect with `SASL_SSL`. `false` means `SASL_PLAINTEXT`: tokens cross the network in clear text. |
@@ -2433,27 +2457,18 @@ absent. They are listed in that script rather than here.
 | `FELIX_KAFKA_DEFAULT_NAMESPACE` | unset | Namespace a topic name without a dot is looked up in. Unset means such a topic names nothing. |
 | `FELIX_KAFKA_MAX_CONNECTIONS` | `1024` | Kafka connections served at once. The next one is closed on arrival and counted in `felix_kafka_refused_total{reason="connection_limit"}`. |
 | `FELIX_KAFKA_MAX_CONNECTIONS_PER_IP` | `128` | Kafka connections one source IP may hold, checked before the total, so one host cannot take every slot. Refusals are counted in `felix_kafka_refused_total{reason="per_ip_limit"}`. `0` is unlimited. |
-| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (counted in `felix_kafka_produce_dropped_total`). `true` or `false` (`1` and `0` also work); anything else fails startup. The first stored one moves the logs to storage format v8, which an older build refuses to open, so this is the one-way step. Needs the broker to accept record headers too: see `FELIX_RECORD_HEADERS` and the `record_headers` fleet feature. |
+| `FELIX_KAFKA_RECORD_HEADERS` | `false` | Store a produced record's key and headers instead of dropping them (counted in `felix_kafka_produce_dropped_total`). `true` or `false` (`1` and `0` also work); anything else fails startup. Needs the broker to accept record headers too: see `FELIX_RECORD_HEADERS` and the `record_headers` fleet feature. |
 | `FELIX_KAFKA_AUTH_TIMEOUT_MS` | `10000` | How long a Kafka connection has to finish SASL. Until it does, each request is capped at 64 KiB. A connection past the deadline is closed and counted under `reason="auth_timeout"`, an oversized unauthenticated request under `reason="unauthenticated_frame_size"`. Does not apply with `FELIX_KAFKA_ANONYMOUS_TENANT`, where every connection starts authenticated. |
 | `FELIX_REGION_BRIDGES` | unset | The same allowlist as the control plane's. A broker forwards a request to a shard's leader only in its own `FELIX_REGION_ID` or a region it has a bridge to, and refuses the rest as `shard_unavailable` with reason `region_not_routable`. Unset forwards within the broker's own region only. A malformed pair fails startup. |
 | `FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE` | unset | Access credential this broker presents to the control plane, on every call including the metadata feeds it seeds from (which require `node.view:cluster:*`). Required with `FELIX_NODE_ID`. A standalone broker may omit it, but then its sync is refused and it says so at startup. The file form is re-read every 30s, on a standalone broker as on a cluster member, so whatever mints the credential (a Vault agent, SPIRE, a sidecar) can rotate it without a restart. A replacement that is already expired is declined rather than adopted. A broker joining a cluster refuses to start with an expiring token supplied by value and no refresh file, because nothing could then renew it. |
 | `FELIX_NODE_REFRESH_TOKEN_FILE` | unset | Path to this broker's refresh token. With it the broker re-mints its access token before expiry, so it stays registered, and its catalog sync keeps working, indefinitely. Standalone brokers use it too. It is a path, not a value: refreshing spends the token and mints a replacement, so the broker writes the replacement back here. A restart that presented a spent one would be read as a replay and revoke the whole chain. The path must be writable. Setting `FELIX_NODE_REFRESH_TOKEN` instead fails startup, rather than locking the broker out at its first restart. Either this or `FELIX_NODE_TOKEN_FILE` is required when the credential carries an `exp` and `FELIX_NODE_ID` is set. |
 | `FELIX_NODE_HEARTBEAT_INTERVAL_MS` | `5000` | How often a broker reports itself alive. |
-| `FELIX_NODE_EXPIRY_TIMEOUT_MS` | `15000` | Silence after which a node is considered gone, plus `FELIX_NODE_REGRANT_MARGIN_MS`. The sweep also waits this long after the control plane starts, becomes Raft leader, or regains its store, so an outage does not expire the fleet. Brokers take 0.75 × this as their lease. Placement will not promote a replica whose last report is older than roughly twice this. |
+| `FELIX_NODE_EXPIRY_TIMEOUT_MS` | `15000` | Silence after which a node is considered gone, plus `FELIX_NODE_REGRANT_MARGIN_MS`. The sweep also waits this long after the control plane starts, becomes Raft leader, or regains its store, so an outage does not expire the fleet. Brokers take 0.75 × this as their lease. |
 | `FELIX_NODE_EXPIRY_SWEEP_INTERVAL_MS` | `2000` | How often expiry is evaluated. |
 | `FELIX_NODE_REGRANT_MARGIN_MS` | a quarter of `FELIX_NODE_EXPIRY_TIMEOUT_MS` | How much longer than the expiry timeout a silent node stays live before it is marked down and its shards are handed on. Covers clock drift between a broker and the control plane. Startup fails below a quarter of the timeout. The silence has to be seen on the sweeping instance's own monotonic clock too, so a wall-clock step cannot shorten it. |
 | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | `5000` | How often placement re-plans. Bounds how quickly a failover happens, and how quickly a shard move advances a step. A pass fails over at most 64 shards to nodes that hold no copy of them. The rest wait for the next pass. |
 | `FELIX_PLACEMENT_SETTLE_MS` | `10000` | How long after the cluster's first broker registered a new shard waits for as many live brokers as its replication factor, so a cluster started all at once is not placed on the first brokers to register. Placement runs as each broker registers, and places on whatever is live when the window ends. A cluster older than this places new shards straight away. `0` never waits. |
-| `FELIX_SHARD_MOVES_MAX_CONCURRENT` | `1` | Copies in flight across the cluster: shard moves, followers being replaced on a draining broker, and restores. Each is a full copy of a shard's log. A restore that tops up a shard whose leader holds at most `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` records does not count. `0` holds every move. |
-| `FELIX_SHARD_MOVES_MAX_PER_NODE` | unset | Copies in flight into or out of any one broker. Unset or `0` is no limit beyond the cluster-wide one. |
-| `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | `1000` | How far behind the leader's tail a move's destination may be when the leader is fenced. The rest is copied before the cut-over, so this bounds the switch-over, not what is lost. A replacement follower takes the place of the one it replaces within the same bound; on a `Quorum` stream it must also hold what a majority of the replica set holds. |
-| `FELIX_SHARD_MOVE_TIMEOUT_MS` | `1800000` | A move that has not reached its fence, or a follower replacement that has not caught up, this long after it started is abandoned and its slot goes to the next move. A fenced move is not held to it; see `FELIX_SHARD_FENCE_TIMEOUT_MS`. `0` never gives up. |
-| `FELIX_SHARD_ELECTION_HOLD_MS` | `10000` | Under `replica_election`, how long placement must have seen a follower suspect a shard's leader before it promotes on the followers' word, so it does not race the replicas' own election. Keep it at twice `FELIX_LEADER_SUSPECT_AFTER_MS`. `0` does not wait. |
-| `FELIX_SHARD_PENDING_SET_TIMEOUT_MS` | `600000` | Under `replica_election`, a cut-over's new replica set that the leader has not reported on both sets this long after placement saw it is dropped, and the old set stays at a new generation. `0` waits forever. |
-| `FELIX_SHARD_FENCE_TIMEOUT_MS` | `120000` | A fenced leader that has not reported drained this long after placement saw the fence gets the shard back at a new generation, holding every write it accepted, and the move is given up. Without it a leader that never drains keeps its shard without writes. The shard's next move waits this long, doubling with each give-up in a row up to an hour. `0` waits forever. |
 | `FELIX_SHARD_RESTORE_AFTER_MS` | `300000` | How long a follower's broker may be down or gone, or its copy reported halted by its leader, before placement replaces the copy on another live broker, bringing the shard back to its replication factor. Keep it above the longest broker restart. `0` never replaces a lost or halted follower; a replica set left short of its factor by a failover is still topped up. |
-| `FELIX_SHARD_STUCK_LEADER_MS` | `70000` | How long the leader of a `Quorum` shard with followers may show no progress at its generation while its broker is live, before placement names it again one generation up on the same set: a new fenced term that ends whatever held the old one. Progress is a first report at the generation, a report with nothing waiting on a majority, or a majority's position moving, so an idle or slow shard is never renamed. Never shorter than two report TTLs. Renames of one shard back off and stop at four an hour. `0` never renames. |
-| `FELIX_SHARD_RESTORE_STALL_MS` | `120000` | How long the copy a restore is adding may go without its reported position moving (for a cache, in either its own log or its counter log) before the restore is dropped and its move slot goes to the next shard. The shard retries after the shards that have not had a slot. `0` waits for `FELIX_SHARD_MOVE_TIMEOUT_MS`. |
 | `FELIX_CP_URL`, `FELIX_CP_SYNC_INTERVAL_MS` | unset | Short aliases used by the demos and cluster harness. |
 
 ### Peer protocol, between brokers
@@ -2461,7 +2476,7 @@ absent. They are listed in that script rather than here.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FELIX_INTERNAL_BIND` | `0.0.0.0:5001` | Address for the broker-to-broker QUIC endpoint. Separate from the client one. |
-| `FELIX_INTERNAL_TLS_CERT` | unset | PEM certificate chain this broker presents to peers, leaf first. Its DNS name must be the broker's `FELIX_NODE_ID`. Set with the two below, or none of the three. |
+| `FELIX_INTERNAL_TLS_CERT` | unset | PEM certificate chain this broker presents to peers, leaf first. Its DNS name must be the broker's `FELIX_NODE_ID`. Set with the two below, or none of the three. Re-read every 30 s with the key; write new files and rename them over these. A certificate that is not valid now by the local clock, or does not verify against `FELIX_INTERNAL_TLS_CA` as both client and server, fails startup and is refused on rotation, keeping the old one. |
 | `FELIX_INTERNAL_TLS_KEY` | unset | PEM private key for that certificate. Re-read with the certificate every 30s, so a renewal on disk is picked up by the next handshake without a restart. |
 | `FELIX_INTERNAL_TLS_CA` | unset | PEM bundle every peer's certificate must chain to. With all three set, every peer connection is mutually authenticated and the certificate's name is checked against the node id in both directions. Without them the peer link is encrypted but unauthenticated, and a broker with `FELIX_NODE_ID` refuses to start unless `FELIX_INTERNAL_ALLOW_UNAUTHENTICATED=true`. |
 | `FELIX_INTERNAL_ALLOW_UNAUTHENTICATED` | `false` | Let a cluster member start without peer mTLS. Anything that can reach `FELIX_INTERNAL_BIND` is then treated as a broker and can forward writes and rebuild replicas, so set it only when a network policy keeps that port reachable from brokers alone. |
@@ -2471,25 +2486,18 @@ absent. They are listed in that script rather than here.
 | `FELIX_INTERNAL_MAX_SERVED_FORWARDS` | `4096` | Forwarded publishes and cache operations this broker serves at once, from all peers. Past it a forward is refused as `Overload`, which the forwarder may retry. |
 | `FELIX_INTERNAL_REQUEST_TIMEOUT_MS` | `5000` | Bounds one peer request. A forwarded publish or cache operation waits the larger of this and `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` + 1 s, so the owner's quorum wait ends first. |
 | `FELIX_INTERNAL_HANDSHAKE_TIMEOUT_MS` | `2000` | Bounds dialling a peer that is gone. |
-| `FELIX_INTERNAL_FENCE` | `true` | Offer, answer and use the promotion fence (`docs/replication-design.md`, "Fencing a promotion"). `false` makes this broker look to its peers like one that predates the fence: it fences no shard it takes, by promotion, cut-over or hand-back, and a shard it replicates opens on the lease alone wherever it is taken. It also stops the broker keeping ballots ("Ballots" in the same document), so it checks only the generation of what a leader sends it, and stops it reporting the `majority_ack` and `lease_free_reads` fleet features, so neither can be finalized while it serves, and is refused at registration once it has been. A switch for backing the fence out, not a tuning knob. |
-| `FELIX_UNIFIED_FENCE` | `1` | Count a promotion fence by what each replica attests: promises only from copies that kept their ballots, and enough answers from copies that hold every record they acknowledged to cover every majority (`docs/replication-design.md`, "Fencing a promotion"). Needs `FELIX_INTERNAL_FENCE` and a durable data directory; a memory-only broker counts as before. `0` makes this broker neither offer nor answer with attestations, so it counts and answers fences by the older rules, with copy pins and refusals. A switch for backing the rule out, not a tuning knob. |
-| `FELIX_INTERNAL_ELECTION` | `false` | `true`, with the fence on, makes this broker offer `ELECTION` to its peers, check the replica set a fence or batch carries, and report the `joint_fence` and `replica_election` fleet features; a leader sends set fields only to followers that offered it too. Every broker needs it before either feature can be finalized, and a broker without it is refused at registration once `joint_fence` is. See [Failover without the control plane](/deployment/failover-without-control-plane/). |
-| `FELIX_LEADER_SUSPECT_AFTER_MS` | `5000` | How long a leader of a shard this broker follows may go without answering its pings before the broker names it in its heartbeat. Pinged four times per window. Once a majority of a `Quorum` stream shard's set names its leader, the fleet has finalized `generation_start`, `majority_ack` and `lease_free_reads`, and the leader's own replica report says it serves without the lease, the control plane promotes a follower without waiting for the leader to be marked down (`docs/replication-design.md`, "Failover on the followers' word"). `0` turns the pings off, and with them replica elections. |
-| `FELIX_ELECTION_DEFER_FOR_MS` | `60000` | Under `replica_election`, how long a leader elected by the replicas may go without starting its generation before its followers stop deferring to it: it stops refusing their pre-votes, and a follower that took its fence may stand over it. A fence or catch-up still running after this long may be replaced by a follower's newer generation. At least `1000`; lower values are raised to it. |
-| `FELIX_SHARD_SUSPECT_AFTER_MS` | `120000` | Under `replica_election`, how long a follower may go without a batch or fence from a shard's leader, while its copy holds a generation that has not started, before it may stand for that shard even though the leader's broker answers pings. Idle shards are not suspected unless this copy was left holding a newer ballot from a candidate that gave up. Keep it above the control plane's stuck-leader bound so the control plane renames first while it is up. `0` turns it off; other values below `1000` are raised to it. |
 | `FELIX_INTERNAL_IDLE_TIMEOUT_MS` | `60000` | Idle timeout on a peer connection. |
 | `FELIX_INTERNAL_RECONNECT_BASE_MS` | `50` | First reconnect backoff after losing a peer. |
 | `FELIX_INTERNAL_RECONNECT_MAX_MS` | `5000` | Backoff ceiling. |
 | `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` | `5000` | Longest a `Quorum` publish waits for a majority before failing. |
-| `FELIX_QUORUM_READS` | `majority` | How a get or counter get on a replicated `Quorum` cache confirms this broker still leads once the fleet has finalized `lease_free_reads`: `majority`, a round of fences its replicas answer (`docs/replication-design.md`, "Reads without the lease"), or `lease`, the faster path that trusts the lease and is only as safe as the clocks. Before the finalize every read is on the lease whatever this says. With `lease` the broker does not report `lease_free_reads`, so the fleet cannot finalize it while the broker serves, and once it is finalized the broker is refused at registration. Also bounds the round by `FELIX_PUBLISH_QUORUM_TIMEOUT_MS`. |
-| `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT` | `1` | Halted followers this broker rebuilds at once, across every shard it leads. `0` rebuilds nothing and leaves every halt to an operator. |
-| `FELIX_REPLICATION_REBUILD_BYTES_PER_SEC` | `0` | Bytes per second a rebuilding follower is shipped at. `0` is unlimited. |
-| `FELIX_SHARD_ENGINE` | `hybrid` | Which engine replicates this broker's durable stream shards: `hybrid`, or `raft` for one Raft group per shard (`docs/per-shard-raft.md`). `raft` is for a fresh cluster only, and every broker of the cluster must set it: there is no way yet to switch a shard that holds data from one engine to the other. A broker that shares a durable stream shard with a broker on the other engine closes the shard and refuses every request for it with "the shard's brokers run different shard engines" until they agree, and counts it in `felix_broker_shard_engine_refused_total`. It needs a build with the `raft` cargo feature, `FELIX_NODE_ID`, `FELIX_INTERNAL_BIND` and `FELIX_DURABLE_STORAGE_DIR`; a broker missing one refuses to start and names it. A stream on Raft takes plain publishes only, and subscribers are served by any member that knows its leader, a follower from its own log up to what it has committed. A shard's group forms once placement names as many brokers as the stream's replication factor, and keeps those members: moves, drains and broker replacement are not supported on Raft shards yet ([#2235](https://github.com/GetFelix/felix/issues/2235)), and `felix_broker_raft_shards_off_placement` counts the shards whose placement no longer matches their group. Any other value is refused, so a typo never starts the hybrid engine beside brokers that run Raft. |
-| `FELIX_SHARD_RAFT_LEASE_MS` | `1500` | On a Raft shard (`FELIX_SHARD_ENGINE=raft`), how long after a majority of the group last answered its leader the leader still acknowledges a publish to a `Leader` stream from its own log, without waiting for the followers. A leader that is its group's only voter needs no answer and acknowledges from its own log for as long as it stays the only voter. Outside that time the publish is answered as a publish to a `Quorum` stream is: once a majority has written it under `periodic` fsync, at its commit under `on_commit`. `0` turns the lease acknowledgement off, a sole voter's included, so every `Leader` publish is answered that way; use it on hosts whose VMs can be paused or live-migrated, where a paused leader cannot tell its lease ran out (`docs/per-shard-raft.md`, "Acknowledging a write"). The broker refuses to start with a value over 1636, which could outlast the followers' promise not to elect another leader. A value that is not a whole number is refused too. Brokers on the hybrid engine read the setting and do not use it. |
-| `FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE` | `64` | On a broker with Raft shards (`FELIX_SHARD_ENGINE=raft`), how many of its groups may be in an election at once when a storm starts, and where the limit falls back to when elections lose or its vote saves queue up. The rest wait their turn, so when many groups lose their leader together the vote saves of one round finish inside the election timeout. The broker lowers the limit while its vote saves take several times longer than one with the disk to itself, never below 8 (or this value, if lower). While elections win and the saves keep up it may rise to four times this value. Members of groups that took writes go first. `0` takes the bound off (`docs/per-shard-raft.md`, "Many groups electing at once"). A value that is not a whole number is refused. Brokers on the hybrid engine read the setting and do not use it. |
+| `FELIX_QUORUM_READS` | `majority` | Decides whether the broker reports the `lease_free_reads` fleet feature: `majority` reports it, `lease` does not, so the fleet cannot finalize the feature while such a broker serves, and once it is finalized the broker is refused at registration. It picks no read path: on a Raft shard every `Quorum` read confirms leadership with a read-index round. Also bounds the round by `FELIX_PUBLISH_QUORUM_TIMEOUT_MS`. |
+| `FELIX_SHARD_ENGINE` | unset | Retired: durable stream and cache shards run only on Raft, one Raft group per shard (`docs/per-shard-raft.md`). `hybrid` stops startup with a message saying so, and anything else but `raft` is refused too; `raft` or unset start, and a set value is reported at start as retired. A broker with `FELIX_NODE_ID` needs the `raft` cargo feature (on by default) and `FELIX_INTERNAL_BIND`, and refuses to start naming what is missing. One with `FELIX_NODE_ID` and no `FELIX_DURABLE_STORAGE_DIR` starts, runs no Raft group, and is given only in-memory stream shards (`docs/control-plane.md`, "Nodes without durable storage"). A standalone broker, one with no `FELIX_NODE_ID`, runs each durable shard as a Raft group of one; without durable storage it keeps everything in memory and runs no engine. A Raft broker with `FELIX_DURABLE_STORAGE_DIR` set always opens its cache on that directory; one whose cache store keeps no logs refuses to start, since a Raft cluster has no in-memory cache. Every registering broker is compared with the engine the control plane recorded. A broker that shares a durable stream shard with a peer of an older build on the hybrid closes the shard and refuses every request for it with "the shard's brokers run different shard engines", and counts it in `felix_broker_shard_engine_refused_total`. |
+| `FELIX_SHARD_RAFT_LEASE_MS` | `1500` | On a Raft shard, how long after a majority of the group last answered its leader the leader still acknowledges a publish to a `Leader` stream from its own log, without waiting for the followers. A leader that is its group's only voter needs no answer and acknowledges from its own log for as long as it stays the only voter. Outside that time the publish is answered as a publish to a `Quorum` stream is: once a majority has written it under `periodic` fsync, at its commit under `on_commit`. `0` turns the lease acknowledgement off, a sole voter's included, so every `Leader` publish is answered that way; use it on hosts whose VMs can be paused or live-migrated, where a paused leader cannot tell its lease ran out (`docs/per-shard-raft.md`, "Acknowledging a write"). The broker refuses to start with a value over 1636, which could outlast the followers' promise not to elect another leader. A value that is not a whole number is refused too. |
+| `FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE` | `64` | On a broker with Raft shards, how many of its groups may be in an election at once when a storm starts, and where the limit falls back to when elections lose or its vote saves queue up. The rest wait their turn, so when many groups lose their leader together the vote saves of one round finish inside the election timeout. The broker lowers the limit while its vote saves take several times longer than one with the disk to itself, never below 8 (or this value, if lower). While elections win and the saves keep up it may rise to four times this value. Members of groups that took writes go first. `0` takes the bound off (`docs/per-shard-raft.md`, "Many groups electing at once"). A value that is not a whole number is refused. |
+| `FELIX_SHARD_RAFT_CACHE_SNAPSHOT_EVERY` | `16384` | On a broker with Raft cache shards, how many entries a cache shard's member commits between two snapshots of its state. After each snapshot the member drops the log entries it covers, except the newest `FELIX_SHARD_RAFT_CACHE_LOG_KEEP`, so a shard's log holds about the sum of the two. A lower value keeps the log shorter and snapshots more often. `0` and a value that is not a whole number are refused (`docs/per-shard-raft.md`, "Group runtime"). |
+| `FELIX_SHARD_RAFT_CACHE_LOG_KEEP` | `1024` | How many entries under its last snapshot a Raft cache shard's member keeps in its log. A member that is behind by fewer catches up from the log; one further behind is sent the leader's snapshot (`felix_broker_raft_snapshots_installed_total`). A value that is not a whole number is refused. |
 | `FELIX_SHARD_MOVE_HOLD_MS` | `2000` | How long a publish to a shard that is moving waits for the move to cut over before it is refused with `shard_unavailable` / `moving`. The wait happens before the publish is accepted, so nothing held is acknowledged. `0` refuses at once. |
 | `FELIX_SHARD_MOVE_HOLD_MAX` | `1024` | How many publishes may wait on moving shards at once. Each keeps its payload in memory. Beyond this, a publish to a moving shard is refused at once. |
-| `FELIX_SHARD_MOVE_BYTES_PER_SEC` | `0` | Bytes per second this broker ships to move destinations, across every shard it leads. Only a destination the quorum does not need is held to it, so a `Quorum` publish never waits on it. The remainder after the fence is not. `0` is unlimited. |
 | `FELIX_SHUTDOWN_HANDOFF_TIMEOUT_MS` | `30000` | How long a stopping broker waits for its shards to move to other brokers before it closes its listener and drains. Shards still led when it expires fail over. `0` turns the handoff off. |
 
 ### Consumer groups

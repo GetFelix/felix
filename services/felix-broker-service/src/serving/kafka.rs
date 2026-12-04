@@ -35,7 +35,6 @@ use crate::shards::routing::{
 };
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::engine::{CommitError, Engine};
-use felix_replication::quorum::QuorumError;
 
 /// A TLS handshake that has not finished by now is abandoned, so a client
 /// that connects and sends nothing does not hold a connection slot.
@@ -127,8 +126,15 @@ impl Cluster for BrokerCluster {
         match self.auth.authenticate_peer(tenant_id, token, peer).await {
             Ok(context) => {
                 let revocable = context.revocable;
-                Ok(Principal::with_permissions(tenant_id, context.matcher)
-                    .with_revocation(move || revocable.is_revoked()))
+                let watched = revocable.clone();
+                Ok(
+                    Principal::with_permissions(tenant_id, context.scope.into_matcher())
+                        .with_revocation(move || revocable.is_revoked())
+                        .with_end(move || {
+                            let watched = watched.clone();
+                            Box::pin(async move { watched.revoked().await })
+                        }),
+                )
             }
             Err(err) if err.is::<crate::serving::revocation::Revoked>() => {
                 Err("token rejected: credential revoked".to_string())
@@ -136,6 +142,7 @@ impl Cluster for BrokerCluster {
             // The token's own fault is safe to say. Anything else is the
             // control plane being unreachable, whose error text can carry its
             // URL, so it is logged here and not handed to the client.
+            Err(err) if err.is::<crate::serving::auth::CredentialRefused>() => Err(err.to_string()),
             Err(err) => match err.downcast_ref::<AuthzError>() {
                 Some(authz) => Err(format!("token rejected: {authz}")),
                 None => {
@@ -144,6 +151,30 @@ impl Cluster for BrokerCluster {
                 }
             },
         }
+    }
+
+    fn anonymous(&self, tenant_id: &str, peer_certs: &[Vec<u8>]) -> Result<Principal, String> {
+        let principal = Principal::anonymous(tenant_id);
+        if peer_certs.is_empty() {
+            return Ok(principal);
+        }
+        let certs: Vec<rustls::pki_types::CertificateDer<'_>> = peer_certs
+            .iter()
+            .map(|der| rustls::pki_types::CertificateDer::from(der.as_slice()))
+            .collect();
+        // The same end a token on this connection would get, so the dev
+        // switch never keeps a connection open past its certificate.
+        let revocable = self
+            .auth
+            .chain_only(tenant_id, &certs)
+            .map_err(|err| err.to_string())?;
+        let watched = revocable.clone();
+        Ok(principal
+            .with_revocation(move || revocable.is_revoked())
+            .with_end(move || {
+                let watched = watched.clone();
+                Box::pin(async move { watched.revoked().await })
+            }))
     }
 
     fn brokers(&self) -> Vec<Endpoint> {
@@ -187,7 +218,25 @@ impl Cluster for BrokerCluster {
                     .collect()
             })
             .unwrap_or_default();
-        match dispatch(self.replication.serving().map(|ingress| &**ingress), &key) {
+        let dispatched = dispatch(
+            self.replication.serving().map(|ingress| &**ingress),
+            &self.replication,
+            &key,
+        );
+        // Only the elected leader of a Raft shard takes its produce and
+        // fetch. `dispatch` names where a forward goes, which can be no
+        // broker at all when the leader is in a region this broker does not
+        // forward to or has no address for here. A Kafka client connects to
+        // the leader itself, so it is told the leader the member here follows.
+        if !matches!(dispatched, Dispatch::Local { .. })
+            && let Some(leader) = self
+                .replication
+                .serving()
+                .and_then(|ingress| ingress.engine_elected_leader(&key))
+        {
+            return Placement::Remote { leader, replicas };
+        }
+        match dispatched {
             Dispatch::Local { .. } => Placement::Local { replicas },
             Dispatch::Forward { node_id, .. } => Placement::Remote {
                 leader: node_id,
@@ -219,7 +268,7 @@ impl Cluster for BrokerCluster {
             return Ok(WritePermit::at(term));
         }
         let ingress = self.replication.serving().map(|ingress| &**ingress);
-        match dispatch_write(ingress, &key).await {
+        match dispatch_write(ingress, &self.replication, &key).await {
             (Dispatch::Local { .. }, _) if on_raft => Err(WriteError::NotLeader),
             (Dispatch::Local { generation }, held) => {
                 let mut held = held;
@@ -273,8 +322,10 @@ impl Cluster for BrokerCluster {
         if self.replication.on_raft(&Self::key(shard)) {
             return Ok(());
         }
-        let key = self.replication.serving().map(|_| Self::key(shard));
-        self.replication
+        let serving = self.replication.serving();
+        let key = serving.map(|_| Self::key(shard));
+        let committed = self
+            .replication
             .await_commit(
                 handle,
                 key.as_ref(),
@@ -282,11 +333,17 @@ impl Cluster for BrokerCluster {
                 generation,
                 self.quorum_timeout,
             )
-            .await
-            .map_err(|err| match err.downcast_ref::<QuorumError>() {
-                Some(QuorumError::TimedOut { .. }) => WriteError::QuorumTimeout,
-                _ => WriteError::LeadershipLost,
-            })
+            .await;
+        fence::answer(
+            serving.map(|ingress| &**ingress),
+            key.as_ref(),
+            generation,
+            committed,
+        )
+        .map_err(|err| match err.downcast_ref::<CommitError>() {
+            Some(CommitError::TimedOut { .. }) => WriteError::QuorumTimeout,
+            _ => WriteError::LeadershipLost,
+        })
     }
 
     fn committed_until(
@@ -298,10 +355,10 @@ impl Cluster for BrokerCluster {
         self.replication
             .read_bound(Some(handle.consistency()), &key)
             .map_err(|unreadable| match unreadable {
-                felix_replication::quorum::Unreadable::NotServed => {
+                felix_replication::engine::Unreadable::NotServed => {
                     felix_kafka::Unreadable::NotServed
                 }
-                felix_replication::quorum::Unreadable::Settling => {
+                felix_replication::engine::Unreadable::Settling => {
                     felix_kafka::Unreadable::Settling
                 }
             })

@@ -12,12 +12,12 @@ use quinn::{RecvStream, SendStream};
 
 /// Write one complete frame.
 ///
-/// A single `write_all` per frame is what lets several requests share a stream:
+/// A single write per frame is what lets several requests share a stream:
 /// the caller holds the only handle to this `SendStream`, so frames cannot
-/// interleave.
+/// interleave. Written as chunks, so a Raft answer's body is not copied.
 pub(crate) async fn write_frame(send: &mut SendStream, message: &InternalMessage) -> Result<()> {
-    let frame = message.encode().context("encode internal frame")?;
-    send.write_all(&frame)
+    let frame = message.encode_frame().context("encode internal frame")?;
+    send.write_all_chunks(&mut frame.into_chunks())
         .await
         .context("write internal frame")?;
     Ok(())
@@ -87,7 +87,15 @@ pub(crate) async fn read_frame(recv: &mut RecvStream) -> Result<Incoming> {
         });
     }
 
-    Ok(Incoming::Message(
-        InternalMessage::decode(frame).context("decode internal frame")?,
-    ))
+    match InternalMessage::decode(frame.clone()) {
+        Ok(message) => Ok(Incoming::Message(message)),
+        // An envelope around a kind this build does not know, a retired one
+        // included. The frame was read whole, so it is refused like a bare
+        // unknown kind, against the envelope's correlation id.
+        Err(felix_wire::Error::UnsupportedInternalKind(kind)) => Ok(Incoming::UnknownKind {
+            kind,
+            correlation_id: correlation_id_in(&frame[InternalHeader::LEN..]).unwrap_or_default(),
+        }),
+        Err(err) => Err(err).context("decode internal frame"),
+    }
 }

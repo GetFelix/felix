@@ -103,9 +103,18 @@ impl Fixture {
     }
 
     /// Stop serving and let go of the logs, as a restart does.
+    ///
+    /// Aborting the accept loop leaves the connections it spawned running,
+    /// and they hold the broker until their clients go. So the logs are
+    /// closed here, as the broker's own stop does, or the next open on this
+    /// directory is refused while one of those connections lingers.
     async fn stop(self) {
         self.server.abort();
         let _ = self.server.await;
+        self.broker
+            .shutdown_storage()
+            .await
+            .expect("close the logs on stop");
     }
 
     async fn session(&self, offer_headers: bool) -> Result<Session> {
@@ -137,25 +146,23 @@ impl Session {
         )?;
         let connection = client.connect(addr, "localhost").await?;
         let (mut send, mut recv) = connection.open_bi().await?;
-        let (client_flags, client_flags_ext) = if offer_headers {
-            felix_wire::offer_flags(KNOWN_FLAGS, EXT_RECORD_HEADERS)
-        } else {
-            // No times, which differ between two publishes, so frames compare.
-            (KNOWN_FLAGS & !felix_wire::FLAG_EVENT_BATCH_TIMESTAMPS, None)
-        };
         let auth = auth_fixture("t1", PERMS.iter().map(|perm| perm.to_string()).collect());
-        felix_broker_service::serving::quic::write_message(
-            &mut send,
-            Message::Auth {
-                tenant_id: "t1".to_string(),
-                token: auth.token,
-                client_flags: Some(client_flags),
-                client_features: None,
-                client_features_hi: None,
+        let mut offer = felix_wire::baseline_auth("t1", auth.token);
+        if offer_headers
+            && let Message::Auth {
+                client_flags,
                 client_flags_ext,
-            },
-        )
-        .await?;
+                ..
+            } = &mut offer
+        {
+            // Everything but the baseline too, so times and publishers show.
+            let (flags, ext) = felix_wire::offer_flags(KNOWN_FLAGS, EXT_RECORD_HEADERS);
+            *client_flags = Some(flags);
+            *client_flags_ext = ext;
+        }
+        // Without it the offer carries no times, which differ between two
+        // publishes, so frames compare.
+        felix_broker_service::serving::quic::write_message(&mut send, offer).await?;
         let mut scratch = felix_broker_service::serving::quic::FrameScratch::new();
         let answer = read_frame(&mut recv, &mut scratch).await?;
         Ok(Self {
@@ -522,11 +529,11 @@ async fn a_reserved_header_name_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// **A client that offered nothing gets the `AuthOk` it always got**, whether
-/// or not the broker accepts headers.
+/// **A client that did not offer headers gets the same `AuthOk`**, whether or
+/// not the broker accepts them.
 #[tokio::test]
 #[serial]
-async fn auth_ok_for_a_client_that_offered_nothing_is_unchanged() -> Result<()> {
+async fn auth_ok_for_a_client_that_did_not_offer_headers_is_unchanged() -> Result<()> {
     let mut answers = Vec::new();
     for accepts in [true, false] {
         let dir = tempfile::tempdir()?;
@@ -582,6 +589,43 @@ async fn replay_after_a_restart_returns_the_headers() -> Result<()> {
             (Bytes::from_static(b"gamma"), Some(second)),
         ]
     );
+    fixture.stop().await;
+    Ok(())
+}
+
+/// **A restart while a client is still connected reopens the logs**, and the
+/// old broker, which that client's connection keeps alive, can no longer
+/// write to them.
+#[tokio::test]
+#[serial]
+async fn a_restart_with_a_client_still_connected_reopens_the_logs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fixture = Fixture::start(dir.path(), true, 1024).await?;
+    let mut lingering = fixture.session(true).await?;
+    let reply = lingering
+        .publish(&publish_frame(1, "orders", &[(None, b"alpha")], true))
+        .await?;
+    assert_eq!(ack(&reply).error, None);
+    fixture.stop().await;
+
+    let fixture = Fixture::start(dir.path(), true, 1024).await?;
+    let late = ack(&lingering
+        .publish(&publish_frame(2, "orders", &[(None, b"stale")], true))
+        .await?);
+    assert!(late.error.is_some(), "{late:?}");
+    let mut publisher = fixture.session(true).await?;
+    let reply = publisher
+        .publish(&publish_frame(3, "orders", &[(None, b"beta")], true))
+        .await?;
+    assert_eq!(ack(&reply).error, None);
+    assert_eq!(
+        stored(&fixture.broker, "orders").await,
+        vec![
+            (Bytes::from_static(b"alpha"), None),
+            (Bytes::from_static(b"beta"), None)
+        ]
+    );
+    drop(lingering);
     fixture.stop().await;
     Ok(())
 }

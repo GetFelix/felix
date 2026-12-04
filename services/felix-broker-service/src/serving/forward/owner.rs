@@ -267,10 +267,36 @@ impl ForwardingHandler {
                     // now, so it is told the leadership moved rather than that
                     // the write failed.
                     let deposed = matches!(
-                        err.downcast_ref::<felix_replication::quorum::QuorumError>(),
-                        Some(felix_replication::quorum::QuorumError::LeadershipLost { .. })
+                        err.downcast_ref::<felix_replication::engine::CommitError>(),
+                        Some(
+                            felix_replication::engine::CommitError::LeadershipLost { .. }
+                                | felix_replication::engine::CommitError::NotAppended { .. }
+                        )
                     );
                     let code = if deposed && publish.producer.is_some() {
+                        ErrorCode::LeadershipLost
+                    } else {
+                        ErrorCode::StorageFailed
+                    };
+                    return error(correlation_id, code, err.to_string());
+                }
+                // Closed and reported since this write came in: a successor
+                // may be answering for the shard now.
+                if !self
+                    .ingress
+                    .fence()
+                    .answerable(&key, publish.shard.generation)
+                {
+                    return self
+                        .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
+                        .await
+                        .into_publish_answer(correlation_id);
+                }
+                // The lease lapsed after the claim: a successor may own the
+                // shard without this write, so its outcome is unknown.
+                if let Err(err) = self.ingress.fence().answer_lease() {
+                    metrics::record_served(metrics::OUTCOME_ERROR);
+                    let code = if publish.producer.is_some() {
                         ErrorCode::LeadershipLost
                     } else {
                         ErrorCode::StorageFailed
@@ -349,7 +375,9 @@ impl ForwardingHandler {
         // leads now.
         let resendable = |err: CommitError| {
             let code = match err {
-                CommitError::LeadershipLost { .. } => ErrorCode::LeadershipLost,
+                CommitError::LeadershipLost { .. } | CommitError::NotAppended { .. } => {
+                    ErrorCode::LeadershipLost
+                }
                 _ => ErrorCode::StorageFailed,
             };
             (code, err.to_string())
@@ -572,14 +600,25 @@ impl ForwardingHandler {
                 .apply_cache_on_raft(op, &key, mint, entry_expires_at)
                 .await;
         }
+        // A Raft broker keeps every cache shard on a group. With no member
+        // open here yet the hybrid stores must not take it; the requester
+        // retries (its client sees the shard as not ready).
+        if self.engine.runs_raft() {
+            metrics::record_served(metrics::OUTCOME_REFUSED);
+            return InternalMessage::ForwardCacheError(ForwardCacheError {
+                correlation_id,
+                code: ErrorCode::Unavailable,
+                detail: format!(
+                    "the Raft group of {}/{}/{} shard {} is not open on this broker yet",
+                    key.tenant_id, key.namespace, key.stream, key.shard
+                ),
+            });
+        }
 
         // A read follows the lease as a write does: another broker may be
-        // leading the shard by now, with writes this one never saw. A fleet
-        // that reads without the lease confirms by a round after the value
-        // instead.
+        // leading the shard by now, with writes this one never saw.
         if matches!(op.op, CacheOpKind::Get | CacheOpKind::CounterGet)
             && !self.ingress.fence().lease_valid()
-            && !self.engine.read_skips_lease(&self.broker, &key).await
         {
             crate::cluster::lease::metrics::record_refusal(
                 crate::cluster::lease::metrics::BOUNDARY_READ,
@@ -602,13 +641,6 @@ impl ForwardingHandler {
                         .into_cache_answer(correlation_id);
                 }
             }
-        } else {
-            None
-        };
-        let at = if writes {
-            self.engine
-                .cache_write_at(&self.broker, &key, op.shard.generation)
-                .await
         } else {
             None
         };
@@ -718,8 +750,7 @@ impl ForwardingHandler {
             }
         };
         drop(fenced);
-        // Refused by the store: never answered as a success, or the quorum
-        // wait would pass on the old tail and ack a put no read can see.
+        // Refused by the store: never answered as a success.
         let (value, outcome) = match answered {
             Ok(answered) => answered,
             Err(err) => {
@@ -735,36 +766,11 @@ impl ForwardingHandler {
                 });
             }
         };
-
-        // The same wait the requester's own path makes for a local write or
-        // read: the client asked for the cache's guarantee, wherever the key
-        // happens to live.
-        if let Err(err) = self
-            .engine
-            .await_cache_quorum(
-                &self.broker,
-                &key,
-                self.quorum_timeout,
-                if writes {
-                    felix_replication::quorum::Access::Write
-                } else {
-                    felix_replication::quorum::Access::Read
-                },
-                at,
-            )
-            .await
-        {
+        // The write is in the store, but a successor may own the shard by now
+        // without it: the outcome is unknown, as on Raft.
+        if writes && let Err(err) = self.ingress.fence().answer_lease() {
             metrics::record_served(metrics::OUTCOME_ERROR);
-            return InternalMessage::ForwardCacheError(ForwardCacheError {
-                correlation_id,
-                // A read changed nothing, so it is simply not available here.
-                code: if writes {
-                    ErrorCode::StorageFailed
-                } else {
-                    ErrorCode::Unavailable
-                },
-                detail: err.to_string(),
-            });
+            return cache_error(correlation_id, ErrorCode::LeadershipLost, err.to_string());
         }
 
         metrics::record_served(metrics::OUTCOME_OK);
@@ -804,7 +810,7 @@ impl ForwardingHandler {
             Ok(request) => request,
             Err(detail) => {
                 metrics::record_served(metrics::OUTCOME_ERROR);
-                return error(correlation_id, ErrorCode::Malformed, detail);
+                return cache_error(correlation_id, ErrorCode::Malformed, detail);
             }
         };
         let writes = !matches!(
@@ -814,7 +820,7 @@ impl ForwardingHandler {
         let Some(term) = self.engine.raft_term(key) else {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             let detail = "this broker stopped leading the shard's Raft group";
-            return error(correlation_id, ErrorCode::Unavailable, detail.to_string());
+            return cache_error(correlation_id, ErrorCode::Unavailable, detail.to_string());
         };
         let applied = raft::apply(
             &self.engine,
@@ -828,20 +834,15 @@ impl ForwardingHandler {
         .unwrap_or(Err(NotServed::Refused(RaftRefusal::NotLeading { term })));
         let answered = match applied {
             Ok(answered) => answered,
-            Err(NotServed::Refused(refused)) => {
-                metrics::record_served(metrics::OUTCOME_REFUSED);
-                return error(correlation_id, ErrorCode::Unavailable, refused.to_string());
-            }
-            // A write may still commit, so this is not a refusal; a read
-            // changed nothing and is only not available here.
-            Err(err) => {
-                metrics::record_served(metrics::OUTCOME_ERROR);
-                let code = if writes {
-                    ErrorCode::StorageFailed
+            Err(not_served) => {
+                let code = raft_cache_code(&not_served, writes);
+                let refused = matches!(code, ErrorCode::CacheFull | ErrorCode::TooLarge);
+                metrics::record_served(if code.is_retryable() || refused {
+                    metrics::OUTCOME_REFUSED
                 } else {
-                    ErrorCode::Unavailable
-                };
-                return error(correlation_id, code, err.to_string());
+                    metrics::OUTCOME_ERROR
+                });
+                return cache_error(correlation_id, code, not_served.to_string());
             }
         };
         metrics::record_served(metrics::OUTCOME_OK);
@@ -941,7 +942,7 @@ impl ForwardingHandler {
                     || err.is::<crate::serving::revocation::Revoked>()),
                 detail: format!("the publisher's credential was refused: {err}"),
             })?;
-        if ctx.tenant_id != tenant_id || !allowed(&ctx.matcher) {
+        if ctx.tenant_id() != tenant_id || !allowed(ctx.matcher()) {
             return Err(Denied::refused(format!(
                 "the publisher's credential does not allow {action:?} on {resource}"
             )));
@@ -1149,34 +1150,23 @@ impl ForwardingHandler {
                     .await;
                 drop(_fenced);
                 match added {
-                    Ok((sum, offset)) => self
-                        .counter_quorum(key, Some(offset + 1), op.shard.generation, "counter add")
-                        .await
-                        .map(|()| Some(sum))
-                        .map_err(|detail| (ErrorCode::StorageFailed, detail)),
+                    Ok(_) if let Err(err) = self.ingress.fence().answer_lease() => {
+                        Err((ErrorCode::LeadershipLost, err.to_string()))
+                    }
+                    Ok((sum, _)) => Ok(Some(sum)),
                     Err(err) => Err((ErrorCode::Unavailable, err.to_string())),
                 }
             }
-            _ => {
-                let sum = counters
-                    .get(
-                        &key.tenant_id,
-                        &key.namespace,
-                        &key.stream,
-                        key.shard,
-                        &op.key,
-                    )
-                    .await
-                    .map_err(|err| (ErrorCode::Unavailable, err.to_string()));
-                match sum {
-                    Ok(sum) => self
-                        .counter_quorum(key, None, op.shard.generation, "read")
-                        .await
-                        .map(|()| sum)
-                        .map_err(|detail| (ErrorCode::Unavailable, detail)),
-                    Err(err) => Err(err),
-                }
-            }
+            _ => counters
+                .get(
+                    &key.tenant_id,
+                    &key.namespace,
+                    &key.stream,
+                    key.shard,
+                    &op.key,
+                )
+                .await
+                .map_err(|err| (ErrorCode::Unavailable, err.to_string())),
         };
         match served {
             Ok(sum) => {
@@ -1193,28 +1183,6 @@ impl ForwardingHandler {
                 detail,
             }),
         }
-    }
-
-    /// [`Engine::await_counter_quorum`] for a forwarded
-    /// counter op, as the requester's own path waits for a local one.
-    async fn counter_quorum(
-        &self,
-        key: &ShardKey,
-        end: Option<u64>,
-        generation: u64,
-        what: &'static str,
-    ) -> Result<(), String> {
-        self.engine
-            .await_counter_quorum(
-                &self.broker,
-                key,
-                self.quorum_timeout,
-                end,
-                generation,
-                what,
-            )
-            .await
-            .map_err(|err| err.to_string())
     }
 }
 
@@ -1297,6 +1265,39 @@ fn error(correlation_id: u64, code: ErrorCode, detail: String) -> InternalMessag
         code,
         detail,
     })
+}
+
+fn cache_error(correlation_id: u64, code: ErrorCode, detail: String) -> InternalMessage {
+    InternalMessage::ForwardCacheError(ForwardCacheError {
+        correlation_id,
+        code,
+        detail,
+    })
+}
+
+/// The code a Raft cache op that was not served is answered with.
+///
+/// A requester sends a retryable code again, so only a refusal made before
+/// the log took the entry may carry one. A write handed to the log may still
+/// commit: answered retryable, the re-send would apply it twice.
+fn raft_cache_code(
+    not_served: &crate::serving::cache_routing::raft::NotServed,
+    writes: bool,
+) -> ErrorCode {
+    use crate::serving::cache_routing::raft::NotServed;
+    match not_served {
+        NotServed::Refused(_) | NotServed::Commit(CommitError::NotAppended { .. }) => {
+            ErrorCode::Unavailable
+        }
+        // Refused before the append, and answered as a direct write is.
+        NotServed::Commit(CommitError::TooLarge { .. }) => ErrorCode::TooLarge,
+        #[cfg(feature = "raft")]
+        NotServed::Full(_) => ErrorCode::CacheFull,
+        // A read changed nothing and is only not available here.
+        _ if !writes => ErrorCode::Unavailable,
+        NotServed::Commit(CommitError::LeadershipLost { .. }) => ErrorCode::LeadershipLost,
+        _ => ErrorCode::StorageFailed,
+    }
 }
 
 /// A forwarded op as the request the requester built it from.

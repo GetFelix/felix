@@ -52,7 +52,7 @@ pub struct GroupReader {
     capped: AtomicU64,
     /// Shards whose cursors were checked against their dead-letter log since
     /// this broker started, began a term, or had either log rewritten.
-    normalized: SyncMutex<HashSet<(String, String, String, u32)>>,
+    normalized: SyncMutex<HashSet<NormalizedShard>>,
     /// Told which shard a cursor or dead-letter write was for, so
     /// replication ships it without waiting for its tick.
     appended: Arc<crate::AppendedShards>,
@@ -104,13 +104,8 @@ impl GroupReader {
     /// would pass a record that is neither finished nor dead. Run before any
     /// dead letter is written, so a new one cannot land where a lost one was.
     async fn ensure_normalized(&self, key: &GroupKey) -> Result<()> {
-        let shard = (
-            key.tenant_id.clone(),
-            key.namespace.clone(),
-            key.stream.clone(),
-            key.shard,
-        );
-        if self.normalized.lock().contains(&shard) {
+        // Looked up by borrowing the key: every poll and ack asks this.
+        if self.normalized.lock().contains(key as &dyn ShardName) {
             return Ok(());
         }
         let dead_letters = self
@@ -127,7 +122,12 @@ impl GroupReader {
             )
             .await?;
         self.resolve_clears(key).await?;
-        self.normalized.lock().insert(shard);
+        self.normalized.lock().insert(NormalizedShard {
+            tenant_id: key.tenant_id.clone(),
+            namespace: key.namespace.clone(),
+            stream: key.stream.clone(),
+            shard: key.shard,
+        });
         Ok(())
     }
 
@@ -174,9 +174,9 @@ impl GroupReader {
     /// Check the shard's cursors again before it is next served: replication
     /// rewrote one of its group logs.
     pub fn invalidate(&self, tenant_id: &str, namespace: &str, stream: &str, shard: u32) {
-        self.normalized.lock().retain(|(t, n, s, sh)| {
-            !(*sh == shard && s == stream && n == namespace && t == tenant_id)
-        });
+        self.normalized
+            .lock()
+            .retain(|normalized| normalized.parts() != (tenant_id, namespace, stream, shard));
     }
 
     /// What a commit made now needs of the dead-letter log, synced, so the
@@ -478,10 +478,13 @@ impl GroupReader {
     /// and settles for them are taken. [`Self::poll`] does this itself; call
     /// it before an [`Self::ack`] or [`Self::nack`] that may be the first
     /// operation on this broker.
-    pub async fn inherit_below(&self, key: &GroupKey, tail: u64) -> Result<()> {
+    ///
+    /// Returns whether `offset` is a claim the group holds: handed out by a
+    /// poll and unsettled, so a record.
+    pub async fn inherit_below(&self, key: &GroupKey, tail: u64, offset: u64) -> Result<bool> {
         let (_held, mut locked) = self.current(key).await?;
         locked.inherit_below(tail);
-        Ok(())
+        Ok(locked.holds_claim(offset))
     }
 
     /// Give one record back, to be handed out again at once.
@@ -701,10 +704,11 @@ impl GroupReader {
         // crashes, fails or is cancelled in between moves nothing and clears
         // nothing (see `resolve_clears`). The other order would settle those
         // dead letters below a cursor moved back.
-        let abandon = Abandon {
+        let mut abandon = Abandon {
             reader: self,
             key,
             cell: &slot,
+            armed: true,
         };
         let clear = self.dead_letters.begin_clear(key, offset).await?;
         let requires = match clear {
@@ -725,7 +729,7 @@ impl GroupReader {
         if let Some(clear) = clear {
             self.dead_letters.finish_clear(key, clear).await?;
         }
-        std::mem::forget(abandon);
+        abandon.disarm();
         self.replace(key, offset, &slot).await?;
         drop(old);
         self.wake(key);
@@ -1152,6 +1156,69 @@ pub struct GroupKey {
     pub group: String,
 }
 
+/// A shard in [`GroupReader`]'s normalized set.
+#[derive(Debug)]
+struct NormalizedShard {
+    tenant_id: String,
+    namespace: String,
+    stream: String,
+    shard: u32,
+}
+
+/// A shard's name however it is held, so the normalized set can be asked
+/// about a [`GroupKey`] without building an owned key.
+trait ShardName {
+    fn parts(&self) -> (&str, &str, &str, u32);
+}
+
+impl ShardName for NormalizedShard {
+    fn parts(&self) -> (&str, &str, &str, u32) {
+        (&self.tenant_id, &self.namespace, &self.stream, self.shard)
+    }
+}
+
+impl ShardName for GroupKey {
+    fn parts(&self) -> (&str, &str, &str, u32) {
+        (&self.tenant_id, &self.namespace, &self.stream, self.shard)
+    }
+}
+
+// Hash and equality both go through `parts`, so an owned entry and a
+// borrowed key that name one shard agree, as `Borrow` requires.
+impl std::hash::Hash for dyn ShardName + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn ShardName + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn ShardName + '_ {}
+
+impl std::hash::Hash for NormalizedShard {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn ShardName).hash(state);
+    }
+}
+
+impl PartialEq for NormalizedShard {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for NormalizedShard {}
+
+impl<'a> std::borrow::Borrow<dyn ShardName + 'a> for NormalizedShard {
+    fn borrow(&self) -> &(dyn ShardName + 'a) {
+        self
+    }
+}
+
 /// What [`GroupReader::seek`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seek {
@@ -1202,10 +1269,20 @@ struct Abandon<'a> {
     reader: &'a GroupReader,
     key: &'a GroupKey,
     cell: &'a Arc<OnceCell<Arc<Mutex<GroupTracker>>>>,
+    armed: bool,
+}
+
+impl Abandon<'_> {
+    /// The seek finished, so dropping the guard no longer abandons the group.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for Abandon<'_> {
     fn drop(&mut self) {
-        self.reader.abandon(self.key, self.cell);
+        if self.armed {
+            self.reader.abandon(self.key, self.cell);
+        }
     }
 }

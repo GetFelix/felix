@@ -17,17 +17,13 @@
 //! has to enter it -- publishes, forwarded writes, cache puts, counter adds,
 //! group acks -- so checking the lease here, against the clock, is what makes
 //! a lapsed lease refuse all of them rather than whichever paths remembered to
-//! ask. See "Leases" in `docs/replication-design.md`. The exception is a
-//! `Quorum` shard whose acknowledgements its followers decide: its writes,
-//! a cache's puts and counter adds included, get in without the lease. Its
-//! group state does too once the fleet reads by round, confirmed by a round
-//! instead ([`ShardFence::sessions_lease_free`]).
+//! ask. See "Leases" in `docs/replication-design.md`.
 
 use felix_common::random::HashMap;
+use felix_replication::engine::CommitError;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
-use felix_common::membership::RefusedGeneration;
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
@@ -48,41 +44,18 @@ pub struct ShardFence {
     /// The broker's lease, once membership has one. Unset only where there is
     /// no control plane to grant one (unit tests of the fence on its own).
     lease: OnceLock<Arc<LeaseState>>,
-    /// Promoted shards waiting for a majority to take their generation, and
-    /// the generation each waits at. Closed meanwhile, like any shard not
-    /// `Active`; kept here so replication, which runs the fence, can read it
-    /// without the lifecycle's lock.
-    promotions: RwLock<HashMap<ShardKey, u64>>,
-    /// Shards whose fenced generation continues one this process was serving
-    /// (see [`Self::continuing`]), and that generation.
-    continuing: RwLock<HashMap<ShardKey, u64>>,
     /// Each shard's lifecycle phase, mirrored as the lifecycle sets it, for an
-    /// operator's `shard_inspect`. Here for the reason `promotions` is: the
-    /// lifecycle sets the phase and the fence together, and a read must not
-    /// take the lifecycle's lock.
+    /// operator's `shard_inspect`. Here because the lifecycle sets the phase
+    /// and the fence together, and a read must not take the lifecycle's lock.
     phases: RwLock<HashMap<ShardKey, PhaseRecord>>,
-    /// Shards found deposed at a generation, not yet taken by
-    /// [`Self::take_deposals`].
-    deposals: parking_lot::Mutex<Vec<(ShardKey, u64)>>,
-    deposal: Notify,
     /// Woken on every new routing view and every recorded open error, for
     /// writes held while their shard moves or opens.
     changed: Notify,
-    /// Set on a start after a crash that may have lost acknowledged records:
-    /// a shard this broker is routed as leading is withheld from replication
-    /// until its open has decided this process leads it there.
-    unclean: OnceLock<Arc<felix_replication::unclean::UncleanStart>>,
-    /// Shards whose open was refused because this broker gave up the
-    /// generation, and the generation.
-    gave_up: RwLock<HashMap<ShardKey, u64>>,
-    /// Shards whose open was refused because the generation was promised to
-    /// another node, with the generation and that node.
-    refused: RwLock<HashMap<ShardKey, (u64, String)>>,
-    /// Given-up shards whose last probe found no follower ahead of this
-    /// broker's copy, and the generation they were given up at.
-    reclaimable: RwLock<HashMap<ShardKey, u64>>,
-    /// Shards whose failed open was reported refused since they last opened.
-    failed_reported: parking_lot::Mutex<felix_common::random::HashSet<ShardKey>>,
+    /// Shards [`crate::shards::memory`] serves. Replication never walks them.
+    in_memory: RwLock<felix_common::random::HashSet<ShardKey>>,
+    /// Tests only: see [`Self::lapse_lease_at_answer`].
+    #[cfg(test)]
+    lapse_at_answer: std::sync::atomic::AtomicBool,
 }
 
 impl ShardFence {
@@ -92,61 +65,17 @@ impl ShardFence {
         let _ = self.lease.set(lease);
     }
 
-    /// Withhold every shard from replication until its open says this
-    /// process leads it. Called once, at startup, before any shard is opened.
-    pub fn bind_unclean_start(&self, unclean: Arc<felix_replication::unclean::UncleanStart>) {
-        let _ = self.unclean.set(unclean);
-    }
-
-    /// `key`'s open at `generation` was refused: this broker gave the
-    /// generation up.
-    pub(crate) fn gave_up(&self, key: &ShardKey, generation: u64) {
-        self.gave_up.write().insert(key.clone(), generation);
-    }
-
-    /// `key`'s open at `generation` was refused: this broker had promised it
-    /// to `promised_to`.
-    pub(crate) fn refused(&self, key: &ShardKey, generation: u64, promised_to: &str) {
-        self.refused
-            .write()
-            .insert(key.clone(), (generation, promised_to.to_string()));
-    }
-
-    /// `key`'s open at `generation` failed for a reason no retry at that
-    /// generation clears. Reported refused, naming no node, so the control
-    /// plane names it again one up, but once per shard until it opens: a fault
-    /// that outlasts a fresh open would otherwise bump the generation on every
-    /// placement pass.
-    pub(crate) fn open_failed(&self, key: &ShardKey, generation: u64) {
-        if self.failed_reported.lock().insert(key.clone()) {
-            self.refused(key, generation, "");
+    /// Hand `key` to [`crate::shards::memory`]: no replication pass reports
+    /// it or fences it.
+    pub(crate) fn serve_in_memory(&self, key: &ShardKey) {
+        if !self.in_memory.read().contains(key) {
+            self.in_memory.write().insert(key.clone());
         }
     }
 
-    /// `key` was assigned here at `generation` after this broker had taken a
-    /// newer one itself: refused, naming no node, unless a refusal at or above
-    /// it is already held.
-    pub(crate) fn superseded(&self, key: &ShardKey, generation: u64) {
-        let mut refused = self.refused.write();
-        if refused.get(key).is_none_or(|(at, _)| *at < generation) {
-            refused.insert(key.clone(), (generation, String::new()));
-        }
-    }
-
-    /// `key` opened at `generation`, so a refusal at or below it no longer
-    /// holds the shard back and is not reported again.
-    pub(crate) fn opened_at(&self, key: &ShardKey, generation: u64) {
-        self.failed_reported.lock().remove(key);
-        let mut refused = self.refused.write();
-        if refused.get(key).is_some_and(|(at, _)| *at <= generation) {
-            refused.remove(key);
-        }
-    }
-
-    /// The generation `key` was given up at, if its last probe found no
-    /// follower ahead of this broker's copy. See `felix_replication::reclaim`.
-    pub(crate) fn reclaimable_at(&self, key: &ShardKey) -> Option<u64> {
-        self.reclaimable.read().get(key).copied()
+    /// Keep only the in-memory shards `keep` names.
+    pub(crate) fn retain_in_memory(&self, keep: impl Fn(&ShardKey) -> bool) {
+        self.in_memory.write().retain(|key| keep(key));
     }
 
     /// The lease bound with [`Self::bind_lease`], if any.
@@ -159,16 +88,6 @@ impl ShardFence {
     /// must re-check before acknowledging.
     pub fn lease_valid(&self) -> bool {
         self.lease.get().is_none_or(|lease| lease.is_valid_now())
-    }
-
-    /// Note that `key` waits for the promotion fence at `generation`.
-    pub fn await_promotion(&self, key: &ShardKey, generation: u64) {
-        self.promotions.write().insert(key.clone(), generation);
-    }
-
-    /// `key` no longer waits for a promotion fence.
-    pub fn promotion_settled(&self, key: &ShardKey) {
-        self.promotions.write().remove(key);
     }
 
     /// Mirror the phase the lifecycle just set for `key`.
@@ -201,45 +120,10 @@ impl ShardFence {
         self.phases.read().get(key).cloned()
     }
 
-    /// Whether writes to `key` at `generation` get in without the lease.
-    pub(crate) fn lease_free(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_some_and(|gate| gate.lease_free_at.load(SeqCst) == generation)
-    }
-
-    /// Note whether the generation `key` opens at continues one this process
-    /// was serving: the next one, not draining, with no restart between.
-    pub(crate) fn set_continuing(&self, key: &ShardKey, generation: Option<u64>) {
-        match generation {
-            Some(generation) => self.continuing.write().insert(key.clone(), generation),
-            None => self.continuing.write().remove(key),
-        };
-    }
-
-    /// Whether `key`'s fence at `generation` continues a generation this
-    /// process served itself, so this broker already holds every record
-    /// acknowledged before it.
-    pub fn continuing(&self, key: &ShardKey, generation: u64) -> bool {
-        self.continuing.read().get(key) == Some(&generation)
-    }
-
-    /// The generation `key` waits at for the promotion fence, if it does.
-    pub fn awaiting_promotion(&self, key: &ShardKey) -> Option<u64> {
-        self.promotions.read().get(key).copied()
-    }
-
     /// Let writes to `key` in, if they were admitted at `generation`.
     pub fn open(&self, key: &ShardKey, generation: u64) {
         let gate = Arc::clone(self.gates.write().entry(key.clone()).or_default());
-        // Silence ended the last term only until a majority answered, and the
-        // watch that would have heard it stopped tracking the closed shard.
-        // A deposal for a newer leader is evidence, and stays.
-        gate.unheard_at.store(CLOSED, SeqCst);
         gate.open_at.store(generation, SeqCst);
-        gate.opened_below
-            .fetch_max(generation.saturating_add(1), SeqCst);
     }
 
     /// Refuse every write to `key` that has not entered yet. Writes already in
@@ -282,9 +166,7 @@ impl ShardFence {
         if guard.gate.open_at.load(SeqCst) != generation {
             return Err(Fenced::NotServing);
         }
-        if !guard.lease_free() {
-            self.check_lease()?;
-        }
+        self.check_lease()?;
         Ok(guard)
     }
 
@@ -292,10 +174,7 @@ impl ShardFence {
     /// lapsed since it entered. The generation is not re-checked: a write in
     /// the fence is one a close waits for, which is what makes it safe to
     /// finish.
-    pub fn recheck(&self, held: &FenceGuard) -> Result<(), Fenced> {
-        if held.lease_free() {
-            return Ok(());
-        }
+    pub fn recheck(&self, _held: &FenceGuard) -> Result<(), Fenced> {
         self.check_lease()
     }
 
@@ -306,113 +185,6 @@ impl ShardFence {
         self.check_lease()
     }
 
-    /// Whether `key`'s readers at `generation` go on without the lease:
-    /// [`Self::confirms_by_round`], and [`Self::is_deposed`] does not hold at
-    /// that generation.
-    pub fn sessions_lease_free(&self, key: &ShardKey, generation: u64) -> bool {
-        self.confirms_by_round(key, generation) && !self.is_deposed(key, generation)
-    }
-
-    /// Whether `key` at `generation` is a replicated `Quorum` shard in a fleet
-    /// that reads by round, so a group write confirms leadership by a round
-    /// before it is acknowledged instead of asking for the lease. Holds on a
-    /// deposed broker too: its round is refused, which is the answer.
-    pub fn confirms_by_round(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_some_and(|gate| gate.sessions_free_at.load(SeqCst) == generation)
-    }
-
-    /// Whether replication has made a pass over `key` at `generation` here,
-    /// so [`Self::confirms_by_round`] says what this process decided rather
-    /// than what it has not got to yet.
-    pub fn has_passed(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_some_and(|gate| gate.passed_at.load(SeqCst) == generation)
-    }
-
-    /// Note that `key` has a newer leader than `generation`. Its sessions stop
-    /// going on without the lease for good at that generation, and the first
-    /// report at a generation is queued for [`Self::take_deposals`].
-    pub fn depose(&self, key: &ShardKey, generation: u64) {
-        let Some(gate) = self.gates.read().get(key).cloned() else {
-            return;
-        };
-        if gate.deposed_at.swap(generation, SeqCst) == generation {
-            return;
-        }
-        self.deposals.lock().push((key.clone(), generation));
-        self.deposal.notify_one();
-    }
-
-    /// `key` at `generation` went a lease duration with no majority
-    /// answering while the lease was lapsed. Ends its readers as
-    /// [`Self::depose`] does, but only until [`Self::heard`]: silence is not
-    /// evidence of a newer leader.
-    pub(crate) fn unheard(&self, key: &ShardKey, generation: u64) {
-        let Some(gate) = self.gates.read().get(key).cloned() else {
-            return;
-        };
-        if gate.unheard_at.swap(generation, SeqCst) == generation
-            || gate.deposed_at.load(SeqCst) == generation
-        {
-            return;
-        }
-        self.deposals.lock().push((key.clone(), generation));
-        self.deposal.notify_one();
-    }
-
-    /// A majority answered `key` at `generation` again: clears
-    /// [`Self::unheard`] at that generation. A deposal for a newer leader
-    /// stays.
-    pub(crate) fn heard(&self, key: &ShardKey, generation: u64) {
-        if let Some(gate) = self.gates.read().get(key) {
-            let _ = gate
-                .unheard_at
-                .compare_exchange(generation, CLOSED, SeqCst, SeqCst);
-        }
-    }
-
-    /// Whether `key` at `generation` must refuse readers: this broker learned
-    /// of a newer leader there ([`Self::depose`]), or no majority has
-    /// answered it since [`Self::unheard`].
-    pub fn is_deposed(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates.read().get(key).is_some_and(|gate| {
-            gate.deposed_at.load(SeqCst) == generation || gate.unheard_at.load(SeqCst) == generation
-        })
-    }
-
-    /// Whether this broker learned `key` has a newer leader than
-    /// `generation` ([`Self::depose`]).
-    pub(crate) fn names_newer_leader(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_some_and(|gate| gate.deposed_at.load(SeqCst) == generation)
-    }
-
-    /// Whether `key`'s fence is open at `generation`.
-    pub(crate) fn is_open_at(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_some_and(|gate| gate.open_at.load(SeqCst) == generation)
-    }
-
-    /// Resolves once a deposal is queued, or at once if one was queued with
-    /// no one waiting.
-    pub async fn deposed(&self) {
-        self.deposal.notified().await;
-    }
-
-    /// The deposals queued since the last call.
-    pub fn take_deposals(&self) -> Vec<(ShardKey, u64)> {
-        std::mem::take(&mut *self.deposals.lock())
-    }
-
     fn check_lease(&self) -> Result<(), Fenced> {
         if self.lease_valid() {
             Ok(())
@@ -420,6 +192,54 @@ impl ShardFence {
             lease_metrics::record_refusal(lease_metrics::BOUNDARY_COMMIT);
             Err(Fenced::LeaseLapsed)
         }
+    }
+
+    /// Refuse the answer of every write admitted to `key` at `generation` or
+    /// below that has not been answered yet. A closing in-memory shard calls
+    /// this once its wait for in-flight writes is over, before it reports the
+    /// shard closed, so no write of the old owner is answered once a
+    /// successor may be serving.
+    pub(crate) fn abandon(&self, key: &ShardKey, generation: u64) {
+        if let Some(gate) = self.gates.read().get(key) {
+            gate.abandoned_below
+                .fetch_max(generation.saturating_add(1), SeqCst);
+        }
+    }
+
+    /// Whether a write admitted to `key` at `generation` may still be
+    /// answered: false once [`Self::abandon`] covered it.
+    pub fn answerable(&self, key: &ShardKey, generation: u64) -> bool {
+        self.gates
+            .read()
+            .get(key)
+            .is_none_or(|gate| generation >= gate.abandoned_below.load(SeqCst))
+    }
+
+    /// Refuse to acknowledge a write once the lease has lapsed, read against
+    /// the clock. The write may already be in the log, so the refusal
+    /// reports its outcome as unknown.
+    pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
+        #[cfg(test)]
+        if self.lapse_at_answer.load(SeqCst)
+            && let Some(lease) = self.lease.get()
+        {
+            lease.surrender();
+        }
+        if self.lease_valid() {
+            return Ok(());
+        }
+        lease_metrics::record_refusal(lease_metrics::BOUNDARY_ACK);
+        Err(CommitError::LeadershipLost {
+            what: "write",
+            detail: "this broker's control-plane lease lapsed",
+        })
+    }
+
+    /// Surrender the bound lease when the next answer reads it, so a test
+    /// can lapse it after a write is done and before it is answered.
+    #[cfg(test)]
+    pub(crate) fn lapse_lease_at_answer(&self) {
+        self.lapse_at_answer.store(true, SeqCst);
     }
 
     /// Whether `key` is closed with no write in flight, so its log cannot grow
@@ -450,76 +270,6 @@ impl ShardFence {
     }
 }
 
-impl felix_replication::driver::WriteFence for ShardFence {
-    fn quiesced(&self, key: &ShardKey) -> bool {
-        ShardFence::quiesced(self, key)
-    }
-
-    fn serve_without_lease(&self, key: &ShardKey, generation: u64) {
-        if let Some(gate) = self.gates.read().get(key) {
-            gate.lease_free_at.store(generation, SeqCst);
-        }
-    }
-
-    fn sessions_without_lease(&self, key: &ShardKey, generation: u64) {
-        if let Some(gate) = self.gates.read().get(key) {
-            gate.sessions_free_at.store(generation, SeqCst);
-        }
-    }
-
-    fn passed(&self, key: &ShardKey, generation: u64) {
-        if let Some(gate) = self.gates.read().get(key) {
-            gate.passed_at.store(generation, SeqCst);
-        }
-    }
-
-    fn deposed(&self, key: &ShardKey, generation: u64) {
-        self.depose(key, generation);
-    }
-
-    fn gave_up_at(&self, key: &ShardKey) -> Option<u64> {
-        self.gave_up.read().get(key).copied()
-    }
-
-    fn refused_at(&self, key: &ShardKey) -> Option<RefusedGeneration> {
-        self.refused
-            .read()
-            .get(key)
-            .map(|(generation, promised_to)| RefusedGeneration {
-                generation: *generation,
-                promised_to: promised_to.clone(),
-                ballot: 0,
-            })
-    }
-
-    fn probed(&self, key: &ShardKey, generation: u64, reclaimable: bool) {
-        if reclaimable {
-            self.reclaimable.write().insert(key.clone(), generation);
-        } else {
-            self.reclaimable.write().remove(key);
-        }
-    }
-
-    fn opened_since(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_some_and(|gate| gate.opened_below.load(SeqCst) > generation)
-    }
-
-    fn promoting(&self, key: &ShardKey, generation: u64) -> bool {
-        self.awaiting_promotion(key) == Some(generation)
-    }
-
-    fn withheld(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gave_up.read().get(key) == Some(&generation)
-            || self
-                .unclean
-                .get()
-                .is_some_and(|unclean| !unclean.leads_at(key, generation))
-    }
-}
-
 /// Enter the fence for a write about to claim its place in `key`'s log, having
 /// been admitted at `generation`.
 ///
@@ -536,6 +286,38 @@ pub fn enter(
         (Some(ingress), Some(key)) => ingress.fence().admit(key, generation).map(Some),
         (Some(_), None) => Err(Fenced::NotServing),
     }
+}
+
+/// Refuse a successful `result` for a write admitted to `key` at `generation`
+/// if the shard was closed and abandoned since (see [`ShardFence::abandon`]),
+/// or if the lease lapsed since the claim (see [`ShardFence::answer_lease`]).
+/// Called right before the answer goes out. Nothing to check on a
+/// single-node broker.
+pub fn answer<T, E: From<Fenced> + From<CommitError>>(
+    ingress: Option<&IngressRouter>,
+    key: Option<&ShardKey>,
+    generation: u64,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    let (Some(ingress), Some(key), Ok(_)) = (ingress, key, &result) else {
+        return result;
+    };
+    let fence = ingress.fence();
+    if !fence.answerable(key, generation) {
+        return Err(Fenced::NotServing.into());
+    }
+    // The claim checked the lease, but the write can take any time to become
+    // durable. A broker that lost the lease meanwhile may already have been
+    // replaced, and the new owner's history does not hold this write.
+    fence.answer_lease()?;
+    result
+}
+
+/// [`ShardFence::answer_lease`] for a write about to be acknowledged, on a
+/// path that has no abandon mark to read. Nothing to check on a single-node
+/// broker.
+pub(crate) fn answer_lease(ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
+    ingress.map_or(Ok(()), |ingress| ingress.fence().answer_lease())
 }
 
 /// [`enter`], for a write that may already hold a guard from admission.
@@ -603,12 +385,6 @@ pub struct FenceGuard {
 }
 
 impl FenceGuard {
-    /// Whether the write's generation acknowledges by its followers, so it
-    /// needs no lease.
-    pub(crate) fn lease_free(&self) -> bool {
-        self.gate.lease_free_at.load(SeqCst) == self.generation
-    }
-
     /// Whether the fence this guard entered is still open at its generation.
     pub(crate) fn still_open(&self) -> bool {
         self.gate.open_at.load(SeqCst) == self.generation
@@ -627,38 +403,19 @@ impl Drop for FenceGuard {
 struct Gate {
     /// The generation writes must have been admitted at, or [`CLOSED`].
     open_at: AtomicU64,
-    /// The generation whose writes need no lease, or [`CLOSED`]: see
-    /// [`felix_replication::driver::WriteFence::serve_without_lease`].
-    lease_free_at: AtomicU64,
-    /// The generation whose readers and group sessions need no lease, or
-    /// [`CLOSED`]: see [`ShardFence::sessions_lease_free`].
-    sessions_free_at: AtomicU64,
-    /// The generation replication last passed over, or [`CLOSED`].
-    passed_at: AtomicU64,
-    /// The generation this broker learned it was deposed at, or [`CLOSED`].
-    deposed_at: AtomicU64,
-    /// The generation no majority answered at for a lease duration, or
-    /// [`CLOSED`]: see [`ShardFence::unheard`].
-    unheard_at: AtomicU64,
-    /// One past the newest generation this process opened the shard at, or
-    /// 0 if it never has. Closing leaves it.
-    opened_below: AtomicU64,
     in_flight: AtomicUsize,
     idle: Notify,
+    /// Writes admitted below this generation are not answered. Only rises.
+    abandoned_below: AtomicU64,
 }
 
 impl Default for Gate {
     fn default() -> Self {
         Self {
             open_at: AtomicU64::new(CLOSED),
-            lease_free_at: AtomicU64::new(CLOSED),
-            sessions_free_at: AtomicU64::new(CLOSED),
-            passed_at: AtomicU64::new(CLOSED),
-            deposed_at: AtomicU64::new(CLOSED),
-            unheard_at: AtomicU64::new(CLOSED),
-            opened_below: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             idle: Notify::new(),
+            abandoned_below: AtomicU64::new(0),
         }
     }
 }

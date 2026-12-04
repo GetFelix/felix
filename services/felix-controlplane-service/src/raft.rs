@@ -55,7 +55,8 @@ pub use handle::RaftHandle;
 pub use health::Replaying;
 pub use leader::{AskLeaderError, LeaderService, NotLeader};
 pub use member::RaftMember;
-pub use peer::{CLUSTER_ID_HEADER, PeerSecurity, PeerTls, TARGET_HEADER};
+pub(crate) use peer::parse_fingerprints;
+pub use peer::{CLUSTER_ID_HEADER, MEMBER_URI_PREFIX, PeerSecurity, PeerTls, TARGET_HEADER};
 pub use proposal::NoQuorum;
 pub use waiver::form_without;
 
@@ -244,6 +245,17 @@ pub trait AppStateMachine: Send + Sync + 'static {
         false
     }
 
+    /// Whether a member may send `command` for another to commit (the peer
+    /// `propose` route). A command only an operator may give, such as one
+    /// replacing the whole store, must answer false: every member holds peer
+    /// credentials, so the peer route is no proof of an operator. `caller` is
+    /// the member the peer's certificate names, under peer mTLS; a command
+    /// that speaks for a member must speak for that one.
+    fn peer_may_propose(&self, command: &[u8], caller: Option<NodeId>) -> bool {
+        let _ = (command, caller);
+        true
+    }
+
     /// The newest command level this build can apply, reported to peers so
     /// the group knows what every member understands
     /// ([`RaftHandle::cluster_version`]). A member that reports nothing is
@@ -257,6 +269,15 @@ pub trait AppStateMachine: Send + Sync + 'static {
     /// refuse entries the others apply. 0 admits any member. Read on every
     /// replication send, so it must not wait on anything.
     fn join_floor(&self) -> u16 {
+        0
+    }
+
+    /// At least the level [`Self::join_floor`] rises to once `command`
+    /// applies; 0 when it raises nothing. Lets a leader whose applied state
+    /// lags its log judge the entries it sends by their own levels. Higher
+    /// than apply only costs a hold, never safety. Must not wait.
+    fn floor_of(&self, command: &[u8]) -> u16 {
+        let _ = command;
         0
     }
 }
@@ -300,4 +321,37 @@ impl LeadershipGate {
             Self::Leader(handle) => handle.confirm_leadership().await,
         }
     }
+}
+
+/// Leave in `dir` the store of a lone member that led term 5 and appended
+/// `commands` past the committed index it saved, as a crash right after
+/// applying them leaves it.
+#[cfg(test)]
+pub(crate) async fn seed_unsaved_commands(dir: &std::path::Path, commands: Vec<Vec<u8>>) {
+    use types::{Entry, EntryPayload, Membership, Vote, test_log_id};
+    let node = openraft::impls::BasicNode {
+        addr: "127.0.0.1:1".to_string(),
+    };
+    let membership = Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        BTreeMap::from([(1, node)]),
+    )
+    .expect("membership");
+    let mut entries = vec![Entry {
+        log_id: test_log_id(5, 0),
+        payload: EntryPayload::Membership(membership),
+    }];
+    entries.extend(commands.into_iter().zip(1..).map(|(command, index)| Entry {
+        log_id: test_log_id(5, index),
+        payload: EntryPayload::Normal(types::Command(command)),
+    }));
+    store::seed(
+        dir,
+        "test-cluster",
+        Vote::new_committed(5, 1),
+        entries,
+        false,
+        Some(test_log_id(5, 0)),
+    )
+    .await;
 }

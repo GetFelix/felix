@@ -14,8 +14,9 @@ idle, the generators three-quarters idle, and the device at ~67% of its
 measured capability. Ten hypotheses were eliminated, and the eleventh (a single
 saturated task at the quinn endpoint) was **measured and supported**: the
 endpoint driver's receive path is ~88% of one core, on a task that cannot use
-more than one. Throughput scales **2.1x with a second broker**, which is the
-same finding from the other direction. Section 9 has the profile.
+more than one. A second broker raised forwarded throughput 2.1x, but that run did
+not use the cluster client, so it does not show broker scaling (section 9,
+#3463). Section 9 has the profile.
 
 Map of this document: section 1 is the rig. Sections 2–3 are the two shipped
 changes and their measurements. Section 4 is the run matrix. Section 5 is the
@@ -295,13 +296,13 @@ loadgen does not go faster*. One generator hit 950–1151 MB/s by itself; four
 today sum to ~890. The aggregate is unchanged, and each generator simply
 receives a quarter of a broker-side ceiling.
 
-The 1.63 GB/s figure is a different rig and does not contradict this: per
-`docs-site`'s real-network page it is **two load generators against three
-`D4as_v5` brokers**, a `D4` contributing 1,084 MB/s and a `D2` adding 549,
-so ~544 MB/s per *broker*. (An earlier revision of this document read it as a
-two-broker session at ~815 per broker. That was wrong twice over: generators
-and brokers were conflated, and the two generators were different sizes, so
-there is no meaningful per-generator average to quote either.)
+The 1.63 GB/s figure came from a different rig, and its source run is not
+recorded, so it cannot be tied to a configuration or checked. It is not used as
+evidence here.
+
+The 950-1151 MB/s single-generator runs (`nvme1-results`) spread plain
+connections over three brokers without `--cluster`, so most publishes were
+forwarded to their owner.
 
 There is no per-generator limit. There is one broker ceiling near 900 MB/s,
 divided by however many generators are pointed at it.
@@ -517,7 +518,16 @@ endpoint hypothesis and the horizontal-lever reframe at the same time. Two
 `L8as_v4` brokers, four `D4as_v5` generators, shard ownership balanced **24/25**
 across the brokers, storage wiped between runs, same keyed 12-shard load.
 
-### Throughput scales with brokers, 2.1x
+### A second broker raised forwarded throughput 2.1x
+
+This run did not use the cluster client. `run-nvme-multi.sh` started
+`felix-loadgen` without `--cluster`, so connections were spread over both
+brokers and most publishes were forwarded to the owning broker. The sibling
+two-broker session recorded every publish entering through broker-0, with
+55,822 forwards and broker-1 doing all the appends. The numbers below are
+bound by the entry broker and the owner. They do not show how throughput
+scales with owner-direct clients, which is how real clients connect. Rerunning
+with the cluster client is open work (#3463).
 
 | run | brokers | config | aggregate | broker CPU |
 |---|---|---|---|---|
@@ -525,13 +535,13 @@ across the brokers, storage wiped between runs, same keyed 12-shard load.
 | B | 2 | `FELIX_IO_RUNTIME_THREADS=2` | 1341.1 MB/s | b0 44%, b1 32% |
 | C | 2 | default (repeat of A) | **1852.4 MB/s** | b0 54%, b1 62% |
 
-Against ~900 MB/s on one broker, two brokers give **2.1x**, essentially linear.
+Against ~900 MB/s on one broker, two brokers gave 2.1x with forwarding.
 Per-generator throughput doubled from ~220 to ~470 MB/s, which is the third
 independent confirmation that the generators were never the constraint. Each
 broker independently reproduces the "ceiling with CPU to spare" signature.
 
-**The reframe is now measured, not argued: throughput scales with brokers (2.1x)
-and not with shards (1.0x).**
+Shards gave 1.0x. The second broker gave 2.1x, but forwarded, so whether
+throughput scales with brokers under owner-direct clients is not yet measured.
 
 ### The endpoint driver is ~88% of one core
 

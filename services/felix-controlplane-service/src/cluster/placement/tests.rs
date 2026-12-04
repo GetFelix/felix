@@ -1,34 +1,28 @@
 //! Placement tests, by theme. The helpers here build the catalogs and
 //! clusters every theme plans over.
 mod abandon;
-mod adoption;
 mod balance;
+mod balance_sweep;
 mod caches;
-mod copy_pins;
-mod departed;
-mod departed_leader;
-mod failover;
-mod fence_timeout;
-mod halted;
+mod diskless;
+mod in_memory;
 mod internal;
-mod lease;
 mod moves;
 mod operator;
-mod pacing;
-mod pending_set;
+mod raft_dead_seat;
+mod raft_dead_voter;
+mod raft_drain;
+mod raft_elected;
 mod raft_leaders;
-mod readmit;
+mod raft_seat_rules;
+mod raft_short_placement;
+mod raft_top_up;
+mod raft_vouched_write;
 mod reconciler;
-mod recovering;
-mod refused;
 mod regions;
 mod rendezvous;
 mod replicas;
-mod restore;
-mod stalled;
 mod startup;
-mod stuck;
-mod suspicion;
 mod wakes;
 mod zones;
 
@@ -41,6 +35,17 @@ use crate::model::{
     NodeStatus, RetentionPolicy, ShardAssignment, ShardKey, ShardKind, ShardState, Stream,
     StreamKind,
 };
+
+/// The store's clock in tests that need one.
+const NOW: u64 = 10_000_000_000;
+const MINUTE: u64 = 60_000;
+
+/// `id`, not serving, last heard from `silent_for` before `NOW`.
+fn gone(id: &str, silent_for: u64) -> Node {
+    let mut node = node(id, NodeLifecycle::Down, None);
+    node.status.last_heartbeat_at_millis = NOW - silent_for;
+    node
+}
 
 fn stream(name: &str, shards: u32) -> Stream {
     replicated_stream(name, shards, 1)
@@ -149,8 +154,14 @@ fn pinned(stream: &str, shard: u32, leader: &str) -> ShardAssignment {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     }
 }
@@ -182,8 +193,37 @@ fn assigned(stream: &str, leader: &str, replicas: &[&str]) -> ShardAssignment {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     }
+}
+
+/// `assignment` with its Raft group formed on the set it names: the target
+/// stored for it and every copy a reported voter. What an operator's move of
+/// a durable shard needs before it is decided.
+fn formed(mut assignment: ShardAssignment) -> ShardAssignment {
+    let members: BTreeMap<String, u64> = assignment.nodes().map(|n| (n.clone(), 7)).collect();
+    assignment.raft_target = Some(crate::model::RaftTarget {
+        counter: 2,
+        members: members.clone(),
+    });
+    assignment.raft_formed = Some(crate::model::RaftFormed {
+        incarnation: assignment.incarnation,
+        epoch: 0,
+    });
+    assignment.raft_voters = Some(crate::model::RaftVoters {
+        incarnation: assignment.incarnation,
+        epoch: 0,
+        index: 1,
+        members: members.clone(),
+    });
+    assignment.raft_copy_ids = members;
+    assignment
 }

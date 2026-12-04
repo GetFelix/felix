@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 
 pub(super) use file::Flags;
 pub(crate) use file::MemFile;
-pub(crate) use registry::{claim, in_memory, register, tree_at, unregister};
+pub(crate) use registry::{claim, in_memory, register, root_of, tree_at, unregister};
 pub(super) use registry::{is_above_a_root, route};
 
 /// One registered root and everything below it.
@@ -48,15 +48,29 @@ pub(crate) struct Tree {
     /// How many more flushes succeed before one fails, and how many have
     /// been asked for. See [`Tree::fail_flush`].
     flush_fault: Mutex<FlushFault>,
+    /// How many more segment unlinks succeed before one fails. See
+    /// [`Tree::fail_segment_unlink`].
+    unlink_fault: Mutex<Option<u64>>,
     /// How many power cuts this machine has come back from. Each is a new
     /// boot, which is what a relaxed run's crash record is compared against.
     boots: std::sync::atomic::AtomicU64,
+    /// A log of this broker was poisoned since its last boot. A process
+    /// keeps that in a global, but the brokers of a simulation share one
+    /// process, so each root keeps its own. See
+    /// [`crate::run_state::watch_poison`].
+    poisoned: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
 struct FlushFault {
     fail_in: Option<u64>,
     failed: bool,
+    /// Segment flushes succeed and keep nothing. See [`Tree::ignore_segment_flushes`].
+    ignored: bool,
+    /// How long each file flush and each directory flush takes. See
+    /// [`Tree::slow_flushes`].
+    slow_files: Option<std::time::Duration>,
+    slow_dirs: Option<std::time::Duration>,
 }
 
 thread_local! {
@@ -164,7 +178,9 @@ impl Tree {
             torn_tails: Mutex::new(Vec::new()),
             opened: Mutex::new(Opened::default()),
             flush_fault: Mutex::new(FlushFault::default()),
+            unlink_fault: Mutex::new(None),
             boots: std::sync::atomic::AtomicU64::new(0),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -226,9 +242,16 @@ impl Tree {
             }
             None => return Err(not_found()),
         };
+        // Frame segments too, provisional ones included, so an armed cut
+        // tears a Raft frame log's appends as it does a record log's.
         let segment = name
             .to_str()
-            .and_then(crate::segment::parse_segment_file_name)
+            .filter(|name| {
+                crate::segment::parse_segment_file_name(name).is_some()
+                    || crate::segment::frame::parse_frame_segment_file_name(name).is_some()
+                    || crate::segment::frame::parse_provisional_file_name(name)
+                        .is_some_and(|(_, segment)| segment)
+            })
             .map(|_| Arc::from(path));
         if segment.is_some() && !UNOBSERVED.get() {
             let mut opened = self.opened.lock();
@@ -271,6 +294,9 @@ impl Tree {
         let mut entries = parent.data.lock();
         match entries.current.get(name) {
             Some(Node::File(file)) => {
+                if crate::segment::parse_segment_file_name(&name.to_string_lossy()).is_some() {
+                    self.before_segment_unlink()?;
+                }
                 file.data.lock().remove();
                 entries.current.remove(name);
                 Ok(())
@@ -383,15 +409,66 @@ impl Tree {
     /// Fail one flush of a file or directory with `EIO`, after `skip` more
     /// have succeeded. The failed flush makes nothing durable.
     pub(crate) fn fail_flush(&self, skip: u64) {
-        *self.flush_fault.lock() = FlushFault {
-            fail_in: Some(skip),
-            failed: false,
-        };
+        let mut fault = self.flush_fault.lock();
+        fault.fail_in = Some(skip);
+        fault.failed = false;
+    }
+
+    /// Fail one unlink of a log segment with an I/O error, after `skip`
+    /// more have succeeded. The failed unlink leaves the file in place.
+    pub(crate) fn fail_segment_unlink(&self, skip: u64) {
+        *self.unlink_fault.lock() = Some(skip);
+    }
+
+    fn before_segment_unlink(&self) -> io::Result<()> {
+        let mut fault = self.unlink_fault.lock();
+        match *fault {
+            Some(0) => {
+                *fault = None;
+                Err(kind(io::ErrorKind::Other, "injected unlink failure (EIO)"))
+            }
+            Some(left) => {
+                *fault = Some(left - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Disarm [`Self::fail_flush`], and say whether its flush had failed.
     pub(crate) fn flush_failed(&self) -> bool {
-        std::mem::take(&mut *self.flush_fault.lock()).failed
+        let mut fault = self.flush_fault.lock();
+        fault.fail_in = None;
+        std::mem::take(&mut fault.failed)
+    }
+
+    /// From now on a flush of a log segment succeeds without making
+    /// anything durable, as a drive whose write cache ignores flushes. A
+    /// log on it acknowledges what a power cut can still take.
+    pub(crate) fn ignore_segment_flushes(&self) {
+        self.flush_fault.lock().ignored = true;
+    }
+
+    pub(super) fn ignores_segment_flushes(&self) -> bool {
+        self.flush_fault.lock().ignored
+    }
+
+    /// From now on each flush of a file takes `files` and each flush of a
+    /// directory `dirs`, as on a slow disk. The calling thread sleeps.
+    pub(crate) fn slow_flushes(
+        &self,
+        files: Option<std::time::Duration>,
+        dirs: Option<std::time::Duration>,
+    ) {
+        let mut fault = self.flush_fault.lock();
+        (fault.slow_files, fault.slow_dirs) = (files, dirs);
+    }
+
+    pub(super) fn wait_file_flush(&self) {
+        let slow = self.flush_fault.lock().slow_files;
+        if let Some(slow) = slow {
+            std::thread::sleep(slow);
+        }
     }
 
     /// The armed failure, if this flush is the one it was waiting for.
@@ -415,6 +492,10 @@ impl Tree {
     /// directory does.
     pub(super) fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.before_flush()?;
+        let slow = self.flush_fault.lock().slow_dirs;
+        if let Some(slow) = slow {
+            std::thread::sleep(slow);
+        }
         let mut state = self.structure.lock();
         let Node::Dir(dir) = walk(&state.root, &names(path)?)? else {
             return Err(kind(io::ErrorKind::NotADirectory, "not a directory"));
@@ -489,7 +570,20 @@ impl Tree {
         state.pending.clear();
         self.opened.lock().since_reboot.clear();
         self.boots.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The broker comes back as a new process.
+        self.poisoned
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         true
+    }
+
+    /// Count a poisoned log of this broker, until its next boot.
+    pub(crate) fn note_poisoned(&self) {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn poisoned(&self) -> bool {
+        self.poisoned.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The number of reboots after a power cut so far.

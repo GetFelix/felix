@@ -11,7 +11,7 @@ tests use it to pin one scenario at a time. A simulator runs a whole cluster
 inside one process on a seeded random number generator and a virtual clock, so
 a faulty run can be started again from its seed. TLA+ models cover the
 interleavings no injected fault reliably reaches. This page says what each one
-does and where the detail lives.
+does and where to find the detail.
 
 ## The history checker
 
@@ -24,7 +24,7 @@ the checker takes a final read of each stream from its leader and compares the
 history with what a replicated append-only log promises.
 
 The model is Elle's list-append. Felix hands a reader the offset of every
-record, so the checker reads positions directly and does not have to infer an
+record, so the checker reads positions directly and never has to infer an
 order. An append ends as acknowledged, as a definite failure (only a typed
 refusal that says the broker applied nothing), or as unknown (a timeout, a lost
 connection, `outcome_unknown`). Half the clients are idempotent producers that
@@ -70,9 +70,9 @@ stream explains what the clients saw. A stale read is the common case: an
 append returned, a read began afterwards, and the read stopped before it.
 Rule 20 searches for an order of a key's operations the way a linearizability
 checker does, so it also catches an anomaly that needs several operations to
-show, such as two conditional puts on an absent key that both applied. A key
-too tangled to decide within the search budget is reported as undecided, which
-is neither a pass nor a failure. The cycle rules need reads that end at the
+show, such as two conditional puts on an absent key that both applied. If a key
+is too tangled to decide within the search budget, the checker reports it as
+undecided, which is neither a pass nor a failure. The cycle rules need reads that end at the
 true end of the log. A live subscriber may drop its newest records, so the
 cluster campaigns leave the anti-dependency edges out. The simulator turns
 them on.
@@ -107,20 +107,21 @@ storage under the same power-loss model the storage suite uses, so on the
 directive it builds the directory a reboot would find, with unflushed writes
 lost, torn or zeroed, and dies; the harness swaps that image in and restarts
 the whole cluster. The campaign then runs with fsync and acknowledgement on
-commit, so any acknowledged append or cache put that goes missing is a write
-acknowledged before it was durable. This needs Linux.
+commit, so any acknowledged append or cache put that goes missing was acknowledged
+before it was durable. This needs Linux.
 
-And it crashes the control plane 300 ms after starting a move, a drain or the
+It also crashes the control plane 300 ms after starting a move, a drain or the
 kill of a leader, keeping its state, and brings it back after the hold with
 placement running again. The heal waits for any move it had started to
 finish or be dropped.
 
-A third nemesis tests leader election without the control plane. With the
-`replica_election` fleet feature on, it crashes the control plane, then kills
-a leader while the clients keep writing and the subscribers keep reading.
-Within 20 s, with the control plane still down, another broker must open each
-of the dead leader's shards at a later generation and take a write or answer
-a get. Half the time the killed broker is started again before the control
+A third nemesis tests leader election without the control plane. It crashes
+the control plane, then kills a leader while the clients keep writing and the
+subscribers keep reading. Within 20 s, with the control plane still down, the
+Raft group of each of the dead leader's shards must elect another member that
+takes a write or answers a get at a later generation. The test brokers report
+the retired election features through a debug-build override so the run can
+still finalize them; no release broker reports them. Half the time the killed broker is started again before the control
 plane returns, and nothing waits for it to rejoin until then. A 90-second
 campaign of these runs on every pull request, and a manual run of the nightly
 workflow can pick it with `nemesis=election`.
@@ -131,18 +132,13 @@ two-and-a-half-minute campaign. A one-minute campaign on every pull request
 alternates the power loss and the control plane crash.
 
 After every heal the campaign also checks liveness. Within 60 s each shard
-must have a running leader that takes a write or answers a get, no move or
-follower replacement in flight, no replica its leader has stopped shipping
-to, and a replica reported caught up so it could fail over again. If one does not get there, the run fails with a line per
-stuck shard that names its leader, its generation and the transition it is
+must have a running leader that takes a write or answers a get: a member that
+leads by its own report, with a majority holding the log through its commit
+index (`crates/testing/felix-cluster/src/history/liveness.rs`). If one does not
+get there, the run fails with a line per stuck shard that names what it is
 stuck in.
 
-`FELIX_HISTORY_MODE` picks the replication path. In `lease` mode the campaign
-tests the report and lease path every stream uses by default. In `lease-free`
-mode it finalizes `generation_start`, `majority_ack`, `lease_free_reads` and
-`fenced_caches` after start-up and fails at once if any broker does not turn them on. The
-nightly run and the per-PR main campaign use `lease-free`; the per-PR
-every-family campaign uses `lease`, so each pull request covers both.
+The campaign has one mode: the brokers run every shard on Raft.
 
 ```bash
 cargo build -p felix-broker-service --bin felix-broker
@@ -156,12 +152,12 @@ or the compound faults with `FELIX_HISTORY_NEMESIS=adversarial`. The nightly
 jobs print their seed, mode and nemesis first, so a red night replays with:
 
 ```bash
-FELIX_HISTORY_SEED=<seed> FELIX_HISTORY_MODE=lease-free FELIX_HISTORY_NEMESIS=adversarial \
+FELIX_HISTORY_SEED=<seed> FELIX_HISTORY_NEMESIS=adversarial \
     FELIX_HISTORY_DURATION_SECS=1200 cargo test -p felix-cluster --test history -- --nocapture
 ```
 
 The seed fixes the fault schedule and the clients' choices but not thread
-interleaving, so a failing seed makes the failure likely to recur, not certain.
+interleaving, so a failing seed makes the failure likely to recur but does not guarantee it.
 Run it a few times.
 
 Detail, including how to read a violation and how to add a fault:
@@ -207,11 +203,7 @@ brokers at once and `FELIX_SIM_WIPE=1` empties shard or data directories. A
 checker holds each to what it may lose: nothing acknowledged under
 sync-on-commit, and under a relaxed mode or a wipe only records that no disk
 holds any more and that at least two disks lost. At the end of the run every
-acknowledged record no fault took must still be on some disk. With placement
-faults on (`FELIX_SIM_PLACEMENT=1`), the nemesis also acts as an operator
-through the control plane's API: it moves shards, drains and removes brokers so
-follower seats are replaced, abandons held shards' logs, and stops a broker
-between its promotion and its open.
+acknowledged record no fault took must still be on some disk.
 
 A run lasts 120 seconds of virtual time. Faults go in for the first 90, then
 everything heals and the cluster has 60 seconds to serve every shard again.
@@ -228,39 +220,36 @@ again after the heal.
 Run a batch of seeds, or replay one:
 
 ```bash
-cargo test -p felix-sim --test seeds -- --ignored --exact seeds
-FELIX_SIM_SEED=<n> task sim:replay
+cargo test -p felix-sim --test raft_seeds -- --ignored --exact raft_seeds
+FELIX_SIM_SEED=<n> task sim:raft-replay
 ```
 
 `FELIX_SIM_SEEDS` sets how many seeds the batch runs (default 4) and
-`FELIX_SIM_SEED_START` the first (default 1). `FELIX_SIM_HISTORY=<file>` writes
-a run's trace, one event per line, so two runs can be diffed. A failing seed prints the replay
-command. Each seed takes one to ten seconds of real time in a release build
-and longer in a debug one, because starting 50 to 200 shards on every broker
-is CPU work no virtual clock skips, so run them one at a time on a busy
-machine. A run that stops making progress ends
+`FELIX_SIM_SEED_START` the first (default 1). A failing seed prints the replay
+command. Each seed takes a few seconds of real time in a release build and
+longer in a debug one, so run them one at a time on a busy machine. A run that stops making progress ends
 with a `stalled` finding instead of hanging.
 
-A nightly workflow, `dst-nightly.yml`, runs 2000 seeds, and 250 more with each of
-clock skew, placement faults and power loss. It lists history violations and
+A nightly workflow, `dst-nightly.yml`, runs 2000 Raft seeds, and 250 more with each of
+skewed timers, disk faults and power loss. It lists history violations and
 safety findings, which are bugs, apart from the tracked liveness stalls, and
 prints the command that replays each failing seed. It can also be started by
-hand with 2000 seeds in every mode, which is how the release gate runs it.
+hand with 2000 seeds in each of the Raft modes, which is how the release gate runs it.
 `docs/simulation.md` has the inputs.
 
 A replay injects the same faults at the same virtual times and sends the same
-client operations. `task sim:replay` builds with
+client operations. `task sim:raft-replay` builds with
 `RUSTFLAGS="--cfg tokio_unstable"`, which lets tokio seed `select!`, so the
 replay is the same run event for event. A plain `cargo test` build leaves
 `select!` unseeded and the brokers' interleaving can differ, so a failure may
 take a few replays to show again. CI runs `task sim:determinism` on every pull
-request: seeds 1 to 20 run twice each in one process, seed 1 is replayed in two
-separate processes, and the job fails on the first event that differs. It
-blocks merging. The `seeds` test, seeds 1 to 4, is ignored in the workspace
-tests and runs in its own job, which does not block merging until the open
-liveness bugs it finds are fixed.
-Seeds that expose a bug are pinned as ignored tests named after their issue,
-and [`docs/simulation.md`](https://github.com/GetFelix/felix/blob/main/docs/simulation.md)
+request: seeds 1 to 20 run twice each in one process, seed 1 is run in two
+separate processes and their trace hashes compared, and the job fails on the first
+difference. It
+blocks merging. The `raft_seeds` batch is ignored in the workspace tests and
+runs in its own CI job.
+Seeds that expose a bug are pinned as tests, and
+[`docs/simulation.md`](https://github.com/GetFelix/felix/blob/main/docs/simulation.md)
 lists the ones that fail today.
 
 ## The cluster harness
@@ -287,7 +276,9 @@ Cluster tests are `#[serial]`, since each starts several brokers. Start-up
 returns only once every shard has a leader, a publish has succeeded and every
 leader has a caught-up replica, so a test can fail over straight away.
 `FELIX_TEST_TIMEOUT_SCALE` multiplies every harness deadline for slow machines;
-CI sets it to 3. With `FELIX_TEST_CLUSTER_LOG_DIR` set, each cluster copies its
+CI sets it to 3. `FELIX_TEST_REQUIRE_IO_URING=1` makes the io_uring storage
+tests fail instead of skipping when the kernel offers no ring; CI sets it on
+Linux. With `FELIX_TEST_CLUSTER_LOG_DIR` set, each cluster copies its
 broker logs there when it is torn down, and the in-process control plane logs
 to a file there too. That control plane runs on its own runtime, so a test
 that keeps its own runtime busy can't delay heartbeat answers and lapse a
@@ -304,11 +295,12 @@ scenario can cut a leader's links and speed up its clock at once.
 | Fault | Effect | Mechanism |
 | --- | --- | --- |
 | `Drop`, `Delay` | Traffic on one link, one direction, lost or late | Harness-owned proxies (`ClusterConfig::proxy_links`) |
-| `Refuse` | A broker's requests to chosen peers fail at once | `FELIX_PEER_PARTITION_FILE` |
+| `Refuse` | A broker's requests to chosen peers fail at once | `FELIX_PEER_PARTITION_FILE` (debug and `fault-injection` builds only) |
 | `Suspend` | `SIGSTOP`: the broker stays alive, holds its lease and answers nothing | Signal (Unix only) |
 | `Clock` | Time stepped or running at a different rate | `FELIX_CLOCK_FAULT_FILE` |
 | `Fsync` | Flushes delayed, failing with `EIO`, or failing once | `FELIX_STORAGE_FAULT_FILE` |
 | `Write` | Segment writes failing with `ENOSPC` or `EIO`, or failing once | `FELIX_STORAGE_FAULT_FILE` |
+| `WithholdVoter` | A Raft leader keeps a voter change, and every entry after it, from one member | `FELIX_RAFT_WITHHOLD_FILE` (debug and `fault-injection` builds only) |
 
 Process-level faults are methods: `stop_node`, `kill_node`, `pause_node`,
 `partition_node`, `restart_control_plane`, `crash_control_plane` with
@@ -322,7 +314,7 @@ The clock and storage seams exist only in debug builds and builds with the
 `fault-injection` feature; a release broker ignores those files. A broker's
 lease clock never goes backwards, so the harness refuses a backward step on a
 broker. `crates/testing/felix-cluster/tests/failures/` has one module per
-fault family plus failover, fencing, promotion and quorum scenarios, and each
+fault family plus failover, fencing and quorum scenarios, and each
 fault test first checks that its fault took effect, so a fault that silently
 did nothing fails the test instead of passing it.
 
@@ -334,12 +326,10 @@ Detail: [`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/
 
 ### Shard starvation
 
-Some failures need size, not faults. felixd, a workload runner built on Felix,
+Some failures only show up at size. felixd, a workload runner built on Felix,
 keeps its leases in a Felix cache. In its scale test (1000 workloads, about 2000
 replicated streams) the lease renewals waited longer than the lease TTL while
-every broker stayed up and nothing was logged at ERROR. Each broker ships at
-most 16 shards at a time and kept picking the same busy ones, and lease reads
-waited behind other shards' work on the broker-to-broker connections.
+every broker stayed up and nothing was logged at ERROR.
 
 The `scale` suite rebuilds that load on three brokers. A canary renews four
 keys in a one-shard `Quorum` cache every 2 s with a 6 s TTL while the test
@@ -352,34 +342,37 @@ release build and opens an issue labelled `scale-nightly` when it fails.
 [`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/docs/cluster-harness.md#shard-starvation)
 says how to read a failure.
 
+### Failover at scale
+
+The same suite checks failover with many shards on one leader. It creates 300
+single-shard `Quorum` streams with three replicas while a client publishes to
+each every 200 ms, kills the broker that leads the most of them, and restarts
+it. It fails if any of that broker's shards takes no publish within 90 s of the
+kill, or any shard takes none within 45 s of the restart. `scale-nightly.yml`
+can run it on a release build with `variant=failover`.
+[`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/docs/cluster-harness.md#failover-at-scale)
+says how to run it.
+
 ## TLA+ models
 
 The models in `docs/formal/` cover one shard: three brokers, one control plane
 and discrete time, with clocks that may drift. TLC explores every interleaving
 within the configured bounds.
 
-- `FelixShard.tla` models the lease, replication to a majority, promotion, the
-  promotion fence, planned moves and cancelled moves, fenced or not, and
-  replicas electing themselves under ballots. Its invariants include
-  that no two brokers serve the shard at once, that whoever serves holds every
-  acknowledged record, that two brokers never disagree on an acknowledged
-  record, and that no log holds a re-sent write twice.
-- `FelixShardFigure8.tla` starts the same model from a history two
-  leaderships in, to check the generation-start record against the loss Raft's
-  paper shows in its Figure 8.
-- `FelixShardReads.tla` adds reads, and checks that a `Quorum` read confirmed by
-  a majority round never returns a stale value.
+- `FelixRaft.tla` and the modules beside it model the Raft engine: elections,
+  the current-term commit rule from Raft's Figure 8, membership changes, leader
+  leases, re-forming a group and the crash rules the segment log must keep. They
+  check that no two leaders share a term, that a leader holds every committed
+  record, and that no committed record is truncated.
+- `FelixRaftReads.tla` and `FelixRaftSessions.tla` check that a read confirmed
+  by a majority round never returns a stale value and that a consumer group
+  never loses a delivery.
 - `FelixPlacementPacing.tla` checks that concurrent moves across shards stay
   within the copy limits, including with two control-plane instances.
-- `FelixRaft.tla` models the engine planned for 0.8: one Raft group whose log
-  is the segment log. It checks Raft's safety properties, that an
-  acknowledged record is on a majority's disks, and that the offsets a
-  subscriber sees have no gap and are never reused, under the crash rules the
-  log storage must keep. That storage is not built yet.
 
 Each configuration declares whether it must pass or which invariant it must
 break. The breaking ones remove one piece of the design, such as the fence, the
-start record or the read round, and exist to show that piece is load-bearing.
+start record or the read round, and exist to show that the piece matters.
 If one of them stopped finding its violation, the check would fail.
 
 CI runs TLC when the spec changes (`task tla:check`; it needs Java, Docker or
@@ -387,19 +380,18 @@ Podman): a pull request checks the configurations of ten minutes or less and
 the ones whose `.cfg` it changes, each changed one over 30 minutes on a runner
 of its own. Main checks all of them, about an hour across seven four-core
 runners. Model
-checking shows the spec is consistent, not that it still describes the code,
-so CI also runs
+checking shows the spec is consistent. It does not show the spec still
+describes the code, so CI also runs
 `scripts/check_spec_pairing.py` on every pull request that changes code: a change to code the model covers must change
 the spec too, or carry a `Spec-Unaffected:` line in a commit message or the PR
 description saying why not. `task tla:pairing` runs that check locally, and
 `scripts/check_spec_evidence.py`, part of `task docs:evidence`, checks that
 every test the spec cites still exists.
 
-The exhaustive configurations stop at a move or two and a promotion or two.
+The exhaustive configurations stop at a move or two and an election or two.
 A nightly job (`tla-walk.yml`, `task tla:walk`) runs TLC in simulation mode
-over `FelixShardWalk*.cfg`, which lift those bounds and sample behaviours a
-few hundred steps long that grow the set, replace followers, move the shard
-and fail over many times. That is sampling, not proof. Each walk has a
+over the configurations too big to check exhaustively, and samples behaviours a
+few hundred steps long. That is sampling, and it proves nothing. Each walk has a
 negative twin that must find its violation within the same budget.
 
 Detail, with every configuration and its state count:

@@ -49,7 +49,7 @@ High availability has these parts:
 
 ## What a failover looks like from Felix
 
-No Felix-side action is required at any point. That is the design.
+You do not need to do anything on the Felix side at any point.
 
 1. The leader's instance dies. The other two stop hearing its heartbeats.
 2. After an election timeout one of them wins an election. Writes pause for
@@ -68,10 +68,28 @@ No Felix-side action is required at any point. That is the design.
 
 If the group loses its quorum, the survivors fail readiness rather than serve
 writes that cannot commit. Brokers keep serving on their catalogs and leases,
-as during any control-plane outage. A shard whose leader dies during the outage
-is not replaced until the control plane is back, unless the fleet has finalized
-`replica_election`: then its replicas elect a new leader themselves. See
-[Failover without the control plane](/deployment/failover-without-control-plane/).
+as during any control-plane outage. See
+[While the control plane is down](#while-the-control-plane-is-down).
+
+## While the control plane is down
+
+Failover never needs the control plane. Every durable shard is a Raft group of
+its copies, and the group elects its own leader, so a leader that dies during
+the outage is replaced as soon as a majority of its copies is running: with
+three copies, the two left elect one of themselves and keep taking writes.
+In-memory streams have one owner that the control plane places, so a stream
+whose owner dies waits for the control plane to place it again.
+
+A broker that restarts during the outage waits for the control plane before it
+opens any data. A shard with three copies keeps working on the other two, and
+the restarted broker rejoins when the control plane is back. With
+[`FELIX_START_WITHOUT_CONTROLPLANE=true`](/reference/environment-variables/#felix_start_without_controlplane)
+it opens its storage and loads its streams, routes and peers' addresses from
+the control-plane view kept in its data directory, so the start is done by the
+time the control plane answers. It still does not vote or serve until the
+control plane has checked that its data directory is the one last registered,
+so a failover that needs its vote waits for the control plane either way. See
+[Starting while the control plane is down](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md#starting-while-the-control-plane-is-down).
 
 ## Probes
 

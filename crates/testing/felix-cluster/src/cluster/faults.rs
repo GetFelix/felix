@@ -4,8 +4,9 @@
 //!
 //! Every fault a broker has to cooperate with is a file the broker was
 //! pointed at when it started (partition, clock, storage), so injecting is a
-//! write and healing a delete. Link faults need no cooperation at all: they
-//! are rules in the harness's own proxies.
+//! write and healing a delete. A write replaces the file by rename: the broker
+//! reads it while it runs, and must never see it half written. Link faults
+//! need no cooperation at all: they are rules in the harness's own proxies.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{Cluster, READY_TIMEOUT};
 use crate::fault::{ClockFault, Endpoint, Fault, FsyncFault, WriteFault};
-use crate::node::{clock_fault_file, partition_file, storage_fault_file};
+use crate::node::{clock_fault_file, partition_file, storage_fault_file, withhold_file};
 use crate::proxy::Links;
 use crate::wait;
 
@@ -82,7 +83,7 @@ impl Cluster {
                     }
                     clock.file_body()
                 };
-                std::fs::write(&path, content)
+                replace_file(&path, &content)
                     .with_context(|| format!("write the clock fault for {process:?}"))?;
                 if *process == Endpoint::ControlPlane {
                     self.follow_clock(&path)?;
@@ -98,7 +99,10 @@ impl Cluster {
                     let disk = injected.disks.entry(node.clone()).or_default();
                     match fault {
                         FsyncFault::Delay(delay) => disk.delay = *delay,
-                        FsyncFault::Fail | FsyncFault::FailOnce => {
+                        FsyncFault::Fail
+                        | FsyncFault::FailOnce
+                        | FsyncFault::SegmentFailOnce
+                        | FsyncFault::MarkFailOnce => {
                             disk.failure = Some(*fault);
                             disk.generation = generation;
                         }
@@ -119,6 +123,17 @@ impl Cluster {
                     self.write_disk(node, disk)?;
                 }
                 tokio::time::sleep(STORAGE_SETTLE).await;
+            }
+            Fault::WithholdVoter { to, voter } => {
+                self.require_node(to)?;
+                self.require_node(voter)?;
+                require_withhold_injection(&self.binary)?;
+                {
+                    let mut injected = self.injected();
+                    injected.withheld.insert((to.clone(), voter.clone()));
+                    self.write_withheld(&injected.withheld)?;
+                }
+                tokio::time::sleep(PARTITION_REREAD).await;
             }
         }
         self.injected().active.push(fault.clone());
@@ -178,7 +193,7 @@ impl Cluster {
                             }
                         };
                         if let Some(content) = content {
-                            std::fs::write(&path, content).with_context(|| {
+                            replace_file(&path, &content).with_context(|| {
                                 format!("write the clock fault for {process:?}")
                             })?;
                         }
@@ -192,7 +207,10 @@ impl Cluster {
                     let disk = injected.disks.entry(node.clone()).or_default();
                     match fault {
                         FsyncFault::Delay(_) => disk.delay = Duration::ZERO,
-                        FsyncFault::Fail | FsyncFault::FailOnce => disk.failure = None,
+                        FsyncFault::Fail
+                        | FsyncFault::FailOnce
+                        | FsyncFault::SegmentFailOnce
+                        | FsyncFault::MarkFailOnce => disk.failure = None,
                     }
                     self.write_disk(node, disk)?;
                 }
@@ -206,6 +224,14 @@ impl Cluster {
                     self.write_disk(node, disk)?;
                 }
                 tokio::time::sleep(STORAGE_SETTLE).await;
+            }
+            Fault::WithholdVoter { to, voter } => {
+                {
+                    let mut injected = self.injected();
+                    injected.withheld.remove(&(to.clone(), voter.clone()));
+                    self.write_withheld(&injected.withheld)?;
+                }
+                tokio::time::sleep(PARTITION_REREAD).await;
             }
         }
         let mut injected = self.injected();
@@ -616,15 +642,37 @@ impl Cluster {
     /// Write every broker's partition file from `refused`, removing the ones
     /// that list nobody.
     fn write_refusals(&self, refused: &HashMap<String, BTreeSet<String>>) -> Result<()> {
+        if refused.values().any(|peers| !peers.is_empty()) {
+            require_partition_injection(&self.binary)?;
+        }
         for node in &self.nodes {
             let path = partition_file(&node.data_dir);
             match refused.get(&node.node_id).filter(|peers| !peers.is_empty()) {
                 Some(peers) => {
                     let listed: Vec<&str> = peers.iter().map(String::as_str).collect();
-                    std::fs::write(&path, listed.join("\n"))
+                    replace_file(&path, &listed.join("\n"))
                         .with_context(|| format!("write the partition file for {}", node.node_id))?
                 }
                 None => remove_if_present(&path)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Write every broker's withhold file from `withheld`, `(to, voter)`
+    /// pairs. Every broker gets the same lines, since any of them may lead.
+    fn write_withheld(&self, withheld: &BTreeSet<(String, String)>) -> Result<()> {
+        let body: Vec<String> = withheld
+            .iter()
+            .map(|(to, voter)| format!("{to} {voter}"))
+            .collect();
+        for node in &self.nodes {
+            let path = withhold_file(&node.data_dir);
+            if body.is_empty() {
+                remove_if_present(&path)?;
+            } else {
+                replace_file(&path, &body.join("\n"))
+                    .with_context(|| format!("write the withhold file for {}", node.node_id))?;
             }
         }
         Ok(())
@@ -638,26 +686,29 @@ impl Cluster {
         if disk.delay.is_zero() && disk.failure.is_none() && disk.write.is_none() {
             return remove_if_present(&path);
         }
-        let failure = match disk.failure {
-            Some(FsyncFault::Fail) => "fail",
-            Some(FsyncFault::FailOnce) => "fail_once",
-            _ => "ok",
+        let (failure, fsync_to) = match disk.failure {
+            Some(FsyncFault::Fail) => ("fail", "any"),
+            Some(FsyncFault::FailOnce) => ("fail_once", "any"),
+            Some(FsyncFault::SegmentFailOnce) => ("fail_once", "segments"),
+            Some(FsyncFault::MarkFailOnce) => ("fail_once", "marks"),
+            _ => ("ok", "any"),
         };
-        let write = match disk.write {
-            Some(WriteFault::NoSpace) => "enospc",
-            Some(WriteFault::Io) => "eio",
-            Some(WriteFault::IoOnce) => "eio_once",
-            None => "ok",
+        let (write, write_to) = match disk.write {
+            Some(WriteFault::NoSpace) => ("enospc", "any"),
+            Some(WriteFault::Io) => ("eio", "any"),
+            Some(WriteFault::IoOnce) => ("eio_once", "any"),
+            Some(WriteFault::SegmentIoOnce) => ("eio_once", "segments"),
+            Some(WriteFault::MarkIoOnce) => ("eio_once", "marks"),
+            None => ("ok", "any"),
         };
         let body = format!(
-            "fsync_delay_ms={}\nfsync={failure}\ngeneration={}\n\
-             write={write}\nwrite_generation={}\n",
+            "fsync_delay_ms={}\nfsync={failure}\nfsync_to={fsync_to}\ngeneration={}\n\
+             write={write}\nwrite_to={write_to}\nwrite_generation={}\n",
             disk.delay.as_millis(),
             disk.generation,
             disk.write_generation,
         );
-        std::fs::write(&path, body)
-            .with_context(|| format!("write the storage fault for {node_id}"))
+        replace_file(&path, &body).with_context(|| format!("write the storage fault for {node_id}"))
     }
 }
 
@@ -670,6 +721,8 @@ pub(super) struct Injected {
     refused: HashMap<String, BTreeSet<String>>,
     clocks: HashMap<Endpoint, ClockSkew>,
     disks: HashMap<String, DiskFault>,
+    /// `(to, voter)`: the voter changes every broker's withhold file lists.
+    withheld: BTreeSet<(String, String)>,
     /// Bumped per disk failure injected, so a second `FailOnce` or `IoOnce`
     /// fires again.
     disk_generation: u64,
@@ -776,6 +829,80 @@ fn process_is_stopped(pid: u32) -> bool {
 /// nothing to do with what it is testing.
 fn await_partition_reread() {
     std::thread::sleep(PARTITION_REREAD);
+}
+
+/// The refusal a broker's partition check returns (felix-replication's
+/// `peer/pool.rs`). A binary without it has no partition code.
+const PARTITION_MARKER: &[u8] = b"partitioned from this broker (fault injection)";
+
+/// The error a broker's withheld append returns (felix-replication's
+/// `raft/network.rs`). A binary without it has no withholding code.
+const WITHHOLD_MARKER: &[u8] = b"a voter change withheld from this member (fault injection)";
+
+/// Refuse a partition the broker at `binary` could not inject.
+///
+/// An optimised broker built without `fault-injection` ignores its partition
+/// file, so a partition test against it would pass with nothing partitioned.
+/// Checked once per binary per process.
+fn require_partition_injection(binary: &Path) -> Result<()> {
+    require_marker(
+        binary,
+        PARTITION_MARKER,
+        "peer-partition injection, so this partition would sever nothing",
+    )
+}
+
+/// The same for a withheld voter change, which such a broker would send.
+fn require_withhold_injection(binary: &Path) -> Result<()> {
+    require_marker(
+        binary,
+        WITHHOLD_MARKER,
+        "Raft withholding, so this voter change would go out",
+    )
+}
+
+fn require_marker(binary: &Path, marker: &'static [u8], lacking: &str) -> Result<()> {
+    type Checked = Vec<(PathBuf, &'static [u8], bool)>;
+    static CHECKED: std::sync::Mutex<Checked> = std::sync::Mutex::new(Vec::new());
+    let mut checked = CHECKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let carries = match checked
+        .iter()
+        .find(|(path, seen, _)| path == binary && *seen == marker)
+    {
+        Some((_, _, carries)) => *carries,
+        None => {
+            let carries = carries_marker(binary, marker)?;
+            checked.push((binary.to_path_buf(), marker, carries));
+            carries
+        }
+    };
+    if !carries {
+        bail!(
+            "{} has no {lacking}; \
+             build it with `cargo build -p felix-broker-service --bin felix-broker --features fault-injection`",
+            binary.display()
+        );
+    }
+    Ok(())
+}
+
+fn carries_marker(binary: &Path, marker: &[u8]) -> Result<bool> {
+    let bytes = std::fs::read(binary).with_context(|| format!("read {}", binary.display()))?;
+    Ok(memchr::memmem::find(&bytes, marker).is_some())
+}
+
+/// Put `body` at `path` by rename, so a broker reading the file sees the old
+/// contents or the new and never the empty file between a truncate and a
+/// write. An empty partition file means "severed from nobody": one such
+/// reading and a cut-off leader hears the term it was cut off from (#3123).
+fn replace_file(path: &Path, body: &str) -> Result<()> {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".staged");
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, body).with_context(|| format!("write {}", staged.display()))?;
+    std::fs::rename(&staged, path).with_context(|| format!("replace {}", path.display()))
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {

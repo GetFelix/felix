@@ -363,6 +363,10 @@
      "path": "crates/server/felix-authz"
     },
     {
+     "name": "felix-common",
+     "path": "crates/server/felix-common"
+    },
+    {
      "name": "felix-mqtt-wire",
      "path": "crates/protocol/felix-mqtt-wire"
     },
@@ -392,10 +396,6 @@
     {
      "name": "felix-common",
      "path": "crates/server/felix-common"
-    },
-    {
-     "name": "felix-router",
-     "path": "crates/server/felix-router"
     },
     {
      "name": "felix-storage",
@@ -561,6 +561,10 @@
     {
      "name": "felix-replication",
      "path": "crates/server/felix-replication"
+    },
+    {
+     "name": "felix-router",
+     "path": "crates/server/felix-router"
     },
     {
      "name": "felix-storage",
@@ -775,6 +779,10 @@
     {
      "name": "felix-controlplane-service",
      "path": "services/felix-controlplane-service"
+    },
+    {
+     "name": "felix-cluster",
+     "path": "crates/testing/felix-cluster"
     },
     {
      "name": "felix-loadgen",
@@ -1190,10 +1198,6 @@
      "path": "crates/server/felix-broker"
     },
     {
-     "name": "felix-broker-service",
-     "path": "services/felix-broker-service"
-    },
-    {
      "name": "felix-cluster",
      "path": "crates/testing/felix-cluster"
     },
@@ -1202,24 +1206,12 @@
      "path": "crates/server/felix-common"
     },
     {
-     "name": "felix-controlplane-service",
-     "path": "services/felix-controlplane-service"
-    },
-    {
      "name": "felix-replication",
      "path": "crates/server/felix-replication"
     },
     {
-     "name": "felix-router",
-     "path": "crates/server/felix-router"
-    },
-    {
      "name": "felix-storage",
      "path": "crates/server/felix-storage"
-    },
-    {
-     "name": "felix-wire",
-     "path": "crates/protocol/felix-wire"
     },
     {
      "name": "felix-sim",

@@ -4,6 +4,7 @@
 
 use super::super::cache::{Answer, CacheCommand, Condition, Request};
 use super::*;
+use crate::engine::CommitError;
 
 const N: u32 = CACHE;
 
@@ -48,6 +49,7 @@ async fn write(cluster: &Cluster, stamp: u64, command: CacheCommand) -> u64 {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
@@ -232,6 +234,7 @@ async fn a_stamp_taken_in_one_term_is_not_written_in_another() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     assert!(!group.write_in_term(command(1), term - 1).await);
     assert!(group.write_in_term(command(2), term).await);
@@ -393,6 +396,68 @@ async fn a_write_stamped_before_a_deposal_is_not_written_after_a_re_election() {
     cluster.stop().await;
 }
 
+/// **A cache write a leader with a lapsed lease refuses is told as not
+/// appended**, so the client may send it again. Nothing reaches anybody, so
+/// no member is elected meanwhile and only the lease refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_write_refused_on_a_lapsed_lease_is_not_appended() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(N).await;
+    let (engine, leader) = leading(&cluster).await;
+    let last_index = || {
+        let runtime = cluster.runtime(&leader.member.broker);
+        runtime.status(&shard(N)).expect("status").last_index
+    };
+    let last = last_index();
+    cluster.net.cut.lock().extend(BROKERS.map(String::from));
+    tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
+
+    let refused = engine
+        .cache_write(&shard(N), add("n", 1, 1), 0, PATIENCE)
+        .await;
+    assert!(
+        matches!(refused, Err(CommitError::NotAppended { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(last_index(), last);
+    cluster.net.cut.lock().clear();
+    cluster.stop().await;
+}
+
+/// **A cache write its leader appended and then lost the shard over is not
+/// told as not appended**: the entry was in a log, and a re-send could apply
+/// it twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_write_appended_then_lost_is_not_told_as_not_appended() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(N).await;
+    let (_, first) = leading(&cluster).await;
+    let last_index = |cluster: &Cluster| {
+        let runtime = cluster.runtime(&first.member.broker);
+        runtime.status(&shard(N)).expect("status").last_index
+    };
+    let last = last_index(&cluster);
+
+    // Cut off while its lease still holds, so openraft appends the write.
+    cut_off(&cluster, &first.member.broker);
+    let held = RaftEngine::new(cluster.runtime(&first.member.broker));
+    let held = tokio::spawn(async move {
+        held.cache_write(&shard(N), add("n", 1, 1), 0, PATIENCE)
+            .await
+    });
+    eventually(|| (last_index(&cluster) > last).then_some(())).await;
+
+    let (_, second) = leading(&cluster).await;
+    assert_ne!(second.member, first.member);
+    joined(&cluster, &first.member.broker);
+    let lost = held.await.expect("task");
+    assert!(
+        matches!(lost, Err(CommitError::LeadershipLost { .. })),
+        "{lost:?}"
+    );
+    cluster.stop().await;
+}
+
 /// A read does not look at the leader's state until the leader has applied
 /// what was committed when a majority confirmed it leads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -415,6 +480,7 @@ async fn a_read_waits_until_the_leader_has_applied_what_is_committed() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let raft = group.raft().clone();
     let writing = tokio::spawn(async move { raft.client_write(second).await.is_ok() });
@@ -455,6 +521,7 @@ async fn a_read_whose_apply_lags_past_the_election_timeout_waits_out_its_own_dea
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let raft = group.raft().clone();
     let writing = tokio::spawn(async move { raft.client_write(second).await.is_ok() });
@@ -487,7 +554,8 @@ async fn a_snapshot_holds_the_state_as_of_the_entry_it_names() {
     use openraft::type_config::alias::{EntryOf, LogIdOf};
     let dir = tempdir().expect("dir");
     let snapshots = felix_storage::raft_log::SnapshotStore::open(dir.path()).expect("store");
-    let opened = super::super::machine::Machine::open(snapshots, ShardKind::Cache, None).await;
+    let opened =
+        super::super::machine::Machine::open(snapshots, ShardKind::Cache, None, None).await;
     let super::super::machine::Opened {
         mut machine, cache, ..
     } = opened.expect("open");
@@ -504,6 +572,7 @@ async fn a_snapshot_holds_the_state_as_of_the_entry_it_names() {
             publisher: None,
             headers: None,
             written: None,
+            cond: None,
         };
         let id = LogIdOf::<ShardTypes>::new(1.into(), index);
         let entry = EntryOf::<ShardTypes>::new_normal(id, command);
@@ -529,7 +598,8 @@ async fn cache_machine(
     dir: &std::path::Path,
 ) -> (super::super::machine::Machine, super::super::machine::Cache) {
     let snapshots = felix_storage::raft_log::SnapshotStore::open(dir).expect("store");
-    let opened = super::super::machine::Machine::open(snapshots, ShardKind::Cache, None).await;
+    let opened =
+        super::super::machine::Machine::open(snapshots, ShardKind::Cache, None, None).await;
     let super::super::machine::Opened { machine, cache, .. } = opened.expect("open");
     (machine, cache.expect("a cache group"))
 }
@@ -557,6 +627,7 @@ fn entries(
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             };
             let id = LogIdOf::<ShardTypes>::new(1.into(), index);
             Ok((EntryOf::<ShardTypes>::new_normal(id, command), None))
@@ -682,7 +753,7 @@ async fn an_install_takes_the_state_the_receiver_parsed() {
     };
     let snapshot = SnapshotData {
         bytes: sent.snapshot(),
-        restored: Some(parsed.clone()),
+        restored: Some(Box::new(parsed.clone())),
     };
     machine
         .install_snapshot(&meta, snapshot)
@@ -1014,7 +1085,7 @@ async fn install(
     };
     let snapshot = SnapshotData {
         bytes: sent.snapshot(),
-        restored: Some(sent.clone()),
+        restored: Some(Box::new(sent.clone())),
     };
     machine
         .install_snapshot(&meta, snapshot)
@@ -1172,6 +1243,7 @@ async fn a_snapshot_in_pieces_is_installed_at_the_last() {
     let piece = |term, data_len: u64, offset: usize, data: Bytes| {
         let request = RaftRequest {
             group: group(N),
+            reform_epoch: 0,
             to: MemberId::new(behind, 1),
             beat: crate::raft::network::Beat::default(),
             report: crate::raft::network::Ask::Nothing,
@@ -1184,7 +1256,7 @@ async fn a_snapshot_in_pieces_is_installed_at_the_last() {
                 data,
             },
         };
-        runtime.handle(request)
+        runtime.handle_unchecked(request)
     };
     let whole = data.len() as u64;
     let half = data.len() / 2;
@@ -1220,6 +1292,7 @@ async fn a_snapshot_in_pieces_is_installed_at_the_last() {
 fn sent(broker: &str, body: super::super::network::Request) -> RaftRequest {
     RaftRequest {
         group: group(N),
+        reform_epoch: 0,
         to: MemberId::new(broker, 1),
         beat: crate::raft::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -1271,12 +1344,12 @@ async fn a_later_leaders_snapshot_ends_what_the_stored_vote_lets_through() {
         offset: 0,
         data,
     };
-    let installed = runtime.handle(sent(held, whole)).await;
+    let installed = runtime.handle_unchecked(sent(held, whole)).await;
     assert!(installed.is_ok(), "the snapshot was not taken");
     // openraft publishes the vote after it answers.
     eventually(|| (member.raft().metrics().borrow_watched().vote == vote).then_some(())).await;
 
-    let asked = runtime.handle(sent(held, stands(term + 2, &old.broker)));
+    let asked = runtime.handle_unchecked(sent(held, stands(term + 2, &old.broker)));
     assert!(dropped(&asked.await), "the old leader was let through");
     cluster.stop().await;
 }
@@ -1311,7 +1384,7 @@ async fn a_piece_of_a_higher_terms_snapshot_voids_the_lease() {
             offset: 0,
             data: Bytes::from_static(b"half"),
         };
-        runtime.handle(sent(&leader.broker, body))
+        runtime.handle_unchecked(sent(&leader.broker, body))
     };
 
     let outvoted = piece(term - 1).await;
@@ -1407,11 +1480,12 @@ async fn a_snapshot_this_member_cannot_read_is_refused_and_it_keeps_running() {
     let snapshot = snapshot.expect("snapshot");
     // What a later build's format looks like to this one.
     let mut newer = snapshot.snapshot.bytes.to_vec();
-    newer[0] = 2;
+    newer[0] = 3;
     let leads = LeaderIdOf::<ShardTypes>::new(leading.status().term, leader.clone());
     let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(leads, true);
     let request = RaftRequest {
         group: group(N),
+        reform_epoch: 0,
         to: MemberId::new(behind, 1),
         beat: crate::raft::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -1424,7 +1498,7 @@ async fn a_snapshot_this_member_cannot_read_is_refused_and_it_keeps_running() {
             data: Bytes::from(newer),
         },
     };
-    let refused = cluster.runtime(behind).handle(request).await;
+    let refused = cluster.runtime(behind).handle_unchecked(request).await;
     let Err(Refused::Unreachable(why)) = refused else {
         panic!("the snapshot was not refused as unreadable");
     };
@@ -1445,7 +1519,6 @@ async fn a_snapshot_this_member_cannot_read_is_refused_and_it_keeps_running() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "prints a ratio and checks nothing"]
 async fn what_a_write_call_per_entry_costs() {
-    use futures::StreamExt;
     const ROUNDS: u64 = 40;
     let mut cluster = Cluster::new(true);
     cluster.form(N).await;
@@ -1467,11 +1540,13 @@ async fn what_a_write_call_per_entry_costs() {
                     publisher: None,
                     headers: None,
                     written: None,
+                    cond: None,
                 });
                 let commands = commands.collect();
-                let sent = super::super::propose::write(group.raft(), commands, term).await;
-                let results: Vec<_> = sent.expect("running").collect().await;
-                assert!(results.iter().all(|result| matches!(result, Ok(Ok(_)))));
+                let told = super::propose::write_each(group.raft(), commands, term).await;
+                for told in told {
+                    assert!(matches!(told.await, Ok(Ok(_))));
+                }
             }
             took.push(started.elapsed().as_secs_f64());
         }
@@ -1582,7 +1657,7 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
     assert_eq!(log.durable_offset(), 0, "nothing synced yet");
     let snapshots = felix_storage::raft_log::SnapshotStore::open(dir.path()).expect("store");
     let opened =
-        super::super::machine::Machine::open(snapshots, ShardKind::Cache, Some(&log)).await;
+        super::super::machine::Machine::open(snapshots, ShardKind::Cache, Some(&log), None).await;
     let super::super::machine::Opened { mut machine, .. } = opened.expect("open");
     let command = Command {
         timestamp_micros: 10,
@@ -1590,6 +1665,7 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
         producer: None,
         expected: None,
         written: None,
+        cond: None,
         trim: None,
         commit: false,
         group: false,
@@ -1834,5 +1910,245 @@ async fn each_cache_write_answers_by_its_condition_and_a_ttl_runs_on_the_stamps(
     clock.store(1_000 + 5_000, Relaxed);
     let read = engine.cache_read(&shard(N), "k", PATIENCE).await;
     assert_eq!(read.expect("read"), None);
+    cluster.stop().await;
+}
+
+/// A deadline no test clock reaches.
+const FAR: u64 = 1 << 62;
+
+/// A cache shard's snapshot at a re-form's gap end on every member, folded
+/// from its copy as it is after the group stopped.
+async fn gap_snapshots(
+    cluster: &Cluster,
+    base: LogPoint,
+    gap_end: LogPoint,
+    voters: &BTreeSet<MemberId>,
+) -> Vec<felix_storage::raft_log::StoredSnapshot> {
+    let mut folded = Vec::new();
+    for broker in BROKERS {
+        let snapshot = super::super::machine::gap_snapshot_in(
+            &cluster.dir(broker, N),
+            &log_config(),
+            ShardKind::Cache,
+            voters,
+            Some(base),
+            gap_end,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{broker}: {err}"));
+        folded.push(snapshot);
+    }
+    folded
+}
+
+/// **A voter's snapshot at a re-form's gap end holds the cache as of the
+/// base, whatever snapshot its copy folded from.** One member snapshots
+/// part way and the others fold from their whole log; every fold is the
+/// state the group held, TTL deadlines, conditional-put versions and
+/// producer answers included, at the gap's end with the new voters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(N).await;
+    let one = write(&cluster, 10, put("k", b"one", 1)).await;
+    write(
+        &cluster,
+        20,
+        CacheCommand::Put {
+            key: "brief".into(),
+            value: Bytes::from_static(b"ttl"),
+            // Past the leader's clock, so its expiry task leaves it.
+            expires_at: FAR,
+            cond: Condition::Absent,
+            request: request(2),
+        },
+    )
+    .await;
+    let mid = write(&cluster, 30, add("n", 5, 3)).await;
+    cluster.committed_everywhere(N, mid).await;
+    cluster.snapshot("b", N, mid).await;
+    let two = write(
+        &cluster,
+        40,
+        CacheCommand::Put {
+            key: "k".into(),
+            value: Bytes::from_static(b"two"),
+            expires_at: 0,
+            cond: Condition::Version(one),
+            request: request(4),
+        },
+    )
+    .await;
+    let last = write(&cluster, 50, add("n", 2, 5)).await;
+    cluster.committed_everywhere(N, last).await;
+    let before = agreed(&cluster).await;
+    let base = eventually(|| {
+        BROKERS
+            .iter()
+            .map(|broker| cluster.last_applied(broker, N))
+            .collect::<Option<Vec<_>>>()
+            .filter(|applied| applied.iter().all(|at| at.index == last))
+            .map(|applied| applied[0])
+    })
+    .await;
+    cluster.stop().await;
+
+    let gap_end = LogPoint {
+        term: base.term,
+        index: base.index + 100,
+    };
+    let voters: BTreeSet<_> = [MemberId::new("a", 9), MemberId::new("d", 4)].into();
+    let folded = gap_snapshots(&cluster, base, gap_end, &voters).await;
+    for snapshot in &folded {
+        assert_eq!(
+            snapshot.last.map(|last| (last.term, last.index)),
+            Some((gap_end.term, gap_end.index))
+        );
+        assert_eq!(snapshot.data, before, "the fold is the group's state");
+        let membership = super::super::machine::snapshot_membership(&snapshot.meta)
+            .expect("meta")
+            .expect("a membership");
+        assert_eq!(membership, (gap_end.index, vec![voters.clone()]));
+    }
+    let state = super::super::cache::CacheState::restore(&folded[1].data, true).expect("restore");
+    assert!(matches!(
+        state.read("k", 0),
+        super::super::cache::Read::Value { version, .. } if version == two
+    ));
+    assert!(matches!(
+        state.read("brief", FAR - 1),
+        super::super::cache::Read::Value { .. }
+    ));
+    assert!(!matches!(
+        state.read("brief", FAR),
+        super::super::cache::Read::Value { .. }
+    ));
+    assert_eq!(state.sum("n"), Some(7));
+    assert_eq!(state.answer(7, 4), Some(Answer::Written { version: two }));
+
+    // A snapshot past the base holds entries the re-form drops.
+    let below = LogPoint {
+        term: base.term,
+        index: mid - 1,
+    };
+    let refused = super::super::machine::gap_snapshot_in(
+        &cluster.dir("b", N),
+        &log_config(),
+        ShardKind::Cache,
+        &voters,
+        Some(below),
+        gap_end,
+    )
+    .await;
+    assert!(refused.is_err(), "folded below its snapshot");
+}
+mod watch;
+
+/// A cache group does not share a thread with stream groups: with every
+/// stream group thread held, as hundreds of shards opening at once hold it,
+/// the cache still takes a write, answers a read, and keeps its lease
+/// through heartbeats (#3470, #3545).
+///
+/// The threads stay held for the whole test, so a cache that waited on one
+/// would never answer. The bound only ends such a hung run, and is loose
+/// enough that a loaded CI runner answering slowly does not trip it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_answers_while_the_stream_groups_thread_is_busy() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let threads = RuntimeConfig {
+        group_threads: 1,
+        cache_threads: 1,
+        ..timers()
+    };
+    let lease = threads.lease;
+    let mut cluster = Cluster::with(threads, true);
+    cluster.form(0).await;
+    cluster.form(N).await;
+    let (engine, _) = leading(&cluster).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(runtime.group_thread_loads(), vec![1], "{broker}");
+        assert_eq!(runtime.cache_thread_loads(), vec![1], "{broker}");
+    }
+    let mut held = Vec::new();
+    for broker in BROKERS {
+        let stream = cluster.runtime(broker).group(&shard(0)).expect("group");
+        held.push(hold_group_thread(&stream).await.expect("a group thread"));
+    }
+    let hung = Duration::from_secs(20);
+    let wrote = tokio::time::timeout(
+        hung,
+        engine.cache_write(&shard(N), put("k", b"one", 1), 0, PATIENCE),
+    )
+    .await;
+    assert!(
+        matches!(wrote, Ok(Ok(_))),
+        "the write waited on the stream groups' thread: {wrote:?}"
+    );
+    let read = tokio::time::timeout(hung, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    assert!(
+        matches!(read, Ok(Ok(Some(_)))),
+        "the read waited on the stream groups' thread: {read:?}"
+    );
+    // Past the lease, so the next read needs heartbeats answered while the
+    // stream threads are still held.
+    let beats = cluster.net.empty_appends.load(Relaxed);
+    tokio::time::sleep(lease + Duration::from_millis(500)).await;
+    let read = tokio::time::timeout(hung, engine.cache_read(&shard(N), "k", PATIENCE)).await;
+    assert!(
+        matches!(read, Ok(Ok(Some(_)))),
+        "the lease read waited on the stream groups' thread: {read:?}"
+    );
+    assert!(
+        cluster.net.empty_appends.load(Relaxed) > beats,
+        "no heartbeat went out while the stream threads were held"
+    );
+    drop(held);
+    cluster.stop().await;
+}
+
+/// Cache groups spread over as many threads as stream groups get, so many
+/// tenant caches do not all land on one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_groups_spread_over_their_own_threads() {
+    let threads = RuntimeConfig {
+        group_threads: 2,
+        cache_threads: 2,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(threads, true);
+    cluster.form(N).await;
+    cluster.form(N + 1).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(runtime.cache_thread_loads(), vec![1, 1], "{broker}");
+        assert_eq!(runtime.group_thread_loads(), vec![0, 0], "{broker}");
+    }
+    cluster.stop().await;
+}
+
+/// A broker with too few cores for stream group threads still runs its
+/// cache groups on a thread of their own, the default from four to seven
+/// cores. Without it a lease cache's core shares the broker runtime with
+/// every stream group being opened, and its reads wait seconds (#3577).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn caches_get_their_own_thread_where_stream_groups_get_none() {
+    let small_host = RuntimeConfig {
+        group_threads: runtime::group_threads_for(4),
+        cache_threads: runtime::cache_threads_for(4),
+        ..timers()
+    };
+    let mut cluster = Cluster::with(small_host, true);
+    cluster.form(0).await;
+    cluster.form(N).await;
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        assert_eq!(
+            runtime.group_thread_loads(),
+            Vec::<usize>::new(),
+            "{broker}"
+        );
+        assert_eq!(runtime.cache_thread_loads(), vec![1], "{broker}");
+    }
     cluster.stop().await;
 }

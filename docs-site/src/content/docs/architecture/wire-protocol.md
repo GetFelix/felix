@@ -9,13 +9,13 @@ the reference for implementing a compatible client or server.
 
 ## Design Goals
 
-The wire protocol is designed with the following priorities:
+The protocol aims for five things:
 
-1. **Language neutrality**: No Rust-specific types or semantics
-2. **Forward compatibility**: Negotiated flag and feature bits, with the version fixed at 1
-3. **Debuggability**: Human-readable messages in v1 with binary fast paths
-4. **Explicit framing**: Clear message boundaries over stream transport
-5. **Performance escape hatches**: Binary encodings for high-throughput workloads
+1. No Rust-specific types or semantics, so any language can implement it
+2. Forward compatibility, through negotiated flag and feature bits with the version fixed at 1
+3. Debuggability, with human-readable messages in v1 and binary fast paths
+4. Clear message boundaries over a stream transport
+5. Binary encodings for high-throughput workloads
 
 :::note[Stability Guarantee]
 The wire protocol v1 is considered stable. New capabilities arrive as negotiated flag and feature bits, so older peers keep working.
@@ -24,12 +24,12 @@ The wire protocol v1 is considered stable. New capabilities arrive as negotiated
 
 Felix uses **QUIC over TLS 1.3** (IETF QUIC) as its exclusive transport:
 
-- **Encrypted by default**: TLS 1.3 handshake integrated into connection setup
-- **Multiplexed streams**: Multiple independent streams per connection
-- **Flow control**: Built-in backpressure at connection and stream levels
-- **No head-of-line blocking**: Stream independence prevents HOL blocking
+- Connections are encrypted by default, because the TLS 1.3 handshake is part of connection setup
+- One connection carries many independent streams
+- Flow control (backpressure) applies at both the connection and stream level
+- Streams are independent, so a stall on one does not block the others
 
-The protocol is transport-agnostic in design and could theoretically run over TCP+TLS, but QUIC is the only supported transport in the initial implementation.
+The protocol does not depend on QUIC and could run over TCP+TLS, but QUIC is the only supported transport today.
 
 ## Frame Structure
 
@@ -88,7 +88,7 @@ All multi-byte integers are big-endian (network byte order).
 
 Fixed value: `0x464C5831` (ASCII "FLX1")
 
-Purpose: Protocol identification and frame synchronization. Decoders should reject frames with incorrect magic numbers.
+It identifies the protocol and marks where a frame starts. Decoders should reject frames with the wrong magic number.
 
 **version (u16, big-endian)**
 
@@ -123,9 +123,9 @@ Bit field for optional features:
 | 14  | 0x4000 | Each event in the batch is preceded by its record's append time (modifier on bits 1/2) |
 | 15  | 0x8000 | The payload starts with a `u32` extension word (modifier on bits 0, 1 and 2) |
 
-Receivers must **reject** a frame carrying a flag bit they do not recognise, rather
-than ignoring the bit. These bits select how the payload is parsed, so ignoring an
-unknown one means misparsing the body instead of failing cleanly. Bit 3 is the
+Receivers must reject a frame carrying a flag bit they do not recognise. These
+bits select how the payload is parsed, so ignoring an unknown one would
+misparse the body instead of failing cleanly. Bit 3 is the
 cautionary example: it prefixes the publish-batch body with a `request_id`, so a
 receiver that masked it off would read that prefix as a `tenant_len`.
 
@@ -134,14 +134,15 @@ one more layout. The word's first bit puts a block holding a record's key and
 headers in front of each record of a publish or event batch. It is negotiated
 with `client_flags_ext` on `auth` and `server_flags_ext` on `auth_ok`. A single
 broker serves it, and a cluster does once its fleet finalizes `record_headers`
-(see [Upgrades and compatibility](/deployment/upgrades/#record_headers)). The block layout and the rules are in
-`docs/protocol.md`, under "Extended frames and record headers".
+(see [Upgrades and compatibility](/deployment/upgrades/#record_headers)). The second
+bit lets a publish batch name its shard, and a broker always serves it. The block layout
+and the rules are in `docs/protocol.md`, under "Extended frames and record headers".
 
 **length (u32, big-endian)**
 
 Payload length in bytes: `0` to `2^32 - 1`
 
-This is the byte count of the payload following the header. The maximum practical frame size is typically much smaller (16 MB default limit).
+This is the byte count of the payload that follows the header. In practice frames are much smaller: the default limit is 16 MB.
 
 ### Frame Payload
 
@@ -161,63 +162,24 @@ groups, idempotent producers and shard queries, is in
 
 #### Publish
 
-Single-message publish.
+A publish is not a JSON message. Every publish is a
+[binary batch frame](#binary-publish-batch-encoding), plain, keyed,
+acknowledged or idempotent. A broker answers a JSON `publish` or `publish_batch`
+with `unsupported`, naming the `request_type` and `request_id`, and keeps the
+stream open.
 
-```json
-{
-  "type": "publish",
-  "tenant_id": "string",
-  "namespace": "string",
-  "stream": "string",
-  "payload": "base64",
-  "key": "base64 | absent",
-  "shard": "number | absent",
-  "request_id": "number | absent",
-  "ack": "none | per_message | per_batch | absent"
-}
-```
+An acknowledged publish is answered once for the whole batch, with a binary ack
+that carries its `request_id`. Answers can arrive out of order unless the
+connection negotiated [pipelined publishes](#pipelined-publishes).
 
-**Fields**:
-- `tenant_id`, `namespace`, `stream`: the stream to publish to
-- `payload`: the message bytes
-- `key`: routing key that picks the shard. Absent means shard 0
-- `shard`: the shard to write to, used instead of hashing `key`. Sent only to a
-  broker that advertised `FEATURE_EXPLICIT_SHARD`; one the stream does not have
-  is refused with `invalid_request`. `publish_if`, `commit` and `state_get` take
-  it too. See [Named shards](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#named-shards)
-- `request_id`: u64 correlation id, required whenever `ack` is not `none`
-- `ack`: absent or `none` is fire-and-forget
-
-**Semantics**:
-- An acked publish is answered with `publish_ok` or `publish_error`, both
-  carrying its `request_id`
-- Answers can arrive out of order unless the connection negotiated
-  [pipelined publishes](#pipelined-publishes)
-- Current clients send publishes as [binary frames](#binary-publish-batch-encoding)
-  and use this JSON form only as a fallback, and for a publish that names its
-  shard, which the binary frames have no room for
-
-#### PublishBatch
-
-Batch publish. Same fields as `publish`, with `payloads` in place of `payload`.
-
-```json
-{
-  "type": "publish_batch",
-  "tenant_id": "string",
-  "namespace": "string",
-  "stream": "string",
-  "payloads": ["base64", "base64"],
-  "key": "base64 | absent",
-  "shard": "number | absent",
-  "request_id": "number | absent",
-  "ack": "none | per_message | per_batch | absent"
-}
-```
-
-**Semantics**:
-- The batch is appended in order, and one `publish_ok` or `publish_error`
-  answers it
+A batch goes to the shard its routing key hashes to, or to shard 0 without one.
+To pick the shard directly, the batch sets `EXT_PUBLISH_SHARD` in the
+[extension word](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#naming-a-shard-in-a-binary-batch)
+and carries the shard as a `u32`. A shard the stream does not have is refused
+with `invalid_request`. See
+[Named shards](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#named-shards).
+`publish_idempotent`, `publish_if`, `commit` and `state_get` stay JSON and take a
+`shard` field.
 
 #### Subscribe
 
@@ -394,7 +356,7 @@ Batched event delivery (optimization).
 ```
 
 **Semantics**:
-- Multiple events delivered in single frame
+- Carries several events in one frame
 - `base_offset` is the first event's log offset on a durable stream. Event `i`
   is at `base_offset + i`
 - Reduces framing overhead for high-throughput streams
@@ -412,9 +374,9 @@ First frame on a subscription event stream.
 ```
 
 **Semantics**:
-- Allows client to correlate stream with subscription request
-- Must be first frame on event stream
-- Subsequent frames are events
+- Lets the client match the stream to its subscription request
+- Always the first frame on the event stream
+- Every frame after it is an event
 
 #### CacheValue
 
@@ -511,9 +473,9 @@ queue on the broker dropped records; the broker ends the stream after it.
 ```
 
 **Semantics**:
-- Sent only to a client that offered `FEATURE_SUBSCRIPTION_LAGGED` and
-  negotiated event offsets. Any other client keeps the subscription and sees a
-  drop only as a jump in offsets on a later event
+- Every subscription ends with it at its first dropped batch. The feature and
+  event offsets are in the baseline, so every client reads it. The queue still
+  drops under `DropNew`, but a client cannot keep going past the gap
 - `resume_from` is the first offset the subscriber's queue dropped (or where a
   resumed subscription's catch-up ended, if the drops before it were filled
   from disk). Nothing at or above it was sent. A frame below it can still have
@@ -603,9 +565,9 @@ can then be refused on a `Quorum` shard that is still settling (`not_ready`) or
 refuses reads (`fenced`), both retryable. A `ClusterSubscription` that loses
 its connection resumes an idle plain subscription from that `start_offset`, so
 without a gap, and can fail with a `too_old` cursor if retention passed it in
-the meantime. `publish_ok` answers an acked publish and `cache_ok` a
-cache write that carried a `request_id`. Plain `ok` answers `auth` from a client
-that offered no flags, and a cache write without a `request_id`.
+the meantime. `publish_ok` answers an acked `publish_idempotent` and `cache_ok` a
+cache write that carried a `request_id`. Plain `ok` answers a cache write
+without a `request_id`.
 
 #### Error
 
@@ -621,15 +583,16 @@ A request failed.
 }
 ```
 
-`message` is prose for people. `code`, `retry` and `detail` are sent only to a
-client that offered `FEATURE_ERROR_CODES`, and `detail` may be absent even then.
+`message` is prose for people. `code` and `retry` go to every client, and
+`detail` may be absent.
 `publish_error` carries the same fields next to its `request_id`.
 
 `code` is one of `unauthenticated`, `forbidden`, `not_found`,
 `invalid_request`, `shard_unavailable`, `not_leader`, `quorum_timeout`,
 `leadership_lost`, `unacknowledged`, `overloaded`, `limit_exceeded`,
 `draining`, `internal`, `storage`, `stale_claim`, `revoked`,
-`stale_width`, `feature_not_enabled` or `stream_has_commits`. A client must
+`stale_width`, `feature_not_enabled`, `stream_has_commits` or
+`below_baseline`. A client must
 accept a code it does not know. An `error` can also be the last frame on a
 subscription's or cache watch's event stream, as when the credential it was
 opened with is revoked. `retry` says what the client may do next: send again, wait
@@ -646,19 +609,17 @@ For high-throughput publish workloads, Felix supports binary encodings that redu
 
 ### When to Use Binary Mode
 
-Binary mode is enabled by setting flag bit 0 (`flags | 0x0001`). **All client
-publishes use binary encoding by default**, acknowledged or not. The Rust client's
-`Publisher::publish`/`publish_batch` methods select it automatically. Call
-`publish_json`/`publish_batch_json` explicitly to opt into JSON instead (e.g. for
-debugging or a non-Rust client that hasn't implemented the binary decoder yet).
+You turn on binary mode by setting flag bit 0 (`flags | 0x0001`). Every client
+publish is a binary frame, acknowledged or not. The Rust client's
+`Publisher::publish`/`publish_batch` methods build it.
 
 An acknowledged publish additionally sets bit 3 (`flags | 0x0008`), which prefixes
 the batch with a `request_id` and an ack mode, and the broker replies with a binary
-ack frame (bit 4) instead of a JSON `publish_ok`/`publish_error`.
+ack frame (bit 4).
 
 :::note[Negotiated, not assumed]
 A client uses bits 3 and 4 only once the broker advertises them on the auth
-handshake. Against a broker that does not, it falls back to the JSON encoding. See
+handshake, and every 0.8 broker does. See
 [Capability negotiation](#capability-negotiation).
 :::
 
@@ -751,8 +712,8 @@ above is prefixed with a correlation header:
 </svg>
 
 The prefix comes first so a receiver can read `request_id` without parsing the rest
-of the frame. That is what lets the broker answer a malformed body with an error the
-client can still match to its pending request, instead of leaving it blocked until
+of the frame. So when a body is malformed, the broker can still answer with an error
+the client can match to its pending request, instead of leaving it blocked until
 timeout.
 
 `ack_mode` has no encoding for "none": an unacknowledged publish uses the plain
@@ -801,12 +762,10 @@ A successful ack can carry where the batch landed:
   answers after the write, so an ack sent when the batch was queued, or for a
   stream with no log, has none. A duplicate idempotent batch gets the offset of
   the copy already in the log. A client that offered the bit also gets `offset`
-  on a JSON `publish_ok`; one that did not gets the same frames as before.
+  on the JSON `publish_ok` that answers a `publish_idempotent`.
 
 With both, it carries exactly the information the JSON `publish_ok` /
-`publish_error` messages do. A client that published with the JSON encoding still
-receives those JSON messages instead: the reply always matches the encoding of the
-request.
+`publish_error` messages do, which answer `publish_idempotent`.
 
 ## Capability negotiation
 
@@ -823,23 +782,18 @@ The client offers its set, and the broker answers with its own:
 {"type":"auth_ok","server_flags":25}
 ```
 
-The client must decide encodings from the *advertised* value, never from its own set.
+The client must pick encodings from the value the broker advertised, never from its own set.
 
-Both directions degrade cleanly, because decoders ignore unknown fields:
+Every 0.8 client and broker has to offer the whole baseline: the frame flags and
+features listed in the [specification](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#08-baseline).
+A broker refuses an `auth` that is missing a baseline bit, or carries no
+`client_flags`, with a fatal `below_baseline` error (code 20), before it checks
+the token. A client refuses an `auth_ok` that is short of the broker baseline.
+There is no plain `ok` answer to `auth`, so there is no older behaviour to fall
+back to.
 
-| Client | Broker | Outcome |
-| --- | --- | --- |
-| negotiating | negotiating | `auth_ok`; the client may use any advertised bit |
-| negotiating | legacy | `client_flags` ignored, plain `ok` returned; client assumes `ORIGINAL_V1_FLAGS` and sends acked publishes as JSON |
-| legacy | negotiating | nothing offered, so the broker replies `ok` and never sends a frame the client cannot parse |
-| legacy | legacy | unchanged |
-
-`ORIGINAL_V1_FLAGS` (`0x0001 | 0x0002 | 0x0004`) is what an absent advertisement
-resolves to: the bits that predate negotiation. It is frozen; adding to
-it would make clients assume support that older brokers lack.
-
-The broker sends `auth_ok` only in reply to an `auth` that offered `client_flags`, so
-a client too old to know the variant can never receive it.
+`ORIGINAL_V1_FLAGS` (`0x0001 | 0x0002 | 0x0004`) is frozen and no longer stands
+for anything a peer can send.
 
 ### Feature bits
 
@@ -920,8 +874,8 @@ as `publish_window` in `auth_ok`:
 {"type":"auth_ok","server_flags":2047,"server_features":196132,"publish_window":256}
 ```
 
-The grant covers every acked publish on the connection, JSON or binary,
-including `publish_idempotent`. The broker answers publishes in the order each
+The grant covers every acked publish on the connection, binary batches and
+`publish_idempotent`. The broker answers publishes in the order each
 stream carried them, holding an answer back until everything before it on that
 stream is answered. At most `publish_window` publishes may be unanswered on each
 stream. At that depth the broker stops reading that stream's publishes, so a
@@ -1013,15 +967,15 @@ u8[payload_len] payload
 ...
 ```
 
-**Why no subscription id in the frame**: the subscription is already bound to
-its uni-directional event stream by the `EventStreamHello` frame sent when
-the stream opens (see [EventStreamHello](#eventstreamhello)). Every
-subsequent frame on that stream belongs to that subscription, so repeating
-the id per batch is redundant. This is also what makes the encoding
+The frame has no subscription id because the `EventStreamHello` frame sent when
+the stream opens already binds the subscription to its uni-directional event
+stream (see [EventStreamHello](#eventstreamhello)). Every
+later frame on that stream belongs to that subscription, so repeating
+the id per batch would be redundant. It also makes the encoding
 *shareable*: the broker encodes one `Bytes` buffer per publish batch and
 fans out clones of the same buffer to every subscriber of that stream,
 instead of re-encoding a subscriber-specific frame for each one. Encode cost
-is then O(1) per publish batch regardless of fanout, rather than O(fanout).
+is then O(1) per publish batch regardless of fanout, instead of O(fanout).
 
 The legacy per-subscriber format (`flags & 0x0002`, `subscription_id` +
 `count` + payloads) remains decodable for backward compatibility, but the
@@ -1052,9 +1006,9 @@ sequenceDiagram
     participant S as Server
     
     Note over C: Open bidirectional control stream
-    C->>S: publish_batch (request_id: 1, ack: per_batch)
+    C->>S: binary publish batch (request_id: 1, ack: per_batch)
     Note over S: Validate & enqueue
-    S->>C: publish_ok (request_id: 1)
+    S->>C: binary publish ack (request_id: 1)
 ```
 
 ### Subscribe and Receive Events
@@ -1156,7 +1110,7 @@ is registered and refuses it if either landed in between.
 
 ## Stream Types and Lifecycle
 
-Felix uses different QUIC stream patterns for different workload characteristics:
+Felix uses a different QUIC stream pattern for each kind of work:
 
 ### Control Streams (Bidirectional)
 
@@ -1246,10 +1200,10 @@ Test vectors are located in `crates/protocol/felix-wire/tests/vectors/`. Each
 case is a pair: a `.json` file describing the frame and a `.hex` file with its
 exact bytes.
 
-- JSON control messages: `auth_ok`, `auth_with_capabilities`, `publish`,
+- JSON control messages: `auth_ok`, `auth_with_capabilities`,
   `subscribe`, `event`, `cache_put`, `cache_get`, `cache_value`, `ok`, `error`
 - Binary publish batches: `binary_publish_keyed`, `binary_publish_acked`,
-  `binary_publish_acked_keyed`
+  `binary_publish_acked_keyed`, `binary_publish_headers`, `binary_publish_shard`
 - Binary publish acks: `binary_publish_ack_ok`, `binary_publish_ack_error`
 
 ### Conformance Runner
@@ -1272,20 +1226,20 @@ cargo run -p felix-conformance
 - Round-trip serialization stability
 
 :::caution[Implementation Requirement]
-Any client or server claiming Felix protocol compatibility must pass the full conformance suite. This ensures interoperability and prevents subtle edge case bugs.
+Any client or server claiming Felix protocol compatibility must pass the full conformance suite. It catches interoperability bugs and subtle edge cases.
 :::
 ## Backward Compatibility
 
 ### Capability negotiation, not version negotiation
 
 Felix does not bump a protocol version to add a capability. There is no version
-list and no highest-mutually-supported handshake; a peer says what it can do and
-the other side answers with what it will do. There are two separate mechanisms:
+list and no highest-mutually-supported handshake. A peer says what it can do and
+the other side answers with what it will do. Two separate mechanisms do this:
 
 - **Frame flags** select the *payload layout*. A client offers `client_flags` on
   `auth` and the broker answers `server_flags` on `auth_ok`, as described under
   [Capability negotiation](#capability-negotiation) above. Because a flag decides how the body is
-  parsed, an unknown flag bit is **rejected rather than masked off**, because masking
+  parsed, an unknown flag bit is rejected, not masked off: masking
   one means misparsing the body. `ORIGINAL_V1_FLAGS` is what an absent
   advertisement means, and it is frozen: nothing is ever added to it, because a
   peer that predates negotiation cannot be asked.
@@ -1308,21 +1262,21 @@ request. Anything stronger would need a policy that does not exist today.
 
 ### Performance Optimization Tips
 
-1. **Avoid per-message allocation**: Pre-allocate buffers for frame headers
-2. **Use larger batches**: Improve throughput for larger payloads and fanout
-3. **Pool connections**: Amortize connection setup costs
-4. **Pipeline cache requests**: Don't wait for responses before sending next request
-5. **Batch events**: Reduce framing overhead by batching event deliveries
-6. **Monitor flow control**: Don't send faster than receiver can consume
+1. Pre-allocate buffers for frame headers instead of allocating per message.
+2. Use larger batches. They improve throughput for larger payloads and fanout.
+3. Keep a pool of connections, so you pay the setup cost once.
+4. Pipeline cache requests: send the next one without waiting for the response.
+5. Batch event deliveries to cut framing overhead.
+6. Watch flow control, and don't send faster than the receiver can consume.
 
 ## Future Protocol Extensions
 
 Planned protocol enhancements (not in v1):
 
-- **Compression**: Optional zstd or lz4 compression (negotiated via flags)
-- **Encryption metadata**: End-to-end encryption with key IDs in envelope
-- **Stream filtering**: Server-side filtering to reduce client bandwidth
-- **Quotas**: per-namespace limits
+- Optional zstd or lz4 compression, negotiated via flags
+- End-to-end encryption, with key IDs in the envelope
+- Server-side stream filtering, to reduce client bandwidth
+- Per-namespace quotas
 
 Since delivered, and no longer on this list: consumer acknowledgements for
 at-least-once delivery (consumer groups), historical replay from an offset or
@@ -1331,8 +1285,8 @@ that stops at an end offset (`stream_read`),
 tenant isolation, a per-tenant publish rate limit, and server-side filtering for the cache, which is what a
 keyed watch is (`cache_watch` delivers one key or prefix, filtered at the
 broker's fanout boundary). Stream filtering above refers to streams, where it
-remains future. Sequence numbers for exactly-once are **not** on this list;
-exactly-once is not planned.
+remains future. Sequence numbers for exactly-once are not on this list,
+because exactly-once is not planned.
 
 These extensions will be added the same way every capability has been: an
 additive flag or feature bit negotiated during the handshake, never a version

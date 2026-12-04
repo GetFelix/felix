@@ -83,6 +83,7 @@ before B was invoked" means the same thing to every client.
 | 12-19 | No dependency cycles | Appends and reads form a loop of "must come before" edges, so no single order explains them (see "Cycles") |
 | 20 | Cache keys are linearizable | No order of a key's operations both respects real time and is what a single register would produce (see below) |
 | 21 | One leader per generation | Two brokers opened one shard for writes at the same generation |
+| 22 | No reused offsets | One offset of a list is held as two records by any two observations: the final read, a read from any broker, an event delivered to any subscriber, or the offset a `Quorum` append was acknowledged at |
 
 Rule 8 leans on the order of the three looks. Every commit event the first
 read saw was committed before the state was read, so the state must be at
@@ -90,17 +91,27 @@ least that commit; a commit landing in between can only make the state newer,
 which is allowed. The state's version is an offset, so the read after it must
 hold that commit's event there, whatever landed since.
 
-Rule 21 is `OneLeaderPerGeneration` from the TLA+ shard model
-([`FelixShard.tla`](formal/FelixShard.tla)). No client can see which
+Rule 21 is `OneLeaderPerTerm` from the TLA+ Raft model
+([`FelixRaft.tla`](formal/FelixRaft.tla)). No client can see which
 broker opened a shard, so it is read from the broker logs instead of the
 operations: each broker logs "a majority took the fence; opening the shard
-for writes" with the shard and the generation. That is the lease-free open.
-The lease path logs a different line, which this rule does not read.
+for writes" with the shard and the term when a leader's term opens
+(`crates/server/felix-replication/src/raft/lead.rs`).
 
 The campaign collects those lines only when the brokers elect leaders
 themselves (see "Elections without the control plane"). It reads them after
 every fault, from each broker's current log and from `broker.log.earlier`,
 where the harness appends every earlier run at each restart.
+
+Rule 22 is the offset-reuse check. On a `Quorum` list with a final read,
+rules 1, 3 and 10 already hold every observation against the final log, so
+rule 22 leaves that list to them and judges the rest: every `Leader` list and
+any list whose final read could not be taken. On Raft a `Leader` list's
+readers are served only committed records, so they must agree with each
+other. Its acknowledgements are not observations: a `Leader` write is
+acknowledged by the leader alone, so it may be lost across a change of leader
+and the next record may take its offset. An offset nobody observed, such as a
+term's blank entry, says nothing.
 
 Rule 5 covers cache gets too: a get that returns a value no put to that key
 wrote, or returns it before its put began, is a phantom.
@@ -145,16 +156,20 @@ append whose outcome is unknown never starts an rt edge, because it may land
 late.
 
 The rw edge needs reads that stop at the true end of the log. A live
-subscriber may drop its newest records, so the cluster runs leave
-`History::exact_tails` off and report no rw edges. The simulator's reads do
-not drop their tail and turn it on; with it on, a read that returned nothing
-means the list was empty, so reads start at the list's base.
+subscriber may drop its newest records, so the campaign leaves
+`History::exact_tails` off (`crates/testing/felix-cluster/src/history/campaign.rs`),
+and the simulator records with `History::default()`, where it is off too.
+Nothing in the tree turns it on outside the checker's own tests
+(`crates/testing/felix-cluster/src/history/checker/elle/tests.rs`). So no run
+reports an rw edge, and the forms that need one, `G-single` and `G2`, the
+stale read `G-single-realtime` among them, are checked only by those tests.
+With it on, a read that returned nothing means the list was empty, so reads
+start at the list's base.
 
 A leader that was replaced and has not heard yet still serves reads up to its
 own committed mark, which is short of what its successor acknowledged. So the
 simulator records a read only once the broker confirms it still leads the
-shard at the generation it read at. The confirmation is a round, or the lease
-where the fleet reads by lease.
+shard at the generation it read at.
 
 The loops are
 found with Tarjan's strongly connected components, then one short loop per
@@ -194,7 +209,8 @@ rule 1 cannot be trusted for that list. `malformed-history` means the recorder
 itself is wrong, for example because one value was appended twice.
 
 A read that is *missing* a record in the middle is not a violation. Subscribers
-may drop records by design (`DropNew`), and the offsets show the gap. What a
+may drop records by design (`DropNew`), and the subscription ends at its first drop with
+`subscription_lagged`. What a
 read does hold has to agree with the final log.
 
 For rule 4, A must be acknowledged, because an unknown append can land at any
@@ -253,12 +269,19 @@ violation.
 > case each.
 > `two_brokers_opening_one_generation_is_a_violation` and
 > `one_broker_opening_several_generations_is_not`: rule 21.
+> `two_subscribers_holding_two_values_at_one_offset_is_one_violation`,
+> `an_acknowledged_offset_read_back_as_another_record_is_a_violation`,
+> `a_leader_acknowledgement_lost_to_a_failover_is_not_an_observation`,
+> `one_record_seen_many_times_is_not_a_violation`,
+> `an_offset_nobody_saw_is_not_a_violation`,
+> `a_quorum_list_with_a_final_read_is_left_to_rules_3_and_10` and
+> `each_reused_offset_is_reported_once`: rule 22
+> (`history/checker/offsets/tests.rs`).
 > `an_open_is_read_from_a_coloured_log_line`: the log line is read as the
 > broker writes it, colours and all.
-> `a_candidacy_is_read_from_its_log_line`,
-> `an_open_nobody_stood_for_is_not_an_election` and
-> `every_run_of_a_broker_is_read`: an election counts only an open its broker
-> stood for, and every earlier run's log is read.
+> `a_candidacy_is_read_from_its_log_line` and
+> `every_run_of_a_broker_is_read`: a candidacy is read from its log line, and
+> every earlier run's log is read.
 
 ## The campaign
 
@@ -268,26 +291,9 @@ single-shard `Quorum` cache (`history-cache`), all replicated across all three
 brokers. The control plane's placement loop runs every 500ms so failovers
 happen without anyone stepping them.
 
-### Modes
+### Mode
 
-`FELIX_HISTORY_MODE` picks which replication path the brokers take.
-`Campaign::start` starts the cluster and, in `lease-free` mode, finalizes the
-`generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches`
-fleet features, then waits until every broker reports all four on
-(`felix_broker_fleet_feature_enabled`). A broker that does not turn them on
-fails the run before any fault, so a lease-free run cannot quietly test the
-lease. The features are described in
-[replication design](replication-design.md). Both modes also finalize
-`atomic_commit`, which changes no acknowledgement or read path and only lets
-the clients commit.
-
-| Mode | Stream writes are acknowledged | Cache reads confirm leadership |
-| --- | --- | --- |
-| `lease` | Once the control plane stored a majority report, with the lease re-checked | With the lease |
-| `lease-free` | Once a majority answers at the leader's generation, cache puts too | With a majority round after taking the value |
-
-Unset, the main campaign runs `lease-free` and the every-family campaign runs
-`lease`, so every PR exercises both paths. Set, it applies to both.
+The campaign has one mode: every shard runs on Raft.
 
 The nemesis then loops:
 
@@ -444,7 +450,7 @@ checker run as always. After each fault the harness writes a tenant through
 the degraded group and records it once acknowledged. After the heal it restarts any member that is
 down and waits up to 60s for all three to agree: every acknowledged write
 present on every member, identical tenants, namespaces, streams, caches, shard
-assignments and node specs, and identical state, replica reports included,
+assignments and node specs, and identical state
 wherever two members sit at the same applied index. Members that never agree,
 or lose an acknowledged write, fail the run. A killed member shuts down
 cleanly in this process; a real crash, and two members down at once, are not
@@ -473,13 +479,10 @@ and the first error is reported.
 
 ### Elections without the control plane
 
-With the `replica_election` fleet feature on, a shard's followers elect a new
-leader among themselves when the old one dies, even if the control plane is
-down (see "Electing without the control plane" in
-[replication design](replication-design.md)). The `ElectWithoutControlPlane`
-fault is the history campaign's evidence for that claim. Only
-`RandomNemesis::election()` picks it, and only a campaign with the feature on
-can run it.
+A shard's Raft group elects a new leader among its members when the old one
+dies, even if the control plane is down. The `ElectWithoutControlPlane` fault
+is the history campaign's evidence for that claim. Only
+`RandomNemesis::election()` picks it.
 
 Each fault goes like this, with the clients and subscribers running
 throughout:
@@ -490,10 +493,10 @@ sequenceDiagram
     participant CP as Control plane
     participant L as Leader
     participant F as Followers
-    N->>CP: wait until the leader's shards have a caught-up replica
+    N->>CP: wait until every shard has a leader a majority follows
     N->>CP: crash (state kept)
     N->>L: SIGKILL
-    F->>F: suspect the leader, pre-vote, fence a majority
+    F->>F: election timeout, pre-vote, elect
     N->>F: probe each shard through the broker that opened it
     Note over N,F: the hold, control plane still down
     opt half the time
@@ -505,20 +508,19 @@ sequenceDiagram
 ```
 
 1. With the control plane up, the nemesis waits up to 30s until every shard
-   the chosen leader leads has a replica reported caught up and nothing in
-   flight. A follower only stands on a set its leader kept, so a fault
-   aimed too early would test nothing. If the wait fails, the fault is
+   of the workload has a leader with a majority holding its commit index
+   (`history/liveness.rs`, `ready_to_elect`). If the wait fails, the fault is
    logged as one that could not be injected and the run goes on. The test
    fails only if no fault was healed at all, and prints how many were
    skipped.
 2. It crashes the control plane and kills the leader.
 3. Within 20s (times `FELIX_TEST_TIMEOUT_SCALE`), each of the killed
-   leader's shards must have been opened at a later generation by another
-   broker that stood for election at that generation, as its log says, and
+   leader's shards must have been opened at a later term by another broker,
+   as its log says, and
    that broker must take a probe: an append for a list, a get for the cache. The control plane must still be down.
    If not, the run fails, naming each shard and the last refusal. Each
    shard that passes adds a line to the fault timeline naming the elected
-   broker, its generation, and how long it took.
+   broker, its term, and how long it took.
 4. After the hold, half the time the killed broker is started again before
    the control plane returns and given 3s. A broker started during an outage
    stays out of elections until the control plane answers, so nothing
@@ -528,28 +530,23 @@ sequenceDiagram
    started (or its early start waited on), and the usual liveness check
    runs.
 
-A campaign that runs this fault also finalizes `joint_fence` and
-`replica_election` on top of the lease-free features, and starts brokers with
-`FELIX_INTERNAL_ELECTION=true`, `FELIX_LEADER_SUSPECT_AFTER_MS=1000`,
-`FELIX_PUBLISH_QUORUM_TIMEOUT_MS=2000`, and `FELIX_TEST_FLEET_FEATURES`
-naming the election features. After the features are on, it writes each of
-the workload's assignments again, so each leader fences and keeps its set at
-the new generation. It refuses to run in `lease` mode.
+Every failover on Raft is the group's own election.
 
 ### Liveness
 
 The checker judges safety once the run is over. Liveness is judged during it:
 after every heal, `history/liveness.rs` waits up to 60s (times
-`FELIX_TEST_TIMEOUT_SCALE`) for each of the workload's shards to meet all of
-these:
-
-- its leader is a running broker;
-- no move, cut-over or follower replacement is in flight for it;
-- if it has replicas, its leader has reported one caught up at the current
-  generation, so it could fail over again;
-- no running broker lists one of its replicas in `/replication/halted`, since
-  a halted replica is out of every quorum until it is rebuilt;
-- its leader takes an append (a list) or answers a get (the cache).
+`FELIX_TEST_TIMEOUT_SCALE`) for each of the workload's shards to serve again.
+The check asks each broker's member of the shard (`Cluster::raft_serving`).
+A shard serves when one member leads by its own
+report, a majority of the voting members hold the log through that leader's
+commit index, and the leader takes the probe. The stuck line then names the
+leader's term rather than a generation. The fault views the nemesis picks from
+and the final reads follow the elected leader in the same way, and
+`ElectWithoutControlPlane` waits for a member other than the killed one to
+lead at a later term and to have logged its open. A Raft member logs
+`a majority took the fence; opening the shard for writes` when its term
+opens, with the term as `generation`, which is what rule 21 reads.
 
 The probe append and get are recorded in the history under a client number of
 their own, one past the workload's clients, so the checker holds them to the
@@ -629,33 +626,57 @@ variant, and its arms in `Fault::inject`, `Fault::heal` and `Display`
 needs something of the cluster's configuration, say so through `Nemesis`'s
 `needs_*` methods. To drive a
 campaign with something other than a random schedule, such as a replay of the
-faults a failing run printed, implement `Nemesis`.
+faults a failing run printed, implement `Nemesis`. Its `outcome` hears
+whether each fault was injected and healed, and `satisfied` can keep the
+campaign going past its duration, up to twice it, until the nemesis has
+seen what it needs.
 
-> `a_fault_campaign_keeps_quorum_histories_valid`: a 45-second lease-free
+> `a_fault_campaign_keeps_quorum_histories_valid`: a 45-second
 > campaign of kills, pauses and partitions leaves a valid history, with at
 > least 50 acknowledged appends, 10 acknowledged cache puts, 10 cache gets and
 > at least one fault injected and healed.
 > `every_fault_family_is_injected_and_healed_in_a_campaign`: a 75-second
-> campaign on the lease that goes round every kind in a fixed order leaves a valid history
+> campaign that goes round every kind in a fixed order leaves a valid history
 > and injects and heals at least one fault of each family. The order puts a
-> shard move fourth and a drain sixth, so both run on every PR.
+> shard move fourth and a drain sixth, so both run on every PR. The cluster
+> may refuse a fault for good reason: the operator API answers a move with a
+> 409 while the broker it names has only just restarted. So the nemesis
+> (`EveryFamily`) picks a refused kind again, up to three times, and the
+> campaign runs past 75 seconds, up to 150, until every family has healed. A
+> failure lists the faults that were refused and why.
+> `a_refused_move_is_picked_again_until_its_family_heals`,
+> `a_kind_refused_every_time_is_given_up_after_its_tries` and
+> `an_unsatisfied_nemesis_keeps_the_run_going_up_to_twice_the_duration`: the
+> retry and the overrun, without a cluster.
 > `adversarial_faults_heal_and_every_shard_serves_again`: a 150-second
-> lease-free campaign on four brokers that goes round the compound kinds,
+> campaign on four brokers that goes round the compound kinds,
 > starting with the three it checks for so a slow run is less likely to end
 > before them, leaves a valid history, every shard serves again after each
 > heal, and at least one `Isolate`, one `KillTwo` and one `RestartLoop` are
 > injected and healed. The healed `Isolate` means a partition caused a
 > failover.
 > `a_power_loss_or_a_control_plane_crash_loses_nothing_acknowledged`: a
-> 60-second lease-free campaign that alternates the two leaves a valid
+> 60-second campaign that alternates the two leaves a valid
 > history, and injects and heals at least one `ControlPlaneCrash` and, on
 > Linux, one `PowerLoss`.
 > `quorum_cache_writes_survive_a_promotion_in_a_campaign`: a 60-second
-> lease-free campaign that pauses, kills or partitions whichever broker leads
+> campaign that pauses, kills or partitions whichever broker leads
 > the cache, in turn, leaves a valid history, and the cache changes leader at
-> least once, so its puts are written across a fenced promotion.
+> least once, so its puts are written across an election.
+> `no_offset_is_held_as_two_records_across_leader_faults`: a 120-second
+> campaign on Raft with a `Leader` list beside the three `Quorum` ones, two
+> subscribers per list, and every list read from every broker after each
+> recovery and before the final reads. It faults whichever broker leads the
+> `Leader` list, in turn: `Kill`, `Partition`, `MachineCrash` (killed and
+> started in a new boot, so under the default `periodic` fsync its unsynced
+> tail is not trusted and its copies come back under new ids) and `Wipe`
+> (killed, its storage removed). Healing the last two waits up to 90 s for
+> every copy the broker holds to vote again, so the next fault cannot leave a
+> group with no majority. The history must be valid, rule 22 included, with
+> each kind healed, both `Leader` subscribers delivered at least 20 records
+> and the per-broker reads of the `Leader` list non-empty.
 > `replicas_elect_a_leader_while_the_control_plane_is_down`: a 90-second
-> lease-free campaign of `ElectWithoutControlPlane` faults leaves a valid
+> campaign of `ElectWithoutControlPlane` faults leaves a valid
 > history, rule 21 included, with at least one fault healed, an elected
 > leader serving each killed leader's shards while the control plane was
 > down, and at least one open read from the logs.
@@ -687,11 +708,10 @@ cargo test -p felix-cluster --test history -- --nocapture
 | --- | --- | --- |
 | `FELIX_HISTORY_SEED` | a fixed seed | The schedule's seed: a number, or `random` |
 | `FELIX_HISTORY_DURATION_SECS` | `45` | How long the nemesis runs. When set, the main campaign uses every fault family |
-| `FELIX_HISTORY_MODE` | `lease-free` for the main campaign, `lease` for the every-family one | `lease` or `lease-free`; see "Modes" |
 | `FELIX_HISTORY_NEMESIS` | `all` | Which faults the main campaign injects: `all` for every single kind on three brokers and `adversarial` for the compound kinds on four (both only when `FELIX_HISTORY_DURATION_SECS` is set), or `election` for leader kills with the control plane down |
 
 ```bash
-FELIX_HISTORY_SEED=1234 FELIX_HISTORY_DURATION_SECS=600 FELIX_HISTORY_MODE=lease-free \
+FELIX_HISTORY_SEED=1234 FELIX_HISTORY_DURATION_SECS=600 \
     cargo test -p felix-cluster --test history -- --nocapture
 ```
 
@@ -706,16 +726,15 @@ small disk, set `FELIX_DURABLE_PREALLOCATE=false` to turn that off.
 The per-PR run uses the fixed seed and takes one to three minutes per test,
 cluster start-up included. The nightly workflow (`.github/workflows/history.yml`) runs
 it for 20 minutes as two jobs, one per nemesis (`all` and `adversarial`), each
-with its own random seed, in `lease-free` mode unless a manual run picks
-`lease`. Each prints its seed, mode and nemesis first, and in the job summary,
+with its own random seed, Each prints its seed and nemesis first, and in the job summary,
 so a red night can be replayed. Setting `FELIX_HISTORY_DURATION_SECS` is what
 switches the main campaign off the per-PR schedule, so replay a nightly seed
-with it, the mode and the nemesis set. A manual run takes `nemesis=both`,
+with it and the nemesis set. A manual run takes `nemesis=both`,
 `all`, `adversarial` or `election`:
 
 ```bash
-gh workflow run history.yml -f mode=lease-free -f duration_secs=1200 -f nemesis=adversarial
-gh workflow run history.yml -f mode=lease-free -f duration_secs=600 -f nemesis=election
+gh workflow run history.yml -f duration_secs=1200 -f nemesis=adversarial
+gh workflow run history.yml -f duration_secs=600 -f nemesis=election
 ```
 
 ## Reading a violation
@@ -749,7 +768,6 @@ cluster state:
   broker-0: running, live, lease held 1, heartbeat age s 0.1, watch checkpoint 87, slowest follower lag 0, halted followers 0, quorum marks withheld 2
   ...
   stream history-0/0: leader broker-1, replicas [broker-0, broker-2], generation 9, assigning
-    report at generation 9 (212ms old): leader log end 164, majority at 164; broker-0 at 164 caught up, broker-2 at 161 caught up
   cache history-cache/0: leader broker-2, replicas [broker-0, broker-1], generation 5, assigning
     ...
 ```
@@ -760,13 +778,6 @@ cluster state:
 - **Each of the workload's shards**: the control plane's assignment, with its
   leader, replicas, generation and state, and any move in flight (`moving to`,
   `joining`, and why).
-- **The last replica report** its leader sent: the generation it was sent at,
-  its age, the leader's log end, and each replica's position. "Majority at" is
-  the offset a majority of the copies had reached by that report, which is
-  as far as the leader could have acknowledged. Brokers do not export
-  per-shard positions or quorum marks (their replication metrics are not
-  labelled by shard), so the report is the per-replica view.
-
 The dump is also printed when the campaign cannot finish, for example when a
 heal fails or a list has no complete final read. The error then carries the
 fault timeline too, since the checker never ran. `Campaign::state_dump` takes

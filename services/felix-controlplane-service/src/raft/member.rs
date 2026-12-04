@@ -100,6 +100,15 @@ impl RaftMember {
         http::router(self.clone())
     }
 
+    /// Check that this member can serve its peers: under mTLS its certificate
+    /// must load, name this member, and not be revoked. A member that fails
+    /// this must not start, since every peer would refuse what it sends.
+    pub fn check_peer_security(&self) -> Result<()> {
+        self.security.check_own_identity(self.id)?;
+        self.security.server_tls()?;
+        Ok(())
+    }
+
     /// Serve the peer routes on `listener` until `shutdown` fires, over mTLS
     /// when the peer security says so.
     pub async fn serve_peers(
@@ -107,19 +116,15 @@ impl RaftMember {
         listener: tokio::net::TcpListener,
         shutdown: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
-        let router = self.rpc_router();
-        match self.security.server_tls()? {
-            Some(tls) => {
-                crate::server::tls::serve_tls("raft", listener, router, tls, shutdown).await;
-            }
-            None => {
-                axum::serve(listener, router.into_make_service())
-                    .with_graceful_shutdown(async move { shutdown.cancelled().await })
-                    .await
-                    .context("serve raft peer listener")?;
-            }
+        self.security.check_own_identity(self.id)?;
+        if self.security.tls.is_none() && self.security.token.is_some() {
+            tracing::warn!(
+                "raft peers authenticate with the shared FELIX_RAFT_PEER_TOKEN only: any holder \
+                 can speak as any member. Configure FELIX_RAFT_TLS_* with member certificates"
+            );
         }
-        Ok(())
+        let router = self.rpc_router();
+        self.security.serve(listener, router, shutdown).await
     }
 
     /// What this member reports to one deciding how to enter the group, or
@@ -132,7 +137,7 @@ impl RaftMember {
     pub(super) async fn standing(&self) -> Result<Standing> {
         let formed = self.state.formed().await?;
         let node = self.node();
-        let (last_log_index, term, withheld) = match node {
+        let (last_log_index, term, withheld_term, withheld) = match node {
             // The node's own state, not its metrics: those are empty until
             // the node first publishes them, and a log would be missing
             // from the answer.
@@ -150,7 +155,12 @@ impl RaftMember {
                     })
                     .await
                     .map_err(|err| anyhow::anyhow!("raft node: {err}"))?;
-                (last, holds_promises.then_some(term), !holds_promises)
+                (
+                    last,
+                    holds_promises.then_some(term),
+                    (!holds_promises).then_some(term),
+                    !holds_promises,
+                )
             }
             None => {
                 anyhow::ensure!(
@@ -159,7 +169,7 @@ impl RaftMember {
                 );
                 // Not withheld: the node starts later, and only a running
                 // node can say whether it holds its vote.
-                (None, None, false)
+                (None, None, None, false)
             }
         };
         Ok(Standing {
@@ -171,6 +181,7 @@ impl RaftMember {
             member: Some(self.id),
             term,
             withheld,
+            withheld_term,
         })
     }
 }

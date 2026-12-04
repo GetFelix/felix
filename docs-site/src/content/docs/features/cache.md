@@ -62,7 +62,7 @@ Felix cache is optimized for microsecond-level latency:
 
 Methodology and current figures live in
 [Benchmarks](/features/benchmarks/). Compared to a plain-TCP cache,
-Felix pays some latency for always-on TLS and QUIC framing; what it buys is
+Felix pays some latency for always-on TLS and QUIC framing. In return you get
 multiplexing, per-stream flow control, and one system instead of two.
 
 ### 2. Time-to-Live (TTL)
@@ -147,7 +147,7 @@ Access follows the same scopes. A token can be granted a whole cache
 cache, each credential limited to its own keys. A prefix is a plain string
 prefix, so end it with a separator when ids share leading characters. A
 prefix watch needs a prefix grant covering the whole watched prefix. See
-[Security](/features/security/#rbac-model-casbin).
+[Security](/security/authentication/#rbac-model-casbin).
 
 ### 4. Request Pipelining
 
@@ -191,8 +191,8 @@ Without pooling (single stream):
 - Limited throughput
 
 With pooling, requests spread across streams with independent flow control,
-so concurrency scales until the transport or broker saturates. It is not a fixed
-multiplier. Measure your own workload's shape; the concurrency sweep in
+so concurrency scales until the transport or broker saturates. The gain is not a fixed
+multiplier, so measure your own workload. The concurrency sweep in
 [Benchmarks](/features/benchmarks/) is the reference point.
 
 ### 6. Consistency Levels
@@ -229,20 +229,14 @@ covers puts, deletes and counter adds.
 
 A `Quorum` operation that cannot reach a majority in time fails with
 `quorum_timeout`, and one whose owner loses the shard mid-operation fails with
-`leadership_lost`. Neither means the write failed, only that the broker cannot
+`leadership_lost`. Neither means the write failed. The broker just cannot
 vouch for it, so retry. An owner whose lease has lapsed refuses operations with
 `shard_unavailable`.
 
-By default a `Quorum` read confirms leadership by the owner's lease, which
-trusts the clocks. Once an operator finalizes the `lease_free_reads` fleet
-feature, it confirms with a round of fences answered by a majority instead,
-which makes the read linearizable without clocks. An owner that stands for
-election checks both until it hears of the finalize.
-`FELIX_QUORUM_READS=lease` keeps a broker's reads on the lease. Writes use the
-lease in every mode.
-Watches on a replicated `Quorum` cache stop needing it once `lease_free_reads`
-is finalized: a watch sees only committed changes, and ends when its broker
-learns it was replaced or has heard from no majority for a lease duration. [Upgrades](/deployment/upgrades/) has the finalize runbook, and
+A `Quorum` read on a Raft shard confirms leadership with a read-index round
+answered by a majority, which makes the read linearizable without clocks.
+Writes need the owner's lease in every mode. A watch sees only committed changes, and ends when its broker
+learns it was replaced. [Upgrades](/deployment/upgrades/) has the finalize runbook, and
 [Delivery Semantics](/architecture/semantics/#consistency-model) the full
 contract.
 
@@ -316,8 +310,8 @@ sequenceDiagram
 ```
 
 **Retained delivery.** A watch can start from the current state instead of from
-now. This is MQTT's retained message, and it is what presence and state-sync
-applications are built on. `watch_cache_retained` delivers each
+now. This is MQTT's retained message, and presence and state-sync
+applications build on it. `watch_cache_retained` delivers each
 matching key's current value (at the offset of the write that produced it),
 then live changes; a client joins and immediately holds the roster:
 
@@ -345,7 +339,7 @@ while let Some(item) = watch.recv().await {
 
 Retained and `from_offset` are mutually exclusive, because a resume already
 replays the state a retained start skips to. Retained delivery works with
-everything above: a retained watch that later falls behind still lags loudly, and a key
+everything above. A retained watch that later falls behind still reports the lag, and a key
 whose newest write races past the join arrives as the first live change
 instead of in the state, folding to the same result.
 
@@ -386,7 +380,7 @@ same key-to-shard hash, same owner), but they are stored separately from cache
 values. A counter and a cache value may share a key and are unrelated, and a cache
 watch does not see counter changes.
 
-The sum is durable and replicated: it survives a restart (rebuilt by folding
+The sum is durable and replicated. It survives a restart (rebuilt by folding
 the log), compaction (applied deltas collapse into a checkpoint without the
 sum or the offsets moving), and leader failover (the counter log ships with
 its cache shard, so the promoted replica folds the true sum and keeps
@@ -455,8 +449,8 @@ the key to find out which happened.
 
 ### 10. Choosing a feature
 
-Watches, retained delivery and counters all read the same log, so they can be
-combined. This table maps common applications to the feature that fits:
+Watches, retained delivery and counters all read the same log, so you can
+combine them. Common applications and the feature that fits:
 
 | You are building | Reach for | Why this shape |
 |---|---|---|
@@ -470,7 +464,7 @@ combined. This table maps common applications to the feature that fits:
 ### 11. Eviction (in-memory only: best-effort)
 
 The in-memory backend evicts opportunistically under memory pressure. There is no
-guaranteed LRU or LFU, so don't rely on a specific eviction order. The
+guaranteed LRU or LFU, so don't rely on an eviction order. The
 log-backed cache does not evict at all; it compacts. Configurable eviction
 policies are not implemented.
 
@@ -855,6 +849,5 @@ cache_send_window: 268435456         # send window
 
 For ordinary caching, design the read path to fall back to wherever the data
 really lives. Then a miss, an eviction or a broker restart costs performance
-but not correctness, and that is why the in-memory cache's best-effort nature is acceptable
-at all. For state that lives only in the cache, such as presence, rosters and
+but not correctness, which is what makes the in-memory cache's best-effort behavior acceptable. For state that lives only in the cache, such as presence, rosters and
 counters, use the log-backed cache with watches and counters.

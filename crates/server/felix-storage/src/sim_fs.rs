@@ -102,10 +102,17 @@ pub fn reboot(root: &Path) -> io::Result<bool> {
     Ok(rebooted)
 }
 
+/// The process that had logs open under `root` died, as a kill or a crash
+/// ends one, and with it every lock it held on a log directory there. The
+/// files stay as they are. A handle of the dead process dropped later
+/// leaves a newer lock alone.
+pub fn process_died(root: &Path) {
+    gone(root);
+}
+
 /// The process that had logs open under `root` is gone, and with it their
 /// locks on its directories.
-fn gone(#[cfg_attr(not(feature = "raft"), allow(unused_variables))] root: &Path) {
-    #[cfg(feature = "raft")]
+fn gone(root: &Path) {
     crate::disk_log::dir_lock::release_under(root);
 }
 
@@ -147,12 +154,48 @@ pub fn fail_flush(root: &Path, skip: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Fail one unlink of a log segment under `root` with an I/O error, after
+/// `skip` more have succeeded. The file stays.
+///
+/// # Errors
+/// `NotFound` when `root` was not registered.
+pub fn fail_segment_unlink(root: &Path, skip: u64) -> io::Result<()> {
+    tree(root)?.fail_segment_unlink(skip);
+    Ok(())
+}
+
 /// Disarm [`fail_flush`], and say whether its flush had failed.
 ///
 /// # Errors
 /// `NotFound` when `root` was not registered.
 pub fn flush_failed(root: &Path) -> io::Result<bool> {
     Ok(tree(root)?.flush_failed())
+}
+
+/// Make every later flush of a log segment under `root` succeed without
+/// keeping anything, so a log there acknowledges records a power cut takes.
+/// For checking that a power-loss nemesis catches such a log.
+///
+/// # Errors
+/// `NotFound` when `root` was not registered.
+pub fn ignore_segment_flushes(root: &Path) -> io::Result<()> {
+    tree(root)?.ignore_segment_flushes();
+    Ok(())
+}
+
+/// Make each later flush under `root` slow, as on a slow disk: a file's
+/// takes `files` and a directory's `dirs`, `None` being instant. The thread
+/// that flushes sleeps.
+///
+/// # Errors
+/// `NotFound` when `root` was not registered.
+pub fn slow_flushes(
+    root: &Path,
+    files: Option<std::time::Duration>,
+    dirs: Option<std::time::Duration>,
+) -> io::Result<()> {
+    tree(root)?.slow_flushes(files, dirs);
+    Ok(())
 }
 
 fn tree(root: &Path) -> io::Result<std::sync::Arc<crate::fs::Tree>> {

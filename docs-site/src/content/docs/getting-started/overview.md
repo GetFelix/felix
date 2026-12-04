@@ -46,8 +46,8 @@ so they only need updating in one place.
 
 ## The pieces
 
-These are the main pieces. Everything below the dotted line is transport-independent: the broker core has no idea QUIC
-exists, which is what makes it testable in-process.
+Everything below the dotted line is transport-independent: the broker core has
+no idea QUIC exists, which is what makes it testable in-process.
 
 ```mermaid
 flowchart TB
@@ -101,13 +101,14 @@ flowchart TB
   subscriber registry, fanout, cache index, consumer groups.
 - **`felix-storage`** writes the durable log to disk as append-only segments.
   See [Durable Storage](/architecture/durable-storage/).
-- **`felix-replication`** ships each shard's log from its leader to its
-  followers and counts the majority a `Quorum` write waits for.
+- **`felix-replication`** replicates each shard's log. On `main` a durable
+  shard is one Raft group, whose commit is the majority a `Quorum` write
+  waits for.
 - **`felix-client`** is the Rust SDK: publisher, subscription, and cache APIs
   over pooled connections, with reconnection and redirect-following in the
   cluster client. Python (`crates/sdk/felix-python`) and TypeScript
-  (`crates/sdk/felix-typescript`) ship too, both as bindings over this client
-  rather than reimplementations. A C# SDK (`sdks/dotnet`, `Felix.Client` on NuGet) binds the C ABI over the same client; Go is not started.
+  (`crates/sdk/felix-typescript`) ship too, both as bindings over this client.
+  A C# SDK (`sdks/dotnet`, `Felix.Client` on NuGet) binds the C ABI over the same client; Go is not started.
 - **The control plane** (`services/felix-controlplane-service`) holds metadata (tenants,
   namespaces, streams, caches, nodes) behind a REST API, and assigns every
   shard to a broker. Brokers watch its assignment feed. It is not on the data
@@ -119,8 +120,8 @@ Configured per stream:
 
 - **Ephemeral streams** are at-most-once. The broker acknowledges receipt,
   fans out from memory, and a subscriber that falls behind misses records.
-  This is the low-latency mode, and the right one when stale data is worthless
-  anyway.
+  This is the low-latency mode, and the right one when stale data is
+  worthless anyway.
 - **Durable streams** persist every record and replay from any retained
   offset. By default a publish is acknowledged after the write, under the
   fsync policy. `FELIX_ACK_ON_COMMIT=0` acknowledges when it is queued
@@ -134,8 +135,8 @@ Configured per stream:
   not exactly-once: a consumer can still see a record twice on redelivery, so
   deduplicate there if duplicates matter.
 
-A lost leader is replaced by a replica that provably holds the log. That takes about a
-second on a local three-node cluster. This is tested against process kill,
+A replica that provably holds the log replaces a lost leader. That takes about
+a second on a local three-node cluster. This is tested against process kill,
 graceful stop, a leader frozen past its lease, and a partitioned broker that
 keeps heartbeating.
 
@@ -145,7 +146,7 @@ Today: TLS 1.3 on every connection, OIDC token exchange at the control plane,
 tenant-scoped tokens, RBAC enforced at the broker, and mutually authenticated
 broker-to-broker QUIC once `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA` are set.
 Not yet: end-to-end payload encryption, encryption at rest, audit logging.
-Details in [Security](/features/security/).
+Details in [Security](/security/).
 
 ## Running it
 

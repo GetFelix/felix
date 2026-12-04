@@ -18,20 +18,27 @@ use tempfile::{TempDir, tempdir};
 
 use super::codec::{ShardCodec, StoredMembership};
 use super::network::Request;
+use super::reach::CEILING;
 use super::types::{Command, Membership, ShardTypes};
 use super::*;
 use crate::{ShardKey, ShardKind};
 
+mod apply_read;
+mod base_pull;
+mod beats;
 mod cache;
 mod change;
 mod commit;
+mod core_stall;
 mod deliver;
 mod driver;
+mod future_sizes;
 mod groups;
 mod idempotent;
 mod identity;
 mod lease;
 mod membership;
+mod pipeline;
 mod propose;
 mod purge;
 mod quiet_log;
@@ -48,8 +55,50 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 /// The shipped timers. Shorter ones churn on a loaded machine, where an
 /// fsync can outlast a short election timeout.
+///
+/// Group threads are the shipped count for this machine.
+/// `FELIX_TEST_RAFT_GROUP_THREADS=<n>` sets it, so `0` runs the suite with
+/// the groups on the test's runtime. A test that pauses tokio's clock and
+/// opens groups needs `group_threads: 0`: a group thread keeps real time.
 fn timers() -> RuntimeConfig {
-    RuntimeConfig::default()
+    RuntimeConfig {
+        group_threads: test_group_threads(),
+        cache_threads: set_group_threads().unwrap_or_else(runtime::default_cache_threads),
+        ..RuntimeConfig::default()
+    }
+}
+
+fn test_group_threads() -> usize {
+    set_group_threads().unwrap_or_else(runtime::default_group_threads)
+}
+
+/// `FELIX_TEST_RAFT_GROUP_THREADS`, which sets cache group threads too.
+fn set_group_threads() -> Option<usize> {
+    std::env::var("FELIX_TEST_RAFT_GROUP_THREADS")
+        .ok()
+        .and_then(|threads| threads.parse().ok())
+}
+
+/// Keeps `group`'s thread busy until the returned sender is dropped, so what
+/// the test queues meanwhile is found together. `None` when the group runs
+/// on the test's own runtime, which runs nothing else until the test waits.
+async fn hold_group_thread(group: &group::Group) -> Option<std::sync::mpsc::Sender<()>> {
+    let probe = group.runtime().spawn(async {
+        std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with("felix-raft-group-"))
+    });
+    if !probe.await.expect("probe") {
+        return None;
+    }
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started, holding) = tokio::sync::oneshot::channel();
+    drop(group.runtime().spawn(async move {
+        let _ = started.send(());
+        let _ = held.recv();
+    }));
+    holding.await.expect("held");
+    Some(release)
 }
 
 fn shard(n: u32) -> ShardKey {
@@ -106,8 +155,19 @@ struct Net {
     muted: parking_lot::Mutex<HashSet<String>>,
     /// While set, every append is lost. Votes still go through.
     lose_appends: std::sync::atomic::AtomicBool,
+    /// While set, an append carrying an entry at this index or above is
+    /// lost, so with one entry per append a follower gets a prefix.
+    lose_entries_from: parking_lot::Mutex<Option<u64>>,
     /// While set, every vote request is lost. Pre-votes still go through.
     lose_votes: std::sync::atomic::AtomicBool,
+    /// Brokers whose vote and pre-vote requests are lost, so they cannot
+    /// stand. What else they send goes through.
+    unheard_candidates: parking_lot::Mutex<HashSet<String>>,
+    /// Vote and pre-vote requests handed to the transport, by sender.
+    asks: parking_lot::Mutex<HashMap<String, u32>>,
+    /// While set, a granted pre-vote's answer comes back late, after every
+    /// refusal sent with it.
+    late_pre_vote_grants: std::sync::atomic::AtomicBool,
     /// Cut appends as the peer transport does, and hold each for as long as
     /// its bytes take on a 1 Gbit/s link.
     gigabit: std::sync::atomic::AtomicBool,
@@ -134,18 +194,72 @@ struct Net {
     flaky_calls: std::sync::atomic::AtomicU32,
     flaky_beats: std::sync::atomic::AtomicU32,
     flaky_rest: std::sync::atomic::AtomicU32,
+    /// While set, every call to the flaky broker is answered too late.
+    flaky_all: std::sync::atomic::AtomicBool,
     /// Appends carrying entries that were handed to a broker.
     appends: std::sync::atomic::AtomicU64,
+    /// Appends with no entries that were handed to a broker.
+    empty_appends: std::sync::atomic::AtomicU64,
     /// While set, an append is taken and its answer is lost.
     lose_answers: std::sync::atomic::AtomicBool,
     /// Calls to a cut broker.
     cut_calls: std::sync::atomic::AtomicU64,
     /// Written reports handed to the transport, each with its sender.
     written_reports: parking_lot::Mutex<Vec<String>>,
+    /// Every message handed to the transport.
+    sent: std::sync::atomic::AtomicU64,
+    /// Heartbeats sent on their own because a read waited on them.
+    alone_beats: std::sync::atomic::AtomicU64,
     /// A cut broker that comes back just after the next heartbeat to it is
     /// refused, and when it did.
     heal_after_beat: parking_lot::Mutex<Option<String>>,
     healed_after_beat: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// Heartbeat batches handed to the transport, and the heartbeats in
+    /// them. Each heartbeat in one is also counted in `sent`.
+    beat_batches: std::sync::atomic::AtomicU64,
+    batched_beats: std::sync::atomic::AtomicU64,
+    /// Every vote and pre-vote request that reached the network's far end,
+    /// with how it was answered.
+    votes: parking_lot::Mutex<Vec<VoteSeen>>,
+    /// While set, appends that carry entries take a turn as the listener
+    /// gives them (`peer/order.rs`), in the order they are handed over.
+    in_turn: std::sync::atomic::AtomicBool,
+    order: Arc<crate::peer::Order>,
+    /// While set, every other append that carries entries to a broker is held
+    /// until the one after it has been handled, or 50 ms, so the later one
+    /// gets there first unless it waits for its turn.
+    swap_pairs: std::sync::atomic::AtomicBool,
+    /// Appends that carry entries handed over, by broker, while swapping,
+    /// and what the held one waits on.
+    swapped: parking_lot::Mutex<HashMap<String, (u64, Arc<tokio::sync::Notify>)>>,
+    /// Appends refused for a missing previous entry, while `swap_pairs` is set.
+    refusals: std::sync::atomic::AtomicU64,
+}
+
+/// A vote or pre-vote request and its answer.
+#[derive(Clone, Debug)]
+struct VoteSeen {
+    from: MemberId,
+    to: MemberId,
+    answer: VoteAnswer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoteAnswer {
+    Granted,
+    Denied,
+    /// The broker holds another copy of the group than the one asked.
+    OtherCopy,
+    /// Lost, unreachable, or refused for another reason.
+    Failed,
+}
+
+impl Net {
+    /// Messages that would cross a link: a batch of heartbeats is one.
+    fn messages(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.sent.load(Relaxed) - self.batched_beats.load(Relaxed) + self.beat_batches.load(Relaxed)
+    }
 }
 
 impl Net {
@@ -172,8 +286,10 @@ fn sender(request: &Request) -> Option<&str> {
         Request::Vote(rpc) | Request::PreVote(rpc) => &rpc.vote,
         Request::Snapshot { vote, .. } => vote,
         Request::TransferLeader(_) => return None,
-        Request::Written { from, .. } => return Some(&from.broker),
-        Request::ReadIndex => return None,
+        Request::Written { from, .. } | Request::BasePull { from, .. } => {
+            return Some(&from.broker);
+        }
+        Request::ReadIndex | Request::Watched => return None,
     };
     Some(&vote.leader_id().node_id().broker)
 }
@@ -182,6 +298,31 @@ fn sender(request: &Request) -> Option<&str> {
 impl RaftTransport for Net {
     async fn send(&self, mut request: RaftRequest) -> Result<RaftReply, Refused> {
         use std::sync::atomic::Ordering::Relaxed;
+        // Before anything waits: the order sends start in is the order sent.
+        let entries = matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty());
+        let turn = (entries && self.in_turn.load(Relaxed)).then(|| {
+            use std::hash::{Hash, Hasher};
+            let mut key = std::collections::hash_map::DefaultHasher::new();
+            (&request.group, request.to()).hash(&mut key);
+            self.order.take(key.finish())
+        });
+        let swapping = entries && self.swap_pairs.load(Relaxed);
+        let swap = swapping.then(|| {
+            let mut swapped = self.swapped.lock();
+            let (nth, handled) = swapped.entry(request.to().broker.to_string()).or_default();
+            *nth += 1;
+            (*nth % 2 == 1, Arc::clone(handled))
+        });
+        if let Some((true, handled)) = &swap {
+            let next = handled.notified();
+            tokio::pin!(next);
+            next.as_mut().enable();
+            let _ = tokio::time::timeout(Duration::from_millis(50), next).await;
+        }
+        self.sent.fetch_add(1, Relaxed);
+        if request.beat.alone {
+            self.alone_beats.fetch_add(1, Relaxed);
+        }
         if let Request::Written { from, .. } = &request.body {
             self.written_reports.lock().push(from.broker.to_string());
         }
@@ -191,6 +332,20 @@ impl RaftTransport for Net {
             tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / 125_000_000.0)).await;
         }
         let broker: &str = &request.to().broker;
+        let asker = match &request.body {
+            Request::Vote(rpc) | Request::PreVote(rpc) => Some(rpc.vote.leader_id().node_id()),
+            _ => None,
+        };
+        if let Some(asker) = asker {
+            *self
+                .asks
+                .lock()
+                .entry(asker.broker.to_string())
+                .or_default() += 1;
+            if self.unheard_candidates.lock().contains(&*asker.broker) {
+                return Err(Refused::Unreachable("lost".into()));
+            }
+        }
         let loses = |only: &Option<String>| only.as_deref().is_none_or(|only| only == broker);
         if request.beat.gap > timers().heartbeat.as_millis() as u64
             && loses(&self.lose_idle_to.lock())
@@ -204,6 +359,11 @@ impl RaftTransport for Net {
         }
         if sender(&request.body).is_some_and(|from| self.muted.lock().contains(from))
             || (matches!(request.body, Request::Append(_)) && self.lose_appends.load(Relaxed))
+            || matches!(
+                (&request.body, *self.lose_entries_from.lock()),
+                (Request::Append(rpc), Some(from))
+                    if rpc.entries.iter().any(|entry| entry.log_id.index >= from)
+            )
             || (matches!(request.body, Request::Vote(_)) && self.lose_votes.load(Relaxed))
             || (matches!(request.body, Request::TransferLeader(_))
                 && self.lose_transfers.load(Relaxed))
@@ -220,6 +380,12 @@ impl RaftTransport for Net {
         let cut = self.cut.lock().contains(broker);
         if cut {
             self.cut_calls.fetch_add(1, Relaxed);
+        }
+        // Read again after `cut`: a test mutes a broker before it heals the
+        // others' cut, and a send that passed the first check before the
+        // mute would otherwise get through to a broker the heal just opened.
+        if !cut && sender(&request.body).is_some_and(|from| self.muted.lock().contains(from)) {
+            return Err(Refused::Unreachable("lost".into()));
         }
         if cut && matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty()) {
             self.refused_entries(broker);
@@ -262,7 +428,7 @@ impl RaftTransport for Net {
                 true => &self.flaky_beats,
                 false => &self.flaky_rest,
             };
-            if kind.fetch_add(1, Relaxed) % 2 == 0 {
+            if kind.fetch_add(1, Relaxed) % 2 == 0 || self.flaky_all.load(Relaxed) {
                 tokio::time::sleep(request.deadline + Duration::from_millis(10)).await;
                 return Err(Refused::Unreachable("too late".into()));
             }
@@ -272,26 +438,72 @@ impl RaftTransport for Net {
             false => self.brokers.lock().get(broker).cloned(),
         };
         if runtime.is_some()
-            && matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty())
+            && let Request::Append(rpc) = &request.body
         {
-            self.appends.fetch_add(1, Relaxed);
+            match rpc.entries.is_empty() {
+                false => self.appends.fetch_add(1, Relaxed),
+                true => self.empty_appends.fetch_add(1, Relaxed),
+            };
         }
         let slow = match request.body {
             Request::Append(_) => *self.answer_after.lock(),
             _ => None,
         };
         let unheard = matches!(request.body, Request::Append(_)) && self.lose_answers.load(Relaxed);
+        let late_grant =
+            matches!(request.body, Request::PreVote(_)) && self.late_pre_vote_grants.load(Relaxed);
+        let vote_to = asker.map(|asker| (asker.clone(), request.to().clone()));
         let answer = match runtime {
-            Some(runtime) => runtime.handle(request).await,
+            Some(runtime) => runtime.handle_unchecked_in_turn(request, turn).await,
             None => Err(Refused::Unreachable(format!("{broker} is down"))),
         };
+        if let Some((false, handled)) = &swap {
+            handled.notify_waiters();
+        }
+        if swapping
+            && matches!(
+                &answer,
+                Ok(RaftReply(super::network::Reply::Append(Err(
+                    openraft::raft::AppendError::Conflict { .. }
+                ))))
+            )
+        {
+            self.refusals.fetch_add(1, Relaxed);
+        }
+        if let Some((from, to)) = vote_to {
+            let answer = match &answer {
+                Ok(RaftReply(super::network::Reply::Vote(vote))) if vote.vote_granted => {
+                    VoteAnswer::Granted
+                }
+                Ok(_) => VoteAnswer::Denied,
+                Err(Refused::OtherCopy(..)) => VoteAnswer::OtherCopy,
+                Err(_) => VoteAnswer::Failed,
+            };
+            self.votes.lock().push(VoteSeen { from, to, answer });
+        }
         if unheard {
             return Err(Refused::Unreachable("the answer was lost".into()));
+        }
+        if late_grant
+            && matches!(&answer, Ok(RaftReply(super::network::Reply::Vote(vote))) if vote.vote_granted)
+        {
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         if let Some(slow) = slow {
             tokio::time::sleep(slow).await;
         }
         answer
+    }
+
+    async fn send_beats(
+        &self,
+        beats: Vec<RaftRequest>,
+        _wait: Duration,
+    ) -> Vec<Result<RaftReply, Refused>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.beat_batches.fetch_add(1, Relaxed);
+        self.batched_beats.fetch_add(beats.len() as u64, Relaxed);
+        super::network::send_each(self, beats).await
     }
 }
 
@@ -487,6 +699,7 @@ impl Cluster {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             };
             match member.raft().client_write(command).await {
                 Ok(written) => return written.log_id.index,
@@ -522,6 +735,7 @@ impl Cluster {
                     publisher: None,
                     headers: None,
                     written: None,
+                    cond: None,
                 })
             });
             for written in futures::future::join_all(writes)
@@ -565,6 +779,22 @@ impl Cluster {
         let member = self.runtime(broker).group(&shard(n)).expect("group");
         let purged = member.raft().metrics().borrow_watched().purged;
         purged.map(|purged| purged.index)
+    }
+
+    /// The last entry `broker`'s member of group `n` has applied.
+    fn last_applied(&self, broker: &str, n: u32) -> Option<LogPoint> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let member = self.runtime(broker).group(&shard(n)).expect("group");
+        let applied = member.raft().metrics().borrow_watched().last_applied;
+        applied.map(|id| LogPoint {
+            term: **id.committed_leader_id(),
+            index: id.index,
+        })
+    }
+
+    /// The directory of `broker`'s copy of shard `n`.
+    fn dir(&self, broker: &str, n: u32) -> std::path::PathBuf {
+        self.root.path().join(broker).join(n.to_string())
     }
 
     /// Stop every broker and close every log, as a process exit does.
@@ -804,7 +1034,10 @@ async fn a_target_that_cannot_catch_up_gets_no_transfer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn placement_transfers_are_bounded_per_broker() {
     const GROUPS: u32 = 8;
-    let mut cluster = Cluster::with(quick_placement(), true);
+    const PERMITS: usize = 2;
+    let mut config = quick_placement();
+    config.placement.permits = PERMITS;
+    let mut cluster = Cluster::with(config, true);
     for n in 0..GROUPS {
         cluster.form(n).await;
         prefer_everywhere(&cluster, n, "b");
@@ -823,9 +1056,8 @@ async fn placement_transfers_are_bounded_per_broker() {
     .await;
     down(&cluster, "b", false);
     eventually(|| all_on_b(&cluster).then_some(())).await;
-    let permits = Placement::default().permits;
     for runtime in cluster.runtimes() {
-        assert!(runtime.placed_transfers_peak() <= permits);
+        assert!(runtime.placed_transfers_peak() <= PERMITS);
     }
     assert!(cluster.runtime("a").placed_transfers_peak() > 0);
     cluster.stop().await;
@@ -981,12 +1213,14 @@ fn pace() -> (super::group::Pace, super::group::Timers) {
         started: tokio::time::Instant::now(),
         tick: millis(config.tick),
         heartbeat: millis(config.heartbeat),
+        peer_deadline: config.peer_deadline(),
         idle_heartbeat: millis(config.idle_heartbeat),
         idle_after: millis(config.idle_after),
         election_min: millis(config.election_min),
         election_max: millis(config.election_max),
         lease: millis(config.lease),
         max_elections_at_once: config.max_elections_at_once,
+        commit_hold: config.commit_hold,
     };
     let pace = super::group::Pace::new(timers, &group(0), &MemberId::new("a", 1));
     (pace, timers)
@@ -1232,13 +1466,15 @@ async fn a_dropped_append_does_not_keep_its_leader_fast() {
         Arc::new(Stalls),
         Arc::clone(&pace),
         Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
-        Arc::new(super::written::Reports::new(false)),
+        Arc::new(super::written::Reports::new()),
         Arc::new(super::reach::Reach::new(
             tokio::time::Instant::now(),
             Duration::from_secs(1),
         )),
         Arc::new(super::reach::Refusals::new(group(0))),
+        0,
         Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
     );
     let b = MemberId::new("b", 1);
     pace.answered(&b, &pace.sending(&b, true));
@@ -1268,6 +1504,312 @@ async fn a_dropped_append_does_not_keep_its_leader_fast() {
     assert_eq!(heartbeat.gap, timers.idle_heartbeat);
     pace.answered(&b, &heartbeat);
     assert_eq!(pace.leader_gap(timers.now()), timers.idle_heartbeat);
+}
+
+/// A transport that counts what it is asked to send and answers nothing.
+#[derive(Default)]
+struct Counts(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl RaftTransport for Counts {
+    async fn send(&self, _: RaftRequest) -> Result<RaftReply, Refused> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(Refused::Unreachable("counted".into()))
+    }
+}
+
+/// A log line's bytes, for a test to read back.
+#[derive(Clone, Default)]
+struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// A snapshot over the cap a member takes is not sent: the member would
+/// refuse its first piece on every retry. The leader counts it and logs
+/// the group and member once a minute, not on every retry.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_over_the_cap_is_not_sent_and_is_surfaced() {
+    use openraft::errors::StreamingError;
+    use openraft::network::RPCOption;
+    use openraft::storage::Snapshot;
+    use openraft_multi::GroupRouter;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _local = ::metrics::set_default_local_recorder(&recorder);
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    let (pace, _) = pace();
+    let sent = Arc::new(Counts::default());
+    let router = super::network::Router::new(
+        Arc::clone(&sent) as Arc<dyn RaftTransport>,
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::new(super::reach::Reach::new(
+            tokio::time::Instant::now(),
+            Duration::from_secs(1),
+        )),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Cache).expect("timers")),
+        Arc::new(super::install::Unsendable::capped(16)),
+    );
+    let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+        LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+        true,
+    );
+    let send = |len: usize| {
+        let snapshot = Snapshot {
+            meta: Default::default(),
+            snapshot: super::machine::SnapshotData {
+                bytes: Bytes::from(vec![0; len]),
+                restored: None,
+            },
+        };
+        router.full_snapshot(
+            MemberId::new("b", 1),
+            group(0),
+            vote.clone(),
+            snapshot,
+            std::future::pending(),
+            RPCOption::new(Duration::from_secs(1)),
+        )
+    };
+    for _ in 0..2 {
+        let refused = send(17).await.expect_err("over the cap");
+        assert!(
+            matches!(refused, StreamingError::Unreachable(_)),
+            "{refused}"
+        );
+    }
+    assert_eq!(sent.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let rendered = metrics.render();
+    assert!(
+        rendered.contains(&format!("{} 2", super::install::UNSENDABLE_TOTAL)),
+        "{rendered}"
+    );
+    let logged = String::from_utf8(logs.0.lock().clone()).expect("utf-8");
+    assert_eq!(logged.matches("over the cap").count(), 1, "{logged}");
+    assert!(logged.contains(&group(0).to_string()), "{logged}");
+    assert!(logged.contains("member=b#1"), "{logged}");
+
+    // One that fits is sent.
+    send(16).await.expect_err("the transport answers nothing");
+    assert_eq!(sent.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+/// A transport whose answer to this group is always `Slow`.
+struct AlwaysSlow;
+
+#[async_trait]
+impl RaftTransport for AlwaysSlow {
+    async fn send(&self, _: RaftRequest) -> Result<RaftReply, Refused> {
+        Err(Refused::Slow(Box::new(super::network::Addressee {
+            group: group(0),
+            to: MemberId::new("b", 1),
+        })))
+    }
+}
+
+/// A group cut as `Slow` is late, not unreachable. An `Unreachable` error
+/// ranks past openraft's backoff threshold and would stall the group's
+/// replication to a broker that is up.
+#[tokio::test(start_paused = true)]
+async fn a_slow_answer_does_not_make_openraft_back_off() {
+    use openraft::errors::RPCError;
+    use openraft::network::RPCOption;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft_multi::GroupRouter;
+    let (pace, _) = pace();
+    let router = super::network::Router::new(
+        Arc::new(AlwaysSlow),
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::new(super::reach::Reach::new(
+            tokio::time::Instant::now(),
+            Duration::from_secs(1),
+        )),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
+    );
+    let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+        LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+        true,
+    );
+    let append = AppendEntriesRequest {
+        vote,
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    let error = router
+        .append_entries(
+            MemberId::new("b", 1),
+            group(0),
+            append,
+            RPCOption::new(Duration::from_secs(1)),
+        )
+        .await
+        .expect_err("slow is an error");
+    assert!(
+        matches!(error, RPCError::Network(_)),
+        "a slow answer must rank low, got {error:?}"
+    );
+}
+
+/// A requester to a broker that answers nothing: a call sent while `hang` is
+/// set never returns, and every other call finds this broker's in-flight
+/// budget full.
+struct HungThenBusy(Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::peer::PeerRequester for HungThenBusy {
+    async fn request(
+        &self,
+        node_id: &str,
+        _addr: std::net::SocketAddr,
+        _message: felix_wire::internal::InternalMessage,
+    ) -> Result<felix_wire::internal::InternalMessage, crate::peer::PeerError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Err(crate::peer::PeerError::Busy {
+            node_id: node_id.into(),
+            detail: "full".into(),
+        })
+    }
+
+    async fn capabilities(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<felix_wire::internal::PeerCapabilities, crate::peer::PeerError> {
+        Ok(felix_wire::internal::PeerCapabilities::RAFT)
+    }
+
+    async fn raft_offer(
+        &self,
+        _node_id: &str,
+        _addr: std::net::SocketAddr,
+    ) -> Result<crate::peer::RaftOffer, crate::peer::PeerError> {
+        Ok(crate::peer::RaftOffer {
+            capabilities: felix_wire::internal::PeerCapabilities::RAFT,
+            layouts: Some(super::wire::LAYOUTS),
+        })
+    }
+}
+
+/// A black-holed broker fills this broker's budget, so later appends are
+/// never sent. Those must not count as answers, or the timeouts of the
+/// appends stuck in flight never add up to the broker being down.
+#[tokio::test(start_paused = true)]
+async fn a_full_local_budget_does_not_hide_a_hung_peer_from_the_down_count() {
+    use openraft::errors::RPCError;
+    use openraft::network::RPCOption;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft_multi::GroupRouter;
+    let (pace, _) = pace();
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reach = Arc::new(super::reach::Reach::new(
+        tokio::time::Instant::now(),
+        Duration::from_secs(1),
+    ));
+    let addresses: Arc<dyn super::peer::PeerAddresses> =
+        Arc::new(|_: &str| Some("127.0.0.1:1".parse().expect("addr")));
+    let router = Arc::new(super::network::Router::new(
+        Arc::new(super::peer::PeerTransport::new(
+            HungThenBusy(Arc::clone(&hang)),
+            addresses,
+        )),
+        Arc::new(pace),
+        Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
+        Arc::new(super::written::Reports::new()),
+        Arc::clone(&reach),
+        Arc::new(super::reach::Refusals::new(group(0))),
+        0,
+        Arc::new(self::timers().raft(ShardKind::Stream).expect("timers")),
+        Arc::default(),
+    ));
+    let append = |router: Arc<super::network::Router>| {
+        tokio::spawn(async move {
+            let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(
+                LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1)),
+                true,
+            );
+            let append = AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            router
+                .append_entries(
+                    MemberId::new("b", 1),
+                    group(0),
+                    append,
+                    RPCOption::new(Duration::from_secs(1)),
+                )
+                .await
+        })
+    };
+    // One append in flight at the start and one sent later, each hanging
+    // until its deadline, with unsent appends between them every 100 ms.
+    let first = append(Arc::clone(&router));
+    tokio::task::yield_now().await;
+    hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut later = None;
+    for tick in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tick == 11 {
+            hang.store(true, std::sync::atomic::Ordering::SeqCst);
+            later = Some(append(Arc::clone(&router)));
+            tokio::task::yield_now().await;
+            hang.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let error = append(Arc::clone(&router))
+                .await
+                .expect("join")
+                .expect_err("not sent");
+            assert!(
+                matches!(error, RPCError::Network(_)),
+                "an unsent append must not back openraft off, got {error:?}"
+            );
+        }
+    }
+    first.await.expect("join").expect_err("timed out");
+    later
+        .expect("sent")
+        .await
+        .expect("join")
+        .expect_err("timed out");
+    assert!(
+        reach.down("b"),
+        "unsent appends kept resetting the failures of a peer that answers nothing"
+    );
 }
 
 /// Sending an entry again, to a member that did not take it or one catching
@@ -1625,6 +2167,64 @@ async fn a_write_is_reported_written_and_flushed() {
     cluster.stop().await;
 }
 
+/// The threads `follow_commits` passes have run on, in any test.
+static FOLLOWED_ON: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+pub(super) fn followed_on(thread: Option<&str>) {
+    FOLLOWED_ON
+        .lock()
+        .push(thread.unwrap_or("unnamed").to_owned());
+}
+
+/// With group threads, each group's openraft core and the tasks it spawns
+/// run on the group's thread, and a write still commits everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_groups_core_runs_on_its_group_thread() {
+    let threads = RuntimeConfig {
+        group_threads: 2,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(threads, true);
+    for n in 0..3 {
+        cluster.form(n).await;
+    }
+    let leader = cluster.elected(0).await;
+    let runtime = cluster.runtime(&leader.broker);
+    assert_eq!(runtime.group_thread_loads(), vec![2, 1]);
+    let group = runtime.group(&shard(0)).expect("group");
+    let core = group
+        .raft()
+        .with_raft_state(|_| std::thread::current().name().map(str::to_owned))
+        .await
+        .expect("core");
+    let task = group
+        .runtime()
+        .spawn(async { std::thread::current().name().map(str::to_owned) })
+        .await
+        .expect("task");
+    for on in [core, task] {
+        assert!(
+            on.as_deref()
+                .is_some_and(|name| name.starts_with("felix-raft-group-")),
+            "ran on {on:?}"
+        );
+    }
+    let thread = group.runtime().clone();
+    drop(group);
+    let index = cluster.write(0, b"record").await;
+    cluster.committed_everywhere(0, index).await;
+    cluster.stop().await;
+    assert_eq!(runtime.group_thread_loads(), vec![0, 0]);
+    // Shutdown stops the threads, though `runtime` is still held.
+    eventually(|| {
+        let spawned = thread.spawn(async {});
+        futures::FutureExt::now_or_never(spawned)
+            .is_some_and(|ran| ran.is_err())
+            .then_some(())
+    })
+    .await;
+}
+
 /// A proposer's token comes back from the leader's own append with the
 /// record's index and term, while the record cannot commit: both followers
 /// are cut off, so `client_write` has nothing to answer with.
@@ -1652,6 +2252,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
         payload: Bytes::from_static(b"proposed"),
         producer: None,
         written: Some(token),
+        cond: None,
         headers: None,
         publisher: None,
     };
@@ -1702,6 +2303,7 @@ fn a_commands_token_is_not_serialized() {
         payload: Bytes::from_static(b"p"),
         producer: None,
         written: Some(token),
+        cond: None,
         headers: None,
         publisher: None,
     };
@@ -1727,9 +2329,21 @@ fn a_commands_token_is_not_serialized() {
 
 /// A group whose queue is full takes no timer check. Its checks are dropped
 /// and counted, and the other groups on the broker still get theirs.
+///
+/// The core is parked by blocking its thread, which with group threads
+/// would also stop the groups placed beside it. With at least as many
+/// threads as groups, the stuck one has its thread to itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stuck_group_does_not_hold_up_the_rest() {
-    let mut cluster = Cluster::new(false);
+    let threads = match test_group_threads() {
+        0 => 0,
+        _ => 4,
+    };
+    let config = RuntimeConfig {
+        group_threads: threads,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, false);
     cluster.open(0).await;
     let stuck = cluster.runtime("a").group(&shard(0)).expect("group");
 
@@ -1848,6 +2462,47 @@ async fn closing_one_group_leaves_the_others() {
     cluster.stop().await;
 }
 
+/// `holds`, `hears_leader` and `leader_hint` answer as the status would, for a member that
+/// is missing, running, stopped in place, or closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holds_and_hears_leader_agree_with_status() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(0).await;
+    cluster.form(1).await;
+    let leader = cluster.elected(0).await;
+    let runtime = cluster.runtime(&leader.broker);
+    let agrees = |n| {
+        let status = runtime.status(&shard(n));
+        runtime.holds(&shard(n)) == status.is_some()
+            && runtime.hears_leader(&shard(n))
+                == status.as_ref().map(|status| status.leader.is_some())
+            && runtime.leader_hint(&shard(n))
+                == status.map(|status| (status.leader_hint, status.term))
+    };
+
+    assert!(!runtime.holds(&shard(7)));
+    assert_eq!(runtime.hears_leader(&shard(7)), None);
+    assert!(runtime.holds(&shard(0)));
+    eventually(|| (runtime.hears_leader(&shard(0)) == Some(true)).then_some(())).await;
+    assert!(agrees(0));
+
+    // Stopped under the registry: still held, as the status still says.
+    let stopped = runtime.group(&shard(1)).expect("group");
+    stopped.raft().shutdown().await.expect("shutdown");
+    eventually(|| (stopped.status().role == Role::Stopped).then_some(())).await;
+    assert!(runtime.holds(&shard(1)));
+    // Whether it still hears a leader is time-based, so only its presence is checked.
+    assert!(runtime.status(&shard(1)).is_some());
+    assert!(runtime.hears_leader(&shard(1)).is_some());
+
+    assert!(runtime.close(&shard(0)).await);
+    assert!(!runtime.holds(&shard(0)));
+    assert_eq!(runtime.hears_leader(&shard(0)), None);
+    assert!(agrees(0));
+    drop(stopped);
+    cluster.stop().await;
+}
+
 /// A close holds the shard until its member has stopped. An open that
 /// races it is refused, so two members never run on one log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1875,6 +2530,7 @@ async fn an_open_that_races_a_close_is_refused_until_the_member_stops() {
         async move { runtime.close(&shard(0)).await }
     });
     eventually(|| runtime.status(&shard(0)).is_none().then_some(())).await;
+    assert!(!runtime.holds(&shard(0)), "a closing member is not held");
 
     let log = cluster.logs[&("a".to_string(), 0)].clone();
     for _ in 0..20 {
@@ -1985,6 +2641,78 @@ async fn restarted_brokers_resume_from_their_logs() {
     cluster.stop().await;
 }
 
+/// **A member whose broker has not registered votes but does not lead.** A
+/// broker started from its control-plane view serves no client until it
+/// registers, so a group it led would serve nobody. All three restart, and
+/// the old leader and one follower are unregistered: the old leader does not
+/// take its leadership back, the one registered member is elected, which
+/// needs a vote from an unregistered one, and once they register they stand
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_of_an_unregistered_broker_votes_but_does_not_lead() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(0).await;
+    let last = cluster.write(0, b"before").await;
+    cluster.committed_everywhere(0, last).await;
+    let old = cluster.elected(0).await;
+    let registered_one = *BROKERS
+        .iter()
+        .rfind(|broker| **broker != &*old.broker)
+        .expect("a follower");
+
+    cluster.stop().await;
+    cluster.start(true);
+    let registered = tokio_util::sync::CancellationToken::new();
+    for broker in BROKERS {
+        if broker != registered_one {
+            cluster.runtime(broker).stand_after(registered.clone());
+        }
+    }
+    cluster.open(0).await;
+    let leader = cluster.elected(0).await;
+    assert_eq!(
+        &*leader.broker, registered_one,
+        "an unregistered broker's member led"
+    );
+    let next = cluster.write(0, b"after").await;
+    assert!(next > last);
+
+    registered.cancel();
+    down(&cluster, registered_one, true);
+    eventually(|| {
+        cluster
+            .leader(0)
+            .filter(|leader| &*leader.broker != registered_one)
+    })
+    .await;
+    cluster.stop().await;
+}
+
+/// **An unregistered broker forms no group.** Forming one elects the member
+/// that forms it, so it waits until the broker has registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_of_an_unregistered_broker_forms_no_group() {
+    let mut cluster = Cluster::new(true);
+    let registered = tokio_util::sync::CancellationToken::new();
+    cluster.runtime("a").stand_after(registered.clone());
+    cluster.open(0).await;
+    let formed = cluster.runtime("a").initialize(&shard(0), members()).await;
+    assert!(
+        matches!(formed, Err(InitializeError::Raft(_))),
+        "an unregistered broker formed a group: {formed:?}"
+    );
+    assert!(cluster.statuses(0).iter().all(|status| status.term == 0));
+
+    registered.cancel();
+    cluster
+        .runtime("a")
+        .initialize(&shard(0), members())
+        .await
+        .expect("initialize");
+    cluster.elected(0).await;
+    cluster.stop().await;
+}
+
 /// **A restarted member's log still holds each record's publisher and
 /// headers.** They live in the entry itself, so a member that reopens its log
 /// serves them to a history read as it did before the restart.
@@ -2012,6 +2740,7 @@ async fn a_restarted_member_reads_back_publisher_and_headers() {
         publisher: Some(publisher.clone()),
         headers: Some(Box::new(headers.clone())),
         written: None,
+        cond: None,
     };
     let at = member
         .raft()
@@ -2111,6 +2840,7 @@ async fn a_member_behind_keeps_its_log_and_is_sent_every_record() {
     let leads = LeaderIdOf::<ShardTypes>::new(term, leader.clone());
     let request = RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: MemberId::new(behind, 1),
         beat: super::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -2123,7 +2853,7 @@ async fn a_member_behind_keeps_its_log_and_is_sent_every_record() {
             data: Bytes::new(),
         },
     };
-    let answer = cluster.runtime(behind).handle(request).await;
+    let answer = cluster.runtime(behind).handle_unchecked(request).await;
     assert!(matches!(answer, Err(Refused::NoSnapshots(_))));
     let tail = log.tail_offset().await.expect("tail");
     assert_eq!((log.base_offset(), tail), (0, held));
@@ -2176,6 +2906,7 @@ async fn a_follower_far_behind_catches_up_over_a_gigabit_link() {
             publisher: None,
             headers: None,
             written: None,
+            cond: None,
         };
         last = member
             .raft()
@@ -2286,6 +3017,7 @@ async fn a_message_for_another_member_is_refused() {
     };
     let request = |group: GroupId, to: MemberId| RaftRequest {
         group,
+        reform_epoch: 0,
         to,
         beat: super::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -2298,20 +3030,23 @@ async fn a_message_for_another_member_is_refused() {
     let unopened = request(group(3), MemberId::new("a", 1));
     // Another copy of the group is refused with the copy that is here.
     assert!(matches!(
-        runtime.handle(wiped).await,
+        runtime.handle_unchecked(wiped).await,
         Err(Refused::OtherCopy(_, 1))
     ));
     for other in [reformed, unopened] {
         let what = format!("{other:?}");
         assert!(
-            matches!(runtime.handle(other).await, Err(Refused::NoSuchMember(_))),
+            matches!(
+                runtime.handle_unchecked(other).await,
+                Err(Refused::NoSuchMember(_))
+            ),
             "{what}"
         );
     }
     assert_eq!(runtime.status(&shard(0)).expect("status").term, 0);
 
     runtime
-        .handle(request(group(0), MemberId::new("a", 1)))
+        .handle_unchecked(request(group(0), MemberId::new("a", 1)))
         .await
         .expect("handled");
     eventually(|| (runtime.status(&shard(0))?.term == 5).then_some(())).await;
@@ -2341,13 +3076,15 @@ async fn a_vote_answered_past_the_deadline_still_restarts_the_timer() {
     let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(candidate, false);
     let request = RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: MemberId::new("a", 1),
         beat: super::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
         deadline: Duration::from_millis(50),
         body: Request::Vote(VoteRequest::new(vote, None)),
     };
-    let answered = tokio::time::timeout(Duration::from_millis(50), runtime.handle(request)).await;
+    let answered =
+        tokio::time::timeout(Duration::from_millis(50), runtime.handle_unchecked(request)).await;
     assert!(answered.is_err(), "the parked member answered");
 
     release.send(()).expect("release");
@@ -2395,6 +3132,7 @@ async fn a_healed_cut_commits_within_about_a_heartbeat() {
             publisher: None,
             headers: None,
             written: None,
+            cond: None,
         })
         .await
     });
@@ -2438,10 +3176,12 @@ async fn a_failed_vote_does_not_replace_the_scout() {
             Arc::new(Net::default()),
             Arc::new(pace),
             Arc::new(super::lease::Lease::new(Duration::from_secs(1))),
-            Arc::new(super::written::Reports::new(false)),
+            Arc::new(super::written::Reports::new()),
             Arc::clone(&reach),
             Arc::new(super::reach::Refusals::new(id)),
+            0,
             Arc::clone(&config),
+            Arc::default(),
         )
     };
     let option = || RPCOption::new(Duration::from_secs(1));
@@ -2605,6 +3345,84 @@ async fn a_leader_no_majority_answers_names_no_leader() {
     cluster.stop().await;
 }
 
+/// A leader whose appends are all lost still answers pre-votes, and refuses
+/// them for its longer log. Its refusal names its vote committed, while the
+/// followers hold that vote uncommitted, never having heard an append. Read
+/// as openraft compares it, that refusal ended a follower's round whenever
+/// it came before the other follower's grant, on every retry (#2889). Here
+/// every grant comes after the refusals, and a later term still elects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_loses_its_appends_does_not_stall_the_next_election() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // a stands first, so b and c both vote for it and never commit that
+    // vote. One that stood itself would hold its own vote, which the
+    // leader's refusal does not match.
+    let slower = RuntimeConfig {
+        election_min: Duration::from_secs(3),
+        election_max: Duration::from_secs(4),
+        ..timers()
+    };
+    let own = HashMap::from([("b", slower.clone()), ("c", slower)]);
+    let mut cluster = Cluster::with_own(timers(), own, true);
+    cluster.open(0).await;
+    cluster.net.lose_appends.store(true, Relaxed);
+    cluster.net.late_pre_vote_grants.store(true, Relaxed);
+    // All three at once, a first. Forming a group elects the member that
+    // forms it, and `initialize` returns only once the membership is
+    // flushed, so one at a time lets a's vote reach b or c before its own
+    // initialize. That member refuses it, and with every append lost it
+    // never learns the membership and never stands.
+    let (runtimes, key) = (cluster.runtimes(), shard(0));
+    let init = |n: usize| runtimes[n].initialize(&key, members());
+    let (a, b, c) = tokio::join!(init(0), init(1), init(2));
+    for result in [a, b, c] {
+        result.expect("initialize");
+    }
+    let leads = |cluster: &Cluster, above: u64| {
+        let statuses = cluster.statuses(0).into_iter();
+        let mut leaders = statuses.filter(|status| status.role == Role::Leader);
+        leaders.find(|status| status.term > above)
+    };
+    let elected = eventually(|| leads(&cluster, 0)).await;
+    assert_eq!(&*elected.member.broker, "a", "{elected:?}");
+    // b and c stand within about 6 s of their last message, so a later
+    // term well inside this is the stall gone. With it every round failed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let later = loop {
+        if let Some(later) = leads(&cluster, elected.term) {
+            break later;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no leader above term {} in 60 s: {:?}",
+            elected.term,
+            cluster.statuses(0)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(later.term > elected.term);
+    cluster.stop().await;
+}
+
+/// The candidate reads a refusal's vote uncommitted, and nothing else in
+/// the answer changes.
+#[test]
+fn a_pre_vote_refusal_names_its_vote_uncommitted() {
+    use openraft::raft::VoteResponse;
+    let leader = LeaderIdOf::<ShardTypes>::new(2, MemberId::new("a", 1));
+    let vote =
+        |committed| <VoteOf<ShardTypes> as RaftVote>::from_leader_id(leader.clone(), committed);
+    let answer = |committed, granted| VoteResponse::new(vote(committed), None, granted);
+    let read = super::network::pre_vote_answer(answer(true, false));
+    assert_eq!(read.vote, vote(false));
+    assert!(!read.vote_granted);
+    for (committed, granted) in [(true, true), (false, false), (false, true)] {
+        let read = super::network::pre_vote_answer(answer(committed, granted));
+        assert_eq!(read.vote, vote(committed), "{committed} {granted}");
+        assert_eq!(read.vote_granted, granted);
+    }
+}
+
 /// openraft refuses a pre-vote only inside its 2 s lease, which ends just
 /// before each idle heartbeat. A follower that heard its leader within its
 /// own wait, and a leader a majority answered within its followers' wait,
@@ -2660,6 +3478,7 @@ async fn an_idle_group_refuses_a_pre_vote_past_the_openraft_lease() {
     let stands = LeaderIdOf::<ShardTypes>::new(status.term + 1, MemberId::new(candidate, 1));
     let pre_vote = |to: &str| RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: MemberId::new(to, 1),
         beat: super::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -2678,7 +3497,10 @@ async fn an_idle_group_refuses_a_pre_vote_past_the_openraft_lease() {
     };
     // Each refusal must hold while the age read after the answer is still
     // inside the wait, about 3 s after the checks start.
-    let answer = cluster.runtime(follower).handle(pre_vote(follower)).await;
+    let answer = cluster
+        .runtime(follower)
+        .handle_unchecked(pre_vote(follower))
+        .await;
     let (age, wait) = following.led_age();
     assert!(
         age < wait,
@@ -2690,7 +3512,7 @@ async fn an_idle_group_refuses_a_pre_vote_past_the_openraft_lease() {
     );
     let answer = cluster
         .runtime(&leader.broker)
-        .handle(pre_vote(&leader.broker))
+        .handle_unchecked(pre_vote(&leader.broker))
         .await;
     let age = acked();
     assert!(
@@ -2706,7 +3528,10 @@ async fn an_idle_group_refuses_a_pre_vote_past_the_openraft_lease() {
     // own election timer runs on.
     let heard = following.heard();
     loop {
-        let answer = cluster.runtime(follower).handle(pre_vote(follower)).await;
+        let answer = cluster
+            .runtime(follower)
+            .handle_unchecked(pre_vote(follower))
+            .await;
         if matches!(
             answer,
             Ok(RaftReply(super::network::Reply::Vote(ref vote))) if vote.vote_granted
@@ -2761,6 +3586,7 @@ async fn an_idle_group_elects_soon_after_a_transfer_to_a_dead_target() {
     let stands = LeaderIdOf::<ShardTypes>::new(term + 1, leader.clone());
     let pre_vote = || RaftRequest {
         group: group(0),
+        reform_epoch: 0,
         to: MemberId::new(other, 1),
         beat: super::network::Beat::default(),
         report: crate::raft::network::Ask::Nothing,
@@ -2772,7 +3598,7 @@ async fn an_idle_group_elects_soon_after_a_transfer_to_a_dead_target() {
     };
     let asked = tokio::time::Instant::now();
     loop {
-        let answer = cluster.runtime(other).handle(pre_vote()).await;
+        let answer = cluster.runtime(other).handle_unchecked(pre_vote()).await;
         if matches!(
             answer,
             Ok(RaftReply(super::network::Reply::Vote(ref vote))) if vote.vote_granted
@@ -2826,6 +3652,7 @@ async fn an_entry_waiting_on_dead_brokers_commits_within_about_a_heartbeat_of_on
             publisher: None,
             headers: None,
             written: None,
+            cond: None,
         })
         .await
     });
@@ -2904,13 +3731,14 @@ async fn an_idle_group_catches_a_broker_up_within_about_a_heartbeat_of_it_coming
     cluster.stop().await;
 }
 
-/// A broker back from a restart opens its groups in two waves. Its first
-/// answers end the early wave's backoff, but the late wave's members are
-/// not open yet and refuse, so each is retried on its own member's first
-/// answer. Each opens just after its fourth refused append, when
-/// openraft's delays alone would make it wait a second more (#2543).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_group_that_opens_late_after_a_restart_commits_within_about_a_heartbeat() {
+/// How long a group's first write takes to commit after its late members
+/// open. A broker back from a restart opens its groups in two waves. Its
+/// first answers end the early wave's backoff, but the late wave's members
+/// are not open yet and refuse, so each is retried on its own member's first
+/// answer. Each opens just after its fourth refused append, when openraft's
+/// delays alone would make it wait a second more (#2543). `wake` off leaves
+/// the retry to those delays.
+async fn late_open_to_first_commit(wake: bool) -> Duration {
     let patient = RuntimeConfig {
         election_min: Duration::from_secs(10),
         election_max: Duration::from_secs(20),
@@ -2924,6 +3752,11 @@ async fn a_group_that_opens_late_after_a_restart_commits_within_about_a_heartbea
     }
     let leader = cluster.elected(0).await;
     assert_eq!(leader.broker, cluster.elected(1).await.broker);
+    cluster
+        .runtime(&leader.broker)
+        .reach()
+        .no_wake
+        .store(!wake, std::sync::atomic::Ordering::Relaxed);
 
     for broker in BROKERS.iter().filter(|broker| **broker != &*leader.broker) {
         cluster.net.heal_after.lock().insert((*broker).into(), 4);
@@ -2950,6 +3783,7 @@ async fn a_group_that_opens_late_after_a_restart_commits_within_about_a_heartbea
                     publisher: None,
                     headers: None,
                     written: None,
+                    cond: None,
                 })
                 .await
             })
@@ -2965,65 +3799,115 @@ async fn a_group_that_opens_late_after_a_restart_commits_within_about_a_heartbea
     }
     let opened = cluster.net.opened.lock().expect("a late member opened");
     let took = opened.elapsed();
-    eprintln!("late open to first commit: {took:?}");
     assert_eq!(
         leader,
         cluster.elected(1).await,
         "this measured an election"
     );
-    assert!(
-        took < Duration::from_millis(900),
-        "the late wave's first commit took {took:?}"
-    );
     cluster.stop().await;
+    took
 }
 
-/// Calls to a follower that answers every other call after its deadline,
-/// over a few seconds of steady writes, and the walks its leader started.
-async fn calls_to_a_flaky_peer(wake: bool) -> (u32, usize) {
+/// The late wave commits as its members open, not when openraft's backoff
+/// next fires. The backoff is a timer of about `CEILING`, so the same run
+/// without the wake is the yardstick: a busy runner stretches both runs, and
+/// an absolute bound under `CEILING` cannot tell a slow runner from a
+/// missing wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_that_opens_late_after_a_restart_commits_within_about_a_heartbeat() {
+    let without = late_open_to_first_commit(false).await;
+    let with = late_open_to_first_commit(true).await;
+    eprintln!("late open to first commit: {with:?} with the wake, {without:?} without it");
+    // A timer never fires early, so the control did wait out the backoff.
+    assert!(
+        without >= CEILING * 9 / 10,
+        "without the wake it took {without:?}, so the comparison measures nothing"
+    );
+    assert!(
+        with + CEILING / 4 < without,
+        "the late wave's first commit took {with:?} with the wake and {without:?} without it"
+    );
+}
+
+/// A follower that answers every other call after its deadline, over a few
+/// seconds of steady writes: the calls to it, the walks its leader started,
+/// and how long the window took.
+async fn calls_to_a_flaky_peer() -> (u32, usize, Duration) {
     use std::sync::atomic::Ordering::Relaxed;
     let patient = RuntimeConfig {
         election_min: Duration::from_secs(10),
         election_max: Duration::from_secs(20),
+        // A late answer costs one heartbeat, so the few seconds below hold
+        // enough calls to compare.
+        max_peer_deadline: timers().heartbeat,
         ..timers()
     };
     let mut cluster = Cluster::with(patient, true);
     cluster.form(0).await;
     let leader = cluster.elected(0).await;
     let runtime = cluster.runtime(&leader.broker);
-    runtime.reach().no_wake.store(!wake, Relaxed);
     let flaky = *BROKERS
         .iter()
         .find(|broker| **broker != &*leader.broker)
         .expect("a follower");
+    // Alternating answers never leave the peer down for a streak, so
+    // whether it goes down is up to how the calls interleave. Cut it off
+    // until it is marked down, then let it answer every other call, and do
+    // that again and again: it comes back many times per `CEILING`.
     *cluster.net.flaky.lock() = Some(flaky.into());
-    let until = tokio::time::Instant::now() + Duration::from_secs(4);
+    let reach = runtime.reach();
+    let started = tokio::time::Instant::now();
+    let until = started + Duration::from_secs(4);
+    let mut returns = 0;
     while tokio::time::Instant::now() < until {
-        cluster.write(0, b"steady").await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        cluster.net.flaky_all.store(true, Relaxed);
+        let cut = tokio::time::Instant::now();
+        while !reach.down(flaky) {
+            assert!(
+                cut.elapsed() < PATIENCE,
+                "the peer was never marked down, so it cannot come back"
+            );
+            cluster.write(0, b"steady").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cluster.net.flaky_all.store(false, Relaxed);
+        while reach.down(flaky) {
+            assert!(cut.elapsed() < PATIENCE, "the peer never came back");
+            cluster.write(0, b"steady").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        returns += 1;
     }
+    eprintln!("the peer came back {returns} times");
     *cluster.net.flaky.lock() = None;
+    let walks = reach.walks.load(Relaxed);
+    let took = started.elapsed();
     let calls = cluster.net.flaky_calls.load(Relaxed);
-    let walks = runtime.reach().walks.load(Relaxed);
     assert_eq!(leader, cluster.elected(0).await, "the leader changed");
     cluster.stop().await;
-    (calls, walks)
+    (calls, walks, took)
 }
 
-/// A peer that answers every other call too late is not retried ahead of
-/// openraft's own backoff any more often than without the wake (#2543).
+/// A peer that answers every other call too late keeps coming back, and
+/// the wake walks it at most once per `CEILING` (#2543). Each walk lets
+/// each group's stream to it retry once ahead of openraft's backoff.
+///
+/// This counts walks. A call total depends on how far openraft's own
+/// backoff grows, which depends on how the late answers interleave: a busy
+/// runner moved the total of a run without the wake from 35 to 23 (#3573).
+/// The ticker checks walks against its own clock, so load only makes them
+/// fewer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_peer_timing_out_every_other_call_is_called_no_more_than_without_the_wake() {
-    let (without, _) = calls_to_a_flaky_peer(false).await;
-    let (with, walks) = calls_to_a_flaky_peer(true).await;
-    eprintln!(
-        "calls to the flaky peer: {without} without the wake, {with} with it ({walks} walks)"
-    );
-    assert!(without > 10, "the peer was called {without} times");
+async fn a_peer_timing_out_every_other_call_is_walked_at_most_once_per_ceiling() {
+    let (calls, walks, took) = calls_to_a_flaky_peer().await;
+    eprintln!("calls to the flaky peer: {calls} in {took:?}, {walks} walks");
+    assert!(calls > 10, "the peer was called {calls} times");
     assert!(
-        with <= without + without / 5 + 4,
-        "{with} calls with the wake, {without} without"
+        walks >= 1,
+        "the peer never came back, so this measured nothing"
     );
+    let most = (took.as_millis() / CEILING.as_millis()) as usize + 1;
+    assert!(walks <= most, "{walks} walks in {took:?}");
 }
 
 #[test]
@@ -3042,13 +3926,89 @@ fn the_timers_must_make_sense() {
     assert!(heartbeat_past_election.raft(ShardKind::Stream).is_err());
 }
 
+/// A call's deadline is under the shortest election timeout by a heartbeat
+/// whatever it is set to, and never under the heartbeat, which is how long
+/// openraft waited.
+#[test]
+fn a_calls_deadline_is_under_the_election_timeout_and_no_less_than_the_heartbeat() {
+    let shipped = RuntimeConfig::default();
+    assert_eq!(shipped.peer_deadline(), Duration::from_millis(800));
+    let patient = RuntimeConfig {
+        election_min: Duration::from_secs(10),
+        election_max: Duration::from_secs(20),
+        ..RuntimeConfig::default()
+    };
+    assert_eq!(patient.peer_deadline(), Duration::from_millis(800));
+    let quick = RuntimeConfig {
+        election_min: Duration::from_millis(600),
+        ..RuntimeConfig::default()
+    };
+    assert_eq!(quick.peer_deadline(), Duration::from_millis(400));
+    let long = RuntimeConfig {
+        max_peer_deadline: Duration::from_secs(5),
+        ..RuntimeConfig::default()
+    };
+    assert_eq!(long.peer_deadline(), Duration::from_millis(800));
+    let close = RuntimeConfig {
+        heartbeat: Duration::from_millis(700),
+        ..RuntimeConfig::default()
+    };
+    assert_eq!(close.peer_deadline(), close.heartbeat);
+    for timers in [shipped, patient, quick, long, close] {
+        let raft = timers.raft(ShardKind::Stream).expect("timers");
+        assert!(raft.heartbeat_interval < raft.election_timeout_min);
+        assert!(raft.heartbeat_interval >= timers.heartbeat.as_millis() as u64);
+    }
+}
+
+#[test]
+fn group_threads_are_one_per_four_cores_and_none_under_eight() {
+    assert_eq!(runtime::group_threads_for(1), 0);
+    assert_eq!(runtime::group_threads_for(3), 0);
+    assert_eq!(runtime::group_threads_for(4), 0);
+    assert_eq!(runtime::group_threads_for(7), 0);
+    assert_eq!(runtime::group_threads_for(8), 2);
+    assert_eq!(runtime::group_threads_for(16), 4);
+    assert_eq!(runtime::group_threads_for(64), 8);
+    assert_eq!(
+        RuntimeConfig::default().group_threads,
+        runtime::default_group_threads()
+    );
+}
+
+#[test]
+fn cache_threads_match_group_threads_and_one_from_four_cores() {
+    for cores in [1, 3] {
+        assert_eq!(runtime::cache_threads_for(cores), 0, "{cores} cores");
+    }
+    for cores in 4..8 {
+        assert_eq!(runtime::cache_threads_for(cores), 1, "{cores} cores");
+    }
+    for cores in [8, 16, 64] {
+        assert_eq!(
+            runtime::cache_threads_for(cores),
+            runtime::group_threads_for(cores),
+            "{cores} cores"
+        );
+    }
+    assert_eq!(
+        RuntimeConfig::default().cache_threads,
+        runtime::default_cache_threads()
+    );
+}
+
 #[test]
 fn the_default_timers_are_the_designs() {
     let raft = RuntimeConfig::default()
         .raft(ShardKind::Stream)
         .expect("timers");
     assert_eq!(RuntimeConfig::default().tick, Duration::from_millis(50));
-    assert_eq!(raft.heartbeat_interval, 200);
+    assert_eq!(
+        RuntimeConfig::default().heartbeat,
+        Duration::from_millis(200)
+    );
+    // openraft's interval is only the deadline of an append or a heartbeat.
+    assert_eq!(raft.heartbeat_interval, 800);
     assert_eq!(
         RuntimeConfig::default().idle_heartbeat,
         Duration::from_secs(2)
@@ -3126,6 +4086,7 @@ fn a_group_write_round_trips_through_its_record() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let record = ShardCodec.encode_data(&group()).expect("encode");
     assert_eq!(record.mark, felix_storage::log::RecordMark::Group);
@@ -3139,7 +4100,7 @@ fn a_group_write_round_trips_through_its_record() {
             mark: record.mark,
             publisher: None,
             headers: None,
-            generation: Some(3),
+            generation: 3,
         })
         .expect("decode");
     assert_eq!(read, group());
@@ -3152,7 +4113,7 @@ fn a_group_write_round_trips_through_its_record() {
         mark: felix_storage::log::RecordMark::Group,
         publisher: Some(Bytes::from_static(b"alice")),
         headers: None,
-        generation: Some(3),
+        generation: 3,
     };
     ShardCodec.decode_data(forged).expect_err("refused");
     let producer = types::ProducerMark {
@@ -3204,4 +4165,129 @@ fn a_dropped_tick_is_counted_for_the_broker() {
         rendered.contains(&format!("{} 2", super::group::DROPPED_TICKS_TOTAL)),
         "{rendered}"
     );
+}
+
+/// **A conditional piece is kept only at `expected + position`, is stored
+/// with the log's piece mark and reads back as the same place with no
+/// offset.** So every piece of a batch proposed as one run is kept or
+/// every piece blanked, and a piece is never stored with another meaning.
+#[test]
+fn a_conditional_piece_round_trips_through_its_record() {
+    use felix_storage::log::{CondPiece, LogRecord, RecordMark};
+    let piece = |expected| Command {
+        timestamp_micros: 9,
+        payload: Bytes::from_static(b"b"),
+        producer: None,
+        expected,
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+        cond: Some(types::CondPlace {
+            position: 1,
+            len: 3,
+        }),
+    };
+    assert!(!piece(Some(10)).blank_at(11));
+    assert!(piece(Some(10)).blank_at(10));
+    assert!(piece(Some(10)).blank_at(12));
+    assert!(piece(Some(u64::MAX)).blank_at(0));
+    let record = ShardCodec.encode_data(&piece(Some(10))).expect("encode");
+    assert_eq!(
+        record.mark,
+        RecordMark::CondPiece(CondPiece {
+            position: 1,
+            len: 3
+        })
+    );
+    let read = ShardCodec
+        .decode_data(LogRecord {
+            offset: 11,
+            timestamp_micros: record.timestamp_micros,
+            checksum: 0,
+            payload: record.payload,
+            mark: record.mark,
+            publisher: None,
+            headers: None,
+            generation: 3,
+        })
+        .expect("decode");
+    assert_eq!(read, piece(None));
+    let refusals: [fn(&mut Command); 6] = [
+        |c| c.commit = true,
+        |c| c.group = true,
+        |c| c.trim = Some(1),
+        |c| {
+            c.producer = Some(types::ProducerMark {
+                producer_id: 1,
+                sequence: 1,
+                position: 1,
+                len: 3,
+            })
+        },
+        |c| {
+            c.cond = Some(types::CondPlace {
+                position: 0,
+                len: 1,
+            })
+        },
+        |c| {
+            c.cond = Some(types::CondPlace {
+                position: 3,
+                len: 3,
+            })
+        },
+    ];
+    for refuse in refusals {
+        let mut command = piece(Some(10));
+        refuse(&mut command);
+        ShardCodec.encode_data(&command).expect_err("refused");
+    }
+}
+
+/// **A leader reports how far it has replicated to each other member**, for
+/// `felixctl inspect shard`, and a member it stops hearing from is not live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_reports_its_replication_to_each_member() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(0).await;
+    let leader = cluster.elected(0).await;
+    let last = cluster.write(0, b"record").await;
+    cluster.committed_everywhere(0, last).await;
+    let key = shard(0);
+    let leading = cluster.runtime(&leader.broker);
+    let others: BTreeSet<&str> = BROKERS
+        .into_iter()
+        .filter(|broker| *broker != &*leader.broker)
+        .collect();
+
+    let followers = eventually(|| {
+        let followers = leading.followers(&key)?;
+        followers
+            .iter()
+            .all(|f| f.live && f.matched.is_some_and(|at| at >= last))
+            .then_some(followers)
+    })
+    .await;
+    let named: BTreeSet<&str> = followers.iter().map(|f| &*f.member.broker).collect();
+    assert_eq!(named, others);
+    assert!(followers.iter().all(|f| f.voter), "{followers:?}");
+    for broker in &others {
+        assert_eq!(cluster.runtime(broker).followers(&key), None, "{broker}");
+    }
+
+    let gone = *others.iter().next().expect("a follower");
+    down(&cluster, gone, true);
+    eventually(|| {
+        let followers = leading.followers(&key)?;
+        followers
+            .iter()
+            .any(|f| &*f.member.broker == gone && !f.live)
+            .then_some(())
+    })
+    .await;
+    down(&cluster, gone, false);
+    cluster.stop().await;
 }

@@ -77,6 +77,7 @@ fn state_with_token() -> AppState {
         oidc_validator: felix_controlplane_service::auth::oidc::UpstreamOidcValidator::default(),
         bootstrap_enabled: true,
         bootstrap_tokens: vec!["secret".to_string()],
+        operator_token_digests: Vec::new(),
         node_liveness: Default::default(),
         readiness: Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
             Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
@@ -85,6 +86,7 @@ fn state_with_token() -> AppState {
         placement_wakes: Default::default(),
         move_policy: Default::default(),
         new_cluster: Default::default(),
+        audit: Default::default(),
     }
 }
 
@@ -101,11 +103,15 @@ async fn serve(
     std::fs::write(&key_path, &pki.server_key_pem).expect("write key");
     std::fs::write(&ca_path, &pki.ca_pem).expect("write ca");
 
-    let tls = felix_controlplane_service::server::tls::load_server_config(&BootstrapTlsConfig {
-        cert_path: cert_path.to_string_lossy().into_owned(),
-        key_path: key_path.to_string_lossy().into_owned(),
-        client_ca_path: ca_path.to_string_lossy().into_owned(),
-    })
+    let shutdown = CancellationToken::new();
+    let tls = felix_controlplane_service::server::tls::bootstrap_server_config(
+        &BootstrapTlsConfig {
+            cert_path: cert_path.to_string_lossy().into_owned(),
+            key_path: key_path.to_string_lossy().into_owned(),
+            client_ca_path: ca_path.to_string_lossy().into_owned(),
+        },
+        &shutdown,
+    )
     .expect("tls config");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -113,12 +119,12 @@ async fn serve(
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let router = build_bootstrap_router(state_with_token());
-    let shutdown = CancellationToken::new();
     let task = tokio::spawn(felix_controlplane_service::server::tls::serve_tls(
         "bootstrap",
         listener,
         router,
         tls,
+        None,
         shutdown.clone(),
     ));
     (port, shutdown, task)
@@ -199,11 +205,17 @@ async fn a_client_certificate_from_the_configured_ca_is_required() {
 /// Startup must fail on unreadable material, not come up half-secured.
 #[test]
 fn missing_key_material_fails_config_load() {
-    let err = felix_controlplane_service::server::tls::load_server_config(&BootstrapTlsConfig {
-        cert_path: "/nonexistent/cert.pem".to_string(),
-        key_path: "/nonexistent/key.pem".to_string(),
-        client_ca_path: "/nonexistent/ca.pem".to_string(),
-    })
+    let err = felix_controlplane_service::server::tls::bootstrap_server_config(
+        &BootstrapTlsConfig {
+            cert_path: "/nonexistent/cert.pem".to_string(),
+            key_path: "/nonexistent/key.pem".to_string(),
+            client_ca_path: "/nonexistent/ca.pem".to_string(),
+        },
+        &CancellationToken::new(),
+    )
     .expect_err("missing files should fail");
-    assert!(err.to_string().contains("bootstrap TLS certificate"));
+    assert!(
+        format!("{err:#}").contains("FELIX_BOOTSTRAP_TLS_CERT"),
+        "{err:#}"
+    );
 }

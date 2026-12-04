@@ -22,10 +22,11 @@ use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
 
-use super::cache::{Answer, CacheCommand};
+use super::cache::{Answer, CacheCommand, CacheWatch, MARK_RETRY_MICROS, WatchSignal};
 use super::codec::ShardCodec;
 use super::commit::{self, Commits, SkipClaim, Skips};
-use super::install::{self, Incoming, Piece};
+use super::executor::Placed;
+use super::install::{self, Incoming, Piece, Unsendable};
 use super::lead::{self, Leadership};
 use super::lease::{Lease, View};
 use super::machine::{self, Cache, Groups, Machine, SnapshotData};
@@ -35,16 +36,17 @@ use super::network::{
     Router, term_of,
 };
 use super::propose::{
-    self, AckAt, Batch, Clock, Proposal, Stamper, Unacknowledged, Unstamped, Waiting,
+    self, AckAt, Batch, Clock, Heard, Proposal, Stamper, Unacknowledged, Unstamped, Waiting,
 };
 use super::reach::{Reach, Refusals};
-use super::read_rounds::ReadRounds;
-use super::runtime::{GroupStatus, OpenError, Role};
+use super::read_rounds::{ReadRounds, Reading};
+use super::runtime::{Admission, FollowerProgress, GroupStatus, OpenError, Role};
 use super::ticker::{VoteClock, VoteSaves};
 use super::types::{GroupId, MemberId, ShardTypes};
 use super::written::Reports;
 use crate::ShardKind;
 use crate::engine::{CommitError, EngineHost, Written};
+use crate::peer::Turn;
 use placed::Placement;
 
 pub(crate) mod driver;
@@ -63,9 +65,16 @@ pub(super) const REACHED_BEFORE: &str =
 const PURGE_SNAPSHOT_WITHIN: Duration = Duration::from_secs(30);
 /// How long a purge pass waits for openraft to drop the log it asked for.
 const PURGE_WITHIN: Duration = Duration::from_secs(2);
+/// Cache watch replays from the log one group runs at once. Each holds the
+/// snapshot's bytes and a restored state, up to two copies of a large
+/// cache, so a burst of resumes after a restart queues instead of piling up.
+pub(super) const LOG_REPLAYS: usize = 2;
 
 pub(crate) struct Group {
     pub(crate) id: GroupId,
+    /// The copy's re-form epoch, fixed while it is open: only a closed copy
+    /// takes another. See [`RaftRequest::reform_epoch`].
+    pub(crate) reform_epoch: u64,
     pub(crate) member: MemberId,
     raft: Raft<ShardTypes, Machine>,
     /// The member's log, to drain its queued flushes at the stop.
@@ -76,6 +85,8 @@ pub(crate) struct Group {
     lease: Arc<Lease>,
     /// Empty for a member that started with no vote on disk.
     hold: Hold,
+    /// See [`Host::stands_after`].
+    stands_after: Option<CancellationToken>,
     /// Carries this member's written position to its leader.
     transport: Arc<dyn RaftTransport>,
     /// The written positions other members told this one.
@@ -83,8 +94,12 @@ pub(crate) struct Group {
     /// The furthest entry acknowledged on `reports` before its commit,
     /// which a confirmed read must wait to have applied.
     answered: Arc<parking_lot::Mutex<Option<LogPoint>>>,
+    /// The furthest entry acknowledged on the leader lease before its
+    /// commit. `answered_end` counts it with `answered`, so a confirmed read
+    /// also waits for a lease-acked write to be applied.
+    acked_on_lease: parking_lot::Mutex<Option<LogPoint>>,
     /// The data root's mark log, when the member has one. Its
-    /// vouched-unsynced marker is synced before this member's unsynced write
+    /// vouched-unsynced marker is synced before a strict log's unsynced write
     /// is told to a leader or counted here, so a power cut rotates the copy.
     root: Option<MarkLog>,
     /// The brokers on which this group's member refused this one's calls.
@@ -114,6 +129,16 @@ pub(crate) struct Group {
     reached_before: AtomicBool,
     /// A cache shard's projection, as this member has applied it.
     cache: Option<Cache>,
+    /// The group's stored snapshot, which a resuming cache watch's replay
+    /// folds the log from.
+    snapshots: SnapshotStore,
+    /// Bounds the cache watch replays from the log running at once.
+    log_replays: Arc<tokio::sync::Semaphore>,
+    /// Watch activity on this member, for the marks that keep every
+    /// member of a watched cache shard recording.
+    watch_signal: Arc<WatchSignal>,
+    /// When this member, leading, last appended a mark, on its clock.
+    marked_at: AtomicU64,
     /// A stream shard's consumer groups, as this member has applied them.
     groups: Option<Groups>,
     /// The snapshot a cache shard's member is being sent.
@@ -127,6 +152,10 @@ pub(crate) struct Group {
     /// Stream batches handed to [`Self::propose`], for tests.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) proposed: AtomicU64,
+    /// Each placement transfer this member asked: the term it gave up and
+    /// the broker it asked to take over, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) placed_transfers: parking_lot::Mutex<Vec<(u64, String)>>,
     /// Reads below a floor this leader served on its lease, with no round.
     #[cfg(test)]
     pub(crate) lease_reads: AtomicU64,
@@ -141,7 +170,7 @@ pub(crate) struct Group {
     lag_threshold: u64,
     /// The broker placement names as this group's leader. The member that
     /// leads hands it the leadership.
-    preferred: tokio::sync::watch::Sender<Option<String>>,
+    preferred: tokio::sync::watch::Sender<Option<placed::Preferred>>,
     placement: Placement,
     placed_budget: Arc<placed::Budget>,
     acked: Arc<AtomicU64>,
@@ -164,6 +193,13 @@ pub(crate) struct Group {
     leads_since: parking_lot::Mutex<Option<(u64, u64)>>,
     /// Set once a timer check finds the group's core gone.
     stopped: AtomicBool,
+    /// Set when the registry stops holding this member open, by a close or
+    /// the runtime's shutdown. A publish that looked the group up earlier
+    /// then refuses as if it had found no group.
+    released: AtomicBool,
+    /// A stream learner's pull of its re-formed base, at most one at a
+    /// time. See [`super::base_pull`].
+    base_pull: Arc<super::base_pull::PullState>,
     /// The shard's publish queue, in commit order. Its task starts with the
     /// first publish, so a group that takes none has none.
     proposals: OnceLock<mpsc::UnboundedSender<Proposal>>,
@@ -175,10 +211,15 @@ pub(crate) struct Group {
     stop: CancellationToken,
     /// The read-index rounds the shard's reads share.
     reads: Arc<ReadRounds<Round>>,
-    /// The runtime the group was opened on, where its openraft core runs.
-    /// The publish task starts there, not on the first publisher's runtime,
-    /// which may end while the group lives on.
+    /// Reads waiting in [`Self::read_index`]; the router sends heartbeats
+    /// alone while there are any.
+    reading: Arc<Reading>,
+    /// Where the group's openraft core runs: its group thread, or else the
+    /// runtime it was opened on. The publish task starts there, not on the
+    /// first publisher's runtime, which may end while the group lives on.
     runtime: tokio::runtime::Handle,
+    /// Its place on a group thread, held while the group lives.
+    _thread: Option<Placed>,
 }
 
 /// The runtime's clock and timers, as a group needs them to say when its
@@ -188,6 +229,8 @@ pub(crate) struct Timers {
     pub(crate) started: tokio::time::Instant,
     pub(crate) tick: u64,
     pub(crate) heartbeat: u64,
+    /// [`super::RuntimeConfig::peer_deadline`].
+    pub(crate) peer_deadline: Duration,
     pub(crate) idle_heartbeat: u64,
     pub(crate) idle_after: u64,
     pub(crate) election_min: u64,
@@ -195,6 +238,8 @@ pub(crate) struct Timers {
     pub(crate) lease: u64,
     /// [`super::RuntimeConfig::max_elections_at_once`].
     pub(crate) max_elections_at_once: usize,
+    /// [`super::RuntimeConfig::commit_hold`].
+    pub(crate) commit_hold: Duration,
 }
 
 impl Timers {
@@ -559,6 +604,11 @@ struct Hold {
     /// On the runtime's clock: until then this member takes no vote or
     /// pre-vote request, but for the one below.
     until: u64,
+    /// On the runtime's clock: when a member that does not campaign may
+    /// first stand. Past `until` by its [`Pace`] jitter, since openraft's
+    /// own random deadline falls inside the hold and members held together
+    /// would otherwise all stand the moment it ends.
+    stands: u64,
     /// Whether the member is ticked inside the hold, so it campaigns at
     /// once: it promised nobody, or no other voter can have taken its
     /// promise. It still grants nobody else until `until`.
@@ -601,6 +651,9 @@ impl Hold {
 /// the next interval, across every group: a label per group would be a label
 /// per shard.
 pub(super) const DROPPED_TICKS_TOTAL: &str = "felix_broker_raft_dropped_ticks_total";
+/// Gap snapshots a learner refused although it held its re-formed base, by
+/// why the base does not match.
+pub(super) const HELD_BASE_REFUSALS_TOTAL: &str = "felix_broker_raft_held_base_refusals_total";
 
 /// Counts a timer check that was dropped before the group took it.
 pub(super) struct Dropped<'a>(pub(super) Option<&'a AtomicU64>);
@@ -676,8 +729,20 @@ pub(crate) struct Host {
     pub(crate) placement: Placement,
     /// The broker's placement transfers, shared by all its groups.
     pub(crate) placed_budget: Arc<placed::Budget>,
+    /// The members the broker's leaders could not send a snapshot to,
+    /// shared by all its groups so that an idle member holds none of it.
+    pub(crate) unsendable: Arc<Unsendable>,
     /// The highest placement incarnation the broker has heard of.
     pub(crate) acked: Arc<AtomicU64>,
+    /// Where a cache shard's member reports its changes for watches.
+    pub(crate) cache_changes: Option<Arc<dyn felix_storage::CacheObserver>>,
+    /// Until this is cancelled the member votes and replicates but does not
+    /// stand, take its old leadership back or take a transfer: its broker
+    /// serves no client yet, so a group it led would serve nobody.
+    pub(crate) stands_after: Option<CancellationToken>,
+    /// The group thread its tasks run on. `None` runs them on the runtime
+    /// the group is opened on.
+    pub(crate) thread: Option<Placed>,
 }
 
 /// [`Pace`]'s mark for a time that has not come yet.
@@ -705,6 +770,7 @@ impl Group {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open(
         id: GroupId,
+        reform_epoch: u64,
         member: MemberId,
         log: DiskLog,
         marks: Option<(CopyMarks, LogMarkMode)>,
@@ -721,8 +787,26 @@ impl Group {
             clock,
             placement,
             placed_budget,
+            unsendable,
             acked,
+            cache_changes,
+            stands_after,
+            thread,
         } = host;
+        // Leader restore makes a member lead without an election, which a
+        // member that may not stand yet must not do either.
+        let config = match &stands_after {
+            Some(after) if !after.is_cancelled() => Arc::new(Config {
+                enable_leader_restore: Some(false),
+                ..(*config).clone()
+            }),
+            _ => config,
+        };
+        let runtime = thread
+            .as_ref()
+            .map_or_else(tokio::runtime::Handle::current, |thread| {
+                thread.handle().clone()
+            });
         let snapshots = SnapshotStore::open(log.dir())?;
         let log =
             RaftLog::<ShardTypes, ShardCodec>::with_tail_budget(log, ShardCodec, tail_budget)?;
@@ -752,6 +836,9 @@ impl Group {
         // snapshot plus the log above it. Either way nothing can rebuild
         // what a purge past the snapshot would drop.
         log.purge_within(&snapshots)?;
+        // openraft makes these calls on its core: one that outlasts a
+        // heartbeat stops the member's heartbeats (#3263).
+        log.warn_slow_calls(Duration::from_millis(timers.heartbeat));
         let copy_id = marks.as_ref().map(|(marks, _)| marks.copy());
         let root = marks.as_ref().map(|(marks, _)| marks.mark_log().clone());
         if let Some((marks, mode)) = marks {
@@ -765,6 +852,7 @@ impl Group {
             copy_id,
             log.first_index_reader(),
         );
+        let watch_signal = Arc::new(WatchSignal::default());
         let machine::Opened {
             mut machine,
             commits,
@@ -772,7 +860,15 @@ impl Group {
             skips,
             cache,
             groups,
-        } = Machine::open(snapshots, id.shard.kind, Some(log.disk_log())).await?;
+        } = Machine::open(
+            snapshots.clone(),
+            id.shard.kind,
+            Some(log.disk_log()),
+            cache_changes.map(|observer| {
+                CacheWatch::new(observer, Arc::clone(&id.shard), Arc::clone(&watch_signal))
+            }),
+        )
+        .await?;
         let purge_at = machine.purging(log.reader());
         #[cfg(test)]
         let apply_hold = Arc::clone(&machine.hold);
@@ -780,8 +876,9 @@ impl Group {
         pace.saving = own_saves;
         let pace = Arc::new(pace);
         let lease = Arc::new(Lease::new(Duration::from_millis(timers.lease)));
-        let reports = Arc::new(Reports::new(log.written_commit()));
+        let reports = Arc::new(Reports::new());
         let refusals = Arc::new(Refusals::new(id.clone()));
+        let reading = Arc::new(Reading::default());
         let network = Network {
             router: Router::new(
                 Arc::clone(&transport),
@@ -790,14 +887,27 @@ impl Group {
                 Arc::clone(&reports),
                 reach,
                 Arc::clone(&refusals),
+                reform_epoch,
                 Arc::clone(&config),
-            ),
+                unsendable,
+            )
+            .reading(Arc::clone(&reading)),
             group: id.clone(),
+            commit_hold: timers.commit_hold,
         };
         let lag_threshold = config.replication_lag_threshold;
-        let raft = Raft::new(member.clone(), config, network, log.clone(), machine)
-            .await
-            .map_err(|err| OpenError::Raft(err.to_string()))?;
+        let started = Raft::new(member.clone(), config, network, log.clone(), machine);
+        // Started on its group thread, openraft spawns all its tasks there.
+        let started = match &thread {
+            // Aborted if this open is dropped, as awaiting it here would be.
+            Some(thread) => {
+                tokio_util::task::AbortOnDropHandle::new(thread.handle().spawn(started))
+                    .await
+                    .map_err(|err| OpenError::Raft(err.to_string()))?
+            }
+            None => started.await,
+        };
+        let raft = started.map_err(|err| OpenError::Raft(err.to_string()))?;
         // A sole voter's promise binds nobody else, so it stands at once
         // too. The newest set must
         // name this member alone, and the committed one no other voter:
@@ -813,9 +923,11 @@ impl Group {
             })
             .await
             .map_err(|err| OpenError::Raft(err.to_string()))?;
+        let until = timers.now() + timers.election_max;
         let hold = match stored {
             Some(vote) => Hold {
-                until: timers.now() + timers.election_max,
+                until,
+                stands: until + pace.jitter,
                 campaigns: led || sole_voter,
                 follows: parking_lot::Mutex::new(Some(vote).filter(|vote| vote.is_committed())),
             },
@@ -824,7 +936,7 @@ impl Group {
         let stop = CancellationToken::new();
         let leadership = Arc::new(Leadership::new(Arc::clone(&id.shard), host));
         // Ends on `stop`, or when the group's core is gone.
-        tokio::spawn(lead::run(
+        runtime.spawn(lead::run(
             Arc::clone(&leadership),
             raft.clone(),
             commits.clone(),
@@ -832,6 +944,7 @@ impl Group {
         ));
         Ok(Self {
             id,
+            reform_epoch,
             member,
             raft,
             log,
@@ -839,9 +952,11 @@ impl Group {
             pace,
             lease,
             hold,
+            stands_after,
             transport,
             reports,
             answered: Arc::default(),
+            acked_on_lease: parking_lot::Mutex::default(),
             root,
             refusals,
             stepped_down: AtomicU64::new(0),
@@ -855,6 +970,10 @@ impl Group {
             leadership,
             reached_before: AtomicBool::new(false),
             cache,
+            snapshots,
+            log_replays: Arc::new(tokio::sync::Semaphore::new(LOG_REPLAYS)),
+            watch_signal,
+            marked_at: AtomicU64::new(0),
             groups,
             incoming: Arc::default(),
             clock,
@@ -864,6 +983,8 @@ impl Group {
             apply_hold,
             #[cfg(any(test, feature = "testing"))]
             proposed: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            placed_transfers: parking_lot::Mutex::default(),
             #[cfg(test)]
             lease_reads: AtomicU64::new(0),
             target: tokio::sync::watch::Sender::default(),
@@ -879,11 +1000,15 @@ impl Group {
             waiting: AtomicBool::new(false),
             leads_since: parking_lot::Mutex::new(None),
             stopped: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            base_pull: Arc::default(),
             proposals: OnceLock::new(),
             client_writes: Arc::default(),
             stop,
             reads: Arc::default(),
-            runtime: tokio::runtime::Handle::current(),
+            reading,
+            runtime,
+            _thread: thread,
         })
     }
 
@@ -915,13 +1040,17 @@ impl Group {
         ));
     }
 
-    /// Placement names `broker` as this group's leader. Returns whether
-    /// that is new.
-    pub(crate) fn prefer(&self, broker: &str) -> bool {
+    /// Placement names `broker` as this group's leader, `by_operator` when
+    /// an operator move did. Returns whether that is new.
+    pub(crate) fn prefer(&self, broker: &str, by_operator: bool) -> bool {
+        let preferred = placed::Preferred {
+            broker: broker.to_owned(),
+            by_operator,
+        };
         self.preferred.send_if_modified(|held| {
-            let new = held.as_deref() != Some(broker);
+            let new = held.as_ref() != Some(&preferred);
             if new {
-                *held = Some(broker.to_owned());
+                *held = Some(preferred);
             }
             new
         })
@@ -974,7 +1103,12 @@ impl Group {
     /// Form the group from its first member set. Every member of the set
     /// calls this with the same set. A member that has already voted or
     /// holds an entry is past this step, and the call does nothing.
+    /// Refused while the member's broker may not lead ([`Host::stands_after`]).
     pub(crate) async fn initialize(&self, members: BTreeSet<MemberId>) -> Result<(), String> {
+        // Forming a group elects the member that forms it.
+        if self.stands_unregistered() {
+            return Err("this member's broker has not registered, so it forms no group".into());
+        }
         // Each group gets its own copy of the names. A caller forming many
         // groups from one set would otherwise have every group's clones
         // count on the same three allocations, from every thread.
@@ -995,12 +1129,20 @@ impl Group {
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        self.stop_lapsed_recording();
+        self.signal_watched();
         // A member that takes no vote does not ask for one, unless it
         // promised nobody. One handed the leadership meanwhile is ticked
         // too: its first tick as leader comes once `Pace::wrote` or
         // `Pace::unanswered` lowers `due` below the hold's end.
-        if self.holds_votes() && !self.hold.campaigns && !self.leads() {
-            self.pace.due.store(self.hold.until, Ordering::Relaxed);
+        if self.waits_to_stand() && !self.leads() {
+            // No end is known for a broker that has not registered, so it
+            // is looked at again one election timeout on.
+            let due = match self.stands_unregistered() {
+                true => self.pace.timers.now() + self.pace.timers.election_min,
+                false => self.hold.stands,
+            };
+            self.pace.due.store(due, Ordering::Relaxed);
             return;
         }
         self.ticks.fetch_add(1, Ordering::Relaxed);
@@ -1012,7 +1154,13 @@ impl Group {
             self.allow_elections();
         }
         let mut dropped = Dropped(Some(&self.dropped_ticks));
-        let ticked = self.raft.trigger().tick().await;
+        // The ticker found a leader's heartbeat due by its own gap, so it
+        // is sent whatever openraft's timer says: that timer runs at the
+        // peer deadline, which is longer than the gap.
+        let ticked = match self.leads() {
+            true => self.raft.trigger().heartbeat().await,
+            false => self.raft.trigger().tick().await,
+        };
         dropped.0 = None;
         self.pace.due.store(self.next_due(), Ordering::Relaxed);
         if let Err(err) = ticked
@@ -1048,7 +1196,7 @@ impl Group {
         if self.stopped.load(Ordering::Relaxed)
             || *self.elections.lock()
             || self.pace.heard.load(Ordering::Relaxed) >= since
-            || (self.holds_votes() && !self.hold.campaigns)
+            || self.waits_to_stand()
         {
             return false;
         }
@@ -1148,6 +1296,31 @@ impl Group {
     /// grants no vote at first".
     pub(super) fn holds_votes(&self) -> bool {
         self.pace.timers.now() < self.hold.until
+    }
+
+    /// Whether this member is held from standing: it may have promised
+    /// another voter, and `Hold::stands` has not come.
+    fn waits_to_stand(&self) -> bool {
+        self.stands_unregistered()
+            || (!self.hold.campaigns && self.pace.timers.now() < self.hold.stands)
+    }
+
+    /// Whether this member's broker may not lead yet ([`Host::stands_after`]).
+    fn stands_unregistered(&self) -> bool {
+        self.stands_after
+            .as_ref()
+            .is_some_and(|after| !after.is_cancelled())
+    }
+
+    /// When the vote hold ends, and this member's jitter.
+    #[cfg(test)]
+    pub(super) fn hold_and_jitter(&self) -> (u64, u64) {
+        (self.hold.until, self.pace.jitter)
+    }
+
+    #[cfg(test)]
+    pub(super) fn now(&self) -> u64 {
+        self.pace.timers.now()
     }
 
     /// Mark this member as one a group reached an earlier copy of. Called
@@ -1381,6 +1554,7 @@ impl Group {
         body: Request,
         beat: Beat,
         report: Ask,
+        turn: Option<Turn>,
     ) -> Result<Reply, Refused> {
         let group = Arc::clone(self);
         // A granted pre-vote promises nothing, so it leaves the pace alone.
@@ -1390,7 +1564,7 @@ impl Group {
                 Request::Append(rpc) => Some(term_of(&rpc.vote)),
                 _ => None,
             };
-            let reply = group.answer(body, report).await?;
+            let reply = group.answer(body, report, turn).await?;
             match (&reply, term) {
                 (Reply::Append(Ok(_)), Some(term)) => {
                     group.pace.took(term, beat.gap, beat.seq);
@@ -1408,20 +1582,21 @@ impl Group {
     }
 
     /// Answer `body`. When it is an append whose leader asked for a report,
-    /// the report goes out as soon as the entries are written, while
-    /// openraft's answer waits for their fsync. An answer that is ready
-    /// first says more, and the report is dropped. A written-commit log
-    /// answers at the write, so it skips a relaxed leader's ask ([`Ask`]).
-    async fn answer(&self, body: Request, report: Ask) -> Result<Reply, Refused> {
+    /// the report goes out as soon as the entries are written. On a log
+    /// that fsyncs before it answers, an answer that is ready first says
+    /// more, and the report is dropped. A written-commit log answers at the
+    /// write, so its answer is the report and nothing else is sent: the
+    /// leader counts it ([`Reports::answered`]).
+    async fn answer(
+        self: &Arc<Self>,
+        body: Request,
+        report: Ask,
+        turn: Option<Turn>,
+    ) -> Result<Reply, Refused> {
         use openraft::entry::RaftEntry;
         use openraft::vote::RaftLeaderId;
-        let report = match report {
-            Ask::Nothing => false,
-            Ask::Written => true,
-            Ask::WrittenIfStrict => !self.log.written_commit(),
-        };
         let asked = match &body {
-            Request::Append(rpc) if report => rpc.entries.last().map(|last| {
+            Request::Append(rpc) if report == Ask::Written => rpc.entries.last().map(|last| {
                 let last = last.log_id();
                 let at = LogPoint {
                     term: last.leader_id.term,
@@ -1431,10 +1606,10 @@ impl Group {
             }),
             _ => None,
         };
-        let Some((leader, last)) = asked else {
-            return self.dispatch(body).await;
+        let Some((leader, last)) = asked.filter(|_| !self.log.written_commit()) else {
+            return self.dispatch(body, turn).await;
         };
-        let answer = self.dispatch(body);
+        let answer = self.dispatch(body, turn);
         let tell = self.tell_written(leader, last);
         tokio::pin!(answer, tell);
         let mut told = false;
@@ -1469,9 +1644,10 @@ impl Group {
             tracing::debug!(group = %self.id, error = %err, "no written report: its marker did not sync");
             return;
         }
-        let deadline = Duration::from_millis(self.pace.timers.heartbeat);
+        let deadline = self.pace.timers.peer_deadline;
         let request = RaftRequest {
             group: self.id.clone(),
+            reform_epoch: self.reform_epoch,
             to: leader,
             beat: Beat::default(),
             report: Ask::Nothing,
@@ -1486,7 +1662,9 @@ impl Group {
         let _ = tokio::time::timeout(deadline, self.transport.send(request)).await;
     }
 
-    async fn dispatch(&self, body: Request) -> Result<Reply, Refused> {
+    /// `turn`, on an append that carries entries, is its place among its
+    /// leader's: it goes to openraft once the ones before it are answered.
+    async fn dispatch(&self, body: Request, turn: Option<Turn>) -> Result<Reply, Refused> {
         let stopped = |reason: String| {
             let member = Addressee {
                 group: self.id.clone(),
@@ -1527,7 +1705,11 @@ impl Group {
                 self.pace.forget_leader();
                 false
             }
-            Request::Snapshot { .. } | Request::Written { .. } | Request::ReadIndex => false,
+            Request::Snapshot { .. }
+            | Request::Written { .. }
+            | Request::ReadIndex
+            | Request::Watched
+            | Request::BasePull { .. } => false,
         };
         if held && asks {
             // Dropped, not refused: the candidate asks again at its next
@@ -1543,9 +1725,21 @@ impl Group {
         match body {
             Request::Append(rpc) => {
                 self.lease.named(term_of(&rpc.vote));
-                self.raft
-                    .append_entries(rpc)
-                    .await
+                let entries = !rpc.entries.is_empty();
+                // The turn is held until openraft answers, so the next
+                // append from this leader reaches openraft after this one.
+                // A slow follower's flushes then run one after another.
+                if let Some(turn) = &turn {
+                    turn.wait().await;
+                }
+                let answer = self.raft.append_entries(rpc).await;
+                drop(turn);
+                // A member that took entries is no longer blank: a base it
+                // pulled must not replace them.
+                if entries && matches!(answer, Ok(Ok(_))) {
+                    self.base_pull.abandon();
+                }
+                answer
                     .map(Reply::Append)
                     .map_err(|err| stopped(err.to_string()))
             }
@@ -1591,7 +1785,19 @@ impl Group {
                     }
                     Piece::Whole(snapshot) if self.id.shard.kind == ShardKind::Stream => {
                         let bytes = Bytes::from(snapshot);
-                        if let Err(why) = stream_installable(&meta, &bytes) {
+                        let mut installable = stream_installable(&meta, &bytes, None);
+                        if installable.is_err() {
+                            let held = self.held_base().await;
+                            installable = stream_installable(&meta, &bytes, held);
+                            match (held, &installable) {
+                                (None, Err(_)) => self.pull_base(&meta, &bytes),
+                                (Some(held), Err(why)) => {
+                                    self.held_base_refused(held, &meta, &bytes, why).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Err(why) = installable {
                             tracing::error!(group = %self.id, member = %self.member, upto = ?meta.last_log_id, "refused a snapshot: {why}");
                             return Err(Refused::NoSnapshots(Box::new(Addressee {
                                 group: self.id.clone(),
@@ -1603,6 +1809,9 @@ impl Group {
                             restored: None,
                         };
                         self.hold.vote_may_change(Some(&vote));
+                        // Before the install, so a pull finishing under it
+                        // never signals a base to adopt over it.
+                        self.base_pull.abandon();
                         self.raft
                             .install_full_snapshot(vote, Snapshot { meta, snapshot })
                             .await
@@ -1634,7 +1843,7 @@ impl Group {
                         };
                         let snapshot = SnapshotData {
                             bytes,
-                            restored: Some(restored),
+                            restored: Some(Box::new(restored)),
                         };
                         self.hold.vote_may_change(Some(&vote));
                         self.raft
@@ -1645,6 +1854,9 @@ impl Group {
                     }
                 }
             }
+            Request::TransferLeader(_) if self.stands_unregistered() => Err(Refused::Unreachable(
+                "this member's broker has not registered, so it takes no leadership".to_string(),
+            )),
             Request::TransferLeader(req) => self
                 .raft
                 .handle_transfer_leader(req)
@@ -1664,11 +1876,189 @@ impl Group {
                 };
                 Ok(Reply::ReadIndex { index })
             }
+            Request::Watched => {
+                self.mark_watched();
+                Ok(Reply::Watched)
+            }
+            Request::BasePull {
+                from,
+                start,
+                max_bytes,
+                max_count,
+            } => self.serve_base(&from, start, max_bytes, max_count).await,
         }
     }
 
+    /// Start pulling this copy's re-form base, refused with the snapshot
+    /// `bytes`, from the snapshot's voters. Off the apply path, and never two
+    /// at once: the snapshot comes again while one runs. Once the base is
+    /// staged, [`Self::base_staged`] tells the runtime to reopen the member,
+    /// so the open adopts it.
+    fn pull_base(
+        &self,
+        meta: &openraft::type_config::alias::SnapshotMetaOf<ShardTypes>,
+        bytes: &[u8],
+    ) {
+        // No floor means the stream was never trimmed: the base starts at
+        // the log's start, and a voter's chunk raises it to what it serves.
+        let Ok(snapshot) = super::stream_snapshot::StreamSnapshot::decode(bytes) else {
+            return;
+        };
+        let floor = snapshot.purge.map_or(0, |purge| purge.floor);
+        let voters: Vec<MemberId> = meta
+            .last_membership
+            .membership()
+            .voter_ids()
+            .filter(|voter| *voter != self.member)
+            .collect();
+        let source = super::base_pull::TransportSource {
+            transport: Arc::clone(&self.transport),
+            group: self.id.clone(),
+            reform_epoch: self.reform_epoch,
+            from: self.member.clone(),
+            deadline: Duration::from_millis(self.pace.timers.election_max),
+        };
+        let dir = self.log.disk_log().dir().to_path_buf();
+        let config = self.log.disk_log().config().clone();
+        super::base_pull::spawn(
+            &self.runtime,
+            Arc::clone(&self.base_pull),
+            source,
+            voters,
+            dir,
+            config,
+            floor,
+            self.stop.clone(),
+            format!("{} of {}", self.member, self.id),
+        );
+    }
+
+    /// What this member's log holds of its copy's latest re-form base, when
+    /// it ends exactly at the base's last entry in the base's term. A learner
+    /// holds that once it has adopted a pulled base.
+    async fn held_base(&self) -> Option<HeldBase> {
+        let dir = self.log.disk_log().dir().to_path_buf();
+        let base =
+            felix_common::blocking::spawn(move || felix_storage::raft_copy::latest_base(&dir))
+                .await
+                .ok()?
+                .ok()??;
+        let last = base.base_last?;
+        // Below what openraft is shown: an adopted base is hidden from it
+        // until this install.
+        let entries = self
+            .log
+            .reader()
+            .base_page(last.index, last.index.saturating_add(2))
+            .await
+            .ok()?;
+        let [entry] = entries.as_slice() else {
+            return None;
+        };
+        (entry.log_id.index == last.index && entry.log_id.leader_id.term == last.term).then(|| {
+            HeldBase {
+                first: self.log.disk_log().base_offset(),
+                last: last.index,
+                first_index: base.first_index,
+            }
+        })
+    }
+
+    /// The gap snapshot was refused although this copy holds a base, which
+    /// no later snapshot of this epoch will match either. Logged and
+    /// counted, rate-limited; once refused long enough the base is dropped
+    /// at the next open so a pull runs again, a bounded number of times per
+    /// epoch with a growing wait. See `docs/per-shard-raft.md`, "A new
+    /// member of a re-formed group".
+    async fn held_base_refused(
+        &self,
+        held: HeldBase,
+        meta: &openraft::type_config::alias::SnapshotMetaOf<ShardTypes>,
+        bytes: &[u8],
+        why: &str,
+    ) {
+        let reason = held_refusal(held, meta, bytes);
+        metrics::counter!(HELD_BASE_REFUSALS_TOTAL, "reason" => reason).increment(1);
+        let (refused_for, warn, check) = self.base_pull.held_refused();
+        if warn {
+            tracing::warn!(group = %self.id, member = %self.member, reason, refused_secs = refused_for.as_secs(), "a learner holding its re-formed base cannot install the gap snapshot: {why}");
+        }
+        if !check {
+            return;
+        }
+        let dir = self.log.disk_log().dir().to_path_buf();
+        let first_index = held.first_index;
+        let asked = felix_common::blocking::spawn(move || {
+            felix_storage::raft_copy::request_discard(&dir, first_index, refused_for)
+        })
+        .await;
+        match asked {
+            Ok(Ok(felix_storage::raft_copy::BaseDiscard::Requested(n))) => {
+                tracing::warn!(group = %self.id, member = %self.member, reason, discards = n, "dropping the held re-formed base so the learner pulls it again");
+                self.base_pull.discard();
+            }
+            Ok(Ok(felix_storage::raft_copy::BaseDiscard::Exhausted)) => {
+                if self.base_pull.exhausted() {
+                    tracing::warn!(group = %self.id, member = %self.member, reason, discards = felix_storage::raft_copy::MAX_BASE_DISCARDS, "gave up copying the re-formed base for this epoch: the gap snapshot never installed over it ({why}); the member stays a learner");
+                }
+            }
+            Ok(Ok(felix_storage::raft_copy::BaseDiscard::Wait)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(group = %self.id, member = %self.member, error = %err, "could not ask to drop the held re-formed base");
+            }
+            Err(err) => {
+                tracing::warn!(group = %self.id, member = %self.member, error = %err, "could not ask to drop the held re-formed base");
+            }
+        }
+    }
+
+    /// True once this copy must close and open again: its re-form base is
+    /// staged whole for the open to adopt, or the base it holds is to be
+    /// dropped.
+    pub(crate) fn base_staged(&self) -> bool {
+        self.base_pull.staged()
+    }
+
+    /// A chunk of this copy's re-form base for the learner `from`. Read
+    /// from the log alone, so it waits on no apply, publish or flush.
+    async fn serve_base(
+        &self,
+        from: &MemberId,
+        start: u64,
+        max_bytes: u32,
+        max_count: u32,
+    ) -> Result<Reply, Refused> {
+        if self.id.shard.kind != ShardKind::Stream {
+            return Err(Refused::Unreachable(
+                "only a stream group serves a base".into(),
+            ));
+        }
+        let dir = self.log.disk_log().dir().to_path_buf();
+        let base =
+            felix_common::blocking::spawn(move || felix_storage::raft_copy::latest_base(&dir))
+                .await
+                .map_err(|err| Refused::Unreachable(err.to_string()))?
+                .map_err(|err| Refused::Unreachable(err.to_string()))?;
+        // The oldest entry on disk, not the log's first index: a re-formed
+        // voter's purged id sits at the gap's end, with the base below it.
+        let disk = self.log.disk_log().clone();
+        let floor = move |base: u64| disk.base_offset().max(disk.floor_as_of(base));
+        let mut reader = self.log.reader();
+        let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
+            .await
+            .map_err(|why| {
+                tracing::warn!(group = %self.id, member = %self.member, learner = %from, start, "refused a base pull: {why}");
+                Refused::Unreachable(why)
+            })?;
+        Ok(Reply::Base {
+            floor: chunk.floor,
+            entries: chunk.entries,
+        })
+    }
+
     /// Queue `batch` behind every batch queued before it and answer where
-    /// it landed, once its records are as far as `batch.ack` asks.
+    /// it landed, once its records are as far as `batch.ack` asks, or at
+    /// its apply when `heard` says so.
     ///
     /// The batch is queued by the call, not by the first poll of what it
     /// returns. Dropping that future takes nothing back: the batch is still
@@ -1682,39 +2072,53 @@ impl Group {
     pub(crate) fn propose(
         &self,
         batch: Batch,
+        heard: Heard,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
         #[cfg(any(test, feature = "testing"))]
         self.proposed.fetch_add(1, Ordering::Relaxed);
         let split = match self.cache {
             Some(_) => Err(propose::not_a_stream()),
-            None => propose::split(batch),
+            None => propose::split(batch).map(|(proposal, mut waiting)| {
+                waiting.heard = heard;
+                (proposal, waiting)
+            }),
         };
         self.queue(split)
     }
 
-    /// Queue one consumer-group write, `entry` being its encoded
-    /// [`felix_broker::GroupEntry`], written only while this member leads
-    /// `term`. A cache shard has no groups and refuses it.
+    /// Queue consumer-group writes, each an encoded
+    /// [`felix_broker::GroupEntry`], appended together at consecutive
+    /// indexes only while this member leads `term`. A cache shard has no
+    /// groups and refuses them.
+    ///
+    /// An `Err` here means the write never reached the proposer, so nothing
+    /// was appended; the future's errors come after it may have been.
     pub(crate) fn propose_group(
         &self,
-        entry: Bytes,
+        entries: Vec<Bytes>,
         timestamp_micros: u64,
         term: u64,
-    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
+    ) -> Result<impl Future<Output = Result<Written, Unacknowledged>> + Send + use<>, CommitError>
+    {
         let split = match self.cache {
             Some(_) => Err(propose::not_a_stream()),
-            None => propose::split_group(entry, timestamp_micros, term),
+            None => propose::split_group(entries, timestamp_micros, term),
         };
+        // The gate answers as a write whose append is not known, without
+        // sending it.
         #[cfg(test)]
-        let split = match self
+        let gated = self
             .gate
             .unknown_groups
             .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            true => Err(propose::unknown()),
-            false => split,
+            .then(propose::unknown);
+        #[cfg(not(test))]
+        let gated: Option<CommitError> = None;
+        let acknowledged = match gated {
+            Some(unknown) => Err(unknown),
+            None => Ok(self.acknowledge(self.send(split)?)),
         };
-        self.queue(split)
+        Ok(async move { acknowledged?.await })
     }
 
     /// A stream shard's consumer groups, as this member has applied them.
@@ -1726,19 +2130,33 @@ impl Group {
         &self,
         split: Result<(Proposal, Waiting), CommitError>,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-        let waiting = if self.stop.is_cancelled() {
-            Err(propose::stopped())
-        } else {
-            split.and_then(|(proposal, waiting)| {
-                let queued = self.proposer().send(proposal);
-                queued.map(|()| waiting).map_err(|_| propose::stopped())
-            })
-        };
+        let acknowledged = self.send(split).map(|waiting| self.acknowledge(waiting));
+        async move { acknowledged?.await }
+    }
+
+    /// Hand a split write to the proposer.
+    fn send(
+        &self,
+        split: Result<(Proposal, Waiting), CommitError>,
+    ) -> Result<Waiting, CommitError> {
+        if self.stop.is_cancelled() {
+            return Err(propose::stopped());
+        }
+        let (proposal, waiting) = split?;
+        let queued = self.proposer().send(proposal);
+        queued.map(|()| waiting).map_err(|_| propose::stopped())
+    }
+
+    /// The answer to a write [`Self::send`] queued.
+    fn acknowledge(
+        &self,
+        waiting: Waiting,
+    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
         let positions = self.positions.clone();
         let flushed = self.flushed_waiters.clone();
         let leading = self.leadership.watch(&self.raft);
         let stop = self.stop.clone();
-        async move { propose::acknowledged(waiting?, positions, flushed, leading, stop).await }
+        propose::acknowledged(waiting, positions, flushed, leading, stop)
     }
 
     /// The member's copy, for deciding whether a kept copy of an earlier
@@ -1747,9 +2165,37 @@ impl Group {
         &self.copy
     }
 
+    /// Why the member's core stopped, if it stopped on a storage error.
+    pub(crate) fn storage_failure(&self) -> Option<String> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        match &self.raft.metrics().borrow_watched().running_state {
+            Err(openraft::error::Fatal::StorageError(err)) => Some(err.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Note that the registry no longer holds this member open. Called
+    /// under the registry's lock, so it is set before anyone else can open
+    /// the shard again.
+    pub(crate) fn release(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
+    /// Whether the registry still holds this member open: what a lookup
+    /// of the shard would find.
+    pub(crate) fn held(&self) -> bool {
+        !self.released.load(Ordering::Acquire)
+    }
+
     /// Cancelled when the member is shut down.
     pub(crate) fn stopped(&self) -> CancellationToken {
         self.stop.clone()
+    }
+
+    /// Where this group's tasks run: its group thread, or the runtime it
+    /// was opened on.
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
     }
 
     /// The commit table as the state machine publishes it.
@@ -1763,9 +2209,10 @@ impl Group {
         self.skips.claim(&self.commits)
     }
 
-    /// One past the last offset this member knows committed. It moves when
-    /// the state machine applies an entry, so it never passes the commit
-    /// index, on a leader or a follower.
+    /// One past the last offset this member knows committed, or the first
+    /// piece of a conditional batch still undecided there. It moves when the
+    /// state machine applies an entry, so it never passes the commit index,
+    /// on a leader or a follower. See [`Commits::read_bound`].
     pub(crate) fn read_bound(&self) -> u64 {
         self.commits.borrow().read_bound()
     }
@@ -1781,6 +2228,16 @@ impl Group {
         &self,
         written: Written,
         timeout: Duration,
+    ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
+        self.await_commit_within(written, Some(timeout))
+    }
+
+    /// [`Self::await_commit`] with no deadline: only the commit, a lost
+    /// leadership or the member's stop ends it.
+    pub(crate) fn await_commit_within(
+        &self,
+        written: Written,
+        timeout: Option<Duration>,
     ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
         commit::committed(
             written,
@@ -1812,6 +2269,11 @@ impl Group {
                 index,
             });
         let reports = Arc::clone(&self.reports);
+        if early.is_some() {
+            // Here, not in the arm below: the commit is polled first and
+            // can win before that arm ever runs.
+            reports.want();
+        }
         let answered = Arc::clone(&self.answered);
         let raft = self.raft.clone();
         let me = self.member.clone();
@@ -1917,6 +2379,7 @@ impl Group {
         let deadline = tokio::time::Instant::now() + patience;
         let request = RaftRequest {
             group: self.id.clone(),
+            reform_epoch: self.reform_epoch,
             to: leader,
             beat: Beat::default(),
             report: Ask::Nothing,
@@ -1962,10 +2425,7 @@ impl Group {
             let metrics = metrics.borrow_watched();
             metrics.local_committed.map_or(0, |id| id.index + 1)
         };
-        let answered = *self.answered.lock();
-        let answered = answered
-            .filter(|at| at.term == term)
-            .map_or(0, |at| at.index + 1);
+        let answered = self.answered_end(term);
         #[cfg(test)]
         self.lease_reads.fetch_add(1, Ordering::Relaxed);
         Some(committed.max(answered))
@@ -1991,16 +2451,24 @@ impl Group {
     }
 
     /// One past the index a reader of `term` must have applied: the read
-    /// index, or past it a write answered on a written majority. That write
-    /// is of this term and on a majority, so it commits unless this member
-    /// stops leading. Shared by this leader's reads and its followers'.
+    /// index, or past it a write of `term` already answered
+    /// ([`Group::answered_end`]). Shared by this leader's reads and its
+    /// followers'.
     async fn confirmed_index(&self, term: u64) -> Result<u64, CommitError> {
         let bound = self.read_index(term).await?;
-        let answered = *self.answered.lock();
-        let answered = answered
-            .filter(|at| at.term == term)
-            .map_or(0, |at| at.index + 1);
-        Ok(bound.max(answered))
+        Ok(bound.max(self.answered_end(term)))
+    }
+
+    /// One past the last write of `term` a publisher was told was taken,
+    /// on a written majority or on this leader's lease, before its commit.
+    /// A read that starts after that answer waits for the entry: it commits
+    /// unless this member stops leading `term`, and then the read fails.
+    fn answered_end(&self, term: u64) -> u64 {
+        let ours = |mark: Option<LogPoint>| {
+            mark.filter(|at| at.term == term)
+                .map_or(0, |at| at.index + 1)
+        };
+        ours(*self.answered.lock()).max(ours(*self.acked_on_lease.lock()))
     }
 
     /// One past the index a reader must have applied before it reads: the
@@ -2020,19 +2488,31 @@ impl Group {
         }
         let timers = self.pace.timers;
         let patience = Duration::from_millis(timers.election_max);
-        let unanswered = CommitError::TimedOut {
+        let started = tokio::time::Instant::now();
+        // The error names how long the read waited.
+        let unanswered = || CommitError::TimedOut {
             what: "read",
-            timeout: patience,
+            timeout: started.elapsed().min(patience),
         };
-        let deadline = tokio::time::Instant::now() + patience;
+        let mut deadline = started + patience;
+        // A majority answers a round within a lease or is not there. Held to
+        // the election timeout instead, a leader cut off from every peer
+        // keeps each group call waiting that long before it can refuse.
+        let round_limit = Duration::from_millis(timers.lease.max(timers.heartbeat)).min(patience);
+        // A round that found no majority may have sent its last heartbeat
+        // too late to hear the answer. One peer deadline past the first
+        // round covers that answer and still refuses a cut-off leader early.
+        let unanswered_by = started + round_limit + timers.peer_deadline;
+        let _waiting = self.reading.enter();
         loop {
             let raft = self.raft.clone();
             let stop = self.stop.clone();
-            let entered =
-                self.reads
-                    .enter(&self.runtime, patience, Round::QuorumNotEnough, move || {
-                        read_round(raft.clone(), stop.clone())
-                    });
+            let entered = self.reads.enter(
+                &self.runtime,
+                round_limit,
+                Round::QuorumNotEnough,
+                move || read_round(raft.clone(), stop.clone()),
+            );
             // A read that arrives during a round waits for the next one too,
             // so the bound is on the wait, not on one round.
             let round = tokio::select! {
@@ -2046,7 +2526,7 @@ impl Group {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     }
-                    Err(_) => return Err(unanswered),
+                    Err(_) => return Err(unanswered()),
                 },
             };
             match round {
@@ -2057,14 +2537,15 @@ impl Group {
                     ));
                 }
                 Round::LeaseExpired => {}
+                // Asked again, a fresh round that needs its own majority.
+                Round::QuorumNotEnough => deadline = deadline.min(unanswered_by),
                 Round::NotLeader => return Err(lost("this broker does not lead the shard")),
-                Round::QuorumNotEnough => return Err(unanswered),
                 Round::Stopped => return Err(propose::stopped()),
             }
             // The leader is still the leader. Ask for a heartbeat, wait for
             // a majority to answer it, and ask again.
             if tokio::time::Instant::now() >= deadline {
-                return Err(unanswered);
+                return Err(unanswered());
             }
             let _ = self.raft.trigger().heartbeat().await;
             let answered = lead::quorum_answered(&self.raft);
@@ -2165,6 +2646,24 @@ impl Group {
         self.lease.admit(term, view).map_err(propose::lost)
     }
 
+    /// [`Self::admit_local_ack`] for `written`, which once admitted is
+    /// noted before the caller answers on it, as `await_quorum` notes a
+    /// written majority.
+    pub(crate) fn admit_local_ack_of(&self, written: Written) -> Result<(), CommitError> {
+        self.admit_local_ack(written.generation)?;
+        if let Some(index) = written.end.checked_sub(1) {
+            let at = LogPoint {
+                term: written.generation,
+                index,
+            };
+            let mut acked = self.acked_on_lease.lock();
+            if acked.is_none_or(|was| (was.term, was.index) < (at.term, at.index)) {
+                *acked = Some(at);
+            }
+        }
+        Ok(())
+    }
+
     /// The term this member has the shard open in.
     pub(crate) fn open_term(&self) -> Option<u64> {
         let lead = self.leadership.lead();
@@ -2181,7 +2680,7 @@ impl Group {
         self.proposals.get_or_init(|| {
             let (queue, queued) = mpsc::unbounded_channel();
             // Ends on `stop`, or when this group and its queue are dropped.
-            self.runtime.spawn(propose::run(
+            let run = propose::run(
                 self.raft.clone(),
                 Arc::clone(&self.pace),
                 queued,
@@ -2199,7 +2698,13 @@ impl Group {
                     clock: Arc::clone(&self.clock),
                     last: 0,
                 }),
-            ));
+            );
+            #[cfg(test)]
+            let run = propose::Polled {
+                run: Box::pin(run),
+                gate: Arc::clone(&self.gate),
+            };
+            self.runtime.spawn(run);
             queue
         })
     }
@@ -2220,7 +2725,9 @@ impl Group {
     ) -> Result<(), CommitError> {
         self.cache_group()?;
         let queued = self.queue(propose::split_cache(writes)).await;
-        let written = queued.map_err(|unacked| unacked.error)?;
+        // `told` keeps a refusal made before the append distinct, so the
+        // caller can answer it as safe to send again.
+        let written = queued.map_err(propose::Unacknowledged::told)?;
         // The state machine folds an entry in before it publishes it.
         self.await_commit(written, timeout).await
     }
@@ -2249,7 +2756,9 @@ impl Group {
             CacheCommand::Put { request, .. }
             | CacheCommand::Delete { request, .. }
             | CacheCommand::Add { request, .. } => Some(*request),
-            CacheCommand::Expire { .. } | CacheCommand::Retire { .. } => None,
+            CacheCommand::Expire { .. } | CacheCommand::Retire { .. } | CacheCommand::Watched => {
+                None
+            }
         };
         self.cache_commit(vec![Unstamped { command, ttl }], timeout)
             .await?;
@@ -2278,7 +2787,7 @@ impl Group {
         // Applied through `bound - 1`; a bound of 0 holds at once.
         let index = bound.saturating_sub(1);
         let applied = self.applied.wait_for(&self.commits, index, |commits| {
-            (commits.read_bound() >= bound).then_some(())
+            (commits.applied_end() >= bound).then_some(())
         });
         tokio::select! {
             biased;
@@ -2289,6 +2798,234 @@ impl Group {
                 timeout,
             }),
         }
+    }
+
+    /// A cache watch's live edge on this member, one past the last entry
+    /// applied, and every value `keep` takes below it, read under one hold
+    /// of the state's lock. `None` in a stream shard's group.
+    pub(crate) fn cache_watch_point(
+        &self,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Option<(u64, Vec<(String, super::cache::Watched)>)> {
+        let cache = self.cache.as_ref()?;
+        self.watch_signal.saw();
+        self.signal_watched();
+        let state = cache.read();
+        Some((state.applied() + 1, state.watched_entries(keep)))
+    }
+
+    /// A resuming cache watch's live edge on this member and every kept
+    /// change in `[from, edge)` that `keep` takes, read under one hold of
+    /// the state's lock. The changes are `None` when some from `from` on are
+    /// no longer kept. `None` in a stream shard's group.
+    pub(crate) fn cache_replay(
+        &self,
+        from: u64,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Option<(u64, Option<Vec<super::cache::Change>>)> {
+        let cache = self.cache.as_ref()?;
+        self.watch_signal.saw();
+        self.signal_watched();
+        // Record from the edge, read under the same lock, so a resume at or
+        // past it is a replay even when the mark it just asked for lands
+        // before the handler would read the edge again.
+        let mut state = cache.write();
+        state.watch_ended((self.clock)());
+        Some((state.applied() + 1, state.recent_since(from, keep)))
+    }
+
+    /// Every change in `[from, tail)` that `keep` takes, folded from the
+    /// log above the stored snapshot, for a resume [`Self::cache_replay`]
+    /// kept no changes for. `tail` is the edge that call read. `None` when
+    /// the snapshot covers `from` or the read failed: the watch is then
+    /// resnapshotted.
+    pub(crate) async fn cache_replay_from_log(
+        &self,
+        from: u64,
+        tail: u64,
+        keep: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Option<Vec<super::cache::Change>> {
+        self.cache.as_ref()?;
+        // Answered from the covered index alone, so a resnapshot neither
+        // reads the file nor waits behind a replay.
+        if self.snapshots.covers().is_some_and(|id| id.index >= from) {
+            return None;
+        }
+        // Waiting, not failing: a waiter that falls behind meanwhile ends
+        // as lagged and the handler resnapshots it instead.
+        let _permit = self.log_replays.acquire().await.ok()?;
+        match machine::replay_from_log(&self.snapshots, self.log.reader(), from, tail, keep).await {
+            Ok(changes) => changes,
+            Err(err) => {
+                tracing::warn!(group = %self.id, error = %err, "a cache watch's replay from the log failed");
+                None
+            }
+        }
+    }
+
+    /// [`machine::replay_from_log`] on this group's store and log, with its
+    /// error, for tests that tell a refusal from a failed read.
+    #[cfg(test)]
+    pub(super) async fn replay_from_log(
+        &self,
+        from: u64,
+        tail: u64,
+    ) -> std::io::Result<Option<Vec<super::cache::Change>>> {
+        machine::replay_from_log(&self.snapshots, self.log.reader(), from, tail, &|_| true).await
+    }
+
+    /// Every permit for a replay from the log, so a test can hold resumes
+    /// at the bound.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) async fn hold_log_replays(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.log_replays)
+            .acquire_many_owned(LOG_REPLAYS as u32)
+            .await
+            .expect("never closed")
+    }
+
+    /// Take a snapshot of what this member has applied and return the entry
+    /// the stored one covers, or `None` if none covers it within 10 s.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) async fn snapshot_applied(&self) -> Option<u64> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let applied = self.raft.metrics().borrow_watched().last_applied?.index;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Asked again: a build can be deferred while the last one folds back.
+        loop {
+            self.raft.trigger().snapshot().await.ok()?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(covered) = self.snapshots.covers().filter(|id| id.index >= applied) {
+                return Some(covered.index);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    /// A cache watch of this group's shard ended here: keep recording for a
+    /// window, so the client's resume can be replayed.
+    pub(crate) fn cache_watch_ended(&self) {
+        if let Some(cache) = &self.cache {
+            self.watch_signal.saw();
+            cache.write().watch_ended((self.clock)());
+            self.signal_watched();
+        }
+    }
+
+    /// If a watch here was active since the applied state last held a
+    /// fresh mark, have one appended: this member's own when it leads, or
+    /// its leader's when asked. Called when a watch joins or ends, on each
+    /// applied run and on the tick. Asked again every [`MARK_RETRY_MICROS`]
+    /// until a mark is applied here, so a lost ask or a failover costs a
+    /// retry, never a member that silently stops recording. An unwatched
+    /// shard never gets past the first load.
+    fn signal_watched(&self) {
+        let Some(seen) = self.watch_signal.unmarked() else {
+            return;
+        };
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let now = (self.clock)();
+        let Some(wants) = cache.try_read().map(|state| state.wants_mark(now)) else {
+            return;
+        };
+        if !wants {
+            self.watch_signal.marked(seen);
+            return;
+        }
+        if self.leads() {
+            self.mark_watched();
+            return;
+        }
+        let asked_at = &self.watch_signal.asked_at;
+        let last = asked_at.load(Ordering::Relaxed);
+        if last != 0 && now < last.saturating_add(MARK_RETRY_MICROS) {
+            return;
+        }
+        asked_at.store(now, Ordering::Relaxed);
+        use openraft::async_runtime::watch::WatchReceiver;
+        let leader = self.raft.metrics().borrow_watched().current_leader.clone();
+        let Some(leader) = leader.filter(|leader| *leader != self.member) else {
+            return;
+        };
+        let deadline = self.pace.timers.peer_deadline;
+        let request = RaftRequest {
+            group: self.id.clone(),
+            reform_epoch: self.reform_epoch,
+            to: leader,
+            beat: Beat::default(),
+            report: Ask::Nothing,
+            deadline,
+            body: Request::Watched,
+        };
+        let transport = Arc::clone(&self.transport);
+        // A lost ask is asked again: the applied state shows no fresh mark.
+        self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(deadline, transport.send(request)).await;
+        });
+    }
+
+    /// Append a [`CacheCommand::Watched`] if this member leads with the
+    /// shard open and the last mark it applied keeps members recording for
+    /// less than a window more. One in flight at a time, so a watched
+    /// shard costs about one entry a window.
+    fn mark_watched(&self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let now = (self.clock)();
+        if self.open_term().is_none() || !cache.read().wants_mark(now) {
+            return;
+        }
+        let last = self.marked_at.load(Ordering::Relaxed);
+        if last != 0 && now < last.saturating_add(MARK_RETRY_MICROS) {
+            return;
+        }
+        self.marked_at.store(now, Ordering::Relaxed);
+        let mark = vec![Unstamped {
+            command: CacheCommand::Watched,
+            ttl: 0,
+        }];
+        // Queued by the call; nothing waits on it. A mark that does not
+        // commit is asked for again.
+        drop(self.queue(propose::split_cache(mark)));
+    }
+
+    /// Free the changes a cache group kept for watches once its window has
+    /// passed with no watch. Never waits on apply.
+    fn stop_lapsed_recording(&self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let now = (self.clock)();
+        if cache
+            .try_read()
+            .is_some_and(|state| state.recording_lapsed(now))
+            && let Some(mut state) = cache.try_write()
+        {
+            state.stop_lapsed_recording(now);
+        }
+    }
+
+    /// End `observer`'s watches of this cache group at the live edge, to be
+    /// carried on elsewhere. Under the state's lock, so no change lands
+    /// between the edge and the ending.
+    pub(crate) fn end_cache_watches(&self, observer: &dyn felix_storage::CacheObserver) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let state = cache.read();
+        let shard = &self.id.shard;
+        observer.cache_unserved(
+            &shard.tenant_id,
+            &shard.namespace,
+            &shard.stream,
+            shard.shard,
+            state.applied() + 1,
+        );
     }
 
     /// `key`'s value and version, if it has an unexpired one.
@@ -2379,7 +3116,12 @@ impl Group {
         self.runtime.spawn(async move {
             loop {
                 let wait = match group.upgrade() {
-                    Some(group) => group.expire().await,
+                    Some(group) => {
+                        // Here as well as on the tick: an idle follower
+                        // hearing its leader is not ticked.
+                        group.signal_watched();
+                        group.expire().await
+                    }
                     None => return,
                 };
                 let due = async {
@@ -2431,6 +3173,9 @@ impl Group {
     /// already on disk; nothing is written here.
     pub(crate) async fn shutdown(&self) {
         self.stop.cancel();
+        // An append waiting out a full disk would hold the stop for up to
+        // its retry limit.
+        self.log.stop_retrying();
         if let Err(err) = self.raft.shutdown().await {
             tracing::warn!(group = %self.id, member = %self.member, error = %err, "a Raft group did not stop cleanly");
         }
@@ -2465,13 +3210,7 @@ impl Group {
         // an append that publishes in between, and that append behind the
         // first: the caller and the member's log would both stop for good.
         let positions = *self.positions.borrow();
-        // Pre-vote keeps a cut-off member at its term, so openraft names the
-        // last leader forever. A follower counts on it only as long as it
-        // would refuse a pre-vote for it.
-        let live = match metrics.state {
-            ServerState::Leader => self.leads_heard(&metrics),
-            _ => self.pace.follows_live_leader(self.pace.timers.now()),
-        };
+        let live = self.leader_live(&metrics);
         let leader_hint = metrics.current_leader.clone();
         GroupStatus {
             member: self.member.clone(),
@@ -2490,18 +3229,141 @@ impl Group {
         }
     }
 
+    /// Whether the leader openraft names is one this member counts on now.
+    /// Pre-vote keeps a cut-off member at its term, so openraft names the
+    /// last leader forever. A follower counts on it only as long as it
+    /// would refuse a pre-vote for it.
+    fn leader_live(&self, metrics: &openraft::RaftMetrics<ShardTypes>) -> bool {
+        match metrics.state {
+            ServerState::Leader => self.leads_heard(metrics),
+            _ => self.pace.follows_live_leader(self.pace.timers.now()),
+        }
+    }
+
+    /// [`GroupStatus::leader`]`.is_some()`, read without cloning the metrics.
+    pub(crate) fn hears_leader(&self) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let live = self.leader_live(&metrics);
+        live && metrics.current_leader.is_some()
+    }
+
+    /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`], read from one
+    /// borrow of the metrics without cloning them.
+    pub(crate) fn leader_hint(&self) -> (Option<MemberId>, u64) {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        (metrics.current_leader.clone(), metrics.current_term)
+    }
+
     /// The committed log id, while this member leads its group.
     pub(crate) fn led_commit(&self) -> Option<LogPoint> {
+        self.led_report().map(|(at, _)| at)
+    }
+
+    /// The committed log id while this member leads, with the group's
+    /// voters when its membership is committed at that id and not joint.
+    /// One read of the metrics, so the voters are never newer than the id.
+    pub(crate) fn led_report(&self) -> Option<(LogPoint, Option<BTreeSet<MemberId>>)> {
         use openraft::async_runtime::watch::WatchReceiver;
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
         if metrics.running_state.is_err() || metrics.state != ServerState::Leader {
             return None;
         }
-        metrics.local_committed.as_ref().map(|id| LogPoint {
+        let committed = metrics.local_committed.as_ref()?;
+        let at = LogPoint {
+            term: **committed.committed_leader_id(),
+            index: committed.index,
+        };
+        let stored = &metrics.membership_config;
+        let voters = (stored.membership().get_joint_config().len() == 1
+            && stored
+                .log_id()
+                .as_ref()
+                .is_none_or(|id| id.index <= committed.index))
+        .then(|| stored.membership().voter_ids().collect());
+        Some((at, voters))
+    }
+
+    /// The furthest entry this member acknowledged while it leads, with
+    /// the term it leads: its commit index or applied index, or past them a
+    /// write of its term answered on a written majority or on its lease
+    /// before the commit. A backup point reads it, so a write answered
+    /// before the read is at or below it. Every mark is an entry of this
+    /// leader's log; one on a written majority is in every later leader's
+    /// log too. `None` while it does not lead or has committed nothing.
+    pub(crate) fn led_acked(&self) -> Option<(u64, LogPoint)> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let (term, committed) = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            if metrics.running_state.is_err() || metrics.state != ServerState::Leader {
+                return None;
+            }
+            let committed = metrics.local_committed.as_ref()?;
+            let at = LogPoint {
+                term: **committed.committed_leader_id(),
+                index: committed.index,
+            };
+            (metrics.vote.leader_id().term(), at)
+        };
+        // Read after the commit, so a mark set before it is seen. A commit
+        // answers on the apply watch, which the metrics may trail.
+        let applied = self.commits.borrow().applied();
+        let ours = |mark: Option<LogPoint>| mark.filter(|at| at.term == term);
+        let furthest = [
+            applied,
+            ours(*self.answered.lock()),
+            ours(*self.acked_on_lease.lock()),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(committed, |a, b| if b.index > a.index { b } else { a });
+        Some((term, furthest))
+    }
+
+    /// Replication to every other member, while this member leads. Read
+    /// from openraft's metrics, so a member it is not replicating to yet
+    /// is absent.
+    pub(crate) fn followers(&self) -> Option<Vec<FollowerProgress>> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.state != ServerState::Leader {
+            return None;
+        }
+        let voters: BTreeSet<MemberId> =
+            metrics.membership_config.membership().voter_ids().collect();
+        let live = self.pace.live(metrics.current_term);
+        let followers = metrics
+            .replication
+            .as_ref()?
+            .iter()
+            .filter(|(member, _)| **member != self.member)
+            .map(|(member, matched)| FollowerProgress {
+                member: member.clone(),
+                voter: voters.contains(member),
+                matched: matched.as_ref().map(|id| id.index),
+                live: live.contains(member),
+            })
+            .collect();
+        Some(followers)
+    }
+
+    /// The voter sets of the last membership in this member's log, and the
+    /// entry it is from. See [`super::GroupRuntime::voter_sets`].
+    pub(crate) fn voter_sets(&self) -> (Vec<BTreeSet<MemberId>>, Option<LogPoint>) {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let stored = &metrics.membership_config;
+        let at = stored.log_id().as_ref().map(|id| LogPoint {
             term: **id.committed_leader_id(),
             index: id.index,
-        })
+        });
+        (stored.membership().get_joint_config().clone(), at)
     }
 
     pub(crate) fn voters(&self) -> BTreeSet<MemberId> {
@@ -2513,6 +3375,7 @@ impl Group {
 
     /// Every member of the latest membership this member holds, voters and
     /// learners.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn members(&self) -> BTreeSet<MemberId> {
         use openraft::async_runtime::watch::WatchReceiver;
         let metrics = self.raft.metrics();
@@ -2522,6 +3385,95 @@ impl Group {
             .voter_ids()
             .chain(membership.learner_ids())
             .collect()
+    }
+
+    /// Why a message from a connection bound to broker `from` is refused,
+    /// or `None` when it may be answered. `named` is the member the message
+    /// says sent it; a read index names none, and then any copy of `from`
+    /// will do. The sender must be a voter or learner of this member's
+    /// effective or committed membership, every set of a joint one
+    /// included. Otherwise it is not of the group, and answering would let
+    /// it raise this member's term, take its vote or truncate its log. A
+    /// copy that holds no membership yet cannot know its leader, so it
+    /// takes the message only from a broker its [`Admission`] says is in
+    /// the group now, and from no one without one. A member also takes one
+    /// from a broker the control plane places in the group now, which a
+    /// member that missed the change adding it does not know. The
+    /// membership half of the runtime's admission check, its only caller.
+    /// See `docs/threat-model-internal.md`.
+    pub(crate) async fn outsider(
+        &self,
+        from: &str,
+        named: Option<&MemberId>,
+        admission: Option<&Admission>,
+    ) -> Option<Refused> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let sends = {
+            let from: Arc<str> = from.into();
+            let named = named.cloned();
+            move |id: &MemberId| match &named {
+                Some(named) => id == named,
+                None => *id.broker == *from,
+            }
+        };
+        {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            let membership = metrics.membership_config.membership();
+            if membership
+                .voter_ids()
+                .chain(membership.learner_ids())
+                .any(|id| sends(&id))
+            {
+                return None;
+            }
+        }
+        // The metrics can trail the core, and hold only the effective set.
+        let known = self
+            .raft
+            .with_raft_state(move |state| {
+                let sets = &state.membership_state;
+                let effective = sets.effective().membership();
+                let committed = sets.committed().membership();
+                let mut ids = effective
+                    .voter_ids()
+                    .chain(effective.learner_ids())
+                    .chain(committed.voter_ids())
+                    .chain(committed.learner_ids())
+                    .peekable();
+                if ids.peek().is_none() {
+                    return Known::Blank;
+                }
+                if ids.any(|id| sends(&id)) {
+                    Known::Member
+                } else {
+                    Known::Outsider
+                }
+            })
+            .await
+            .unwrap_or(Known::Outsider);
+        match known {
+            Known::Member => return None,
+            Known::Blank if admission.is_some_and(|admitted| admitted.blank.contains(from)) => {
+                return None;
+            }
+            Known::Outsider
+                if admission.is_some_and(|admitted| admitted.current.contains(from)) =>
+            {
+                return None;
+            }
+            Known::Blank | Known::Outsider => {}
+        }
+        tracing::warn!(
+            from,
+            named = ?named,
+            group = %self.id,
+            "refusing a Raft message from a broker outside the group's membership",
+        );
+        Some(Refused::Unreachable(format!(
+            "broker {from} is not a member of group {}",
+            self.id
+        )))
     }
 
     pub(crate) fn positions(&self) -> tokio::sync::watch::Receiver<LogPositions> {
@@ -2555,12 +3507,13 @@ impl Group {
         command: super::types::Command,
         term: u64,
     ) -> impl Future<Output = bool> + use<> {
-        use futures::StreamExt;
         let raft = self.raft.clone();
         async move {
-            let sent = propose::write(&raft, vec![command], Some(term)).await;
-            let mut results = sent.expect("running");
-            matches!(results.next().await, Some(Ok(Ok(_))))
+            let (to, told) = tokio::sync::oneshot::channel();
+            let responders = propose::respond(vec![(1, to)], true);
+            let sent = propose::write(&raft, vec![command], responders, Some(term)).await;
+            sent.expect("running");
+            matches!(told.await, Ok(Ok(_)))
         }
     }
 
@@ -2587,6 +3540,11 @@ impl Group {
     #[cfg(test)]
     pub(crate) fn reports(&self) -> &Reports {
         &self.reports
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reads_waiting(&self) -> bool {
+        self.reading.waiting()
     }
 
     #[cfg(test)]
@@ -2647,6 +3605,44 @@ pub(super) fn purge_step(snapshot: Option<u64>, purged: Option<u64>, at: u64) ->
     Some(PurgeStep::SnapshotThenPurge)
 }
 
+/// What a member's log holds of its copy's re-form base, for a gap
+/// snapshot's install: read only when the log ends exactly at the base's
+/// last entry, in the base's term, so nothing in it is above the base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeldBase {
+    /// The log's first index.
+    pub(super) first: u64,
+    /// The base's last index.
+    pub(super) last: u64,
+    /// The epoch's first index: the gap runs from `last + 1` to below it.
+    pub(super) first_index: u64,
+}
+
+/// Why the gap snapshot `bytes` does not install over the base a member
+/// holds, `held`, as a metric label: it ends somewhere other than the gap's
+/// end (a newer epoch file, or a leader whose snapshot moved on), the held
+/// log starts above the snapshot's floor, or the floor is past the base.
+pub(super) fn held_refusal(
+    held: HeldBase,
+    meta: &openraft::type_config::alias::SnapshotMetaOf<ShardTypes>,
+    bytes: &[u8],
+) -> &'static str {
+    let Ok(snapshot) = super::stream_snapshot::StreamSnapshot::decode(bytes) else {
+        return "unreadable";
+    };
+    let floor = snapshot.purge.as_ref().map_or(0, |purge| purge.floor);
+    match meta.last_log_id.as_ref() {
+        Some(last) if held.first_index.checked_sub(1) == Some(last.index) => {
+            if held.first > floor {
+                "held_above_floor"
+            } else {
+                "floor_past_base"
+            }
+        }
+        _ => "not_gap_end",
+    }
+}
+
 /// Whether a member may install the stream snapshot `bytes`: only when every
 /// entry it skips is below the floor the snapshot itself carries, so the
 /// member drops nothing a reader could still be served. The member's own
@@ -2654,17 +3650,33 @@ pub(super) fn purge_step(snapshot: Option<u64>, purged: Option<u64>, at: u64) ->
 /// records the sender still serves. A snapshot without purge floors (one no
 /// purge wrote) is never installable. See `docs/per-shard-raft.md`
 /// ("Purging below the floor").
+///
+/// The one other install is a re-form's gap snapshot, which ends at the
+/// gap's end and carries a floor at or below the base: it skips nothing
+/// still served only when the member `held` every entry from that floor
+/// through the base, and the rest up to the snapshot is the gap.
 pub(super) fn stream_installable(
     meta: &openraft::type_config::alias::SnapshotMetaOf<ShardTypes>,
     bytes: &[u8],
+    held: Option<HeldBase>,
 ) -> Result<(), String> {
     let snapshot = super::stream_snapshot::StreamSnapshot::decode(bytes)
         .map_err(|err| format!("a snapshot this member cannot read: {err}"))?;
-    let Some(purge) = snapshot.purge else {
-        return Err("taking it would purge records this member was not sent".into());
-    };
     let Some(last) = meta.last_log_id.as_ref() else {
         return Err("a stream snapshot with no last entry".into());
+    };
+    // A gap snapshot of a stream never trimmed carries no floor: its base
+    // runs from the start of the log.
+    let floor = snapshot.purge.as_ref().map_or(0, |purge| purge.floor);
+    if let Some(held) = held
+        && held.first_index.checked_sub(1) == Some(last.index)
+        && held.first <= floor
+        && floor <= held.last.saturating_add(1)
+    {
+        return Ok(());
+    }
+    let Some(purge) = snapshot.purge else {
+        return Err("taking it would purge records this member was not sent".into());
     };
     if last.index >= purge.floor {
         return Err(format!(
@@ -2673,4 +3685,12 @@ pub(super) fn stream_installable(
         ));
     }
     Ok(())
+}
+
+/// Where a sender stands in a member's membership, for [`Group::outsider`].
+enum Known {
+    Member,
+    /// The member holds no membership.
+    Blank,
+    Outsider,
 }

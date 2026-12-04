@@ -106,10 +106,20 @@ pub(crate) async fn client_fixture(args: &[String]) -> Result<()> {
             CacheSpec::replicated(SINGLE_SHARD_CACHE, 1, node_count as u32),
             CacheSpec::replicated(LEASE_CACHE, 1, node_count as u32),
         ],
-        broker_env: vec![(
-            "FELIX_LEASE_TOKEN_KEY_FILE".to_string(),
-            lease_key_file.clone(),
-        )],
+        broker_env: vec![
+            (
+                "FELIX_LEASE_TOKEN_KEY_FILE".to_string(),
+                lease_key_file.clone(),
+            ),
+            // A cut-off Raft leader refuses writes once no majority has
+            // answered it for this long. The lost-quorum scenario needs it to
+            // still take the client's write, which a client on a slow runner
+            // sends a few seconds after the cut. Ignored by the hybrid engine.
+            (
+                "FELIX_TEST_RAFT_ELECTION_MAX_MS".to_string(),
+                "12000".to_string(),
+            ),
+        ],
         inherit_output: std::env::var("FELIX_CLUSTER_VERBOSE").is_ok(),
         ..Default::default()
     })
@@ -130,9 +140,16 @@ pub(crate) async fn client_fixture(args: &[String]) -> Result<()> {
         )
         .await?;
 
+    // A suite's first keyed publish can come within a second of the fixture
+    // file appearing, and its client does not retry a refusal. A minute
+    // covers a hand-over that failed once and waited out its backoff.
+    cluster
+        .await_raft_leaders_placed(Duration::from_secs(60))
+        .await?;
+
     // Each broker wrote its own certificate; a client needs to trust all of
     // them, and a PEM bundle holding several is exactly how that is spelled.
-    // The broker that advertises no commits adds its own.
+    // The broker that advertises none of the baseline adds its own.
     let bare = bare_broker::BareBroker::start()?;
     // A second stub that only serves clients presenting a certificate.
     let (mtls, client_cert) = bare_broker::BareBroker::start_requiring_client_cert()?;

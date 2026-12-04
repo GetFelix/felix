@@ -4,10 +4,9 @@ title: "Case Study: Two Throughput Defects"
 
 Felix's sustained loopback throughput was once capped at about **73 MB/s** of
 payload regardless of configuration, and after that cap was lifted, roughly
-**one benchmark run in three** still landed 5–6× below the rest on identical
-settings. This page covers both defects: what they looked like, how they
-were diagnosed, and what fixed them. It also covers the investigative
-method, which carries over to other problems better than either fix does.
+**one benchmark run in three** still landed 5-6× below the rest on identical
+settings. This page covers both defects: what they looked like, how we
+diagnosed them, and what fixed them. It also covers the method, which carries over to other problems better than either fix does.
 
 The mechanisms and the code that implements them are described in
 [Concurrency internals](/development/internals-concurrency/#the-quic-io-runtime).
@@ -121,8 +120,8 @@ placement and leave request round trips alone.
 ### The symptom
 
 With the ceiling fixed, identical fresh-process benchmark runs became
-bimodal: most delivered ~118–120 K msg/s (4 KiB × batch 64), but ~30% landed
-at 20–24 K. The slow mode was selected near startup, was sticky for the life
+bimodal: most delivered ~118-120 K msg/s (4 KiB × batch 64), but ~30% landed
+at 20 to 24 K. The slow mode was selected near startup, was sticky for the life
 of the process, and became much more likely under background CPU load.
 
 Everything about it pointed at scheduling. It appeared during scheduling
@@ -227,7 +226,7 @@ sides:
 - `initial_mtu = 16336` (fits IPv4/IPv6 headers within the 16 KiB loopback
   interface MTU), removing the discovery ramp;
 - `min_mtu = 16336` on macOS (**4096 on every other platform**, see below).
-  This is the part that matters. The black-hole verdict resets to `min_mtu`,
+  This setting matters most. The black-hole verdict resets to `min_mtu`,
   so with the floor at the real MTU there is nothing to collapse to, and a
   congestive loss burst is handled as ordinary congestion;
 - an initial congestion window scaled to the MTU per RFC 9002's formula.
@@ -279,8 +278,8 @@ Fresh-process runs, 4 KiB × batch 64 × fanout 1, same machine:
 | Worst ÷ median | 5.9× | **1.11×** |
 
 Reverting the fix on the same binary (via `FELIX_INITIAL_MTU=1200` and the
-stock 60 s cooldown) reproduces the slow runs, so the attribution is causal
-rather than machine drift.
+stock 60 s cooldown) reproduces the slow runs, so the cause is the fix and not machine
+drift.
 
 ## What generalizes
 
@@ -341,9 +340,9 @@ scheduling theory survived until its direct fix failed to move the failure
 rate, which falsified it in one experiment.
 
 **Treat a bimodal distribution as a state machine.** Two clean modes with
-nothing in between means something discrete latches early and persists. The
-useful question is *what state distinguishes the modes* (here, one field,
-`current_mtu`, on one connection) rather than *why is the benchmark noisy*.
+nothing in between means something discrete latches early and persists. Ask
+what state distinguishes the modes (here, one field, `current_mtu`, on one
+connection), not why the benchmark is noisy.
 Averaging across modes, or publishing medians without investigating the
 spread, would have reported the defect as the product's performance.
 

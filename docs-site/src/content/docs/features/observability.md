@@ -3,8 +3,8 @@ title: "Observability"
 ---
 
 Three windows into a running Felix: structured logs, Prometheus metrics, and
-optional per-stage telemetry for performance work. This page lists which
-signals answer which questions. Every metric named here is one the code emits.
+optional per-stage telemetry for performance work. Below, signals are grouped
+by the question they answer. Every metric named here is one the code emits.
 
 ## Logging
 
@@ -21,14 +21,14 @@ error), so they grep and parse cleanly. There is no JSON output mode today;
 if your aggregation pipeline needs JSON, wrap the process output.
 
 The broker writes log lines to stdout from a thread of its own. A slow disk
-under a redirected stdout then delays the log, not the broker: a worker that
+under a redirected stdout then delays the log and leaves the broker alone: a worker that
 logs hands the line to a queue and carries on. No line is dropped. If the
 queue fills, logging waits for it to drain. The queue is written out when the
 broker exits cleanly and when it panics. A broker killed outright (`SIGKILL`,
 the kernel's OOM killer) can lose the last lines still queued, usually a few
 milliseconds' worth.
 
-The lines worth knowing on sight:
+Two lines to recognize on sight:
 
 - Startup: the QUIC listen address, and whether control-plane sync is on.
 - Drain lines during shutdown, saying which subsystems finished in time.
@@ -40,9 +40,8 @@ metrics endpoint (`metrics_bind` on the broker; `/metrics`, plus `/live` and
 `/ready` for probes).
 
 The broker's metrics listener is plain HTTP with no authentication. It
-carries counts and the listings below (`/replication/halted`,
-`/backup/offsets`), which name tenants, streams and brokers, and nothing that
-changes state. Keep it on an internal network that only Prometheus and your
+carries counts and the listing below (`/backup/offsets`), which name tenants,
+streams and brokers, and nothing that changes state. Keep it on an internal network that only Prometheus and your
 operators reach. Anything that needs a principal, such as a shard's live state
 from `felixctl inspect`, goes over the authenticated client listener instead;
 see [Diagnosing a cluster](/deployment/diagnosing/).
@@ -60,8 +59,8 @@ only until the next fold into a summary. The broker folds every five seconds
 whether or not anything scrapes it, so memory stays flat on a broker that
 Prometheus never visits.
 
-The metrics below are grouped by the question they answer. The list is not
-exhaustive; the [Metrics reference](/reference/metrics/) has every metric the
+The list below is not
+exhaustive. The [Metrics reference](/reference/metrics/) has every metric the
 code registers, with its type, labels and meaning.
 
 **Is the publish path healthy?**
@@ -69,7 +68,6 @@ code registers, with its type, labels and meaning.
 ```prometheus
 felix_publish_requests_total                # by result; a batch is one request
 felix_publish_bytes_total                   # payload bytes of ok/accepted requests
-felix_publish_latency_ms                    # histogram (telemetry)
 felix_broker_ingress_queue_depth            # publish jobs waiting; refreshed when the depth moves by 16 or more and when it empties (telemetry)
 felix_broker_ingress_dropped_total          # fire-and-forget publishes dropped: connection byte budget full (telemetry)
 felix_broker_ingress_rejected_total         # (telemetry)
@@ -78,7 +76,6 @@ felix_broker_publish_worker_restarts_total  # publish executors replaced after a
 felix_broker_publish_claim_jobs             # durable publishes claimed as one append; near 1 means lanes are not backing up
 felix_tenant_publish_queue_full_total       # by tenant and action (refused/dropped): no room in the publish queue
 felix_client_publish_forwarded_total        # client: publishes the broker had to relay (telemetry)
-felix_broker_json_publishes_total            # by frame: publishes still on JSON
 felix_client_publish_cancelled_after_enqueue_total  # client: publishes whose caller went away (telemetry)
 ```
 
@@ -89,7 +86,8 @@ a default build does not export them. Everything else here is always on.
 `felix_publish_requests_total` counts requests, not records: a batch of 64 is
 one request. `result` is `accepted` for a fire-and-forget publish that reached
 the ingress queue, `ok` for one that was acknowledged, and `dropped`, `error`,
-`not_owner` or `unroutable` when it went nowhere. `forwarded` is counted on top
+`not_owner` or `unroutable` when it went nowhere. A refused request is counted
+once, under the reason it was refused. `forwarded` is counted on top
 of the eventual outcome, when a broker relays a publish to the shard's owner.
 `felix_publish_bytes_total` adds the payload bytes of every `accepted` and `ok`
 request. It counts payloads only, not frame or routing overhead.
@@ -98,7 +96,7 @@ request. It counts payloads only, not frame or routing overhead.
 non-zero is not an error. Cancelling a publish after it reaches the worker does
 not cancel the publish: the record is sent and very likely lands, and only the
 caller's knowledge of it is lost. A timeout around a publish means *do not
-know*, not *did not happen*, and this counter says how often that happened.
+know*, and does not mean *did not happen*. This counter says how often that happened.
 
 A rising ingress depth means publishers are outrunning the broker; drops and
 rejections say the overflow policy fired, which is deliberate and visible.
@@ -107,14 +105,8 @@ rejections say the overflow policy fired, which is deliberate and visible.
 owner the batch went to. Non-zero means this client is publishing to a broker
 that does not own the shard, and each of those records is decrypted,
 re-encrypted and decrypted again on the way, which costs roughly half the
-throughput per core. It is the client-side half of `felix_broker_forwards_total`, and the one
-that says *which* client is mis-aimed.
-
-`felix_broker_json_publishes_total` should be flat at zero. The data path is
-binary; a client only falls back to JSON against a broker that did not advertise
-the frame it wanted, so a non-zero rate means something in the deployment is
-older than it looks. JSON runs at roughly 70% of the binary path's
-throughput.
+throughput per core. It is the client-side half of `felix_broker_forwards_total`, and it tells you
+*which* client is mis-aimed.
 
 **Are subscribers keeping up?**
 
@@ -134,7 +126,7 @@ felix_subscriber_disconnect_total
 
 `felix_sub_queue_dropped_total` increasing is the signal that a subscriber is
 missing records. When `felix_sub_queue_byte_dropped_total` rises with it, the
-queue filled by bytes rather than by entries: large records, with `bound` saying
+queue filled by bytes, not entries: large records, with `bound` saying
 whether the subscriber's own bound (`subscriber`) or the broker-wide one
 (`broker`) was full. On a durable stream the subscriber can detect this itself
 from offset gaps and resume; on an ephemeral stream this counter is the only
@@ -212,19 +204,6 @@ felix_node_count                            # control plane: fleet size by lifec
 felix_broker_membership_live                # broker: does the cluster still count me
 felix_broker_heartbeat_age_seconds          # alert when this nears the expiry timeout
 felix_broker_fleet_feature_enabled{feature} # 1 once an operator has finalized it
-felix_broker_replication_lag_records
-felix_broker_publish_quorum_wait_seconds    # a Quorum publish's wait for its majority; a tail near the replication tick is a missed wake
-felix_broker_replication_halted             # a count; GET /replication/halted says which
-felix_broker_replication_passes_waiting     # shards waiting for a pass slot; high for long means more busy shards than the broker ships at once
-felix_broker_replication_slot_wait_seconds  # by queue; how long each waited for its slot
-felix_broker_replication_scans_total        # by wake; its rate is the driver's scans per second
-felix_broker_replication_rebuilding         # halted followers the leader is rebuilding right now
-felix_broker_replication_rebuilds_total     # by outcome: started, completed, refused
-felix_broker_replication_drain_withheld_total # by log; a planned move waiting to hand over group state or counters
-felix_broker_replica_reports_per_request    # shards per control-plane report; 1 on a busy broker means batching found nothing
-felix_broker_promotions_opened_total       # every new leadership, by path: fenced (a majority took the new leader's generation) or lease
-felix_broker_promotion_truncated_total      # a promoted leader dropped its own records a replica's newer log superseded
-felix_broker_fence_refused_ids_beyond_two_total # a crashed leader's copy refused a fence whose ids name a copy beside the set of two (#1635)
 felix_broker_lease_held
 felix_broker_lease_refusals_total           # writes and reads refused after a lease lapsed, by boundary
 felix_broker_credential_expires_in_seconds  # counts down; -1 when the token carries no exp
@@ -242,7 +221,7 @@ learn of revocations: a revoked token is still accepted for new sessions until
 it expires (at most one access TTL), and streams it already opened keep running
 until the feed is back. The broker also logs a warning when polls start
 failing and every minute after. See
-[Revocation](/features/security/#revocation).
+[Revocation](/security/authentication/#revocation).
 
 **Are Kafka clients being served?** Only when the Kafka listener is on
 (`FELIX_KAFKA_LISTEN`; see [Kafka compatibility](/features/kafka/)):
@@ -345,7 +324,6 @@ their replication factor:
 ```prometheus
 felix_shards_under_replicated   # shards short of their replication factor
 felix_shard_replicas_missing    # the copies they are missing between them
-felix_shard_replicas_halted     # copies whose leader has stopped shipping to them
 ```
 
 A broker restart makes these non-zero for as long as the broker is down. Once
@@ -357,53 +335,31 @@ plus the time a shard takes to copy. `felixctl placement replication`
 unavailable, and where a copy is going. See
 [Restoring the replication factor](/deployment/moving-shards/#restoring-the-replication-factor).
 
-A halted replica (below) does not count as a copy: it is in no quorum.
-`felix_shard_replicas_halted` counts them, and the replication listing names
-them with the reason. Placement keeps new copies off a halted node, and
-replaces a copy that stays halted past the restore delay.
+A copy stopped on a storage error does not count as one: it is in no quorum.
+The next section shows how to find it.
 
-### Which replica stopped
+### Which copy stopped
 
-`felix_broker_replication_halted` is a count, and stays one: a label per shard
-would be a label per stream per tenant. A leader rebuilds a halted follower on
-its own, one at a time by default (`FELIX_REPLICATION_REBUILD_MAX_CONCURRENT`),
-so a brief non-zero is a rebuild queue. When it stays above zero, ask the broker
-which:
+Raft reports a stopped copy on the broker that holds it, as a count:
+
+```prometheus
+felix_broker_raft_shards_stopped_on_storage_error   # copies stopped by a storage error, such as a failed fsync
+felix_broker_raft_membership_stuck                  # groups this broker leads whose membership step cannot go through
+```
+
+It is a count because a label per shard would be a label per stream per
+tenant. The broker reopens a stopped copy under a new copy id once the disk
+takes writes, so a brief non-zero is a recovery. When it stays above zero (the
+`FelixRaftShardStopped` alert waits 15 minutes), ask the broker:
 
 ```bash
-curl -s http://broker:8080/replication/halted | jq
+felixctl inspect shard orders --shard 3
 ```
 
-```json
-[
-  {
-    "tenant_id": "t1",
-    "namespace": "ns",
-    "stream": "orders",
-    "shard": 3,
-    "kind": "stream",
-    "node_id": "broker-b",
-    "generation": 7,
-    "next_offset": 120,
-    "reason": "diverged",
-    "remedy": "the follower holds different bytes at an offset this leader also holds, …"
-  }
-]
-```
-
-A halt that a rebuild cannot resolve does not clear on its own. That replica is
-out of every quorum until someone acts, so a count that stays non-zero is worth
-waking for. A rebuild keeps the follower's committed records, so the one a
-follower refuses is from a leader that disagreed with one of them: the
-follower's log says so at `ERROR` ("refusing to rebuild"), and
-`felix_broker_replicated_total{outcome="below_commit"}` counts it. The leader
-asks again after a backoff that grows to 5 minutes, so an entry that clears
-after an upgrade or a repair needs nothing more. `reason` is stable
-and safe to key a runbook off; `remedy` is prose and says whether the
-follower's data is wrong or merely incomplete, which is what decides whether a
-rebuild is the right move.
-
-A healthy broker answers `[]`, not 404.
+On the stopped copy's broker the role is `none` and the detail names the term
+and the error. On the leader, each other member shows as `shipping` or
+`stalled`. `GET /replication/halted` is left from the replication protocol 0.7 used, and
+reports nothing on Raft.
 
 The same listener answers `GET /backup/offsets`: the committed offset of every
 log of every shard the broker leads, which is what a backup point records (see
@@ -434,10 +390,6 @@ safe to group by. The token itself is never logged, including a near miss.
 ```promql
 # Publish rate (a relayed publish is also counted as forwarded)
 rate(felix_publish_requests_total{result!="forwarded"}[1m])
-
-# p99 publish latency (telemetry builds). Latencies are exported as summaries,
-# so read the quantile series; there is no _bucket to feed histogram_quantile.
-max by (mode) (felix_publish_latency_ms{quantile="0.99"})
 
 # Records lost to slow consumers
 rate(felix_sub_queue_dropped_total[5m])
@@ -475,9 +427,7 @@ offers a broker filter. Sections:
 - **Control plane**: brokers by lifecycle, placement health, shard moves, and
   broker transitions.
 
-The p99 publish latency panel is empty on a default build, because
-`felix_publish_latency_ms` is recorded only with the `telemetry` feature. The
-Quorum wait and append panels are always on. Latencies are exported as
+The Quorum wait and append panels are always on. Latencies are exported as
 summaries, which cannot be averaged across brokers, so those panels show the
 worst broker.
 
@@ -512,8 +462,7 @@ under-replication alerts if you change `FELIX_SHARD_RESTORE_AFTER_MS`.
 | `FelixBrokerHeartbeatStale` | Heartbeat age over 10 s for 1 minute | warning | The broker is two beats from being declared down (default expiry 15 s). |
 | `FelixCredentialExpiring` | Less than 300 s left on the node credential, or already expired (a value of -1 means the token has no expiry and is ignored) | warning | The heartbeat carries it, so expiry stops the broker serving. Keep this below the token lifetime you issue. |
 | `FelixRevocationFeedStale` | No good revocation poll for 60 s | warning | A revoked token is still accepted for new sessions. |
-| `FelixReplicationHalted` | `felix_broker_replication_halted` above 0 for 15 minutes | critical | A replica is in no quorum. See [Which replica stopped](#which-replica-stopped). |
-| `FelixQuorumPublishTimeouts` | Quorum publishes failing as `timed_out` for 5 minutes | warning | No majority acknowledged in time. |
+| `FelixRaftShardStopped` | `felix_broker_raft_shards_stopped_on_storage_error` above 0 for 15 minutes | critical | A copy stopped on a storage error is in no majority. `shard_inspect` on the broker shows the term and the error. |
 | `FelixSubscriberDrops` | Subscriber queue drops for 10 minutes | warning | Subscribers are missing records. |
 | `FelixAckedPublishesDropped` | Publishes acknowledged and then not written | critical | Acks on accept lost a record. |
 | `FelixPublishWorkerRestarted` | A publish executor was replaced after a panic | warning | Should stay at zero. |
@@ -524,7 +473,6 @@ under-replication alerts if you change `FELIX_SHARD_RESTORE_AFTER_MS`.
 | `FelixDrainForced` | A drain deadline cancelled work | warning | Work was dropped at shutdown. |
 | `FelixClientConnectionsRefused` | Connection limit refusals for 5 minutes | warning | A client or per-IP limit is full. |
 | `FelixShardsUnderReplicated` | Under-replicated shards for 15 minutes | warning | See [Under-replicated shards](#under-replicated-shards). |
-| `FelixShardReplicasHalted` | Halted copies for 15 minutes | warning | Placement replaces them after the restore delay. |
 | `FelixShardsUnplaceable` | Shards without an eligible leader for 10 minutes | critical | Capacity or liveness needs attention. |
 | `FelixShardsZoneUnspread` | Shards keep copies in one zone for 1 hour | info | A zone lacks room. |
 | `FelixBrokerMarkedDown` | A node moved from live to down | warning | A failure, as opposed to a drain. |
@@ -546,7 +494,7 @@ Four signals cover shutdown:
 
 The last one matters most. A drain that finished in time and a drain that was
 cut off both take roughly the deadline to report, so duration alone cannot tell
-them apart, and the log line that says which does not survive the pod.
+them apart, and the log line that does say which does not survive the pod.
 
 Alert on `felix_drain_forced_total` increasing. Everything else here is for
 watching a rolling restart happen.
@@ -554,7 +502,7 @@ watching a rolling restart happen.
 ## Probes
 
 The metrics listener serves `/live` and `/ready`, and they answer different
-questions on purpose. `/live` says "this process can respond at all" and
+questions. `/live` says "this process can respond at all" and
 touches nothing outside the process. A liveness probe drives restarts, and
 restarting every instance because a dependency is down turns one outage into
 a restart loop. `/ready` says "send this instance traffic," and goes false
@@ -564,10 +512,10 @@ stops working. See [Graceful shutdown](/deployment/graceful-shutdown/).
 A broker with durable storage and a control plane starts with `/ready` false.
 It turns true once the catalog is applied, every durable stream is recovered,
 and every listener is bound. A broker that cannot bind a port exits without
-ever reporting ready, so whatever started it sees a failed start, not a crash.
+ever reporting ready, so whatever started it sees a failed start and not a crash.
 
-`/ready` also turns false when a log is poisoned, which happens when a disk
-flush (an fsync) fails on it. The body has one line per poisoned log, with
+`/ready` also turns false when a log that no Raft group runs is poisoned, which
+happens when a disk flush (an fsync) fails on it. The body has one line per poisoned log, with
 its tenant and what stopped it:
 
 ```text
@@ -576,8 +524,8 @@ reboot the host before restarting the broker; the broker log has the details
 ```
 
 A failed flush of one of the broker's own records in the data directory,
-such as its copy-trust record, turns `/ready` false the same way, with a line
-like `a sync of the node record copy-trust failed: (...)`.
+such as its registration, turns `/ready` false the same way, with a line
+like `a sync of the node record registration failed: (...)`.
 
 A poisoned log refuses writes until the broker restarts, because the
 operating system may have dropped the data the failed flush was meant to
@@ -589,10 +537,17 @@ restarts on the same boot cuts a poisoned `OnCommit` log back to its last
 synced point and writes its state files again, but the reboot is still the
 safe path.
 
-For now one poisoned log makes the whole broker not ready, healthy shards
-included. The plan is for only that shard to stop, with its leader handing
-over to another copy and `/ready` staying 200
-([#2300](https://github.com/GetFelix/felix/issues/2300)).
+For now one poisoned log outside the Raft groups makes the whole broker not
+ready, healthy shards included.
+
+A poisoned Raft shard log stops only that shard's copy, and `/ready` stays
+200. Another copy takes over if this one led, the broker reopens the copy,
+and its other shards keep serving. Until the copy hears a leader again,
+`felix_broker_raft_shards_stopped_on_storage_error` counts it, `shard_inspect`
+shows the term and the error under `raft.stopped`, and a request for the
+shard on this broker is refused as `not_ready`. The refusal says the copy
+was stopped by a storage error but leaves the error out, since it can name
+the broker's data paths. Read it in the broker log or in `shard_inspect`.
 
 ## Distributed tracing
 
@@ -630,7 +585,7 @@ it came from without the broker being told twice:
 For performance investigations, both the broker and client can record
 per-stage timing samples (decode, fanout, write, and so on). It is off by
 default and behind a feature flag because it is a profiling tool. The same flag turns on the hot-path metrics marked
-*(telemetry)* above:
+*(telemetry)* above.
 
 ```toml
 [dependencies]

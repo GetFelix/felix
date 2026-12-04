@@ -54,6 +54,8 @@ fn raft_messages_need_the_raft_capability() {
     }
     // A bit of its own, not one an older peer already offers.
     assert_eq!(PeerCapabilities::RAFT.bits(), 1 << 23);
+    assert_eq!(PeerCapabilities::RAFT_BEATS.bits(), 1 << 28);
+    assert_eq!(PeerCapabilities::RAFT_BASE_PULL.bits(), 1 << 30);
 }
 
 fn frame(kind: Kind, body: &[u8]) -> Bytes {
@@ -65,4 +67,48 @@ fn frame(kind: Kind, body: &[u8]) -> Bytes {
     .encode(&mut frame);
     frame.extend_from_slice(body);
     frame.freeze()
+}
+
+/// `encode_frame`'s pieces are `encode`'s bytes, and a Raft body is the
+/// caller's buffer rather than a copy of it.
+#[test]
+fn a_framed_message_is_its_encoding_in_pieces() {
+    let body = Bytes::from(vec![7u8; 4096]);
+    let messages = [
+        call(),
+        InternalMessage::Raft(RaftCall {
+            correlation_id: 3,
+            body: body.clone(),
+        }),
+        InternalMessage::RaftAnswer(RaftAnswer {
+            correlation_id: 4,
+            body: Bytes::new(),
+        }),
+        InternalMessage::Ping(Ping { correlation_id: 5 }),
+    ];
+    for message in messages {
+        let framed = message.encode_frame().expect("frame");
+        let len = framed.len();
+        let joined = framed.into_chunks().concat();
+        assert_eq!(joined.len(), len);
+        assert_eq!(joined, message.encode().expect("encode").to_vec());
+    }
+    let framed = InternalMessage::Raft(RaftCall {
+        correlation_id: 3,
+        body: body.clone(),
+    })
+    .encode_frame()
+    .expect("frame");
+    let [_, borrowed] = framed.into_chunks();
+    assert_eq!(borrowed.as_ptr(), body.as_ptr());
+}
+
+#[test]
+fn a_framed_raft_body_over_the_limit_is_refused() {
+    let call = InternalMessage::Raft(RaftCall {
+        correlation_id: 1,
+        body: Bytes::from(vec![0u8; MAX_BODY_BYTES as usize - 7]),
+    });
+    assert!(call.encode().is_err());
+    assert!(call.encode_frame().is_err());
 }

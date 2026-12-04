@@ -132,6 +132,32 @@ fn build_client_config(cert: CertificateDer<'static>, auth: &AuthFixture) -> Res
     Ok(config)
 }
 
+/// Waits until shard 0 of `t1/default/<stream>` holds `tail` records.
+///
+/// These tests run with `FELIX_ACK_ON_COMMIT=false`, where a publish is acked
+/// once queued and may not be written yet, so the ack alone does not make a
+/// record readable (#3371).
+async fn wait_for_tail(client: &Connection, stream: &str, tail: u64) -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match client.read("t1", "default", stream, 0, tail, None, 0).await {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if err
+                        .downcast_ref::<felix_client::SubscribeCursorError>()
+                        .is_some_and(|cursor| {
+                            cursor.reason == felix_wire::CursorErrorReason::InFuture
+                        }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await?
+}
+
 #[tokio::test]
 #[serial]
 async fn quic_subscribe_unauthorized_and_stream_missing() -> Result<()> {
@@ -375,16 +401,7 @@ async fn quic_subscribe_invalid_frame_closes_stream() -> Result<()> {
     let (mut send, mut recv) = connection.open_bi().await?;
     felix_broker_service::serving::quic::write_message(
         &mut send,
-        Message::Auth {
-            tenant_id: auth.tenant_id.clone(),
-            token: auth.token.clone(),
-            // Legacy handshake: no capabilities offered, so the broker
-            // answers with a plain `Ok`.
-            client_flags: None,
-            client_features: None,
-            client_features_hi: None,
-            client_flags_ext: None,
-        },
+        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
     )
     .await?;
     let mut frame_scratch = felix_broker_service::serving::quic::FrameScratch::new();
@@ -394,7 +411,7 @@ async fn quic_subscribe_invalid_frame_closes_stream() -> Result<()> {
         &mut frame_scratch,
     )
     .await?;
-    assert!(matches!(response, Some(Message::Ok)));
+    assert!(matches!(response, Some(Message::AuthOk { .. })));
 
     // Send an invalid JSON frame to trigger decode error handling on the control stream.
     let header = FrameHeader::new(0, 2);
@@ -543,6 +560,7 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
 
     // Phase 3: reconnect and resume from the offset after the last one handled.
     let client2 = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
+    wait_for_tail(&client2, "orders", TOTAL as u64).await?;
     let mut resumed = client2
         .subscribe_from(
             "t1",
@@ -1217,6 +1235,7 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
             )
             .await?;
     }
+    wait_for_tail(&client, "matches", 10).await?;
 
     let mut seen = Vec::new();
     let mut from = 2;
@@ -1371,6 +1390,7 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
         }
     };
     publish(0, 10).await?;
+    wait_for_tail(&client, "matches", 10).await?;
 
     // Below the tail: read from disk, never joined to fanout.
     let mut range = client
@@ -1431,6 +1451,7 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
         )
         .await?;
     publish(10, 20).await?;
+    wait_for_tail(&client, "matches", 20).await?;
     let mut offsets = Vec::new();
     while let Some(event) = timeout(Duration::from_secs(10), live.next_event()).await?? {
         offsets.push(event.offset.expect("offset"));
@@ -1454,6 +1475,32 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
     );
     assert!(!open.reached_end());
     drop(open);
+
+    // A replay of an in-memory stream comes from its ring, whose positions
+    // are not offsets: the events carry none (#3136).
+    publisher
+        .publish(
+            "t1",
+            "default",
+            "chatter",
+            b"hello".to_vec(),
+            felix_wire::AckMode::PerMessage,
+        )
+        .await?;
+    let mut replay = client
+        .subscribe_from(
+            "t1",
+            "default",
+            "chatter",
+            Some(felix_client::StartPosition::Earliest),
+        )
+        .await?;
+    let event = timeout(Duration::from_secs(10), replay.next_event())
+        .await??
+        .expect("the replayed record");
+    assert_eq!(event.payload.as_ref(), b"hello");
+    assert_eq!(event.offset, None, "an in-memory stream has no offsets");
+    drop(replay);
 
     let refused = client
         .subscribe_range(
@@ -1556,6 +1603,7 @@ async fn quic_subscribe_range_is_exact_while_publishing() -> Result<()> {
     // `end` at the tail the subscriber saw, then five records beyond it.
     let mut tail = 10usize;
     for ahead in [0usize, 5, 0, 5] {
+        wait_for_tail(&client, "matches", tail as u64).await?;
         let end = tail + ahead;
         let racing = publish(tail, tail + 12);
         let mut range = client

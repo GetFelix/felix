@@ -20,6 +20,9 @@ async fn copy_id(
         copy_id,
         keep_ordered: true,
         shard_incarnation: None,
+        hold_target: false,
+        group_epoch: None,
+        keep_seed: false,
     }
 }
 
@@ -214,6 +217,232 @@ async fn a_snapshot_keeps_the_list() {
         let restored = machine();
         restored.restore(&original.snapshot().await).await;
         assert_eq!(ordered(&restored, &key).await, held);
+    })
+    .await;
+}
+
+/// A proposer that counts a down control-plane member at its join floor can
+/// see a level below 45 and send a move without `hold_unformed`. Once an
+/// entry has lifted the floor to 45, every member holds the set anyway, and
+/// so does one restored from a snapshot (#2794).
+#[tokio::test]
+async fn a_held_set_stays_held_when_a_proposer_sees_a_lower_level() {
+    use crate::raft::AppStateMachine;
+    use crate::store::contract::raft_targets::held_set;
+    let on_raft = || {
+        let store = InMemoryStore::new(StoreConfig {
+            changes_limit: 100,
+            change_retention_max_rows: Some(1_000),
+        });
+        MetadataStateMachine::new(Arc::new(store.with_shard_engine("raft")))
+    };
+    let machine = on_raft();
+    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    on_streams_of_its_own(store, async {
+        let held = held_set(store).await;
+        let mut copy_id = copy_id(&machine, &held.key, "broker-x", 41).await;
+        if let MetaCommand::RecordRaftCopyId {
+            shard_incarnation,
+            hold_target,
+            ..
+        } = &mut copy_id
+        {
+            *shard_incarnation = Some(held.incarnation);
+            *hold_target = true;
+        }
+        machine.apply(&encode_command(&copy_id)).await;
+        assert_eq!(machine.join_floor(), 45);
+
+        let mut moved = held.clone();
+        moved.replicas = vec!["broker-z".to_string()];
+        let unflagged = encode_command(&MetaCommand::PutShardAssignment {
+            assignment: moved,
+            seq_generation: true,
+            start_placed: true,
+            hold_unformed: false,
+            keep_counter: false,
+        });
+        let refused = decode_result(&machine.apply(&unflagged).await).expect("result");
+        assert!(
+            matches!(refused, Err(MetaError::Conflict(_))),
+            "an unflagged move at floor 45: {refused:?}"
+        );
+
+        let restored = on_raft();
+        restored.restore(&machine.snapshot().await).await;
+        let refused = decode_result(&restored.apply(&unflagged).await).expect("result");
+        assert!(matches!(refused, Err(MetaError::Conflict(_))));
+        assert_eq!(
+            restored
+                .store()
+                .get_shard_assignment(&held.key)
+                .await
+                .expect("assignment")
+                .replicas,
+            held.replicas
+        );
+    })
+    .await;
+}
+
+/// A new cluster finalizes its features once every member is current, and
+/// at level 45 that entry lifts the join floor, so a set is held from the
+/// first target even if a member is down when it is stored (#2794). Every
+/// write that can change the set is held, including the conditional write
+/// that predates fencing.
+#[tokio::test]
+async fn a_finalize_at_level_45_holds_later_sets() {
+    use crate::raft::AppStateMachine;
+    use crate::store::contract::raft_targets::held_set;
+    let store = InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    });
+    let machine = MetadataStateMachine::new(Arc::new(store.with_shard_engine("raft")));
+    let finalize = encode_command(&MetaCommand::FinalizeFleetFeature {
+        feature: felix_common::fleet::GENERATION_START.name().to_string(),
+        hold_unformed: false,
+        hold_formed: false,
+        keep_counter: false,
+    });
+    let finalize = crate::store::raft::command::settle_for_level(&finalize, 45)
+        .expect("settled")
+        .expect("edited");
+    machine.apply(&finalize).await;
+    assert_eq!(machine.join_floor(), 45);
+
+    let store: &dyn ControlPlaneStore = machine.store().as_ref();
+    on_streams_of_its_own(store, async {
+        let held = held_set(store).await;
+        let mut moved = held.clone();
+        moved.replicas = vec!["broker-z".to_string()];
+        let unflagged = encode_command(&MetaCommand::PutShardAssignment {
+            assignment: moved.clone(),
+            seq_generation: true,
+            start_placed: true,
+            hold_unformed: false,
+            keep_counter: false,
+        });
+        let refused = decode_result(&machine.apply(&unflagged).await).expect("result");
+        assert!(
+            matches!(refused, Err(MetaError::Conflict(_))),
+            "an unflagged move after a level 45 finalize: {refused:?}"
+        );
+
+        // The conditional write that predates fencing has no hold field at
+        // all, and is held by the floor the same way.
+        let legacy = encode_command(&MetaCommand::PutShardAssignmentIf {
+            assignment: moved,
+            expected_generation: Some(held.generation),
+            seq_generation: false,
+        });
+        let refused = decode_result(&machine.apply(&legacy).await).expect("result");
+        assert!(
+            matches!(refused, Err(MetaError::Conflict(_))),
+            "a conditional move after a level 45 finalize: {refused:?}"
+        );
+        assert_eq!(
+            machine
+                .store()
+                .get_shard_assignment(&held.key)
+                .await
+                .expect("assignment")
+                .replicas,
+            held.replicas
+        );
+    })
+    .await;
+}
+
+/// Below level 47 no seed is written, so the re-form planner reads the seed
+/// as unknown and marks the group, as before the level. An entry carrying
+/// `keep_seed` keeps the epoch's first target as the seed, and a later
+/// target (here a wiped copy's new id) leaves it alone.
+#[tokio::test]
+async fn the_seed_is_kept_only_from_the_level_that_knows_it() {
+    for keep_seed in [false, true] {
+        let machine = machine();
+        let store: &dyn ControlPlaneStore = machine.store().as_ref();
+        on_streams_of_its_own(store, async {
+            let shard = switched(store).await;
+            for (node, id) in [("broker-x", 1), ("broker-y", 2), ("broker-y", 3)] {
+                let mut command = copy_id(&machine, &shard.key, node, id).await;
+                if let MetaCommand::RecordRaftCopyId {
+                    keep_seed: keep, ..
+                } = &mut command
+                {
+                    *keep = keep_seed;
+                }
+                machine.dispatch(command).await.expect("copy id");
+            }
+            let held = store.get_shard_assignment(&shard.key).await.expect("shard");
+            let seed = held
+                .reform_record(&Default::default())
+                .expect("epoch 0")
+                .seed;
+            let first = [("broker-x".to_string(), 1), ("broker-y".to_string(), 2)];
+            assert_eq!(seed, keep_seed.then(|| first.into_iter().collect()));
+        })
+        .await;
+    }
+}
+
+/// **Every member keeps the same target history for delete fences**
+/// (#3433). One member applies the log; the other restores a snapshot
+/// taken before level 57 by a build that kept no history, then applies the
+/// rest. Nothing is recorded before the first level-57 entry on either, so
+/// they hold the same state at every step.
+#[tokio::test]
+async fn a_member_restored_from_before_level_57_keeps_the_same_history() {
+    let applied = machine();
+    let store: &dyn ControlPlaneStore = applied.store().as_ref();
+    on_streams_of_its_own(store, async {
+        let shard = switched(store).await;
+        for (node, id) in [("broker-x", 1), ("broker-y", 2)] {
+            let command = copy_id(&applied, &shard.key, node, id).await;
+            crate::raft::AppStateMachine::apply(&applied, &encode_command(&command)).await;
+        }
+        assert!(applied.levels_used() < crate::store::raft::STREAM_FENCE_LEVEL);
+        // As an older build wrote it: no history.
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&applied.snapshot().await).expect("snapshot");
+        old["state"]
+            .as_object_mut()
+            .expect("state")
+            .remove("issued_targets");
+        let restored = machine();
+        restored
+            .restore(&serde_json::to_vec(&old).expect("encode"))
+            .await;
+        assert_eq!(applied.snapshot().await, restored.snapshot().await);
+
+        let mark = MetaCommand::RecordStreamStopped {
+            node_id: String::new(),
+            kind: crate::model::ShardKind::Stream,
+            key: crate::model::StreamKey {
+                tenant_id: String::new(),
+                namespace: String::new(),
+                stream: String::new(),
+            },
+            incarnation: 0,
+        };
+        for machine in [&applied, &restored] {
+            crate::raft::AppStateMachine::apply(machine, &encode_command(&mark)).await;
+            let command = copy_id(machine, &shard.key, "broker-y", 3).await;
+            crate::raft::AppStateMachine::apply(machine, &encode_command(&command)).await;
+        }
+        assert_eq!(
+            applied.snapshot().await,
+            restored.snapshot().await,
+            "the members diverged on the target history"
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&applied.snapshot().await)
+                .expect("snapshot")["state"]["issued_targets"]
+                .as_array()
+                .is_some_and(|issued| !issued.is_empty()),
+            "history starts at the first level-57 entry"
+        );
     })
     .await;
 }

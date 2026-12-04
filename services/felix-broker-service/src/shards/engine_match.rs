@@ -235,8 +235,8 @@ impl<R: PeerRequester + Send + Sync + 'static> EngineShards for EngineMatch<R> {
                         shard = ?key,
                         peer = %peer,
                         "refusing a durable stream shard: this broker runs the {ours} shard \
-                         engine and {peer} runs {theirs}; set FELIX_SHARD_ENGINE the same on \
-                         every broker"
+                         engine and {peer} runs {theirs}; {peer} predates the hybrid's removal \
+                         and must be upgraded"
                     );
                     metrics::counter!(REFUSED_TOTAL, "engine" => ours).increment(1);
                 }
@@ -251,10 +251,27 @@ impl<R: PeerRequester + Send + Sync + 'static> EngineShards for EngineMatch<R> {
         })
     }
 
+    fn holds(&self, key: &ShardKey) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.holds(key))
+    }
+
     fn leads_unheard(&self, key: &ShardKey) -> bool {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.leads_unheard(key))
+    }
+
+    fn placed_elsewhere(&self, key: &ShardKey) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.placed_elsewhere(key))
+    }
+
+    fn backup_members(&self) -> Vec<super::routing::BackupMember> {
+        self.inner
+            .as_ref()
+            .map(|inner| inner.backup_members())
+            .unwrap_or_default()
     }
 
     fn serves_reads(&self, key: &ShardKey) -> bool {
@@ -276,10 +293,18 @@ impl<R: PeerRequester + Send + Sync + 'static> EngineShards for EngineMatch<R> {
             let (ours, theirs) = (Self::engine_name(self.raft), Self::engine_name(!self.raft));
             return Some(Dispatch::Unavailable(Reason::OwnerUnavailable(format!(
                 "the shard's brokers run different shard engines ({ours} here, {theirs} on \
-                 {peer}); set FELIX_SHARD_ENGINE the same on every broker"
+                 {peer}); {peer} predates the hybrid's removal and must be upgraded"
             ))));
         }
         self.inner.as_ref()?.dispatch(key, nodes)
+    }
+
+    fn elected_leader(&self, key: &ShardKey) -> Option<String> {
+        // A refused shard is answered by `dispatch`, which names no leader.
+        if self.any_refused.load(Ordering::Acquire) && self.refused.lock().contains_key(key) {
+            return None;
+        }
+        self.inner.as_ref()?.elected_leader(key)
     }
 
     fn wake_with(&self, wake: Arc<tokio::sync::Notify>) {

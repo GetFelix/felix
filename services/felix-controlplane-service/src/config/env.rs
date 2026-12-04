@@ -124,6 +124,11 @@ impl ControlPlaneConfig {
                     .ok()
                     .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                     .unwrap_or(false),
+                operator_token_digests: std::env::var("FELIX_OPERATOR_TOKEN_SHA256")
+                    .ok()
+                    .map(|value| super::bootstrap::parse_operator_token_digests(&value))
+                    .transpose()?
+                    .unwrap_or_default(),
             },
             node_liveness,
             shard_moves,
@@ -161,57 +166,11 @@ fn shard_moves_from_env() -> crate::cluster::placement::MovePolicy {
     };
     let defaults = crate::cluster::placement::MovePolicy::default();
     crate::cluster::placement::MovePolicy {
-        // Zero is meaningful: it holds every move.
-        max_concurrent: parse("FELIX_SHARD_MOVES_MAX_CONCURRENT")
-            .map_or(defaults.max_concurrent, |value| value as usize),
-        // Unset or zero is no per-node limit; a limit of zero would only
-        // repeat what the cluster-wide one already says.
-        max_per_node: parse("FELIX_SHARD_MOVES_MAX_PER_NODE")
-            .filter(|value| *value > 0)
-            .map(|value| value as usize),
-        fence_max_lag_records: parse("FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS")
-            .unwrap_or(defaults.fence_max_lag_records),
-        // Zero never gives up.
-        timeout_millis: match parse("FELIX_SHARD_MOVE_TIMEOUT_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.timeout_millis,
-        },
-        // Zero waits for a fenced leader forever.
-        fence_timeout_millis: match parse("FELIX_SHARD_FENCE_TIMEOUT_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.fence_timeout_millis,
-        },
-        // Zero waits for a pending replica set forever.
-        pending_set_timeout_millis: match parse("FELIX_SHARD_PENDING_SET_TIMEOUT_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.pending_set_timeout_millis,
-        },
-        // Zero promotes on the followers' word as soon as without elections.
-        election_hold_millis: match parse("FELIX_SHARD_ELECTION_HOLD_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.election_hold_millis,
-        },
         // Zero never replaces a lost follower.
         restore_after_millis: match parse("FELIX_SHARD_RESTORE_AFTER_MS") {
             Some(0) => None,
             Some(millis) => Some(millis),
             None => defaults.restore_after_millis,
-        },
-        // Zero waits out the move timeout.
-        restore_stall_millis: match parse("FELIX_SHARD_RESTORE_STALL_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.restore_stall_millis,
-        },
-        // Zero never renames a stuck leader.
-        stuck_leader_millis: match parse("FELIX_SHARD_STUCK_LEADER_MS") {
-            Some(0) => None,
-            Some(millis) => Some(millis),
-            None => defaults.stuck_leader_millis,
         },
         // Zero places new shards on whatever is live.
         settle_millis: match parse("FELIX_PLACEMENT_SETTLE_MS") {
@@ -221,11 +180,7 @@ fn shard_moves_from_env() -> crate::cluster::placement::MovePolicy {
         },
         // Read from the store each pass, not configured.
         paused: false,
-        replica_election: false,
-        fenced_caches: false,
-        joint_fence: false,
         departed: defaults.departed,
-        raft_streams: defaults.raft_streams,
         regions: defaults.regions,
     }
 }

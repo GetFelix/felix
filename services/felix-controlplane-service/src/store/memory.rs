@@ -33,6 +33,7 @@
 mod auth;
 mod caches;
 mod change_log;
+mod delete_fences;
 mod export;
 mod namespaces;
 mod nodes;
@@ -41,8 +42,10 @@ mod refresh_tokens;
 mod resources;
 mod revocations;
 mod shards;
+pub(crate) use shards::SetHold;
 mod streams;
 mod switch;
+pub(crate) use switch::FloorRules;
 mod tenants;
 
 pub(crate) use nodes::FleetRule;
@@ -54,18 +57,18 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 
 use super::{
-    AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, ReportWrite, Snapshot, StoreConfig,
-    StoreResult,
+    AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, Snapshot, StoreConfig, StoreResult,
 };
 use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::IdpIssuerConfig;
+use crate::auth::jti::JtiClaim;
 use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
 use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     Cache, CacheChange, CacheKey, CachePatchRequest, Namespace, NamespaceChange, NamespaceKey,
-    Node, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, ReplicaReport,
-    ShardAssignment, ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream,
-    StreamChange, StreamKey, StreamPatchRequest, Tenant, TenantChange,
+    Node, NodeChange, NodeChangeOp, NodeLifecycle, NodePatchRequest, ShardAssignment,
+    ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream, StreamChange,
+    StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
 use change_log::ChangeLog;
 
@@ -109,23 +112,22 @@ pub struct InMemoryStore {
     deleted_stream_names: Arc<RwLock<felix_common::random::HashSet<StreamKey>>>,
     /// As `deleted_stream_names`, for caches and `cache_incarnations`.
     deleted_cache_names: Arc<RwLock<felix_common::random::HashSet<CacheKey>>>,
+    /// Deleted stream incarnations whose Raft groups may still commit, by
+    /// name. A name here is not created again until its fence completes.
+    stream_fences: Arc<RwLock<HashMap<(ShardKind, StreamKey), crate::model::StreamDeleteFence>>>,
     /// Broker membership keyed by `node_id`, with its change log.
     ///
     /// One lock over both, unlike the entities above: a snapshot has to read
     /// the records and the log position as one value, or a change committed
     /// between the two reads is missed by every consumer that resumes from it.
     nodes: Arc<RwLock<NodeState>>,
+    /// Committed audit records (`crate::audit`).
+    audit: Arc<RwLock<crate::audit::AuditLog>>,
     /// Shard ownership and its change log, under one lock for the same reason
     /// as `nodes`: a snapshot must read records and log position as one value.
     shards: Arc<RwLock<ShardState>>,
-    /// What each shard's leader last reported about its replicas. Transient:
-    /// not exported, because a report expires within seconds and the next one
-    /// replaces it, and a report a restored snapshot carried would be judged
-    /// stale by then anyway.
-    replica_reports: Arc<RwLock<HashMap<ShardKey, ReplicaReport>>>,
     /// What each broker last said about the leaders it cannot reach. As
     /// transient as the reports, and not exported for the same reason.
-    suspicions: Arc<RwLock<HashMap<String, crate::model::NodeSuspicion>>>,
     /// Bounded change log for tenant changes.
     ///
     /// `next_seq` is per-entity-type (not a global sequence across all entities).
@@ -156,6 +158,11 @@ pub struct InMemoryStore {
     /// step. Held across the whole operation; nothing else
     /// acquires it, so it cannot deadlock against the field locks above.
     bootstrap_serial: Arc<tokio::sync::Mutex<()>>,
+    /// Upstream `jti` values already accepted; see `AuthStore::claim_jti`.
+    used_jtis: Arc<RwLock<crate::auth::jti::UsedJtis>>,
+    /// When this store was created, in seconds. Only the store serving
+    /// alone reads it; a Raft apply never does.
+    started_at: i64,
     /// Refresh tokens keyed by `(tenant_id, token_id)`.
     ///
     /// One lock over the whole map, because `take_refresh_token` has to read a
@@ -179,6 +186,8 @@ pub struct InMemoryStore {
     /// The engine this instance is configured for, reported where no group
     /// records one.
     shard_engine: String,
+    /// Re-form plans, when this store serves the API alone.
+    reform_plans: Arc<crate::store::reform::ReformPlans>,
 }
 
 /// The placement incarnation and what each node has acknowledged of it.
@@ -255,14 +264,85 @@ pub(crate) fn placement_ack_heard(
 }
 
 impl InMemoryStore {
+    /// Keep no target history until [`Self::record_targets`] turns it on,
+    /// as a Raft state machine starts. Called before the store is shared.
+    pub(crate) fn without_target_history(&self) {
+        if let Ok(mut shards) = self.shards.try_write() {
+            shards.records_targets = false;
+            shards.issued.clear();
+        }
+    }
+
+    /// Record each shard's stored targets for delete fences from now on,
+    /// or stop. The Raft state machine sets it from its applied level.
+    /// Turn the target history on, as the first applied level-57 entry does,
+    /// seeded with each shard's last reported committed voters and its
+    /// current target. Every member applies that entry at the same index
+    /// from the same records, so all of them seed the same history.
+    pub(crate) async fn start_target_history(&self) {
+        let mut shards = self.shards.write().await;
+        if shards.records_targets {
+            return;
+        }
+        shards.records_targets = true;
+        let mut keys: Vec<ShardKey> = shards.records.keys().cloned().collect();
+        keys.sort_by(|a, b| {
+            (
+                a.kind == ShardKind::Cache,
+                &a.tenant_id,
+                &a.namespace,
+                &a.stream,
+                a.shard,
+            )
+                .cmp(&(
+                    b.kind == ShardKind::Cache,
+                    &b.tenant_id,
+                    &b.namespace,
+                    &b.stream,
+                    b.shard,
+                ))
+        });
+        for key in keys {
+            let assignment = shards.records[&key].clone();
+            if let Some(voters) = assignment
+                .raft_voters
+                .as_ref()
+                .filter(|voters| voters.incarnation == assignment.incarnation)
+            {
+                let set: std::collections::BTreeSet<String> =
+                    voters.members.keys().cloned().collect();
+                let issued = shards.issued.entry(key.clone()).or_insert_with(|| {
+                    crate::model::IssuedTargets {
+                        key: key.clone(),
+                        incarnation: assignment.incarnation,
+                        sets: Vec::new(),
+                    }
+                });
+                if !set.is_empty() && !issued.sets.contains(&set) {
+                    issued.sets.push(set);
+                }
+            }
+            shards.note_target(&key, &assignment);
+        }
+    }
+
+    pub(crate) async fn record_targets(&self, on: bool) {
+        let mut shards = self.shards.write().await;
+        if shards.records_targets && !on {
+            shards.issued.clear();
+        }
+        shards.records_targets = on;
+    }
+
     /// [`ControlPlaneStore::delete_tenant`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_tenant(
         &self,
         tenant_id: &str,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, cleanup, decide).await
+        tenants::delete_tenant(self, tenant_id, cleanup, decide, fence).await
     }
 
     /// [`ControlPlaneStore::delete_namespace`], taking `cleanup` of its shards.
@@ -271,32 +351,9 @@ impl InMemoryStore {
         key: &NamespaceKey,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, cleanup, decide).await
-    }
-
-    /// [`ControlPlaneStore::adopt_elected_leader`] in the form a Raft entry
-    /// names: with `elected_set` false, as members below the level that
-    /// knows it apply it, and with `own_leader_set` false, as members below
-    /// the level that names this set's own leader on the set it was elected
-    /// on apply it (only its generation is taken).
-    pub(crate) async fn apply_adopt_elected_leader(
-        &self,
-        key: &ShardKey,
-        expected_generation: u64,
-        elected: &crate::model::ElectedLeader,
-        elected_set: bool,
-        own_leader_set: bool,
-    ) -> StoreResult<crate::store::AssignmentWrite> {
-        shards::adopt_elected_leader(
-            self,
-            key,
-            expected_generation,
-            elected,
-            elected_set,
-            own_leader_set,
-        )
-        .await
+        namespaces::delete_namespace(self, key, cleanup, decide, fence).await
     }
 
     /// [`ControlPlaneStore::create_stream`], with incarnations decided by `decide`.
@@ -346,8 +403,20 @@ impl InMemoryStore {
         key: &StreamKey,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        streams::delete_stream(self, key, cleanup, decide).await
+        streams::delete_stream(self, key, cleanup, decide, fence).await
+    }
+
+    /// [`ControlPlaneStore::record_stream_stopped`], as a Raft entry applies it.
+    pub(crate) async fn apply_record_stream_stopped(
+        &self,
+        node_id: &str,
+        kind: ShardKind,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> bool {
+        delete_fences::stopped(self, node_id, kind, key, incarnation).await
     }
 
     /// [`ControlPlaneStore::delete_cache`], taking `cleanup` of its shards.
@@ -356,21 +425,9 @@ impl InMemoryStore {
         key: &CacheKey,
         cleanup: ShardCleanup,
         decide: Decide,
+        fence: bool,
     ) -> StoreResult<()> {
-        caches::delete_cache(self, key, cleanup, decide).await
-    }
-
-    /// [`ControlPlaneStore::record_replica_report`], with the leadership
-    /// check optional for the Raft apply of entries that predate it, and
-    /// `readmit` false for entries proposed below the level that records
-    /// [`crate::model::Readmitted`] evidence.
-    pub(crate) async fn apply_replica_report(
-        &self,
-        report: ReplicaReport,
-        leader: Option<&str>,
-        readmit: bool,
-    ) -> StoreResult<ReportWrite> {
-        shards::record_replica_report(self, report, leader, readmit).await
+        caches::delete_cache(self, key, cleanup, decide, fence).await
     }
 
     /// [`ControlPlaneStore::register_node`], with the fleet check optional
@@ -381,6 +438,35 @@ impl InMemoryStore {
         rule: FleetRule,
     ) -> StoreResult<Node> {
         nodes::register_node(self, node, rule).await
+    }
+
+    /// `RecordAudit`: append, on every member alike.
+    /// The deterministic half of `AuthStore::claim_jti`, which a Raft apply
+    /// calls: it reads only its arguments and the record.
+    pub(crate) async fn apply_claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        until: i64,
+        now_secs: i64,
+    ) -> JtiClaim {
+        self.used_jtis.write().await.claim(
+            issuer,
+            jti,
+            until,
+            now_secs,
+            crate::auth::jti::MAX_TRACKED_JTIS_PER_ISSUER,
+        )
+    }
+
+    pub(crate) async fn apply_record_audit(&self, entries: Vec<crate::audit::AuditEntry>) {
+        self.audit.write().await.append(entries);
+    }
+
+    /// The audit log, for an import to keep (an import replaces the store,
+    /// never its record of who did what).
+    pub(crate) async fn audit_log(&self) -> crate::audit::AuditLog {
+        self.audit.read().await.clone()
     }
 
     /// `DeclareNodeDead`, decided against this member's node record.
@@ -447,6 +533,8 @@ impl InMemoryStore {
             cache_tombstones: Arc::new(RwLock::new(HashMap::default())),
             deleted_stream_names: Default::default(),
             deleted_cache_names: Default::default(),
+            stream_fences: Arc::new(RwLock::new(HashMap::default())),
+            audit: Default::default(),
             nodes: Arc::new(RwLock::new(NodeState {
                 records: HashMap::default(),
                 changes: ChangeLog::new(capacity),
@@ -458,9 +546,10 @@ impl InMemoryStore {
                 changes: ChangeLog::new(capacity),
                 unplaced: Default::default(),
                 placement: PlacementState::default(),
+                written: Arc::new(tokio::sync::watch::Sender::new(0)),
+                issued: HashMap::default(),
+                records_targets: true,
             })),
-            replica_reports: Arc::new(RwLock::new(HashMap::default())),
-            suspicions: Arc::new(RwLock::new(HashMap::default())),
             tenant_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
             namespace_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
             stream_changes: Arc::new(RwLock::new(ChangeLog::new(capacity))),
@@ -472,12 +561,15 @@ impl InMemoryStore {
             auth_bootstrapped: Arc::new(RwLock::new(HashMap::default())),
             bootstrap_serial: Arc::new(tokio::sync::Mutex::new(())),
             refresh_tokens: Arc::new(RwLock::new(HashMap::default())),
+            used_jtis: Default::default(),
+            started_at: chrono::Utc::now().timestamp(),
             moves_paused: Arc::new(RwLock::new(false)),
             revocations: Arc::new(RwLock::new(Default::default())),
             identity: Default::default(),
             root_sequences: Default::default(),
             placement: Default::default(),
             shard_engine: "hybrid".to_string(),
+            reform_plans: Default::default(),
         }
     }
 
@@ -516,18 +608,13 @@ impl InMemoryStore {
             .cloned()
             .collect();
         state.records.retain(|key, _| !of_it(key));
+        state.issued.retain(|key, _| !of_it(key));
         if cleanup == ShardCleanup::Unassign {
             // Sorted so every Raft member records them at the same seqs.
             dropped.sort_by_key(|key| key.shard);
             for key in &dropped {
                 state.record(ShardAssignmentChangeOp::Unassigned, key, None);
             }
-        }
-        if cleanup.takes_shards() {
-            self.replica_reports
-                .write()
-                .await
-                .retain(|key, _| !of_it(key));
         }
     }
 
@@ -553,7 +640,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, ShardCleanup::Unassign, Decide::Here).await
+        tenants::delete_tenant(self, tenant_id, ShardCleanup::Unassign, Decide::Here, true).await
     }
 
     async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
@@ -581,7 +668,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, ShardCleanup::Unassign, Decide::Here).await
+        namespaces::delete_namespace(self, key, ShardCleanup::Unassign, Decide::Here, true).await
     }
 
     async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
@@ -622,7 +709,21 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        streams::delete_stream(self, key, ShardCleanup::Unassign, Decide::Here).await
+        streams::delete_stream(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+    }
+
+    async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
+        Ok(delete_fences::all(self).await)
+    }
+
+    async fn record_stream_stopped(
+        &self,
+        node_id: &str,
+        kind: ShardKind,
+        key: &StreamKey,
+        incarnation: u64,
+    ) -> StoreResult<bool> {
+        Ok(delete_fences::stopped(self, node_id, kind, key, incarnation).await)
     }
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
@@ -663,7 +764,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        caches::delete_cache(self, key, ShardCleanup::Unassign, Decide::Here).await
+        caches::delete_cache(self, key, ShardCleanup::Unassign, Decide::Here, true).await
     }
 
     async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
@@ -710,6 +811,51 @@ impl ControlPlaneStore for InMemoryStore {
         Ok(self.nodes.read().await.dead.iter().cloned().collect())
     }
 
+    async fn start_reformed_epoch(
+        &self,
+        key: &ShardKey,
+        start: crate::model::ReformEpochStart,
+    ) -> StoreResult<ShardAssignment> {
+        switch::start_reformed_epoch(self, key, &start).await
+    }
+
+    async fn start_alone_epoch(
+        &self,
+        key: &ShardKey,
+        node_id: &str,
+        start: crate::model::ReformEpochStart,
+    ) -> StoreResult<ShardAssignment> {
+        switch::start_alone_epoch(self, key, node_id, &start).await
+    }
+
+    async fn abandon_raft_epoch(
+        &self,
+        key: &ShardKey,
+        start: crate::model::AbandonEpochStart,
+    ) -> StoreResult<ShardAssignment> {
+        switch::abandon_raft_epoch(self, key, &start).await
+    }
+
+    async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool> {
+        self.apply_record_audit(entries).await;
+        Ok(true)
+    }
+
+    async fn audit_records(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> StoreResult<crate::audit::AuditPage> {
+        Ok(self.audit.read().await.page(after, limit))
+    }
+
+    async fn reform(
+        &self,
+        request: crate::store::reform::ReformRequest,
+    ) -> StoreResult<crate::store::reform::ReformReply> {
+        crate::store::reform::answer(&self.reform_plans, self, request).await
+    }
+
     async fn finalize_fleet_feature(
         &self,
         feature: &str,
@@ -734,7 +880,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        nodes::delete_node(self, node_id, true).await
+        nodes::delete_node(self, node_id).await
     }
 
     async fn record_node_heartbeat(
@@ -774,7 +920,7 @@ impl ControlPlaneStore for InMemoryStore {
         &self,
         assignment: ShardAssignment,
     ) -> StoreResult<ShardAssignment> {
-        shards::put_shard_assignment(self, assignment, true, true).await
+        shards::put_shard_assignment(self, assignment, true, true, SetHold::ALL).await
     }
 
     async fn put_shard_assignment_at_least(
@@ -793,36 +939,7 @@ impl ControlPlaneStore for InMemoryStore {
             at_least,
             true,
             true,
-        )
-        .await
-    }
-
-    async fn adopt_elected_leader(
-        &self,
-        key: &ShardKey,
-        expected_generation: u64,
-        elected: crate::model::ElectedLeader,
-    ) -> StoreResult<crate::store::AssignmentWrite> {
-        let own_leader_set = {
-            #[cfg(test)]
-            {
-                !self
-                    .faults
-                    .keep_own_leader
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        };
-        shards::adopt_elected_leader(
-            self,
-            key,
-            expected_generation,
-            &elected,
-            true,
-            own_leader_set,
+            SetHold::ALL,
         )
         .await
     }
@@ -853,6 +970,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_incarnation: u64,
         copy_id: u64,
         shard_incarnation: Option<u64>,
+        group_epoch: Option<u64>,
     ) -> StoreResult<bool> {
         self.apply_record_raft_copy_id(
             key,
@@ -863,6 +981,9 @@ impl ControlPlaneStore for InMemoryStore {
             true,
             shard_incarnation,
             false,
+            true,
+            group_epoch,
+            true,
         )
         .await
     }
@@ -872,7 +993,17 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         floors: Vec<crate::model::RaftFloorReport>,
     ) -> StoreResult<u32> {
-        Ok(self.apply_record_raft_floors(node_id, &floors).await)
+        Ok(self
+            .apply_record_raft_floors(
+                node_id,
+                &floors,
+                FloorRules {
+                    mark_formed: true,
+                    vouched_voters: true,
+                    note_leader: true,
+                },
+            )
+            .await)
     }
 
     async fn give_up_seal(
@@ -888,13 +1019,6 @@ impl ControlPlaneStore for InMemoryStore {
         #[cfg(test)]
         Faults::take(&self.faults.shard_reads)?;
         shards::get_shard_assignment(self, key).await
-    }
-
-    async fn confirmed_shard_assignment(
-        &self,
-        key: &ShardKey,
-    ) -> StoreResult<super::ConfirmedAssignment> {
-        super::ConfirmedAssignment::from_read(shards::get_shard_assignment(self, key).await)
     }
 
     async fn confirmed_shard_assignment_head(&self) -> StoreResult<Option<u64>> {
@@ -943,33 +1067,8 @@ impl ControlPlaneStore for InMemoryStore {
         shards::shard_assignment_changes(self, since).await
     }
 
-    async fn record_replica_report_with(
-        &self,
-        report: ReplicaReport,
-        leader: &str,
-        readmits: bool,
-    ) -> StoreResult<ReportWrite> {
-        shards::record_replica_report(self, report, Some(leader), readmits).await
-    }
-
-    async fn list_replica_reports(&self) -> StoreResult<Vec<ReplicaReport>> {
-        shards::list_replica_reports(self).await
-    }
-
-    async fn get_replica_report(&self, key: &ShardKey) -> StoreResult<Option<ReplicaReport>> {
-        Ok(self.replica_reports.read().await.get(key).cloned())
-    }
-
-    async fn record_suspicion(&self, suspicion: crate::model::NodeSuspicion) -> StoreResult<()> {
-        self.suspicions
-            .write()
-            .await
-            .insert(suspicion.node_id.clone(), suspicion);
-        Ok(())
-    }
-
-    async fn list_suspicions(&self) -> StoreResult<Vec<crate::model::NodeSuspicion>> {
-        Ok(self.suspicions.read().await.values().cloned().collect())
+    async fn watch_shard_assignment_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shards.read().await.written.subscribe()
     }
 
     async fn root_sequence(
@@ -1064,6 +1163,37 @@ impl ControlPlaneStore for InMemoryStore {
         Ok(crate::store::identity::GroupIdentity::NoGroup {
             shard_engine: self.shard_engine.clone(),
         })
+    }
+
+    async fn import_state(
+        &self,
+        state: crate::store::export::ExportedState,
+        overwrite: bool,
+    ) -> StoreResult<crate::store::ImportOutcome> {
+        if !overwrite && !self.is_unused().await {
+            return Err(crate::store::StoreError::Conflict(
+                "store already holds state; import requires overwrite".to_string(),
+            ));
+        }
+        // An operator's import replaces the store, never its record of who
+        // did what (the Raft apply keeps the group's the same way).
+        let mut state = state;
+        state.audit = self.audit_log().await;
+        // Above both the store's and the backup's, as the Raft import raises
+        // it: brokers may hold placements this backup does not name, and a
+        // restored store must not read as a new cluster (#1774).
+        state.placement_incarnation = felix_storage::raft_copy::restored_placement_incarnation(
+            self.placement_incarnation().await?,
+            state.placement_incarnation,
+        )
+        .ok_or_else(|| {
+            crate::store::StoreError::Conflict(
+                "the placement incarnation is at its limit; this backup cannot be restored"
+                    .to_string(),
+            )
+        })?;
+        InMemoryStore::import_state(self, state).await?;
+        Ok(crate::store::ImportOutcome::Imported)
     }
 
     async fn moves_paused(&self) -> StoreResult<bool> {
@@ -1199,6 +1329,7 @@ impl AuthStore for InMemoryStore {
                 tenant_id,
                 revocation.principal_ids,
                 revocation.revoked_at,
+                false,
             )
             .await?;
         }
@@ -1325,6 +1456,26 @@ impl AuthStore for InMemoryStore {
         refresh_tokens::purge_expired_refresh_tokens(self, before_secs).await
     }
 
+    async fn claim_jti(
+        &self,
+        issuer: &str,
+        jti: &str,
+        issued_at: i64,
+        until: i64,
+        now_secs: i64,
+    ) -> StoreResult<JtiClaim> {
+        // Serving alone, the record is lost on restart, so a token issued
+        // before this store existed may already have been used.
+        if issued_at < self.started_at {
+            return Ok(JtiClaim::Replayed);
+        }
+        Ok(self.apply_claim_jti(issuer, jti, until, now_secs).await)
+    }
+
+    async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
+        Ok(self.used_jtis.read().await.export())
+    }
+
     async fn revoke_principals(
         &self,
         tenant_id: &str,
@@ -1333,7 +1484,30 @@ impl AuthStore for InMemoryStore {
     ) -> StoreResult<()> {
         #[cfg(test)]
         Faults::take(&self.faults.revocation_writes)?;
-        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at).await
+        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, false).await
+    }
+
+    async fn revoke_principals_explicitly(
+        &self,
+        tenant_id: &str,
+        principal_ids: Vec<String>,
+        revoked_at: i64,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.revocation_writes)?;
+        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, true).await
+    }
+
+    async fn principal_cutoffs(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+    ) -> StoreResult<crate::store::PrincipalCutoffs> {
+        #[cfg(test)]
+        self.faults
+            .cutoff_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        revocations::principal_cutoffs(self, tenant_id, principal_id).await
     }
 
     async fn principal_revocations(
@@ -1444,6 +1618,20 @@ struct NodeState {
 }
 
 impl NodeState {
+    /// The nodes whose registered data directory is declared dead, and those
+    /// declared dead and not registered: `ControlPlaneStore::dead_nodes`.
+    fn dead_node_ids(&self) -> std::collections::BTreeSet<String> {
+        self.dead
+            .iter()
+            .filter(|dead| {
+                self.records
+                    .get(&dead.node_id)
+                    .is_none_or(|node| node.status.storage_id.as_ref() == Some(&dead.storage_id))
+            })
+            .map(|dead| dead.node_id.clone())
+            .collect()
+    }
+
     fn record(&mut self, op: NodeChangeOp, node_id: &str, node: Option<Node>) {
         self.changes.record(|seq| NodeChange {
             seq,
@@ -1465,6 +1653,19 @@ struct ShardState {
     /// Under the same lock as the records, so a fenced write checks and
     /// advances the token in the same step as it writes.
     placement: PlacementState,
+    /// Bumped on every change recorded or imported. Under Raft every member
+    /// writes only by applying, so this is what wakes a long-poll on a
+    /// member other than the one that took the write.
+    written: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Per shard, every distinct target stored at its current incarnation
+    /// ([`crate::model::IssuedTargets`]). Kept until the shard's assignment
+    /// goes; a delete's fence reads it first.
+    issued: HashMap<ShardKey, crate::model::IssuedTargets>,
+    /// Whether `issued` records targets. Always on outside Raft. Under Raft
+    /// the state machine turns it on once an applied entry needed metadata
+    /// level 57, a fact every member reaches at the same log index, so every
+    /// member records from the same write.
+    records_targets: bool,
 }
 
 /// The placement lease and token (`ControlPlaneStore::acquire_placement_lease`).
@@ -1484,12 +1685,63 @@ impl ShardState {
         key: &ShardKey,
         assignment: Option<ShardAssignment>,
     ) {
+        if self.records_targets
+            && let Some(assignment) = assignment.as_ref()
+        {
+            self.note_target(key, assignment);
+        }
         self.changes.record(|seq| ShardAssignmentChange {
             seq,
             op,
             key: key.clone(),
             assignment,
         });
+        self.wake();
+    }
+
+    /// Keep `assignment`'s stored target in its shard's history. Nothing is
+    /// dropped within an incarnation: a stale leader or a lagging member may
+    /// still run any earlier target, so a fence counts them all.
+    fn note_target(&mut self, key: &ShardKey, assignment: &ShardAssignment) {
+        let Some(target) = assignment.raft_target.as_ref() else {
+            return;
+        };
+        let set: std::collections::BTreeSet<String> = target.members.keys().cloned().collect();
+        if set.is_empty() {
+            return;
+        }
+        let issued =
+            self.issued
+                .entry(key.clone())
+                .or_insert_with(|| crate::model::IssuedTargets {
+                    key: key.clone(),
+                    incarnation: assignment.incarnation,
+                    sets: Vec::new(),
+                });
+        if issued.incarnation != assignment.incarnation {
+            issued.incarnation = assignment.incarnation;
+            issued.sets.clear();
+        }
+        if !issued.sets.contains(&set) {
+            issued.sets.push(set);
+        }
+    }
+
+    /// Every target stored for `assignment`'s shard at its incarnation.
+    fn issued_targets(
+        &self,
+        assignment: &ShardAssignment,
+    ) -> Vec<std::collections::BTreeSet<String>> {
+        self.issued
+            .get(&assignment.key)
+            .filter(|issued| issued.incarnation == assignment.incarnation)
+            .map(|issued| issued.sets.clone())
+            .unwrap_or_default()
+    }
+
+    fn wake(&self) {
+        self.written
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -1504,10 +1756,6 @@ pub(crate) struct Faults {
     pub(crate) shard_reads: std::sync::atomic::AtomicU32,
     /// Counts reads of revocation cutoffs, not a failure.
     pub(crate) cutoff_reads: std::sync::atomic::AtomicU32,
-    /// Adopts elected leaders as members below the own-leader-set level
-    /// do: an own leader elected on another set has only its generation
-    /// taken.
-    pub(crate) keep_own_leader: std::sync::atomic::AtomicBool,
     /// Once set, the next shard write says it has read its stream or cache,
     /// then waits to be resumed (or 300 ms) before it writes.
     pub(crate) shard_write_pause: std::sync::Mutex<Option<ShardWritePause>>,

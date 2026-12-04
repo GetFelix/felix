@@ -31,8 +31,14 @@ fn assignment() -> ShardAssignment {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     }
 }
@@ -42,7 +48,7 @@ fn order(a: &mut ShardAssignment, pairs: &[(&str, u64)], kept: bool) {
     for (node, id) in pairs {
         a.raft_copy_ids.insert(node.to_string(), *id);
     }
-    if a.settle_raft_target().expect("counter") {
+    if a.settle_raft_target(true).expect("counter") {
         a.order_raft_target(kept);
     }
 }
@@ -112,7 +118,7 @@ fn a_set_change_keeps_the_list() {
         raft_ordered: None,
         ..before.clone()
     };
-    after.carry_raft_target(Some(&before));
+    after.carry_raft_target(Some(&before), true);
     after.carry_raft_ordered(Some(&before));
     assert_eq!(after.raft_target, None);
     order(
@@ -120,7 +126,8 @@ fn a_set_change_keeps_the_list() {
         &[("broker-a", 1), ("broker-b", 2), ("broker-d", 4)],
         true,
     );
-    assert_eq!(after.raft_target.as_ref().map(|t| t.counter), Some(1));
+    // The count goes on from the dropped target.
+    assert_eq!(after.raft_target.as_ref().map(|t| t.counter), Some(2));
     assert_eq!(
         after.ordered_voter_sets(),
         Some(vec![

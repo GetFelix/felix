@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use felix_broker_service::serving::quic;
-use felix_wire::{AckMode, Message};
+use felix_wire::{AckMode, Frame, Message, binary};
 
 use super::MAX_TEST_FRAME_BYTES;
 use super::checks::{
-    ensure_cache_expired, ensure_cache_value, ensure_event_order, ensure_ok_response,
-    ensure_publish_ok, parse_cache_get_response, parse_subscribe_response,
+    ensure_auth_ok, ensure_cache_expired, ensure_cache_value, ensure_event_order,
+    ensure_ok_response, parse_cache_get_response, parse_subscribe_response,
 };
 use super::fixture::AuthFixture;
 use super::frames::{handle_event_frame, read_frame};
@@ -27,21 +27,12 @@ pub(crate) async fn run_pubsub(
     let mut frame_scratch = quic::FrameScratch::new();
     quic::write_message(
         &mut sub_send,
-        Message::Auth {
-            tenant_id: auth.tenant_id.clone(),
-            token: auth.token.clone(),
-            // Legacy handshake: no capabilities offered, so the broker
-            // answers with a plain `Ok`.
-            client_flags: None,
-            client_features: None,
-            client_features_hi: None,
-            client_flags_ext: None,
-        },
+        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
     )
     .await?;
     let auth_response =
         quic::read_message_limited(&mut sub_recv, MAX_TEST_FRAME_BYTES, &mut frame_scratch).await?;
-    ensure_ok_response(auth_response, "auth")?;
+    ensure_auth_ok(auth_response, "auth")?;
     quic::write_message(
         &mut sub_send,
         Message::Subscribe {
@@ -99,21 +90,12 @@ pub(crate) async fn run_cache(
     let mut frame_scratch = quic::FrameScratch::new();
     quic::write_message(
         &mut send,
-        Message::Auth {
-            tenant_id: auth.tenant_id.clone(),
-            token: auth.token.clone(),
-            // Legacy handshake: no capabilities offered, so the broker
-            // answers with a plain `Ok`.
-            client_flags: None,
-            client_features: None,
-            client_features_hi: None,
-            client_flags_ext: None,
-        },
+        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
     )
     .await?;
     let auth_response =
         quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut frame_scratch).await?;
-    ensure_ok_response(auth_response, "auth")?;
+    ensure_auth_ok(auth_response, "auth")?;
     quic::write_message(
         &mut send,
         Message::CachePut {
@@ -153,39 +135,52 @@ pub(crate) async fn publish(
     let mut frame_scratch = quic::FrameScratch::new();
     quic::write_message(
         &mut send,
-        Message::Auth {
-            tenant_id: auth.tenant_id.clone(),
-            token: auth.token.clone(),
-            // Legacy handshake: no capabilities offered, so the broker
-            // answers with a plain `Ok`.
-            client_flags: None,
-            client_features: None,
-            client_features_hi: None,
-            client_flags_ext: None,
-        },
+        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
     )
     .await?;
     let auth_response =
         quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut frame_scratch).await?;
-    ensure_ok_response(auth_response, "auth")?;
-    quic::write_message(
-        &mut send,
-        Message::Publish {
-            shard: None,
-            tenant_id: "t1".to_string(),
-            namespace: "default".to_string(),
-            stream: stream.to_string(),
-            payload: payload.to_vec(),
-            request_id: Some(request_id),
-            ack: Some(AckMode::PerMessage),
-            key: None,
-        },
-    )
-    .await?;
+    ensure_auth_ok(auth_response, "auth")?;
+    let frame = binary::encode_acked_publish_batch_bytes(
+        request_id,
+        AckMode::PerBatch,
+        &auth.tenant_id,
+        "default",
+        stream,
+        &[payload.to_vec()],
+    )?;
+    send.write_all(&frame).await?;
+    let ack = read_frame(&mut recv)
+        .await?
+        .ok_or_else(|| anyhow!("the stream ended before the publish ack"))?;
+    let ack = binary::decode_publish_ack(&ack)?;
+    if ack.request_id != request_id || ack.error.is_some() {
+        return Err(anyhow!("publish failed: {ack:?}"));
+    }
+
+    // JSON publish is retired. A client that still sends one is told so, by
+    // request type and id, and the stream stays open.
+    let retired = Frame::new(
+        0,
+        Bytes::from(format!(
+            r#"{{"type":"publish","tenant_id":"{}","namespace":"default","stream":"{stream}","payload":"","request_id":{request_id},"ack":"per_message"}}"#,
+            auth.tenant_id
+        )),
+    )?;
+    send.write_all(&retired.encode()).await?;
+    match quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut frame_scratch).await? {
+        Some(Message::Unsupported {
+            request_type,
+            request_id: Some(answered),
+            ..
+        }) if request_type == "publish" && answered == request_id => {}
+        other => {
+            return Err(anyhow!(
+                "a JSON publish was not answered unsupported: {other:?}"
+            ));
+        }
+    }
     send.finish()?;
-    let response =
-        quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut frame_scratch).await?;
-    ensure_publish_ok(response, request_id)?;
     Ok(())
 }
 
@@ -198,21 +193,12 @@ async fn cache_get(
     let mut frame_scratch = quic::FrameScratch::new();
     quic::write_message(
         &mut send,
-        Message::Auth {
-            tenant_id: auth.tenant_id.clone(),
-            token: auth.token.clone(),
-            // Legacy handshake: no capabilities offered, so the broker
-            // answers with a plain `Ok`.
-            client_flags: None,
-            client_features: None,
-            client_features_hi: None,
-            client_flags_ext: None,
-        },
+        felix_wire::baseline_auth(auth.tenant_id.clone(), auth.token.clone()),
     )
     .await?;
     let auth_response =
         quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut frame_scratch).await?;
-    ensure_ok_response(auth_response, "auth")?;
+    ensure_auth_ok(auth_response, "auth")?;
     quic::write_message(
         &mut send,
         Message::CacheGet {

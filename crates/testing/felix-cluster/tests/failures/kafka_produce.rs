@@ -10,15 +10,17 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use felix_cluster::{Cluster, ClusterConfig, StreamSpec, wait};
+use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
-    InitProducerIdRequest, ProduceRequest, RequestHeader, SaslAuthenticateRequest,
-    SaslHandshakeRequest, TopicName,
+    FetchRequest, InitProducerIdRequest, ListOffsetsRequest, ProduceRequest, RequestHeader,
+    SaslAuthenticateRequest, SaslHandshakeRequest, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use kafka_protocol::records::{
-    Compression, NO_PARTITION_LEADER_EPOCH, Record, RecordBatchEncoder, RecordEncodeOptions,
-    TimestampType,
+    Compression, NO_PARTITION_LEADER_EPOCH, Record, RecordBatchDecoder, RecordBatchEncoder,
+    RecordEncodeOptions, TimestampType,
 };
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,7 +55,10 @@ async fn an_idempotent_kafka_producer_lands_each_record_once_through_failover_an
     .expect("start cluster");
     let topic = format!("{}.{STREAM}", cluster.namespace);
 
-    let first = cluster.owner(STREAM).await.expect("owner");
+    let first = cluster
+        .serving_leader(STREAM, Duration::from_secs(30))
+        .await
+        .expect("serving leader");
     let mut producer = Producer::connect(&cluster, &first, &topic).await;
     let mut offsets = Vec::new();
     for sequence in 0..5 {
@@ -211,7 +216,8 @@ async fn a_kafka_epoch_bump_on_a_raft_shard_survives_failover() {
 
     let first = super::raft::leader_among(&cluster, &nodes).await;
     let mut producer = Producer::connect(&cluster, &first, &topic).await;
-    producer.send_until_served(0).await;
+    let (error, _) = producer.send_until_served(0).await;
+    assert_eq!(error, 0, "the first send was never served");
     producer.send_ok(1).await;
     let mut producer = producer.with_epoch(1);
     let bumped = producer.send_ok(0).await;
@@ -233,6 +239,122 @@ async fn a_kafka_epoch_bump_on_a_raft_shard_survives_failover() {
     let read = read_back(&cluster, &second).await;
     let payloads: Vec<&str> = read.iter().map(|(_, payload)| payload.as_str()).collect();
     assert_eq!(payloads, ["r0", "r1", "r0", "r1"]);
+    cluster.shutdown().await;
+}
+
+/// **A Kafka consumer reads what was produced, at the offsets the producer
+/// was told, before and after the leader changes.** ListOffsets and Fetch are
+/// bounded by what the shard has committed, so a new leader that answered
+/// from a stale or settling bound would show a gap, a reused offset or a
+/// record that moved.
+#[serial]
+#[tokio::test]
+async fn kafka_fetch_and_list_offsets_hold_through_a_failover() {
+    let mut cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![StreamSpec::quorum(STREAM, 1, 3)],
+        kafka: true,
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    let topic = format!("{}.{STREAM}", cluster.namespace);
+    let nodes = cluster.node_ids();
+
+    let first = super::raft::leader_among(&cluster, &nodes).await;
+    let mut producer = Producer::connect(&cluster, &first, &topic).await;
+    let mut offsets = Vec::new();
+    for sequence in 0..5 {
+        offsets.push(producer.send_ok(sequence).await);
+    }
+    let id = producer.id;
+
+    let latest = producer.latest_until_served().await;
+    assert!(
+        latest > offsets[4],
+        "latest {latest} is not past {offsets:?}"
+    );
+    assert!(producer.earliest().await <= offsets[0]);
+    assert_eq!(
+        producer.fetch_until_served(offsets[2]).await,
+        [
+            (offsets[2], "r2".to_string()),
+            (offsets[3], "r3".to_string()),
+            (offsets[4], "r4".to_string()),
+        ],
+        "a fetch from the middle on the first leader"
+    );
+    assert!(producer.fetch_until_served(latest).await.is_empty());
+
+    cluster.stop_node(&first).await.expect("kill the leader");
+    let live: Vec<String> = nodes.into_iter().filter(|node| *node != first).collect();
+    let second = super::raft::leader_among(&cluster, &live).await;
+    let producer = Producer::connect(&cluster, &second, &topic)
+        .await
+        .with_id(id);
+    let expected: Vec<(i64, String)> = offsets
+        .iter()
+        .enumerate()
+        .map(|(i, offset)| (*offset, format!("r{i}")))
+        .collect();
+    // A new leader can answer its first fetch with an empty success before
+    // its commit bound covers the records replicated before the kill, so an
+    // empty or short answer is "not settled yet". If the records never
+    // arrive within the budget the test still fails, and that is a real bug.
+    let producer = tokio::sync::Mutex::new(producer);
+    let last: tokio::sync::Mutex<Vec<(i64, String)>> = tokio::sync::Mutex::new(Vec::new());
+    let (producer_ref, last_ref, expected_ref, first_offset) =
+        (&producer, &last, &expected, offsets[0]);
+    wait::until(
+        Duration::from_secs(60),
+        "the next leader to serve every committed record",
+        || async move {
+            let got = producer_ref.lock().await.fetch_until_served(first_offset).await;
+            // Only a prefix of the committed records may be "not settled yet";
+            // any other answer is a wrong record served, and fails at once.
+            assert!(
+                expected_ref.starts_with(&got),
+                "the next leader served records that were not committed: {got:?}, expected {expected_ref:?}"
+            );
+            let settled = got == *expected_ref;
+            *last_ref.lock().await = got;
+            settled
+        },
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "the next leader moved or lost a committed record: {error}; last answer {:?}, expected {expected:?}",
+            last.try_lock().map(|l| l.clone())
+        )
+    });
+    let mut producer = producer.into_inner();
+    let latest_before = latest;
+    let latest_seen = tokio::sync::Mutex::new(0i64);
+    let (producer_ref, seen_ref) = (&tokio::sync::Mutex::new(&mut producer), &latest_seen);
+    wait::until(
+        Duration::from_secs(60),
+        "the next leader's latest offset to cover the old leader's",
+        || async move {
+            let after = producer_ref.lock().await.latest_until_served().await;
+            *seen_ref.lock().await = after;
+            after >= latest_before
+        },
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "latest went back from {latest}: {error}; last answer {:?}",
+            latest_seen.try_lock().map(|v| *v)
+        )
+    });
+
+    let next = producer.send_ok(5).await;
+    assert!(next >= latest, "offset {next} was already handed out");
+    assert_eq!(
+        producer.fetch_until_served(latest).await,
+        [(next, "r5".to_string())]
+    );
     cluster.shutdown().await;
 }
 
@@ -363,7 +485,7 @@ impl Producer {
     }
 
     async fn send_ok(&mut self, sequence: i32) -> i64 {
-        let (error, offset) = self.send(sequence).await;
+        let (error, offset) = self.send_until_served(sequence).await;
         assert_eq!(error, 0, "sequence {sequence}");
         offset
     }
@@ -384,6 +506,90 @@ impl Producer {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    /// Records from `offset` on, as `(offset, value)`, retried while the
+    /// broker is still taking the shard on.
+    async fn fetch_until_served(&mut self, offset: i64) -> Vec<(i64, String)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let request = FetchRequest::default()
+                .with_max_wait_ms(500)
+                .with_min_bytes(0)
+                .with_max_bytes(1 << 24)
+                .with_session_epoch(-1)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_string(self.topic.clone())))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(offset)
+                                .with_partition_max_bytes(1 << 20),
+                        ]),
+                ]);
+            let response = self.call(&request, 11).await;
+            let partition = &response.responses[0].partitions[0];
+            if partition.error_code == 0 {
+                let Some(bytes) = partition.records.clone().filter(|b| !b.is_empty()) else {
+                    return Vec::new();
+                };
+                return RecordBatchDecoder::decode_all(&mut bytes.clone())
+                    .expect("decode")
+                    .into_iter()
+                    .flat_map(|set| set.records)
+                    .filter(|record| record.offset >= offset)
+                    .map(|record| {
+                        let value = record.value.unwrap_or_default();
+                        (record.offset, String::from_utf8_lossy(&value).into_owned())
+                    })
+                    .collect();
+            }
+            assert!(
+                RETRIABLE.contains(&partition.error_code) && tokio::time::Instant::now() < deadline,
+                "fetch from {offset} answered {}",
+                partition.error_code
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn list_offset(&mut self, timestamp: i64) -> (i16, i64) {
+        let request = ListOffsetsRequest::default().with_topics(vec![
+            ListOffsetsTopic::default()
+                .with_name(TopicName(StrBytes::from_string(self.topic.clone())))
+                .with_partitions(vec![
+                    ListOffsetsPartition::default()
+                        .with_partition_index(0)
+                        .with_timestamp(timestamp),
+                ]),
+        ]);
+        let response = self.call(&request, 1).await;
+        let partition = &response.topics[0].partitions[0];
+        (partition.error_code, partition.offset)
+    }
+
+    /// The log end offset, retried while the broker is still taking the
+    /// shard on.
+    async fn latest_until_served(&mut self) -> i64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let (error, offset) = self.list_offset(-1).await;
+            if error == 0 {
+                return offset;
+            }
+            assert!(
+                RETRIABLE.contains(&error) && tokio::time::Instant::now() < deadline,
+                "ListOffsets answered {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn earliest(&mut self) -> i64 {
+        let (error, offset) = self.list_offset(-2).await;
+        assert_eq!(error, 0);
+        offset
     }
 
     async fn call<R: Request>(&mut self, request: &R, version: i16) -> R::Response {
@@ -419,35 +625,19 @@ impl Producer {
     }
 }
 
-async fn wait_until_replicated(cluster: &Cluster, leader: &str) {
-    wait::until(Duration::from_secs(30), "every replica level", || async {
-        matches!(
-            cluster
-                .metric(leader, "felix_broker_replication_lag_records")
-                .await
-                .ok()
-                .flatten(),
-            Some(lag) if lag == 0.0
-        )
-    })
-    .await
-    .expect("replication should reach the followers of a healthy shard");
+async fn wait_until_replicated(cluster: &Cluster, _leader: &str) {
+    cluster
+        .wait_for_replication(STREAM, Duration::from_secs(30))
+        .await
+        .expect("replication should reach the followers of a healthy shard");
 }
 
 /// Step placement until the shard's owner is none of `gone`.
 async fn new_owner(cluster: &Cluster, gone: &[&str]) -> String {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        // The harness's control plane does not re-plan on a timer.
-        cluster.place_shards().await;
-        if let Ok(owner) = cluster.owner(STREAM).await
-            && !gone.contains(&owner.as_str())
-        {
-            return owner;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "no new leader");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    cluster
+        .promoted_leader(STREAM, gone[0], Duration::from_secs(60))
+        .await
+        .expect("a new leader")
 }
 
 async fn move_shard(cluster: &Cluster, destination: &str) {
@@ -464,19 +654,38 @@ async fn move_shard(cluster: &Cluster, destination: &str) {
     })
     .await
     .expect("move");
+    // The name changes at once and the group's leader hands over after it,
+    // so wait for the destination to lead.
+    wait::until(
+        Duration::from_secs(60),
+        "the destination to lead",
+        || async {
+            cluster.place_shards().await;
+            cluster
+                .serving_leader(STREAM, Duration::from_secs(5))
+                .await
+                .is_ok_and(|leader| leader == destination)
+        },
+    )
+    .await
+    .expect("hand-over");
 }
 
 /// `(offset, payload)` of the producer's records, replayed over QUIC from
 /// `owner`. The harness's own probe records are left out.
 async fn read_back(cluster: &Cluster, owner: &str) -> Vec<(u64, String)> {
-    let (_client, mut subscription) = cluster
-        .replay_shard(owner, STREAM, 0)
+    let events = cluster
+        .whole_replay_of_shard(
+            owner,
+            STREAM,
+            0,
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+        )
         .await
         .expect("replay");
     let mut read = Vec::new();
-    while let Ok(Ok(Some(event))) =
-        tokio::time::timeout(Duration::from_secs(3), subscription.next_event()).await
-    {
+    for event in events {
         let payload = String::from_utf8_lossy(&event.payload).into_owned();
         if payload.starts_with('r') && payload[1..].parse::<u32>().is_ok() {
             read.push((event.offset.expect("durable offsets"), payload));

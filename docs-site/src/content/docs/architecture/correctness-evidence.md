@@ -4,10 +4,13 @@ description: "What Felix's formal models, deterministic simulator, history check
 ---
 
 [How Felix Is Tested](/architecture/testing/) explains how each test layer
-works. This page is the evidence: what each layer checks, how much of it runs
-and how often, which real defects it found, and how to rerun it yourself. The
-counts below were taken from the repository at the commit this page was
-written, and the command that produces each one is in the section it belongs to.
+works. This page is the evidence: what each layer checks, how much of it runs and
+how often, which real defects it found, and how to rerun it yourself. The
+counts come from the repository at the commit this page was written. The
+command that produces each one is in the section it belongs to.
+[`docs/invariants.md`](https://github.com/GetFelix/felix/blob/main/docs/invariants.md)
+lists each promise with the model property, simulator check, history rule and
+test that hold it.
 
 Four layers cover replication, failover and placement, and the release gate
 requires all four to be clean on the exact commit that gets tagged.
@@ -26,27 +29,24 @@ flowchart LR
 
 ## What is checked
 
-**TLA+ models.** `docs/formal/` holds thirteen modules. `FelixShard` models one
-shard on three brokers with a control plane, leases, majority acknowledgement,
-promotion fences, planned and cancelled moves, and replicas electing themselves
-under ballots. Others cover the generation-start record against the "Figure 8"
-loss from the Raft paper (a new leader that counts an older leader's entries as
-committed can lose them), reads and group sessions, atomic commit, head trim,
-consumer groups, placement pacing across shards, the unified fence used by
-every change of leader, and the Raft engine planned for 0.8 on the segment log,
-with the crash rules its log storage must keep. TLC checks every interleaving within the configured
-bounds. The invariants include `AckedHeldByLeader` (whoever serves a shard holds
-every record that was acknowledged), `AckedOnMajority`, `AckedSurvive`,
-`AtMostOneServing`, `OneLeaderPerGeneration`, `NoStaleRead`, `NoDuplicate` (a
+**TLA+ models.** `docs/formal/` holds the Raft engine's models: elections, the
+current-term commit rule from the "Figure 8" loss in the Raft paper (a new
+leader that counts an older leader's entries as committed can lose them),
+membership changes, leader leases, re-forming a group, reads, group sessions
+and the crash rules the segment log must keep. Beside them are atomic commit,
+head trim, consumer groups and placement pacing across shards. The hybrid
+engine's lease and fence models were deleted with it; the v0.7.0 tag has them.
+TLC checks every interleaving within the configured bounds. The invariants include `ElectionSafety` (one leader per term),
+`LeaderCompleteness` (a leader holds every committed record), `NoStaleRead`, `NoDuplicate` (a
 re-sent write is never in a log twice), `NoPartialCommit` and `CopiesWithinLimit`.
 The faults are in the model's actions: lease expiry and clock drift, crashes
 with and without storage surviving, message loss, a stale control-plane
-instance, a cancelled move, and a promotion racing a fence.
+instance and a cancelled move.
 
 **Deterministic simulator.** `felix-sim` runs three to five real brokers and a
-control plane in one process on a virtual clock. Everything random, the faults,
-the clients' operations and the retry jitter, comes from one seed, so replaying a seed
-replays the same faults and operations at the same virtual times. The nemesis crashes and freezes brokers, partitions and
+control plane in one process on a virtual clock. All the randomness (the faults,
+the clients' operations and the retry jitter) comes from one seed, so replaying a
+seed replays the same faults and operations at the same virtual times. The nemesis crashes and freezes brokers, partitions and
 delays links, pauses and downs the control plane, and in opt-in modes skews
 clocks, cuts the power inside an append, and acts as an operator (moves, drains,
 removals, abandons). Six cluster checkers are named after model invariants:
@@ -85,15 +85,15 @@ paused.
 | Layer | What exists | When it runs |
 | --- | --- | --- |
 | TLA+ | 13 modules, 476 configurations. 370 are registered for the per-push check: 174 must pass and 196 must fail, 25 of those for a liveness property. A further 25 are random walks: 15 must pass and 10 must fail. | A pull request that touches the specs runs the quick configurations and any it changes. Main runs all registered ones. Walks and the largest exhaustive configurations run nightly. |
-| Simulator | 120 s of virtual time per seed, in four modes: default, clock skew, placement faults, power loss. | Per pull request: 4 seeds in their own job, and seeds 1 to 20 run twice each to check determinism, which blocks merging. Nightly: 2000 seeds, plus 250 each in the other three modes. Release gate: 2000 seeds in every mode, 8000 runs. |
+| Simulator | 120 s of virtual time per seed, in modes for default, skewed timers, disk faults and power loss. | Per pull request: 4 seeds in their own job, and seeds 1 to 20 run twice each to check determinism, which blocks merging. Nightly: 2000 Raft seeds, plus 250 each in the other Raft modes (skewed timers, disk faults, power loss). Release gate: 2000 seeds in every Raft mode. |
 | History checker | 21 rules. Campaigns: single faults, compound faults on four brokers, election with the control plane down. | Per pull request, each with a fixed seed: 45 s of single faults, 75 s that injects every fault family, 150 s of compound faults, and 90 s of the election campaign. Nightly: 20 minutes each of the single-fault and the compound campaign, each with a random seed. The election campaign also runs on dispatch, as the gate does. |
 | Scale and failover | Lease canary at 600 streams (debug build) and 1500 streams (release build). Failover variant, two tests (election on and off). felixd at 1000 workloads, about 2010 replicated streams. | Per pull request: the 600-stream canary. Nightly: the 1500-stream canary. Failover and felixd runs are dispatched and are part of the gate. |
 
-The 180 configurations that must fail are the part to look at. Each removes one
+The 180 configurations that must fail are worth a closer look. Each removes one
 piece of the design, such as the fence, the start record or the read round, and
 TLC must find a violation of one named invariant, not just any failure. If a
 configuration stopped finding its violation, the check would fail, so the model
-cannot go quiet without anyone noticing. In total 37 distinct property names are
+cannot go quiet unnoticed. In total 37 distinct property names are
 asserted this way. The 81 configurations in neither list are not part of the
 per-push check. Twenty of them are not referenced by any job, and
 [issue #2142](https://github.com/GetFelix/felix/issues/2142) tracks registering
@@ -105,8 +105,7 @@ lists), `ls docs/formal/*.cfg`, `.github/workflows/dst-nightly.yml`,
 
 ## What it caught
 
-Each row is a defect that was found by the layer named and fixed in the pull
-request linked. Several came from a seed or a model trace that is quoted in
+Each row is a defect the named layer found, and the linked pull request fixed it. Several came from a seed or a model trace that is quoted in
 the pull request or its issue.
 
 | Found by | Defect | Fix |
@@ -135,14 +134,14 @@ The last five rows are defects in the checks themselves: three checkers that
 flagged correct behavior, a simulator harness that broke its own fault model,
 and a spec whose frame conditions fell behind the model. They are listed
 because a check that fails for the wrong reason teaches people to ignore it.
-Each checker was made more precise, not looser: a violation the code really
-causes still fails.
+Each checker became more precise, and a violation the code really causes still
+fails.
 
 ## The release gate
 
-A release candidate is tagged when the failover gate is clean, not when the
-list of merged pull requests is done. Every item below runs on one commit, with
-no code change between runs:
+Felix tags a release candidate when the failover gate is clean, whatever the
+list of merged pull requests looks like. Every item below runs on one commit,
+with no code change between runs:
 
 - The failover scale test passes three times in a row, with and without replica
   election, with no silent shard after the kill and none after the restart.
@@ -157,7 +156,7 @@ no code change between runs:
 - A performance comparison against the previous release shows no regression
   beyond noise.
 
-A failure resets the count and gets a root cause. Running again until it goes
+A failure resets the count and gets a root cause. Re-running until it goes
 green does not count.
 
 ## Reproduce it
@@ -165,36 +164,36 @@ green does not count.
 Replay a simulator seed. A failing seed prints this command with its modes:
 
 ```bash
-FELIX_SIM_SEED=<n> task sim:replay
-FELIX_SIM_SEED=<n> FELIX_SIM_PLACEMENT=1 task sim:replay    # placement faults
-FELIX_SIM_SEED=<n> FELIX_SIM_POWER_LOSS=1 task sim:replay   # power cuts
-FELIX_SIM_SEED=<n> FELIX_SIM_CLOCKS=bounded task sim:replay # clock skew
+FELIX_SIM_SEED=<n> task sim:raft-replay
+FELIX_SIM_SEED=<n> FELIX_SIM_POWER_LOSS=1 task sim:raft-replay   # power cuts
+FELIX_SIM_SEED=<n> FELIX_SIM_CLOCKS=bounded task sim:raft-replay # clock skew
 ```
 
 Run a batch, or start the full sweep in Actions:
 
 ```bash
-FELIX_SIM_SEEDS=20 FELIX_SIM_SEED_START=1 cargo test -p felix-sim --test seeds -- --ignored --exact seeds
+FELIX_SIM_SEEDS=20 FELIX_SIM_SEED_START=1 cargo test -p felix-sim --test raft_seeds -- --ignored --exact raft_seeds
 gh workflow run dst-nightly.yml -R GetFelix/felix -f seeds=2000 -f modes=all
 ```
 
 Check the models. TLC needs Java 11 or later, or Docker or Podman:
 
 ```bash
-scripts/check_tla.sh FelixShardFigure8 FelixShardFigure8NoStartRecord   # a pass and its twin
-scripts/check_tla.sh                                                   # every registered configuration
-scripts/check_tla.sh --simulate                                        # the random walks
+scripts/check_tla.sh FelixRaft FelixRaftAckBeforeFlush   # a pass and its twin
+scripts/check_tla.sh                                     # every registered configuration
+scripts/check_tla.sh --simulate                          # the random walks
 ```
 
 The first command passes both because the second is expected to violate
-`AckedOnMajority`, and the script fails if it does not. The full run is long, so run it in Actions.
+its declared invariant, and the script fails if it does not. The full run is
+long, so run it in Actions.
 
 Run the history campaigns:
 
 ```bash
 gh workflow run history.yml -R GetFelix/felix -f nemesis=election -f duration_secs=1200
 cargo build -p felix-broker-service --bin felix-broker
-FELIX_HISTORY_SEED=<seed> FELIX_HISTORY_MODE=lease-free FELIX_HISTORY_NEMESIS=adversarial \
+FELIX_HISTORY_SEED=<seed> FELIX_HISTORY_NEMESIS=adversarial \
     FELIX_HISTORY_DURATION_SECS=1200 cargo test -p felix-cluster --test history -- --nocapture
 ```
 
@@ -214,7 +213,7 @@ tracks checking Felix histories with Elle and then a Jepsen test, and
 independent analysis by an outside team.
 
 The TLA+ models abstract the code. The configurations explore small bounds: a
-move or two and a promotion or two. The random walks sample longer behaviours
+move or two and an election or two. The random walks sample longer behaviours
 but do not prove them. Some cases are not checked yet, such as failover from a
 replica set of four
 ([issue #2136](https://github.com/GetFelix/felix/issues/2136)), and a model that

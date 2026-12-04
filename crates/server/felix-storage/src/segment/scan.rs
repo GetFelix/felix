@@ -11,8 +11,8 @@ use crate::io::read_at;
 use crate::log::{Offset, RecordMark, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
-    GENERATION_VERSION, IndexEntry, RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader,
-    check_offset_continuity, decode_record_after, record_header_len,
+    IndexEntry, RECORD_HEADER_LEN, RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader,
+    check_offset_continuity, decode_record_after,
 };
 use crate::segment::index::SparseIndex;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -61,7 +61,7 @@ pub struct ScanOutcome {
     /// so rebuilding producer state costs no second pass over the segment.
     pub marks: Vec<(Offset, RecordMark, u64)>,
     /// The generation of the last intact record in the scanned span, or
-    /// `None` when that span holds no v9 record. A [`ScanStart::Resume`] scan
+    /// `None` when that span holds no record. A [`ScanStart::Resume`] scan
     /// sees only the records after its resume point, so callers must not seed
     /// a generation floor from it.
     pub last_generation: Option<u64>,
@@ -155,14 +155,13 @@ impl ScanState {
                 &err.kind,
                 self.position,
                 claimed_len,
-                (file_len, record_header_len(self.header.version)),
+                file_len,
                 self.repair.checksum_tail,
             )
         {
             return Ok(self.torn(file_len, err.kind));
         }
-        let header_len = record_header_len(self.header.version);
-        let damaged_end = self.position + claimed_len.unwrap_or(header_len);
+        let damaged_end = self.position + claimed_len.unwrap_or(RECORD_HEADER_LEN);
         if is_zero_filled_tail(file, self.position, damaged_end, file_len)? {
             return Ok(self.torn(file_len, err.kind));
         }
@@ -295,15 +294,15 @@ pub(crate) fn scan_segment_upto(
         first_generation: None,
         known: Default::default(),
     };
-    let header_len = record_header_len(header.version);
+    let header_len = RECORD_HEADER_LEN;
 
     while state.position < file_len {
         let position = state.position;
 
         // Read the header first so the payload read is sized before it is
         // attempted; a corrupt length is caught here, not by a huge allocation.
-        // From v9 the header is longer, and a file that ends inside it,
-        // generation included, is cut short like any other torn write.
+        // A file that ends inside it, generation included, is cut short like
+        // any other torn write.
         let header_slice = cursor.slice_at(position, header_len as usize)?;
         if (header_slice.len() as u64) < header_len {
             let available = header_slice.len() as u64;
@@ -315,9 +314,7 @@ pub(crate) fn scan_segment_upto(
                 },
             ));
         }
-        // A trim in a segment older than v7 is refused here, where an older
-        // build's decode refused its bits, so damage is judged the same way.
-        let record_header = match RecordHeader::decode_in(header_slice, state.header.version) {
+        let record_header = match RecordHeader::decode(header_slice) {
             Ok(record_header) => record_header,
             Err(err) => {
                 return state.finish_or_fail(&file, err, None, file_len, shard_label, segment_id);
@@ -366,10 +363,8 @@ pub(crate) fn scan_segment_upto(
         // that was written wrong, not torn, so it is fatal unless it lies past
         // the durable mark.
         // An unknown writer says nothing about the order.
-        if let Some(found) = decoded
-            .header
-            .generation
-            .filter(|found| *found != crate::log::UNKNOWN_WRITER)
+        if let Some(found) =
+            Some(decoded.header.generation).filter(|found| *found != crate::log::UNKNOWN_WRITER)
         {
             if let Some(previous) = state.last_generation
                 && found < previous
@@ -413,35 +408,33 @@ pub fn read_segment_header(
     shard_label: &str,
 ) -> Result<SegmentHeader> {
     let file = File::open(path)?;
-    let mut cursor = SegmentCursor::new(&file);
+    // Only the header is wanted, so nothing past it is read.
+    let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
     let bytes = cursor.slice_at(0, SEGMENT_HEADER_LEN as usize)?;
     SegmentHeader::decode(bytes).map_err(|err| {
         StorageError::Corruption(err.in_segment(shard_label, segment_id).at_position(0))
     })
 }
 
-/// The generation of the record whose header starts at `position` in a v9
-/// segment, checked against its header checksum. `None` before v9, or when
-/// the segment ends before `position`.
+/// The generation of the record whose header starts at `position`, checked
+/// against its header checksum. `None` when the segment ends before
+/// `position`.
 pub(crate) fn record_generation_at(
     path: &Path,
     segment_id: SegmentId,
     shard_label: &str,
-    version: u16,
     position: u64,
 ) -> Result<Option<u64>> {
-    if version < GENERATION_VERSION {
-        return Ok(None);
-    }
-    let header_len = record_header_len(version);
+    let header_len = RECORD_HEADER_LEN;
     let file = File::open(path)?;
-    let mut cursor = SegmentCursor::new(&file);
+    // Only the header is wanted, so nothing past it is read.
+    let mut cursor = SegmentCursor::new(&file).reading_ahead_to(0);
     let bytes = cursor.slice_at(position, header_len as usize)?;
     if bytes.is_empty() {
         return Ok(None);
     }
-    RecordHeader::decode_in(bytes, version)
-        .map(|header| header.generation)
+    RecordHeader::decode(bytes)
+        .map(|header| Some(header.generation))
         .map_err(|err| {
             StorageError::Corruption(
                 err.in_segment(shard_label, segment_id)
@@ -460,7 +453,7 @@ fn is_repairable_tail(
     kind: &CorruptionKind,
     position: u64,
     claimed_len: Option<u64>,
-    (file_len, header_len): (u64, u64),
+    file_len: u64,
     repair_checksum_tail: bool,
 ) -> bool {
     match kind {
@@ -480,7 +473,7 @@ fn is_repairable_tail(
         // indistinguishable from the bytes, so recovery refuses to choose
         // unless an operator has said which risk they prefer.
         CorruptionKind::RecordHeaderChecksum { .. } => {
-            repair_checksum_tail && position.saturating_add(header_len) >= file_len
+            repair_checksum_tail && position.saturating_add(RECORD_HEADER_LEN) >= file_len
         }
         // The header verified but the payload did not. The record is complete
         // on disk, so this is rot rather than a torn write, and under
@@ -494,7 +487,7 @@ fn is_repairable_tail(
         // treat it as ambiguous rather than assume a torn write.
         CorruptionKind::RecordTooLarge { payload_len, .. } => {
             repair_checksum_tail
-                && position.saturating_add(header_len + u64::from(*payload_len)) > file_len
+                && position.saturating_add(RECORD_HEADER_LEN + u64::from(*payload_len)) > file_len
         }
         _ => false,
     }
@@ -514,7 +507,7 @@ const SECTOR_BYTES: u64 = 512;
 /// been acknowledged: an fsync that covered a later record covered these
 /// bytes too. Zeros followed by anything else are not this case and stay
 /// fatal. See `docs/storage-format.md`, "What recovery may repair".
-fn is_zero_filled_tail(
+pub(super) fn is_zero_filled_tail(
     file: &File,
     position: u64,
     damaged_end: u64,
@@ -533,7 +526,7 @@ fn is_zero_filled_tail(
 /// Where the run of zero bytes that ends the file begins, searching no
 /// earlier than `from`. `None` when the file does not end in a zero byte.
 fn trailing_zeros_start(file: &File, from: u64, file_len: u64) -> Result<Option<u64>> {
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; file_len.saturating_sub(from).min(64 * 1024) as usize];
     let mut last_nonzero: Option<u64> = None;
     let mut at = from;
     while at < file_len {

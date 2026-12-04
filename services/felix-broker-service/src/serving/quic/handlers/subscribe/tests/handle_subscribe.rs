@@ -58,7 +58,6 @@ async fn handle_subscribe_message_sends_event_stream_binary_batch() -> Result<()
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
-            0,
             None,
         )
         .await?;
@@ -168,7 +167,6 @@ async fn handle_subscribe_message_errors_when_stream_missing() -> Result<()> {
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
-            0,
             None,
         )
         .await
@@ -251,7 +249,6 @@ async fn handle_subscribe_message_batches_by_bytes() -> Result<()> {
             None,
             None,
             felix_wire::ORIGINAL_V1_FLAGS,
-            0,
             0,
             0,
             None,
@@ -378,7 +375,6 @@ async fn handle_subscribe_message_hashed_pool_with_generated_id() -> Result<()> 
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
-            0,
             None,
         )
         .await
@@ -483,7 +479,6 @@ async fn handle_subscribe_message_open_uni_failure_sends_error_ack() -> Result<(
             felix_wire::ORIGINAL_V1_FLAGS,
             0,
             0,
-            0,
             None,
         )
         .await
@@ -507,10 +502,10 @@ async fn handle_subscribe_message_open_uni_failure_sends_error_ack() -> Result<(
     Ok(())
 }
 
-/// Subscribe with `peer_features`, publish one record, end the shard's
+/// Subscribe, publish one record, end the shard's
 /// subscriptions as a move does, and return every raw frame after the hello
 /// up to the end of the stream.
-async fn frames_of_a_moved_subscription(peer_features: u32) -> Result<Vec<bytes::Bytes>> {
+async fn frames_of_a_moved_subscription() -> Result<Vec<bytes::Bytes>> {
     let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
@@ -564,10 +559,9 @@ async fn frames_of_a_moved_subscription(peer_features: u32) -> Result<Vec<bytes:
             None,
             None,
             None,
-            felix_wire::ORIGINAL_V1_FLAGS,
+            felix_wire::CLIENT_BASELINE_FLAGS,
             0,
-            peer_features,
-            0,
+            felix_wire::CLIENT_BASELINE_FEATURES,
             None,
         )
         .await?;
@@ -623,20 +617,12 @@ async fn frames_of_a_moved_subscription(peer_features: u32) -> Result<Vec<bytes:
     Ok(frames)
 }
 
-/// A client that offered `FEATURE_SHARD_MOVED` gets one last frame saying
-/// where the shard went; one that did not gets exactly the bytes it always
-/// got, the last event and the end of the stream.
+/// A moved subscription ends with one last frame saying where the shard went.
 #[tokio::test]
-async fn a_moved_subscription_ends_with_shard_moved_only_when_offered() -> Result<()> {
-    let without = frames_of_a_moved_subscription(0).await?;
-    let with = frames_of_a_moved_subscription(felix_wire::FEATURE_SHARD_MOVED).await?;
+async fn a_moved_subscription_ends_with_shard_moved() -> Result<()> {
+    let with = frames_of_a_moved_subscription().await?;
 
-    assert_eq!(without.len(), 1, "the event, then the end");
     assert_eq!(with.len(), 2, "the event, shard_moved, then the end");
-    assert_eq!(
-        with[0], without[0],
-        "the event is byte-identical either way"
-    );
     let moved = Message::decode(felix_wire::Frame::decode(with[1].clone())?)?;
     assert_eq!(
         moved,
@@ -745,7 +731,6 @@ async fn frames_across_generation_starts(
             peer_flags,
             0,
             0,
-            0,
             None,
         )
         .await?;
@@ -823,23 +808,15 @@ fn events_of(frames: &[bytes::Bytes]) -> Result<Vec<(u64, u64, Bytes)>> {
     Ok(events)
 }
 
-/// Generation-start records are never delivered, history or live, and a
-/// client that offered `EVENT_BATCH_SKIPPED` is told about each one on the
-/// event after it. A client that did not gets offsets alone, and no frame
-/// carrying a bit it would reject.
+/// Generation-start records are never delivered, history or live, and each
+/// one is reported on the event after it.
 #[tokio::test]
-async fn generation_starts_are_reported_only_to_a_client_that_offered_the_bit() -> Result<()> {
-    let offsets = felix_wire::ORIGINAL_V1_FLAGS | felix_wire::FLAG_EVENT_BATCH_OFFSETS;
-
+async fn generation_starts_are_reported_on_the_next_event() -> Result<()> {
     let from_zero = felix_wire::StartPosition::Offset(0);
     let with = events_of(
-        &frames_across_generation_starts(
-            offsets | felix_wire::FLAG_EVENT_BATCH_SKIPPED,
-            from_zero,
-            false,
-        )
-        .await?
-        .1,
+        &frames_across_generation_starts(felix_wire::CLIENT_BASELINE_FLAGS, from_zero, false)
+            .await?
+            .1,
     )?;
     assert_eq!(
         with,
@@ -849,20 +826,6 @@ async fn generation_starts_are_reported_only_to_a_client_that_offered_the_bit() 
             (3, 1, Bytes::from_static(b"c")),
             (5, 1, Bytes::from_static(b"d")),
         ]
-    );
-
-    let (_, frames) = frames_across_generation_starts(offsets, from_zero, false).await?;
-    assert!(frames.iter().all(|frame| {
-        felix_wire::Frame::decode(frame.clone())
-            .is_ok_and(|frame| frame.header.flags & felix_wire::FLAG_EVENT_BATCH_SKIPPED == 0)
-    }));
-    let without = events_of(&frames)?;
-    assert_eq!(
-        without
-            .iter()
-            .map(|(offset, skipped, _)| (*offset, *skipped))
-            .collect::<Vec<_>>(),
-        vec![(0, 0), (1, 0), (3, 0), (5, 0)],
     );
     Ok(())
 }
@@ -929,7 +892,6 @@ async fn subscribe_after_admission(
             None,
             None,
             felix_wire::ORIGINAL_V1_FLAGS,
-            0,
             0,
             0,
             None,
@@ -1031,39 +993,6 @@ async fn a_subscribe_registered_after_a_lease_lapse_is_refused() -> Result<()> {
     assert_refused(&fixture, answer, "lease").await
 }
 
-/// **The same for a deposal**: a follower named a newer leader, which ends the
-/// readers here, and a subscribe registered after that is refused rather than
-/// left on a shard someone else leads.
-#[tokio::test]
-async fn a_subscribe_registered_after_a_deposal_is_refused() -> Result<()> {
-    use crate::test_support::leader::{self, Leader};
-
-    let fixture = Leader::start().await;
-    let key = leader::stream_key(leader::DURABLE);
-    assert!(admitted(&fixture));
-    fixture.ingress.fence().depose(&key, leader::GENERATION);
-    fixture
-        .broker
-        .end_subscriptions(
-            leader::TENANT,
-            leader::NAMESPACE,
-            leader::DURABLE,
-            0,
-            Some(felix_broker::ShardHandoff {
-                node_id: None,
-                addr: None,
-                generation: leader::GENERATION,
-            }),
-        )
-        .await;
-
-    let answer = subscribe_after_admission(&fixture).await?;
-    assert_refused(&fixture, answer, "stopped being served here").await?;
-    // And the routing check now refuses it before registering at all.
-    assert!(!admitted(&fixture));
-    Ok(())
-}
-
 /// A shard still served here takes the subscriber: the check after
 /// registering refuses only what has ended.
 #[tokio::test]
@@ -1082,21 +1011,12 @@ async fn a_subscribe_with_the_lease_held_is_served() -> Result<()> {
 }
 
 /// Joined at `latest` on a log ending in two generation starts, with a third
-/// written while live. A client that offered `EVENT_BATCH_SKIPPED` counts no
-/// drop from `start_offset`; one that did not reads one false drop per
-/// generation start, at the join as mid-stream (see docs/protocol.md).
+/// written while live: the skipped count means no drop from `start_offset`.
 #[tokio::test]
-async fn a_latest_join_counts_generation_starts_as_drops_only_without_the_skip_bit() -> Result<()> {
-    let offsets = felix_wire::ORIGINAL_V1_FLAGS | felix_wire::FLAG_EVENT_BATCH_OFFSETS;
-    let latest = felix_wire::StartPosition::Latest;
-    let dropped = |start: u64, events: &[(u64, u64, Bytes)]| {
-        let (offset, skipped, _) = &events[0];
-        offset - start - skipped
-    };
-
+async fn a_latest_join_counts_no_drop_across_generation_starts() -> Result<()> {
     let (start, frames) = frames_across_generation_starts(
-        offsets | felix_wire::FLAG_EVENT_BATCH_SKIPPED,
-        latest,
+        felix_wire::CLIENT_BASELINE_FLAGS,
+        felix_wire::StartPosition::Latest,
         true,
     )
     .await?;
@@ -1104,21 +1024,37 @@ async fn a_latest_join_counts_generation_starts_as_drops_only_without_the_skip_b
     // a, b, a generation start, c, then two more: `latest` joins at 4.
     assert_eq!(start, Some(4));
     assert_eq!(with, vec![(7, 3, Bytes::from_static(b"d"))]);
-    assert_eq!(dropped(4, &with), 0);
-
-    let (start, frames) = frames_across_generation_starts(offsets, latest, true).await?;
-    let without = events_of(&frames)?;
-    assert_eq!(start, Some(4));
-    assert_eq!(without, vec![(7, 0, Bytes::from_static(b"d"))]);
-    assert_eq!(dropped(4, &without), 3, "one per generation start");
+    let (offset, skipped, _) = &with[0];
+    assert_eq!(offset - 4 - skipped, 0);
     Ok(())
 }
 
 /// Subscribes from offset 0 with `end` over a history much larger than the
 /// client's stream window, so the replay stalls part way, then revokes the
 /// credential. Returns how many events arrived and the last frame.
-async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
-    const RECORDS: u64 = 256;
+/// How a replay cut short part way reached the client.
+struct CutReplay {
+    /// Events read before the stream stopped.
+    events: usize,
+    /// The last frame that was not an event batch.
+    last: Option<Message>,
+    /// The read error the stream stopped with; `None` for a clean end.
+    error: Option<anyhow::Error>,
+}
+
+/// What cuts the replay, once the client has read its first batch.
+enum Cut {
+    /// The subscriber's credential is revoked.
+    Revoke,
+    /// The shard is closed here and left to an engine that has not opened
+    /// it, as on a Raft member that lost the shard: the next page of history
+    /// fails with `ShardNotOpen`.
+    CloseShard,
+}
+
+/// Subscribe from offset 0 to `records` stored records of 1 KiB, through a
+/// receive window of a few events, and cut the replay after the first batch.
+async fn cut_mid_replay(end: Option<u64>, records: u64, cut: Cut) -> Result<CutReplay> {
     let dir = tempfile::tempdir()?;
     let storage = felix_broker::DurableStorage::open(
         dir.path(),
@@ -1142,7 +1078,7 @@ async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
             },
         )
         .await?;
-    for _ in 0..RECORDS {
+    for _ in 0..records {
         broker
             .publish("t1", "default", "orders", Bytes::from(vec![7u8; 1024]))
             .await?;
@@ -1150,9 +1086,11 @@ async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
 
     let revocations = Arc::new(crate::serving::revocation::Revocations::default());
     let owner = crate::serving::auth::AuthContext {
-        tenant_id: "t1".to_string(),
-        matcher: felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
-        token: "token".to_string(),
+        scope: crate::serving::auth::Scope::new(
+            "t1".to_string(),
+            felix_authz::PermissionMatcher::from_strings(&[]).expect("matcher"),
+        ),
+        token: "token".into(),
         subject: "alice".to_string(),
         actor: None,
         publisher: None,
@@ -1213,7 +1151,6 @@ async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
             felix_wire::FLAG_EVENT_BATCH_OFFSETS,
             0,
             felix_wire::FEATURE_ERROR_CODES,
-            0,
             Some(&owner),
         )
         .await?;
@@ -1264,10 +1201,27 @@ async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
         .expect("the first replayed batch");
     let mut events = decode_delivery_payloads(&first)?.len();
 
-    revocations.revoke("t1", "alice", 100);
+    match cut {
+        Cut::Revoke => revocations.revoke("t1", "alice", 100),
+        Cut::CloseShard => {
+            broker.leave_durable_streams_to_engines();
+            broker
+                .close_stream_shard("t1", "default", "orders", 0, None)
+                .await?;
+        }
+    }
 
     let mut last = None;
-    while let Some(frame) = read(&mut event_recv, &mut scratch).await? {
+    let mut error = None;
+    loop {
+        let frame = match read(&mut event_recv, &mut scratch).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        };
         if frame.header.flags
             & (felix_wire::FLAG_BINARY_EVENT_BATCH | felix_wire::FLAG_BINARY_EVENT_BATCH_SHARED)
             != 0
@@ -1278,10 +1232,56 @@ async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
         }
     }
     let _held = server_task.await.context("server join")??;
-    Ok((
+    Ok(CutReplay {
         events,
-        last.context("the event stream ended without a frame")?,
+        last,
+        error,
+    })
+}
+
+async fn revoked_mid_replay(end: Option<u64>) -> Result<(usize, Message)> {
+    let cut = cut_mid_replay(end, 256, Cut::Revoke).await?;
+    if let Some(err) = cut.error {
+        return Err(err.context("the event stream of a revoked replay broke"));
+    }
+    Ok((
+        cut.events,
+        cut.last.context("the event stream ended without a frame")?,
     ))
+}
+
+/// A replay whose shard is closed under it, after the first page of history
+/// and before the last. The ring keeps the newest 1024 records, so `RECORDS`
+/// KiB leaves several 1 MiB pages to read from disk either way.
+async fn assert_a_closed_shard_resets_the_replay(end: Option<u64>) -> Result<()> {
+    const RECORDS: u64 = 4096;
+    let cut = cut_mid_replay(end, RECORDS, Cut::CloseShard).await?;
+    assert!(
+        (cut.events as u64) < RECORDS,
+        "the whole history was replayed after the shard closed"
+    );
+    assert!(
+        cut.last.is_none(),
+        "a cut replay ended with a frame: {:?}",
+        cut.last
+    );
+    let err = cut.error.unwrap_or_else(|| {
+        panic!(
+            "the event stream ended cleanly after {} of {RECORDS} events",
+            cut.events
+        )
+    });
+    let reset = err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<quinn::ReadError>(),
+            Some(quinn::ReadError::Reset(_))
+        ) || matches!(
+            cause.downcast_ref::<quinn::ReadExactError>(),
+            Some(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(_)))
+        )
+    });
+    assert!(reset, "the event stream broke, but not by a reset: {err:#}");
+    Ok(())
 }
 
 fn assert_revoked(events: usize, last: Message) {
@@ -1311,6 +1311,366 @@ async fn a_revoke_ends_the_replay_before_live_delivery() -> Result<()> {
     let (events, last) = revoked_mid_replay(None).await?;
     assert_revoked(events, last);
     Ok(())
+}
+
+/// A read bound the test moves, as an engine's does.
+#[derive(Debug)]
+struct MovedBound(parking_lot::Mutex<felix_broker::ReadBound>);
+
+impl felix_broker::ReadBounds for MovedBound {
+    fn stream_bound(&self, _: &str, _: &str, _: &str, _: u32) -> felix_broker::ReadBound {
+        *self.0.lock()
+    }
+}
+
+/// A follower-reads hook that lets the first `allowed` reads through and
+/// answers every later one as a leader still settling would.
+#[derive(Debug)]
+struct SettlesAfter {
+    allowed: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl felix_broker::FollowerReads for SettlesAfter {
+    fn before_read<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: u32,
+        _: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = std::result::Result<Option<u64>, felix_broker::NotReadable>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answer = if call < self.allowed {
+            Ok(None)
+        } else {
+            Err(felix_broker::NotReadable::Settling)
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn after_tail_join<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: u32,
+        _: u64,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<(), felix_broker::NotReadable>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A broker serving `t1/ns/s` from an engine's log of `records` records of
+/// `size` bytes each, all committed, under a read bound the test can move.
+async fn engine_log_broker(
+    dir: &std::path::Path,
+    records: u64,
+    size: usize,
+) -> Result<(Arc<Broker>, Arc<MovedBound>)> {
+    let log = felix_broker::StreamLog::from_log(felix_storage::disk_log::DiskLog::open(
+        dir,
+        "s",
+        felix_storage::log::LogConfig {
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            ..Default::default()
+        },
+    )?);
+    let payloads = vec![Bytes::from(vec![7u8; size]); records as usize];
+    let order = Arc::new(felix_storage::CommitSequencer::new(0));
+    let (pending, _turn) = log
+        .begin_append_marked(&payloads, &[], &[], None, 1, &order)
+        .await?;
+    log.commit(&pending).await?;
+
+    let bound = Arc::new(MovedBound(parking_lot::Mutex::new(
+        felix_broker::ReadBound::Committed(records),
+    )));
+    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
+    broker.leave_durable_streams_to_engines();
+    broker.set_read_bounds(Arc::clone(&bound) as Arc<dyn felix_broker::ReadBounds>);
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "ns").await?;
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "s",
+            felix_broker::StreamMetadata {
+                durable: true,
+                shards: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+    broker
+        .open_stream_on_engine_log("t1", "ns", "s", 0, log)
+        .await?;
+    Ok((broker, bound))
+}
+
+/// The server's end of a [`ServedSubscribe`], kept so the connection stays
+/// open while the client reads.
+type ServerEnd = (felix_transport::QuicConnection, Arc<WriterLaneManager>);
+
+/// One subscribe from the earliest offset, served by `broker` over a real
+/// QUIC connection. Holds what must outlive the reads: the server's end of
+/// the connection, which the server task returns, and the client endpoint.
+struct ServedSubscribe {
+    server_task: tokio::task::JoinHandle<Result<ServerEnd>>,
+    _client: QuicClient,
+    connection: felix_transport::QuicConnection,
+}
+
+async fn serve_one_subscribe(
+    broker: &Arc<Broker>,
+    client_transport: TransportConfig,
+) -> Result<ServedSubscribe> {
+    let (server_config, cert) = make_server_config()?;
+    let server = QuicServer::bind(
+        "127.0.0.1:0".parse()?,
+        server_config,
+        TransportConfig::default(),
+    )?;
+    let addr = server.local_addr()?;
+    let (out_ack_tx, mut out_ack_rx) = mpsc::channel(4);
+    let out_ack_depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (ack_throttle_tx, _ack_throttle_rx) = tokio::sync::watch::channel(false);
+    let ack_timeout_state = Arc::new(parking_lot::Mutex::new(AckTimeoutState::new(
+        std::time::Instant::now(),
+    )));
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+    let lane_manager = WriterLaneManager::new(&test_config());
+    let server_broker = Arc::clone(broker);
+    let server_task = tokio::spawn(async move {
+        let connection = server.accept().await?;
+        let held = connection.clone();
+        handle_subscribe_message(
+            server_broker,
+            connection,
+            test_config(),
+            &IdentityLimits::unlimited(),
+            &lane_manager,
+            None,
+            None,
+            &out_ack_tx,
+            &out_ack_depth,
+            &ack_throttle_tx,
+            &ack_timeout_state,
+            &cancel_tx,
+            "t1".to_string(),
+            "ns".to_string(),
+            "s".to_string(),
+            Some(7),
+            Some(StartPosition::Earliest),
+            None,
+            None,
+            None,
+            felix_wire::FLAG_EVENT_BATCH_OFFSETS,
+            0,
+            felix_wire::FEATURE_ERROR_CODES,
+            None,
+        )
+        .await?;
+        Result::<ServerEnd>::Ok((held, lane_manager))
+    });
+    let client = QuicClient::bind(
+        "0.0.0.0:0".parse()?,
+        make_client_config(cert)?,
+        client_transport,
+    )?;
+    let connection = client.connect(addr, "localhost").await?;
+    match tokio::time::timeout(Duration::from_secs(5), out_ack_rx.recv())
+        .await
+        .context("ack timeout")?
+        .context("ack missing")?
+    {
+        Outgoing::Message(Message::Subscribed { .. }) => {}
+        other => panic!("unexpected ack: {other:?}"),
+    }
+    Ok(ServedSubscribe {
+        server_task,
+        _client: client,
+        connection,
+    })
+}
+
+async fn read_event_frame(
+    event_recv: &mut quinn::RecvStream,
+    scratch: &mut crate::serving::quic::FrameScratch,
+) -> Result<Option<felix_wire::Frame>> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::serving::quic::codec::read_frame_limited_into(event_recv, 1 << 20, scratch),
+    )
+    .await
+    .context("the event stream stalled")?
+}
+
+fn assert_deposal_frame(last: Option<Message>) {
+    match last {
+        Some(Message::ShardMoved {
+            subscription_id: 7,
+            resume_from: None,
+            node_id: None,
+            addr: None,
+            ..
+        }) => {}
+        other => panic!("expected shard_moved with no resume point last, got {other:?}"),
+    }
+}
+
+/// **A replay whose broker stops serving the shard part way through the
+/// history ends with `shard_moved`, not a clean finish.** The records written
+/// before that are a prefix of what was acknowledged. A bare finish would read
+/// as the whole history, and the reader would skip the rest (#3112); the
+/// move, with no resume point, sends the client after its last offset to
+/// whoever serves the shard now.
+#[tokio::test]
+async fn a_replay_that_loses_its_shard_part_way_ends_as_a_move() -> Result<()> {
+    const RECORDS: u64 = 8;
+    let dir = tempfile::tempdir()?;
+    // A page of history is 1 MiB, so these take three pages.
+    let (broker, bound) = engine_log_broker(dir.path(), RECORDS, 300 * 1024).await?;
+    // A window smaller than one record: the broker cannot write a page ahead
+    // of what the test has read, so the second page is still to be read when
+    // the bound moves.
+    let served = serve_one_subscribe(
+        &broker,
+        TransportConfig {
+            stream_receive_window: 16 * 1024,
+            ..TransportConfig::default()
+        },
+    )
+    .await?;
+    let mut event_recv =
+        tokio::time::timeout(Duration::from_secs(5), served.connection.accept_uni())
+            .await
+            .context("accept uni timeout")??;
+    let mut scratch = crate::serving::quic::FrameScratch::new();
+    let hello = read_event_frame(&mut event_recv, &mut scratch)
+        .await?
+        .expect("hello");
+    assert!(matches!(
+        Message::decode(hello)?,
+        Message::EventStreamHello { .. }
+    ));
+    let first = read_event_frame(&mut event_recv, &mut scratch)
+        .await?
+        .expect("the first replayed batch");
+    let mut events = decode_delivery_payloads(&first)?.len();
+    assert!(
+        events > 0,
+        "the replay wrote nothing before the shard was lost"
+    );
+
+    // The broker stops serving the shard: its lease lapsed, or it was deposed.
+    *bound.0.lock() = felix_broker::ReadBound::Refused;
+
+    let mut last = None;
+    loop {
+        let frame = read_event_frame(&mut event_recv, &mut scratch)
+            .await
+            .context("the event stream broke instead of ending as a move")?;
+        let Some(frame) = frame else { break };
+        if frame.header.flags
+            & (felix_wire::FLAG_BINARY_EVENT_BATCH | felix_wire::FLAG_BINARY_EVENT_BATCH_SHARED)
+            != 0
+        {
+            events += decode_delivery_payloads(&frame)?.len();
+        } else {
+            last = Some(Message::decode(frame)?);
+        }
+    }
+    assert!(
+        (events as u64) < RECORDS,
+        "the whole history was replayed after the shard was lost"
+    );
+    assert_deposal_frame(last);
+    let _held = served.server_task.await.context("server join")??;
+    Ok(())
+}
+
+/// **A replay refused before the client read anything still reaches the
+/// client** (#3502). A leader still settling refuses the replay's first read,
+/// right after `Subscribed`. Ending that with a reset discarded the unread
+/// hello with the rest, so the client could not match the stream to its
+/// subscription and waited on it forever. The test waits until the broker
+/// has ended the stream before reading a byte, as a slow client would.
+#[tokio::test]
+async fn a_replay_refused_before_the_client_reads_still_delivers_its_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // More records than the ring keeps, so the oldest are read from disk.
+    let (broker, _bound) = engine_log_broker(dir.path(), 2048, 1024).await?;
+    // The subscribe's own barrier passes; the replay's first read is refused.
+    broker.set_follower_reads(Arc::new(SettlesAfter {
+        allowed: 1,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    let served = serve_one_subscribe(&broker, TransportConfig::default()).await?;
+    let held = tokio::time::timeout(Duration::from_secs(10), served.server_task)
+        .await
+        .context("the broker did not end the refused replay")?
+        .context("server join")??;
+    // A marker sent after the broker ended the event stream. Once it is read,
+    // whatever ended the event stream has reached the client too.
+    let mut marker = held.0.open_uni().await?;
+    marker.write_all(b"after").await?;
+    marker.finish()?;
+    let accept = || async {
+        tokio::time::timeout(Duration::from_secs(5), served.connection.accept_uni())
+            .await
+            .context("accept uni timeout")?
+    };
+    let mut event_recv = accept().await?;
+    let mut marker_recv = accept().await?;
+    assert_eq!(marker_recv.read_to_end(16).await?, b"after");
+
+    let mut scratch = crate::serving::quic::FrameScratch::new();
+    let hello = read_event_frame(&mut event_recv, &mut scratch)
+        .await?
+        .expect("hello");
+    assert!(matches!(
+        Message::decode(hello)?,
+        Message::EventStreamHello { subscription_id: 7 }
+    ));
+    let end = read_event_frame(&mut event_recv, &mut scratch)
+        .await?
+        .context("the event stream ended without saying why")?;
+    assert_deposal_frame(Some(Message::decode(end)?));
+    assert!(
+        read_event_frame(&mut event_recv, &mut scratch)
+            .await?
+            .is_none(),
+        "the event stream went on after shard_moved"
+    );
+    Ok(())
+}
+
+/// **A replay that fails part way resets the event stream** (#3160). The
+/// shard closes on this broker between two pages of history, which is not a
+/// `NotReadable`. A clean end there reads as the whole history, and the Rust
+/// client's `follow()` hands it to the application as `Ok(None)`; a reset
+/// reads as a lost subscription, which it resumes from its last offset.
+#[tokio::test]
+async fn a_replay_whose_shard_closes_resets_the_event_stream() -> Result<()> {
+    assert_a_closed_shard_resets_the_replay(None).await
+}
+
+/// The same for a bounded read wholly below the tail, which never registers
+/// for live delivery: short of `end`, it is not over.
+#[tokio::test]
+async fn a_history_only_replay_whose_shard_closes_resets_the_event_stream() -> Result<()> {
+    assert_a_closed_shard_resets_the_replay(Some(4096)).await
 }
 
 #[cfg(feature = "raft")]
@@ -1387,7 +1747,6 @@ mod on_raft {
                 felix_wire::ORIGINAL_V1_FLAGS,
                 0,
                 0,
-                0,
                 None,
             )
             .await
@@ -1443,8 +1802,8 @@ mod on_raft {
             redirected(&ingress).is_none()
         })
         .await;
-        // The follower has delivered the leader's first two records before
-        // its reader joins, so the reader's first record is the third. Its
+        // Wait for the follower's sequence to pass the second record, by a
+        // read or by a jump, so the reader's first record is the third. Its
         // cursor tail would not say so: that follows the member's log, which
         // holds a record before it is delivered.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -1456,7 +1815,7 @@ mod on_raft {
             // A follower whose log has not reached the record yet says the
             // offset is in the future.
             match probe.await {
-                Ok(probe) if !probe.backlog.is_empty() => break,
+                Ok(probe) if probe.backlog_start > second || !probe.backlog.is_empty() => break,
                 Ok(_) | Err(felix_broker::BrokerError::CursorInFuture { .. }) => {}
                 Err(error) => panic!("probe: {error:?}"),
             }

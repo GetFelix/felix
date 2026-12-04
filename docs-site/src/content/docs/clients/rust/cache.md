@@ -44,7 +44,7 @@ match client.cache_delete("acme", "prod", "sessions", "user-abc").await? {
 ```
 
 Needs a broker advertising `FEATURE_CACHE_DELETE`. The client returns an error
-rather than probing, because a broker that does not advertise
+instead of probing, because a broker that does not advertise
 `FEATURE_UNSUPPORTED` ends its control loop on an unrecognised message type.
 
 ### Conditional writes
@@ -72,20 +72,20 @@ loop {
 ```
 
 `CacheCondition::Absent` writes only if the key has no live entry, which is
-how to take a lease or claim an idempotency key. `cache_delete_if` removes a
-key only at a given version. A refusal is `applied: false` with the key's
-current version, not an error. Needs a broker advertising
+the way to take a lease or claim an idempotency key. `cache_delete_if` removes a
+key only at a given version. A refusal comes back as `applied: false` with the key's
+current version, and is not an error. Needs a broker advertising
 `FEATURE_CACHE_CONDITIONAL`; `Client` has the same three calls and never
 resends a conditional write after a lost answer. See
 [Conditional writes](/features/cache/#9-conditional-writes).
 
 ### Leases and lease tokens
 
-A node that holds a lease can ask for a *lease token* with the same write: a
-short-lived token that grants what its lease templates name for the key, such
+A node that holds a lease can ask for a *lease token* with the same write. It is a
+short-lived token that grants what the lease templates name for the key, such
 as publishing to `wl.w7.out` while it holds lease `w7`. The broker must have a
 lease key, and the caller's token must hold the templates; see
-[Lease tokens](/features/security/#lease-tokens).
+[Lease tokens](/security/authentication/#lease-tokens).
 
 ```rust
 use bytes::Bytes;
@@ -134,8 +134,7 @@ instead fail with `unauthorized` and write nothing, once that token is more
 than a minute past its expiry. A connection authenticates its cache stream
 once, so on a long-lived connection claim through a handle opened with a
 fresh token (`with_identity`). Streams opened with a lease token end when it expires, so
-switch handles on each renewal.
-`LeaseToken` leaves the token out of its `Debug` output. `Connection` has the
+switch handles on each renewal. `LeaseToken` leaves the token out of its `Debug` output. `Connection` has the
 same call.
 
 ### Watch
@@ -183,7 +182,7 @@ while let Some(item) = watch.recv().await {
 }
 ```
 
-When `recv` returns `None` without either, the broker either closed the
+When `recv` returns `None` without either, the broker closed the
 stream or ended the watch with an error, and `watch.refusal()` holds that error
 as a `BrokerError`. A `revoked` code there means the credential the watch was
 opened with was revoked; watch again with a fresh token. A subscription ended
@@ -196,7 +195,7 @@ key's current value instead, and `watch.resnapshot()` says so. Needs a broker
 advertising `FEATURE_CACHE_WATCH`, which only brokers with a log-backed cache send.
 `Client::watch_cache` returns a `ClusterCacheWatch`, which follows a
 moved shard itself: `ShardMoved` arrives as a notice and the changes carry on
-from the new owner, none repeated or skipped outside a retained watch's state
+from the new owner, with none repeated or skipped outside a retained watch's state
 phase. A lost connection is followed the same way, without a notice: the watch
 is reopened on whichever broker owns the shard now, under the client's
 `ReconnectPolicy`, and `watch.reconnects()` counts how often. If none takes it
@@ -226,14 +225,13 @@ let state_size = watch
     .context("the broker did not report the retained count")?;
 ```
 
-Needs `FEATURE_CACHE_WATCH_RETAINED`, a separate bit so an older watch-capable
+It needs `FEATURE_CACHE_WATCH_RETAINED`, a separate bit so an older watch-capable
 broker is never asked for state it would silently not deliver. Through a
 `Client`, a move or a lost connection inside the state phase reopens the
 watch retained and the state phase starts over on the new owner, so values
 already handed out may arrive again. `watch.in_state_phase()` turns false once
 the state is complete; count against `retained_count()` only on a bare
-`Connection` watch. Mutually
-exclusive with `from_offset`, because a resume already replays what a retained start
+`Connection` watch. It cannot be combined with `from_offset`, because a resume already replays what a retained start
 shortcuts.
 
 ### Counters
@@ -250,8 +248,8 @@ let views = client
     .await?;
 ```
 
-Scoped and routed like cache keys, stored beside the cache; durable and
-replicated with the shard. At-least-once: a retry after a lost ack counts
+Counters are scoped and routed like cache keys and stored beside the cache. They are durable and
+replicated with the shard. Delivery is at-least-once: a retry after a lost ack counts
 twice. Needs a broker advertising `FEATURE_COUNTERS` (durable brokers only).
 
 ### Concurrent Cache Operations
@@ -282,7 +280,7 @@ while let Some(answer) = lookups.join_next().await {
 
 ### Cache Namespacing
 
-Cache keys are scoped to prevent collisions:
+Cache keys are scoped so they cannot collide:
 
 ```rust
 // These are independent entries

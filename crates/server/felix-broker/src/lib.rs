@@ -49,6 +49,8 @@ mod stream;
 mod telemetry;
 
 pub mod replication;
+#[cfg(any(test, feature = "test-support"))]
+pub mod timer_probe;
 pub mod timings;
 
 pub use broker::{
@@ -85,6 +87,7 @@ pub use queue::{
     ClaimHolder, ClaimState, Claimed, Claims, ConsumerGroups, CreatedBy, CreationToken,
     DeadLetters, Folded, FreshGroups, GroupConsensus, GroupConsumer, GroupEntry, GroupKey, GroupOp,
     GroupReader, GroupSnapshot, GroupState, GroupTable, Proposed, RaftGroups, Seek, ShardGroups,
+    TableRefused,
 };
 
 // Durability.

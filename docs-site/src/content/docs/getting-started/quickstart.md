@@ -9,8 +9,8 @@ the stable docs at <https://docs.getfelix.dev/>.
 
 A broker on its own is not a working system: it authenticates every connection
 against a control plane, so it needs one to talk to and a credential to present.
-Both ways of starting Felix below set all of that up for you, which is why they
-come first here rather than last.
+Both ways of starting Felix below set all of that up for you, so they come
+first.
 
 ## Try it in one command
 
@@ -26,21 +26,35 @@ docker compose logs felix-dev-ready
 With Podman, use `PODMAN_COMPOSE_PROVIDER=docker-compose podman compose up -d`;
 `podman-compose` does not run this file correctly.
 
-The last command prints the connection settings once the broker is ready. Then,
-from the same directory, subscribe in one terminal and publish in a second one:
+The last command prints the connection settings once the broker is ready. Then
+publish three records and read them back from the start of the stream:
 
 ```bash
-docker compose run --rm felixctl sub orders
+docker compose run --rm felixctl pub orders 'hello' --count 3
+docker compose run --rm felixctl sub orders --from earliest --count 3
 ```
 
-```bash
-docker compose run --rm felixctl pub orders 'hello'
-```
+`sub` prints `hello` three times and exits. Without `--count` it keeps
+waiting, so you can run `sub orders` in one terminal and publish from another
+to watch records arrive live. Tear the stack down with `docker compose down -v`.
 
 The broker keeps its data on disk in the stack's volume, so `orders` is a
 durable stream and the `config` and `stats` caches can be watched, counted in
 and read back. The [use cases](/use-cases/overview/) each end with a short "Try
 it" that runs against this stack.
+
+This stack's broker has no node id, so it runs standalone. The 0.7.3 images
+the file pins replicate with the older engine, which 0.8.0 removes. From 0.8.0
+a standalone broker with durable storage runs each durable shard as a Raft
+group of one, with no peers. The nightly images, built from `main`, already do,
+and the same commands work on them:
+
+```bash
+FELIX_VERSION=nightly docker compose up -d
+```
+
+Run `docker compose down -v` before you switch versions. A broker on Raft
+refuses to open a data directory the older engine wrote.
 
 The credentials are for your machine only, and the printed settings show how
 to use an installed `felixctl` instead. See
@@ -53,7 +67,7 @@ build on this stack and take you from a first stream to a small app.
 
 ## Prerequisites
 
-- **Rust** 1.97 or later; the repo pins 1.99.1 and rustup fetches it ([rustup](https://rustup.rs/))
+- **Rust** 1.97 or later; the repo pins 1.100.0 and rustup fetches it ([rustup](https://rustup.rs/))
 - **Git**
 - Optional: [Task](https://taskfile.dev/), for the shortcuts CI uses
 
@@ -65,7 +79,7 @@ cd felix
 cargo build --release
 ```
 
-Use the release profile for anything you intend to measure. A debug build is
+Use the release profile for anything you want to measure. A debug build is
 several times slower and will mislead you.
 
 ## A cluster, in one command
@@ -102,6 +116,11 @@ The session file sits in your system temp directory (`$TMPDIR`, or `/tmp`). It r
 (`t1`), namespace (`ns`), a client token and every broker's address, and it is
 how the other commands find the cluster.
 
+Every broker `up` starts runs the Raft shard engine, and so does the control
+plane: each shard is one Raft group, and its leader is the broker listed under
+`shard ownership`. `orders` has a replication factor of 1, so its group has one
+member. Add `--replication-factor 3` to spread it over all three brokers.
+
 It holds until you interrupt it. In a second window, subscribe:
 
 ```bash
@@ -132,9 +151,9 @@ The subscriber prints it with its log offset:
 That line is the whole model in miniature. The stream's shard is owned by
 `broker-2`, you published through `broker-0`, and `broker-0` forwarded the
 record to the owner and waited for it to be written before acknowledging. Which
-broker you connect to is a routing detail, not a correctness one. The
-acknowledgement says when forwarding happened, so a client can see that it is
-paying for a relay on every record.
+broker you connect to affects routing, not correctness. The acknowledgement
+says when forwarding happened, so a client can see that it is paying for a
+relay on every record.
 
 ### The rest of the cluster commands
 
@@ -142,11 +161,11 @@ paying for a relay on every record.
 cargo run --release -p felix-cluster -- smoke        # publish through a non-owner, receive from the owner
 cargo run --release -p felix-cluster -- demo         # the cross-broker story, paced for reading
 cargo run --release -p felix-cluster -- failover     # kill the leader, keep publishing
-cargo run --release -p felix-cluster -- consistency  # what Quorum buys and Leader costs, under a fault
+cargo run --release -p felix-cluster -- consistency  # what Quorum keeps and Leader loses when a leader dies
 cargo run --release -p felix-cluster -- status       # membership and shard ownership, then exit
 ```
 
-`up` first for `subscribe` and `publish`; the others start their own cluster.
+Run `up` first for `subscribe` and `publish`; the others start their own cluster.
 
 ### With felixctl
 
@@ -158,8 +177,8 @@ That page shows how to turn the session file into a `felixctl` context.
 
 ## One process, no cluster
 
-If you would rather see the data path than the cluster, the demos embed a
-broker in-process and need nothing running:
+To see the data path without a cluster, run a demo. The demos embed a broker
+in-process and need nothing else running:
 
 ```bash
 cargo run --release -p felix-broker-service --features demo --bin pubsub-demo-simple
@@ -218,12 +237,12 @@ at it, and giving each one a node credential:
 ## Using the Rust client
 
 A client connects with a tenant and a Felix token, and it verifies the
-broker's certificate. Where each comes from:
+broker's certificate. Here is where each comes from:
 
 - **The tenant and token.** A client token is a Felix token issued by the
   control plane's token exchange (`POST /v1/tenants/{tenant}/token/exchange`)
   for an identity-provider token; see
-  [Security](/features/security/#token-exchange-oidc--felix). For a
+  [Security](/security/authentication/#token-exchange-oidc--felix). For a
   `felix-cluster up` cluster, the session file holds a ready-made one
   (`tenant_id`, `namespace`, `client_token`) along with each broker's client
   address.

@@ -18,6 +18,8 @@ Canonical actions:
 - `tenant.manage`
 - `ns.manage`
 - `stream.manage`
+- `stream.create`: create streams and nothing else; see
+  [Create-only grants](#create-only-grants)
 - `cache.manage`
 - `stream.publish`
 - `stream.subscribe`
@@ -56,9 +58,7 @@ tokens. A user chain bound to it stops refreshing once current RBAC no longer
 grants it `token.delegate`.
 So a gateway can delegate the
 tokens minted for it, and not a token taken from a browser, a log or another
-gateway. `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS=true` lifts that for
-tokens with no `may_act`, which lets every holder of `token.delegate` delegate
-any such token of the tenant it gets hold of. See
+gateway. A token with no `may_act` is refused. See
 [Delegated tokens](../auth.md#delegated-tokens).
 
 It also lets the holder exchange for a connection-only broker token: its own
@@ -104,6 +104,38 @@ has finalized `head_trim`. Before that a broker that predates the action
 could be serving, and it would refuse the whole token. A grant written early
 is kept and reaches tokens from the first exchange or refresh after the
 finalize. See [Head trims](../auth.md#head-trims).
+
+### Create-only grants
+
+`stream.create`, over a stream object, allows creating the streams it covers:
+`POST .../streams` and the stream items of `POST .../resources`. It is for a
+component that makes streams on someone's behalf, such as an admission
+service, and should not be able to remove them. It does not allow reading,
+listing, changing or deleting a stream, including one its holder created, and
+it does not allow a `mount`: a mount claims a topic prefix across the whole
+tenant, so it needs `stream.manage`. Sending a create that already matches an
+existing stream answers `200`, as for `stream.manage`.
+
+- It takes a stream object only: `stream:t1/payments/*`, `stream:t1/*/*` or one
+  stream. A policy write over any other object is a `400`, and the control
+  plane ignores it over anything else at create time too.
+- `stream.manage` keeps allowing creates. It is not expanded into
+  `stream.create`, so narrowing a token to `requested: ["stream.create"]` needs
+  an explicit `stream.create` grant.
+- It is never put in a broker token. Brokers have no create path.
+- Its holder can take a name first. A later create of that name by its owner
+  answers `409` if the configuration differs, and once stream incarnations are
+  finalized a holder can also bring back a name that was deleted on purpose,
+  where existing publish and subscribe grants on that name apply again. Scope
+  the grant to the names its holder should make.
+- It caps nothing: its holder can create as many streams and shards as its
+  scope allows.
+
+Upgrade every control-plane member before writing a `stream.create` policy. An
+older member refuses the write and does not know the action, so it leaves the
+grant out of the tokens it mints. A refresh at such a member whose result is
+left with no permissions is refused and ends that refresh chain, and the
+holder has to exchange again.
 
 ### Granting one group
 
@@ -334,7 +366,7 @@ members, so keep their clocks in sync.
   claim the operators' groups. The prefix is always added, so a claim value
   that itself starts with `group:` cannot stand in for the bare group of the
   same name. Migrating bare `group:<name>` groupings is covered in
-  [auth.md](../auth.md#upgrading-to-scoped-groups-and-audiences).
+  [auth.md](../auth.md#scoped-groups-and-audiences).
 - A token exchange can narrow what these rules grant but never add to it.
   Its `permissions` pairs use the same `action:object` grammar as a rule, and
   each is cut down to the grants with exactly its action. See

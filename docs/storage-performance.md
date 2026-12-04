@@ -31,6 +31,13 @@ reports the fan-in actually achieved, in records per flush (a client batch of N
 records counts N). A value near 1 under concurrent single-record load means
 appends are serialising on the device and something has regressed.
 
+On a Raft shard the publish lane also merges publishes before they reach the
+log. The plain publishes queued behind one are
+proposed with it as one batch: one proposal, one openraft write, one commit
+wait and one delivery for up to 64 publishes or 1 MiB, instead of one of each
+per publish (`docs/per-shard-raft.md`, "Publishes queued on one lane are one
+proposal").
+
 ### 2. One `write` per batch, not per record
 
 Records are encoded into a reusable staging buffer and handed to the kernel in a
@@ -191,9 +198,32 @@ dirties pages faster than the device takes them, so each log's appends run on
 a thread of their own, with the segment lock released during the `write` (see
 `docs/durable-storage.md`, "Where the append runs").
 
-The thread polls for its next append for 20 µs before it parks, and a caller
-whose append is the only one queued polls as long for its result, so
-back-to-back appends pay no wake-up on either side.
+The thread polls for its next append for 20 µs before it parks, so
+back-to-back appends pay no wake-up of the thread. The thread polls only
+while the last append was sent within those 20 µs of the one before it
+finishing. On a quiet log, where the next append comes a full fsync later, it
+parks at once instead of burning the window after every append.
+
+Polling is capped across the process. Under four cores no thread polls,
+under eight one may poll at a time, and from eight up one per core. Each busy
+log polling on top of the runtime's worker per core would leave more runnable
+threads than cores, and on a small machine they preempt each other and the
+workers. From eight cores the cap is the core count, which is as many threads
+as could poll at once with no cap, so those hosts poll as much as before. A
+thread past the cap parks. The caller never polls for its result: it is on a
+runtime worker, and polling there holds up every other task on that worker. A flush with
+no append queued takes its bound on the caller instead of handing it to the
+thread, which saves the hand-off and the thread's poll after it.
+
+An append on a Raft log does the same when nothing is queued or running on
+the thread and the batch holds at most 128 KiB of records: it writes on the
+caller. With one publish in flight the thread parks between appends, because
+the next one comes later than the 20 µs window. A hop trace at RF 1 with 1 KiB
+records put 12 µs on waking the thread and 14 µs on the result reaching the
+caller, around a 7 µs `write`. Inline, both waits go. The write blocks a
+runtime worker for that copy into the page cache, which the size bound keeps
+small. A `write` slower than 10 ms, which is what throttling looks like, sends
+the log's appends back to the thread for a second.
 
 The caller hears its result before the thread writes any index entries, and
 the batch is freed by the caller that allocated it, so a lone publisher waits
@@ -252,11 +282,48 @@ flusher, so one flush serves every commit since the last
 (`docs/per-shard-raft.md`, "Proposal: commit on a written majority on relaxed
 brokers"). Votes and terms are still synced before a vote is answered. It is
 on once the fleet finalizes `raft_written_commit`, which a new cluster does.
-On a `none` broker such a log still flushes once a second, since nothing
-else would move its flushed position. `periodic_quorum_commits_share_the_periodic_fsync`
+The log's flushed position, which a `Flushed` acknowledgement and the
+root's log mark wait on, is raised by the sync that covers the entry, on the
+thread that ran it, so an append wakes no flush task (a trim, or an exact
+log mark, still goes through one). On a `none` broker such a log still
+flushes once a second, since nothing else would move its flushed position. `periodic_quorum_commits_share_the_periodic_fsync`
 counts it: 32 commits on three copies take 96 commit-path flushes when the
 log fsyncs on commit, and none on `periodic`, where no flush of any kind
 moves the durable offset before the timer.
+
+### 13. A Raft log's small files do not force a journal commit
+
+Beside its segments a Raft log keeps a few small files, and on ext4 every
+rename, directory sync, or sync that changes a file's size or blocks commits
+the journal. The segment flushes and appends then wait behind that commit. In
+an RF 3 profile on one ext4 disk (#3428) these small syncs, a few a second per
+broker, doubled the time the segment flush thread spent in `fdatasync`.
+
+What a stream shard syncs in steady state, and when:
+
+| File | When | Thread | Before an ack? |
+|---|---|---|---|
+| `replica` (commit index) | at most once a second, behind the call | blocking pool | no |
+| `raft-marks` (log marks) | once a second per data root, batched | blocking pool | no |
+| `ballot` and the vote mark | on a vote | blocking pool | before the vote is answered |
+| `raft-reserved` | once per 1,048,576 entries | blocking pool | before entries past it count |
+
+The ballot and the reservation are rare and keep their temporary, rename and
+directory sync. The two that run every second change format instead:
+
+- `replica` holds two slots in separate blocks. A write overwrites the older
+  slot in place and syncs its data only. No rename, no directory sync, and the
+  file's size and blocks do not change.
+- `raft-marks` is grown with zeros 64 KiB at a time, in the same write and
+  sync as the frame that needs the room. Later frames land on the zeros, so
+  most mark syncs are a data flush only.
+
+Neither change moves a sync later. Each write still returns only after its
+sync, so what is durable before a vote, a commit save or a mark is answered
+is unchanged. `a_crash_at_each_step_of_a_slot_write_keeps_the_old_state_or_the_new`
+and `a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new`
+cut the power before, inside and after each write and fail if the sync is
+dropped.
 
 ## Where the time goes
 
@@ -299,15 +366,24 @@ graph LR
   It never waits for more, so a lone ack is not held back.
 - The ack timeout is one deadline queue per control stream, swept on a coarse
   tick while anything is owed. A publish that outlives it is answered with
-  `Unacknowledged`, and its late result is discarded.
+  `Unacknowledged`, and its late result is discarded. A publish to a Raft
+  shard also gets the quorum wait's deadline in a second queue of the same
+  sweep, which wakes for it when it passes, so the client hears
+  `quorum_timeout` on time without a timer per publish. Publishes merged
+  into one Raft proposal skip the timer only when every one of them is
+  bounded this way; otherwise the proposal keeps one timer for all of them.
 - An answer is sent once the batch is durable under the stream's fsync mode
   and in the replay ring, and before the batch is fanned out
   (`complete_publish_answering`). It never precedes durability. A `Quorum`
   publish is answered after its quorum wait, and under the `Block` queue
   policy the answer still follows the fanout, since that policy promises the
   publisher waits for every subscriber's queue. Idempotent, forwarded and
-  conditional publishes also answer after the fanout. A pipelining client
-  still gets its answers in request order (`AckOrder`).
+  conditional publishes also answer after the fanout. On a Raft leader
+  every batch, under any policy, is answered once it joins the stream's
+  commit hold, before its fanout; the hold's single release keeps delivery
+  in offset order, and past 1024 batches or 64 MiB in the hold the next
+  publish waits for room. A pipelining client still gets its answers in
+  request order (`AckOrder`).
 - Answering first takes the subscriber loop off the ack's path. Fanout wakes
   one feeder task per subscriber, and each of those drives a lane, a
   connection writer and a QUIC send. Answered after the fanout, the ack waited
@@ -525,25 +601,34 @@ than be discovered during it:
 
 ## Running the Raft RF 3 comparison in Actions
 
-`perf-raft-rf3.yml` runs the hybrid and the Raft engine side by side on one runner, three
-brokers, one RF 3 Quorum stream, the same `felix-cluster` harness and `felix-loadgen` load as
-the RF 3 cells of `gate-perf.yml`. It exists so a branch can be measured against main without
-the GCP boxes ([#2646](https://github.com/GetFelix/felix/issues/2646)); the box matrix in
-[`perf-raft-parity.md`](perf-raft-parity.md) stays the source of the parity verdict.
+`perf-raft-pr.yml` compares a branch with main on the Raft engine: three brokers on one
+runner, one RF 3 Quorum stream, the same `felix-cluster` harness and `felix-loadgen` load as
+the RF 3 cells of `gate-perf.yml`. It exists so a branch can be measured without the boxes
+([#2646](https://github.com/GetFelix/felix/issues/2646)); the box matrix in
+[`perf-raft-parity.md`](perf-raft-parity.md) stays the source of the parity verdict, against
+the v0.7.2 release binary. The workflow that ran the hybrid and Raft side by side went with the
+hybrid. It is not a required check and does not block a PR: a shared runner is too noisy for
+that.
 
-```bash
-gh workflow run perf-raft-rf3.yml -R GetFelix/felix --ref main
-gh workflow run perf-raft-rf3.yml -R GetFelix/felix --ref main -f ref=my-branch -f rounds=6
-```
+## Transparent huge pages
 
-`ref` picks the commit to build; run it once for main and once for the branch and compare the
-two summaries. One binary serves both engines (`FELIX_SHARD_ENGINE`), and every trial checks
-the shard directories: a Raft trial fails unless they carry the Raft engine marker, and a
-hybrid trial fails if they do. The cells are fsync `on_commit` and `periodic`, each at batch 64
-(`msg/s`, acknowledged) and batch 1 (p50 and p99 per ack). Rounds alternate the engines and
-flip which goes first. The summary lists the medians per engine, then the engine A/B bounds as
-information. It is not a required check and does not block a PR: a shared runner is too noisy
-for that.
+The broker's allocator is mimalloc, and it turns transparent huge pages off at start-up
+(`allocator::disable_transparent_huge_pages`). With them on, a broker holding many idle Raft
+members keeps each member's small, long-lived objects in separate 2 MiB pages, so resident
+memory grows with the member count. Set `MIMALLOC_ALLOW_THP=1` to put them back; any value
+of that variable is passed through untouched.
+
+Measured on one hosted runner, three brokers, one RF 3 stream, two trials per size, brokers
+averaged after the idle CPU settled:
+
+| Shards (members per broker) | RSS per broker, huge pages on | off | Idle CPU per broker, on | off |
+| --- | --- | --- | --- | --- |
+| 500 | 524 MB | 259 MB | 7.5% of a core | 7.7% |
+| 1,500 | 889 MB | 602 MB | 19.8% | 20.4% |
+
+Memory grows 0.37 MB per member with huge pages on and 0.34 MB with them off. The saving is
+mostly a lower fixed cost per broker. Instructions per message and the 1 KiB latency cells
+did not move beyond noise.
 
 ## Methodology notes
 

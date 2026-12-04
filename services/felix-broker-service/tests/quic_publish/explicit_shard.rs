@@ -4,6 +4,7 @@
 
 use super::shard_streams::TwoShards;
 use super::*;
+use felix_wire::Frame;
 
 const TENANT: &str = "t1";
 const NAMESPACE: &str = "default";
@@ -123,13 +124,11 @@ async fn a_shard_out_of_range_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// **A client that did not offer the extended features is unaffected.** It
-/// is not told about the bit, and its keyed publishes route by the key as
-/// they always did. A raw idempotent producer naming shards keeps one
-/// sequence per named shard.
+/// **A keyed publish with no shard routes by the key's hash.** A raw
+/// idempotent producer naming shards keeps one sequence per named shard.
 #[tokio::test]
 #[serial]
-async fn an_old_client_is_unaffected_and_sequences_follow_the_named_shard() -> Result<()> {
+async fn a_keyed_publish_routes_by_hash_and_sequences_follow_the_named_shard() -> Result<()> {
     let fixture = TwoShards::start().await?;
     let quic = QuicClient::bind(
         "0.0.0.0:0".parse()?,
@@ -139,56 +138,56 @@ async fn an_old_client_is_unaffected_and_sequences_follow_the_named_shard() -> R
     let connection = quic.connect(fixture.addr, "localhost").await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let mut scratch = felix_broker_service::serving::quic::FrameScratch::new();
-    let mut exchange = async |message: Message| -> Result<Option<Message>> {
-        felix_broker_service::serving::quic::write_message(&mut send, message).await?;
-        felix_broker_service::serving::quic::read_message_limited(&mut recv, 1 << 20, &mut scratch)
-            .await
+    let mut exchange = async |bytes: bytes::Bytes| -> Result<Option<Frame>> {
+        send.write_all(&bytes).await?;
+        felix_broker_service::serving::quic::read_frame_limited_into(
+            &mut recv,
+            1 << 20,
+            &mut scratch,
+        )
+        .await
+    };
+    let message = |bytes: Option<Frame>| -> Result<Option<Message>> {
+        bytes.map(Message::decode).transpose().map_err(Into::into)
     };
 
-    match exchange(Message::Auth {
-        tenant_id: fixture.auth.tenant_id.clone(),
-        token: fixture.auth.token.clone(),
-        client_flags: Some(felix_wire::ORIGINAL_V1_FLAGS),
-        client_features: Some(felix_wire::FEATURE_IDEMPOTENT_PRODUCER),
-        client_features_hi: None,
-        client_flags_ext: None,
-    })
-    .await?
-    {
-        Some(Message::AuthOk {
-            server_features_hi: None,
-            server_flags_ext: None,
-            ..
-        }) => {}
-        other => anyhow::bail!("expected an AuthOk with no extended word, got {other:?}"),
+    let auth =
+        felix_wire::baseline_auth(fixture.auth.tenant_id.clone(), fixture.auth.token.clone());
+    match message(exchange(auth.encode()?.encode()).await?)? {
+        Some(Message::AuthOk { .. }) => {}
+        other => anyhow::bail!("expected an AuthOk, got {other:?}"),
     }
 
-    // Keyed, with no shard: the frame an older client sends, routed by hash.
-    let keyed = Message::PublishBatch {
-        tenant_id: TENANT.to_string(),
-        namespace: NAMESPACE.to_string(),
-        stream: STREAM.to_string(),
-        payloads: vec![b"hashed".to_vec()],
-        key: Some(fixture.key_for(1, 0)),
-        shard: None,
-        request_id: Some(1),
-        ack: Some(AckMode::PerBatch),
-    };
-    let json = serde_json::to_string(&keyed)?;
-    assert!(!json.contains("shard"), "{json}");
-    match exchange(keyed).await? {
-        Some(Message::PublishOk { request_id: 1, .. }) => {}
-        other => anyhow::bail!("keyed publish: {other:?}"),
-    }
+    // Keyed, with no shard: routed by hash.
+    let keyed = felix_wire::binary::encode_acked_publish_batch_bytes_keyed(
+        1,
+        AckMode::PerBatch,
+        Some(&fixture.key_for(1, 0)),
+        TENANT,
+        NAMESPACE,
+        STREAM,
+        &[b"hashed".to_vec()],
+    )?;
+    let ack = felix_wire::binary::decode_publish_ack(
+        &exchange(keyed)
+            .await?
+            .context("no ack for the keyed publish")?,
+    )?;
+    anyhow::ensure!(
+        ack.request_id == 1 && ack.error.is_none(),
+        "keyed publish: {ack:?}"
+    );
 
-    let producer_id = match exchange(Message::ProducerInit { request_id: 2 }).await? {
-        Some(Message::ProducerInitOk { producer_id, .. }) => producer_id,
-        other => anyhow::bail!("producer_init: {other:?}"),
-    };
+    let producer_id =
+        match message(exchange(Message::ProducerInit { request_id: 2 }.encode()?.encode()).await?)?
+        {
+            Some(Message::ProducerInitOk { producer_id, .. }) => producer_id,
+            other => anyhow::bail!("producer_init: {other:?}"),
+        };
     // Sequence 0 on each named shard: each shard numbers its own batches, so
     // neither is a duplicate of the other. The key would hash to shard 1.
     for (request_id, shard) in [(3, 0), (4, 1)] {
-        let answer = exchange(Message::PublishIdempotent {
+        let answer = Message::PublishIdempotent {
             tenant_id: TENANT.to_string(),
             namespace: NAMESPACE.to_string(),
             stream: STREAM.to_string(),
@@ -198,8 +197,8 @@ async fn an_old_client_is_unaffected_and_sequences_follow_the_named_shard() -> R
             request_id,
             producer_id,
             sequence: 0,
-        })
-        .await?;
+        };
+        let answer = message(exchange(answer.encode()?.encode()).await?)?;
         anyhow::ensure!(
             matches!(answer, Some(Message::PublishOk { request_id: id, .. }) if id == request_id),
             "idempotent publish to shard {shard}: {answer:?}"

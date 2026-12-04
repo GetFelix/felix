@@ -19,8 +19,8 @@ acknowledges it.
 ## Prerequisites
 
 A running broker, the env file and the client for your language, all set up as
-the [tutorials overview](/tutorials/overview/#set-up-once) describes. [Your first stream](/tutorials/first-stream/) is worth doing first
-but not required. The steps show Rust, Python, TypeScript and C#. The C version
+the [tutorials overview](/tutorials/overview/#set-up-once) describes. [Your first stream](/tutorials/first-stream/) is a good warm-up but
+not required. The steps show Rust, Python, TypeScript and C#. The C version
 is one program at the end.
 
 ## 1. Create the stream
@@ -270,7 +270,7 @@ static async Task ProduceAsync(FelixClient client)
 
 A worker asks for work, because only the worker knows when it has capacity.
 The poll waits up to five seconds on the broker and returns an empty list
-when nothing arrived, which is an answer and not an error. The worker asks for
+when nothing arrived, which is a normal answer, not an error. The worker asks for
 one job at a time so that jobs spread across workers instead of piling up in
 whichever one polled first.
 
@@ -804,8 +804,8 @@ longer than the default can also extend a claim while it works.
 
 Each C call returns at once and reports to a callback, so this program wraps
 each one in a `waiter` that blocks until the callback has run or ten seconds
-have passed. It has the same four modes. A poll's records are valid only inside the callback, so the
-callback copies the one job it asked for.
+have passed. It has the same four modes. A poll's records are valid only inside the
+callback, so the callback copies the one job it asked for.
 
 ```c
 #define _POSIX_C_SOURCE 200809L

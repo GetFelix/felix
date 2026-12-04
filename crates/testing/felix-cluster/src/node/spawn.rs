@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 
 use super::{
     BrokerNode, boot_id_file, clock_fault_file, partition_file, storage_dir, storage_fault_file,
+    withhold_file,
 };
 use crate::proxy::Links;
 use crate::{ClusterConfig, Credentials, pki, ports};
@@ -90,13 +91,17 @@ pub(crate) fn spawn_broker(
         .env("FELIX_PEER_PARTITION_FILE", partition_file(&data_dir))
         .env("FELIX_CLOCK_FAULT_FILE", clock_fault_file(&data_dir))
         .env("FELIX_STORAGE_FAULT_FILE", storage_fault_file(&data_dir))
+        .env("FELIX_RAFT_WITHHOLD_FILE", withhold_file(&data_dir))
         .env("FELIX_STORAGE_BOOT_ID_FILE", boot_id_file(&data_dir))
         // Each broker generates its own certificate, so each needs its own
         // file: one shared path would leave every broker but the last
         // exporting a certificate nobody can read. The client fixture
         // concatenates them into one PEM bundle, which is a thing a trust
         // store is allowed to be.
-        .env("FELIX_TLS_CERT_EXPORT", data_dir.join("broker-cert.pem"))
+        .env(
+            "FELIX_TLS_CERT_EXPORT",
+            data_dir.join(super::CLIENT_CERTIFICATE),
+        )
         .env("FELIX_INTERNAL_BIND", internal_addr.to_string())
         .env("FELIX_BROKER_METRICS_BIND", metrics_addr.to_string())
         .env("FELIX_DURABLE_STORAGE_DIR", &storage)
@@ -120,7 +125,13 @@ pub(crate) fn spawn_broker(
         command
             .env("FELIX_KAFKA_LISTEN", format!("0.0.0.0:{port}"))
             .env("FELIX_KAFKA_ADVERTISE_ADDR", &advertise)
-            .env("FELIX_KAFKA_TLS", "false");
+            .env("FELIX_KAFKA_TLS", config.kafka_listener.tls.to_string());
+        if config.kafka_listener.anonymous {
+            command.env("FELIX_KAFKA_ANONYMOUS_TENANT", &config.tenant_id);
+        }
+        if config.kafka_listener.record_headers {
+            command.env("FELIX_KAFKA_RECORD_HEADERS", "true");
+        }
         Some(advertise)
     } else {
         None
@@ -130,9 +141,6 @@ pub(crate) fn spawn_broker(
     }
     if config.power_loss {
         command.env("FELIX_STORAGE_POWER_LOSS_ROOT", &storage);
-    }
-    if config.joint_fence {
-        command.envs(joint_fence_broker_env());
     }
     command.envs(config.broker_env.iter().map(|(key, value)| (key, value)));
     if let Some(env) = config.node_env.get(index) {
@@ -166,6 +174,7 @@ pub(crate) fn spawn_broker(
         kafka_addr,
         data_dir,
         tcp_ports,
+        fixed_ports: same_ports.is_some(),
         process: Some(process),
     })
 }
@@ -187,50 +196,32 @@ fn broker_command(binary: &PathBuf) -> Command {
 }
 
 /// Locate the `felix-broker` binary built alongside this harness.
-///
-/// Taken from this executable's own directory rather than by running cargo: the
-/// harness is often already inside a cargo invocation, and a nested one would
-/// deadlock on the build lock.
 pub fn broker_binary() -> Result<PathBuf> {
-    let mut dir = std::env::current_exe().context("locate the running executable")?;
-    dir.pop();
-    // Integration test binaries live in `target/<profile>/deps`.
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let candidate = dir.join("felix-broker");
-    if candidate.exists() {
-        return Ok(candidate);
-    }
-    Err(anyhow!(
-        "felix-broker not found at {}; build it first with `cargo build -p felix-broker-service --bin felix-broker`",
-        candidate.display()
-    ))
+    built_binary("felix-broker").map_err(|err| {
+        anyhow!(
+            "{err}; build it first with `cargo build -p felix-broker-service --bin felix-broker --features fault-injection`"
+        )
+    })
 }
 
-/// What a broker of this build reports, plus `joint_fence` and the
-/// `ELECTION` capability it offers under `FELIX_INTERNAL_ELECTION`.
-/// The broker environment [`ClusterConfig::joint_fence`] sets: every broker
-/// offers `ELECTION` and reports `joint_fence`. Alone, in
-/// `ClusterConfig::broker_env`, nothing finalizes the feature, so a test can
-/// run without it and finalize it later with
-/// [`Cluster::finalize_fleet_features`](crate::Cluster::finalize_fleet_features).
-pub fn joint_fence_broker_env() -> Vec<(String, String)> {
-    vec![
-        ("FELIX_INTERNAL_ELECTION".to_string(), "true".to_string()),
-        (
-            "FELIX_TEST_FLEET_FEATURES".to_string(),
-            joint_fence_features(),
-        ),
-    ]
-}
-
-fn joint_fence_features() -> String {
-    use felix_common::fleet::{IMPLEMENTED, JOINT_FENCE, NON_VOTING, PEER_ELECTION, START_HOLDERS};
-    IMPLEMENTED
-        .iter()
-        .chain(&[JOINT_FENCE, PEER_ELECTION, START_HOLDERS, NON_VOTING])
-        .map(|feature| feature.name())
-        .collect::<Vec<_>>()
-        .join(",")
+/// Locate a workspace binary in the same cargo profile directory as the
+/// running test.
+///
+/// Taken from this executable's own path rather than by running cargo: the
+/// harness is often already inside a cargo invocation, and a nested one would
+/// deadlock on the build lock. The test binary may sit any number of levels
+/// below the profile directory depending on cargo's build-dir layout, so this
+/// walks up and stops at the target root (`CACHEDIR.TAG`).
+pub fn built_binary(name: &str) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locate the running executable")?;
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if dir.join("CACHEDIR.TAG").exists() {
+            break;
+        }
+    }
+    Err(anyhow!("{name} not found above {}", exe.display()))
 }

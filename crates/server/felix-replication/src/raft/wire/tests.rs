@@ -60,8 +60,13 @@ fn membership() -> Membership {
 fn request(body: Request) -> RaftRequest {
     RaftRequest {
         group: group(),
+        reform_epoch: 3,
         to: member("b"),
-        beat: crate::raft::network::Beat { gap: 2_000, seq: 5 },
+        beat: crate::raft::network::Beat {
+            gap: 2_000,
+            seq: 5,
+            alone: false,
+        },
         report: crate::raft::network::Ask::Nothing,
         deadline: std::time::Duration::from_millis(200),
         body,
@@ -84,6 +89,7 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_membership(log_id(2, 7), membership()),
@@ -105,6 +111,7 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_normal(
@@ -125,6 +132,7 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_normal(
@@ -140,6 +148,7 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             },
         ),
         EntryOf::<ShardTypes>::new_normal(
@@ -155,6 +164,7 @@ fn every_request() -> Vec<RaftRequest> {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             },
         ),
     ];
@@ -208,17 +218,22 @@ fn every_request() -> Vec<RaftRequest> {
                 leader_commit: None,
             }))
         },
-        RaftRequest {
-            report: crate::raft::network::Ask::WrittenIfStrict,
-            ..request(Request::Append(AppendEntriesRequest {
-                vote: vote(2, true),
-                prev_log_id: Some(log_id(2, 7)),
-                entries: vec![EntryOf::<ShardTypes>::new_blank(log_id(2, 8))],
-                leader_commit: None,
-            }))
-        },
         request(Request::ReadIndex),
+        request(Request::BasePull {
+            from: member("c"),
+            start: 12,
+            max_bytes: 1 << 20,
+            max_count: 64,
+        }),
     ]
+}
+
+/// The entries of the append in [`every_request`], records among them.
+fn some_entries() -> Vec<EntryOf<ShardTypes>> {
+    match every_request().swap_remove(1).body {
+        Request::Append(rpc) => rpc.entries,
+        _ => unreachable!(),
+    }
 }
 
 fn addressee() -> Box<Addressee> {
@@ -267,11 +282,20 @@ fn every_reply() -> Vec<Result<RaftReply, Refused>> {
         Ok(RaftReply(Reply::Written)),
         Ok(RaftReply(Reply::ReadIndex { index: Some(42) })),
         Ok(RaftReply(Reply::ReadIndex { index: None })),
+        Ok(RaftReply(Reply::Base {
+            floor: 3,
+            entries: some_entries(),
+        })),
+        Ok(RaftReply(Reply::Base {
+            floor: 9,
+            entries: Vec::new(),
+        })),
         Err(Refused::Unreachable("down".into())),
         Err(Refused::NoSuchMember(addressee())),
         Err(Refused::Stopped(addressee(), "fatal".into())),
         Err(Refused::NoSnapshots(addressee())),
         Err(Refused::OtherCopy(addressee(), 0xfeed)),
+        Err(Refused::Slow(addressee())),
     ]
 }
 
@@ -339,6 +363,23 @@ fn every_reply_reads_back_as_written() {
                 Ok(RaftReply(Reply::ReadIndex { index: a })),
                 Ok(RaftReply(Reply::ReadIndex { index: b })),
             ) => assert_eq!(a, b),
+            (
+                Ok(RaftReply(Reply::Base {
+                    floor: a,
+                    entries: x,
+                })),
+                Ok(RaftReply(Reply::Base {
+                    floor: b,
+                    entries: y,
+                })),
+            ) => {
+                assert_eq!(a, b);
+                assert_eq!(x.len(), y.len());
+                for (x, y) in x.iter().zip(y) {
+                    assert_eq!(x.log_id, y.log_id);
+                    assert!(x.payload == y.payload, "{:?}", x.payload);
+                }
+            }
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
             _ => panic!("an answer read back as another kind"),
         }
@@ -380,7 +421,7 @@ fn a_read_index_reads_back_under_its_tags() {
 fn a_vote_matches_its_golden_vector() {
     let written = request(Request::Vote(VoteRequest::new(vote(3, false), None)));
     let expected: Vec<u8> = [
-        &[6, 3][..],
+        &[7, 3][..],
         // the deadline: 200 ms
         &[0, 0, 0, 200][..],
         // the group: tenant, namespace, stream, shard, kind, epoch
@@ -391,6 +432,8 @@ fn a_vote_matches_its_golden_vector() {
         &[0, 0, 0, 3][..],
         &[1][..],
         &[0, 0, 0, 0, 0, 0, 0, 7][..],
+        // the sending copy's re-form epoch
+        &[0, 0, 0, 0, 0, 0, 0, 3][..],
         // the member: broker, copy
         &[0, 1, b'b'][..],
         &[0, 0, 0, 0, 0, 0, 0, 11][..],
@@ -551,12 +594,13 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             },
         )],
         leader_commit: None,
     }));
     let bytes = encode_request(&written).expect("encode");
-    assert_eq!(bytes[0], 6, "the layout is unchanged");
+    assert_eq!(bytes[0], 7, "the layout is unchanged");
     // The tag, then the expected offset, the append time, the length and the
     // record.
     let at = bytes.len() - payload.len() - 4 - 8 - 8 - 1;
@@ -564,7 +608,7 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
     const { assert!(ENTRY_CONDITIONAL > ENTRY_PIECE) };
     // An older build takes 5 the way this one takes any tag it lacks.
     let mut unknown = BytesMut::from(&bytes[..]);
-    unknown[at] = ENTRY_GROUP + 1;
+    unknown[at] = ENTRY_COND_PIECE + 1;
     let refused = decode_request(unknown.freeze()).expect_err("refused");
     assert!(
         refused.to_string().contains("is not an entry payload"),
@@ -588,6 +632,7 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -598,7 +643,7 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
         }))
     };
     let bytes = encode_request(&append(trim(None, None))).expect("encode");
-    assert_eq!(bytes[0], 6, "the layout is unchanged");
+    assert_eq!(bytes[0], 7, "the layout is unchanged");
     // The tag, then the floor, the append time, the length and the headers.
     let at = bytes.len() - payload.len() - 4 - 8 - 8 - 1;
     assert_eq!(bytes[at], ENTRY_TRIM);
@@ -606,7 +651,7 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
     // Tags 0 to 5 are what the build before this one reads.
     const { assert!(ENTRY_TRIM == ENTRY_CONDITIONAL + 1) };
     let mut older = BytesMut::from(&bytes[..]);
-    older[at] = ENTRY_GROUP + 1;
+    older[at] = ENTRY_COND_PIECE + 1;
     let refused = decode_request(older.freeze()).expect_err("refused");
     assert!(
         refused.to_string().contains("is not an entry payload"),
@@ -643,6 +688,7 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
         publisher,
         headers: None,
         written: None,
+        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -655,7 +701,7 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     for publisher in [None, Some(Bytes::from_static(b"alice"))] {
         let written = commit(None, None, publisher);
         let bytes = encode_request(&append(written.clone())).expect("encode");
-        assert_eq!(bytes[0], 6, "the layout is unchanged");
+        assert_eq!(bytes[0], 7, "the layout is unchanged");
         let Request::Append(read) = decode_request(bytes.clone()).expect("decode").body else {
             panic!("not an append");
         };
@@ -667,7 +713,7 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
         let at = bytes.len() - payload.len() - 4 - 8 - 1;
         assert_eq!(bytes[at], ENTRY_COMMIT);
         let mut older = BytesMut::from(&bytes[..]);
-        older[at] = ENTRY_GROUP + 1;
+        older[at] = ENTRY_COND_PIECE + 1;
         let refused = decode_request(older.freeze()).expect_err("refused");
         assert!(refused.to_string().contains("is not"), "{refused}");
     }
@@ -703,6 +749,7 @@ fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -714,7 +761,7 @@ fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     };
     let written = group();
     let bytes = encode_request(&append(written.clone())).expect("encode");
-    assert_eq!(bytes[0], 6, "the layout is unchanged");
+    assert_eq!(bytes[0], 7, "the layout is unchanged");
     let Request::Append(read) = decode_request(bytes.clone()).expect("decode").body else {
         panic!("not an append");
     };
@@ -729,7 +776,7 @@ fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     // Tags 0 to 8 are what the build before this one reads.
     const { assert!(ENTRY_GROUP == ENTRY_COMMIT + 1) };
     let mut older = BytesMut::from(&bytes[..]);
-    older[at] = ENTRY_GROUP + 1;
+    older[at] = ENTRY_COND_PIECE + 1;
     let refused = decode_request(older.freeze()).expect_err("refused");
     assert!(
         refused.to_string().contains("is not an entry payload"),
@@ -794,6 +841,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
         publisher,
         headers: headers.map(Box::new),
         written: None,
+        cond: None,
     };
     let append = |command| {
         request(Request::Append(AppendEntriesRequest {
@@ -818,7 +866,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
         for (producer, expected) in [(None, None), (Some(piece), None), (None, Some(10))] {
             let written = record(producer, expected, who.clone(), what.clone());
             let bytes = encode_request(&append(written.clone())).expect("encode");
-            assert_eq!(bytes[0], 6, "the layout is unchanged");
+            assert_eq!(bytes[0], 7, "the layout is unchanged");
             let Request::Append(read) = decode_request(bytes.clone()).expect("decode").body else {
                 panic!("not an append");
             };
@@ -850,7 +898,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
             // Tags 0 to 6 are what the build before this one reads.
             const { assert!(ENTRY_ATTRIBUTED == ENTRY_TRIM + 1) };
             let mut older = BytesMut::from(&bytes[..]);
-            older[at] = ENTRY_GROUP + 1;
+            older[at] = ENTRY_COND_PIECE + 1;
             let refused = decode_request(older.freeze()).expect_err("refused");
             assert!(
                 refused.to_string().contains("is not an entry payload"),
@@ -941,6 +989,7 @@ fn a_large_append_is_cut_to_fit_a_frame() {
                     publisher: None,
                     headers: None,
                     written: None,
+                    cond: None,
                 },
             )
         })
@@ -993,6 +1042,7 @@ fn an_append_is_cut_to_what_crosses_a_gigabit_link_in_time() {
                     publisher: None,
                     headers: None,
                     written: None,
+                    cond: None,
                 },
             )
         })
@@ -1095,6 +1145,7 @@ fn an_entry_that_continues_a_batch_is_refused() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let written = request(Request::Append(AppendEntriesRequest {
         vote: vote(2, true),
@@ -1124,4 +1175,327 @@ impl RaftRequest {
             leader_commit: rpc.leader_commit,
         }))
     }
+}
+
+fn piece_entry(expected: Option<u64>, position: u32, len: u32) -> Request {
+    Request::Append(AppendEntriesRequest {
+        vote: vote(2, true),
+        prev_log_id: None,
+        entries: vec![EntryOf::<ShardTypes>::new_normal(
+            log_id(2, 11),
+            Command {
+                timestamp_micros: 103,
+                payload: Bytes::from_static(b"a piece"),
+                producer: None,
+                expected,
+                trim: None,
+                commit: false,
+                group: false,
+                publisher: Some(Bytes::from_static(b"alice")),
+                headers: None,
+                written: None,
+                cond: Some(CondPlace { position, len }),
+            },
+        )],
+        leader_commit: None,
+    })
+}
+
+/// **A conditional piece crosses the wire with its place and, when the
+/// leader sends it before its append, the batch's offset.** A follower
+/// decides the piece's blank from them as the leader did, so a frame that
+/// dropped either would let the two logs differ.
+#[test]
+fn a_conditional_piece_keeps_its_place_and_offset_on_the_wire() {
+    for expected in [Some(10), None] {
+        let sent = request(piece_entry(expected, 1, 3));
+        let bytes = encode_request(&sent).expect("encode");
+        let Request::Append(read) = decode_request(bytes).expect("decode").body else {
+            panic!("not an append");
+        };
+        let Request::Append(sent) = &sent.body else {
+            unreachable!()
+        };
+        assert!(read.entries[0].payload == sent.entries[0].payload);
+    }
+}
+
+/// **A piece no conditional batch has is refused at encode.** The log's
+/// codec would refuse it at the follower's append, holding replication there.
+#[test]
+fn a_piece_of_no_batch_is_refused_on_the_wire() {
+    for (position, len) in [(0, 1), (3, 3), (0, 0)] {
+        let sent = request(piece_entry(Some(10), position, len));
+        let refused = encode_request(&sent).expect_err("refused");
+        assert!(
+            refused.to_string().contains("no conditional batch"),
+            "{refused}"
+        );
+    }
+}
+
+fn heartbeat(shard: u32, to: &str) -> RaftRequest {
+    let mut beat = request(Request::Append(AppendEntriesRequest {
+        vote: vote(2, true),
+        prev_log_id: Some(log_id(2, 7)),
+        entries: Vec::new(),
+        leader_commit: Some(log_id(2, 6)),
+    }));
+    let mut key = (*beat.group.shard).clone();
+    key.shard = shard;
+    beat.group = GroupId::new(key, beat.group.epoch);
+    beat.to = member(to);
+    beat
+}
+
+#[test]
+fn heartbeats_read_back_as_written_in_order() {
+    let written: Vec<_> = (0..5).map(|n| heartbeat(n, "b")).collect();
+    let wait = std::time::Duration::from_micros(1_500);
+    let bytes = encode_beats(&written, wait).expect("encode");
+    assert!(is_beats(&bytes));
+    // Layout, tag, then the deadline where a listener reads every body's.
+    assert_eq!(&bytes[..2], &[LAYOUT, BEATS]);
+    assert_eq!(crate::peer::raft_deadline(&bytes), written[0].deadline);
+    assert_eq!(&bytes[6..10], &1_500u32.to_be_bytes());
+    assert_eq!(&bytes[10..12], &5u16.to_be_bytes());
+    let (read, read_wait, read_deadline) = decode_beats(bytes.clone()).expect("decode");
+    assert_eq!(read_wait, wait);
+    assert_eq!(read_deadline, written[0].deadline);
+    assert_eq!(read.len(), written.len());
+    for (read, written) in read.iter().zip(&written) {
+        assert_eq!(read.group, written.group);
+        assert_eq!(
+            encode_request(read).expect("encode"),
+            encode_request(written).expect("encode")
+        );
+    }
+    assert_eq!(encode_beats(&read, wait).expect("encode"), bytes);
+}
+
+#[test]
+fn only_heartbeats_go_in_a_heartbeats_body() {
+    let wait = std::time::Duration::from_millis(1);
+    assert!(encode_beats(&[], wait).is_err());
+    let many: Vec<_> = (0..=MAX_BEATS as u32).map(|n| heartbeat(n, "b")).collect();
+    assert!(encode_beats(&many, wait).is_err());
+    assert!(encode_beats(&many[..MAX_BEATS], wait).is_ok());
+    let mut with_vote = vec![heartbeat(0, "b")];
+    with_vote.push(every_request().remove(2));
+    assert!(encode_beats(&with_vote, wait).is_err());
+
+    // A body written by hand with a vote inside is refused whole.
+    let inner = encode_request(&every_request()[2]).expect("encode");
+    let mut body = BytesMut::new();
+    body.put_u8(LAYOUT);
+    body.put_u8(BEATS);
+    body.put_u32(200);
+    body.put_u32(1_000);
+    body.put_u16(1);
+    body.put_u32(inner.len() as u32);
+    body.extend_from_slice(&inner);
+    assert!(decode_beats(body.freeze()).is_err());
+}
+
+#[test]
+fn a_cut_heartbeats_body_is_refused_at_every_length() {
+    let written: Vec<_> = (0..3).map(|n| heartbeat(n, "b")).collect();
+    let bytes = encode_beats(&written, std::time::Duration::from_millis(1)).expect("encode");
+    for len in 0..bytes.len() {
+        assert!(decode_beats(bytes.slice(..len)).is_err(), "{len}");
+    }
+    let mut longer = BytesMut::from(&bytes[..]);
+    longer.put_u8(0);
+    assert!(decode_beats(longer.freeze()).is_err());
+}
+
+#[test]
+fn heartbeat_answers_read_back_in_order_and_only_at_their_count() {
+    let written = every_reply();
+    let bytes = encode_beats_reply(&written);
+    let read = decode_beats_reply(bytes.clone(), written.len()).expect("decode");
+    assert_eq!(read.len(), written.len());
+    for (read, written) in read.iter().zip(&written) {
+        assert_eq!(encode_reply(read), encode_reply(written));
+    }
+    assert!(decode_beats_reply(bytes.clone(), written.len() - 1).is_err());
+    assert!(decode_beats_reply(bytes.clone(), written.len() + 1).is_err());
+    for len in 0..bytes.len() {
+        assert!(
+            decode_beats_reply(bytes.slice(..len), written.len()).is_err(),
+            "{len}"
+        );
+    }
+}
+
+/// A listener that could not read the body answers once for all of it.
+#[test]
+fn a_refusal_of_the_whole_body_refuses_every_heartbeat() {
+    let refused = encode_reply(&Err(Refused::Unreachable("does not read".into())));
+    let read = decode_beats_reply(refused, 3).expect("decode");
+    assert_eq!(read.len(), 3);
+    assert!(
+        read.iter()
+            .all(|answer| matches!(answer, Err(Refused::Unreachable(_))))
+    );
+    // An answer for one message is not an answer for many.
+    let one = encode_reply(&Ok(RaftReply(Reply::Written)));
+    assert!(decode_beats_reply(one, 3).is_err());
+}
+
+/// **The sender takes the highest layout it shares with the peer**, reads a
+/// peer that states none as layout 6, and refuses when they share none.
+#[test]
+fn a_sender_chooses_a_layout_the_peer_reads() {
+    let range =
+        |lowest, highest| felix_wire::internal::RaftLayouts::new(lowest, highest).expect("range");
+    assert_eq!(super::choose_layout(LAYOUTS, Some(LAYOUTS)), Some(LAYOUT));
+    assert_eq!(
+        super::choose_layout(range(6, 8), Some(range(4, 7))),
+        Some(7)
+    );
+    assert_eq!(
+        super::choose_layout(range(4, 7), Some(range(6, 8))),
+        Some(7)
+    );
+    assert_eq!(super::choose_layout(range(6, 8), Some(range(9, 9))), None);
+    assert_eq!(super::choose_layout(range(4, 8), None), Some(6));
+    assert_eq!(super::choose_layout(range(7, 8), None), None);
+    assert_eq!(
+        super::UNSTATED_LAYOUTS,
+        range(6, 6),
+        "the unstated layout is frozen"
+    );
+}
+
+/// **The layouts the handshake states are exactly what this build writes
+/// and reads**, so a layout bump that forgets the range fails here rather
+/// than refusing every peer.
+#[test]
+fn the_stated_layouts_are_the_ones_written_and_read() {
+    let mut written: Vec<Bytes> = every_request()
+        .iter()
+        .map(|request| encode_request(request).expect("encode"))
+        .collect();
+    written.extend(every_reply().iter().map(encode_reply));
+    let beats: Vec<RaftRequest> = every_request()
+        .into_iter()
+        .filter(|r| matches!(&r.body, Request::Append(rpc) if rpc.entries.is_empty()))
+        .collect();
+    assert!(!beats.is_empty(), "no heartbeat to send together");
+    written.push(encode_beats(&beats, std::time::Duration::from_millis(1)).expect("beats"));
+    written.push(encode_beats_reply(&every_reply()[..1]));
+    for body in &written {
+        assert!(LAYOUTS.contains(body[0]), "wrote layout {}", body[0]);
+    }
+    for layout in 0..=u8::MAX {
+        let mut body = Bytes::copy_from_slice(&[layout]);
+        assert_eq!(
+            expect_layout(&mut body).is_ok(),
+            LAYOUTS.contains(layout),
+            "layout {layout}"
+        );
+    }
+}
+
+/// A base pull goes as request tag 11 and its answer as tag 9. An answer
+/// naming more entries than a chunk may hold is refused before any is read.
+#[test]
+fn a_base_pull_reads_back_under_its_tags_and_its_cap() {
+    let asked = encode_request(&request(Request::BasePull {
+        from: member("c"),
+        start: 12,
+        max_bytes: 7,
+        max_count: 5,
+    }))
+    .expect("encode");
+    assert_eq!(asked[1], 11);
+    let Request::BasePull {
+        from,
+        start,
+        max_bytes,
+        max_count,
+    } = decode_request(asked).expect("decode").body
+    else {
+        panic!("not a base pull");
+    };
+    assert_eq!((from, start, max_bytes, max_count), (member("c"), 12, 7, 5));
+
+    let answer = encode_reply(&Ok(RaftReply(Reply::Base {
+        floor: 3,
+        entries: Vec::new(),
+    })));
+    assert_eq!(answer[1], 9);
+    let blank = EntryOf::<ShardTypes>::new_blank(log_id(2, 8));
+    let mut body = BytesMut::new();
+    body.put_u8(LAYOUT);
+    body.put_u8(9);
+    body.put_u64(3);
+    let over = crate::raft::base_pull::MAX_BASE_ENTRIES + 1;
+    body.put_u32(over);
+    for _ in 0..over {
+        put_entry(&mut body, &blank).expect("entry");
+    }
+    let err = decode_reply(body.freeze()).err().expect("refused");
+    assert!(err.to_string().contains("base entries"), "{err}");
+}
+
+/// **Appends that carry entries to one member of one group share an order
+/// key, whatever else differs; nothing else has one.**
+#[test]
+fn an_append_with_entries_is_ordered_by_its_group_and_member() {
+    let append = |to: &str, seq: u64, prev: u64| {
+        let mut request = request(Request::Append(AppendEntriesRequest {
+            vote: vote(2, true),
+            prev_log_id: Some(log_id(2, prev)),
+            leader_commit: None,
+            entries: some_entries(),
+        }));
+        request.to = member(to);
+        request.beat.seq = seq;
+        super::order_key(&super::encode_request(&request).expect("encodes"))
+    };
+    let key = append("b", 5, 3).expect("an append with entries has a key");
+    assert_eq!(append("b", 9, 7), Some(key));
+    assert_ne!(append("c", 5, 3), Some(key));
+    let heartbeat = request(Request::Append(AppendEntriesRequest {
+        vote: vote(2, true),
+        prev_log_id: Some(log_id(2, 3)),
+        leader_commit: None,
+        entries: Vec::new(),
+    }));
+    assert_eq!(
+        super::order_key(&super::encode_request(&heartbeat).expect("encodes")),
+        None
+    );
+}
+
+/// Sizing the buffers up front must not move a byte: every request, reply
+/// and heartbeats body hashes to what the encoder wrote before it sized them.
+#[test]
+fn encodings_match_their_golden_digest() {
+    fn fnv(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for written in every_request() {
+        fnv(&mut hash, &encode_request(&written).expect("encode"));
+    }
+    for written in every_reply() {
+        fnv(&mut hash, &encode_reply(&written));
+    }
+    let beats: Vec<RaftRequest> = every_request()
+        .into_iter()
+        .chain(every_request())
+        .filter(|beat| matches!(&beat.body, Request::Append(rpc) if rpc.entries.is_empty()))
+        .collect();
+    fnv(
+        &mut hash,
+        &encode_beats(&beats, Duration::from_micros(250)).expect("encode"),
+    );
+    fnv(&mut hash, &encode_beats_reply(&every_reply()));
+    assert_eq!(hash, 0x74eb_3702_3a4b_8b3b, "digest {hash:#018x}");
 }

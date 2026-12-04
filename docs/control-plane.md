@@ -52,6 +52,25 @@ On update:
 - Brokers reconnect and resume watching from the latest committed version.
 - Metadata snapshots allow new control plane nodes to catch up quickly.
 
+## The 0.8 API baseline
+
+0.8 starts fresh, with no upgrade from 0.7, so the control plane and its
+brokers no longer carry branches for a peer that predates a field or route of
+the 0.8 API. A broker without durable storage no longer checks that the
+control plane will keep durable shards off it (the `storage_placement` field is
+gone), and the migration switches below are retired: set, each is reported at
+start and changes nothing.
+
+| Variable | What always applies now |
+| --- | --- |
+| `FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE` | The API takes only `aud: felix-controlplane` tokens. |
+| `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS` | IdP groups are linked only under their issuer-scoped name. |
+| `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS` | `/token/delegate` refuses a subject token with no `may_act`. |
+
+Metadata levels between control-plane members (`raft/version.rs`) are a
+different mechanism and stay: they gate what one member proposes until every
+member can apply it.
+
 ## API Sketch (Control Plane)
 - `GetSnapshot()` -> full metadata view + version.
 - `WatchUpdates(from_version)` -> stream of incremental updates.
@@ -131,16 +150,8 @@ leads). The broker serves again only on routes built from the feed at or past
 it, so its renewal cannot bring back shards that moved while it was away. A
 Raft leader that predates the field leaves it out.
 
-A broker that cannot reach the leader of a shard it follows also sends
-`"suspects": ["broker-2"]`, the leaders that have not answered its pings for
-`FELIX_LEADER_SUSPECT_AFTER_MS`. The control plane keeps the list as soft
-state for two heartbeat intervals and asks for a placement pass; a broker
-suspecting nobody leaves the field out. Placement promotes on it only for a
-durable `Quorum` stream once `generation_start`, `majority_ack` and
-`lease_free_reads` are all finalized, and only against a leader whose own
-latest report says `by_round` (`docs/replication-design.md`, "Failover on the
-followers' word").
-A record that cannot be stored is logged and does not fail the heartbeat.
+The control plane no longer reads a `"suspects"` list: a Raft group notices a
+dead leader by its own election timeout.
 
 A broker whose per-shard Raft data root is open also sends
 `"root": {"storage_id": "...", "sequence": 42}`, the root's storage id and
@@ -182,13 +193,59 @@ Four rules, each of which exists for a reason:
   would report a dead incarnation as live.
 - **A heartbeat never revives a `down` node.** It proves a process is running,
   not that it still owns the identity. A broker that reads `"lifecycle": "down"`
-  must register again before it is eligible for placement.
+  must register again before it is eligible for placement. One that reads
+  `"register_again": true` registers again too, keeping its lease (see
+  "Registering again after a restore" below).
 - **A heartbeat publishes no change.** Heartbeats arrive per node per interval;
   putting each in the changefeed would evict every real membership change from
   the retention window. Only the lifecycle move that expiry causes is published.
 
 Requires `node.manage` over the node being reported; see
 [Authorizing membership writes](#authorizing-membership-writes).
+
+#### Registering again after a restore
+
+A restore of a backup taken before a broker last registered puts back an
+older node record, at incarnation N, while the broker runs as N' above it.
+Its beats are accepted, since they are not older than the record, but what
+it reports is not from the record's process: its placement
+acknowledgements and Raft copy ids are dropped, and placement's gate stays
+shut for it. So the answer tells it to register again.
+
+A broker offers this by sending `"registered_at_millis"` from its
+registration in every heartbeat. The answer carries `"register_again": true`
+when all of these hold, and leaves the field out otherwise:
+
+- the beat's `incarnation` is above the record's;
+- its `registered_at_millis` is the record's, so a process of a node that
+  was deleted and added again since is never asked to take the new record
+  over;
+- the node is `live`. Registering sets a node live, which would undo a
+  drain.
+
+The answer is computed from the record and the beat, so nothing new is
+stored. A broker that sends no `registered_at_millis` gets the answer it
+always did, byte for byte. It also grants nothing: the beat needs
+`node.manage` over the node, which is what registering needs, so a caller
+able to get the answer could already register. A beat below the record is
+refused with 409 before the answer is built, so a late or replayed beat of
+an earlier process is never asked.
+
+The broker waits one heartbeat interval and registers, as a restart would,
+but stays up. It keeps its lease: the answer that asked was a live one and
+renewed it, and a registration never touches it. The registration is held
+to the same checks as any other and takes the record's next incarnation,
+N + 1, which may be below N'. Only acknowledgements the N + 1 process
+reports count, since the gate counts an acknowledgement only from the
+record's incarnation, so nothing reported under N, or before the restore,
+counts for it. Raft copy ids carry the registration and are sent again by
+the broker until a target names them, so they land after it. The root
+sequence and Raft floors carry no node incarnation and are not affected.
+
+Two cases are not asked: a draining broker above its record, until the drain
+is cancelled, and a broker whose node was deleted and added again since the
+backup. Each stays uncounted until it registers for another reason, such as
+a restart.
 
 ### Fleet features
 
@@ -236,20 +293,8 @@ that alone. `GET /v1/fleet/features` (`node.view` on `cluster:*`) shows both:
 { "supported": ["jump_hash_routing"], "enabled": [], "serving_nodes": 3 }
 ```
 
-The names are opaque to the control plane, so it can gate a feature it has
-never heard of. The exception is the order of the ones brokers use only
-together: `majority_ack` is refused with 409 until `generation_start` is
-enabled, and `lease_free_reads` and `fenced_caches` until both are. Placement
-reads the enabled set, so a fleet with `lease_free_reads` but not
-`generation_start` would fail over on suspicion while its brokers still serve
-on the lease (`follower_features_are_finalized_after_generation_start`).
-Placement also waits for the leader's own report to say `by_round`, since
-brokers learn the enabled set on their next heartbeat. The
-dry run lists what is still needed as `requires`. The check runs when the
-operator asks rather than when a store applies the finalize: the enabled set
-only grows, so a prerequisite once seen enabled stays enabled, and a Raft
-member applying the command never decides differently from one on an older
-release. An older control plane sends no `fleet_features`, which leaves every
+The names are opaque to the control plane, so it can gate a feature it has never heard of. The exception is a feature that declares prerequisites: it is refused with 409 until they are enabled, and the dry run lists what is still needed as `requires`. The check runs when the operator
+asks rather than when a store applies the finalize: the enabled set only grows, so a prerequisite once seen enabled stays enabled, and a Raft member applying the command never decides differently from one on an older release. An older control plane sends no `fleet_features`, which leaves every
 broker with nothing enabled.
 
 `raft_written_commit` lets a Raft shard on a `periodic` or `none` broker
@@ -257,49 +302,16 @@ commit on a written majority (`per-shard-raft.md`, "Proposal: commit on a
 written majority on relaxed brokers"), so its log fsyncs on the broker's
 periodic schedule, or once a second under `none`, rather than on every
 commit. Every build reports it and a new
-cluster finalizes it. Brokers act on it only when they open a member, so a
-member opened before the finalize fsyncs on commit until it opens again.
+cluster finalizes it, at its first registration whether its streams were
+created before the brokers or after. Brokers act on it only when they open a
+member, so a member opened before the finalize, on an upgraded cluster or
+one whose new-cluster finalize was held back, fsyncs on commit until it opens
+again.
 Once it is finalized, no broker may be downgraded to a build without the
 reservation file, since that build would rotate or reclaim a copy without
 carrying it.
 
-`joint_fence` and `replica_election` are declared with their prerequisites too: the first
-after `generation_start`, `stream_incarnations` and `cache_incarnations`, the
-second after those, `majority_ack`, `lease_free_reads` and the first. A
-replaced copy stops being a learner only once it holds its generation's start
-record, which leaders write only under `generation_start`. Under joint fences
-a broker opens a new stream's or cache's shard only once it knows the
-assignment is the shard's first, and it can tell that only from an
-incarnation above 0. Without the incarnations, no stream or quorum cache
-created after the finalize would open
-(`joint_fence_is_refused_until_incarnations_are_finalized`). A broker reports
-both only with `FELIX_INTERNAL_ELECTION=true`, which is off by default, so a
-fleet that has not turned it on everywhere has a finalize of either refused
-(`the_election_features_cannot_be_finalized_yet`), and a new cluster does not
-start with them. A broker that offers the `ELECTION`
-peer capability reports it as `peer_election`, also only with that switch on.
-Every broker from #1737 on also reports `start_holders`: its leaders name, in
-each replica report, the followers holding the generation's start record
-(`holds_start`). Current brokers report `non_voting` too:
-under `joint_fence` it keeps a copy that lost its storage from voting, and its
-leaders leave that copy's answers out of their marks. None of these names is
-a feature an operator finalizes: the finalize endpoint, and its dry run,
-refuse them by name. Finalizing `joint_fence` is refused while a serving
-broker lacks `peer_election`, `start_holders` or `non_voting`, and until
-every Raft member is at metadata level 25 (see "Turning on joint fences"
-below). These are checked only when the operator finalizes; after that a
-broker is admitted on the enabled features alone. That is enough because no
-build reports `joint_fence` without the three markers; the one way around
-it is a debug build told otherwise through `FELIX_TEST_FLEET_FEATURES`;
-`replica_election` is also refused before `joint_fence` and its other
-prerequisites, and until the control plane
-has the metadata level for the pending replica set (see
-[Moving a shard](#moving-a-shard)) and adoption (see [Adopting an elected
-leader](#adopting-an-elected-leader)), 21 under Raft on every member. The
-level is built, but the control plane still refuses the finalize: the election
-driver turns it on once joint fences, two-majority acks and the wiped-voter
-guard are in. Like the prerequisites, these are checked when the operator
-asks.
+`generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`, `joint_fence` and `replica_election` belonged to 0.7's replication protocol. In 0.8 they are always on, there is nothing to finalize, and their names are never reused for another meaning (`crates/server/felix-common/src/fleet.rs`). The same goes for the report markers `peer_election`, `start_holders`, `fences_every_change` and `non_voting`.
 
 **Finalizing is one-way.** From then on a broker that registers without the
 feature is **refused with 409**, naming what it lacks; it logs the reason and
@@ -319,16 +331,21 @@ of no return, and a rollback after it would fail.
 **A new cluster starts with its features finalized.** A cluster that never
 ran an older release has nothing to roll back to, so at its first broker
 registration it finalizes every feature its brokers report except
-`publisher_principal` (`cluster::fleet::NEW_CLUSTER`). That puts a `Quorum`
-write on `majority_ack` from the first stream: without it the leader waits
-for a replica report to reach the control plane before it acknowledges.
+`publisher_principal` (`cluster::fleet::NEW_CLUSTER`). 
 
-The registration handler checks that the cluster is new: no stream or cache
-was ever created (the change feeds and snapshots are empty) and every node
-record is at node incarnation 0, which a broker leaves when it registers
-again, as every broker of an upgraded cluster does. Under Raft it also waits
-for every member to report this build's metadata level, since the upgrade
-runbook finalizes `majority_ack` and the features after it only once every
+The registration handler checks that the cluster is new: no broker has
+served it yet, and every node record is at node incarnation 0, which a
+broker leaves when it registers again, as every broker of an upgraded
+cluster does. No broker has served it when no stream or cache shard was
+ever placed (the assignment feed has never written anything), the store was
+never restored (its placement incarnation is 0), and under Raft its group
+did not adopt brokers' existing data when it formed. Streams and caches
+created before any broker registers, as a seed job does, do not count: no
+broker holds anything of theirs until a shard is placed. The handler reads
+placement before it registers the broker, since the registration wakes a
+placement pass that can put a shard on that broker before the finalize
+runs (`cluster::fleet::never_placed`). Under Raft it also waits
+for every member to report this build's metadata level, since the upgrade runbook finalizes features only once every
 control-plane member is upgraded. It then finalizes each feature in the
 order above, prerequisites first, through the same store call as
 `POST /v1/fleet/features/{feature}/finalize`, so the same checks hold: every
@@ -342,7 +359,7 @@ When the member check or a store error holds the finalize back, the
 instance that took the registration retries it in the background, from one
 second apart up to thirty, until nothing that passes holds it
 (`cluster::fleet::NewClusterFinalize`). The retry does not check again that
-the cluster is new. Brokers re-registering or streams created meanwhile do
+the cluster is new. Brokers re-registering or shards placed meanwhile do
 not make it one that could roll back to an older build, and an operator's
 finalize at that point passes the same checks. Members starting together
 with their brokers, as a Kubernetes rollout does, would otherwise leave
@@ -355,9 +372,7 @@ cluster keeps. The retry lives in that instance's memory and stops with it:
 if it shuts down first, the features are the operator's.
 
 A broker configured out of a feature does not report it, so the feature
-stays off: `FELIX_QUORUM_READS=lease` keeps `lease_free_reads` off, and
-`FELIX_INTERNAL_FENCE=false` keeps `majority_ack`, `lease_free_reads` and
-`fenced_caches` off. The first broker's configuration wins: a later broker
+stays off. The first broker's configuration wins: a later broker
 that lacks a feature it finalized is refused, and the refusal names the
 setting to unset. `docs-site/src/content/docs/deployment/upgrades.md` has
 what the operator sees and how to recover.
@@ -371,11 +386,30 @@ The registration answers with the enabled set after the finalize, so the
 broker uses it from its first stream
 (`a_new_cluster_finalizes_every_feature_at_its_first_registration`,
 `a_new_cluster_finalizes_only_what_its_brokers_report`,
-`a_store_with_streams_is_not_finalized_on_registration`,
+`a_store_seeded_before_its_first_broker_is_finalized_on_registration`,
+`a_store_that_placed_a_shard_is_not_finalized_on_registration`,
 `a_store_whose_brokers_registered_before_is_not_finalized`,
-`a_new_cluster_waits_for_every_member_to_finalize`). A cluster that creates
-streams before any broker registers is not new by then, and is finalized by
-the operator as an upgraded one is.
+`a_new_cluster_waits_for_every_member_to_finalize`). A broker opens its
+storage and Raft members only after that answer, so in a cluster seeded
+before its brokers, as in one seeded after, they open with
+`raft_written_commit` already on
+(`streams_created_before_the_first_broker_are_finalized_before_it_opens_a_member`).
+A cluster that was restored, or that placed a shard on a broker since gone,
+is finalized by the operator as an upgraded one is
+(`a_restored_store_is_not_new`,
+`a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new`). The
+memory store and the Raft store both raise the placement incarnation on an
+operator's import, so a restore is never new
+(`an_operator_import_makes_the_store_not_new`).
+
+The memory store keeps nothing across a restart, so a restarted memory
+control plane is a new cluster to every broker, whether or not a seed job
+runs again. Its first registration finalizes the new-cluster features, and a
+returning broker that held data from before is then refused by its
+data-directory check: its data is stranded, not misread. A broker runs that
+check after it registers, so a refused broker can itself be the
+registration that finalized. That is harmless, since it reports every
+feature this build implements.
 
 **Atomicity.** Registration is the only way a node starts serving, so a
 finalize only has to be serialized with registrations. The memory store holds
@@ -508,19 +542,12 @@ renews nothing and moves no stamp), but the broker may still serve on the lease
 it already holds, and nothing tells the control plane when it stopped. So
 placement treats a `left` node as `draining` until the same window a silent
 node gets has passed since its last heartbeat: the expiry timeout plus the
-regrant margin, on the store's clock. Until then nothing it leads is promoted
-away, abandoned, or re-placed; a move it takes part in can still hand a shard
-over. Placement never names it leader again at a new generation, even
-when a move off it gives up after the fence or it refuses a generation: the
-shard waits for another caught-up copy or for the lease to run out. No new
-move starts off it and no staged move is fenced, because a fence is such a
-generation. While a follower is being seated, only the lease running out
-ends the wait. It is
-never promoted itself, as a draining follower can be. Only an operator's cancel
-hands it back. A node already silent for that long, such as one `down` before
-it was deregistered, is failed over straight away. An operator deregistering a
-live broker should expect its shards to move about 19 s later with the default
-settings. In-memory streams are the exception, as for a drain: they have no log
+regrant margin, on the store's clock. Until then nothing it leads is
+reassigned, abandoned, or re-placed, and none of its seats is replaced. A node
+already silent for that long, such as one `down` before it was deregistered, is
+failed over straight away. An operator deregistering a live broker should
+expect its shards to move about 19 s later with the default settings.
+In-memory streams are the exception, as for a drain: they have no log
 to move and are re-placed at once.
 
 Under Raft the stamp placement waits from is the leader's: a new leader counts
@@ -532,10 +559,14 @@ the log's copy of a heartbeat can trail one the previous leader answered.
 By default a cluster member with durable storage asks the control plane for
 its node's last registration before it opens any data, and waits until it
 answers (see "Storage identity" in `docs/durable-storage.md`). A broker that
-restarts during a control-plane outage therefore takes no part in its shards'
-elections until the control plane is back.
+restarts during a control-plane outage therefore does not even open its
+storage until the control plane is back.
 
-Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it rejoin them instead:
+Set `FELIX_START_WITHOUT_CONTROLPLANE=true` to let it start from what the
+control plane last told it instead. It opens its storage and seeds its routes
+and catalog during the outage, then opens its Raft members, and rejoins its
+shards' groups, as soon as the control plane answers its restore check and
+its routes:
 
 | Env | Default | Meaning |
 | --- | --- | --- |
@@ -553,9 +584,9 @@ hold:
    it back if the deregistration never reached the control plane, including
    a view an earlier start wrote. It also removes it when it stops because
    the control plane refused it or found its directory replaced. A node an operator deregistered, or one expired while it was
-   down, keeps its view: elections stay safe on any past view, because
-   every decision is checked against the ballots and sets a majority holds
-   (`docs/replication-design.md`, "Rejoining without the control plane").
+   down, keeps its view: a past view is safe to start from, because no Raft
+   member opens before the control plane has answered, and from then on each
+   group's own votes and log decide (`docs/per-shard-raft.md`).
 2. The storage id on disk is the one the view was registered under. A new or
    rotated id has never been registered, and must register before it acts.
 3. The view was registered after any `replaced-storage` marker on the
@@ -574,11 +605,10 @@ hold:
    the directory as its last start left it qualifies. Nothing in the
    directory itself can rule out a restore. See `docs/durable-storage.md`,
    "The run witness".
-5. The view's fleet had finalized `replica_election`.
-6. This build reports every feature the view's fleet finalized. That is the
+5. This build reports every feature the view's fleet finalized. That is the
    check the control plane makes when a broker registers: a build rolled back,
-   or started with `FELIX_INTERNAL_ELECTION` off, would be refused.
-7. A start that asked the control plane checked the directory against it:
+   would be refused.
+6. A start that asked the control plane checked the directory against it:
    the directory records the control plane's metadata group
    (`controlplane_group`), or, for a backend with no group such as the
    in-memory one, that it had none (`controlplane_group_none`). A directory
@@ -599,36 +629,37 @@ up, so it never counts as down.
 Peers learn a broker's address only from the control plane, so a broker
 started this way votes only if it comes back at its registered address.
 
+A broker started this way waits for the control plane before it opens its Raft
+members or votes. See
+`docs/per-shard-raft.md`, "Voting before the restore check", for what the
+run witness proves and what it does not.
+
 ```mermaid
 flowchart TD
     A["Startup lookup, at most FELIX_CONTROLPLANE_STARTUP_WAIT_MS"] -- "answered" --> N["Start as usual"]
     A -- "up but refusing or unreadable" --> W["Wait for the control plane"]
-    A -- "down on every attempt" --> Q{"View for this node, registered storage id,<br/>registered since any replacement, run witness,<br/>replica_election, every feature reported, group checked?"}
+    A -- "down on every attempt" --> Q{"View for this node, registered storage id,<br/>registered since any replacement, run witness,<br/>every feature reported, group checked?"}
     Q -- "no" --> W
     Q -- "yes" --> O["Open storage"]
     O -- "the run rotated the storage id" --> W
-    O --> V["Seed gate, routes, node addresses, catalog from the view;<br/>vote and follow; no standing, no clients"]
+    O --> V["Seed gate, routes, node addresses, catalog from the view;<br/>no Raft member, no clients"]
     V --> C["Control plane answers: restore check"]
     C -- "directory behind the last registration" --> X["New storage id, forget the view, stop"]
     C -- "node registered under another storage id" --> Y["Mark replaced, forget the view, stop"]
     C -- "lookup refused (4xx)" --> Z["Forget the view, stop"]
-    C -- "current" --> R["Catalog sync, then register; stand for election, serve clients"]
+    C -- "current" --> R["Raft members open and rejoin their groups;<br/>catalog sync, then register and serve clients"]
 ```
 
 **What it does before it registers.** It opens its storage, takes the view's
 fleet features as enabled but not yet answered by a registration, and seeds
 its routes, the node addresses those routes name and the streams and caches
-its shards open at. It then votes in its shards' elections and takes records
-from their leaders as a follower. It does not stand for election or restore a
-standing from before the restart until it has registered: until then it does
-not answer pings, so its peers would suspect it and take a shard it won
-straight back, burning a generation. A shard the view names it leader of is
-the exception: it may reopen that shard at the view's generation, as a broker
-that stayed up would, and its followers refuse it if they have since elected
-another leader. It serves no client: the QUIC, Kafka and MQTT listeners accept
-nothing, `/ready` reports not ready, and a client request another broker
-forwards to it is refused as `Unavailable`, which the forwarder retries. It
-holds no lease, so nothing that rests on one runs.
+its shards open at. It opens no Raft member, so it neither votes nor stands
+nor takes records, until the control plane has answered the restore check
+below. Each Raft group decides its own leader, so nothing else about the
+fleet is asked of the view. It serves no client: the QUIC, Kafka and MQTT
+listeners accept nothing, `/ready` reports not ready, and a client request
+another broker forwards to it is refused as `Unavailable`, which the
+forwarder retries. It holds no lease, so nothing that rests on one runs.
 
 **When the control plane answers.** The check a start without the switch makes
 before it opens anything runs first: if the control plane registered the node
@@ -643,11 +674,14 @@ next start registers as a replaced directory. If the control plane refuses
 the lookup with a 4xx, the broker exits non-zero, as a start without the
 switch fails on a refusal. On each of these exits it first removes its view
 durably, so a restart during a later outage waits for the control plane
-rather than voting from it. Until the check passes the broker also sends no
-replica report, since a report announces this directory's storage id and
-offsets as current. Only after the check passes does the catalog sync start and
-the broker register. The routes and catalog snapshots then replace what the
-view seeded. A stream or cache from the view that the catalog snapshot does
+rather than voting from it. Only after the check passes does the catalog sync start and
+the broker register. Its Raft members open once the check has passed and the
+broker has applied its first routes answer from the control plane, never on
+the routes the view seeded: those may still name a stream deleted while the
+broker was down, and a member opened on them would rejoin a group whose
+delete the control plane already counted as done. The routes and catalog
+snapshots replace what the view seeded. Registration waits for the catalog
+sync, and clients wait for registration. A stream or cache from the view that the catalog snapshot does
 not list is unregistered and its logs closed, but its data is kept: a control
 plane restored from an older backup lacks streams created after the backup,
 and brokers that stayed up still hold them. Data is deleted only by a delete
@@ -770,7 +804,7 @@ and a request against it answers `401` whatever the token says.
 | --- | --- | --- |
 | `GET/POST /v1/tenants`, `DELETE /v1/tenants/{id}` | `tenant.manage:cluster:*` | any tenant; the `tid` only picks the keys |
 | `/v1/tenants/{t}/namespaces[/{ns}]` | `ns.manage` over `namespace:{t}/{ns}` | tenant `t` |
-| `/v1/tenants/{t}/namespaces/{ns}/streams[/{s}]` | `stream.manage` over `stream:{t}/{ns}/{s}` | tenant `t` |
+| `/v1/tenants/{t}/namespaces/{ns}/streams[/{s}]` | `stream.manage` over `stream:{t}/{ns}/{s}`; a create also takes `stream.create` when it sets no `mount` | tenant `t` |
 | `/v1/tenants/{t}/namespaces/{ns}/caches[/{c}]` | `cache.manage` over `cache:{t}/{ns}/{c}` | tenant `t` |
 | `POST /v1/tenants/{t}/namespaces/{ns}/resources` | both of the above, over every item in the batch | tenant `t` |
 | `/v1/{tenants,namespaces,streams,caches}/{snapshot,changes}`, `GET /v1/principal-revocations/changes` | `node.view:cluster:*` | any tenant |
@@ -822,8 +856,9 @@ Each item has the body its single create endpoint takes. The checks run in
 this order, and any failure creates nothing:
 
 1. The batch holds 1 to 256 items, or `400`.
-2. The token carries `stream.manage` or `cache.manage` over every item, or
-   `403`. This runs before anything is read, so a refusal says nothing about
+2. The token carries `stream.manage` or `stream.create` over every stream
+   (`stream.manage` for one with a `mount`) and `cache.manage` over every
+   cache, or `403`. This runs before anything is read, so a refusal says nothing about
    what exists.
 3. Every item is valid and no name appears twice, or `400`.
 4. The namespace exists, or `404`.
@@ -1036,7 +1071,7 @@ falls further behind than that has to take a new snapshot.
 ### Cluster identity
 
 A Raft group records its identity once, when it forms: a random `group_id`
-and the `shard_engine` (`hybrid` or `raft`) from `FELIX_SHARD_ENGINE` on the
+and the `shard_engine` (always `raft`; `FELIX_SHARD_ENGINE` is retired) of the
 instance that proposes it. The first record applied wins, and nothing changes
 it afterwards, so racing proposers on a new group are settled by log order. A
 background task on each instance proposes it while the group has none, and
@@ -1056,7 +1091,7 @@ answered counts as unknown, not as older, so nothing created while a new
 group forms can set `adopts_existing` on it.
 
 `GET /v1/cluster/identity` returns `{"group_id": "...", "shard_engine":
-"hybrid"}`, plus `"adopts_existing": true` when set. Every snapshot and every
+"raft"}`, plus `"adopts_existing": true` when set. Every snapshot and every
 change-feed page (tenants, namespaces, streams, caches) carries `group_id`, so
 a broker checks each answer before applying it. Under Raft the route answers
 503 `identity_pending` until the record exists. The in-memory backend has no
@@ -1064,8 +1099,8 @@ group, so it reports the configured engine and leaves `group_id` out, as do
 its snapshots and pages, which keeps their bytes what an older broker
 expects.
 
-If an instance's `FELIX_SHARD_ENGINE` differs from the record, it logs a
-warning and keeps running. The record wins.
+A record that names `hybrid`, from an older control plane, is not served: the
+hybrid is retired and there is no migration.
 
 The identity is part of the Raft snapshot. An `ImportState` (a restore from
 an export) adopts the export's identity, `adopts_existing` included, since it
@@ -1090,23 +1125,17 @@ There is **at most one assignment per (stream, shard)**. That is the primary
 key, and it is the invariant placement depends on.
 
 `generation` increments on every write and is owned by the store, never the
-caller. A broker reports status against the generation it read, so a broker that
-was slow, partitioned, or restarted cannot resurrect an ownership decision that
-placement has already replaced.
+caller. For an in-memory shard it is the owner's fence: an owner serves only the
+generation it read, so one that was slow, partitioned, or restarted cannot
+resurrect an ownership decision placement has already replaced. A durable
+shard's term is its Raft group's, and its `leader` is a routing hint.
 
-An assignment that promotes a follower on failover also carries
-`fence_storage_ids`: the storage id the replica report it was decided on named
-for each replica, by node id. The promoted leader's fence counts a replica only
-from that copy (`docs/replication-design.md`, "Fencing a promotion"). Every
-other write leaves it out. The Raft store writes it only at metadata level 16.
+Every placement write, including creation, moves and operator steps, carries
+`member_storage_ids`: the storage id each member of the set has registered, by
+node id. A member that registered none is left out. Brokers carry it in their
+routes; no Raft path reads it. The Raft store writes it only at metadata level
+22.
 
-Every placement write, including creation, moves and operator steps, also
-carries `member_storage_ids`: the storage id each member of the set has
-registered, by node id. A member that registered none is left out. A broker
-uses it to tell that it lost its storage: if the set names a different id
-for it, it stops voting until it has caught up (`docs/replication-design.md`,
-"A copy that lost its storage does not vote"). The promotion fence never
-reads it, because a registered id is not the id a report vouched for.
 The Raft store writes it only at metadata level 22.
 
 A shard on Raft also carries `raft_copy_ids`, the copy id each
@@ -1116,9 +1145,7 @@ writes the target once every broker in the set has an id, and again with the
 next counter whenever an id changes. A report names the reporting process's
 registration incarnation and is refused from any other process, so a late
 retry of a wiped copy's old id cannot replace its successor's. From metadata
-level 41 it also names the stream incarnation of the copy's group, and a shard
-that started on Raft (a durable stream's shard on a cluster whose engine is
-Raft, with no switch record) takes only such a report. A restore can
+level 41 it also names the stream incarnation of the copy's group, and a durable stream's or a cache's shard takes only such a report. A restore can
 bring back ids a broker has since replaced, so a broker reports its id again
 every 30 seconds until the feed's target names its copy. Today only a copy-id report moves
 the counter; a set change will too once Raft shards are placed. Both are written
@@ -1129,8 +1156,7 @@ drops both, since the target named the old members. A target change is refused w
 registered broker, serving or not, has not acknowledged the placement
 incarnation. The assignment feeds leave the record's `raft_target` out and
 send `target` instead, with `version: {incarnation, counter}`, only while
-every registered broker has acknowledged it; the confirmed reads never send
-one. `raft_copy_ids` is never sent to brokers. A version counts within one
+every registered broker has acknowledged it; `raft_copy_ids` is never sent to brokers. A version counts within one
 shard record at its stream incarnation, the `incarnation` sent beside it: a
 stream deleted and created again starts its counter at 1 under the same key,
 so a broker keys a target by shard key and stream incarnation, and a
@@ -1152,26 +1178,12 @@ feeds do not send it. The Raft store needs every member known at metadata
 level 38 (`docs/per-shard-raft.md`, "Offset floor").
 
 A Raft shard also carries `raft_ordered`: every distinct target ordered in
-its current group epoch, at most 64, started empty when the switch to Raft is
-recorded and added to in the same write that stores each new target. A set
+its current group epoch, at most 64, started empty with the shard's first target and added to in the same write that stores each new target. A set
 change and a counter bump keep it; a new epoch or stream incarnation replaces
 it. A re-form reads it as the targets it must count, and treats a list from
 another epoch, a `lost` one, or none as unknown. The feeds do not send it. The
 Raft store keeps it from metadata level 39 (`docs/per-shard-raft.md`,
 "Targets ordered in an epoch").
-
-Under `joint_fence` an assignment also carries `learners`: the members the
-control plane holds as learners because their storage was replaced. Empty
-otherwise, so a write is what it was before. The Raft store writes it only
-at metadata level 23, which also carries a report's `holds_start`.
-
-A placement write that lands more than one generation up, which only a rename
-past a refusal's ballot does, also carries `previous_generation`: the
-generation of the assignment it replaced. Nothing was recorded in between, so a
-broker that watched that assignment takes its set as the one the new
-generation leaves (`docs/replication-design.md`, "Planned handoff"). The store
-sets it; a caller's value is ignored. The Raft store writes it
-only at metadata level 29.
 
 An assignment also carries `placed`: every broker the control plane has
 placed for the shard's group in its group epoch, as
@@ -1181,8 +1193,7 @@ caller's value is ignored.
 
 - The shard's first assignment starts it with the brokers that write names.
 - Every later write adds the brokers it names in any role: leader,
-  replicas, a move's successor or joining copy, a pending set's members,
-  learners. The broker is on the record in the same write that first names
+  replicas, and a member a set change adds. The broker is on the record in the same write that first names
   it, so before any leader acts on the set.
 - Nothing takes a broker off. A broker moved away stays, because its disk
   can hold acknowledged records the brokers placed now lack.
@@ -1212,254 +1223,17 @@ has no record and never gets one in its current epoch: the brokers it placed
 and removed before are unknown, and a record without them would let a
 re-form skip their disks.
 
-A snapshot item also carries `previous`, the set of the assignment the change
-log holds right before it (the generation below, or the one
-`previous_generation` names). A broker that reseeds from the snapshot takes it
-as the set its fence leaves. It is read from the retained change log, so an
-item whose earlier change has been evicted carries none.
-
-##### Re-admitting a replaced copy
-
-A broker whose disk was wiped registers again under a new storage id. The
-assignment still names the old one, so the copy is a *learner* (see
-`docs/replication-design.md`, "A copy that lost its storage does not vote"),
-and placement treats it as one. With `joint_fence` finalized:
-
-1. **Placement keeps it out.** A member is a learner of a shard when the
-   assignment names it under one storage id and it is registered under
-   another, or when it is in the assignment's `learners` and the leader's
-   report at the assignment's generation does not list it in `holds_start`
-   under the id it is registered with. A learner is never chosen as a
-   failover leader and never counts in a majority, such as the rest of a
-   set that a trim or a seat judges level with the leader. A move's staged
-   destination is not a learner unless one of those holds.
-2. **The write names the new id.** When the shard has a live leader, a live
-   majority of its set without the replaced member, no move, drain or
-   pending set in progress, and the leader's report at the
-   assignment's generation shows the replaced member caught up under its
-   new id, placement writes the same leader and replicas at the next
-   generation (the `readmit` step, at most one member per shard per pass).
-   Each is a new fenced term on the leader, so a pass re-admits into at most
-   16 shards, and none while placement is paused. The write names the new id and puts the member in `learners`.
-3. **The report lets it count.** The leader's report at that generation
-   lists the member in `holds_start` once the member holds the generation's
-   start record. For a cache shard its counter log must hold the counter
-   log's start record too. A leader that crashed and gave its copy up lists
-   it from its probe, so the member is admitted even when the crash came
-   before a pass reported it. From then on placement counts the member again.
-   The next placement write drops it from `learners`.
-4. **The report is recorded as evidence.** When the leader's report at that
-   generation shows the learner caught up under the id the assignment names
-   it by, at the incarnation it is registered at, the control plane adds a
-   `readmitted` entry to the assignment: `{node, storage_id, generation,
-   offset}`, where `offset` is where the report put the copy. The set naming
-   the new id was written after the id registered, so it was introduced after
-   the copy was lost, and its leader holds every record the old copy helped
-   acknowledge. A fence can later trust an answer from that same copy that
-   shows a last generation of at least `generation` and a log end of at least
-   `offset`, even after a restart that lost the broker's own record of it.
-   A report from the earlier generation, whose set still named the lost copy,
-   records nothing.
-
-The store owns `readmitted`. It keeps the first entry per member (a later
-report claims no less), carries entries to every later write while the
-member stays in the set under that id, and drops one once the set names the
-member by another id or leaves it out. Recording an entry does not change
-the generation and writes no change: brokers see it in the next assignment
-write or a snapshot. Under Raft it
-is recorded only once every member is at metadata level 30, and below that
-nothing is written. A report from a leader that elected itself records
-nothing: it may have opened before the copy was replaced, at a generation
-adopted later for a set naming the new id. The copy itself reads the
-entries when it answers a fence, and only while the fleet has not
-finalized `replica_election`: see `docs/replication-design.md`, "One fence rule for
-every change of leader" and "Readmission and elections".
-
-Every placement write works out `learners` from the assignment it replaces:
-a member that assignment named under another id than the one registered now,
-and a member it held that no report has admitted. The leader is never a
-learner here; a leader that came back on a replaced disk is failed over
-(`leader_replaced`). An operator's write has no report to read, so it keeps
-the learners it finds; if it cannot read the assignment it replaces, it fails
-rather than write none. Without `joint_fence` the field is always empty and
-nothing in this section happens.
-
-##### Turning on joint fences
-
-The control plane finalizes `joint_fence` only when all of these hold. It
-checks the first four itself.
-
-1. Every serving broker reports `start_holders` and `non_voting`. A broker
-   without `non_voting` would let a wiped copy vote and count its answers,
-   so the check, not the order brokers and control planes are upgraded in,
-   keeps a mixed fleet safe.
-2. Every serving broker reports `joint_fence` and `peer_election`. A broker
-   reports them only with `FELIX_INTERNAL_ELECTION=true`, off by default.
-3. `generation_start`, `stream_incarnations` and `cache_incarnations` are
-   finalized. A cluster created on 0.7 has all three; an upgraded one
-   finalizes the incarnations first, or no stream or quorum cache created
-   after the finalize could open its first shard. A stream or cache created
-   before the incarnations were finalized carries incarnation 0, so place
-   all of its shards before finalizing `joint_fence`.
-4. Under Raft, every member is at metadata level 25: 23 for learners and
-   start holders, 25 for the refusal report that renames a shard whose fence
-   cannot learn the set it leaves.
-5. The model's re-admission configurations pass with `PlacementKnowsLearners`
-   (`docs/formal/README.md`).
-
-The cluster test `failures/learners.rs` runs the whole sequence with joint
-fences on (`ClusterConfig::joint_fence`): a follower is wiped, the leader
-fails over to the follower that kept its data, and with the old leader down
-the new one cannot serve, since the learner does not vote. Once the old
-leader is back the wiped copy catches up, the leader's report shows it
-holding the start, and from then on it counts: with the old leader down
-again, the leader and the re-admitted copy acknowledge writes. The failover
-already names the copy under its new storage id, so this test does not take
-the path that writes the same set again at the next generation; unit tests
-cover that one.
-
-States are `assigning` (placement decided, the leader has not confirmed),
-`active` (the leader is serving), and `draining` (the leader has been told to
-stop serving at this generation so the shard can move). A drained shard leaves
-only through a fresh `assigning` at a new generation, never back to `active`
-where it stands. `successor` names the node a shard is moving to while a move
-is in progress; it is always one of `replicas`, and absent otherwise. See
+States are `assigning` (placement decided, the owner has not confirmed),
+`active` (the owner is serving), and `draining` (an in-memory shard's owner has
+been told to stop serving so the shard can move to its `successor`). See
 [Moving a shard](#moving-a-shard).
 
 #### Replica reports
 
-`POST /v1/nodes/{node_id}/replica-status` is how a shard's leader tells the
-control plane which replicas hold its log and how far each has got. Promotion
-is gated on it: a lost leader is replaced only by a replica reported caught up,
-and among those by the one reported furthest ahead. A replica on a draining
-broker is picked only when no live one is caught up; the drain then moves the
-shard off it as usual. A broker that has deregistered is never picked, even
-while placement still counts it as draining: it has stopped. A report may also
-carry `drained: true`, the leader's word that it has stopped serving the shard at
-that generation and its log will not grow: the fence of a planned move. For a
-cache, `replica_counter_offsets` says how far each replica has got with the
-counter log, which placement counts as a restore's progress; brokers that
-predate it leave it out. Requires `node.manage` over
-the reporting node, and the node must lead the shard it reports on; a report
-naming a generation ahead of the assignment is refused, since one claiming
-`u64::MAX` would otherwise block every real report after it.
-`stream_incarnation` names the stream incarnation whose log the report
-measured, and is left out at 0 (a cache, a stream from before incarnations,
-and brokers that predate it). A report naming another incarnation than the
-assignment's is refused as `stale`: after a control-plane restore a recreated
-stream can be at the deleted one's generation, and a broker that has not yet
-seen the recreate would otherwise report the old log, whose longer tail
-would then refuse every real report.
-`by_round: true` says the leader acknowledges the shard by its followers and
-confirms its reads by a round, so nothing it serves rests on its lease. It is
-kept only when the request's `incarnation` is the node's current one, and is
-recorded with it as `leader_incarnation`; placement ignores it once the node
-has registered again, since a restarted leader serves on its lease until its
-first pass.
-Placement replaces a leader on its followers' word only when its report at the
-current generation says so ([Failover on the followers'
-word](replication-design.md#failover-on-the-followers-word)). It is left out
-when false and by brokers that predate it, which placement reads as a leader on
-its lease. Under Raft it is recorded only once every member is at metadata
-level 11.
-`holds_start` lists the followers the leader saw holding the start record of
-its own generation (for a cache, its counter log's too), by node id, and only
-those that gave a storage id. A given-up leader's probe report lists the
-followers whose fence answer ends at that generation on every log.
-Placement re-admits a replaced copy on it
-([Re-admitting a replaced copy](#re-admitting-a-replaced-copy)). It is left
-out when empty and by brokers that predate it. Under Raft it is recorded only
-once every member is at metadata level 23.
-
-The answer is per shard, in request order: each entry names the shard and
-generation and says `accepted`, `stale`, `not_leader`, `unassigned` or
-`future_generation`. The status is 200 when every shard was accepted and 409
-when any was not. The leader moves a shard's quorum mark only on `accepted`,
-because a `Quorum` acknowledgement must rest on a report failover will read.
-Control planes before this answered 204 whatever they did with each shard.
-
-**Reports live in the store**, keyed like the assignment they describe and
-cascading from it, not in the memory of the instance that received them. The
-instance a report reaches and the instance that runs placement need not be the
-same process, and a report only one of them had seen was a position no
-promoter could use: a `Quorum` acknowledgement released on it could not be
-made good at failover. Under Raft the report is a log command, restamped with the leader's clock as a heartbeat
-is. Reports only move forward: one replaces the held report at a later
-generation, or at the same generation with a leader tail at least as far
-along, so a slow request cannot put back an older view of who is caught up.
-One from an older generation than the assignment's is refused as stale,
-because leadership moved on and it describes a replica set that may no longer
-exist.
-
-**The leadership check is repeated at the write.** The handler judges a report
-against the assignment it read, and a promotion can land between that read and
-the write. So every backend stores a report only if the reporting node still
-leads the shard at the report's generation, checked in the same step as the
-write: under the store lock in memory, and in the Raft state machine as
-the command applies, against the replicated assignment rather than the
-proposing instance's copy. A report refused there answers `not_leader` (another
-node leads) or `stale` (another generation), so a deposed leader never sees
-`accepted` and does not move its quorum mark. Report commands from members
-that predate the check carry no reporting node and apply unchecked, as they
-did; a member still on that build ignores the node and applies every report,
-so finish the roll before relying on the check.
-
-**One clock on both sides.** A report is stamped with the store's clock and its
-freshness is judged, by whichever instance plans, against the store's clock
-(the leader's process clock under Raft). A
-report is believed for twice the expiry timeout plus one heartbeat interval:
-long enough to outlive the detection of the leader that made it, since a
-report that expired sooner would leave a shard unpromotable forever, and no
-longer, since a stale one is how a failover loses the records written after
-it. Nothing about a report survives the assignment it describes: deleting the
-assignment deletes the report, so a shard removed and recreated does not
-inherit the old one's promotability.
-
-**A follower counts only under its own storage identity.** A broker registers
-with the identity of its data directory (`storage_id`, 32 lowercase hex
-digits; any other spelling is refused with 400), and a registration without
-one clears the stored one. The leader's report names the identity it saw for
-each follower (`follower_storage`). Placement counts a follower from a report
-only while the two match, never once they differ, and by the report's age
-alone when either is missing. The API also stamps each report with the node
-that made it (`leader`) and the incarnation every node it names is registered
-at (`node_incarnations`), read before the write. A `Leader` shard is promoted
-only on its current leader's report, and a follower without an identity counts
-only from a report taken at its current incarnation. While the report's leader, at the
-same incarnation, is still the assignment's leader and is `down` or `left`, a
-matching follower's report is aged to the leader's last heartbeat instead of
-now, through any move steps since, so a dead leader's last report does not
-expire while placement is slow (#1250). All of these are plain data written as
-received. Under Raft they need metadata levels 12 and 13 and are
-dropped by the proposer below them. See
-[replication-design.md](replication-design.md#who-may-be-promoted).
-
-**A deleted node leaves no stamp behind.** A node deleted and registered
-again starts at incarnation 0, the same number its old process may have been
-stamped at. So deleting a node also removes it from `node_incarnations` in
-every held report, and the API stamps only the nodes the shard's assignment
-names, none of which can be deleted while that assignment stands. A report
-taken before the delete then never counts the new registration through the
-incarnation check. The rest of the report stays, because it still speaks for
-the shard's other members. Under Raft the delete clears stamps only once every
-member is at metadata level 37; below it a report from before a delete can
-still count a re-registered node that has no storage identity (#2619). Reaching
-level 37 does not clear a stamp a delete left at 36: it goes when the node is
-deleted again or the shard's leader sends a new report.
-
-A leader also reports, for each follower it has not reached yet at its
-generation, the identity it inherited for it: the one the failover that
-promoted it named, or after a set change that kept it as leader, the one it
-named the follower by at its previous generation
-(`inherited_storage_ids`, stored as `inherited_storage`; a malformed one is
-dropped). A leader that stood for election inherits none, so for a member
-the report names no identity for and inherits none for, the control plane
-stores the one the shard's previous report named it by. The next failover names such a follower by it in the assignment's
-`fence_storage_ids` instead of by an empty identity, so its fence answer can
-count (#1574, #1922). It never makes a follower caught up. Under Raft it needs metadata
-level 20 and is dropped below it, which names the follower by none, as
-before. See
-[replication-design.md](replication-design.md#fencing-a-promotion).
+Brokers no longer send replica reports: `POST /v1/nodes/{node_id}/replica-status`
+is gone. A Raft group's leader reports its committed log id
+(`POST /v1/nodes/{node_id}/raft-floors`, with the voters it holds) and each
+member its copy id (`raft-copy-id`); see [Raft shards](#raft-shards).
 
 #### How shards get placed
 
@@ -1493,8 +1267,16 @@ constraint, ahead of every preference:
   fail. A cluster whose only live brokers are internal places nothing.
 - An operator move onto it is refused with `internal_node` (409).
 - A shard it already holds, from before the role was set, is moved off the
-  way a drain moves it. A Raft shard keeps its member set; only its leader
-  moves off.
+  way a drain moves it. A Raft shard's leader moves to a member that is not
+  internal, and each of its followers on an internal node is replaced through
+  the group's membership change (see [Raft shards](#raft-shards)), once the
+  group has formed: until a leader of the group has sent a floor report, the
+  set is held and the shard shows as waiting for its group to form (#2794).
+  With no
+  live node outside the set to take a copy, the set is left as it is, the
+  shard shows as waiting (as it does while another member is down), the warning "a shard's copy is on an internal node
+  and no live node can take its place" is logged each pass, and the gauge
+  `felix_shards_on_internal_nodes` counts it.
 - It does not count toward the shares above or the "live brokers" warning on
   stream creation.
 
@@ -1516,13 +1298,50 @@ A broker registers as internal only once every control-plane member supports
 the role (metadata level 44); until then the registration is refused with 409,
 so a leader that would ignore the label never sees an internal node. A restore (`import_state`) carrying an internal node is held to the same level and is refused with 409 below it. The restore keeps no rule against dropping the role: it replaces the records on purpose.
 
+##### Nodes without durable storage
+
+A broker with a node id and no `FELIX_DURABLE_STORAGE_DIR` registers the label
+`felix.dev/node-storage=none` in the request that creates its incarnation. It
+runs on the Raft engine but holds no Raft group. Placement treats the label
+as a hard constraint for every durable stream shard and every cache shard,
+the way it treats a region the shard may not use:
+
+- None is placed on it, at creation, by balancing, on failover or when a lost
+  copy is restored. A cluster whose only live brokers have no storage places
+  no durable or cache shard.
+- An operator move of one onto it is refused with `no_durable_storage` (409).
+- One it already holds is moved off as a drain moves it; a Raft member there
+  is replaced through the group's membership change.
+- An in-memory stream's shard may be placed on it as on any other broker, and
+  is served there (`docs/hybrid-retirement.md`, "In-memory shards").
+- A shard with nowhere else to go reports "every live node this shard may use
+  has no durable storage" instead of being placed.
+- A stream create counts only brokers with storage when it warns that the
+  replication factor is more than the live brokers.
+
+A cluster whose only live brokers have no storage places no cache.
+
+Every cache is a Raft group on brokers with storage, so a broker without
+storage only routes a cache request to the group's leader. A durable stream
+is not registered on it at all: the catalog sync skips it, so a client reaches
+that stream through a broker with storage.
+
+The label follows each registration: a broker restarted with storage
+registers without it, and one restarted without storage registers with it.
+`PATCH /v1/nodes/{id}` keeps it whatever `labels` says, and rejects a `labels`
+map that tries to set or change it.
+
+A broker without storage registers only once every control-plane member can
+apply the label (metadata level 54); until then the registration is refused
+with 409, and so is a restore carrying such a node.
+
 The cluster-wide floor matters when many shards arrive at once, for example
 from an application that creates a stream per job. With only the ceiling as
 the bound, the best-scoring brokers could fill to it before the last one
 reached the floor, which left the totals two apart. The balancer then moved an
 existing leader to even them out. It takes the first shard in key order, so it
 moved the same few shards over and over, often an application's own caches,
-and each move holds that shard's writes while it is fenced. Filling every
+and each leader move closes that shard for an election. Filling every
 broker to the floor first keeps a batch of single-shard streams within one of
 even, so creating them moves nothing that already exists. A stream's own
 spread still comes first, so a multi-shard stream can still leave the totals
@@ -1531,7 +1350,7 @@ for the balancer to even out.
 The placement *plan* is deterministic: the same rows give the same decision,
 whatever order streams, nodes, or existing assignments arrive in. Its input is
 not one consistent snapshot, though. A pass reads the catalog, nodes,
-assignments, replica reports and pause switch separately
+assignments, the leaders' floor reports and pause switch separately
 (`PlacementRead::load`), and two instances may read different states. What keeps
 that safe is **conditional writes**: every assignment write names the generation
 it was planned from and the placement token read at the start of the pass, and
@@ -1569,9 +1388,7 @@ The region is fixed when the stream is created. A stream without one is placed
 anywhere, exactly as before regions existed.
 
 The constraint applies to every copy and every way a copy is chosen: the first
-placement, rebalancing and drain moves, follower replacement, and failover,
-which promotes only a caught-up replica in an allowed region and otherwise
-leaves the shard unavailable rather than serving it elsewhere. A broker outside
+placement, rebalancing and drain moves, and follower replacement. A broker outside
 the allowed regions is, for that stream's shards, a draining broker: it is given
 none of them, and whatever it already holds (because its region changed or a
 bridge was removed) is moved into the allowed regions by the ordinary move
@@ -1606,9 +1423,7 @@ shard at most the copies that zone held.
   short.
 - **Moves.** A drain goes to the destination that leaves the shard spanning the
   most zones, and only then prefers balance and score. A rebalance, which is
-  optional, goes only where the shard loses no zone. At the cut-over the copies
-  kept are the ones in zones the shard would otherwise lose, so dropping the
-  surplus copy never narrows the spread.
+  optional, goes only where the shard loses no zone.
 - **Followers.** A follower on a draining broker is replaced in a zone the
   shard would otherwise lose. With nothing draining, a follower sharing a zone
   with another copy is replaced, the same way, by one in a zone the shard
@@ -1636,13 +1451,11 @@ An operator's move (`POST /v1/shard-moves`) is never refused on zone grounds:
 an operator may have a reason to put a shard somewhere placement would not,
 and refusing would leave no way to do it. When any broker the shard may use
 reports a zone, the response carries `zones_before` (the zones its live copies
-span now) and `zones_after` (the zones placement expects once the move cuts
-over), and `"dry_run": true` in the request answers the same without starting
+span now) and `zones_after` (the zones placement expects once the move lands), and `"dry_run": true` in the request answers the same without starting
 the move. A move with `zones_after` below `zones_before` is logged as a
-warning, and once cut over the shard counts in `felix_shards_zone_unspread`
+warning, and once it lands the shard counts in `felix_shards_zone_unspread`
 until placement replaces a follower to spread it again. In practice a move
-rarely narrows anything, because the cut-over keeps the copies in zones the
-shard would otherwise lose; it can when the shard holds more copies than its
+rarely narrows anything; it can when the shard holds more copies than its
 replication factor, which is the case after the factor is lowered.
 
 A broker's zone is read once, when it registers, like its region and
@@ -1664,24 +1477,24 @@ An instance that stops gives it up on the way out and another takes it on its
 next tick. One that dies holds it until it expires, and meanwhile no timed
 pass runs: moves already started carry on, since brokers act on assignments,
 but nothing new is started, stepped on the timer or failed over until the
-lease moves. Under Raft the lease is leadership: only the confirmed leader
-places, and it takes the lease the moment it is confirmed rather than
-waiting for the old leader's to expire. The in-memory store is one instance
-and trivially holds it.
+lease moves. Under Raft only the confirmed leader places, and the metadata
+leader judges the lease by its own clock: renewals stay in its memory, and
+only a change of holder is written. A new leader counts the recorded holder
+as renewed when it took over, so it waits out a full lease before another
+instance takes it. The in-memory store is one instance and trivially holds it.
 
-A pass also runs wherever it is woken: a replica report a move waits on, or
+A pass also runs wherever it is woken: a leader's report a set change waits on, or
 an operator's request, runs one on the instance that received it, so a
-switch-over does not wait for the holder's tick. And a deposed Raft leader,
+handover does not wait for the holder's tick. And a deposed Raft leader,
 or an instance that paused past its lease, can still be mid-pass. So the
 lease decides who plans on the timer; it is not what keeps writes safe. Two
 checks do that, both compared under the same lock or log entry as the write:
 
 - **Every placement write is conditional on the generation it planned
   from** (`put_shard_assignment_if`; no assignment at all for a shard being
-  placed for the first time). Without it, a fence planned before another
-  instance's cut-over could land after it and hand the shard back to the old
-  leader, whose log is missing whatever the new one acknowledged, and two
-  instances could promote different followers after one failure. A write
+  placed for the first time). Without it, a plan made before another
+  instance's write could land after it and undo it, such as handing an
+  in-memory shard back to an owner already replaced. A write
   that finds a newer generation writes nothing, is counted in
   `felix_shard_assignment_write_conflicts_total`, and the next pass re-plans
   from a fresh read.
@@ -1690,16 +1503,13 @@ checks do that, both compared under the same lock or log entry as the write:
   its writes lands only if the token is still where the pass left it; landing
   advances it by one, and so does a change of lease holder or of a stream's
   consistency or durability. The generation
-  guards one shard, but the move limits are about all of them: two passes,
-  or a pass and an operator's request, that each read one free slot would
-  otherwise start moves on two different shards. A fenced write writes
+  guards one shard, but the per-pass budgets span all of them: two passes,
+  or a pass and an operator's request, that each read the same state would
+  otherwise each spend the budget. A fenced write writes
   nothing and ends its pass, which is counted in
   `felix_placement_writes_fenced_total`; the next pass re-plans. An
   instance that paused past its lease finds its next write fenced by the
-  takeover, before it has written anything. A pass that read a stream as
-  `Quorum` and finds it changed to `Leader` is fenced the same way, so it
-  cannot replace a leader on its followers' word once that leader may be
-  serving on its lease (#1253). Under Raft the patch entry advances it,
+  takeover, before it has written anything.  Under Raft the patch entry advances it,
   once every member is at metadata level 19.
 
 An occasional conflict or fenced pass is expected with several instances; a
@@ -1708,11 +1518,10 @@ no eligible leader is left unplaced and logged with the reason. An empty
 cluster and a full one are reported differently, because they need different
 fixes.
 
-**A pass also runs as soon as a move can advance**, not only on the timer. When
-an instance records a replica report that is exactly what a move is waiting
-for (a leader reporting `drained` at a fenced generation, or a report putting
-the staged successor, or a follower being copied in, within the fence's lag
-bound), it wakes its own reconciler. Wakes
+**A pass also runs as soon as a set change can advance**, not only on the
+timer. When an instance records the voters a group's leader reports and they
+are what a swap or top-up is waiting for (the new copy voting), it wakes its
+own reconciler. Wakes
 coalesce: however many arrive while a pass is pending or running, one more
 pass follows, and only one pass is ever in flight. The wake changes when a pass
 runs, never what it decides; the pass reads the store and judges the report
@@ -1722,125 +1531,238 @@ does not run placement (a Raft follower) waits for the leader's next tick.
 | Setting | Env | Default |
 | --- | --- | --- |
 | `node_liveness.shard_reconcile_interval_ms` | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | 5000 |
-| `max_concurrent_shard_moves` | `FELIX_SHARD_MOVES_MAX_CONCURRENT` | 1 |
-| `max_shard_moves_per_node` | `FELIX_SHARD_MOVES_MAX_PER_NODE` | unset (no per-node limit) |
-| `shard_move_fence_max_lag_records` | `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS` | 1000 |
-| `shard_move_timeout_ms` | `FELIX_SHARD_MOVE_TIMEOUT_MS` | 1800000 (30 min); `0` never gives up |
-| `shard_fence_timeout_ms` | `FELIX_SHARD_FENCE_TIMEOUT_MS` | 120000 (2 min); `0` waits for a fenced leader forever |
-| `shard_pending_set_timeout_ms` | `FELIX_SHARD_PENDING_SET_TIMEOUT_MS` | 600000 (10 min); `0` waits for a pending replica set forever |
-| `shard_election_hold_ms` | `FELIX_SHARD_ELECTION_HOLD_MS` | 10000 (10 s); `0` promotes on the followers' word without waiting under `replica_election` |
 | `shard_restore_after_ms` | `FELIX_SHARD_RESTORE_AFTER_MS` | 300000 (5 min); `0` never replaces a lost follower |
-| `shard_restore_stall_ms` | `FELIX_SHARD_RESTORE_STALL_MS` | 120000 (2 min); `0` waits for the move timeout |
-| `shard_stuck_leader_ms` | `FELIX_SHARD_STUCK_LEADER_MS` | 70000 (70 s), never under two report TTLs; `0` never renames a stuck leader |
 | `placement_settle_ms` | `FELIX_PLACEMENT_SETTLE_MS` | 10000 (10 s); `0` places new shards on whatever is live |
+
+Nine config-file keys are retired: `max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms`, `shard_restore_stall_ms`, `shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms`, and the `FELIX_SHARD_*` variables of the same names. They are still accepted, each one set is logged once at start, and they have no effect: every durable shard is placed by its Raft group's rules (`cluster/placement/raft_leaders.rs`), which change one member at a time under the per-pass budgets in "Raft shards". See [Retired variables]See [Retired variables](../docs-site/src/content/docs/reference/environment-variables.md#retired-variables).
 
 #### Moving a shard
 
-A shard whose leader is alive is never reassigned outright: a node that has
-not seen the log would serve it empty. It is **moved**, in three assignment
-writes, each at a new generation and each resumable from the store by
-whichever instance runs the next pass:
-
-1. **Stage.** The destination joins `replicas` and is recorded as
-   `successor`, with the store's clock as `move_started_at_millis`. The
-   leader ships it the log like any other follower.
-2. **Fence.** Once the leader's replica report puts the successor within
-   `shard_move_fence_max_lag_records` of the leader's tail, the assignment
-   goes `draining`. Exactly level is not required: a busy shard's
-   destination is almost never level at the instant a report is made, and a
-   move that waited for it could wait forever. The report carries the
-   leader's tail (`leader_offset`) for this; from a broker that does not send
-   it, only exactly level fences. A follower the leader cannot reach is left
-   out of the report's offsets, so an unreachable destination is never
-   fenced on a stale position. The leader closes the shard's write
-   fence, so a write that has not yet claimed its place in the log is
-   refused, lets the writes already inside land, keeps shipping, and reports
-   `drained: true` once the fence is empty and the successor holds everything
-   up to that final tail. The lag bound therefore limits how long the
-   switch-over waits on the copy, not what can be lost.
-3. **Cut over.** On a drained report at the fenced generation, the successor
-   is named leader in a fresh `assigning` assignment. The old leader keeps a
-   follower's seat if it is staying and the replication factor wants one;
-   a draining node is dropped from the set.
-
-**A cut-over that changes the set, under `replica_election`.** Once
-`replica_election` is finalized, a shard whose replicas elect (a durable
-`Quorum` stream, or a `Quorum` cache with `fenced_caches`) does not take a
-changed set at the cut-over. The cut-over names the new leader at the next
-generation, keeps the old set as the control plane's own (`replicas` holds
-the old set less the new leader, the old leader included), and records the
-new set's followers and that generation as `pending_set`. While it is
-pending, placement changes nothing else about the shard: no move, follower
-replacement, top-up or trim starts, and an operator's move or cancel is
-refused (409 `set_change_pending`); an operator's cancel ends it. The change
-ends in one of these ways. The leader reports, at the assignment's generation, `joint_start_acked` naming
-the pending set's generation, which says its generation-start record is on a
-majority of the old set and of the new (for a cache, its counter log's start
-record too); placement then writes the pending
-set as `replicas` and clears it (`take_pending_set`), conditional on the
-generation it read. Or the leader is lost and a failover places the shard
-from the old set, which abandons the change. Or the change is dropped, with
-the old set written back and the pending set cleared at a new generation:
-the instance running placement has watched it pending for
-`shard_pending_set_timeout_ms` without the report (`pending_set_timed_out`,
-counted in `felix_shard_moves_timed_out_total`; both new members dying, or the
-leader never reporting, would otherwise hold the shard's set for good), the
-shard no longer elects, as when its consistency changes to `Leader`
-(`pending_set_dropped`), an operator cancels it (`pending_set_cancelled`), or
-the leader reports a member of the set back on new storage and caught up
-(`pending_set_member_replaced`).
-
-That last ending exists because of brokers that restart after an unclean
-stop. Such a broker comes back on new storage, and its copy counts toward
-neither set until it is re-admitted. No re-admission is written while a change
-is pending. After a move the new set is the old one less a copy, so a majority
-of the old set needs every member of the new one. Take a move from a to b
-whose old set is {a, b, c, d}: the cut-over drops d, so the new set is
-{b, a, c}. The old set needs 3 of 4, and the leader b ships only to the new
-set. If c comes back on new storage, only b and
-a count, and the shard takes no acknowledged writes until the timeout. The
-drop's write names c by its new storage and holds it as a learner, as a
-re-admission does ([Re-admitting a replaced copy](#re-admitting-a-replaced-copy)),
-so it counts against the same per-pass limit and waits while placement is paused.
-
-The pending-set timeout clock is the instance's own and starts again when the lease
-changes hands. Follower replacement, top-up and trim wait only until then.
-A cut-over that keeps the set,
-and every cut-over without `replica_election`, writes what it always has,
-with no `pending_set`. Why the control plane waits:
-[replication-design.md](replication-design.md#electing-without-the-control-plane),
-rule 8 and decision 7.
-
-Under Raft the pending set and the joint start need metadata level 21. Below
-it a write carrying a pending set is refused with 409 before it reaches the
-log, rather than written as a cut-over that takes the new set at once, and a
-report's joint start is dropped, which keeps a change pending; finalizing
-`replica_election` itself needs level 26.
+A shard whose leader is alive is never reassigned outright. A durable shard
+changes leader by a write that names another member, and changes members one
+at a time through its group's membership change (see [Raft shards](#raft-shards)).
+An in-memory shard is released by its owner and then named to its successor
+(see [In-memory shards](#in-memory-shards)). 0.7 moved shards with a
+different protocol; its docs describe it.
 
 #### Raft shards
 
 On a cluster whose `shard_engine` is `raft` (read from the cluster identity,
-so every instance agrees), a durable stream's shard is run by a Raft group
-that elects its own leader and keeps its own members. Placement places a new
+so every instance agrees), a durable stream's shard and every cache's shard
+are run by a Raft group that elects its own leader and keeps its own members.
+A Raft broker always has a disk, so its cache is a log and runs as a group. Placement places a new
 shard as above, and the brokers form its group from that set. After that it
-only says which member it wants leading:
+says which member it wants leading, and swaps one member at a time when a
+copy has to move:
 
-| Event | Hybrid shard | Raft shard |
-| --- | --- | --- |
-| Balance, drain or operator move | Stage, fence, cut over | One write that changes only `leader`, to another member |
-| Destination outside the set | Copied in first | Refused (`not_a_member`), never chosen |
-| Leader down | Failover to a caught-up follower, or `Unplaceable` | One write that names a live member as leader; the group elects on its own |
-| Follower on a draining broker | Replaced | Stays |
+| Event | Raft shard |
+| --- | --- |
+| Balance, drain or operator move to a member | One write that changes only `leader`, to another member |
+| Operator move outside the set | One write that gives the destination the leader's seat and names it leader |
+| Balance with no member to take a leader | One write that swaps a follower for a live broker outside the set, two or more leaders under the leader and below its share, and names it leader (#3113). An RF 1 shard grows to that broker, then shrinks to it (#3118) |
+| Leader down | One write that names a live member as leader: the one the group reported electing, else the member leading fewest. The group elects on its own |
+| Follower on a draining broker | Replaced: one write swaps it for a live node outside the set |
+| Follower on an internal node | Replaced, the same way |
+| Follower lost past `restore_after_millis` | Replaced, the same way |
+| Set short of the replication factor | One write adds a live node outside the set (`raft_top_up`), one member at a time |
+| Set placed short, group never formed | One write names the full set (`raft_fill`) once enough brokers are live |
+
+A set change is one write that swaps one member for a live node outside the
+set, so the set keeps its size. The write changes the stored target, and the
+group's leader adds the new member as a learner, waits for it to catch up and
+only then swaps the voters through joint consensus, so a swap never leaves
+the group with fewer voters than it had and never loses its quorum. When the
+leader's own seat moves, it grows the voters to the target plus itself, hands
+leadership to a voter the target keeps, and that voter shrinks the set
+([per-shard-raft.md](per-shard-raft.md), "The driver").
+
+A set with fewer members than its replication factor is topped up instead
+(`raft_top_up`). An abandon leaves one, since it places the leader alone.
+Each write adds one
+live broker from outside the set, under the same checks and budget as a swap.
+The next write waits until the group reports that copy voting, and this
+repeats until the set is back at the factor. Going from one copy to three passes through two
+voters, and a group of two needs both. If the second copy's broker goes down
+before the third votes, the shard stops taking writes: the swap that would
+replace the down member needs its vote too. It comes back when that broker
+does, or when an operator re-forms the group without it
+([per-shard-raft.md](per-shard-raft.md), "Re-forming a group"). Two voters
+are never less durable than one, which is why the top-up still goes one copy
+at a time.
+
+A shard placed while too few brokers were live is different: its group
+never formed. Brokers form nothing on a short set and the store takes no
+copy id for one, so it never gets the target a top-up waits for
+([#3331](https://github.com/GetFelix/felix/issues/3331)). Once enough
+brokers are live, placement writes the full set in one step (`raft_fill`),
+keeping every serving member that need not leave (a leader that is down,
+lost or draining is dropped too, and a kept or added broker leads), under
+the same pause and budget as a swap, and the brokers form the group on it
+as for a shard placed in full. It does so only while the epoch's record of
+placed brokers names fewer than the factor, at epoch 0, with no target, no
+counter kept from one, no formed mark, no reported voters or floor, no
+epoch seed or re-form base and no ordered target: any of those means a group may hold records, and the set
+then changes one member at a time. Until then the shard is under-replicated
+and placement logs, at info and about once a minute per shard, that it is
+held unformed and why (too few live brokers, a pause, the per-pass budget).
+
+The replication count (`felix_shards_under_replicated`, `GET
+/v1/placement/replication`) counts a Raft shard's copies its group reports
+voting, so a learner that has not caught up is not a copy. A stream learner
+started by a re-form cannot catch up yet across the re-form's gap
+([#3005](https://github.com/GetFelix/felix/issues/3005)), so until that is
+fixed a re-formed stream group stays short of its factor and is reported
+under-replicated. A shard whose newest member never votes shows as
+waiting "for the group to report voters that keep a majority of the next
+set" on every pass, and leader balance skips that shard only; other shards
+are placed as usual.
+
+For a follower, the replacement is the live node outside the set that holds
+the fewest shards, chosen to keep the set's zone spread where it can, and a
+lost member is swapped before a draining or internal one. A write is decided
+only on a target stored for the current set, after the group has formed on
+it, and with every other member serving, so a pass stores one target change
+per shard; the group may fold swaps queued behind it into one joint change,
+which joint consensus keeps safe. At most 16 shards change a pass. With no
+such node the shard waits and the set stays (`NoReplacement`), and a member
+that is down holds it too (`MemberDown`). A leader on a broker that must go is
+renamed to a live member first, and its copy is swapped out as a follower on
+a later pass.
+
+A seat whose broker dies before it opens a copy is the one exception to the
+stored target. No target is stored until every member of the set reports a
+copy, so a swap or top-up that seated such a broker never reaches the group,
+and without the exception the shard would wait on it for good
+([#3310](https://github.com/GetFelix/felix/issues/3310)). Once that broker
+is lost past `restore_after_millis`, its seat goes to another live broker
+when three things hold: no target is stored for the current set, the group
+has formed, and the voters its leader last reported at this incarnation and
+epoch do not name the broker. That write passes the same majority check on
+the reported voters as any other swap, under the same pause and budget. A
+down broker the voters do name may hold acknowledged records, and it keeps
+the usual rule: it is replaced only on a stored target, through the group's
+joint change. Without a voter report the seat waits.
+
+Such a voter can still leave the target unstored: a set change drops the
+copy ids, and the voter dies before it reports again
+([#3313](https://github.com/GetFelix/felix/issues/3313)). Placement then
+reports its copy for it, the copy id the reported voters name it under,
+when it is the one member that has not reported and every other member
+serves. The target for the set is stored, the group's leader makes the
+joint change to it, and once the group reports voting on the new set the
+dead voter is swapped out like any other. The id reported is the one the
+group's voters name. If the broker comes back with another copy, it reports
+that itself and keeps reporting until the target names it, and a copy
+answers only for its own member id, so a target naming a stale copy forms
+nothing. With a second member down nothing
+is reported, since the joint change would need its vote too.
+
+An operator move outside the set is refused with `set_unsettled` while the
+target is not stored for the current set or the group has not formed,
+`member_down` while a member is not serving, and `not_a_member` while the
+destination is still a learner from an earlier change.
+
+An RF 1 shard has no voter both sets keep, so its move takes two writes
+(#3012). The operator move grows the set to the leader and the destination,
+and the group adds the destination as a learner and then a voter. Once the
+leader reports the destination's copy voting, placement writes the
+destination alone as the set and its leader on the pass that report wakes, and the group hands it
+leadership and drops the old copy. A set of the destination alone any
+earlier would make its empty copy the whole group, so the store holds it
+until then. A second move is refused with `set_unsettled` while the set is
+over the factor. A move back to the old broker, or a destination that stops
+being live before it votes, undoes the move (`raft_move_undone`). A move back
+sent before both brokers have reported their copy ids for the grown set, and
+the leader its voters, is refused with `set_unsettled`: the store would refuse
+the old broker alone until then. Retry it once they arrive. A
+destination that votes and then goes down strands the shard, which
+placement reports, until it is back or the group is re-formed without it;
+`docs/per-shard-raft.md` has the steps. A removed copy keeps
+its directory: nothing deletes it yet.
+
+When the leader leads two or more shards over a live broker outside the
+set and no member qualifies, balance swaps a follower for that broker and
+names it leader in one write, under the same checks as a follower
+replacement and from the same per-pass budget. It gives up a follower in
+that broker's zone first, then the busiest, and never one whose swap would
+leave a zone-spread set short of a zone. The group's leader keeps its seat
+and hands leadership over once the new copy votes. This is how a broker a
+drain swapped out of every set, and then restarted, gets shards back
+(#3113). An RF 1 shard has no follower to give, so balance moves it by the
+two writes of an RF 1 operator move, above: grow to the leader and that
+broker, then shrink once its copy votes (#3118). Each write takes a slot
+from the per-pass budget, and the move counts as a leader for the
+destination from the first write, so one gap starts one move. A move for
+the stream's spread is taken only where the destination also leads fewer in
+total than the leader or is below the cluster's share rounded up, so a
+fresh cluster placed even on totals starts none. It is undone or stranded as an operator's RF 1 move is.
+
+Leader balance on Raft converges and never moves a leader back; totals
+end within one of their share (#3434). A leader change closes the shard
+for an election, so a leader moved away and back costs two outages for
+nothing, while a count one off its share costs nothing a client notices.
+A move for a stream's spread goes from a broker leading at least two more
+of that stream, above the stream's even share rounded down, to one below
+it rounded up. Neither broker's total may leave the range from one under
+the cluster's share rounded down to one over it rounded up. A move for the
+totals runs only while some broker is outside that range, between two
+brokers two apart in total and one apart in the stream. From this, a
+broker that gave a leader never falls below those floors and one that
+took a leader never rises past those ceilings, so no later move can run
+between them and the shard never goes back. Each move also lowers the
+sum of squared stream counts, or leaves it and lowers the sum of squared
+totals, so no layout repeats and balance settles. Placement leaves any
+imbalance these rules cannot reach. In a cluster spread over zones, a
+broker below its share in the leader's own zone can only take the seat
+the leader holds, so it gets a shard only from a set another broker
+leads, and it may stay short of its share.
+
+A drain whose leader has no live member to hand to moves the shard off
+through the same steps, and the draining broker stays leader and voter
+until it is out of the set: it still serves, which is what a drain is for.
+An RF 1 shard grows to the draining broker and a live broker outside the
+set, then shrinks to that broker once its copy votes, so the old copy
+holds every acknowledged record until the new one does. A larger set whose
+members all drain swaps a follower for a live broker first and names it
+leader on a later pass. A set short of its factor with no follower to swap,
+such as an RF 3 shard down to its draining leader after an abandon, grows
+by one live broker as a top-up does (#3303). The lead moves to that broker
+once the group reports its copy voting, never before, then the old copy is
+swapped out as a follower and the top-up refills the set. A grown copy
+whose broker goes down before it votes holds the shard (`member_down`)
+until it is back or lost, and a lost one's seat goes to another live
+broker with the draining broker still leading. If the draining broker
+crashes first, it keeps its name: a copy that does not vote yet cannot be
+elected, so the shard waits for the draining broker to come back, or for
+an operator to re-form the group. From the grow until the refill votes,
+an RF 3 shard on this path runs on two voters, and a group of two needs
+both: losing either stops writes until that broker returns or the group
+is re-formed. Placement takes that window so the draining broker leaves
+once two copies exist; topping up to three first would make the drain
+wait for one more full copy of the log. Each write takes a slot from the per-pass budget
+and a pause holds it. With no live broker outside the set the shard waits
+(`NoDestination`). A destination that goes down before it votes is
+dropped, and the next pass picks another. One that goes down after it
+votes stops the shard, since a group of two needs both votes, until that
+broker is back or the group is re-formed without it. If the draining
+broker goes down mid-move the shard stops too: before the destination
+votes it holds the only full copy, and after, the group needs both votes. A drain
+cancelled mid-move lets the move finish.
 
 A leader-only write copies nothing, so it takes no move slot. One pass names
 at most 64 new Raft leaders, since brokers follow placement: each one is a
 leadership transfer, which closes the shard for an election. Pausing placement holds them, and balance
-waits while a broker is down, as for the hybrid. A down leader is renamed even
-while paused, as the hybrid still replaces a failed leader: a broker with no
-member forwards requests to the leader placement names. The set changes only
+waits while a broker is down. While a member is down the
+group's leader does not hand over, so placement names the member the group
+reported electing ([per-shard-raft.md](per-shard-raft.md), "Leaders follow
+placement"), even while paused: the write moves nothing and asks for no
+transfer, it only records what the group did. A down leader is renamed even
+while paused: a broker with no
+member forwards requests to the leader placement names, or, while that
+broker holds no voter yet (a move outside the set), to a voter the group's
+leader reported. The set changes only
 through the group's membership target
-([#2235](https://github.com/GetFelix/felix/issues/2235)). A shard switched
-from the hybrid is not placed here at all. See
+([#2235](https://github.com/GetFelix/felix/issues/2235)). See
 [per-shard-raft.md](per-shard-raft.md), "What placement does with a Raft
 shard".
 
@@ -1848,519 +1770,157 @@ shard".
 > `a_balance_pass_moves_a_raft_leader_in_one_write`,
 > `a_drain_moves_every_raft_leader_off_the_broker_in_one_pass`,
 > `a_dead_raft_leader_is_renamed_to_a_live_member`,
-> `an_operator_moves_a_raft_leader_only_to_a_member` and
-> `a_drain_on_a_raft_cluster_finishes_through_the_store`.
+> `an_operator_moves_a_raft_leader_to_a_member_in_one_write`,
+> `an_operator_moves_a_raft_leader_outside_its_set_by_swapping_the_seat`,
+> `a_drain_replaces_a_raft_follower_with_a_broker_outside_the_set`,
+> `a_raft_follower_lost_past_the_delay_is_replaced`,
+> `a_drain_on_a_raft_cluster_finishes_through_the_store`,
+> `a_raft_leader_balances_onto_a_broker_that_holds_no_seat`,
+> `a_raft_leader_balances_outside_its_set_only_once_the_set_settles`,
+> `balancing_outside_raft_sets_takes_the_replacement_budget`,
+> `a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones`
+> and `a_raft_leader_balances_outside_its_set_by_swapping_within_a_zone`;
+> `services/felix-controlplane-service/src/cluster/placement/tests/balance.rs`,
+> `a_stable_cluster_never_hands_a_leader_back`,
+> `a_delete_leaves_totals_within_one_of_their_share_in_place`,
+> `a_joining_broker_takes_its_share_without_thrash` and
+> `balancing_across_zones_keeps_each_shard_spread`;
+> `services/felix-controlplane-service/src/cluster/placement/tests/balance_sweep.rs`,
+> `generated_stable_clusters_balance_without_moving_a_leader_back`;
+> `crates/testing/felix-cluster/tests/routing/shutdown_handoff.rs`,
+> `a_broker_drained_out_of_every_set_leads_again_after_a_restart`.
+
+> `services/felix-controlplane-service/src/cluster/placement/tests/raft_drain.rs`,
+> `a_drain_moves_a_one_member_raft_shard_to_a_live_broker`,
+> `a_drain_move_picks_another_destination_when_the_first_dies`,
+> `a_cancelled_drain_finishes_the_move_it_started`,
+> `a_drain_of_a_one_member_raft_shard_waits_for_a_live_broker`,
+> `a_drain_of_one_member_raft_shards_is_paused_and_paced`,
+> `a_drain_move_waits_for_a_dead_old_copy_until_the_destination_votes`
+> and `a_drain_of_every_member_swaps_a_follower_for_a_live_broker`.
+
+#### In-memory shards
+
+A stream created with `durable: false` keeps no log, so its shards never
+form a Raft group and none of the move steps above apply to them. Placement
+gives each one a single owner and no followers, whatever
+`replication_factor` the stream was created with
+(`cluster/placement/in_memory.rs`). No replica report is read for it.
+
+| Event | What placement writes |
+| --- | --- |
+| New shard | An owner chosen as any new shard's leader is (see [How shards get placed](#how-shards-get-placed)), in the stream's region |
+| Owner live | Nothing. Balancing does not move it: a move would end its subscribers and drop what it holds |
+| Owner down, gone or deregistered | A new owner, chosen the same way, in the same pass. A pause does not hold it, as it holds no failover. It counts against the per-pass failover budget (`FAILOVERS_PER_PASS`, 64) |
+| Owner up but draining, internal or outside the stream's region | A release, step `owner_released`: the owner named again, `Draining`, with the chosen broker as `successor` (and its only replica). The successor is named owner once the old owner reports the shard closed, step `owner_replaced` |
+| Operator move | The same release, to the destination. It takes no move slot: nothing is copied |
+| A release whose successor is no longer live | Released again to another broker, or the owner named alone if it is live and the only choice |
+| A move or set change left on the shard by an older control plane | One write naming the live owner alone. A `Draining` assignment with a successor reads as a release |
+
+Every one of these writes is a new assignment, and the store writes it at
+the next generation. The new owner starts empty. The old owner closes the
+shard when its watch delivers the new generation, and its subscribers end
+with the generation they read at.
+
+An old owner cut off from the control plane never sees that write. It stops
+on its lease instead: it refuses writes and ends its readers once its lease
+lapses, a quarter of the lease before the control plane can count it down.
+So when an owner crashes or is cut off, nobody serves the shard from the
+moment it stops until the new owner opens the new generation: about the
+heartbeat timeout (15 s by default) plus one placement pass.
+
+An owner that is still up is moved in two writes, so the new owner never
+opens while the old one still takes writes:
+
+1. Placement writes the release. No broker opens a shard from one, and
+   every broker holds writes for it as for any move.
+2. The owner's watch reads it. The owner stops admitting at once, waits up
+   to two seconds for writes already admitted, refuses at their answer any
+   that are still unanswered, ends its readers naming the successor, and
+   lists the shard in `released_shards` on its next heartbeat.
+3. On that accepted beat, from the node's current process, the control
+   plane names the successor owner at the next generation
+   (`place_released`). If the owner goes down first, placement places the
+   shard as for any lost owner, once the owner's lease has run out.
+
+A move costs about one heartbeat interval. A watch that never catches up
+holds the move until the owner is stopped or goes down: the shard is
+unavailable, never served twice. A write refused at its answer after the
+wait may already have reached the old owner's subscribers. The design is
+"Moving a live owner's shard" in `docs/memory-groups-design.md`.
+
+> Pinned by `cluster/placement/tests/in_memory.rs`,
+> `a_draining_owner_is_released_before_its_successor_is_named` among them,
+> `api/nodes/reports/tests.rs`, `a_reported_release_names_the_successor`,
+> the broker's `shards/memory/tests/release.rs`,
+> `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits`, and
+> `crates/testing/felix-cluster/tests/routing/in_memory.rs`.
 
 #### Adopting an elected leader
 
-Under `replica_election` a shard's replicas elect a leader themselves when
-theirs is lost, and the control plane adopts the result
-([replication-design.md](replication-design.md#electing-without-the-control-plane),
-rule 10). The elected broker reports at the generation it opened at, with
-`elected` in its shard entry: `leader` (itself), `generation`, `replicas`
-(the followers of the set it fenced) and `set_generation`. A report without
-it is unchanged; only a broker leading by election sends it.
-
-When the report's generation is above the assignment's, the report handler
-adopts before it judges the report, once `replica_election` is finalized.
-The write is conditional on the generation the handler read and lands at the
-elected generation itself, not the next one:
-
-- **The set is the control plane's** (while a change is pending, the pending
-  set at its `set_generation`, with the leader also in the old set): the
-  broker becomes `leader`, the rest of the old set stays in `replicas`, and a
-  pending set stays pending under the new leader. A move in progress ends;
-  a follower replacement goes on. The report is then that leader's and is
-  judged as usual.
-- **Any other set**: taking only the generation would leave the elected set
-  unrecorded, and a later failover could promote from the control plane's
-  set alone while a majority of the elected set holds records no majority of
-  it does. So, with no change pending and no copy joining:
-  - an elected leader in the control plane's set leads at the generation
-    after the elected one, as a reissue names it (below);
-  - one outside it leads at the elected generation on the elected set, and
-    placement moves that set as it moves any other.
-
-  This holds when the elected broker is already the control plane's leader
-  too. A leader can open on a set the control plane has since changed, for
-  example on a stale route after refusing the assignment that changed it.
-  Keeping it as leader at the elected generation would leave the record on
-  the wrong set, so it is reissued like any other leader in the set.
-
-  Otherwise only the generation is taken and the report is refused as
-  `not_leader`: a leader elected on the old set while a change is pending is
-  deposed by the new set's leader. The exception is the control plane's own
-  leader elected on the control plane's set while a change from it is
-  pending: it opened past the change without taking it, and only it could
-  take it, so the change is dropped as on its timeout. An elected set naming
-  a node the catalog no longer holds also has only its generation taken,
-  since no write can name that node. Under Raft, members below metadata
-  level 26 apply the older form, which takes only the generation of any
-  other set. A group finalizes `replica_election` only with every member at
-  26. The older form stays so a member that has not yet rolled to 26
-  applies the same entries the same way. Members below level 27 likewise
-  take only the generation when the elected leader is the control plane's
-  own, elected on another set; the report handler then moves past it as
-  below.
-
-  When only the generation was taken, the control plane's leader is now
-  named at the generation the elected leader opened at, which ballots never
-  let it open. The same report then moves the shard past that collision at
-  once, as described under "A generation claimed twice" below, rather than
-  waiting for the next report while a failover could be planned from the
-  control plane's set.
-
-An election more than 16 generations past the assignment's, or past
-`i64::MAX`, is refused and the report is judged as before: elections run a
-few generations at most between two reports, and a far generation would push
-every later write toward the top of the range. The window is measured on
-the elected generation, so a leader in the control plane's set elected on
-another set 16 generations past is still named, in one write, at the
-generation after. A store whose generation is
-the last it can issue refuses further writes instead of repeating one.
-
-Either way every later write, whoever makes it, is above the elected
-generation, because the store gives each write the one after the stored
-generation. A store error during adoption is logged and the report is judged
-against the assignment as it was, like a lost write.
-
-**A generation claimed twice.** The control plane can name a leader at the
-generation an election took, for example by promoting a follower when it
-returns before the elected leader's first report lands. Ballots let only one
-of the two open there. If the elected leader opened, it keeps leading and
-reporting, and the other never opens. A report at the assignment's own
-generation from a leader the control plane did not name, or named on another
-set than the one it was elected on, then moves the shard
-to the next generation under that elected leader, with the same conditional,
-placement-fenced write placement uses. Only the elected leader is named: its
-log holds everything acknowledged up to the collision, on whichever set. The
-shard is left alone while a set change is pending, while a copy is joining,
-or when the elected leader is not in the control plane's set. The named
-leader follows the new one, or stops when its route moves on if it is no
-longer in the set.
-
-The write depends on the set the leader was elected on:
-
-- **The control plane's set.** The new generation names that set.
-- **Another set.** The control plane changed the set at the claimed
-  generation, and a majority of the elected set may hold records that no
-  majority of the control plane's set does. The new generation records the
-  elected set as the control plane's and its own set as a pending change
-  from it, as a cut-over does. The leader's fence needs a majority of both,
-  it counts an acknowledgement only once both hold it, and no follower
-  stands for election while the change is pending. A failover meanwhile
-  promotes from the elected set. The control plane takes its set back on
-  the leader's report that its generation's start record is on a majority
-  of both, or drops the change on the pending timeout and keeps the elected
-  set. The leader ships only to the pending set, so this needs the pending
-  set, the leader included, to hold a majority of the elected set. When it
-  does not, the change could never complete, and the new generation names
-  the elected set alone.
-- **Another set naming a node the catalog no longer holds.** No write can
-  name that node, so the new generation names the control plane's set, as
-  adoption takes only the generation in that case.
-
-A report older than the elected leader's deposition can still move the shard
-to it, but the broker does not open a generation it promised to another
-candidate or one older than its ballot. That write costs the shard a
-promotion, or, when it carries a pending change, the pending timeout. If the elected leader did not open, its candidate withdraws the
-standing within 3 s and the named leader opens as usual.
-
-An elected leader that restarts before its first report reaches the
-control plane rebuilds its standing from its own log: its ballot names it at
-the elected generation, and its log records that it opened there. It
-fences at that generation again and reports as before, so a collision is
-resolved as above. If a replica of its set has promised a newer generation
-meanwhile, the fence is refused and the standing is withdrawn within 3 s (rule 11 of
-"Electing without the control plane" in `docs/replication-design.md`).
-
-A joining follower (a replacement in progress) elected leader is recorded
-only: the copy it replaces is not named in the assignment, so naming the
-joining copy leader could not drop that copy from the set. The replacement
-goes on under the old leader. An adoption that loses to another write is not retried; the
-elected leader's next report tries again. The confirmed read
-(`GET /v1/shard-assignments/confirmed`, under [How brokers follow
-ownership](#how-brokers-follow-ownership)) returns the adopted leader and
-generation like any other.
-
-Placement's promotion on the followers' word stays as the fallback. Under
-`replica_election`, on a shard whose replicas elect, a follower's suspicion
-counts only once the instance running placement has seen it held for
-`shard_election_hold_ms` (2×S at the brokers' default S of 5 s), so it does
-not race an election. Keep it at twice `FELIX_LEADER_SUSPECT_AFTER_MS` if
-that is changed. The clock is the instance's own and starts again when the
-lease changes hands. Promotion on a lapsed lease is unchanged.
-
-Under Raft adoption needs metadata level 21, like the pending set. Below it
-the write is refused before it reaches the log, so every member keeps the
-assignment it had and the report is judged as before.
-
-**When the election is recorded and not adopted**, the assignment still names
-the old leader, now at the elected generation. That leader cannot serve there,
-in one of three ways:
-
-- It promised the generation to the elected broker before it heard of the
-  assignment, so its open fails.
-- It started to open first, persisting its own promise, but a majority of
-  the set promised the generation to the elected broker, so its fence can
-  never reach a majority.
-- A replica promised the generation to another broker and every other
-  replica that did not take the fence was unreachable or timed out. A retry
-  at this generation would wait on those for as long as they stay down, so
-  this counts as a refusal too. It does not when a replica answered from a
-  copy the failover's report did not name, or under a joint fence: the fence
-  keeps waiting then, since a rename would reset the copies it checks.
-
-In each case it says so in its report, with `refused` set to the `generation`
-it refused and the node it `promised_to`, and repeats it each tick. The
-follower suspicion above cannot help, since the followers follow the elected
-leader.
-
-When the assignment's leader reports a refusal of exactly the assignment's
-generation, placement names it again (`election_refused`): the same leader,
-the same set, any pending change kept, at the next generation. That is above
-the one the leader promised away, so it opens and fences, and the followers,
-which take the higher generation, depose the elected leader.
-
-Placement acts only on that report, and does not check that it recorded an
-election: a refusal at the assignment's generation is enough. That also
-covers an election it never heard of, for example one that took a majority
-while placement was failing the shard over. Naming the same leader one
-generation up is a new fenced term either way. Placement ignores a refusal of
-an older generation and one that is no longer fresh. It skips the step while
-the move's leader is draining, since that fence ends through its own steps.
-A move still copying to its destination is dropped instead: the leader that
-refused cannot ship to it, so the move would only wait for its timeout. The
-next generation drops a destination that was staged on top of the set, as an
-abandoned move does, and a later pass can start the move again. A leader that
-has deregistered is not named again: placement waits for its lease to run
-out, and the same holds for a staged move that times out or loses its
-destination under it. A follower replacement does not stop
-the step: the new generation keeps the joining copy, and the replacement goes
-on under the same leader.
-
-**When a newer ballot holds the generation**, the leader reports the same
-refusal with an empty `promised_to`. An election that persists its ballot
-and never opens leaves the candidate, and the replicas that answered it, at
-a generation no assignment names. A leader placement names below that ballot
-cannot open: its own open is refused if its own ballot is newer, and otherwise
-the replicas holding the ballot refuse its fence. Placement never heard of the
-ballot, so without the report it would keep naming a generation that can
-never serve. The broker reports it on that evidence alone: its own ballot
-newer than the open, or a replica answering its fence with a newer ballot. Placement names the leader one
-generation up each time (`set_unknown`), so it climbs past the ballot within
-a few reports; candidates never stand more than
-`ELECTION_GENERATION_WINDOW` (16) past the control plane, so this is
-bounded. A ballot the control plane did issue was for a newer assignment,
-and placement ignores a refusal of an older generation.
-
-**When the leader cannot learn the set it leaves**, it may report the same
-refusal with an empty `promised_to`. Under `joint_fence` every open is fenced,
-and the fence needs the set at the generation before. A leader restarted at
-a generation it opened before `joint_fence` was finalized keeps that
-generation's set and its own ballot in its log, but not the set before, and
-its watch, started from a snapshot, did not see the step. That earlier open
-already fenced the set before. A leader whose log keeps a set older than the
-one before reports the empty refusal too, once its own ballot and start record
-at the generation show it opened there, nothing is pending on the route, and
-its kept set names exactly the route's set on the same copies. That is a
-leader elected at a generation placement then adopted, restarted: it keeps
-the set it stood on, which is the set before.
-
-Placement answers the empty refusal the same way (`set_unknown`): the same
-leader and set at the next generation. The set that generation leaves is the one the broker kept and is
-named on now, so its fence can open there. Nothing in the control plane's
-state is new for this: the empty name is stored like any other.
-
-A broker reports it only from that evidence: this generation's set and a
-ballot naming itself, a ballot naming itself and a start record at this
-generation, or generation 0, where a log never keeps a set and
-nothing comes before it. A set kept from another node's fence or election
-request proves nothing was fenced from here, so that fence waits. So does
-one whose log keeps no set for the shard above generation 0. It may be a
-failover's new leader whose watch started from a snapshot, and the old
-leader, cut off but still running, may still be acknowledging on a majority
-of the old set. A
-rename would fence the new set alone and lose those records. The one such
-case that is safe is a shard's first assignment. The watch sees it as an
-`assigned` change, and the snapshot marks it (`first_assignment`, see "How
-brokers follow ownership"), so a new shard whose leader learns it from a
-snapshot opens at its first generation.
-
-So a rolling restart after finalizing `joint_fence` is safe: a leader that
-comes back at a generation it opened before the finalize is named again one
-generation up. `failures/joint_fence.rs` checks that, and a shard whose
-leader learns it only from a snapshot.
-
-Without a refusal report for a promise, the shard waits for the pending-set
-timeout or a lease lapse, as before. Without one for an unknown set, it waits
-until something else writes the assignment. Under Raft the field is stored
-from metadata level 25 and dropped below it.
-
-A refusal can carry the ballot the leader's own copy holds for another node
-above its generation. Placement then names the leader one past that ballot
-instead of one up, as long as the ballot is at most 16 generations (the
-election window) above the shard's. Under Raft the ballot needs metadata level 28 and is dropped
-below it, so the leader is named one up on every member.
-
-Two things start a move. A **draining node** (`POST /v1/nodes/{id}/drain`)
-gives up everything it leads, one shard per free move slot, preferring a
-caught-up live replica under its share as the destination; a follower it
-holds for some other shard is replaced by one on a node that is staying. The
-replacement is copied in beside it, named in the assignment as `joining`
-(`reseat`), and the departing follower leaves only once the replacement is
-within the lag bound (`seat`), so the shard never has fewer copies than it
-asked for while the new one fills. The live
-node leading the most of a stream's shards, when that is **two or more more
-than another node** leads, gives one to the node leading fewest of that
-stream. Once no stream wants a move, the node leading the most shards
-cluster-wide, when that is two or more more than another node, gives one to
-the node leading fewest, choosing a shard of a stream the destination leads
-fewer of, so evening the totals never unevens a stream. It prefers a
-stream shard: caches are planned after the streams, so a cache moves only
-when no stream shard ahead of it can. Moving a cache fences it, and every
-client of the cache waits on that. The totals wait for the streams because a
-shard moved for the totals first can land where a stream's move then takes
-it away again. Balancing only the totals let one stream land 1/1/10 on three
-brokers while the cluster read 21/21/19, and that stream then ran on one
-broker. Moves in flight are counted as complete for both counts, so a node
-never stages more moves than it needs. Every move lowers each stream's
-spread, or keeps it and lowers the cluster's, so the process converges
-without trading shards back and forth. A follower that is merely
-down is left where it is: a rolling restart would otherwise copy every shard
-once per node.
-
-A move stops safely at every step. A destination that stops being live is
-dropped from the move (`abandon`). After the fence, the old leader takes the
-shard back at once at a new generation, unless it has already reported
-drained; then the cut-over goes to another caught-up replica or the old
-leader itself. A leader that has deregistered does not take the shard back
-unless an operator cancels the move: it is stopping, and a new generation
-would land on a broker about to stop serving it. The shard stays fenced until another caught-up replica can take
-it or the leader's lease runs out and it fails over (`placement plan` says the
-leader has deregistered). While a follower is being seated, only the lease ends
-the wait. A leader that dies mid-move is a failover, where
-the successor is a candidate like any other replica. On a durable `Quorum`
-stream or cache there are two conditions. The successor's broker must report
-`fences_every_change`: it fences a majority and takes their tails before it
-serves, as any promoted follower does. An older broker would open the shard
-as the cut-over it expected, without fencing, and its last report can predate
-a record the old leader acknowledged on its followers. And the successor
-must already be a member of the set: a copy staged on top of it never counted
-toward an acknowledgement. Otherwise failover passes the successor over, and
-if no other replica holds the log the shard stays unplaced (`placement plan`
-says no caught-up replica). A broker reports `fences_every_change` with the
-fence on; one started with `FELIX_INTERNAL_FENCE=false` does not. An ephemeral stream has no log to hand
-off and is reassigned as it always was.
-
-A fenced leader that is live but never reports drained would hold its shard
-without writes forever, so the move has a second timeout. Once the instance
-running placement has watched the shard fenced at one generation for
-`shard_fence_timeout_ms`, it gives the move up (`fence_timed_out`): the same
-write as an operator's cancel after the fence, so the leader serves again at a
-new generation and holds every write it accepted, since nobody else has led
-since the fence. The write is conditional on the fenced generation, so a
-cut-over decided from a drained report and the give-up cannot both land. The
-clock is the instance's own and starts again when the lease changes hands,
-which delays the give-up but never hastens it. The shard keeps its move's
-start time, so it waits behind other shards for its next move, and
-`felix_shard_moves_timed_out_total` counts it.
-
-A fenced leader that came back from an unclean crash and reported that it gave
-its copy up at the fence's generation will never report drained either. The
-move does not wait out the timeout for it: placement takes the same write at
-once (`leader_gave_up`), except that the destination stays in the set as a
-follower: it may be the only copy holding what the leader lost. The broker
-leads its copy again only if its probe of
-the followers found none ahead of it. Otherwise it gives the new generation up
-as well, and the shard fails over to a follower that holds the log, the move's
-destination included. That step is not counted as a fence give-up, so the
-shard's next move does not back off for it.
-
-Each give-up costs the shard its writes for the whole timeout and drops the
-destination's copy, so the next move of that shard waits: the fence timeout
-after one give-up, twice that after two in a row, and so on up to an hour.
-The count starts again once the shard has another leader. A draining leader
-whose shards cannot drain would otherwise fence and give up every few
-minutes; with the wait it does so ever more rarely. `placement plan` shows a move
-held by the wait and when it ends, and from the second give-up in a row
-the control plane logs a warning naming the shard and its leader. The
-count is kept by the instance running placement, like the fence clock.
-
-Between the fence and the new owner opening, nobody serves the shard. A
-publish, cache write or counter add that arrives then is held by the broker
-it reached and forwarded once its routes show the new owner, so the client
-sees a slower answer, not an error; a consumer-group operation is held the
-same way and then redirected to the new owner. The
-broker long-polls the assignment feed, so the window is tens of milliseconds
-locally rather than a sync interval. Subscriptions on the old leader end with
-`shard_moved` and follow the shard (see
-[replication-design.md](replication-design.md#planned-handoff) and
-`docs/protocol.md`, "Shard moves").
+A Raft group elects its own leader, and the control
+plane only takes the leader the group reports as a routing hint (see
+[Raft shards](#raft-shards)). The `adopt_elected_leader` log command is
+retired: its op stays reserved, and a member that meets it in its log answers
+it as unsupported, like any command it cannot apply.
 
 #### Pacing moves
 
-Every copy holds a **move slot** from when it starts until it is finished:
-a move from its stage to its cut-over, a follower replacement until it is
-seated. `max_concurrent_shard_moves` bounds them across the cluster, one by
-default, because each is a full copy of a shard's log. `0` starts nothing: a
-drain waits and an imbalance stays, both visibly. `max_shard_moves_per_node`
-bounds the copies going into or out of any one broker, counting the leader
-that ships and the node that receives; unset, only the cluster-wide limit
-applies. Slots go to drains before rebalancing, since a draining broker is
-waiting to leave while an imbalance only costs evenness, and within a drain
-to the broker's leaderships before its follower copies: clients feel a
-leader, and a broker stopping for a restart waits only until it leads
-nothing.
+A set change is a membership change: a learner copies the shard's log, then
+votes. One pass therefore starts at most 16 of them
+(`RAFT_REPLACEMENTS_PER_PASS`), and names at most 64 new leaders
+(`RAFT_LEADERS_PER_PASS`), since each leader change is an election. Drains go
+before balancing, since a draining broker is waiting to leave while an
+imbalance only costs evenness, and within a drain a broker's leaderships go
+before its follower copies: clients feel a leader, and a broker stopping for a
+restart waits only until it leads nothing. Pausing placement holds both.
 
 **Balancing waits while the cluster recovers.** While any broker is down
 or has left, and was last heard from within `shard_restore_after_ms` (five
-minutes when that is `0`), or any restore is copying a shard back, placement
-starts no move for balance: not for a stream's spread, not for the cluster's
-totals, and not to spread a zone. A balance move already staged is dropped
-(`abandon`) before it fences, which also frees its move slot for a drain or a
-restore. A zone reseat already staged and caught up on a stream that
-fences its seats waits too, instead of fencing a leader that is busy; it
-stays a follower meanwhile. `placement plan` lists the held shards as waiting
-for the recovery. Failover is not held: a dead
-broker's shards get new leaders in the same pass as always. Drains,
-restores and an operator's moves go on too. The reason is what a fence costs
-during a failover. The brokers left are opening the dead broker's shards,
-and a leader fenced then can take minutes to report drained, refusing the
-shard's writes the whole time. Caches and the system streams are the worst
-case, since every client waits on them. The restore window bounds the hold,
-so a broker that never comes back stops balancing for at most that long. A
-broker scaled in gracefully counts too: a broker added within five minutes of
-another leaving gets its shards once that window has passed.
+minutes when that is `0`), placement starts no move for balance: not for a
+stream's spread, not for the cluster's totals, and not to spread a zone.
+`placement plan` lists the held shards as waiting for the recovery. Failing over
+a dead broker's shards is not held, and neither are drains, restores and an
+operator's moves. A broker that never comes back stops balancing for at most
+the restore window. A broker scaled in gracefully counts too: a broker added
+within five minutes of another leaving gets its shards once that window has
+passed.
 
-The limits hold across instances. A move is started from a read that saw a
-free slot, and the write lands only if no other placement write landed
-since that read (the placement token above), so of two instances that each
-saw the last slot free, one starts a move and the other re-plans. An
-operator's start goes through the same check.
-
-A move or replacement that has not reached its fence within
-`shard_move_timeout_ms` of starting is **abandoned** (`timed_out`): the
-destination is dropped from the replica set, unless the stream already had it
-as a follower, and the slot goes to the next move. The start time stays on
-the assignment, which puts that shard behind every other waiting for a slot,
-so one copy that keeps failing cannot hold up the rest of a drain. Set the
-timeout well above the time the largest shard takes to copy at the
-bandwidth limit below.
-
-A destination that goes down or halts before the fence ends the move at once
-(`abandon` or `halted`) with the same write. The set goes back to what it was
-before the move: a destination the move added is dropped, and one that was
-already a follower stays, since its copy may be the only full one.
-
-A set of three keeps the destination. That is the set a stream with two
-replicas has while a move stages one, and the rule holds for every way a move
-ends without cutting over: `abandon`, `halted`, `timed_out`, the fence
-timeout, and a cancel before or after the fence. A leader with no earlier
-pass to compare against, one that just restarted for example, counts the
-destination toward the quorum. A record can then be acknowledged on the
-leader and the destination alone. Dropping the destination would leave it on
-the leader only, and a leader that then crashes uncleanly is named again
-without it. The set stays one copy above its factor until a trim fence drops
-a copy the others can do without, so it ends at two again. A failover from a
-dead leader keeps the destination in a set of three too: without it, the
-promoted follower's fence needs the dead leader's copy, and a copy that gave
-itself up in a crash answers none, so the shard would stall.
-
-A move that has been fenced is not timed out. The leader has stopped
-serving; going back means a new generation and every client following the
-shard twice, while going on waits for at most the lag bound's worth of copy.
-An operator can still take one back (see [Operator controls](#operator-controls)).
-
-A destination that stops being live after the fence (marked down, or
-draining) would hold the drained report forever, since the leader waits for it
-to be level. The next pass
-gives the move up (`abandon`) with the same write as an operator's cancel:
-the leader serves again at a new generation and the destination's staged
-copy is dropped. Nobody has led since the fence, so the leader still holds
-every write it accepted, and the write is conditional on the fenced
-generation, so a cut-over cannot also land. The shard is not held to the
-give-up backoff above, because the move failed through no fault of its own.
-So a dead destination keeps the shard fenced only until the broker is marked
-down (about 19 s after its last heartbeat, by default; see
-[Broker liveness](#broker-liveness)) plus one pass, rather than for
-`shard_fence_timeout_ms`. A halted destination is different: its leader is
-reporting, so it is dropped at a new, still fenced generation, the leader
-reports drained against the followers it has, and the cut-over picks one of
-them or hands the shard back to the leader.
+The per-pass budgets hold across instances. A write lands only if no other
+placement write landed since the pass read the store (the placement token
+above), so of two instances that each planned a change, one writes and the
+other re-plans. An operator's start goes through the same check.
 
 #### Restoring the replication factor
 
 Placement brings a shard back to its replication factor without an operator.
 A follower whose broker has been down or gone for `shard_restore_after_ms` is
-replaced. A replica set that a failover left smaller than the factor, because
-too few brokers were live to fill it, is topped up once a live broker is free.
-The new copy goes on a live broker outside the set, in a zone the shard lacks
-if there is one. It joins as a follower replacement does, with the move reason
-`restore`, and is seated once it has caught up. On a durable `Quorum` stream
-it must also hold what a majority of the old set holds. The seat removes the
-lost follower, if there was one.
+replaced: one write swaps it for a live broker outside the set, in a zone the
+shard lacks if there is one, and the group's leader adds the new copy as a
+learner and swaps the voters once it has caught up. A set that an abandon
+left smaller than the factor is topped up the same way, one broker at a time.
+Both are described under [Raft shards](#raft-shards).
 
 The delay exists because a broker that restarts is not lost. Set it above the
 longest restart you expect, or a rolling restart copies every shard once per
 broker. With `0`, lost followers are never replaced and only short sets are
 topped up.
 
-Everything a restore needs is in the assignment, so it survives a
-control-plane restart or a change of placement lease holder. If the broker
-being copied to goes down, the copy is dropped (`abandon`) and the next pass
-picks another. If the lost broker comes back before the copy is seated, the
-copy is dropped as well. A copy that does not catch up within
-`shard_move_timeout_ms` is `timed_out` like any move. A copy whose reported
-position, in the shard's log or a cache's counter log, has not moved for
-`shard_restore_stall_ms` is dropped sooner
-(`stalled`), so one restore that cannot finish does not hold the slot every
-other short shard is waiting for. The shard then waits behind those that have
-not had a slot. Restores take move
-slots after drains and before rebalancing, and pausing placement stops new
-ones. The details, and why a restore never happens inside a promotion, are in
-[replication-design.md](replication-design.md#who-may-be-promoted) under
-"Restoring the replication factor".
-
-The copy's bandwidth is limited on the broker that ships it: see
-`FELIX_SHARD_MOVE_BYTES_PER_SEC` in the broker configuration. It applies
-only to a destination the quorum does not need, so a `Quorum` publish never
-waits on it, and not to the remainder
-after the fence.
+Everything a replacement needs is in the assignment and its stored target, so
+it survives a control-plane restart or a change of placement lease holder.
 
 | Metric | Meaning |
 | --- | --- |
-| `felix_shard_move_steps_total{step}` | move steps written: `stage`, `fence`, `cut_over`, `abandon`, `halted` (the destination halted), `timed_out`, `stalled` (a restore's copy stopped moving), `reseat`, `restore`, `seat`, `take_pending_set` (a pending replica set taken on the leader's report), `pending_set_timed_out`, `pending_set_dropped`, `pending_set_cancelled`, `pending_set_member_replaced` (one dropped), `readmit` (a replaced copy named by its new storage id and held as a learner), `election_refused` (a leader named again above a generation promised to an elected broker), `set_unknown` (a leader named again above a generation whose set before it could not learn, or that a newer ballot holds), `raft_leader` (a Raft shard's leader named another member), `raft_move_dropped` (a hybrid move left on a Raft shard dropped), and an operator's `cancel`, `retake` and `discard` |
-| `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor; non-zero for longer than the restore delay plus a copy means no broker can take the copy, or placement is paused |
+| `felix_shard_move_steps_total{step}` | move steps written: `raft_leader` (a Raft shard's leader named another member), `raft_leader_landed` and `raft_leader_timed_out` (an operator's move of a Raft shard's leader within its set landed, or was given up after two minutes), `raft_top_up` (a member added to a Raft shard's set short of its factor), `raft_fill` (a Raft shard placed short, whose group never formed, written in full), `raft_move_dropped` (a stale move record on a Raft shard dropped), an operator's `discard` (a Raft shard's log abandoned), `owner_released` (an in-memory shard released from an owner that is up) and `owner_replaced` (an in-memory shard's successor named once its old owner reported it closed) |
+| `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor (for a Raft shard, copies its group reports voting); non-zero for longer than the restore delay plus a copy means no broker can take the copy, or placement is paused |
 | `felix_shard_replicas_missing` | the copies those shards are missing between them |
-| `felix_shard_replicas_halted` | copies whose leader reports it has stopped shipping to them; counted as missing, kept out of placement, and replaced after the restore delay |
-| `felix_shard_moves_timed_out_total` | moves and follower replacements abandoned at the move timeout, and restores dropped as `stalled`; a steady count means a copy that cannot finish |
-| `felix_shard_moves_waiting` | moves that could not advance in the last pass: a destination not catching up, a leader not reporting drained, a move limit holding a drain back, or a move for balance held while the cluster recovers |
+| `felix_shard_moves_timed_out_total` | operator leader moves on Raft shards given up (`raft_leader_timed_out`) |
+| `felix_shard_moves_waiting` | moves that could not advance in the last pass: a member down, a set not settled, a destination not voting yet, or a move for balance held while the cluster recovers |
+| `felix_shards_on_internal_nodes` | shards with a copy on an internal node and no live node outside the set to take its place |
 | `felix_shard_assignment_write_conflicts_total` | placements and move steps not written because another instance changed the shard after this pass read it; the next pass re-plans |
 | `felix_placement_writes_fenced_total` | passes and operator requests that stopped because another placement write landed after they read the store; the pass re-plans, the request is decided again |
 | `felix_placement_lease_held` | 1 on the instance holding the placement lease; summed across instances it is 1, or 0 while a lease that was not released runs out |
 | `felix_placement_lease_takeovers_total` | times this instance took the placement lease |
-| `felix_shard_move_duration_seconds` | histogram: from a move's first step (the stage, or the fence when the destination was already caught up) to its cut-over |
-| `felix_shard_move_fence_seconds` | histogram: from the fence to the cut-over, the window in which the shard is not served |
-
-The two histograms are **per-instance observations**, timed from the steps
-the instance itself wrote; the start an assignment carries is for the move
-timeout, not for these. A move is observed
-only by the instance that wrote both its fence and its cut-over, and its full
-duration only if that instance staged it too. With one instance, or under
-Raft, that is every move; with several instances, most steps
-are written by the lease holder, but a step written by a pass that a report
-woke elsewhere, or across a change of holder, leaves that move missing from
-some or all of them.
-
-The destination broker times the same move from its side, and that is the
-number to watch for client impact: `felix_broker_shard_switchover_seconds`
-runs from the fence to the destination serving the shard, whereas
-`felix_shard_move_fence_seconds` stops at the cut-over write, before any
-broker has acted on it.
-
-The fence and the broker's side of it are described in
-[replication-design.md](replication-design.md#planned-handoff).
 
 #### Operator controls
 
@@ -2379,36 +1939,42 @@ a move takes `node.manage:cluster:*`, the permission that drains a node.
 | `POST /v1/placement/pause`, `POST /v1/placement/resume` | stop and restart placement's own moves |
 | `POST /v1/placement/abandon/{tenant_id}/{namespace}/{name}/{shard}` | give up a stranded shard's log and place it afresh; `?kind=cache` for a cache shard. **Loses data** |
 | `POST /v1/placement/seal/{tenant_id}/{namespace}/{name}/{shard}` | order the seal that starts a stream shard's switch to Raft. 409 `raft_unavailable` until the fleet has finalized `shard_raft`, `not_sealable` for a shard that is not active, is moving, already switched, or led by a node with no copy id among the assignment's members. A second order on a sealed shard seals it again at the next generation and gives up the first. Stream shards only. See `per-shard-raft.md`, "Moving a shard from the hybrid to Raft" |
-| `POST /v1/nodes/{node_id}/raft-copy-id` | a broker reports the Raft copy id it holds for a shard on Raft (`{"key": ..., "copy_id": n, "incarnation": i, "registered_at_millis": t, "shard_incarnation": s}`, the `incarnation` and `registered_at_millis` from the reporting process's registration; both, because a node deleted and registered again starts at incarnation 0 again). `shard_incarnation` is the stream incarnation of the copy's group; with it (metadata version 41) a shard that started on Raft takes ids too, without it only one that switched from the hybrid. Answers `changed`, false when the id was already held; 409 for a shard not on Raft, a `shard_incarnation` other than the shard's, a shard that started on Raft whose set names fewer brokers than the stream's replica count, a broker outside the set, a report from a process other than the one the node is registered as (so a delayed retry from before a restart, or from before a delete and new registration, cannot replace the id the new process reported), a target change while some registered broker has not acknowledged the placement incarnation, or a member below metadata version 36. Takes `node.manage` over the node |
-| `POST /v1/nodes/{node_id}/raft-floors` | a broker reports the committed log id of each Raft group it leads (`{"floors": [{"key": ..., "incarnation": i, "epoch": e, "index": n, "term": t}]}`, `epoch` left out while 0). Each entry sets the shard's exact last committed log id for the current epoch when higher and raises its `offset_floor`, which never drops; one for a missing or hybrid shard, another stream incarnation or reform epoch, or a higher index at a lower term is skipped and the rest still apply. Answers `raised`, how many floors moved; 400 for more than 1024 entries; 409 for the whole batch when a member is below metadata version 38. Takes `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/raft-copy-id` | a broker reports the Raft copy id it holds for a shard on Raft (`{"key": ..., "copy_id": n, "incarnation": i, "registered_at_millis": t, "shard_incarnation": s}`, the `incarnation` and `registered_at_millis` from the reporting process's registration; both, because a node deleted and registered again starts at incarnation 0 again). `shard_incarnation` is the stream incarnation of the copy's group. From metadata version 47 the body may also carry `group_epoch`, the group epoch the copy runs (left out while 0). Answers `changed`, false when the id was already held; 409 for a shard that is not a Raft shard, a `shard_incarnation` other than the shard's, a shard whose set names fewer brokers than the stream's replica count, a broker outside the set, a report from a process other than the one the node is registered as (so a delayed retry from before a restart, or from before a delete and new registration, cannot replace the id the new process reported), a `group_epoch` other than the shard's, a target change while some registered broker has not acknowledged the placement incarnation, or a member below metadata version 36. Takes `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/raft-floors` | a broker reports the committed log id of each Raft group it leads (`{"floors": [{"key": ..., "incarnation": i, "epoch": e, "index": n, "term": t}]}`, `epoch` left out while 0). Each entry sets the shard's exact last committed log id for the current epoch when higher and raises its `offset_floor`, which never drops; one for a missing shard, another stream incarnation or reform epoch, or a higher index at a lower term is skipped and the rest still apply. Answers `raised`, how many floors moved; 400 for more than 1024 entries; 409 for the whole batch when a member is below metadata version 38. Takes `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/declare-dead` | an operator declares a broker's data directory gone for good, so a Raft re-form plans without it. The control plane cannot check that the broker stopped (Down means only that heartbeats stopped), so the operator must first stop the process or fence the host and lose the disk. Records `{"node_id": ..., "storage_id": ...}` with the storage id the node is registered under, kept for good, also through a node delete; from then on a registration under that storage id, or with none from that node, is refused. Answers the record; 404 for an unknown node; 409 while the node is live or draining, when it reported no storage id, or when a member is below metadata version 42. Takes `node.manage` on `cluster:*` |
 | `GET /v1/fleet/declared-dead` | every data directory declared dead. Takes `node.view` on `cluster:*` |
+| `POST /v1/raft/reform/plans` | an operator starts a read-only re-form plan (`{"scope": "cluster"}` or `{"scope": {"node": "<id>"}}`) for the Raft stream shards in scope ("Re-forming a group" in `docs/per-shard-raft.md`). Answers `plan_id` at once; brokers are surveyed in the background. Writes nothing. With `restore` (`{"point": name, "taken_at_millis": t, "shards": [{"key": ..., "incarnation": i, "end": offset}], "offset_gap": n, "accept_short_gap": bool}`, what `felixctl raft reform plan --restore-point` sends), each shard re-forms from that backup point: a shard the point does not name, names at another incarnation, or whose base does not end at `end` is `blocked`, and the next epoch's first index is at least `end` and at least 2^14 times the control plane's clock at plan creation in Unix milliseconds plus `offset_gap` (default 2^40); the plan shows that time as `planned_at_millis`, and `taken_at_millis` is only shown. 400 for an `offset_gap` below 2^32 without `accept_short_gap`. The plan is held by the metadata Raft leader for its term; 409 when that leader runs a version without plans. Takes `node.manage` on `cluster:*` |
+| `GET /v1/raft/reform/plans/{plan_id}` | reads a plan: its `state` (`surveying`, then `done`) and per shard `state` (`surveying`, `reform`, `blocked` or `left_alone`), `reason`, `round`, `waiting_on`, and for `reform` the `plan`: source copy, base, first index, `offset_gap` for a restore, voters, learners, `marked`, `cut_by_vote`, `needs_accept_loss` and `dropped`. 404 for an unknown plan, also after a leader change: plan again. Takes `node.manage` on `cluster:*` |
+| `POST /v1/raft/reform/plans/{plan_id}/apply` | an operator applies a plan they read (`{"accept_loss": [<shard key>, ...]}`): each shard marked `reform` is stopped on every broker, planned again from the stopped copies, and written as its next epoch only if that plan equals the one read ("Applying a plan" in `docs/per-shard-raft.md`). A shard whose plan may lose acknowledged records is skipped unless its key is in `accept_loss`. A plan made before another plan whose epoch write for the shard went through ends `stale`: its first index would be lower. Answers `applying`, the number of shards that started; progress is each shard's `apply` in `GET /v1/raft/reform/plans/{plan_id}` (`stopping`, `writing`, `starting`, then `started`, `skipped`, `stale`, `changed`, `left_alone` or `failed`). 409 for an unknown or still-surveying plan. Takes `node.manage` on `cluster:*` |
+| `GET /v1/nodes/{node_id}/reform/surveys` | a broker reads the surveys its node is asked to answer: plan id, round, shard, incarnation, epoch and the probe indexes. Takes `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/reform/reports` | a broker answers surveys (`{"reports": [{"plan_id": ..., "round": n, "key": ..., "report": ...}]}`), at most 1024. An answer counts only for the current round of its plan and only from a broker that round asked; the rest are counted as `ignored`. Answers `accepted` and `ignored`. Takes `node.manage` over the node |
+| `POST /v1/nodes/{node_id}/reform/alone` | a broker that holds the only copy of a replication factor 1 group asks for its next epoch (`{"key": <shard key>, "start": <plan>}`, the plan naming this broker alone in `voters` and `starts` with no `dead`). The epoch is written only if the group is alone on the broker: replication factor 1, only this broker placed, seeded and ordered, no set change or move in flight, the broker not declared dead, and the shard still at the plan's incarnation and epoch ("A standalone broker re-forms itself" in `docs/per-shard-raft.md`). Answers the shard as written, and the same shard for a request already written; 404 for an unknown shard; 409 otherwise, and below metadata version 55. Needs the fleet feature `raft_alone_reform` finalized before a broker sends it | Takes `node.manage` over the node, which the node's own credential holds, or over `cluster:*` |
 | `POST /v1/nodes/{node_id}/seal-report` | the seal leader reports its shard's seal: the base and the copies that hold it. Answers `accepted`, true for the one report recorded for the seal; 409 `not_sealer` from any other broker. Takes `node.manage` over the node |
 | `POST /v1/nodes/{node_id}/seal-give-up` | the seal leader gives up a seal it cannot finish, and the shard opens again at the next generation. Answers `given_up`, false when a report was already recorded or the shard moved on. Takes `node.manage` over the node |
 
-A listed move has a `step` (`staged`, `fenced`, `replacing` or `restoring`),
+A listed move has a `step` (`replacing` for a set change, `restoring` for a
+replacement of a lost copy, or `leading` for an operator's move of a Raft
+shard's leader within its set, where `leader` is the member the group last
+reported leading),
 the `reason` it started (`drain`, `balance`, `operator`, `replace` or
 `restore`, stored on the
-assignment as `move_reason`), `started_at_millis`, and from the leader's
-latest report at the assignment's generation `lag_records`, `caught_up` and,
-for a fenced move, `drained`:
+assignment as `move_reason`) and `started_at_millis`:
 
 ```json
 { "paused": false,
   "items": [ { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0, "kind": "stream",
-               "leader": "broker-1", "destination": "broker-3", "step": "staged", "reason": "operator",
-               "started_at_millis": 1790000000000, "generation": 12, "lag_records": 4210,
-               "caught_up": false, "drained": false } ] }
+               "leader": "broker-1", "destination": "broker-3", "step": "replacing", "reason": "operator",
+               "started_at_millis": 1790000000000, "generation": 12 } ] }
 ```
 
-The replication listing counts a copy once it is seated, so a copy being
-added shows under `restoring` and not in `current_replicas`:
+The replication listing counts a copy once its group reports it voting, so
+a learner still catching up is not in `current_replicas`:
 
 ```json
 { "under_replicated": 1,
   "items": [ { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0, "kind": "stream",
                "leader": "broker-1", "desired_replicas": 3, "current_replicas": 2,
-               "under_replicated": true, "unavailable": ["broker-2"], "restoring": "broker-4" } ] }
+               "under_replicated": true, "unavailable": ["broker-2"] } ] }
 ```
 
 **Starting a move** takes the shard's key and a `destination`. It is refused
@@ -2416,41 +1982,40 @@ where placement would not make it: the destination not registered (404
 `unknown_node`), not live (409 `destination_not_live`), already the leader
 (`already_leader`) or at its `max_shards` cap (`at_capacity`); the shard
 already moving (`already_moving`); its leader down (`leader_unavailable`,
-failover places it); or a move limit reached (`move_limit`). A start, a
-cancel and an abandon on a shard that switched to Raft are all refused (409
-`switched`): the control plane no longer places it. On a Raft shard
-(see [Raft shards](#raft-shards)) the destination must be a member of the
-set (409 `not_a_member`), the start is the whole move (`raft_leader`), and
-it takes no move slot. Any other move is held to
-the move limits but not to a pause. From there it runs like any other move,
-through the fence and the cut-over, and a timeout abandons it the same way.
+failover places it); or a move limit reached (`move_limit`). On a Raft shard
+(see [Raft shards](#raft-shards)) the start is the whole move and takes no
+move slot: to a member it names that member leader (`raft_leader`), and
+outside the set it gives the destination the leader's seat
+(`raft_replace`). The first is refused when fewer than a majority of the
+set's members are serving (409 `member_down`), since the group's leader could
+never hand over. With one member of three down it goes ahead: it is marked as
+an operator's (`move_reason` `operator`), and the group's leader hands over
+when the destination is caught up and the caught-up voters, counting the
+leader and the destination, are a majority, which it does not do for
+placement's own names. The move ends when the group reports the destination
+leading (`raft_leader_landed`). One that has not landed after two minutes is
+given up (`raft_leader_timed_out`, counted in
+`felix_shard_moves_timed_out_total` and logged as a warning): with a member
+down the name goes back to the member the group runs. While the move is
+pending, a drain of either broker or a swap of a leaving follower on that
+shard waits for it, up to those two minutes. The second is refused
+while a member is not serving (409 `member_down`), while the group's target is not stored for its current set
+(409 `set_unsettled`), while the destination is still a learner (409
+`not_a_member`). A one-member group grows to the destination first and
+shrinks once its copy votes. A move of an in-memory
+shard is a release to the destination (see [In-memory shards](#in-memory-shards))
+and takes no move slot.
 
-**Cancelling** depends on how far the move has got:
-
-- *Before the fence*, the destination is dropped, as a timeout would, unless
-  the stream already had it as a follower or the set has three copies with it
-  (see above). A replacement drops the follower
-  it was copying in.
-- *After the fence*, the leader that stopped serves again at a new
-  generation (`retake`). Nobody else has led since the fence, so its log
-  holds every write it accepted, and writes still inside its write fence
-  land in that same log. Publishes held for the move go to it once its
-  routes show it serving; subscribers it ended with `shard_moved` looked for
-  the destination, were redirected, and resume on it at the offset they
-  were given, with nothing skipped or repeated. Refused (409
-  `leader_unavailable`) if the leader is down: failover finishes that one.
-- *After the cut-over* there is nothing to cancel (409 `not_moving`). Move
-  the shard back instead.
+**Cancelling** is refused with 409 `not_moving` for every shard placement
+writes. A Raft group's set step is one membership change its leader commits,
+and an in-memory release ends on its owner's next heartbeat, so neither is
+left in flight for an operator to take back. A move of a Raft shard's leader
+that has not landed is given up by its two-minute timeout.
 
 Every operator step is written only at the generation and placement token it
 was decided from, on whichever instance the request reached, and decided
 again from a fresh read if either moved first. So a start is held to the
-same limits as placement's own moves across instances. A cancel
-that races a cut-over therefore finds nothing to cancel, rather than handing
-the shard back to a leader missing writes the new one acknowledged
-(`FelixShardCancelStalePlanner.cfg` in `docs/formal/` is that race without
-the check). Either way a cancelled move keeps its start time, so placement
-puts the shard behind others for its next move.
+same limits as placement's own moves across instances.
 
 **Abandoning a log** is for a durable shard that placement is holding unplaced
 because every copy of its log is out of reach: its leader is not serving and
@@ -2470,9 +2035,7 @@ broker's own `node.manage:node:{id}` does not reach it.
 memory), so every instance's placement sees it on its next pass. Paused,
 placement starts no move or follower replacement of its own, drains
 included; new shards are still placed and a failed leader is still
-replaced, since those are not moves. Moves already in flight finish: a
-fenced leader has stopped serving, and freezing it there would keep its
-shard unavailable. Cancel one to stop it. While placement runs it keeps
+replaced, since those are not moves. Moves already in flight finish. While placement runs it keeps
 leadership even, so it may move a shard an operator placed by hand; pause it
 first to keep a layout that is not even.
 
@@ -2512,41 +2075,13 @@ consistent point and `next_seq` is the log position at that same point.
 An item carries `"first_assignment": true` when it is the shard's first
 assignment, the one the control plane wrote when it had none for the shard.
 It is the snapshot's counterpart of an `assigned` change: a broker that
-learns a new shard from a snapshot knows nothing came before it, and its
-joint fence fences the new set alone. The control plane finds it in its
+learns a new shard from a snapshot knows nothing came before it, and can
+open it as a new group. The control plane finds it in its
 shard change log. The in-memory and Raft stores keep the last
 `FELIX_CONTROLPLANE_CHANGE_RETENTION_MAX_ROWS` changes, so there an item
 whose `assigned` change has been trimmed is left unmarked. Only a stream or cache with an incarnation is marked. Absent never means "not first", only "not known", and a
 broker treats it as unknown. A control plane that predates the field sends
 none.
-
-**Confirmed reads.** The snapshot and the feed answer from the member's
-applied state, which a lagging Raft member serves behind.
-`GET /v1/shard-assignments/confirmed?tenant_id=&namespace=&stream=&shard=&kind=`
-answers one shard's assignment (`{"assignment": ...}`, `null` when there is
-none) read on the Raft leader after a read-index, so it is no older than any
-write acknowledged before the request. 503 means no leader confirmed it in
-time, 501 that the Raft leader predates it. A broker asks here only for a
-copy with no election promise on disk, before it takes a leader
-([#1332](https://github.com/GetFelix/felix/issues/1332)). It asks from a
-background task, one read per shard at a time and at most 16 requests at
-once, never while a peer request waits. Reads that wait for a request go
-together: `POST /v1/shard-assignments/confirmed` with
-`{"keys": [{"tenant_id", "namespace", "stream", "shard", "kind"}, ...]}`
-answers `{"items": [{"assignment": ...}, ...]}` in the same order, read on
-the Raft leader after one read-index, for up to 256 shards (a 400 past that).
-Each answer is as fresh as a single read. A control plane without the form
-answers 404 or 405, and the broker reads one shard per request, asking for
-a batch again 10 s later. A Raft leader that predates the batch is asked
-one shard at a time by the member that took the request. A new shard's copy asks nothing once its
-routing view holds the creation set of the shard's incarnation naming it
-(a shard with no incarnation still reads); a learner under
-elections is refreshed about twice a second while it takes batches
-([#1791](https://github.com/GetFelix/felix/issues/1791)). An adopted
-leader is the assignment's leader at the elected generation, so this is
-also the read that tells a broker whether the control plane has adopted an
-election. It needs
-`node.view:cluster:*`, like the feed.
 
 **Long-poll.** `changes?since=N&wait_ms=M` waits, when there is nothing new,
 for up to `M` ms (capped at 25 000, under the 30 s idle timeout common to
@@ -2558,18 +2093,16 @@ snapshot fallback are unchanged. A wait that runs out answers the same empty
 page an immediate request would have. Without `wait_ms` (or with `0`) the
 request never waits.
 
-Brokers ask to wait 20 s, so a fence or a cut-over reaches them as it is
-written. A control plane that predates `wait_ms` ignores it and answers at
-once; the broker then waits out `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS` between
-empty answers, as it did before.
+Brokers ask to wait 20 s, so a placement write reaches them as it is
+written.
 
-A waiting request holds no store connection: it re-reads the store every 50 ms,
-each read taking a connection only for itself, which is how it sees a write by
-another instance. A write by the instance serving the request (its own
-placement pass) wakes it at once rather than at the next re-check. Each
-waiting request costs about 20 small reads a second while it waits. A waiting
-request answers as soon as the instance begins to drain, so long-polls never
-hold a shutdown open.
+A waiting request holds no store connection and does not re-read the store
+while it waits. Every change recorded in the store wakes it. Under Raft a
+member's store is written only by applying committed entries, a snapshot
+install included, so a write made through another member wakes a request
+waiting here as soon as this member applies it. A waiting request answers as
+soon as the instance begins to drain, so long-polls never hold a shutdown
+open.
 
 Three things can break that, and a broker has to notice each rather than carry
 on from a checkpoint the control plane can no longer honour:
@@ -2870,15 +2403,14 @@ passes it on to clients, which is how `Client` keys its owner cache.
 Two references, two different policies, chosen rather than inherited:
 
 - **Stream**: a cascading reference. Deleting a stream removes
-  its assignments and their replica reports, because the shards no longer exist
+  its assignments, because the shards no longer exist
   and keeping ownership records for them leaves placement chasing ghosts. Each
   assignment taken is recorded as `unassigned` on the shard change log, which is
   what tells a broker leading the shard to let it go (on Raft, from metadata
   level 17). The
   in-memory and Raft stores do the same, including when the stream or cache goes
   with its namespace or tenant. On Raft that needs every member at metadata
-  level 10. Below it a stream or cache delete keeps the reports and a namespace
-  or tenant delete keeps both, on every member alike (see
+  level 10 (see
   [metadata-raft-design.md](metadata-raft-design.md#upgrading)).
 - **Node**: deliberately **no** foreign key. Deleting a node that still leads or
   replicates a shard is **rejected**, not cascaded. A cascade would delete the
@@ -2913,18 +2445,16 @@ Control plane:
 | `felix_shards_zone_unspread` | shards whose copies share a zone although brokers in other zones could hold them; non-zero means a zone is out of room or a spreading move is waiting for a slot |
 | `felix_shards_under_replicated` | shards with fewer copies on serving brokers than their replication factor |
 | `felix_shard_replicas_missing` | the copies under-replicated shards are missing between them |
-| `felix_shard_replicas_halted` | copies whose leader has stopped shipping to them |
 | `felix_shard_move_steps_total{step}` | planned-move steps written |
-| `felix_shard_moves_timed_out_total` | moves and follower replacements abandoned at the move timeout, and restores dropped as `stalled` |
+| `felix_shard_moves_timed_out_total` | operator leader moves on Raft shards given up |
 | `felix_shard_moves_waiting` | moves that could not advance in the last pass |
 | `felix_shard_assignment_write_conflicts_total` | placement writes skipped because the shard changed after the pass read it |
 | `felix_placement_writes_fenced_total` | passes and operator requests stopped because another placement write landed after they read the store |
 | `felix_placement_lease_held` | 1 while this instance holds the placement lease and runs the timed passes |
 | `felix_placement_lease_takeovers_total` | times this instance took the placement lease |
-| `felix_shard_move_duration_seconds` | histogram: stage (or fence) to cut-over, as this instance observed it |
-| `felix_shard_move_fence_seconds` | histogram: fence to cut-over, as this instance observed it |
 | `felix_shard_reconcile_failures_total` | passes that could not read the catalog at all |
 | `felix_controlplane_auth_rejected_total{reason}` | credentials turned away by any authenticated endpoint, token exchange and token refresh included: `missing_token`, `malformed_token`, `invalid_token`, `tenant_mismatch`, `forbidden`, `actor_refused` for an exchange's `actor_token` that does not verify or lacks `token.delegate`, or a gateway (on the exchange or on `/token/delegate`) whose token predates a revocation of it or that current RBAC no longer grants `token.delegate`, and `refresh_refused` for a refresh token that is unknown, expired, revoked, spent or has the wrong secret (replays and wrong secrets are also counted on their own, below). Each is also an `info` log line with the reason and the message the caller saw, never the token. A rising `invalid_token` or `forbidden` is a broker with a stale credential, or something that is not a broker |
+| `felix_audit_records_dropped_total{reason}` | audit records not committed: `rate_limited` (refusals and requests without a verified credential, over 20 a second per member), `busy` (more than 4,096 queued), `store` (the Raft write failed), `level_pending` (a member below metadata level 49), `closed` (shutting down). Each is also an `error` line at target `felix_audit` carrying the record. See `docs-site/src/content/docs/security/audit-log.md` |
 | `felix_refresh_token_grace_reuses_total` | spent refresh tokens presented again with the right secret within `FELIX_REFRESH_REUSE_GRACE_SECONDS`, answered with a working token instead of a revoked chain: retries of refreshes whose answer was lost, and concurrent refreshes. A steady rate is a client refreshing one chain from two places |
 | `felix_refresh_token_replays_total` | spent refresh tokens presented again. Each one revoked its whole rotation chain. Nobody legitimately does this, so any increase is a stolen token or a client that retried a refresh it already completed; alert on it |
 | `felix_refresh_token_bad_secret_total` | refresh tokens presented with a real token id and the wrong secret. The token is spent anyway, so guessing costs the guesser the token; any increase means someone holds half a credential |
@@ -2944,7 +2474,6 @@ Broker side:
 | `felix_broker_shard_watch_resyncs_total{reason}` | forced resnapshots: `gap_in_history` or `sequence_reset` |
 | `felix_broker_shard_watch_failures_total` | polls that failed outright |
 | `felix_broker_shard_watch_withheld_rereads_total` | snapshots taken to read again a Raft target withheld from a shard with none held |
-| `felix_broker_shard_confirmed_reads_total{outcome}` | confirmed assignment reads for a copy with no promise: `assigned`, `unassigned`, `not_served` (the routing view decides alone) or `unavailable` |
 | `felix_broker_shard_move_seconds` | histogram: a move toward this broker, from being named its destination to serving the shard |
 | `felix_broker_shard_switchover_seconds` | histogram: a move toward this broker, from the fence to serving the shard |
 | `felix_broker_shard_move_held_total` | publishes held for a move's cut-over instead of refused |
@@ -2996,7 +2525,7 @@ be a member; it is legitimately 0 during a drain.
 | `node_liveness.expiry_timeout_ms` | `FELIX_NODE_EXPIRY_TIMEOUT_MS` | 15000 |
 | `node_liveness.regrant_margin_ms` | `FELIX_NODE_REGRANT_MARGIN_MS` | a quarter of `expiry_timeout_ms` |
 | `node_liveness.sweep_interval_ms` | `FELIX_NODE_EXPIRY_SWEEP_INTERVAL_MS` | 2000 |
-| `shard_engine` | `FELIX_SHARD_ENGINE` | `hybrid` |
+| `shard_engine` | `FELIX_SHARD_ENGINE` (retired; `hybrid` is refused) | `raft` |
 
 The timeout is three intervals: one lost heartbeat is a hiccup, three is a
 pattern. Startup fails if `expiry_timeout_ms` is not greater than
@@ -3051,15 +2580,13 @@ Four reasons it is the wrong trade for Felix today:
   of "alive" next to the one that grants leases, and every disagreement
   window between them is a place to hide the split-brain that the lease
   arithmetic exists to close.
-- **Safety already does not rest on detection speed.** Data-plane failover is
-  lease-driven: the 15 s liveness timeout is the lease, so a crashed leader is
+- **Safety already does not rest on detection speed.** An in-memory shard's
+  failover is lease-driven: the 15 s liveness timeout is the lease, so a crashed owner is
   replaced only after the timeout plus the regrant margin (18.75 s after its
   last heartbeat with the defaults) and the next placement pass. That wait is
-  what keeps two brokers from leading at once. SWIM's sub-second detection
-  would accelerate a decision Felix deliberately does not take quickly. Where
-  the lease is not needed for safety, a lease-free `Quorum` stream already
-  fails over on its followers' word in about 5 s
-  (`FELIX_LEADER_SUSPECT_AFTER_MS`), with no gossip.
+  what keeps two brokers from owning it at once. SWIM's sub-second detection
+  would accelerate a decision Felix deliberately does not take quickly. A Raft
+  shard fails over when its group elects a leader, with no gossip.
 - **The scale that justifies SWIM is not this scale.** SWIM pays off in the
   hundreds-to-thousands of nodes, where heartbeat fan-in to a hub becomes the
   bottleneck. A Felix cluster is tens of brokers; the fan-in is one tiny
@@ -3069,7 +2596,7 @@ Four reasons it is the wrong trade for Felix today:
 - **False positives are already handled where it matters.** The timeout is
   three missed intervals, eviction is non-destructive (a broker re-registers
   and is placeable again), and a wrongly-expired *leader* cannot corrupt
-  anything, because its lease, not its liveness row, is what lets it write.
+  anything, because an in-memory owner's lease, not its liveness row, is what lets it write, and a Raft leader needs its group's quorum.
 
 What SWIM would genuinely add is evidence about **asymmetric reachability**: a
 broker the control plane can see but its peers cannot reads `live` in the
@@ -3077,7 +2604,7 @@ catalog while every forward to it fails. Leases keep that safe, and
 `felix_broker_shard_watch_failures_total` plus the forwarding metrics make it
 visible, but placement today cannot act on it. The cheap version of SWIM's
 insight (brokers reporting peer reachability to the control plane as an
-advisory placement input, alongside the replica-status reports they already
+advisory placement input, alongside the Raft reports they already
 send) covers that gap without a second membership protocol, and is the
 first thing to build if it starts biting in practice.
 
@@ -3193,10 +2720,10 @@ After the hold-off, in-flight requests are given
 every subsystem. Anything still running when it expires is aborted, and that is
 reported rather than logged as a clean drain.
 
-No control-plane handler long-polls: the `changes` feeds return immediately
-with whatever is committed past `since`, and waiting is the caller's loop. That
-is a shutdown property as much as an API one: a drain only has to outlast
-requests in service, never a watcher parked on a hanging poll.
+The only handler that long-polls is the shard-assignment `changes` feed, and a
+drain ends its wait at once. The other `changes` feeds return immediately with
+whatever is committed past `since`, and waiting is the caller's loop. A drain
+only has to outlast requests in service, never a watcher parked on a poll.
 
 What a drain looks like on the metrics endpoint, which outlives it:
 

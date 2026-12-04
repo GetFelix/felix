@@ -17,8 +17,7 @@ use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse, VoteRequest,
-    VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 
 use std::collections::BTreeMap;
@@ -27,11 +26,12 @@ use std::sync::Arc;
 use felix_storage::raft_log::transfer;
 
 use super::hold::Hold;
-use super::types::{Snapshot, TypeConfig, Vote};
+use super::peer::PeerClients;
+use super::types::{LogId, Snapshot, TypeConfig, Vote};
 use super::{NodeId, PeerSecurity, wire};
 
 pub(super) struct HttpNetworkFactory {
-    client: reqwest::Client,
+    clients: PeerClients,
     scheme: &'static str,
     peer_addrs: BTreeMap<NodeId, String>,
     heartbeat: Duration,
@@ -45,13 +45,14 @@ impl HttpNetworkFactory {
         heartbeat: Duration,
         hold: Arc<Hold>,
     ) -> anyhow::Result<Self> {
-        // One client, shared by every peer connection: reqwest pools per
-        // host underneath. The timeout bounds a peer that accepts and then
-        // hangs — an unanswered RPC must become an error openraft can react
-        // to, not a stuck replication task.
-        let client = security.client(std::time::Duration::from_secs(10))?;
+        // One client per member, each with its own pool, so a connection
+        // checked against one member never carries another's RPCs. The
+        // timeout bounds a peer that accepts and then hangs: an unanswered
+        // RPC must become an error openraft can react to, not a stuck
+        // replication task.
+        let clients = PeerClients::new(security, std::time::Duration::from_secs(10))?;
         Ok(Self {
-            client,
+            clients,
             scheme: security.scheme(),
             peer_addrs,
             heartbeat,
@@ -73,7 +74,7 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
         // change.
         let addr = self.peer_addrs.get(&target).unwrap_or(&node.addr);
         HttpNetwork {
-            client: self.client.clone(),
+            client: self.clients.to(target).map_err(|err| format!("{err:#}")),
             target,
             base: format!("{}://{addr}", self.scheme),
             heartbeat: self.heartbeat,
@@ -84,7 +85,9 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
 }
 
 pub(super) struct HttpNetwork {
-    client: reqwest::Client,
+    /// Only ever accepts `target`'s certificate. An error when it could not
+    /// be built, and every RPC then reads as unreachable.
+    client: Result<reqwest::Client, String>,
     target: u64,
     base: String,
     heartbeat: Duration,
@@ -157,16 +160,22 @@ impl HttpNetwork {
     #[cfg(test)]
     pub(super) fn for_tests_as(target: NodeId, addr: &str, hold: Arc<Hold>) -> Self {
         Self {
-            client: reqwest::Client::builder()
+            client: Ok(reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
-                .expect("client"),
+                .expect("client")),
             target,
             base: format!("http://{addr}"),
             heartbeat: Duration::from_millis(150),
             hold,
             acknowledged: None,
         }
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, Unreachable<TypeConfig>> {
+        self.client
+            .as_ref()
+            .map_err(|why| Unreachable::new(&std::io::Error::other(why.clone())))
     }
 
     /// The peer's answer, its refusal included.
@@ -180,7 +189,8 @@ impl HttpNetwork {
         Resp: serde::de::DeserializeOwned,
     {
         let url = format!("{}{}", self.base, super::peer_route(path));
-        self.answer(self.client.post(url).json(request)).await
+        let client = self.client().map_err(RPCError::Unreachable)?;
+        self.answer(client.post(url).json(request)).await
     }
 
     async fn answer<Resp>(
@@ -240,17 +250,20 @@ impl HttpNetwork {
 
     /// Entries and snapshots go only to a member not known to be below the
     /// group's floor ([`super::hold`]); otherwise it reads as unreachable.
-    fn hold_back(&self) -> Result<(), Unreachable<TypeConfig>> {
+    fn hold_back(&self, entries: &[super::types::Entry]) -> Result<(), Unreachable<TypeConfig>> {
         self.hold
-            .check(self.target)
+            .check(self.target, entries)
             .map_err(|held| Unreachable::new(&held))
     }
 
     /// Settle a fresh mark with a probe of this member alone, off the send
     /// path.
     fn ask(&self) {
+        let Ok(client) = self.client.clone() else {
+            return;
+        };
         let hold = Arc::clone(&self.hold);
-        let (client, base, target) = (self.client.clone(), self.base.clone(), self.target);
+        let (base, target) = (self.base.clone(), self.target);
         tokio::spawn(async move { hold.ask(target, &client, &base).await });
     }
 
@@ -322,16 +335,14 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
         mut rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        if let Err(held) = self.hold_back() {
+        if let Err(held) = self.hold_back(&rpc.entries) {
             if !rpc.entries.is_empty() {
                 return Err(RPCError::Unreachable(held));
             }
-            // An empty append is a heartbeat, which openraft sends only while
-            // nothing else is queued for this member: it is caught up and
-            // nothing new has been written. Once entries are held, openraft
-            // retries them and sends no heartbeat. Without the commit index
-            // the member applies nothing, not even entries it was fed before
-            // the hold.
+            // An empty append is a heartbeat, which openraft sends whether or
+            // not entries for this member are held. It carries no entry to
+            // decode, and without the commit index the member applies
+            // nothing, not even entries it was fed before the hold.
             rpc.leader_commit = None;
         }
         let request = wire::AppendEntriesRequest {
@@ -371,20 +382,12 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
             }
             _ => {}
         }
-        let response = match response {
-            wire::AppendEntriesResponse::Success => AppendEntriesResponse::Success,
-            wire::AppendEntriesResponse::PartialSuccess(matched) => {
-                AppendEntriesResponse::PartialSuccess(wire::lib_log_id(matched))
-            }
-            wire::AppendEntriesResponse::Conflict => AppendEntriesResponse::Conflict,
-            wire::AppendEntriesResponse::HigherVote(vote) => {
-                AppendEntriesResponse::HigherVote(vote.into())
-            }
-        };
-        Ok(
-            response
-                .into_append_result(rpc.prev_log_id, wire::lib_log_id(last).or(rpc.prev_log_id)),
-        )
+        // A peer that claims a conflict on an empty prefix is broken.
+        // Unreachable makes openraft back off rather than retry it at once.
+        append_result(response, rpc.prev_log_id, wire::lib_log_id(last)).ok_or_else(|| {
+            let err = std::io::Error::other("conflict reported with no prev_log_id");
+            RPCError::Unreachable(Unreachable::new(&err))
+        })
     }
 
     async fn vote(
@@ -417,7 +420,8 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        self.hold_back()?;
+        // Built from applied state, so the applied floor covers it.
+        self.hold_back(&[])?;
         let head = wire::SnapshotHead {
             vote: (&vote).into(),
             meta: (&snapshot.meta).into(),
@@ -428,7 +432,7 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
         let body = snapshot_body(&head, snapshot.snapshot, progress.clone());
         let url = format!("{}{}", self.base, super::peer_route("install-snapshot"));
         let request = self
-            .client
+            .client()?
             .post(url)
             .timeout(NO_TOTAL_LIMIT)
             .body(reqwest::Body::wrap_stream(body));
@@ -457,6 +461,26 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
     fn backoff(&self) -> Option<Backoff> {
         Some(Backoff::new(backoff_delays(self.heartbeat)))
     }
+}
+
+/// openraft's result for `response` to an append from `prev` that ends at
+/// `last`. Success acknowledges everything sent, or `prev` for a heartbeat. A
+/// conflict is always at `prev`, and an empty prefix cannot conflict, so a
+/// peer that claims one gets `None`.
+fn append_result(
+    response: wire::AppendEntriesResponse,
+    prev: Option<LogId>,
+    last: Option<LogId>,
+) -> Option<AppendResult<TypeConfig>> {
+    Some(match response {
+        wire::AppendEntriesResponse::Success => Ok(last.or(prev)),
+        wire::AppendEntriesResponse::PartialSuccess(matched) => Ok(wire::lib_log_id(matched)),
+        wire::AppendEntriesResponse::Conflict => Err(AppendError::Conflict {
+            log_id: prev?,
+            hint: None,
+        }),
+        wire::AppendEntriesResponse::HigherVote(vote) => Err(AppendError::HigherVote(vote.into())),
+    })
 }
 
 #[cfg(test)]

@@ -25,9 +25,8 @@
 
 use felix_storage::log::{LogConfig, RecordMark};
 use felix_storage::segment::format::{
-    GENERATION_HEADER_LEN, GENERATION_VERSION, MAX_PAYLOAD_BYTES, RECORD_HEADER_LEN,
-    SEGMENT_HEADER_LEN, SegmentHeader, decode_record, decode_record_in, encode_record,
-    encode_record_at,
+    MAX_PAYLOAD_BYTES, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
+    encode_record, encode_record_at,
 };
 use felix_storage::segment::{ScanStart, scan_segment};
 use felix_storage::{CorruptionKind, StorageError, segment};
@@ -112,9 +111,7 @@ fn v9_mark(rng: &mut Rng) -> RecordMark {
 /// [`build_segment`] at v9, with generations that rise at random and some
 /// records of the v9 kinds.
 fn build_v9_segment(rng: &mut Rng, count: usize, max_payload: usize) -> Vec<u8> {
-    let mut bytes = SegmentHeader::at_version(0, 1, GENERATION_VERSION)
-        .encode()
-        .to_vec();
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
     let mut generation = rng.next_u64() % 1000;
     for offset in 0..count {
         let payload = rng.bytes_below(max_payload);
@@ -122,7 +119,7 @@ fn build_v9_segment(rng: &mut Rng, count: usize, max_payload: usize) -> Vec<u8> 
         let mark = v9_mark(rng);
         encode_record_at(
             &mut bytes,
-            Some(generation),
+            generation,
             offset as u64,
             offset as u64 * 7,
             &payload,
@@ -174,8 +171,8 @@ fn a_corrupt_length_field_is_rejected_before_allocation() {
         // Give the header a valid checksum, or the length is rejected as
         // untrustworthy before its magnitude is ever considered — which is
         // itself correct, but not what this test is probing.
-        let header_crc = crc32_of(&bytes[0..20]);
-        bytes[20..24].copy_from_slice(&header_crc.to_be_bytes());
+        let header_crc = crc32_of(&bytes[0..28]);
+        bytes[28..32].copy_from_slice(&header_crc.to_be_bytes());
 
         // With both producer-mark bits set the word is refused as impossible
         // flags instead, which is just as early.
@@ -394,14 +391,13 @@ fn arbitrary_bytes_never_panic_the_v9_record_decoder() {
     let mut rng = Rng::new(0x9_F0CA);
     for iteration in 0..20_000 {
         let bytes = rng.bytes_below(112);
-        if let Ok((decoded, consumed)) = decode_record_in(&bytes, GENERATION_VERSION) {
-            assert!(decoded.header.generation.is_some(), "iteration {iteration}");
+        if let Ok((decoded, consumed)) = decode_record(&bytes) {
             assert_eq!(
                 consumed,
                 decoded.header.encoded_len(),
                 "iteration {iteration}"
             );
-            assert!(consumed >= GENERATION_HEADER_LEN, "iteration {iteration}");
+            assert!(consumed >= RECORD_HEADER_LEN, "iteration {iteration}");
         }
     }
 }
@@ -418,7 +414,7 @@ fn every_encoded_v9_record_round_trips() {
         let mut bytes = Vec::new();
         let written = encode_record_at(
             &mut bytes,
-            Some(generation),
+            generation,
             offset,
             rng.next_u64(),
             &payload,
@@ -426,10 +422,10 @@ fn every_encoded_v9_record_round_trips() {
             None,
             &mark,
         );
-        let (decoded, consumed) = decode_record_in(&bytes, GENERATION_VERSION)
-            .unwrap_or_else(|err| panic!("iteration {iteration}: {err}"));
+        let (decoded, consumed) =
+            decode_record(&bytes).unwrap_or_else(|err| panic!("iteration {iteration}: {err}"));
         assert_eq!(consumed, written);
-        assert_eq!(decoded.header.generation, Some(generation));
+        assert_eq!(decoded.header.generation, generation);
         assert_eq!(decoded.header.offset, offset);
         assert_eq!(decoded.payload.as_ref(), payload.as_slice());
         assert_eq!(decoded.headers.as_deref(), headers.as_deref());
@@ -447,7 +443,7 @@ fn a_single_flipped_bit_in_a_v9_record_is_always_detected() {
         let mut bytes = Vec::new();
         encode_record_at(
             &mut bytes,
-            Some(rng.next_u64()),
+            rng.next_u64(),
             rng.next_u64(),
             rng.next_u64(),
             &payload,
@@ -458,10 +454,10 @@ fn a_single_flipped_bit_in_a_v9_record_is_always_detected() {
         let position = rng.below(bytes.len());
         let bit = 1u8 << rng.below(8);
         bytes[position] ^= bit;
-        if let Ok((decoded, _)) = decode_record_in(&bytes, GENERATION_VERSION) {
+        if let Ok((decoded, _)) = decode_record(&bytes) {
             panic!(
                 "iteration {iteration}: flipping bit {bit:#04b} at byte {position} went \
-                 undetected (generation {:?})",
+                 undetected (generation {})",
                 decoded.header.generation
             );
         }
@@ -530,6 +526,95 @@ async fn recovery_of_v9_directories_never_panics() {
         std::fs::write(dir.path().join(segment::segment_file_name(0)), bytes).expect("write");
         match felix_storage::DiskLog::open(dir.path(), "fuzz/shard/0", config()) {
             Ok(_) | Err(StorageError::Corruption(_)) | Err(StorageError::Io(_)) => {}
+            Err(other) => panic!("iteration {iteration}: unexpected error kind: {other}"),
+        }
+    }
+}
+
+/// A frame segment of `count` batches with pseudo-random records.
+fn build_frame_segment(rng: &mut Rng, count: usize) -> Vec<u8> {
+    use bytes::Bytes;
+    use felix_storage::segment::frame::{
+        Frame, FrameBody, FrameKind, FrameRecord, FrameSegmentHeader, encode_frame,
+    };
+    let mut bytes = FrameSegmentHeader {
+        base_offset: 40,
+        first_index: 3,
+        created_at_micros: 1,
+    }
+    .encode()
+    .to_vec();
+    let mut offset = 40;
+    for i in 0..count {
+        let records: Vec<FrameRecord> = (0..rng.below(4))
+            .map(|_| FrameRecord {
+                timestamp_micros: rng.next_u64(),
+                payload: Bytes::from(rng.bytes_below(24)),
+                headers: (rng.below(2) == 0).then(|| Bytes::from(rng.bytes_below(8))),
+                publisher: (rng.below(2) == 0).then(|| Bytes::from(rng.bytes_below(8))),
+            })
+            .collect();
+        let frame = Frame {
+            kind: if records.is_empty() {
+                FrameKind::Blank
+            } else {
+                FrameKind::Data { producer: None }
+            },
+            index: 3 + i as u64,
+            generation: 1,
+            base_offset: offset,
+            body: if records.is_empty() {
+                FrameBody::Opaque(Bytes::new())
+            } else {
+                FrameBody::Records(records)
+            },
+        };
+        offset = frame.end_offset().expect("end");
+        encode_frame(&mut bytes, &frame);
+    }
+    bytes
+}
+
+#[test]
+fn damaging_a_frame_segment_keeps_whole_frames_or_refuses() {
+    use felix_storage::segment::TailRepair;
+    use felix_storage::segment::frame::scan::scan_frames;
+    use felix_storage::segment::frame::{FRAME_SEGMENT_HEADER_LEN, decode_frame, encode_frame};
+
+    let mut rng = Rng::new(0xF4A3E);
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("frames.log");
+    for iteration in 0..300 {
+        let frames = 1 + rng.below(6);
+        let mut bytes = build_frame_segment(&mut rng, frames);
+        if rng.below(2) == 0 {
+            let at = rng.below(bytes.len());
+            bytes[at] ^= 1u8 << rng.below(8);
+        } else {
+            let keep = rng.below(bytes.len() + 1);
+            bytes.truncate(keep);
+        }
+        // Whatever decodes as a frame is exactly what the encoder writes.
+        let body = &bytes[(FRAME_SEGMENT_HEADER_LEN as usize).min(bytes.len())..];
+        if let Ok((frame, used)) = decode_frame(body) {
+            let mut again = Vec::new();
+            encode_frame(&mut again, &frame);
+            assert_eq!(again.as_slice(), &body[..used as usize]);
+        }
+        std::fs::write(&path, &bytes).expect("write");
+        let repair = TailRepair {
+            checksum_tail: rng.below(2) == 0,
+            unsynced_from: None,
+        };
+        match scan_frames(&path, 0, "fuzz/shard/0", 64, repair) {
+            Ok(scan) => {
+                assert!(scan.valid_bytes <= bytes.len() as u64, "{iteration}");
+                assert_eq!(scan.next_index - 3, scan.frame_count, "{iteration}");
+                if scan.torn_tail.is_none() {
+                    assert_eq!(scan.valid_bytes, bytes.len() as u64, "{iteration}");
+                }
+            }
+            Err(StorageError::Corruption(detail)) => assert!(detail.site.position.is_some()),
             Err(other) => panic!("iteration {iteration}: unexpected error kind: {other}"),
         }
     }

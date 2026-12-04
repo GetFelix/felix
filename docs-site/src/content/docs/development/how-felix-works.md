@@ -82,7 +82,7 @@ Every hop above is a named thing in the code. [Internals: Publish](/development/
 [Internals: Subscribe](/development/internals-subscribe/) walk the publish and
 subscribe halves in order.
 
-The important architectural boundary is:
+The crate boundaries are:
 
 - `crates/server/felix-broker/src/` contains the transport-independent broker core.
 - `services/felix-broker-service/src/` turns that core into a network service.
@@ -186,8 +186,8 @@ They improve capacity; they do not change Felix's delivery semantics.
 QUIC gives reliable byte streams but does not say where one Felix message ends.
 Felix adds a 12-byte frame header (magic, version, flags, payload length) in
 `crates/protocol/felix-wire/src/client/`. Control messages (`Auth`,
-`Subscribe`, acknowledged publishes, cache requests, errors) are JSON. The hot
-paths use binary frames, selected by flag bits in the header, and the shared
+`Subscribe`, cache requests, errors) are JSON. Publishes and event delivery
+use binary frames, selected by flag bits in the header, and the shared
 event encoder writes each payload once for every subscriber. A flag bit
 the receiver does not know is rejected, because it would change the layout of
 the body.
@@ -345,7 +345,7 @@ fanout copies nothing: one `DeliveryEnvelope` is shared by every subscriber.
 
 `felix_wire::AckMode` has `None`, `PerMessage`, and `PerBatch`.
 
-The important distinction is broker configuration:
+What an acknowledgement means depends on broker configuration:
 
 - Unset, a durable stream acknowledges after commit and an in-memory stream on
   enqueue. `PublishContext::ack_durable_on_commit` carries the durable half,
@@ -411,7 +411,7 @@ live stream, with nothing lost between them. The steps are in
 
 ## 12. Ordering guarantees
 
-Ordering must be described at a specific boundary:
+Ordering holds at specific boundaries:
 
 - One client publish worker writes requests in queue order.
 - `HashStream` keeps one logical stream on one client worker.
@@ -542,7 +542,7 @@ all in the running system and have their own pages under
 [status table](/getting-started/what-felix-is-for/) says what is complete
 and what is partial.
 
-Two local gaps are worth knowing while reading the code:
+Two gaps to know about while reading the code:
 
 - `sub_stream_mode = hashed_pool` is accepted in configuration, but
   `handle_subscribe_message` records a fallback
@@ -591,7 +591,7 @@ once per subscriber.
 
 ## 19. How to study the code
 
-Read in this order and follow each symbol with editor "go to definition":
+Read in this order, using your editor's "go to definition" on each symbol:
 
 1. `crates/protocol/felix-wire/src/client/`
    - `FrameHeader`

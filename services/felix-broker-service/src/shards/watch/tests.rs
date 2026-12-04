@@ -31,6 +31,13 @@ fn assignment(shard: u32, leader: &str, generation: u64) -> ShardAssignment {
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     }
 }
 
@@ -107,6 +114,13 @@ fn targeted(incarnation: u64, counter: u64, withheld: bool) -> ShardAssignment {
             members: [("broker-a".to_string(), counter)].into_iter().collect(),
         }),
         targets_withheld: withheld,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
         ..assignment(0, "broker-a", 3)
     }
 }
@@ -151,6 +165,176 @@ fn a_raft_target_stored_in_place_is_applied() {
     };
     assert!(!owned.apply(&key(0), Some(moved)));
     assert_eq!(target_of(&owned), (Some((1, 2)), false));
+}
+
+/// `assignment(0, "broker-a", 3)` as a re-form at group epoch `epoch`
+/// records it.
+fn reformed(epoch: u64) -> ShardAssignment {
+    ShardAssignment {
+        placed: Some(PlacedEpoch {
+            epoch,
+            ..Default::default()
+        }),
+        raft_bases: Some(RaftBases {
+            incarnation: 0,
+            bases: (1..=epoch)
+                .map(|e| RaftEpochBase {
+                    base_last: None,
+                    first_index: e << 20,
+                })
+                .collect(),
+        }),
+        raft_seed: Some(RaftVoters {
+            incarnation: 0,
+            epoch,
+            members: [("broker-a".to_string(), epoch)].into_iter().collect(),
+            starts: Default::default(),
+        }),
+        ..assignment(0, "broker-a", 3)
+    }
+}
+
+/// A re-form's epoch write is stored in place, at the generation the shard
+/// already has. Dropped, the broker never sees the epoch and its stopped
+/// copies wait for good; a late copy of an earlier epoch must not land.
+#[test]
+fn a_reformed_epoch_stored_in_place_is_applied() {
+    let mut owned = ShardOwnership::default();
+    assert!(owned.apply(&key(0), Some(assignment(0, "broker-a", 3))));
+    assert!(owned.apply(&key(0), Some(reformed(1))), "the epoch write");
+    let held = owned.get(&key(0)).expect("present");
+    assert_eq!(held.group_epoch(), 1);
+    assert_eq!(held.epoch_bases().map(|bases| bases.len()), Some(1));
+    assert_eq!(held.raft_seed.as_ref().map(|seed| seed.epoch), Some(1));
+    assert!(!owned.apply(&key(0), Some(reformed(1))), "a duplicate");
+    assert!(owned.apply(&key(0), Some(reformed(2))));
+    assert!(!owned.apply(&key(0), Some(reformed(1))), "a late copy");
+    assert!(
+        !owned.apply(&key(0), Some(assignment(0, "broker-a", 3))),
+        "a late copy from before the re-form"
+    );
+    assert_eq!(owned.get(&key(0)).expect("present").group_epoch(), 2);
+
+    // Epochs of another incarnation are another group's: a later one is
+    // not newer.
+    let mut owned = ShardOwnership::default();
+    let recreated = ShardAssignment {
+        incarnation: 1,
+        ..assignment(0, "broker-a", 3)
+    };
+    assert!(owned.apply(&key(0), Some(recreated)));
+    assert!(
+        !owned.apply(&key(0), Some(reformed(3))),
+        "an earlier incarnation's epoch"
+    );
+    assert_eq!(owned.get(&key(0)).expect("present").group_epoch(), 0);
+}
+
+/// `reformed(epoch)` without a seed, as an abandon writes its epoch.
+fn unseeded(epoch: u64) -> ShardAssignment {
+    ShardAssignment {
+        raft_seed: None,
+        ..reformed(epoch)
+    }
+}
+
+fn seed_of(owned: &ShardOwnership) -> Option<RaftVoters> {
+    owned.get(&key(0)).expect("present").raft_seed.clone()
+}
+
+/// An abandon writes its epoch with no seed; the first copy id report then
+/// seeds it in place, at the same generation and epoch. Dropped, the
+/// abandoned shard's blank copy never starts. A seed already held, one of
+/// another incarnation, or one of an older epoch must not land.
+#[test]
+fn a_seed_written_in_place_for_the_held_epoch_is_applied() {
+    let mut owned = ShardOwnership::default();
+    assert!(owned.apply(&key(0), Some(assignment(0, "broker-a", 3))));
+    assert!(owned.apply(&key(0), Some(unseeded(2))), "the abandon");
+    assert_eq!(seed_of(&owned), None);
+
+    let mut stale = reformed(2);
+    stale.raft_seed.as_mut().expect("seeded").epoch = 1;
+    assert!(!owned.apply(&key(0), Some(stale)), "an older epoch's seed");
+    let mut other = reformed(2);
+    other.raft_seed.as_mut().expect("seeded").incarnation = 1;
+    assert!(
+        !owned.apply(&key(0), Some(other)),
+        "another incarnation's seed"
+    );
+    assert_eq!(seed_of(&owned), None);
+
+    assert!(owned.apply(&key(0), Some(reformed(2))), "the seed");
+    let seeded = reformed(2).raft_seed;
+    assert_eq!(seed_of(&owned), seeded);
+
+    let mut different = reformed(2);
+    different.raft_seed.as_mut().expect("seeded").members =
+        [("broker-b".to_string(), 7)].into_iter().collect();
+    assert!(!owned.apply(&key(0), Some(different)), "a second seed");
+    assert!(
+        !owned.apply(&key(0), Some(unseeded(2))),
+        "a late unseeded copy"
+    );
+    assert_eq!(seed_of(&owned), seeded);
+}
+
+/// `assignment(0, "broker-a", 3)` with a floor at `epoch` and `index`, at
+/// `incarnation`.
+fn floored(incarnation: u64, epoch: u64, index: u64) -> ShardAssignment {
+    ShardAssignment {
+        raft_floor: Some(RaftFloor {
+            incarnation,
+            offset_floor: index,
+            epoch,
+            index,
+        }),
+        ..assignment(0, "broker-a", 3)
+    }
+}
+
+fn floor_of(owned: &ShardOwnership) -> Option<(u64, u64)> {
+    let held = owned.get(&key(0)).expect("present");
+    held.raft_floor.map(|floor| (floor.epoch, floor.index))
+}
+
+/// A leader's floor report is stored in place, within an epoch too. Held
+/// stale, a re-form planned from it is refused as the floor raised; a late
+/// copy or another incarnation's floor must not land.
+#[test]
+fn a_raft_floor_raised_in_place_is_applied() {
+    let mut owned = ShardOwnership::default();
+    assert!(owned.apply(&key(0), Some(assignment(0, "broker-a", 3))));
+    assert!(
+        owned.apply(&key(0), Some(floored(0, 0, 10))),
+        "the first floor"
+    );
+    assert!(
+        owned.apply(&key(0), Some(floored(0, 0, 20))),
+        "raised in the epoch"
+    );
+    assert_eq!(floor_of(&owned), Some((0, 20)));
+    assert!(
+        !owned.apply(&key(0), Some(floored(0, 0, 20))),
+        "a duplicate"
+    );
+    assert!(
+        !owned.apply(&key(0), Some(floored(0, 0, 10))),
+        "a late copy"
+    );
+    assert!(
+        owned.apply(&key(0), Some(floored(0, 1, 5))),
+        "a later epoch's first floor"
+    );
+    assert!(
+        !owned.apply(&key(0), Some(floored(0, 0, 30))),
+        "an earlier epoch"
+    );
+    assert!(
+        !owned.apply(&key(0), Some(floored(1, 2, 50))),
+        "another incarnation's floor"
+    );
+    assert_eq!(floor_of(&owned), Some((1, 5)));
 }
 
 /// Versions order by placement incarnation before counter: a restore
@@ -374,6 +558,13 @@ fn cache_assignment(shard: u32, leader: &str, generation: u64) -> ShardAssignmen
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     }
 }
 
@@ -475,6 +666,34 @@ fn an_assignment_carries_a_raft_target_when_sent() {
     assert_eq!(
         target.members.into_iter().collect::<Vec<_>>(),
         [("broker-a".to_string(), 11), ("broker-b".to_string(), 12)]
+    );
+}
+
+/// The formed mark decodes as the control plane sends it. An item without
+/// one, as every control plane that predates it sends, has none and encodes
+/// without the field.
+#[test]
+fn an_assignment_carries_the_formed_mark_when_sent() {
+    let old = r#"{"tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+        "leader": "broker-a", "generation": 1, "state": "active"}"#;
+    let old: ShardAssignment = serde_json::from_str(old).expect("an item without a mark");
+    assert_eq!(old.raft_formed, None);
+    assert!(
+        !serde_json::to_string(&old)
+            .expect("encode")
+            .contains("raft_formed")
+    );
+
+    let new = r#"{"tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+        "leader": "broker-a", "generation": 1, "state": "active",
+        "raft_formed": {"incarnation": 2, "epoch": 1}}"#;
+    let new: ShardAssignment = serde_json::from_str(new).expect("an item with a mark");
+    assert_eq!(
+        new.raft_formed,
+        Some(super::RaftFormed {
+            incarnation: 2,
+            epoch: 1
+        })
     );
 }
 
@@ -1060,6 +1279,112 @@ async fn a_withheld_target_is_read_again_until_it_is_not() {
         open.load(Ordering::SeqCst),
         "the withheld change was served"
     );
+}
+
+/// **A target written right after a change that moved nothing here comes
+/// through the watch, not the interval (#3339).** After a set change the
+/// control plane writes each broker's copy id in place; the first moves
+/// nothing on a broker that holds no target, and the one that completes the
+/// target lands right after. The interval is far longer than the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_right_after_a_change_that_moved_nothing_is_not_held_to_the_interval() {
+    use axum::{Json, Router, routing::get};
+
+    let shard = |extra: serde_json::Value| {
+        let mut item = serde_json::json!({
+            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+            "leader": "b1", "replicas": ["b2"], "generation": 2, "state": "active"
+        });
+        item.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        item
+    };
+    let change = move |seq: u64, extra: serde_json::Value| {
+        serde_json::json!({
+            "items": [{
+                "seq": seq,
+                "op": "updated",
+                "key": { "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0 },
+                "assignment": shard(extra),
+            }],
+            "next_seq": seq + 1
+        })
+    };
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get(move || async move {
+                Json(serde_json::json!({ "items": [shard(serde_json::json!({}))], "next_seq": 10 }))
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    match query.get("since").map(String::as_str) {
+                        // The first copy id: the same view again.
+                        Some("10") => Json(change(10, serde_json::json!({}))),
+                        // The second completes the target.
+                        Some("11") => Json(change(
+                            11,
+                            serde_json::json!({ "target": {
+                                "version": { "incarnation": 1, "counter": 1 },
+                                "members": { "b1": 7, "b2": 8 }
+                            }}),
+                        )),
+                        _ => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Json(serde_json::json!({ "items": [], "next_seq": 12 }))
+                        }
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::clone(&ownership),
+        Arc::new(Notify::new()),
+        Duration::from_secs(60),
+        None,
+        true,
+        shutdown.clone(),
+    ));
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(target) = ownership
+                .read()
+                .await
+                .get(&key(0))
+                .and_then(|held| held.target.clone())
+            {
+                return target;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    let target = got.expect("the target waited for the watch interval");
+    assert_eq!(target.members.get("b2"), Some(&8));
 }
 
 /// **Re-reads back off and stop once every target-less shard has a

@@ -4,7 +4,7 @@ title: "Benchmarks"
 
 Felix ships a reproducible benchmark harness (`latency-demo`) that measures
 end-to-end pub/sub performance (client publish → broker fanout → client
-delivery) over real QUIC connections with TLS 1.3. This page covers the
+delivery) over real QUIC connections with TLS 1.3. It covers the
 methodology, current results, the transport settings that matter, and how to
 compare Felix against other pub/sub systems fairly.
 
@@ -17,12 +17,16 @@ Performance](/features/v060-performance/).
 
 ## Running the benchmark
 
+The matrix and the PR perf gate build `latency-demo` with release features plus
+`demo`. Results recorded before that change were built with `--all-features`
+(perf_debug, telemetry and fault injection on), so the history steps there.
+
 ```bash
 # Full matrix: latency-focused (batch=1) then throughput-focused (batch=64)
-cargo run --release -p felix-broker-service --bin latency-demo --all-features
+cargo run --release -p felix-broker-service --bin latency-demo --features demo
 
 # Single case
-cargo run --release -p felix-broker-service --bin latency-demo --all-features -- \
+cargo run --release -p felix-broker-service --bin latency-demo --features demo -- \
   --warmup 500 --total 20000 --payload 1024 --fanout 10 --batch 64
 ```
 
@@ -45,8 +49,8 @@ The harness enforces the following:
   quietly reported as shedding. A number measured while shedding load is not
   a valid throughput or latency number.
 - **Latency mode measures per-message RTT.** The latency profile (batch = 1)
-  publishes with per-message acks, measuring full round-trip behavior rather
-  than fire-and-forget enqueue rates.
+  publishes with per-message acks, so it measures the full round trip and
+  not fire-and-forget enqueue rates.
 - **Warmup excluded.** Handshake, stream setup, path-MTU discovery, and
   congestion ramp are absorbed by warmup messages before measurement starts.
 - **Fanout counted explicitly.** `delivered throughput` counts every
@@ -54,13 +58,13 @@ The harness enforces the following:
 
 ### A run must exceed the send window
 
-This is the easiest way to publish a wrong throughput number. Any batched run
-whose total volume fits inside the 64 MiB QUIC connection send window is
-absorbed by buffers before backpressure appears, so the harness reports
-buffer-fill rate rather than sustained throughput. A 1 KiB run once appeared to
+This is the easiest way to publish a wrong throughput number. Buffers absorb any
+batched run whose total volume fits inside the 64 MiB QUIC connection send window
+before backpressure appears, so the harness reports
+buffer-fill rate and not sustained throughput. A 1 KiB run once appeared to
 do 358 MB/s and actually sustained 74.9 MB/s.
 
-Two guards now exist. `latency-demo` prints a warning when a `batch > 1` run's
+Two guards catch this. `latency-demo` prints a warning when a `batch > 1` run's
 volume is within ~2× the send window, and the matrix runner scales message
 count per payload so every throughput cell clears it. Rule of thumb when
 running by hand: **`payload × total` should comfortably exceed 128 MiB.**
@@ -86,7 +90,7 @@ sustained rates rather than buffer-fill (see
 
 ### Latency profile (batch = 1, per-message ack)
 
-Table: medians of 5–10 trials per cell from the full matrix. Charts: refreshed
+Table: medians of 5 to 10 trials per cell from the full matrix. Charts: refreshed
 from the post-fix `task perf:fast` session (3 trials per cell); the two agree
 within noise.
 
@@ -101,10 +105,10 @@ within noise.
 
 ![Latency profile p99 by payload and publisher preset, fanout 10](/charts/latency_demo/balanced/f10_b1_json_a8b3321b_p99.svg)
 
-Fanout-10 tails improved sharply with the transport scheduling work: p99 went
-from ~1.05–1.13 ms to 278–399 µs, and p999 from 1.32–2.09 ms to 340–483 µs.
-That is roughly 3–4× better tail latency at fanout 10. Fanout 1 also improved
-(p99 199–212 µs → 165–176 µs). This profile is stable: 85% of cells hold a
+The transport scheduling work cut fanout-10 tails sharply: p99 went
+from ~1.05 to 1.13 ms to 278 to 399 µs, and p999 from 1.32 to 2.09 ms to 340 to 483 µs.
+That is roughly 3 to 4× better tail latency at fanout 10. Fanout 1 also improved
+(p99 199 to 212 µs → 165 to 176 µs). This profile is stable, with 85% of cells holding a
 p90/p10 trial spread under 1.5×.
 
 ### Throughput profile (batch = 64, binary, lossless, zero drops)
@@ -123,7 +127,7 @@ The pre-fix ceiling was ~73 MB/s, flat across every payload size. Against
 that, this is roughly a **7× improvement**, and the byte rate now rises with
 payload size instead of pinning to a constant.
 
-These are macOS figures, and the ceiling they describe is a macOS pathology.
+These are macOS figures, and the old ceiling was specific to macOS.
 Spot-checked on Linux (4-CPU container, 1 KiB × batch 64 × fanout 1), the
 *pre-fix* baseline already sustains ~628 K msg/s ≈ 643 MB/s, which is above
 what macOS reaches with every fix applied. The dedicated I/O runtime pool is
@@ -135,7 +139,7 @@ EPYC cores, Ubuntu 24.04): **1.17 GB/s** at 4 KiB × batch 64 × fanout 1, about
 2.3× the macOS figure above at the same shape. That run also uncovered a
 delivery-stalling defect in the loopback MTU guarantee on Linux, now fixed by
 capping the guaranteed size at 4 KiB off macOS. No Linux table is published
-here yet: those numbers came from direct harness invocations rather than a full
+here yet. Those numbers came from direct harness invocations, not a full
 `run_latency_matrix.py` session, so they lack the per-run provenance every row
 on this page carries. The [performance case study](/features/performance-case-study/)
 has the measurements and their caveats.
@@ -146,12 +150,12 @@ Trial-to-trial spread is this narrow because of the path-MTU fix in the
 congestive loss burst during ramp-up could trip QUIC's MTU black-hole
 detector and pin a connection at a 1200-byte MTU for the rest of the run.
 That multiplied datagrams (and syscalls) by ~13× and made roughly one run in
-three land 5–6× low. The fix also roughly doubled the 256 B row, by taking
+three land 5 to 6× low. The fix also roughly doubled the 256 B row, by taking
 the MTU discovery ramp out of short runs.
 
 Anything published here is still a median of several trials. Looking at the
-spread across trials is what exposed the defect, where averaging would have
-hidden it.
+spread across trials exposed the defect, which averaging would have
+hidden.
 :::
 
 ![Delivered payload MB/s by payload and publisher preset, fanout 1](/charts/latency_demo/balanced/f1_b64_binary_a8b3321b_delivered_mb_per_s.svg)
@@ -196,27 +200,27 @@ in particular have not been re-measured on the fixed pipeline.
 | 4 KiB | 10 | ~107 K | 499–561 K | 566–590 K |
 
 Every row completes with `delivery drops 0`, so these are sustainable rates
-under end-to-end backpressure rather than burst rates measured while
+under end-to-end backpressure, not burst rates measured while
 shedding load. Rates
 count subscriber deliveries. The Linux 4 KiB × fanout 10 binary result delivers
 about **2.3 GB/s** of payload.
 
 The 1 KiB × fanout 10 Linux figures are averages of five interleaved runs:
 JSON averaged 1.541 M msg/s and binary averaged 1.569 M msg/s. Binary won three
-of five runs, but the averages are within 2%, confirming that the earlier
-single-run JSON lead was variance rather than an encoding-path reversal.
+of five runs, but the averages are within 2%, so the earlier
+single-run JSON lead was variance and not an encoding-path reversal.
 
 ### Encode-once fanout CPU efficiency
 
 An A/B run of 200 K deliveries at 1 KiB × fanout 10 showed broker/client
-user-space CPU falling from 1.43–1.61 s to 0.58–0.67 s after shared event-frame
+user-space CPU falling from 1.43 to 1.61 s to 0.58 to 0.67 s after shared event-frame
 fanout: roughly **60% less user CPU per delivered message**. Delivered
-throughput remained within variance at 410–431 K msg/s because macOS loopback
+throughput remained within variance at 410 to 431 K msg/s because macOS loopback
 was dominated by UDP kernel time; the same change improved 4 KiB × fanout 10
 p99 latency from 365 ms to 221 ms.
 
 Linux GSO closes that kernel-bound gap: 4 KiB × fanout 10 reaches
-499–561 K JSON and 566–590 K binary delivered msg/s, up to roughly 5x the
+499 to 561 K JSON and 566 to 590 K binary delivered msg/s, up to roughly 5x the
 macOS JSON rate. For the representative 1 KiB × fanout 10 binary workload,
 `/usr/bin/time -v` reported 1.23 s user time and 0.33 s system time over
 0.59 s wall time. The equivalent macOS run used about 0.6 s user and 3.3 s
@@ -266,7 +270,7 @@ targets (4 streams × fanout 4 × 1 KiB × batch 64, five fresh runs per arm,
 macOS), shards 0 had a median of 661 K msg/s delivered and shards 4 had
 668 K: **+1%, within run-to-run variance**. The setting stays off by
 default. Treat `core_shards` as a placement experiment to validate on your
-own hardware rather than a general throughput lever.
+own hardware, not a general throughput lever.
 
 ## Saturation behavior
 
@@ -283,7 +287,7 @@ Cross-system numbers are only meaningful when measured side-by-side on the
 same hardware, same payload sizes, same fanout, and same delivery guarantees.
 Published figures for other brokers vary by an order of magnitude across
 hardware and configurations, so treat any single citation with suspicion,
-including ours. Structural differences to keep in mind:
+including ours. Keep these structural differences in mind:
 
 - **Transport & encryption.** Felix runs QUIC with mandatory TLS 1.3, so
   per-packet crypto is included in every number above. NATS/Redis/Kafka
@@ -304,7 +308,7 @@ nats-server &
 nats bench benchsubject --pub 1 --sub 10 --size 1024 --msgs 100000
 
 # Felix side, matching shape
-cargo run --release -p felix-broker-service --bin latency-demo --all-features -- \
+cargo run --release -p felix-broker-service --bin latency-demo --features demo -- \
   --warmup 500 --total 100000 --payload 1024 --fanout 10 --batch 64
 ```
 
@@ -313,7 +317,7 @@ match TLS configuration on both sides before drawing conclusions.
 
 ## Continuous benchmarking
 
-Three CI workflows keep this data current without anyone having to remember
+CI workflows keep this data current, so nobody has to remember
 to re-run the harness by hand:
 
 - `.github/workflows/perf-pr.yml` runs on PRs that touch hot-path code: `crates/server`,
@@ -374,14 +378,14 @@ the Pages workflow runs. Each chart includes:
 - markers when the benchmark configuration fingerprint changes; and
 - zero-based/trend-focused axis and annotation controls.
 
-The alert line is a regression threshold, not a production SLO. Hover a point
+The alert line is a regression threshold and not a production SLO. Hover a point
 for trial count, mean, standard deviation, runner details, Rust version,
 measurement semantics, and configuration fingerprint.
 
 :::caution[Dashboard numbers are not comparable to the results above]
 The dashboards run on **shared, virtualized GitHub-hosted runners**; the
 [Results](#results) table above was measured on a dedicated Apple Silicon
-host. Expect the dashboard figures to land roughly **1.4–3× below** the
+host. Expect the dashboard figures to land roughly **1.4 to 3× below** the
 documented Linux numbers, for example ~166 K msg/s for 1 KiB × fanout 1
 batch-64 on CI versus 442 K on the dev host. That gap comes from the
 hardware and is not a regression.
@@ -390,8 +394,7 @@ Read the dashboards for trend over time and PR-vs-baseline deltas, and this
 page for absolute capability on real hardware. The per-PR check
 (`perf-pr.yml`) is meaningful because it benchmarks both sides
 on the *same* runner instance, alternating trials, so the hardware term
-cancels;
-a single dashboard datapoint in isolation carries much less signal.
+cancels. A single dashboard datapoint in isolation carries much less signal.
 
 The two dashboards are also deliberately split by profile and are not
 interchangeable. The batch-64 throughput profile paces the publisher with
@@ -404,7 +407,7 @@ meaningful readings from each.
 
 ```bash
 # Single case, quick sanity check
-cargo run --release -p felix-broker-service --bin latency-demo --all-features -- \
+cargo run --release -p felix-broker-service --bin latency-demo --features demo -- \
   --warmup 500 --total 20000 --payload 1024 --fanout 10 --batch 64
 
 # Full matrix (scripts/perf/presets.yml) + aggregation + charts + markdown.

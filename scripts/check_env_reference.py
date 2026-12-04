@@ -39,7 +39,6 @@ NOT_OPERATIONAL = {
     # The history-checker campaign's seed, length, mode and nemesis.
     # Documented in `docs/history-checker.md`.
     "FELIX_HISTORY_DURATION_SECS",
-    "FELIX_HISTORY_MODE",
     "FELIX_HISTORY_NEMESIS",
     "FELIX_HISTORY_SEED",
     "FELIX_LATENCY_DEMO_FAST",
@@ -47,7 +46,9 @@ NOT_OPERATIONAL = {
     # deliberately not advertised as a production setting.
     "FELIX_BROKER_WRAPPER",
     "FELIX_CLOCK_FAULT_FILE",
+    # Debug and `fault-injection` builds only; a release broker ignores it.
     "FELIX_PEER_PARTITION_FILE",
+    "FELIX_RAFT_WITHHOLD_FILE",
     "FELIX_STORAGE_BOOT_ID_FILE",
     "FELIX_STORAGE_FAULT_FILE",
     "FELIX_STORAGE_POWER_LOSS_ROOT",
@@ -56,10 +57,23 @@ NOT_OPERATIONAL = {
     # Debug builds only: the fleet features a broker reports, so a cluster
     # test can run one broker as an older or newer build.
     "FELIX_TEST_FLEET_FEATURES",
-    # Debug builds only: a file that holds a candidate's pre-vote while it
-    # exists, so a test can start two candidates' rounds together.
-    "FELIX_TEST_PRE_VOTE_GATE",
+    # Overrides the Raft election timeout's upper bound (which is also how
+    # long a leader's write lease lasts) for the client conformance fixture.
+    "FELIX_TEST_RAFT_ELECTION_MAX_MS",
+    # Overrides the Raft group thread count, which is derived from the
+    # machine, for tests and A/B runs. Documented in `docs/per-shard-raft.md`.
+    "FELIX_TEST_RAFT_GROUP_THREADS",
+    # The placement hand-over budget, for a cluster test that must catch a
+    # hand-over in flight. Documented in `docs/per-shard-raft.md`.
+    "FELIX_TEST_RAFT_PLACED_PERMITS",
+    "FELIX_TEST_RAFT_PLACED_STARTS_PER_SEC",
+    # The cluster harness's default shard engine for a suite. Documented in
+    # `docs/cluster-harness.md`.
+    "FELIX_TEST_SHARD_ENGINE",
     "FELIX_TEST_TIMEOUT_SCALE",
+    # Makes the io_uring storage tests fail instead of skip when no ring is
+    # available. Documented in docs-site architecture/testing.md.
+    "FELIX_TEST_REQUIRE_IO_URING",
 }
 
 # Not variables at all. The detector matches any quoted FELIX_* literal in Rust,

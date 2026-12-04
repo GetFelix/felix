@@ -8,7 +8,7 @@ tasks, so a green local run of the ones below predicts a green CI run.
 
 ## Toolchain
 
-- **Rust 1.99.1**, pinned in `rust-toolchain.toml` with `rustfmt` and `clippy`.
+- **Rust 1.100.0**, pinned in `rust-toolchain.toml` with `rustfmt` and `clippy`.
   The workspace is edition 2024 with `rust-version = "1.97"`.
 - **[Task](https://taskfile.dev)** for the shortcuts.
 - **Docker or Podman**, optional. The compose smoke test, `task tla:check` and
@@ -134,15 +134,16 @@ Marking the pull request ready starts the jobs.
 requests, where it fails if line coverage drops by more than 0.3 points. On a
 pull request it is also the workspace test run: `task coverage` runs every
 crate's tests, `felix-cluster` included, so `Coverage ok` fails on a failing
-test, and the job summary lists the failed tests by name. `ci.yml`'s `test` job
-then runs only what coverage skips (coverage's timeout scale is 5, CI's 3) (`task test:residual`: doctests, and the
-tests that need the `telemetry` feature off), plus the stress test. Pushes to
-main still run the full `task test:workspace` there.
+test, and the job summary lists the failed tests by name. That result arrives
+about 90 minutes after the push, so `ci.yml`'s `test` job runs the doctests and
+every lib and integration test target of the affected crates (`task
+test:residual`, on default features) and shows a failure in minutes, plus the
+stress test. Pushes to main run the full `task test:workspace` there.
 
 Its jobs, in [`ci.yml`](https://github.com/GetFelix/felix/blob/main/.github/workflows/ci.yml),
 which is the authority for what each one runs:
 
-- `test`: on main, the workspace tests except `felix-cluster`, then the stress tests. On a pull request, the stress tests and the tests `coverage.yml` does not run (see above).
+- `test`: on main, the workspace tests except `felix-cluster`, then the stress tests. On a pull request, the doctests, lib and integration tests of the affected crates, and the stress tests (see above).
 - `cluster`: the `felix-cluster` suites, split into `routing`, `failures`, `history` and the rest.
 - `checks`: lint, `cargo-deny`, publish and toolchain checks, `task docs:evidence`, the changelog and release-version checks, and `task demo:check`.
 - `images`: builds the broker and control-plane images and checks each starts, serves `/ready` and does not run as root.
@@ -192,8 +193,9 @@ docs and `compose.yaml` pin (`scripts/check_release_version.py`), and its releas
 `scripts/check_version_pins.py` (part of `task docs:evidence`) lists the docs
 pins to update. The workflow:
 
-- creates the GitHub release with `felix-<tag>-linux-x86_64.tar.gz` (broker
-  and control plane), `SHA256SUMS` and `SHA256SUMS.sigstore.json`, its keyless
+- creates the GitHub release with `felix-<tag>-linux-x86_64.tar.gz` and
+  `felix-<tag>-linux-aarch64.tar.gz` (each with the broker and control plane,
+  the second built on a native Arm runner), `SHA256SUMS` and `SHA256SUMS.sigstore.json`, its keyless
   Sigstore signature (how to check it:
   [Verify a release download](/getting-started/installation/#verify-a-release-download));
 - attaches `felixctl-<tag>-<target>.tar.gz` (`.zip` on Windows) and a
@@ -295,8 +297,8 @@ and uploads them to the existing release; it refuses a name that is not a tag
 or has no published release. It defaults to a dry run:
 
 ```bash
-gh workflow run release-capi-archives.yml -f tag=v0.7.2            # build and smoke only
-gh workflow run release-capi-archives.yml -f tag=v0.7.2 -f dry_run=false
+gh workflow run release-capi-archives.yml -f tag=v0.7.3            # build and smoke only
+gh workflow run release-capi-archives.yml -f tag=v0.7.3 -f dry_run=false
 ```
 
 Uploading again replaces the files already there.
@@ -471,7 +473,7 @@ it were `tag`, so the rehearsal can run before the tag exists:
 
 ```bash
 gh workflow run release.yml --ref main \
-  -f tag=v0.7.2 -f ref=main -f dry_run=true
+  -f tag=v0.7.3 -f ref=main -f dry_run=true
 ```
 
 `ref` without `dry_run` fails the run. The felixctl archives are kept as a

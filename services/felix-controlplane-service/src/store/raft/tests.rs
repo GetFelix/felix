@@ -70,7 +70,6 @@ async fn satisfies_the_node_store_contract() {
     crate::store::contract::nodes::run_node_contract(store.clone()).await;
     crate::store::contract::nodes::run_node_concurrency_contract(store.clone()).await;
     crate::store::contract::nodes::run_fleet_contract(store.clone()).await;
-    crate::store::contract::suspicions::run_suspicion_contract(store.clone()).await;
     crate::store::contract::root_sequences::run_root_sequence_contract(store).await;
 }
 
@@ -102,6 +101,31 @@ async fn satisfies_the_raft_native_target_contract() {
         .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
         .await;
     crate::store::contract::raft_targets::run_raft_native_target_contract(store).await;
+}
+
+/// The engine is read from the recorded identity, never the config.
+#[tokio::test]
+async fn satisfies_the_reform_epoch_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = unrecorded_store(dir.path()).await;
+    store
+        .local()
+        .expect("caught up")
+        .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
+        .await;
+    crate::store::contract::reform_epochs::run_reform_epoch_contract(store).await;
+}
+
+#[tokio::test]
+async fn satisfies_the_abandon_epoch_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = unrecorded_store(dir.path()).await;
+    store
+        .local()
+        .expect("caught up")
+        .apply_record_identity(crate::store::identity::ClusterIdentity::generate("raft"))
+        .await;
+    crate::store::contract::abandon_epochs::run_abandon_epoch_contract(store).await;
 }
 
 #[tokio::test]
@@ -291,9 +315,9 @@ async fn ensure_signing_keys_never_overwrites() {
 /// nothing, as a build from before metadata versions does. It accepts every
 /// append so the leader has nothing to retry.
 /// A [`stub_member`] level that makes it answer no probe.
-const SILENT: u16 = u16::MAX;
+pub(super) const SILENT: u16 = u16::MAX;
 
-async fn stub_member(version: Arc<std::sync::atomic::AtomicU16>) -> String {
+pub(super) async fn stub_member(version: Arc<std::sync::atomic::AtomicU16>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -322,6 +346,51 @@ async fn stub_member(version: Arc<std::sync::atomic::AtomicU16>) -> String {
         );
     tokio::spawn(async move { axum::serve(listener, app).await });
     addr
+}
+
+/// With a member that has never answered, the leader declines its other
+/// soft state, but still judges the lease: a second holder is refused while
+/// the first one's lease runs, and a release still hands it over at once.
+#[tokio::test]
+async fn the_lease_is_judged_by_the_leader_below_the_soft_state_level() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = single_node_store(dir.path()).await;
+    let addr = stub_member(Arc::new(std::sync::atomic::AtomicU16::new(SILENT))).await;
+    store
+        .handle
+        .add_learner_without_waiting(2, addr)
+        .await
+        .expect("add silent member");
+
+    let first = store
+        .acquire_placement_lease("instance-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("granted");
+    assert!(first.taken);
+    let second = store
+        .acquire_placement_lease("instance-b", 60_000)
+        .await
+        .expect("acquire");
+    assert!(
+        second.is_none(),
+        "a second holder took the lease while the first one's ran: {second:?}"
+    );
+
+    store
+        .release_placement_lease("instance-a")
+        .await
+        .expect("release");
+    // Declined soft state, which must not lose the release.
+    let now = store.now_millis().await.expect("now");
+    store.expire_stale_nodes(now).await.expect("sweep");
+    let after = store
+        .acquire_placement_lease("instance-b", 60_000)
+        .await
+        .expect("acquire")
+        .expect("granted after the release");
+    assert!(after.taken);
+    assert!(after.token > first.token);
 }
 
 /// A learner that answers every append with an error is retried with a
@@ -659,6 +728,7 @@ async fn a_held_new_cluster_finalize_is_retried_once_every_member_can() {
             all.clone(),
         );
         async move {
+            let never_placed = crate::cluster::fleet::never_placed(shared.as_ref()).await;
             let (_, enabled) = store
                 .register_node_in_fleet(crate::store::contract::nodes::with_features(
                     crate::store::contract::nodes::node(id, port),
@@ -666,7 +736,8 @@ async fn a_held_new_cluster_finalize_is_retried_once_every_member_can() {
                 ))
                 .await
                 .expect("register");
-            crate::cluster::fleet::finalize_new_cluster(&shared, &pending, enabled).await
+            crate::cluster::fleet::finalize_new_cluster(&shared, &pending, never_placed, enabled)
+                .await
         }
     };
     for (id, port) in [("broker-a", 7401), ("broker-b", 7402), ("broker-c", 7403)] {
@@ -722,7 +793,8 @@ async fn a_held_new_cluster_finalize_gives_up() {
         ))
         .await
         .expect("register");
-    let enabled = crate::cluster::fleet::finalize_new_cluster(&shared, &pending, enabled).await;
+    let enabled =
+        crate::cluster::fleet::finalize_new_cluster(&shared, &pending, Ok(true), enabled).await;
     assert!(enabled.is_empty(), "{enabled:?}");
     assert!(pending.retrying());
 
@@ -777,7 +849,7 @@ async fn deleted_names_wait_for_every_member() {
 
     version.store(18, std::sync::atomic::Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await < 18 {
+    while store.group_level().await.unwrap_or(0) < 18 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -836,8 +908,14 @@ async fn shard_renewal_waits_for_every_member() {
                     placed: None,
                     switch: None,
                     raft_copy_ids: Default::default(),
+                    raft_target_counter: 0,
                     raft_target: None,
                     raft_floor: None,
+                    raft_formed: None,
+                    raft_voters: None,
+                    raft_seed: None,
+                    raft_bases: None,
+                    raft_leader: None,
                     raft_ordered: None,
                 })
                 .await
@@ -872,7 +950,7 @@ async fn shard_renewal_waits_for_every_member() {
     // 17 itself: a member at a later level adds that level's flags.
     version.store(17, std::sync::atomic::Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await < 17 {
+    while store.group_level().await.unwrap_or(0) < 17 {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -882,13 +960,12 @@ async fn shard_renewal_waits_for_every_member() {
     assert_eq!(store.machine.levels_used(), 17);
 }
 
-/// A member before level 10 leaves a deleted stream's replica reports, and
-/// leaves every shard of a deleted namespace or tenant. While one is in the
-/// group, deletes are proposed that way on every member; once every member
-/// has the level, they take both.
+/// A member before level 10 leaves every shard of a deleted namespace or
+/// tenant. While one is in the group, deletes are proposed that way on every
+/// member; once every member has the level, they take them.
 #[tokio::test]
 async fn deletes_take_shard_state_only_once_every_member_does() {
-    use crate::model::{NamespaceKey, ReplicaReport, ShardAssignment, ShardKey, ShardKind};
+    use crate::model::{NamespaceKey, ShardAssignment, ShardKey, ShardKind};
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), 8).await;
     store
@@ -902,14 +979,14 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         shard: 0,
         kind: ShardKind::Stream,
     };
-    // A stream with its shard 0 assigned and reported on.
-    let reported = |namespace: &'static str, name: &'static str| {
+    // A stream with its shard 0 assigned.
+    let assigned = |namespace: &'static str, name: &'static str| {
         let store = Arc::clone(&store);
         async move {
             let mut stream = routed_stream(name, Default::default());
             stream.namespace = namespace.to_string();
             store.create_stream(stream).await.expect("stream");
-            let assigned = store
+            store
                 .put_shard_assignment(ShardAssignment {
                     key: key(namespace, name),
                     leader: "broker-x".to_string(),
@@ -930,40 +1007,18 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
                     placed: None,
                     switch: None,
                     raft_copy_ids: Default::default(),
+                    raft_target_counter: 0,
                     raft_target: None,
                     raft_floor: None,
+                    raft_formed: None,
+                    raft_voters: None,
+                    raft_seed: None,
+                    raft_bases: None,
+                    raft_leader: None,
                     raft_ordered: None,
                 })
                 .await
                 .expect("assign");
-            store
-                .record_replica_report(
-                    ReplicaReport {
-                        inherited_storage: Default::default(),
-                        given_up: false,
-                        key: key(namespace, name),
-                        generation: assigned.generation,
-                        caught_up: Default::default(),
-                        offsets: Default::default(),
-                        reported_at_millis: 1,
-                        drained: false,
-                        leader_offset: Some(5),
-                        halted: Default::default(),
-                        counter_offsets: Default::default(),
-                        stream_incarnation: None,
-                        by_round: false,
-                        leader_incarnation: None,
-                        leader: None,
-                        node_incarnations: Default::default(),
-                        follower_storage: Default::default(),
-                        joint_start_acked: None,
-                        refused: None,
-                        holds_start: Default::default(),
-                    },
-                    "broker-x",
-                )
-                .await
-                .expect("report");
         }
     };
     let left = |namespace: &'static str, name: &'static str| {
@@ -971,11 +1026,7 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         async move {
             let target = key(namespace, name);
             let assignments = store.list_shard_assignments().await.expect("list");
-            let reports = store.list_replica_reports().await.expect("reports");
-            (
-                assignments.iter().any(|a| a.key == target),
-                reports.iter().any(|r| r.key == target),
-            )
+            assignments.iter().any(|a| a.key == target)
         }
     };
     let delete_stream = |namespace: &str, name: &str| crate::model::StreamKey {
@@ -999,14 +1050,14 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
     };
 
     assert!(!store.deletes_take_shards().await);
-    reported("ns", "old-single").await;
+    assigned("ns", "old-single").await;
     store
         .delete_stream(&delete_stream("ns", "old-single"))
         .await
         .expect("delete");
-    assert_eq!(left("ns", "old-single").await, (false, true));
+    assert!(!left("ns", "old-single").await);
     doomed("old-ns").await;
-    reported("old-ns", "cascaded").await;
+    assigned("old-ns", "cascaded").await;
     store
         .delete_namespace(&NamespaceKey {
             tenant_id: "t1".to_string(),
@@ -1014,7 +1065,7 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         })
         .await
         .expect("delete");
-    assert_eq!(left("old-ns", "cascaded").await, (true, true));
+    assert!(left("old-ns", "cascaded").await);
 
     version.store(
         crate::store::raft::command::METADATA_VERSION,
@@ -1028,14 +1079,14 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    reported("ns", "new-single").await;
+    assigned("ns", "new-single").await;
     store
         .delete_stream(&delete_stream("ns", "new-single"))
         .await
         .expect("delete");
-    assert_eq!(left("ns", "new-single").await, (false, false));
+    assert!(!left("ns", "new-single").await);
     doomed("new-ns").await;
-    reported("new-ns", "cascaded").await;
+    assigned("new-ns", "cascaded").await;
     store
         .delete_namespace(&NamespaceKey {
             tenant_id: "t1".to_string(),
@@ -1043,7 +1094,7 @@ async fn deletes_take_shard_state_only_once_every_member_does() {
         })
         .await
         .expect("delete");
-    assert_eq!(left("new-ns", "cascaded").await, (false, false));
+    assert!(!left("new-ns", "cascaded").await);
 }
 
 /// A member before zones would store a node without its zone. Below that
@@ -1085,276 +1136,6 @@ async fn a_zone_is_kept_only_once_every_member_has_zones() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-/// A member before halted copies would drop them from a report it applies,
-/// and the same for counter positions. So while one is in the group the
-/// report is recorded without them, and it is not refused: placement needs
-/// the rest of it. Once every member has the level, both are kept.
-#[tokio::test]
-async fn halted_copies_wait_for_every_member_and_the_report_does_not() {
-    use crate::model::{
-        HaltedCopy, ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState,
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), 3).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (id, port) in [("broker-x", 7101), ("broker-y", 7102)] {
-        store
-            .register_node(crate::store::contract::nodes::node(id, port))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string()],
-            generation: 0,
-            state: ShardState::Active,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let report = ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: [("broker-y".to_string(), 7)].into(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: Default::default(),
-        offsets: Default::default(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: None,
-        halted: [(
-            "broker-y".to_string(),
-            HaltedCopy {
-                reason: "diverged".to_string(),
-                generation: assigned.generation,
-                since_millis: 1,
-            },
-        )]
-        .into(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-
-    assert_eq!(
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("recorded without the halts"),
-        crate::store::ReportWrite::Stored
-    );
-    assert!(held().await.halted.is_empty());
-    assert!(held().await.counter_offsets.is_empty());
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("record");
-        let held = held().await;
-        if held.halted.contains_key("broker-y") && held.counter_offsets.contains_key("broker-y") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "halts still dropped after every member reported the level"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// A member before level 28 would drop a refusal's ballot and take the next
-/// generation where the others take one past the ballot (#1951). So while
-/// one is in the group the ballot is dropped from the report and the write
-/// takes the next generation on every member; once every member has the
-/// level, both are kept.
-#[tokio::test]
-async fn a_refused_ballot_waits_for_every_member() {
-    use crate::model::{ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState};
-    use felix_common::membership::RefusedGeneration;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), REFUSED_BALLOT_LEVEL - 1).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (id, port) in [("broker-x", 7101), ("broker-y", 7102)] {
-        store
-            .register_node(crate::store::contract::nodes::node(id, port))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assignment = ShardAssignment {
-        key: key.clone(),
-        leader: "broker-x".to_string(),
-        replicas: vec!["broker-y".to_string()],
-        generation: 0,
-        state: ShardState::Active,
-        successor: None,
-        joining: None,
-        move_started_at_millis: None,
-        move_reason: None,
-        incarnation: 0,
-        fence_storage_ids: Default::default(),
-        member_storage_ids: Default::default(),
-        learners: Default::default(),
-        pending_set: None,
-        previous_generation: None,
-        readmitted: Default::default(),
-        placed: None,
-        switch: None,
-        raft_copy_ids: Default::default(),
-        raft_target: None,
-        raft_floor: None,
-        raft_ordered: None,
-    };
-    let assigned = store
-        .put_shard_assignment(assignment.clone())
-        .await
-        .expect("assign");
-    let report = |generation: u64, reported_at_millis: u64| ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: key.clone(),
-        generation,
-        caught_up: Default::default(),
-        offsets: Default::default(),
-        reported_at_millis,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: Some(RefusedGeneration::above(generation, generation + 3)),
-        holds_start: Default::default(),
-    };
-    let held_ballot = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .and_then(|held| held.refused)
-            .map(|refused| refused.ballot)
-    };
-    let rename = |expected: u64| {
-        let store = Arc::clone(&store);
-        let assignment = assignment.clone();
-        async move {
-            let fence = store.placement_token().await.expect("token");
-            match store
-                .put_shard_assignment_at_least(assignment, Some(expected), fence, expected + 4)
-                .await
-                .expect("rename")
-            {
-                AssignmentWrite::Written(written) => written.generation,
-                other => panic!("{other:?}"),
-            }
-        }
-    };
-
-    assert_eq!(
-        store
-            .record_replica_report(report(assigned.generation, 1), "broker-x")
-            .await
-            .expect("recorded without the ballot"),
-        crate::store::ReportWrite::Stored
-    );
-    assert_eq!(held_ballot().await, Some(0));
-    let one_up = rename(assigned.generation).await;
-    assert_eq!(
-        one_up,
-        assigned.generation + 1,
-        "named one up below its level"
-    );
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut reported_at = 2;
-    loop {
-        store
-            .record_replica_report(report(one_up, reported_at), "broker-x")
-            .await
-            .expect("record");
-        reported_at += 1;
-        if held_ballot().await == Some(one_up + 3) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the ballot is still dropped after every member reported the level"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(rename(one_up).await, one_up + 4);
 }
 
 /// A member before level 29 would not record the generation a rename past a
@@ -1402,8 +1183,14 @@ async fn a_previous_generation_waits_for_every_member() {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     };
     let assigned = store
@@ -1454,145 +1241,6 @@ async fn a_previous_generation_waits_for_every_member() {
     }
 }
 
-/// A member before level 30 would not record a readmitted copy, and its
-/// assignment would differ from the others'. So while one is in the group a
-/// report records nothing; once every member has the level, it does, and the
-/// entry survives a snapshot.
-#[tokio::test]
-async fn readmitted_copies_wait_for_every_member_and_survive_a_snapshot() {
-    use crate::model::{ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState};
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), READMITTED_LEVEL - 1).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    let replaced = "b".repeat(32);
-    store
-        .register_node(crate::store::contract::nodes::node("broker-x", 7101))
-        .await
-        .expect("register");
-    let mut follower = crate::store::contract::nodes::node("broker-y", 7102);
-    follower.status.storage_id = Some(replaced.clone());
-    let follower = store.register_node(follower).await.expect("register");
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string()],
-            generation: 0,
-            state: ShardState::Assigning,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: [("broker-y".to_string(), replaced.clone())].into(),
-            learners: ["broker-y".to_string()].into(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let report = |offset: u64| ReplicaReport {
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: ["broker-y".to_string()].into(),
-        offsets: [("broker-y".to_string(), offset)].into(),
-        reported_at_millis: 0,
-        drained: false,
-        leader_offset: None,
-        halted: Default::default(),
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        follower_storage: [("broker-y".to_string(), replaced.clone())].into(),
-        leader: Some("broker-x".to_string()),
-        node_incarnations: [("broker-y".to_string(), follower.status.incarnation)].into(),
-        given_up: false,
-        inherited_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let readmitted = || async {
-        store
-            .get_shard_assignment(&key)
-            .await
-            .expect("assignment")
-            .readmitted
-    };
-
-    store
-        .record_replica_report(report(5), "broker-x")
-        .await
-        .expect("report");
-    assert!(
-        readmitted().await.is_empty(),
-        "not recorded below its level"
-    );
-    assert!(store.machine.join_floor() < READMITTED_LEVEL);
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut offset = 5;
-    while readmitted().await.is_empty() {
-        offset += 1;
-        store
-            .record_replica_report(report(offset), "broker-x")
-            .await
-            .expect("report");
-        assert!(
-            std::time::Instant::now() < deadline,
-            "still not recorded after every member reported the level"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let entry = crate::model::Readmitted {
-        node: "broker-y".to_string(),
-        storage_id: replaced,
-        generation: assigned.generation,
-        offset,
-    };
-    assert_eq!(readmitted().await, vec![entry.clone()]);
-    assert_eq!(store.machine.join_floor(), READMITTED_LEVEL);
-
-    let restored = MetadataStateMachine::new(Arc::new(InMemoryStore::new(StoreConfig {
-        changes_limit: 100,
-        change_retention_max_rows: Some(1_000),
-    })));
-    restored.restore(&store.machine.snapshot().await).await;
-    assert_eq!(
-        restored
-            .store()
-            .get_shard_assignment(&key)
-            .await
-            .expect("restored assignment")
-            .readmitted,
-        vec![entry]
-    );
-    assert_eq!(restored.join_floor(), READMITTED_LEVEL);
-}
-
 /// A member before level 31 would keep no record of the brokers placed in a
 /// shard's epoch, and its assignment would differ from the others'. So while
 /// one is in the group a first assignment starts none, and a shard assigned
@@ -1640,8 +1288,14 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     };
     let first = |shard: u32| {
@@ -1680,7 +1334,9 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(store.machine.join_floor(), PLACED_LEVEL);
+    // Every assignment write at the current level carries the hold and
+    // the counter flag.
+    assert_eq!(store.machine.join_floor(), TARGET_COUNTER_LEVEL);
 
     let moved = store
         .put_shard_assignment(set(shard, &["broker-z"]))
@@ -1715,7 +1371,7 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
             .brokers,
         brokers
     );
-    assert_eq!(restored.join_floor(), PLACED_LEVEL);
+    assert_eq!(restored.join_floor(), TARGET_COUNTER_LEVEL);
 }
 
 /// An import marks the streams and caches it restores, so every member
@@ -1796,7 +1452,7 @@ async fn an_import_carrying_an_identity_waits_for_the_identity_level() {
     let exported = store.machine.store().export_state().await;
     let identity = exported.cluster_identity.clone().expect("identity");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await != PLACED_LEVEL {
+    while store.group_level().await.unwrap_or(0) != PLACED_LEVEL {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -1892,8 +1548,14 @@ async fn under_joint_fence_a_ballot_floor_waits_for_every_member() {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     };
     let assigned = store
@@ -2008,8 +1670,14 @@ async fn fence_storage_ids_wait_for_every_member() {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     };
 
@@ -2044,146 +1712,15 @@ async fn fence_storage_ids_wait_for_every_member() {
     }
 }
 
-/// A member before `by_round` would drop it, and its placement would read the
-/// leader as on its lease while the others did not. So until every member has
-/// the level the report is recorded without it, which is the safe reading, and
-/// the halts and counter positions a member at level 10 can apply are kept.
-#[tokio::test]
-async fn by_round_waits_for_every_member_and_the_rest_of_the_report_does_not() {
-    use crate::model::{
-        HaltedCopy, ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState,
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), 10).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (id, port) in [("broker-x", 7101), ("broker-y", 7102)] {
-        store
-            .register_node(crate::store::contract::nodes::node(id, port))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string()],
-            generation: 0,
-            state: ShardState::Active,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let report = ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: [("broker-y".to_string(), 7)].into(),
-        stream_incarnation: None,
-        by_round: true,
-        leader_incarnation: Some(1),
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: Default::default(),
-        offsets: Default::default(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: None,
-        halted: [(
-            "broker-y".to_string(),
-            HaltedCopy {
-                reason: "diverged".to_string(),
-                generation: assigned.generation,
-                since_millis: 1,
-            },
-        )]
-        .into(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: Default::default(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-
-    assert_eq!(
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("recorded without by_round"),
-        crate::store::ReportWrite::Stored
-    );
-    let first = held().await;
-    assert!(!first.by_round);
-    assert!(first.halted.contains_key("broker-y"));
-    assert!(first.counter_offsets.contains_key("broker-y"));
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("record");
-        if held().await.by_round {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "by_round still dropped after every member reported the level"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// A member before level 21 would refuse an entry carrying a cut-over's
 /// pending set, and the shard's set would differ between members. So while
 /// one is in the group the write is refused before it reaches the log, and is
-/// not sent as a cut-over that takes the new set at once; a report's joint
-/// start is dropped, which keeps a change pending on every member; and
+/// not sent as a cut-over that takes the new set at once; and
 /// `replica_election` cannot be finalized. Once every member has the level
-/// all three go through, and a member below it can no longer join.
+/// both go through, and a member below it can no longer join.
 #[tokio::test]
 async fn pending_sets_wait_for_every_member() {
-    use crate::model::{
-        PendingSet, ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState,
-    };
+    use crate::model::{PendingSet, ShardAssignment, ShardKey, ShardKind, ShardState};
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), 20).await;
     let applied = || store.handle.status().last_applied_index;
@@ -2229,8 +1766,14 @@ async fn pending_sets_wait_for_every_member() {
             placed: None,
             switch: None,
             raft_copy_ids: Default::default(),
+            raft_target_counter: 0,
             raft_target: None,
             raft_floor: None,
+            raft_formed: None,
+            raft_voters: None,
+            raft_seed: None,
+            raft_bases: None,
+            raft_leader: None,
             raft_ordered: None,
         })
         .await
@@ -2251,38 +1794,6 @@ async fn pending_sets_wait_for_every_member() {
             )
             .await
     };
-    let report = ReplicaReport {
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: ["broker-y".to_string()].into(),
-        offsets: [("broker-y".to_string(), 3)].into(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: Some(3),
-        halted: Default::default(),
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        follower_storage: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        given_up: false,
-        inherited_storage: Default::default(),
-        joint_start_acked: Some(assigned.generation),
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-
     let before = applied();
     let refused = write().await;
     assert!(
@@ -2300,14 +1811,6 @@ async fn pending_sets_wait_for_every_member() {
         assigned,
         "the shard's set changed"
     );
-    assert_eq!(
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("recorded without the joint start"),
-        crate::store::ReportWrite::Stored
-    );
-    assert_eq!(held().await.joint_start_acked, None);
 
     version.store(
         crate::store::raft::command::METADATA_VERSION,
@@ -2325,19 +1828,6 @@ async fn pending_sets_wait_for_every_member() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(written.pending_set, cut_over.pending_set);
-    store
-        .record_replica_report(
-            ReplicaReport {
-                generation: written.generation,
-                joint_start_acked: Some(written.generation),
-                refused: None,
-                ..report
-            },
-            "broker-x",
-        )
-        .await
-        .expect("record");
-    assert_eq!(held().await.joint_start_acked, Some(written.generation));
     assert!(
         store
             .finalize_fleet_feature(election)
@@ -2346,362 +1836,24 @@ async fn pending_sets_wait_for_every_member() {
             .contains(election)
     );
 
-    // The log now holds the finalize, a level 26 entry, which a member
-    // below would refuse.
+    // The log now holds the finalize, a level 26 entry, and assignment
+    // writes that carry the level 45 hold, and the finalize lifts the
+    // floor to 50, which a member below refuses.
     let old = stub_member(Arc::new(std::sync::atomic::AtomicU16::new(20))).await;
     let refused = store.handle.add_learner_without_waiting(3, old).await;
     assert!(
-        matches!(&refused, Err(err) if err.to_string().contains("the group is at 26")),
+        matches!(&refused, Err(err) if err.to_string().contains("the group is at 50")),
         "a member below level 21 joined: {refused:?}"
     );
 }
 
-/// **Below level 26 every member applies the older adoption.** A leader
-/// elected on another set has only its generation taken while a member is at
-/// 25, so a member that does not know the newer form never applies an entry
-/// differently from the rest. Once every member is at 26 the leader is named
-/// on the set it was elected on, the control plane's set pending from it.
-#[tokio::test]
-async fn an_adoption_on_another_set_waits_for_every_member() {
-    use crate::model::{ElectedLeader, ShardAssignment, ShardKey, ShardKind, ShardState};
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), 25).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (node_id, port) in [("broker-x", 7121), ("broker-y", 7122), ("broker-z", 7123)] {
-        store
-            .register_node(crate::store::contract::nodes::node(node_id, port))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string(), "broker-z".to_string()],
-            generation: 0,
-            state: ShardState::Assigning,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    // y elected on {x, y}, one past whatever the shard is at.
-    let adopt = |current: u64| {
-        store.adopt_elected_leader(
-            &key,
-            current,
-            ElectedLeader {
-                leader: "broker-y".to_string(),
-                generation: current + 1,
-                replicas: vec!["broker-x".to_string()],
-                set_generation: assigned.generation,
-            },
-        )
-    };
-    let recorded = match adopt(assigned.generation).await {
-        Ok(crate::store::AssignmentWrite::Written(written)) => written,
-        other => panic!("not recorded: {other:?}"),
-    };
-    assert_eq!(
-        recorded,
-        ShardAssignment {
-            generation: assigned.generation + 1,
-            ..assigned.clone()
-        },
-        "a member at 25 would have applied the older form"
-    );
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let named = loop {
-        let current = store.get_shard_assignment(&key).await.expect("get");
-        match adopt(current.generation).await {
-            Ok(crate::store::AssignmentWrite::Written(written)) if written.leader == "broker-y" => {
-                break written;
-            }
-            other => assert!(
-                std::time::Instant::now() < deadline,
-                "still the older form after every member reported the level: {other:?}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(named.replicas, vec!["broker-x"]);
-    let pending = named.pending_set.expect("the recorded set is pending");
-    assert_eq!(pending.generation, named.generation);
-    assert_eq!(pending.replicas, vec!["broker-x", "broker-z"]);
-}
-
-/// **Below level 27 the shard's own leader elected on another set has only
-/// its generation taken.** A member at 26 applies that form, so every member
-/// does while one is in the group. Once every member is at 27 the leader is
-/// named one past it, leaving the set it opened on for the recorded one
-/// (#1929).
-#[tokio::test]
-async fn its_own_leader_on_another_set_waits_for_every_member() {
-    use crate::model::{ElectedLeader, ShardAssignment, ShardKey, ShardKind, ShardState};
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), 26).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (node_id, port) in [
-        ("broker-w", 7120),
-        ("broker-x", 7121),
-        ("broker-y", 7122),
-        ("broker-z", 7123),
-    ] {
-        store
-            .register_node(crate::store::contract::nodes::node(node_id, port))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string(), "broker-z".to_string()],
-            generation: 0,
-            state: ShardState::Assigning,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    // x elected on {w, x, y}, one past whatever the shard is at.
-    let adopt = |current: u64| {
-        store.adopt_elected_leader(
-            &key,
-            current,
-            ElectedLeader {
-                leader: "broker-x".to_string(),
-                generation: current + 1,
-                replicas: vec!["broker-w".to_string(), "broker-y".to_string()],
-                set_generation: assigned.generation,
-            },
-        )
-    };
-    let recorded = match adopt(assigned.generation).await {
-        Ok(crate::store::AssignmentWrite::Written(written)) => written,
-        other => panic!("not recorded: {other:?}"),
-    };
-    assert_eq!(
-        recorded,
-        ShardAssignment {
-            generation: assigned.generation + 1,
-            ..assigned.clone()
-        },
-        "a member at 26 would have applied the older form"
-    );
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let named = loop {
-        let current = store.get_shard_assignment(&key).await.expect("get");
-        match adopt(current.generation).await {
-            Ok(crate::store::AssignmentWrite::Written(written))
-                if written.pending_set.is_some() =>
-            {
-                break written;
-            }
-            other => assert!(
-                std::time::Instant::now() < deadline,
-                "still the older form after every member reported the level: {other:?}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(named.leader, "broker-x");
-    assert_eq!(named.replicas, vec!["broker-w", "broker-y"]);
-    let pending = named.pending_set.expect("the recorded set is pending");
-    assert_eq!(pending.generation, named.generation);
-    assert_eq!(pending.replicas, vec!["broker-y", "broker-z"]);
-}
-
-/// A member before level 20 would drop the identities a report inherits from
-/// its leader's promotion, and name a member by none where the rest name it
-/// by them. Until every member has the level they are dropped, which names
-/// that member by none on every member, and the rest of the report is kept.
-#[tokio::test]
-async fn inherited_storage_waits_for_every_member() {
-    use crate::model::{ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState};
-    let id = "0123456789abcdef0123456789abcdef".to_string();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), 19).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (node_id, port) in [("broker-x", 7101), ("broker-y", 7102), ("broker-z", 7103)] {
-        store
-            .register_node(crate::store::contract::nodes::with_features(
-                crate::store::contract::nodes::node(node_id, port),
-                &[],
-            ))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string(), "broker-z".to_string()],
-            generation: 0,
-            state: ShardState::Active,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let report = ReplicaReport {
-        inherited_storage: [("broker-z".to_string(), id.clone())].into(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: ["broker-y".to_string()].into(),
-        offsets: [("broker-y".to_string(), 3)].into(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: Some(3),
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: [("broker-y".to_string(), id.clone())].into(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-
-    assert_eq!(
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("recorded without inherited identities"),
-        crate::store::ReportWrite::Stored
-    );
-    let first = held().await;
-    assert!(first.inherited_storage.is_empty());
-    assert_eq!(first.follower_storage, report.follower_storage);
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("record");
-        if !held().await.inherited_storage.is_empty() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "inherited identities still dropped after every member reported the level"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(held().await.inherited_storage, report.inherited_storage);
-}
-
-/// A member before level 23 would drop an assignment's learners and a
-/// report's start holders, and its placement would read the shard differently
-/// from the rest. So until every member has the level both are dropped on
-/// every member and the rest of the write is kept, and `joint_fence` cannot be
-/// finalized.
+/// A member before level 23 would drop an assignment's learners, and its
+/// placement would read the shard differently from the rest. So until every
+/// member has the level they are dropped on every member and the rest of the
+/// write is kept, and `joint_fence` cannot be finalized.
 #[tokio::test]
 async fn learners_wait_for_every_member() {
-    use crate::model::{ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState};
+    use crate::model::{ShardAssignment, ShardKey, ShardKind, ShardState};
     let id = "0123456789abcdef0123456789abcdef".to_string();
     let joint = felix_common::fleet::JOINT_FENCE.name();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2746,8 +1898,14 @@ async fn learners_wait_for_every_member() {
         placed: None,
         switch: None,
         raft_copy_ids: Default::default(),
+        raft_target_counter: 0,
         raft_target: None,
         raft_floor: None,
+        raft_formed: None,
+        raft_voters: None,
+        raft_seed: None,
+        raft_bases: None,
+        raft_leader: None,
         raft_ordered: None,
     };
     let assigned = store
@@ -2760,44 +1918,6 @@ async fn learners_wait_for_every_member() {
     );
     assert_eq!(assigned.member_storage_ids, learning.member_storage_ids);
 
-    let report = ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: ["broker-y".to_string()].into(),
-        offsets: [("broker-y".to_string(), 3)].into(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: Some(3),
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: [("broker-y".to_string(), id.clone())].into(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: ["broker-y".to_string()].into(),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-    store
-        .record_replica_report(report.clone(), "broker-x")
-        .await
-        .expect("recorded without the start holders");
-    let first = held().await;
-    assert!(first.holds_start.is_empty());
-    assert_eq!(first.follower_storage, report.follower_storage);
     let refused = store.finalize_fleet_feature(joint).await;
     assert!(
         matches!(&refused, Err(StoreError::Conflict(_))),
@@ -2827,18 +1947,6 @@ async fn learners_wait_for_every_member() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let current = store.get_shard_assignment(&key).await.expect("get");
-    store
-        .record_replica_report(
-            ReplicaReport {
-                generation: current.generation,
-                ..report.clone()
-            },
-            "broker-x",
-        )
-        .await
-        .expect("record");
-    assert_eq!(held().await.holds_start, report.holds_start);
     assert!(
         store
             .finalize_fleet_feature(joint)
@@ -2848,140 +1956,12 @@ async fn learners_wait_for_every_member() {
     );
 }
 
-/// A member before level 25 would drop the refusal a leader reports when it
-/// promised its generation to an elected node, and the rest would act on it.
-/// Until every member has the level it is dropped, so the shard waits as it
-/// did, and the rest of the report is kept.
-#[tokio::test]
-async fn a_refusal_waits_for_every_member() {
-    use crate::model::{ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState};
-    let id = "0123456789abcdef0123456789abcdef".to_string();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), super::REFUSED_LEVEL - 1).await;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (node_id, port) in [("broker-x", 7101), ("broker-y", 7102), ("broker-z", 7103)] {
-        store
-            .register_node(crate::store::contract::nodes::with_features(
-                crate::store::contract::nodes::node(node_id, port),
-                &[],
-            ))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string(), "broker-z".to_string()],
-            generation: 0,
-            state: ShardState::Active,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let report = ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: false,
-        leader_incarnation: None,
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: ["broker-y".to_string()].into(),
-        offsets: [("broker-y".to_string(), 3)].into(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: Some(3),
-        halted: Default::default(),
-        leader: None,
-        node_incarnations: Default::default(),
-        follower_storage: [("broker-y".to_string(), id.clone())].into(),
-        joint_start_acked: None,
-        holds_start: Default::default(),
-        refused: Some(felix_common::membership::RefusedGeneration {
-            generation: assigned.generation,
-            promised_to: "broker-z".to_string(),
-            ballot: 0,
-        }),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-
-    assert_eq!(
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("recorded without inherited identities"),
-        crate::store::ReportWrite::Stored
-    );
-    let first = held().await;
-    assert_eq!(first.refused, None);
-    assert_eq!(first.follower_storage, report.follower_storage);
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("record");
-        if held().await.refused.is_some() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the refusal was still dropped after every member reported the level"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(held().await.refused, report.refused);
-}
-
-/// A member before level 12 would drop a node's storage identity and a
-/// report's follower identities, and its placement would then judge the
-/// report differently from the rest. So until every member has the level both
-/// are dropped, which placement reads as unverified, and the rest of the
-/// registration and report (with `by_round`, level 11) is kept.
+/// A member before level 12 would drop a node's storage identity, and its
+/// placement would then judge the node differently from the rest. So until
+/// every member has the level it is dropped, which placement reads as
+/// unverified, and the rest of the registration is kept.
 #[tokio::test]
 async fn storage_ids_wait_for_every_member() {
-    use crate::model::{ReplicaReport, ShardAssignment, ShardKey, ShardKind, ShardState};
     let id = "0123456789abcdef0123456789abcdef".to_string();
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), 11).await;
@@ -3013,112 +1993,26 @@ async fn storage_ids_wait_for_every_member() {
         Some("z1"),
         "dropping the identity dropped the rest of the registration"
     );
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string()],
-            generation: 0,
-            state: ShardState::Active,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let report = ReplicaReport {
-        inherited_storage: Default::default(),
-        given_up: false,
-        counter_offsets: Default::default(),
-        stream_incarnation: None,
-        by_round: true,
-        leader_incarnation: Some(1),
-        key: key.clone(),
-        generation: assigned.generation,
-        caught_up: ["broker-y".to_string()].into(),
-        offsets: [("broker-y".to_string(), 3)].into(),
-        reported_at_millis: 1,
-        drained: false,
-        leader_offset: Some(3),
-        halted: Default::default(),
-        leader: Some("broker-x".to_string()),
-        node_incarnations: [("broker-y".to_string(), 1)].into(),
-        follower_storage: [("broker-y".to_string(), id.clone())].into(),
-        joint_start_acked: None,
-        refused: None,
-        holds_start: Default::default(),
-    };
-    let held = || async {
-        store
-            .list_replica_reports()
-            .await
-            .expect("reports")
-            .into_iter()
-            .find(|held| held.key == key)
-            .expect("the report was recorded")
-    };
-
-    assert_eq!(
-        store
-            .record_replica_report(report.clone(), "broker-x")
-            .await
-            .expect("recorded without identities"),
-        crate::store::ReportWrite::Stored
-    );
-    let first = held().await;
-    assert!(first.follower_storage.is_empty());
-    assert_eq!(first.leader, None);
-    assert!(first.node_incarnations.is_empty());
-    assert!(first.by_round);
-
     version.store(
         crate::store::raft::command::METADATA_VERSION,
         std::sync::atomic::Ordering::SeqCst,
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        store
-            .record_replica_report(report.clone(), "broker-x")
+        let registered = store
+            .register_node(with_id("broker-y", 7102))
             .await
-            .expect("record");
-        if !held().await.follower_storage.is_empty() {
+            .expect("register");
+        if registered.status.storage_id.is_some() {
+            assert_eq!(registered.status.storage_id, Some(id.clone()));
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "follower identities still dropped after every member reported the level"
+            "storage identities still dropped after every member reported the level"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(held().await.follower_storage, report.follower_storage);
-    assert_eq!(held().await.leader, report.leader);
-    assert_eq!(held().await.node_incarnations, report.node_incarnations);
-    let registered = store
-        .register_node(with_id("broker-y", 7102))
-        .await
-        .expect("register");
-    assert_eq!(registered.status.storage_id, Some(id.clone()));
 }
 
 /// Once the log holds a storage identity, a restart with a peer down keeps
@@ -3310,14 +2204,13 @@ async fn revocation_cutoffs_are_read_on_the_leader() {
     );
 }
 
-/// A confirmed shard assignment, and the feed's head, are read on the
-/// leader, so a member that has not applied the latest assignment still
-/// answers with it, and a shard with none answers unassigned. The lagging
-/// member is a second store over the same group whose own state is empty.
+/// The shard-assignment feed's head is read on the leader, so a member that
+/// has not applied the latest assignment still answers with its seq. The
+/// lagging member is a second store over the same group whose own state is
+/// empty.
 #[tokio::test]
-async fn confirmed_shard_assignments_are_read_on_the_leader() {
+async fn confirmed_assignment_head_is_read_on_the_leader() {
     use crate::model::{ShardKind, ShardState};
-    use crate::store::ConfirmedAssignment;
     let dir = tempfile::tempdir().expect("tempdir");
     let leader = single_node_store(dir.path()).await;
     leader
@@ -3352,7 +2245,7 @@ async fn confirmed_shard_assignments_are_read_on_the_leader() {
         shard: 0,
         kind: ShardKind::Stream,
     };
-    let assigned = leader
+    leader
         .put_shard_assignment(ShardAssignment {
             key: key.clone(),
             leader: "broker-b".to_string(),
@@ -3373,8 +2266,14 @@ async fn confirmed_shard_assignments_are_read_on_the_leader() {
             placed: None,
             switch: None,
             raft_copy_ids: Default::default(),
+            raft_target_counter: 0,
             raft_target: None,
             raft_floor: None,
+            raft_formed: None,
+            raft_voters: None,
+            raft_seed: None,
+            raft_bases: None,
+            raft_leader: None,
             raft_ordered: None,
         })
         .await
@@ -3390,35 +2289,8 @@ async fn confirmed_shard_assignments_are_read_on_the_leader() {
         behind.get_shard_assignment(&key).await,
         Err(StoreError::NotFound(_))
     ));
-    assert_eq!(
-        behind.confirmed_shard_assignment(&key).await.expect("read"),
-        ConfirmedAssignment::Assigned(assigned.clone())
-    );
-    let unplaced = ShardKey {
-        shard: 1,
-        ..key.clone()
-    };
-    assert_eq!(
-        behind
-            .confirmed_shard_assignment(&unplaced)
-            .await
-            .expect("read"),
-        ConfirmedAssignment::Unassigned
-    );
-    // Several at once, in order, after one read on the leader.
-    assert_eq!(
-        behind
-            .confirmed_shard_assignments(&[unplaced, key])
-            .await
-            .expect("read"),
-        [
-            ConfirmedAssignment::Unassigned,
-            ConfirmedAssignment::Assigned(assigned)
-        ]
-    );
-
-    // The feed's head too: a broker marked down serves again only on routes
-    // that reach it, so a lagging member's head would bring back #1955.
+    // A broker marked down serves again only on routes that reach it, so a
+    // lagging member's head would bring back #1955.
     let head = leader
         .local()
         .expect("caught up")
@@ -3609,7 +2481,9 @@ async fn an_older_member_joins_a_group_with_nothing_finalized() {
 /// Once `stream_incarnations` is finalized, a member below level 10 would
 /// refuse the incarnated entries the others apply, so it is refused before
 /// the membership changes: at a lower level, without a reported level, and
-/// without an answer. One at the group's level joins.
+/// without an answer. One at the group's level joins. The finalize, proposed
+/// in a group at this build, also carries the level 50 counter flag, so the
+/// group is at 50.
 #[tokio::test]
 async fn a_member_below_a_finalized_level_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3630,11 +2504,11 @@ async fn a_member_below_a_finalized_level_is_refused() {
     let version = Arc::new(std::sync::atomic::AtomicU16::new(8));
     let addr = stub_member(Arc::clone(&version)).await;
     for (level, expected) in [
-        (8, "supports metadata version 8, but the group is at 10"),
-        (0, "supports metadata version 0, but the group is at 10"),
+        (8, "supports metadata version 8, but the group is at 50"),
+        (0, "supports metadata version 0, but the group is at 50"),
         (
             SILENT,
-            "did not report its metadata version, and the group is at 10",
+            "did not report its metadata version, and the group is at 50",
         ),
     ] {
         version.store(level, std::sync::atomic::Ordering::SeqCst);
@@ -3700,7 +2574,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
     assert!(
         matches!(&refused, Err(err) if err.to_string().contains(&format!(
             "the group is at {}",
-            super::DELETED_NAMES_LEVEL
+            super::STREAM_FENCE_LEVEL
         ))),
         "{refused:?}"
     );
@@ -3717,9 +2591,9 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
 
 /// A member already in the group that comes back on an older build (a wiped
 /// volume, the same id) answers the next append with a conflict below what
-/// it acknowledged. The leader asks its level again and sends it nothing
-/// while it is below the floor, then feeds it again once it reports the
-/// floor.
+/// it acknowledged. The leader asks its level again and sends it no entry
+/// and no commit index while it is below the floor, then feeds it again
+/// once it reports the floor.
 #[tokio::test]
 async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -3748,8 +2622,13 @@ async fn the_leader_holds_a_member_below_the_floor_until_it_reports_it() {
         axum::Router::new()
             .route(
                 &crate::raft::peer_route("append-entries"),
-                axum::routing::post(move || {
-                    appends.fetch_add(1, Ordering::SeqCst);
+                axum::routing::post(move |body: axum::Json<serde_json::Value>| {
+                    // A heartbeat without the commit index feeds nothing, and
+                    // openraft goes on sending those to a held member.
+                    let entries = body["entries"].as_array().is_some_and(|e| !e.is_empty());
+                    if entries || !body["leader_commit"].is_null() {
+                        appends.fetch_add(1, Ordering::SeqCst);
+                    }
                     let reply = if conflict.load(Ordering::SeqCst) {
                         "Conflict"
                     } else {
@@ -4063,7 +2942,7 @@ async fn cache_entries_are_flagged_only_once_every_member_is_at_14() {
     store.delete_cache(&key).await.expect("delete");
     assert_eq!(
         store.machine.levels_used(),
-        super::DELETED_NAMES_LEVEL,
+        super::STREAM_FENCE_LEVEL,
         "the delete was not flagged"
     );
 }
@@ -4137,7 +3016,7 @@ async fn a_consistency_change_fences_placement_once_every_member_is_at_19() {
         std::sync::atomic::Ordering::SeqCst,
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await < super::PATCH_FENCE_LEVEL {
+    while store.group_level().await.unwrap_or(0) < super::PATCH_FENCE_LEVEL {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -4225,7 +3104,7 @@ async fn a_mount_waits_for_every_member() {
         std::sync::atomic::Ordering::SeqCst,
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await < super::MOUNT_LEVEL {
+    while store.group_level().await.unwrap_or(0) < super::MOUNT_LEVEL {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -4241,106 +3120,6 @@ async fn a_mount_waits_for_every_member() {
         .expect_err("overlap");
     assert!(crate::model::mount::refusal(&err).is_some(), "{err:?}");
     assert!(store.get_stream(&key("returns")).await.is_err());
-}
-
-/// An adoption writes a generation the store did not pick, which a member
-/// before level 21 cannot apply. So while one is in the group the adoption
-/// is refused before it reaches the log, and every member keeps the
-/// generation and leader it had: the elected leader's report is then judged
-/// as any other from a broker the control plane did not name. Once every
-/// member has the level it goes through, at the elected generation.
-#[tokio::test]
-async fn adoption_waits_for_every_member() {
-    use crate::model::{ElectedLeader, ShardAssignment, ShardKey, ShardKind, ShardState};
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), 20).await;
-    let applied = || store.handle.status().last_applied_index;
-    store
-        .create_stream(routed_stream("orders", Default::default()))
-        .await
-        .expect("stream");
-    for (node_id, port) in [("broker-x", 7111), ("broker-y", 7112), ("broker-z", 7113)] {
-        store
-            .register_node(crate::store::contract::nodes::node(node_id, port))
-            .await
-            .expect("register");
-    }
-    let key = ShardKey {
-        tenant_id: "t1".to_string(),
-        namespace: "ns".to_string(),
-        stream: "orders".to_string(),
-        shard: 0,
-        kind: ShardKind::Stream,
-    };
-    let assigned = store
-        .put_shard_assignment(ShardAssignment {
-            key: key.clone(),
-            leader: "broker-x".to_string(),
-            replicas: vec!["broker-y".to_string(), "broker-z".to_string()],
-            generation: 0,
-            state: ShardState::Assigning,
-            successor: None,
-            joining: None,
-            move_started_at_millis: None,
-            move_reason: None,
-            incarnation: 0,
-            fence_storage_ids: Default::default(),
-            member_storage_ids: Default::default(),
-            learners: Default::default(),
-            pending_set: None,
-            previous_generation: None,
-            readmitted: Default::default(),
-            placed: None,
-            switch: None,
-            raft_copy_ids: Default::default(),
-            raft_target: None,
-            raft_floor: None,
-            raft_ordered: None,
-        })
-        .await
-        .expect("assign");
-    let elected = ElectedLeader {
-        leader: "broker-y".to_string(),
-        generation: assigned.generation + 3,
-        replicas: vec!["broker-x".to_string(), "broker-z".to_string()],
-        set_generation: assigned.generation,
-    };
-    let adopt = || store.adopt_elected_leader(&key, assigned.generation, elected.clone());
-
-    let before = applied();
-    let refused = adopt().await;
-    assert!(
-        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 21")),
-        "an adoption was proposed past a member that would refuse it: {refused:?}"
-    );
-    assert_eq!(applied(), before, "a refused entry reached the log");
-    assert_eq!(
-        store.get_shard_assignment(&key).await.expect("get"),
-        assigned,
-        "the generation or leader changed below level 21"
-    );
-
-    version.store(
-        crate::store::raft::command::METADATA_VERSION,
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let adopted = loop {
-        match adopt().await {
-            Ok(crate::store::AssignmentWrite::Written(written)) => break written,
-            other => assert!(
-                std::time::Instant::now() < deadline,
-                "still refused after every member reported the level: {other:?}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(adopted.leader, "broker-y");
-    assert_eq!(adopted.generation, elected.generation);
-    assert_eq!(
-        store.get_shard_assignment(&key).await.expect("get"),
-        adopted
-    );
 }
 
 async fn recorded(store: &RaftStore) -> crate::store::identity::ClusterIdentity {
@@ -4431,7 +3210,7 @@ async fn creates_wait_for_the_identity() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = unrecorded_store(dir.path()).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await < super::IDENTITY_LEVEL {
+    while store.group_level().await.unwrap_or(0) < super::IDENTITY_LEVEL {
         assert!(std::time::Instant::now() < deadline, "level never read");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -4511,7 +3290,7 @@ async fn creates_wait_while_a_member_level_is_unknown() {
         .expect("add member");
     // The level read before the member joined is served for a while.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await >= super::IDENTITY_LEVEL {
+    while store.group_level().await.unwrap_or(0) >= super::IDENTITY_LEVEL {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -4647,7 +3426,7 @@ async fn an_internal_registration_waits_for_level_44() {
     let (store, version) =
         store_with_member_at(dir.path(), super::command::INTERNAL_ROLE_LEVEL - 1).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await != super::command::INTERNAL_ROLE_LEVEL - 1 {
+    while store.group_level().await.unwrap_or(0) != super::command::INTERNAL_ROLE_LEVEL - 1 {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -4700,6 +3479,58 @@ async fn an_internal_registration_waits_for_level_44() {
     }
 }
 
+/// A leader below the level would place durable shards on a node without
+/// storage, so its registration waits for every member.
+#[tokio::test]
+async fn a_diskless_registration_waits_for_level_54() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let level = super::command::NO_STORAGE_LEVEL;
+    let (store, version) = store_with_member_at(dir.path(), level - 1).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) != level - 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member never counted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut diskless = crate::store::contract::nodes::node("bare-a", 7001);
+    diskless.spec.labels.insert(
+        felix_common::membership::NODE_STORAGE_LABEL.to_string(),
+        felix_common::membership::NODE_STORAGE_NONE.to_string(),
+    );
+    let refused = store.register_node(diskless.clone()).await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "{refused:?}"
+    );
+    store
+        .register_node(crate::store::contract::nodes::node("broker-a", 7002))
+        .await
+        .expect("a node with storage still registers");
+
+    let mut state = store.machine.store().export_state().await;
+    state.nodes.push(("bare-a".to_string(), diskless.clone()));
+    let import = MetaCommand::ImportState {
+        state: Box::new(state),
+        overwrite: true,
+        mark_unplaced: true,
+        raise_incarnation: false,
+        lose_ordered: false,
+    };
+    assert_eq!(import.version(), level);
+
+    version.store(level, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.register_node(diskless.clone()).await.is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never admitted at level 54"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The root sequence a group below its level does not keep is logged once
 /// per level, not once per heartbeat.
 #[test]
@@ -4723,7 +3554,7 @@ async fn a_switch_waits_for_every_member_at_its_level() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, version) = store_with_member_at(dir.path(), SWITCH_LEVEL - 1).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await != SWITCH_LEVEL - 1 {
+    while store.group_level().await.unwrap_or(0) != SWITCH_LEVEL - 1 {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never counted"
@@ -4859,6 +3690,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
                 process.incarnation,
                 2,
                 None,
+                None,
             )
             .await;
         assert!(
@@ -4875,6 +3707,9 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
             copy_id: 2,
             keep_ordered: false,
             shard_incarnation: None,
+            hold_target: false,
+            group_epoch: None,
+            keep_seed: false,
         });
         let answer = store.handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
@@ -4902,6 +3737,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
                     process.incarnation,
                     2,
                     None,
+                    None,
                 )
                 .await
             {
@@ -4917,73 +3753,47 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
     .await;
 }
 
-/// Below level 37 a node delete keeps the node's report stamps on every
-/// member alike; from it the delete clears them (#2619).
+/// A broker that reports epoch 0 records its copy id on a group at level
+/// 46, as one that reports no epoch does; only a later epoch needs 47. A
+/// rolling upgrade otherwise refuses every new broker's report and no new
+/// group forms.
 #[tokio::test]
-async fn a_delete_clears_report_stamps_only_from_level_37() {
-    use crate::store::contract::shards::{assignment, key, seed};
+async fn a_copy_id_at_epoch_zero_records_below_level_47() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (store, version) = store_with_member_at(dir.path(), FORGET_REPORTS_LEVEL - 1).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await != FORGET_REPORTS_LEVEL - 1 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the member never counted"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    seed(store.as_ref()).await;
-    let follower = || crate::store::contract::nodes::node("broker-y", 7501);
-    // Reported on with broker-y in the set, which then leaves it and is
-    // deleted. Returns whether its stamp outlived the delete.
-    let stamp_survives_a_delete = || async {
-        store.register_node(follower()).await.expect("register");
-        let joined = store
-            .put_shard_assignment(ShardAssignment {
-                replicas: vec!["broker-y".to_string()],
-                ..assignment(0, "broker-x")
-            })
-            .await
-            .expect("assign");
-        let report = ReplicaReport {
-            leader: Some("broker-x".to_string()),
-            node_incarnations: [("broker-x".to_string(), 0), ("broker-y".to_string(), 0)].into(),
-            ..crate::store::contract::replica_reports::report(
-                0,
-                joined.generation,
-                &["broker-y"],
-                5_000,
+    let (store, _version) = store_with_member_at(dir.path(), REFORM_RECORD_LEVEL - 1).await;
+    let shared: &dyn ControlPlaneStore = store.as_ref();
+    crate::store::contract::shards::on_streams_of_its_own(shared, async {
+        let shard = crate::store::contract::raft_targets::switched(shared).await;
+        let process = shared.get_node("broker-x").await.expect("node").status;
+        let report = |group_epoch| {
+            shared.record_raft_copy_id(
+                &shard.key,
+                "broker-x",
+                process.registered_at_millis,
+                process.incarnation,
+                2,
+                None,
+                group_epoch,
             )
         };
-        store
-            .record_replica_report(report, "broker-x")
-            .await
-            .expect("record");
-        store
-            .put_shard_assignment(assignment(0, "broker-x"))
-            .await
-            .expect("leave");
-        store.delete_node("broker-y").await.expect("delete");
-        store
-            .get_replica_report(&key(0))
-            .await
-            .expect("read")
-            .expect("held")
-            .node_incarnations
-            .contains_key("broker-y")
-    };
-    assert!(stamp_survives_a_delete().await);
-
-    version.store(FORGET_REPORTS_LEVEL, std::sync::atomic::Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while store.group_level().await != FORGET_REPORTS_LEVEL {
+        let refused = report(Some(1)).await;
         assert!(
-            std::time::Instant::now() < deadline,
-            "the member never counted at level 37"
+            matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("version 47")),
+            "epoch 1 below level 47: {refused:?}"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(!stamp_survives_a_delete().await);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match report(Some(0)).await {
+                Ok(true) => break,
+                other => assert!(
+                    std::time::Instant::now() < deadline,
+                    "epoch 0 refused at level 46: {other:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
 }
 
 /// Refused while any member's level is unknown or below 38, through the
@@ -5049,6 +3859,9 @@ async fn raft_floors_wait_for_every_member_known_at_level_38() {
         let raw = crate::store::raft::command::encode_command(&MetaCommand::RecordRaftFloors {
             node_id: "broker-x".to_string(),
             floors: floors.clone(),
+            mark_formed: false,
+            vouched_voters: false,
+            note_leader: false,
         });
         let answer = store.handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
@@ -5196,4 +4009,420 @@ async fn a_dead_declaration_waits_for_level_42_and_travels_in_snapshots() {
         restored.register_node(gone).await,
         Err(StoreError::Conflict(_))
     ));
+}
+
+/// An export holding one tenant, as an operator would restore it.
+async fn one_tenant_export() -> crate::store::export::ExportedState {
+    let seed = InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    });
+    seed.create_tenant(Tenant {
+        tenant_id: "restored".to_string(),
+        display_name: "Restored".to_string(),
+    })
+    .await
+    .expect("tenant");
+    seed.export_state().await
+}
+
+/// The operator's import is written by the leader and refused over a store
+/// that holds state unless it says `overwrite`.
+#[tokio::test]
+async fn the_leader_takes_an_operator_import() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = unrecorded_store(dir.path()).await;
+    let state = one_tenant_export().await;
+    assert_eq!(
+        ControlPlaneStore::import_state(&*store, state.clone(), false)
+            .await
+            .expect("import"),
+        crate::store::ImportOutcome::Imported
+    );
+    assert!(store.tenant_exists("restored").await.expect("read"));
+    assert!(matches!(
+        ControlPlaneStore::import_state(&*store, state.clone(), false).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        ControlPlaneStore::import_state(&*store, state, true)
+            .await
+            .expect("overwrite"),
+        crate::store::ImportOutcome::Imported
+    );
+}
+
+/// **An operator's restore leaves a cluster that is not new** (#1774): the
+/// import raises the placement incarnation, so the first broker to register
+/// after it finalizes nothing, whatever the backup held.
+#[tokio::test]
+async fn an_operator_import_makes_the_store_not_new() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = unrecorded_store(dir.path()).await;
+    assert!(
+        crate::cluster::fleet::never_placed(&*store)
+            .await
+            .expect("read")
+    );
+    ControlPlaneStore::import_state(&*store, one_tenant_export().await, false)
+        .await
+        .expect("import");
+    assert!(
+        !crate::cluster::fleet::never_placed(&*store)
+            .await
+            .expect("read"),
+        "a restored store reads as new"
+    );
+}
+
+/// A member that does not lead writes nothing and says so. It must not
+/// forward: the peer route that would carry it refuses imports, so a member
+/// never relays a whole-store replacement for the operator.
+#[tokio::test]
+async fn a_member_that_does_not_lead_refuses_an_import() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inner = Arc::new(InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    }));
+    let machine = Arc::new(MetadataStateMachine::new(Arc::clone(&inner)));
+    let settings = RaftSettings::new(
+        1,
+        dir.path().into(),
+        crate::raft::PeerSecurity {
+            cluster_id: "test-cluster".to_string(),
+            token: Some("0123456789abcdef0123456789abcdef".to_string()),
+            previous_token: None,
+            next_token: None,
+            tls: None,
+        },
+    );
+    // Never initialized, so it leads nothing.
+    let handle = RaftHandle::start(settings, Arc::clone(&machine) as Arc<dyn AppStateMachine>)
+        .await
+        .expect("start raft");
+    let store = Arc::new(RaftStore::new(handle, machine));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        ControlPlaneStore::import_state(&*store, one_tenant_export().await, false)
+            .await
+            .expect("answered"),
+        crate::store::ImportOutcome::NotLeader { leader: None }
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waited on a write it must not make"
+    );
+    assert!(inner.is_unused().await, "a follower wrote the import");
+
+    // Through the bootstrap listener: 421, naming no leader.
+    let mut state = crate::test_support::app_state_ready(store);
+    state.bootstrap_enabled = true;
+    state.operator_token_digests = vec![{
+        use sha2::Digest;
+        sha2::Sha256::digest(b"operator-token").into()
+    }];
+    let body = serde_json::to_vec(&serde_json::json!({
+        "state": one_tenant_export().await,
+        "overwrite": false,
+    }))
+    .expect("body");
+    let request = |token: Option<&str>| {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/internal/bootstrap/import-state")
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header(crate::api::bootstrap::OPERATOR_TOKEN_HEADER, token);
+        }
+        request
+            .body(axum::body::Body::from(body.clone()))
+            .expect("request")
+    };
+    let router = crate::api::build_bootstrap_router(state);
+    let anonymous = tower::ServiceExt::oneshot(router.clone(), request(None))
+        .await
+        .expect("serve");
+    assert_eq!(anonymous.status(), axum::http::StatusCode::UNAUTHORIZED);
+    let answered = tower::ServiceExt::oneshot(router, request(Some("operator-token")))
+        .await
+        .expect("serve");
+    assert_eq!(
+        answered.status(),
+        axum::http::StatusCode::MISDIRECTED_REQUEST
+    );
+    assert!(inner.is_unused().await, "a follower wrote the import");
+}
+
+/// **Below level 53 an explicit revocation is the one older builds write.**
+/// It still refuses the principal's broker tokens, and records no assertion
+/// cutoff a member below the level would drop. At the level it records one.
+#[tokio::test]
+async fn an_explicit_revocation_keeps_its_assertion_cutoff_for_its_level() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), ASSERTION_CUTOFF_LEVEL - 1).await;
+    store
+        .revoke_principals_explicitly("t1", vec!["alice".into()], 100)
+        .await
+        .expect("revoke below the level");
+    assert_eq!(
+        store.principal_cutoffs("t1", "alice").await.expect("read"),
+        crate::store::PrincipalCutoffs {
+            tokens: Some(100),
+            assertions: None,
+        }
+    );
+
+    version.store(
+        crate::store::raft::command::METADATA_VERSION,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        store
+            .revoke_principals_explicitly("t1", vec!["alice".into()], 200)
+            .await
+            .expect("revoke");
+        let cutoffs = store.principal_cutoffs("t1", "alice").await.expect("read");
+        if cutoffs.assertions == Some(200) {
+            assert_eq!(cutoffs.tokens, Some(200));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no assertion cutoff once every member reported the level: {cutoffs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A member below metadata level 55 would refuse the entry and keep the old
+/// epoch where the others start the next one, so the store does not propose
+/// a group of one's self re-form until every member can apply it.
+#[tokio::test]
+async fn a_self_reform_is_refused_below_level_55() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _version) = store_with_member_at(dir.path(), 54).await;
+    let key = crate::model::ShardKey {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+        shard: 0,
+        kind: crate::model::ShardKind::Stream,
+    };
+    let start = crate::model::ReformEpochStart {
+        incarnation: 1,
+        expected_epoch: 0,
+        planned_floor: None,
+        base: crate::model::RaftEpochBase {
+            base_last: None,
+            first_index: 1,
+        },
+        voters: [("broker-a".to_string(), 7)].into(),
+        dead: Default::default(),
+        starts: Default::default(),
+    };
+    let refused = store.start_alone_epoch(&key, "broker-a", start).await;
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(why)) if why.contains("below metadata version 55")),
+        "{refused:?}"
+    );
+}
+
+/// **A leader that cannot read delete fences answers "none" only below
+/// level 57** (#3433). Below it every delete was proposed without a fence,
+/// so there is none to wait on; from 57 a delete must not be answered from
+/// a guess.
+#[test]
+fn a_leader_without_the_fence_read_means_no_fence_only_below_57() {
+    assert!(
+        super::fences_from(None, super::STREAM_FENCE_LEVEL - 1)
+            .expect("an older leader")
+            .is_empty()
+    );
+    assert!(super::fences_from(None, super::STREAM_FENCE_LEVEL).is_err());
+    assert!(
+        super::fences_from(
+            Some(MetaResponse::DeleteFences { fences: Vec::new() }),
+            super::STREAM_FENCE_LEVEL
+        )
+        .expect("answered")
+        .is_empty()
+    );
+}
+
+/// An app state on `store` where `p:user` of `t1` may read.
+async fn refresh_fixture(store: &Arc<RaftStore>) -> crate::api::AppState {
+    store.ensure_signing_key_current("t1").await.expect("keys");
+    store
+        .add_rbac_policy(
+            "t1",
+            crate::auth::rbac::policy_store::PolicyRule {
+                subject: "p:user".to_string(),
+                object: "stream:t1/ns/feed".to_string(),
+                action: "stream.subscribe".to_string(),
+            },
+        )
+        .await
+        .expect("policy");
+    crate::test_support::app_state_ready(store.clone())
+}
+
+/// Exchanges a stand-in IdP token for `p:user`, with a 100-second refresh
+/// limit, and returns the refresh token.
+async fn exchange_for_chain(state: &crate::api::AppState) -> String {
+    let now = crate::auth::refresh::now_secs();
+    let assertion = crate::auth::exchange::Assertion {
+        issued_at: now - 1,
+        expires_at: now + 3600,
+        refresh_ttl_cap: Some(100),
+    };
+    let minted = crate::auth::exchange::mint_for_assertion(
+        state,
+        "t1",
+        "p:user",
+        &[],
+        &crate::auth::exchange::TokenExchangeRequest::default(),
+        crate::auth::felix_token::BROKER_AUDIENCE,
+        None,
+        Some(&assertion),
+    )
+    .await
+    .expect("exchange");
+    minted.refresh_token.expect("refresh token")
+}
+
+/// Refreshes `presented` and returns the replacement.
+async fn refresh_chain(state: &crate::api::AppState, presented: String) -> String {
+    let axum::Json(refreshed) = crate::auth::refresh::refresh_token_handler(
+        axum::extract::Path("t1".to_string()),
+        axum::extract::State(state.clone()),
+        None,
+        axum::Json(crate::auth::refresh::TokenRefreshRequest {
+            refresh_token: presented,
+            audience: None,
+        }),
+    )
+    .await
+    .expect("refresh");
+    refreshed.refresh_token
+}
+
+async fn chain_record(store: &RaftStore, presented: &str) -> RefreshToken {
+    let (token_id, _) = crate::auth::refresh_token::split(presented).expect("token");
+    store
+        .peek_refresh_token("t1", token_id)
+        .await
+        .expect("peek")
+        .expect("stored")
+}
+
+/// **Below level 59 an exchanged refresh chain is stored without its fixed
+/// end and slides** (#3600). The drop is settled at the level the write is
+/// gated on, so the entry carries no `chain_expires_at_secs` and every
+/// member applies the same record. Once every member reports 59, a new
+/// exchange keeps the end.
+#[tokio::test]
+async fn an_exchanged_chain_slides_until_every_member_keeps_its_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), 58).await;
+    let state = refresh_fixture(&store).await;
+
+    let presented = exchange_for_chain(&state).await;
+    let first = chain_record(&store, &presented).await;
+    assert_eq!(first.chain_expires_at_secs, None);
+    let next = chain_record(&store, &refresh_chain(&state, presented).await).await;
+    assert!(
+        next.expires_at_secs > first.expires_at_secs,
+        "the chain slid"
+    );
+    assert_eq!(next.chain_expires_at_secs, None);
+    assert!(store.machine.levels_used() < 59);
+
+    version.store(59, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) < 59 {
+        assert!(std::time::Instant::now() < deadline, "level never read");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let fixed = chain_record(&store, &exchange_for_chain(&state).await).await;
+    assert_eq!(fixed.chain_expires_at_secs, Some(fixed.expires_at_secs));
+    assert_eq!(store.machine.levels_used(), 59);
+}
+
+/// **A member that has not answered since this process started does not
+/// cost a chain its fixed end** (#3600). This process's probe cache counts
+/// such a member at 0, but the gate counts it at the join floor, which a
+/// level-59 entry already raised: an exchange still stores the end, and a
+/// rotation of a fixed chain keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_member_does_not_drop_a_fixed_chain_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), 59).await;
+    let state = refresh_fixture(&store).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) < 59 {
+        assert!(std::time::Instant::now() < deadline, "level never read");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let presented = exchange_for_chain(&state).await;
+    let first = chain_record(&store, &presented).await;
+    assert_eq!(first.chain_expires_at_secs, Some(first.expires_at_secs));
+
+    // As after a restart with the peer down: it has never answered.
+    version.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+    store.handle.forget_reported_versions();
+    assert_eq!(store.handle.cluster_version().await, 0);
+    assert_eq!(store.group_level().await.expect("level"), 59);
+
+    let fixed = chain_record(&store, &exchange_for_chain(&state).await).await;
+    assert_eq!(fixed.chain_expires_at_secs, Some(fixed.expires_at_secs));
+    let next = chain_record(&store, &refresh_chain(&state, presented).await).await;
+    assert_eq!(next.chain_expires_at_secs, first.chain_expires_at_secs);
+    assert!(next.expires_at_secs <= first.expires_at_secs);
+}
+
+/// **A refresh the level refuses answers 409 and spends nothing** (#3600),
+/// like the exchange. A fixed chain is never rotated into a record an older
+/// member would drop the end from, so while a member reports below 59 the
+/// refresh is refused before anything is written, and the same token works
+/// once the member is back at 59.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_refused_for_the_level_is_a_conflict_and_keeps_the_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, version) = store_with_member_at(dir.path(), 59).await;
+    let state = refresh_fixture(&store).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.group_level().await.unwrap_or(0) < 59 {
+        assert!(std::time::Instant::now() < deadline, "level never read");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let presented = exchange_for_chain(&state).await;
+
+    version.store(58, std::sync::atomic::Ordering::SeqCst);
+    store.handle.forget_reported_versions();
+    assert_eq!(store.group_level().await.expect("level"), 58);
+    let Err(refused) = crate::auth::refresh::refresh_token_handler(
+        axum::extract::Path("t1".to_string()),
+        axum::extract::State(state.clone()),
+        None,
+        axum::Json(crate::auth::refresh::TokenRefreshRequest {
+            refresh_token: presented.clone(),
+            audience: None,
+        }),
+    )
+    .await
+    else {
+        panic!("a refresh below the level was answered");
+    };
+    assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
+    assert!(
+        chain_record(&store, &presented)
+            .await
+            .is_live(crate::auth::refresh::now_secs())
+    );
+
+    version.store(59, std::sync::atomic::Ordering::SeqCst);
+    store.handle.forget_reported_versions();
+    refresh_chain(&state, presented).await;
 }

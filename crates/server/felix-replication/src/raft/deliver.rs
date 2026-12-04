@@ -7,6 +7,7 @@
 //! the batch the publisher handed in once the engine says it committed.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,8 +21,11 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::commit::SkipClaim;
-use super::engine::RaftEngine;
-use super::propose::{AckAt, AnswerAt, Batch, Record, Sequenced, Unacknowledged};
+use super::engine::{
+    RaftEngine, admit_local_ack_on, await_commit_on, await_quorum_on, claim_skips_on, propose_to,
+};
+use super::group::Group;
+use super::propose::{AckAt, AnswerAt, Batch, Heard, Record, Sequenced, Unacknowledged};
 use crate::engine::{CommitError, Written};
 use crate::{ShardKey, ShardKind};
 
@@ -57,6 +61,49 @@ fn with_headers(
 type Settling = BoxFuture<'static, Result<ProposalCommitted, ProposalFailed<CommitError>>>;
 
 const OTHER_TERM: &str = "the batch was written at a later term than it was admitted at";
+
+/// A Raft shard's group on this broker, looked up once
+/// ([`RaftEngine::shard`]) so a publish to it does no further lookup.
+/// Cheap to clone. Held past a close or a re-form of the shard, it refuses
+/// every publish as a broker holding no member would.
+#[derive(Clone)]
+pub struct RaftShard {
+    engine: RaftEngine,
+    group: Arc<Group>,
+}
+
+impl RaftShard {
+    /// [`RaftEngine::read_bound`] of this shard.
+    pub fn read_bound(&self) -> u64 {
+        self.group.read_bound()
+    }
+
+    /// [`RaftEngine::publish_with`] to this shard.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_with(
+        &self,
+        broker: &Broker,
+        stream: &StreamHandle,
+        term: Option<u64>,
+        payloads: Vec<Bytes>,
+        attribution: Attribution,
+        ack: AckAt,
+        answer: AnswerAt,
+        timeout: Duration,
+    ) -> Result<ProposedPublish<CommitError>, BrokerError> {
+        self.engine.publish_on(
+            Some(Arc::clone(&self.group)),
+            broker,
+            stream,
+            term,
+            payloads,
+            attribution,
+            ack,
+            answer,
+            timeout,
+        )
+    }
+}
 
 impl RaftEngine {
     /// Publish `payloads` to `shard` through `broker`'s stream handle
@@ -134,6 +181,44 @@ impl RaftEngine {
         answer: AnswerAt,
         timeout: Duration,
     ) -> Result<ProposedPublish<CommitError>, BrokerError> {
+        self.publish_on(
+            self.looked_up(shard),
+            broker,
+            stream,
+            term,
+            payloads,
+            attribution,
+            ack,
+            answer,
+            timeout,
+        )
+    }
+
+    /// `shard`'s group on this broker, looked up once for the publishes
+    /// [`RaftShard::publish_with`] makes. `None` when it holds no member.
+    pub fn shard(&self, shard: &ShardKey) -> Option<RaftShard> {
+        Some(RaftShard {
+            engine: self.clone(),
+            group: self.looked_up(shard)?,
+        })
+    }
+
+    /// [`Self::publish_with`] on `group`, the shard's group as one lookup
+    /// found it. Every later step uses it, and refuses as a missing group
+    /// does once the registry no longer holds it open.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_on(
+        &self,
+        group: Option<Arc<Group>>,
+        broker: &Broker,
+        stream: &StreamHandle,
+        term: Option<u64>,
+        payloads: Vec<Bytes>,
+        attribution: Attribution,
+        ack: AckAt,
+        answer: AnswerAt,
+        timeout: Duration,
+    ) -> Result<ProposedPublish<CommitError>, BrokerError> {
         let attribution = broker.admit_attribution(&payloads, attribution)?;
         let records = payloads.clone();
         let (on_lease, answered) = oneshot::channel();
@@ -151,7 +236,7 @@ impl RaftEngine {
             attribution.clone(),
             timeout,
             self.proposer(
-                shard,
+                group,
                 term,
                 records,
                 attribution,
@@ -179,9 +264,11 @@ impl RaftEngine {
         )
     }
 
-    /// [`Self::publish`] for a conditional publish: one record, written
-    /// only if it lands at offset `expected`. Anything but one record is
-    /// refused with nothing proposed.
+    /// [`Self::publish`] for a conditional publish, written only if it lands
+    /// at offset `expected`. No record is refused with nothing proposed, and
+    /// so are several until the broker allows conditional batches
+    /// (`Broker::allow_raft_conditional_batches_when`); each record of a batch
+    /// is then a piece kept only at `expected` plus its place.
     ///
     /// The condition is decided where the leader's log appends the entry,
     /// at its final index and from that index alone: off `expected`, it
@@ -217,7 +304,7 @@ impl RaftEngine {
             timeout,
             |tail| CommitError::OffsetMismatch { tail },
             self.proposer(
-                shard,
+                self.looked_up(shard),
                 term,
                 records,
                 attribution,
@@ -280,7 +367,7 @@ impl RaftEngine {
             timeout,
             |tail| CommitError::OffsetMismatch { tail },
             self.proposer(
-                shard,
+                self.looked_up(shard),
                 term,
                 vec![stored],
                 attribution,
@@ -334,7 +421,7 @@ impl RaftEngine {
                 timeout,
                 |tail| CommitError::OffsetMismatch { tail },
                 self.proposer(
-                    shard,
+                    self.looked_up(shard),
                     term,
                     vec![headers],
                     Attribution::default(),
@@ -379,7 +466,7 @@ impl RaftEngine {
                 headers.clone(),
                 timeout,
                 self.proposer(
-                    shard,
+                    self.looked_up(shard),
                     term,
                     vec![headers],
                     Attribution::default(),
@@ -405,7 +492,7 @@ impl RaftEngine {
     #[allow(clippy::too_many_arguments)]
     fn proposer(
         &self,
-        shard: &ShardKey,
+        group: Option<Arc<Group>>,
         term: Option<u64>,
         records: Vec<Bytes>,
         attribution: Attribution,
@@ -417,12 +504,18 @@ impl RaftEngine {
         on_majority: Option<(AckAt, oneshot::Sender<u64>)>,
         timeout: Duration,
     ) -> impl FnOnce(u64) -> Settling + use<> {
-        let engine = self.clone();
-        let shard = shard.clone();
         move |timestamp_micros| {
             let count = records.len() as u64;
             let Attribution { publisher, headers } = attribution;
             let records = with_headers(records, headers, timestamp_micros);
+            // Answered at the commit, which covers the flush
+            // ([`AckAt::Flushed`]), the publisher is woken once, by
+            // openraft's answer at the apply. A wait for the write or the
+            // flush first is one more wake each.
+            let (ack, heard) = match (&on_lease, &on_majority) {
+                (None, None) => (AckAt::Written, Heard::Applied),
+                _ => (ack, Heard::Written),
+            };
             let batch = Batch {
                 records,
                 ack,
@@ -433,18 +526,18 @@ impl RaftEngine {
                 commit,
                 publisher,
             };
-            let skips = engine.claim_skips(&shard);
-            let written = engine.propose_reaching(&shard, batch);
+            let skips = claim_skips_on(group.as_ref());
+            let written = propose_to(group.as_ref(), batch, heard);
             let batch = Proposed {
                 skips,
-                shard,
+                group,
                 term,
                 count,
                 timeout,
                 on_lease,
                 on_majority,
             };
-            Box::pin(settled(engine, batch, written))
+            Box::pin(settled(batch, written))
         }
     }
 
@@ -588,11 +681,12 @@ impl RaftEngine {
             commit: false,
             publisher,
         };
-        let skips = self.claim_skips(shard);
-        let written = self.propose_reaching(shard, batch);
+        let group = self.looked_up(shard);
+        let skips = claim_skips_on(group.as_ref());
+        let written = propose_to(group.as_ref(), batch, Heard::Written);
         // On a task of its own, so the turn is given up when the batch is
         // written whether or not its publisher has started waiting.
-        let written = tokio::spawn(async move {
+        let written = self.group_runtime(shard).spawn(async move {
             let written = written.await;
             drop(turn);
             written
@@ -603,14 +697,14 @@ impl RaftEngine {
         };
         let batch = Proposed {
             skips,
-            shard: shard.clone(),
+            group,
             term: Some(term),
             count,
             timeout,
             on_lease: None,
             on_majority: None,
         };
-        settled(self.clone(), batch, written)
+        settled(batch, written)
     }
 
     /// What an idempotent publish waits on: the commit of what it proposed,
@@ -664,11 +758,17 @@ impl RaftEngine {
     /// subscribers from the log, and readers waiting at the bound (history
     /// reads) look again. Ends when the group stops or the stream closes.
     /// `None` when this broker holds no member of the shard.
+    ///
+    /// Runs on the broker runtime, not the group's thread: one pass can fan
+    /// out a page of records to many subscribers without yielding, and the
+    /// releases it starts run where it does.
     pub fn follow_commits(&self, shard: &ShardKey, stream: StreamHandle) -> Option<JoinHandle<()>> {
         let mut commits = self.commits(shard)?;
-        Some(tokio::spawn(async move {
+        Some(self.home_runtime().spawn(async move {
             let mut failures = 0u32;
             loop {
+                #[cfg(test)]
+                super::tests::followed_on(std::thread::current().name());
                 stream.release_committed();
                 stream.appended().notify_waiters();
                 let recheck = match stream.deliver_from_log().await {
@@ -757,13 +857,36 @@ impl IdempotentPublish {
             }
         }
     }
+
+    /// [`Self::complete`], handing the answer to `answered` and then
+    /// finishing the batch's delivery on this task rather than one spawned
+    /// for it.
+    pub async fn complete_then(
+        self,
+        answered: impl FnOnce(Result<IdempotentOutcome, CommitError>),
+    ) {
+        match self.0 {
+            Answer::Proposed(proposed) => {
+                proposed
+                    .complete_then(|outcome| {
+                        answered(outcome.map(|outcome| IdempotentOutcome {
+                            outcome,
+                            duplicate: false,
+                        }));
+                    })
+                    .await;
+            }
+            answer => answered(Self(answer).complete().await),
+        }
+    }
 }
 
 /// A batch handed to the group, as [`settled`] follows it.
 pub(super) struct Proposed {
     /// Taken before the proposal, held until its skip count is read.
     pub(super) skips: Option<SkipClaim>,
-    pub(super) shard: ShardKey,
+    /// The shard's group as the publish looked it up.
+    pub(super) group: Option<Arc<Group>>,
     pub(super) term: Option<u64>,
     /// How many records it holds.
     pub(super) count: u64,
@@ -779,13 +902,12 @@ pub(super) struct Proposed {
 /// What the broker is told of a proposed batch: committed and where, or
 /// why not and how far it is known written.
 pub(super) async fn settled(
-    engine: RaftEngine,
     batch: Proposed,
     written: impl Future<Output = Result<Written, Unacknowledged>>,
 ) -> Result<ProposalCommitted, ProposalFailed<CommitError>> {
     let Proposed {
         skips,
-        shard,
+        group,
         term,
         count,
         timeout,
@@ -797,7 +919,12 @@ pub(super) async fn settled(
     // that are in it.
     let written = written.await.map_err(|unacked| match unacked.written_end {
         Some(end) => ProposalFailed::written(unacked.error, end),
-        None => ProposalFailed::unwritten(unacked.error),
+        None => match unacked.told() {
+            // Nothing was appended, so the publisher hears at once, not
+            // behind an earlier batch that may never settle.
+            refused @ CommitError::NotAppended { .. } => ProposalFailed::refused(refused),
+            unknown => ProposalFailed::unwritten(unknown),
+        },
     })?;
     // openraft refuses the write at another term. Should one land all the
     // same, it is not delivered.
@@ -809,7 +936,7 @@ pub(super) async fn settled(
     // term it names. A refusal answers the publisher where a `Quorum` one
     // would be: a `Leader` write never waits longer than a `Quorum` one.
     let on_majority = match on_lease {
-        Some((_, on_lease)) if engine.admit_local_ack(&shard, written.generation).is_ok() => {
+        Some((_, on_lease)) if admit_local_ack_on(group.as_ref(), written).is_ok() => {
             let _ = on_lease.send(written.end);
             None
         }
@@ -823,8 +950,7 @@ pub(super) async fn settled(
     // rev). See `docs/per-shard-raft.md`, "`Quorum` on a `Periodic` stream".
     let majority = async {
         if let Some((ack, on_majority)) = on_majority
-            && engine
-                .await_quorum_ack(&shard, written, ack, timeout)
+            && await_quorum_on(group.as_ref(), written, ack, timeout)
                 .await
                 .is_ok()
         {
@@ -832,17 +958,10 @@ pub(super) async fn settled(
         }
         std::future::pending::<()>().await;
     };
-    // The publisher's own wait is bounded by `answer_within`. Delivery is
-    // not: a batch skipped here and committed later would reach no live
-    // subscriber, while the one behind it did.
-    let committed = async {
-        loop {
-            match engine.await_commit(&shard, written, timeout).await {
-                Err(CommitError::TimedOut { .. }) => continue,
-                outcome => break outcome,
-            }
-        }
-    };
+    // No deadline: the publisher's own wait is bounded by `answer_within` or
+    // by its caller. Delivery is not: a batch skipped here and committed
+    // later would reach no live subscriber, while the one behind it did.
+    let committed = await_commit_on(group.as_ref(), written);
     let committed = tokio::select! {
         biased;
         committed = committed => committed,

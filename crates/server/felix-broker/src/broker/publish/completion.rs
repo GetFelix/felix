@@ -21,6 +21,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
+use felix_storage::log::LogRecord;
 
 use super::{ClaimedDurable, ClaimedPublish, PublishOutcome};
 use crate::broker::AppendedShards;
@@ -78,6 +79,9 @@ struct Delivery {
     /// by index into `senders`. They are waited on once everyone with room
     /// has the batch.
     full: Vec<usize>,
+    /// A full `DropNew` or `DropOld` subscriber catches up from the log
+    /// instead of losing the batch. Only a pass over an engine's log sets it.
+    catch_up: bool,
     sent: usize,
     closed: Vec<u64>,
 }
@@ -129,8 +133,8 @@ impl Completion {
         }
     }
 
-    /// A held batch the mark has passed: committed, turn long released, and
-    /// only the ring append and the fanout left.
+    /// A committed batch the mark has passed, with only the ring append and
+    /// the fanout left.
     fn released(handle: StreamHandle, batch: HeldBatch, log_capacity: usize) -> Self {
         Self {
             handle,
@@ -227,7 +231,7 @@ impl Completion {
             skipped_before: 0,
             gap: false,
             gap_end: None,
-            blank: false,
+            blanks: 0,
         };
         let start = state.held.push(batch);
         drop(ring);
@@ -266,7 +270,19 @@ impl Completion {
     /// caller waits to lead the shard here, or a deposal waits to end the
     /// deposed term's subscribers, a `Block` subscriber still full is ended,
     /// with the batch counted as its drop, instead of waited on.
+    ///
+    /// A full `DropNew` or `DropOld` subscriber is not dropped from nor
+    /// waited on: it reads what it missed from the log on a task of its
+    /// own (see `catch_up`). A follower that lagged hands a whole backlog
+    /// over at once, and a reader that keeps up with the stream should not
+    /// lose records to that.
     async fn deliver_unless_led(&mut self) {
+        if let Some(delivery) = self.delivery.as_mut() {
+            delivery.catch_up = self.handle.state.subscriber_queue_policy != SubQueuePolicy::Block;
+        }
+        // Outside the race below: cut short at a budget check, the offer
+        // would leave subscribers neither sent the batch nor counted full.
+        self.offer().await;
         let state = Arc::clone(&self.handle.state);
         let wanted = state.lead_wanted.notified();
         tokio::pin!(wanted);
@@ -399,6 +415,7 @@ impl Completion {
             first_offset,
             next: 0,
             full: Vec::new(),
+            catch_up: false,
             sent: 0,
             closed: Vec::new(),
         });
@@ -412,64 +429,9 @@ impl Completion {
     /// after it, so a subscriber with room never waits behind a full one.
     async fn fan_out(&mut self) {
         let fanout_start = t_now_if(self.sample);
+        self.offer().await;
         let stream_state = &self.handle.state;
         let delivery = self.delivery.as_mut().expect("appended before fanout");
-        let item_count = delivery.envelope.len();
-        let bytes = delivery.envelope.record_bytes();
-        // Every subscriber's depth is reserved in one step, and what was not
-        // sent is given back after the pass: per-subscriber updates of these
-        // shared counters put a contended atomic per subscriber on the
-        // publisher's path.
-        let reserved = delivery.senders.len().saturating_sub(delivery.next) * item_count;
-        stream_state.reserve_queue_depth(reserved);
-        let sent_before = delivery.sent;
-        while let Some(subscriber) = delivery.senders.get(delivery.next) {
-            match stream_state.subscriber_queue_policy {
-                SubQueuePolicy::Block => match subscriber.sender.try_reserve() {
-                    Ok(permit) => match subscriber.bytes.try_hold(bytes) {
-                        Ok(held) => {
-                            send(stream_state, permit, &delivery.envelope, held);
-                            delivery.sent += item_count;
-                        }
-                        Err(_) => delivery.full.push(delivery.next),
-                    },
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        delivery.full.push(delivery.next);
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        delivery.closed.push(subscriber.id);
-                    }
-                },
-                SubQueuePolicy::DropNew | SubQueuePolicy::DropOld => {
-                    match subscriber.sender.try_reserve() {
-                        Ok(permit) => match subscriber.bytes.try_hold(bytes) {
-                            Ok(held) => {
-                                send(stream_state, permit, &delivery.envelope, held);
-                                delivery.sent += item_count;
-                            }
-                            // Dropping the permit gives the entry back.
-                            Err(bound) => {
-                                metrics::counter!(
-                                    "felix_sub_queue_byte_dropped_total",
-                                    "bound" => bound.label()
-                                )
-                                .increment(item_count as u64);
-                                record_drop(stream_state, subscriber, &delivery.envelope);
-                            }
-                        },
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            record_drop(stream_state, subscriber, &delivery.envelope);
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            delivery.closed.push(subscriber.id);
-                        }
-                    }
-                }
-            }
-            delivery.next += 1;
-        }
-        let sent = delivery.sent - sent_before;
-        stream_state.settle_queue_depth(reserved - sent, sent, sent / item_count);
         if !delivery.full.is_empty() {
             wait_for_full(stream_state, delivery).await;
         }
@@ -480,13 +442,109 @@ impl Completion {
             t_histogram!("broker_publish_fanout_total_ns").record(fanout_ns as f64);
         }
     }
+
+    /// Offer the batch once to every subscriber not yet offered it, in runs
+    /// of [`OFFER_RUN`] with a coop budget check between them, so a stream
+    /// with many subscribers does not hold its runtime thread for the whole
+    /// pass. Cancelled at a check, it resumes where it stopped.
+    async fn offer(&mut self) {
+        loop {
+            let delivery = self.delivery.as_mut().expect("appended before fanout");
+            if delivery.next >= delivery.senders.len() {
+                return;
+            }
+            offer_run(&self.handle.state, delivery);
+            tokio::task::coop::consume_budget().await;
+        }
+    }
+}
+
+/// Subscribers offered a batch between two coop budget checks.
+const OFFER_RUN: usize = 64;
+
+/// Offer the batch to the next [`OFFER_RUN`] subscribers.
+fn offer_run(stream_state: &Arc<StreamState>, delivery: &mut Delivery) {
+    let item_count = delivery.envelope.len();
+    let bytes = delivery.envelope.record_bytes();
+    let end = delivery.senders.len().min(delivery.next + OFFER_RUN);
+    // A run's depth is reserved in one step, and what was not sent is
+    // given back after it: per-subscriber updates of these shared
+    // counters put a contended atomic per subscriber on the fanout.
+    // Settled before each budget check, so a cancel there leaks none.
+    let reserved = (end - delivery.next) * item_count;
+    stream_state.reserve_queue_depth(reserved);
+    let sent_before = delivery.sent;
+    while delivery.next < end {
+        let subscriber = &delivery.senders[delivery.next];
+        // Catching up, it reads this batch from the log itself.
+        if !subscriber.catch_up.takes(delivery.first_offset) {
+            delivery.next += 1;
+            continue;
+        }
+        match stream_state.subscriber_queue_policy {
+            SubQueuePolicy::Block => match subscriber.sender.try_reserve() {
+                Ok(permit) => match subscriber.bytes.try_hold(bytes) {
+                    Ok(held) => {
+                        send(stream_state, permit, &delivery.envelope, held);
+                        delivery.sent += item_count;
+                    }
+                    Err(_) => delivery.full.push(delivery.next),
+                },
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    delivery.full.push(delivery.next);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    delivery.closed.push(subscriber.id);
+                }
+            },
+            SubQueuePolicy::DropNew | SubQueuePolicy::DropOld => {
+                match subscriber.sender.try_reserve() {
+                    Ok(permit) => match subscriber.bytes.try_hold(bytes) {
+                        Ok(held) => {
+                            send(stream_state, permit, &delivery.envelope, held);
+                            delivery.sent += item_count;
+                        }
+                        // Dropping the permit gives the entry back.
+                        Err(_)
+                            if delivery.catch_up
+                                && catch_up::start(
+                                    stream_state,
+                                    subscriber,
+                                    &delivery.envelope,
+                                ) => {}
+                        Err(bound) => {
+                            metrics::counter!(
+                                "felix_sub_queue_byte_dropped_total",
+                                "bound" => bound.label()
+                            )
+                            .increment(item_count as u64);
+                            record_drop(stream_state, subscriber, &delivery.envelope);
+                        }
+                    },
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        if !(delivery.catch_up
+                            && catch_up::start(stream_state, subscriber, &delivery.envelope))
+                        {
+                            record_drop(stream_state, subscriber, &delivery.envelope);
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        delivery.closed.push(subscriber.id);
+                    }
+                }
+            }
+        }
+        delivery.next += 1;
+    }
+    let sent = delivery.sent - sent_before;
+    stream_state.settle_queue_depth(reserved - sent, sent, sent / item_count);
 }
 
 /// Wait on every subscriber `fan_out` found full at once, and queue the
 /// batch for each as it gets room.
 ///
-/// The only awaits in the fanout. A subscriber leaves `full` only once it is
-/// served, so a resumed finisher waits on just the ones still left.
+/// A subscriber leaves `full` only once it is served, so a resumed finisher
+/// waits on just the ones still left.
 async fn wait_for_full(stream_state: &StreamState, delivery: &mut Delivery) {
     let senders = Arc::clone(&delivery.senders);
     let item_count = delivery.envelope.len();
@@ -576,34 +634,79 @@ fn record_drop(
     }
 }
 
+/// Release `handle`'s held batches on the caller's task, as their one
+/// release, once a batch handed to an engine joined the hold and
+/// `CommitHold::push` said to start one.
+/// Saves a task wake per publish when nothing else is held.
+///
+/// The caller must never drop this unfinished: the hold would stay marked
+/// as releasing, and nothing after it would ever go out. A publish's
+/// finishing future qualifies, since a dropped `ProposedPublish` hands it to
+/// a task. After [`INLINE_PASSES`] passes, or when the bound does not cover
+/// the front batch, the rest goes to a task, so a publisher's task does not
+/// stay the release for every batch behind it. Under `Block` the release
+/// always goes to a task, since a full subscriber could hold it for good.
+pub(super) async fn release_inline(handle: &StreamHandle) {
+    if handle.state.subscriber_queue_policy == SubQueuePolicy::Block {
+        return spawn_release(handle);
+    }
+    #[cfg(test)]
+    let passes = match handle.state.inline_passes.load(Ordering::Relaxed) {
+        0 => INLINE_PASSES,
+        passes => passes,
+    };
+    #[cfg(not(test))]
+    let passes = INLINE_PASSES;
+    release_passes(handle, Some(passes)).await;
+}
+
+/// Passes a release on a publisher's task makes before it hands the rest to
+/// a task of its own.
+const INLINE_PASSES: usize = 4;
+
 /// Start releasing `handle`'s held batches on a task of their own.
 ///
-/// Never inline in a caller's future: a release cancelled half way would
-/// leave the hold marked as releasing, and nothing after it would ever go
-/// out. Outside a runtime the process is going down and the batches are on
-/// disk for whoever opens the log next.
+/// Outside a runtime the process is going down and the batches are on disk
+/// for whoever opens the log next.
 pub(crate) fn spawn_release(handle: &StreamHandle) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    runtime.spawn(release(handle.clone()));
+    let handle = handle.clone();
+    runtime.spawn(async move { release_passes(&handle, None).await });
 }
 
 /// Append and fan out, in order, every held batch the bound covers, until
 /// nothing is held. A kick wakes it; so does a recheck, since the bound can
-/// move without one.
+/// move without one. With `inline` set, at most that many passes run here
+/// and a wait is not waited out: a task takes over the release instead.
 ///
 /// One per stream at a time (`CommitHold` sees to it), which is what keeps
-/// released batches in offset order across subscribers and the ring.
-async fn release(handle: StreamHandle) {
+/// released batches in offset order across subscribers and the ring. That
+/// holds across a hand-over too: the hold stays marked as releasing, and the
+/// task picks up from the queue.
+async fn release_passes(handle: &StreamHandle, inline: Option<usize>) {
     let state = &handle.state;
     let log_capacity = state.held.log_capacity().unwrap_or(1);
+    let mut passes = 0;
     loop {
+        // Nothing queued: the pass below ends the release without a task.
+        if inline.is_some_and(|most| passes >= most) && state.held.holds_any() {
+            #[cfg(test)]
+            state.release_handoffs.fetch_add(1, Ordering::Relaxed);
+            return spawn_release(handle);
+        }
         state.held.begin_pass();
-        let bound = state.read_bound();
+        // With nothing queued no bound is needed. A batch pushed after the
+        // look is not covered by `Refused`, and its push wakes the release.
+        let bound = match state.held.holds_any() {
+            true => state.read_bound(),
+            false => crate::ReadBound::Refused,
+        };
         let ready = match state.held.take_ready(bound) {
             Pass::Ready(ready) => ready,
             Pass::Done => return,
+            Pass::Wait if inline.is_some() => return spawn_release(handle),
             Pass::Wait => {
                 // A closed shard's held batches go nowhere; dropping them
                 // ends this release on the next pass.
@@ -615,28 +718,43 @@ async fn release(handle: StreamHandle) {
                 continue;
             }
         };
+        passes += 1;
         for batch in ready {
-            if batch.gap {
-                state.restart_ring(gap_end(state, batch.gap_end));
-                continue;
-            }
-            if batch.blank {
-                state.pass_blank(batch.first_offset);
-                continue;
-            }
-            let mut completion = Completion::released(handle.clone(), batch, log_capacity);
-            if let Some(floor) = completion.trim {
-                let _ = completion.apply_trim(floor);
-                continue;
-            }
-            #[cfg(test)]
-            state.stall_release.wait().await;
-            // A released batch holds no turn. The append is refused only on
-            // an engine's log, for a batch left to the pass over that log.
-            if completion.append().is_ok() {
-                let _ = completion.deliver().await;
-            }
+            let bytes = batch.bytes();
+            release_one(handle, batch, log_capacity).await;
+            state.held.released(bytes);
         }
+    }
+}
+
+/// Append and fan out one batch a release took from the hold.
+async fn release_one(handle: &StreamHandle, batch: HeldBatch, log_capacity: usize) {
+    let state = &handle.state;
+    if batch.gap {
+        state.restart_ring(gap_end(state, batch.gap_end));
+        return;
+    }
+    if batch.blanks > 0 {
+        state.pass_blank(batch.first_offset, batch.blanks);
+        return;
+    }
+    let mut completion = Completion::released(handle.clone(), batch, log_capacity);
+    if let Some(floor) = completion.trim {
+        let _ = completion.apply_trim(floor);
+        return;
+    }
+    #[cfg(test)]
+    state.stall_release.wait().await;
+    let in_view = completion.ring_applied.is_some();
+    // A released batch holds no turn. The append is refused only on an
+    // engine's log, for a batch left to the pass over that log.
+    if completion.append().is_ok() {
+        // A commit's publisher waits for the append, maybe on this very
+        // task: it is answered before the fanout, not after.
+        if in_view {
+            tokio::task::yield_now().await;
+        }
+        let _ = completion.deliver().await;
     }
 }
 
@@ -719,79 +837,119 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
         state.advance_to(base, || crate::broker::shard_logs::accepted_leader(state));
         next = state.tail_seq();
     }
-    // Far behind with nobody subscribed (a restart, a long catch-up): the
-    // ring is a cache of the tail, so the log is not read through it.
-    if bound.saturating_sub(next) > log_capacity as u64 && state.jump_unwatched(bound) {
+    // With nobody subscribed the ring is a cache of the tail that nothing
+    // reads, so the sequence moves to the bound and the log is not read. A
+    // subscriber registers under the ring lock this takes, so it either joins
+    // above the jump and reads below it from the log, or stops the jump.
+    let far = bound.saturating_sub(next) > log_capacity as u64;
+    if state.jump_unwatched(bound, far) {
         return Ok(LogDelivery::CaughtUp);
     }
+    // A jump left out of `generation_start_run` the records just below `next`
+    // that hold no event, so the first batch counts them from the log. The
+    // mark stays until a batch carries the count: a pass whose bound covers
+    // only entries holding no record (a new term's blank, a membership
+    // change) delivers nothing, and the next pass must count from the log
+    // again.
+    let mut skip_from = next;
+    let mut jumped = next < bound && state.jumped();
+    if jumped {
+        skip_from = log.event_end(0, next).await?;
+    }
     while next < bound {
-        let mut records = log
+        #[cfg(test)]
+        state.pass_reads.fetch_add(1, Ordering::Relaxed);
+        let page: Vec<LogRecord> = log
             .read_data_from(next, LOG_PAGE_BYTES)
             .await?
             .into_iter()
             .take_while(|record| record.offset < bound)
-            .peekable();
-        if records.peek().is_none() {
+            .collect();
+        if page.is_empty() {
             break;
         }
-        while let Some(first) = records.next() {
-            let timestamp_micros = first.timestamp_micros;
-            let mut headers = vec![first.headers.map(|headers| *headers)];
-            // A commit's event goes to readers and its state updates to the
-            // state view, at its offset, as on the broker that wrote it.
-            // One that does not decode goes out as it is, as
-            // `client_record` returns it.
-            let is_commit = first.mark.is_commit();
+        for LogBatch { batch, is_commit } in group_records(page, &mut skip_from) {
             // Committed, so it cannot be cut: a trim may rely on it.
             if is_commit {
                 state.commits.seen.store(true, Ordering::Release);
             }
-            let decoded = is_commit
-                .then(|| CommitRecord::decode(&first.payload).ok())
-                .flatten();
-            let (payload, commit) = match decoded {
-                Some(record) => (record.event, Some(Arc::from(record.ops))),
-                None => (first.payload, None),
-            };
-            let mut batch = HeldBatch {
-                payloads: vec![payload],
-                publisher: first.publisher,
-                record_headers: None,
-                timestamp_micros: Some(timestamp_micros),
-                first_offset: first.offset,
-                commit,
-                trim: None,
-                ring_applied: None,
-                skipped_before: first.offset.saturating_sub(next),
-                gap: false,
-                gap_end: None,
-                blank: false,
-            };
-            next = first.offset + 1;
-            // A batch names one publisher, so a record of another starts
-            // the next. A commit is a batch of its own: its state updates
-            // apply at the batch's first offset.
-            while let Some(more) = records.next_if(|more| {
-                !is_commit
-                    && !more.mark.is_commit()
-                    && more.offset == next
-                    && more.timestamp_micros == timestamp_micros
-                    && more.publisher == batch.publisher
-            }) {
-                batch.payloads.push(more.payload);
-                headers.push(more.headers.map(|headers| *headers));
-                next += 1;
-            }
-            if headers.iter().any(Option::is_some) {
-                batch.record_headers = Some(headers.into());
-            }
+            next = batch.first_offset + batch.payloads.len() as u64;
             let mut completion = Completion::released(handle.clone(), batch, log_capacity);
             if completion.append().is_ok() {
+                if std::mem::take(&mut jumped) {
+                    state.clear_jumped();
+                }
+                #[cfg(test)]
+                state.stall_pass_offer.wait().await;
                 completion.deliver_unless_led().await;
             }
         }
     }
     Ok(LogDelivery::CaughtUp)
+}
+
+/// A run of records one publish wrote, as a pass or a catch-up hands it to
+/// readers.
+struct LogBatch {
+    batch: HeldBatch,
+    is_commit: bool,
+}
+
+/// Group a page of an engine's log into the batches their publishes wrote:
+/// contiguous records with one append time and one publisher. A commit is a
+/// batch of its own, its event going to readers (one that does not decode
+/// goes out as it is, as `client_record` returns it). Each batch reports the
+/// offsets from `skip_from` up to it as holding no record, and `skip_from`
+/// ends past the last.
+fn group_records(page: Vec<LogRecord>, skip_from: &mut u64) -> Vec<LogBatch> {
+    let mut batches = Vec::new();
+    let mut records = page.into_iter().peekable();
+    while let Some(first) = records.next() {
+        let timestamp_micros = first.timestamp_micros;
+        let mut headers = vec![first.headers.map(|headers| *headers)];
+        let is_commit = first.mark.is_commit();
+        let decoded = is_commit
+            .then(|| CommitRecord::decode(&first.payload).ok())
+            .flatten();
+        let (payload, commit) = match decoded {
+            Some(record) => (record.event, Some(Arc::from(record.ops))),
+            None => (first.payload, None),
+        };
+        let mut batch = HeldBatch {
+            payloads: vec![payload],
+            publisher: first.publisher,
+            record_headers: None,
+            timestamp_micros: Some(timestamp_micros),
+            first_offset: first.offset,
+            commit,
+            trim: None,
+            ring_applied: None,
+            skipped_before: first.offset.saturating_sub(*skip_from),
+            gap: false,
+            gap_end: None,
+            blanks: 0,
+        };
+        let mut next = first.offset + 1;
+        // A batch names one publisher, so a record of another starts the
+        // next. A commit's state updates apply at its batch's first offset.
+        while let Some(more) = records.next_if(|more| {
+            !is_commit
+                && !more.mark.is_commit()
+                && more.offset == next
+                && more.timestamp_micros == timestamp_micros
+                && more.publisher == batch.publisher
+        }) {
+            batch.payloads.push(more.payload);
+            headers.push(more.headers.map(|headers| *headers));
+            next += 1;
+        }
+        if headers.iter().any(Option::is_some) {
+            batch.record_headers = Some(headers.into());
+        }
+        *skip_from = next;
+        batches.push(LogBatch { batch, is_commit });
+    }
+    batches
 }
 
 /// Holds a [`Completion`] while its caller drives it, and finishes it on a
@@ -859,5 +1017,6 @@ impl Drop for Finisher {
     }
 }
 
+mod catch_up;
 #[cfg(test)]
 mod tests;

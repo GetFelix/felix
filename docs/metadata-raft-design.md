@@ -173,6 +173,73 @@ lease works the same way: renewals are soft state, only a change of holder is
 written, and a new leader counts the recorded holder as renewed when it took
 over.
 
+A new leader judges nothing until it has applied the blank entry that opened
+its term. Until then its applied state can be missing entries an earlier term
+committed: a member restarted with log entries past the committed index it
+last saved, or any member that learns the commit index only through its own blank entry. Judged
+on that state, it could hand the placement lease to a second holder or expire
+a node that had just registered again. So the first leader-only request of a
+term runs a read-index, which waits for the blank entry to apply, and only
+then is the request answered. Every leader-only request goes through that one
+check (`SoftState::dispatch` in `store/raft/soft_state.rs`), and later
+requests in the same term skip it. Leader soft state is the only reader of
+that cached per-term barrier (`RaftHandle::await_own_blank` in
+`raft/leader.rs`).
+
+The other leader decisions read from applied state run a fresh read-index on
+every call instead, so a floor raised later in the same term is not missed:
+admitting a member against the join floor (`RaftHandle::admit` in
+`raft/join.rs`), and the level a proposal is settled at
+(`RaftHandle::proposal_level` in `raft/leader.rs`), which counts a member that
+has not answered at the join floor. Settled below what the committed log
+already needs, a write could drop a field a finalized feature relies on. Joins
+and level-dependent writes are rare, so the extra read-index costs little. A
+store write that reads the level and then settles a level-dependent command
+reuses the level it confirmed while the term lasts, so it pays one read-index.
+
+If a write's read-index cannot pass within one attempt (2 s), the attempt is
+forwarded and retried inside the write budget, like any refused proposal, but
+only for callers of `RaftHandle::write` directly. Every `RaftStore` write on a
+leader that has not confirmed answers a retryable 503 `unavailable`: its
+proposal reads the level through `leader_level`, and the other path goes
+through `group_level`.
+
+A follower's own join floor can lag its log just as a new leader's can, and
+what a follower strips from a command before forwarding it the leader appends
+as sent. So when a member that has not answered would be counted at the
+follower's floor, and that floor is below what the other members answered,
+the follower asks the leader for its confirmed level (`LeaderRequest::ProposalLevel`)
+instead of settling on its own. A leader that predates the request answers
+Unsupported (404 if it predates the leader route), and the follower falls back to its own floor, as that leader does.
+
+The first heartbeat of a term pays for two read-indexes, so a leader with many
+entries left to apply fails forwarded heartbeats until it catches up, and
+brokers retry.
+
+A judgement belongs to the term it was made in, and so does what it writes.
+A request can wait for the judging slot, or for the store, while the term
+changes under it, even when the same member wins the next term. Two checks
+keep an old term's judgement out of a new one:
+
+- The view is only opened while this member still leads the request's term
+  (`SoftState::view_in`). The check runs under the view's lock, so an old
+  term's view never replaces a newer one and nothing is judged from it after
+  the term moved.
+- `ExpireNodes`, `TakePlacementLease` and `CheckpointHeartbeats` are appended
+  only on this member, as leader of that same term
+  (`RaftHandle::write_as_leader_of`). They are never forwarded and never
+  retried. A deposed leader that forwarded its decision would have it
+  committed by a successor that never saw what it was judged from, which
+  could expire a node the successor just heard from or give the placement
+  lease a second holder. The caller gets "not leader" and asks again.
+
+Other proposals forward, because what they do is decided when they apply, on
+the state every member shares. `TakePlacementLease` is not one of them: its
+apply takes the lease without checking expiry, because expiry lives only in
+the leader's soft state. So only the leader's own judgement proposes it, and
+no store proposes it on its own, even when the leader declines other soft
+state.
+
 ### Reads: local, because the contract already allows it
 
 Broker snapshot/changes polling is *pull-based and eventually consistent by
@@ -497,12 +564,13 @@ sequenceDiagram
 So before a wiped member answers any leader, it learns a floor:
 
 1. It asks every other member for its term (`standing`, field `term`).
-   Only a member that holds its vote gives one. A member that withholds
-   its vote too says so instead (field `withheld`), and that counts as an
-   answer with no term. A member on a build that predates both fields
-   gives neither, and that does not count.
+   A member that withholds its vote too says so instead (field
+   `withheld`) and gives its current term in a field of its own
+   (`withheld_term`): 0 if it has served no leader yet, else the term of
+   the leader it follows. A member on a build that predates `term` and
+   `withheld` gives neither, and that does not count.
 2. Once every other member has answered, the floor is the highest term
-   given. Silence is never an answer. The member it promised a term to may
+   given, a withheld member's included. Silence is never an answer. The member it promised a term to may
    be the only one that knows that term, and that member may be the one
    that is down.
 3. Until it votes again, the member answers append-entries, heartbeats and
@@ -522,6 +590,16 @@ it is one the member could have backed. Once it answers that leader, its
 stored term is the leader's, and Raft's own checks refuse anything older
 from then on. It votes again only after catching up, so it never votes in
 a term it forgot either.
+
+A withheld member's term proves nothing, for the reason above, but it still
+raises the floor. That term belonged to a real leader, and a leader below
+it is deposed. Within the tolerance a voting member reports a term at least
+as high anyway: every majority holds a voter, the majority that elected
+that leader included. Past it, under a waiver, the withheld member may be the
+only one left that knows the newer leader exists. Without its term, the
+waived member would serve the deposed leader, which could then commit and
+acknowledge a record the next leader truncates
+(`FelixRaftPlacementTwoWipesFloorVotersOnly.cfg`, #2824).
 
 Hearing from a majority of the others is not enough with five members. A
 candidate that holds the member's forgotten vote can be the one member left
@@ -551,9 +629,10 @@ answers no leader.
 A block ends one of two ways:
 
 1. **A withheld member finishes catching up.** A member that is still
-   catching up after an earlier wipe also says it is withheld. It already
-   learned its floor and serves the current leader, so its catch-up does
-   not need the blocked member. Once it votes again it reports a term, and
+   catching up after an earlier wipe also says it is withheld, and gives
+   the term of the leader it follows. It already learned its floor and
+   serves the current leader, so its catch-up does not need the blocked
+   member. Once it votes again it reports a term, and
    the blocked member, which keeps asking, learns its floor. This is the
    common case: one wipe, then a second before the first has caught up. A
    member that restarts part way through its catch-up holds state, so it
@@ -565,12 +644,18 @@ A block ends one of two ways:
    `FELIX_RAFT_FLOOR_REPORT_AFTER_MS` (default 60 s) the member logs an
    error naming the withheld members, sets the gauge
    `felix_meta_raft_floor_blocked` to 1, and its readiness answer says it
-   is blocked. Only then does it take a waiver: a POST to the peer route
-   `waive-lost`, which needs the peer token (the cluster-admin credential),
+   is blocked. Only then does it take a waiver: a POST to
+   `/internal/bootstrap/raft/waive-lost` on the bootstrap listener, which
+   needs the operator token (`FELIX_OPERATOR_TOKEN_SHA256`, which members
+   hold only as a digest) and goes to each blocked member (it is not a
+   peer route, so a peer cannot send it),
    names every withheld member the block waits on, and gives a reason. The
    waiver must name each of them, even one that is healthy and only
    catching up. The member logs the waiver and goes on with the floor from
-   the members that reported a term. Acknowledged writes only the lost
+   every term given, the withheld members' included. Past the tolerance a
+   withheld member on a build that does not give `withheld_term` is waited
+   on like a silent one, so the block is not reported and no waiver is
+   taken until it upgrades or finishes catching up. A member resumed from an interrupted catch-up skips that wait, because its stored vote already refuses older leaders. Acknowledged writes only the lost
    members held may be lost, and the
    [restore](#restoring-beyond-quorum-loss) path is how to get them back.
    Each blocked member takes its own waiver.
@@ -580,7 +665,9 @@ a withheld member never votes before it has caught up. So a waiver helps
 only while a member that kept its volume still leads. If the leader was
 one of the members that lost their volumes, no leader can be elected, and
 the waived member keeps reporting that it is catching up. Go straight to
-the restore path then.
+the restore path then. A leader that kept its volume but sits below the
+floor, deposed without knowing it, counts as lost here: the waived member
+does not serve it, and it cannot win a later term.
 
 A waiver is held in memory and used once. It is refused before the block
 is reported, when it misses a member the block waits on, or when it names
@@ -621,11 +708,11 @@ group's members never counts them as empty or as holding the group.
 ### Restoring beyond quorum loss
 
 The state machine's snapshot format can be loaded into a group with the
-`ImportState` command, which the peer listener's `propose` route accepts. The
-group refuses it if it already holds state, unless `overwrite` is set, which
-discards what the group holds, consumers' checkpoints included. No shipped
-command or tool writes or proposes such a file, so a restore beyond quorum loss
-has no operator path today; the tests use the command.
+`ImportState` command. The peer listener's `propose` route refuses it; the
+operator path is `POST /internal/bootstrap/import-state` on the bootstrap
+listener, behind the operator token, and under Raft only the leader takes it.
+The group refuses an import if it already holds state, unless `overwrite` is
+set, which discards what the group holds, consumers' checkpoints included.
 
 - **Restore under stopped brokers.** A restore rewinds node incarnations and
   replica reports together, so an old report can again name the incarnation a
@@ -678,20 +765,23 @@ Raft RPCs are JSON over HTTP on a **peer listener of their own**
 Every peer request must carry:
 
 - `x-felix-raft-cluster-id` naming this group (403 otherwise), and
-- `Authorization: Bearer <FELIX_RAFT_PEER_TOKEN>`, compared in constant
-  time (401 otherwise).
+- `Authorization: Bearer <FELIX_RAFT_PEER_TOKEN>` when a token is set,
+  compared in constant time (401 otherwise). Optional under peer mTLS.
 
 During a rotation a member also accepts `FELIX_RAFT_PEER_TOKEN_NEXT` and
 `FELIX_RAFT_PEER_TOKEN_PREVIOUS`, but sends only the current token, so the
 roll has no step at which two members cannot talk. The runbook is in
-`docs-site/src/content/docs/features/security.md`.
+`docs-site/src/content/docs/security/hardening.md`.
 
-The token is the cluster-admin credential. Members hold it, and so does the
-operator holding it; brokers and API clients never see it.
-`propose` needs nothing more because holding the token already is
-cluster-admin. A member refuses to start in Raft mode without a token of at
-least 32 characters unless `FELIX_RAFT_INSECURE_PEERS=true` says otherwise,
-which is for throwaway local groups.
+The token proves only that the caller is some member, so it is an insecure
+fallback for groups without peer TLS, and a member logs a warning at startup
+when it is the only credential. A member refuses to start with neither TLS nor
+a token of at least 32 characters unless `FELIX_RAFT_INSECURE_PEERS=true`
+says otherwise, which is for throwaway local groups. The `propose` route
+refuses an `ImportState` command; the operator import is
+`POST /internal/bootstrap/import-state` on the bootstrap listener, behind the
+operator token rather than the bootstrap token every member holds, and under
+Raft only the leader takes it.
 
 A member that refuses a connection, times out, or answers with any non-2xx
 status is treated as unreachable: the leader backs off before retrying it,
@@ -704,10 +794,23 @@ With `FELIX_RAFT_TLS_CERT`, `FELIX_RAFT_TLS_KEY` and `FELIX_RAFT_TLS_CA`
 set, the peer listener terminates mTLS and refuses the handshake to any
 client without a certificate from that CA, and the member's own peer client
 presents the same certificate, trusts only that CA, and checks the server
-name against the address in `FELIX_RAFT_PEERS`. The token stays required
-under mTLS. What mTLS does not do yet is bind a certificate to a member id:
-any certificate from the cluster CA can speak for any member, so issue that
-CA's certificates to control-plane members only.
+name against the address in `FELIX_RAFT_PEERS`. Under mTLS the certificate
+is bound to a member id: the leaf carries one URI SAN
+`felix:principal:raft-member:<cluster_id>:<member_id>`, and a vote, append,
+snapshot, forming record or standing `from` that speaks for another member is
+refused with 403. A member refuses to start under a certificate naming another
+member, and `FELIX_RAFT_TLS_REVOKED` lists SHA-256 fingerprints of certificates
+refused on inbound requests and, on the client side, on the server a member
+connects to. The list is read at startup only. The voter record holds no
+member incarnation, so one certificate per incarnation plus revocation
+approximates it. The client checks that the server certificate names the
+member it meant to reach: every outbound peer client is built for one member
+id, its verifier refuses a certificate naming any other, and its connection
+pool is its own, so a connection checked against one member is never reused
+for another. Every outbound request knows its target id: Raft RPCs, the
+first-start probes and forming records, the floor and catch-up queries, the
+version probes and forwarding to a leader. A forward whose refusal names a
+leader address but no leader id is not sent.
 
 The network layer resolves a member's address from `FELIX_RAFT_PEERS` by
 id before falling back to the address recorded in the membership, so moving
@@ -783,7 +886,12 @@ since the entries after a finalize rely on it. The other is a mark the state
 machine keeps: applying an entry whose variant or fields
 (`store/raft/command/fields.txt`) need a level above 8, the last released
 one, raises it to that level, whether or not the entry succeeds. Before any
-finalize, a delete carrying `take_shards` raises it to 10. The mark comes
+finalize, a delete carrying `take_shards` raises it to 10. A finalize
+proposed while the group is at 45 carries a level 45 field
+(`hold_unformed`), so it raises the mark to 45 whatever feature it names, and
+one proposed at 46 also carries `hold_formed`, which raises it to 46:
+from there every member holds a Raft shard's set until its group forms
+(#2794), and a member below 45 is not added. The mark comes
 from the entries alone, so every member holds the same one, and it rides
 the snapshot as `levels_used`, left out while it is 0. A
 v0.6.0-preview.7 member, at level 8, refuses a snapshot with a non-empty
@@ -791,7 +899,10 @@ field it does not know; it never sees the mark, because the mark is only
 set by entries it could not apply either. Once the floor is above 0, the
 leader asks a new member its level on the `standing` route before adding it
 as a learner, and refuses the join when it is below the floor, reports
-none, or does not answer, naming both versions. At floor 0 any build may
+none, or does not answer, naming both versions. It reads the floor only
+after the term's barrier (see "Liveness is leader soft state"), so a newly
+elected leader judges the join by the committed log, not by what it had
+applied when it won. At floor 0 any build may
 join: the group's level drops to the newcomer's, as during a rolling
 upgrade.
 
@@ -813,7 +924,13 @@ a higher vote and depose the leader. That is one extra election per long
 hold. The check reads only
 cached state, the floor from an atomic the state machine updates on apply
 and restore and each member's last reported level; a send never waits on a
-probe. The leader keeps those levels fresh in the background
+probe. A new leader applies what earlier terms committed only after its
+blank entry commits, and that needs these very sends, so its applied floor
+can lag the log it sends from. For a member that reported a level below the
+leader's, or that is marked as described below, the check therefore raises
+the floor to what the entries in the append need, the level each would raise
+the mark to once applied. A snapshot is built from applied state, so the
+applied floor covers it. The leader keeps those levels fresh in the background
 (`watch_versions` in `raft/version.rs`): it asks every member on the
 `standing` route when it takes the lead, every 10 seconds after that, and
 every 500 ms while a member is held. An answer that names another member is
@@ -878,11 +995,15 @@ Level 1 is rule removal and signing-key rotation (`remove_rbac_policy`,
 
 - the routes that remove RBAC rules or stage, activate or retire signing
   keys answer 409 saying the group is not yet at the version they need;
-- the leader declines leader-only requests, so heartbeats, expiry and the
-  placement lease go through the log (`record_node_heartbeat`,
-  `expire_stale_nodes`, `take_placement_lease`) as on the older build.
-  When the group reaches level 1 the leader starts a fresh soft-state
-  window, so nothing is expired at the switch.
+- the leader declines leader-only heartbeats and expiry, so those go
+  through the log (`record_node_heartbeat`, `expire_stale_nodes`) as on the
+  older build. When the group reaches level 1 the leader starts a fresh
+  soft-state window, so nothing is expired at the switch.
+- the leader still judges the placement lease. Its only write,
+  `TakePlacementLease`, applies at every level, and the log holds no
+  renewals, so a take decided anywhere but the leader's soft state could
+  name a second holder while the first one's lease runs. No store proposes
+  that take on its own.
 
 Level 2 is fleet features (see [Fleet features](control-plane.md#fleet-features)):
 `register_node_in_fleet`, a registration that keeps the broker's features
@@ -1081,6 +1202,21 @@ the field itself, on every member alike, or refuses the command:
 | `declare_node_dead`, snapshot `declared_dead` | 42 | the declaration is refused with 409 by the store and by the leader before it reaches the log, so no member records a dead directory or refuses a registration for one |
 | an IdP issuer's `jwks`, `single_use_jti`, `max_token_lifetime_seconds` | 43 | a member that dropped them would trust an issuer by the wrong keys or accept a replayed or long-lived token, so nothing proposes a write that sets one until every member is at level 43. An issuer without them applies as before, on every member alike |
 | `patch_node` `internal`, and a node registering with the internal role, or an import carrying one | 44 | a registration with the role is refused with 409 until every member can apply it, so no leader below the level places tenant shards on an internal node; the patch is refused with 409 before it reaches the log |
+| `record_raft_floors` `mark_formed`, `record_raft_copy_id` `hold_target`, finalizing `hold_unformed`, assignment `raft_formed`, and in the snapshot | 45 | first-form hold (#2794). The proposer sets `mark_formed` for the floor report at 45 and above, and the leader's `settle_for_level` sets `hold_target` on a copy id report and `hold_unformed` on a finalize. Below it none is set, so no member holds a Raft shard's set until its group forms or records it as formed |
+| finalizing `hold_formed`, assignment `raft_voters`, floor report `voters`, and in the snapshot | 46 | formed-set voters (#2905). `settle_for_level` sets `hold_formed` on a finalize at 46 and above, and the proposer drops `voters` from each floor report below 46, so no member keeps a group's reported voters or refuses a formed group's set change they do not keep a majority of |
+| `record_raft_copy_id` `group_epoch` and `keep_seed`, assignment `raft_seed` and `raft_bases`, and in the snapshot | 47 | re-form seed and bases, and the copy id's report epoch (#2882). The proposer sets `group_epoch` (epoch 0 is left out) and refuses the report with 409 below 47 when it names an epoch; `settle_for_level` sets `keep_seed`. Below it no member keeps the epoch's seed or bases, and a copy id reported from another epoch is not refused |
+| `record_raft_floors` `vouched_voters` | 48 | vouched voters (#2909). The proposer sets it for the floor report at 48 and above. Below it voters count from any reporter, as at 46 |
+| `record_audit`, snapshot `audit` | 49 | audit records (#2806). Nothing proposes the command below 49, and the leader refuses it with 409 there too, so records stay in each member's `felix_audit` log only. Applying one marks 49 as used, so a member rolled back below it refuses the snapshot |
+| assignment writes and adopts `keep_counter`, finalizing `keep_counter`, assignment `raft_target_counter`, and in the snapshot | 50 | Raft target counter kept through a set change (#2235). The proposer sets `keep_counter` on assignment writes at 50 and above, and `settle_for_level` on a finalize; the apply also keeps the counter once the join floor is at 50. Below it a set change starts the counter at 1 again, so the target that follows names a version the group already holds and its leader never acts on it |
+| `start_reformed_epoch` | 51 | a Raft group's re-form epoch write (#2250). The proposer refuses it with 409 below 51 and so does the leader, since a member below it would refuse the entry and keep the old epoch while the others start the next one. The apply decides it from the shard record and the command alone |
+| `record_raft_floors` `note_leader`, assignment `raft_leader`, and in the snapshot | 52 | the broker each Raft group elected, for placement (#3041). The proposer sets `note_leader` for the floor report at 52 and above; the apply also notes the leader once the join floor is at 52. Below it no member records a reporter, and placement renames a down leader to the member leading fewest, as before |
+| `revoke_principals.assertions`, and `assertions_revoked_at` on principal revocations in imports and the snapshot | 53 | an explicit revocation's assertion cutoff (#2839): exchange refuses an IdP token of the principal issued at or before it. `refresh-tokens/revoke` sets `assertions` at 53 and above; below it the proposer writes the revocation older builds write, which refuses the principal's broker tokens but not its IdP tokens. RBAC edits never set it. A leader that predates it answers the cutoff read without assertion cutoffs, which the asker takes as none |
+| A node registering with the label `felix.dev/node-storage=none`, or an import carrying one | 54 | a broker without durable storage registers only once every member can apply it, and is refused with 409 before, so no leader below the level places a durable stream's or a cache's shard on it (#3067) |
+| `start_alone_epoch`, and finalizing `raft_alone_reform` | 55 | a group of one's self re-form (#3001): the broker holding its only copy asks for its next epoch, and the apply checks in the same step as the epoch compare and swap that the group is alone on it. The proposer refuses it with 409 below 55 and so does the leader, and finalizing the feature raises the floor to 55, since a member below it would refuse the entry and keep the old epoch while the others start the next one |
+| `abandon_raft_epoch` | 56 | an operator's abandon of a Raft shard whose every placed broker is declared dead (#3096). The proposer refuses it with 409 below 56 and so does the leader, since a member below it would refuse the entry and keep the lost epoch while the others start the next one. The apply decides it from the shard record and the command alone |
+| `record_stream_stopped`, and `fence` on `delete_stream`, `delete_cache`, `delete_namespace` and `delete_tenant`, and the snapshot's `issued_targets` | 57 | a deleted durable stream's or cache's name is held until a majority of every voter set of its Raft groups reported the member stopped (#3433). Below 57 a delete is proposed without `fence`, as before, and holds nothing. The fence is in the snapshot, so a new leader keeps holding the name |
+| `claim_jti`, and the snapshot's `used_jtis` | 58 | the record of upstream `jti` values accepted from issuers with `single_use_jti` (#2844). The first claim of a `jti` to apply wins and every later one is refused, on every member, and the record rides in the snapshot. The proposer refuses the claim with 409 below 58 and so does the leader, so a token from such an issuer is not exchanged until every member is at 58 |
+| an IdP issuer's `refresh_ttl_seconds`, and a refresh token's `chain_expires_at_secs` | 59 | a member that dropped them would hand out refresh chains the issuer limited or turned off, or let an exchanged chain slide past its end (#3600). Nothing proposes a write that sets the issuer setting, to 0 included, until every member is at level 59. Below 59 a refresh token is written without `chain_expires_at_secs`, so an exchanged chain slides like every other chain until the upgrade finishes. An issuer without the setting applies as before, on every member alike, and keeps the global refresh TTL |
 
 **A member refuses what it would drop.** From level 3 on, a member that
 decodes an entry carrying a non-empty field it does not know answers
@@ -1097,7 +1233,7 @@ A release that adds a variant or a field gives it the next level and raises
 `METADATA_VERSION`. `store/raft/command/fields/tests.rs` builds every
 replicated type from full struct literals and compares the paths they
 serialize with `fields.txt`, so a new field does not compile until it has a
-sample value, and the test fails until it has a level. If `felix_meta_raft_unsupported_commands_total` still
+sample value, and the test fails until it has a level. The same file fails when two `*_LEVEL` constants hold one level or this table lists a level from 11 on twice, so two branches that each take the next level fail once both are on main. If `felix_meta_raft_unsupported_commands_total` still
 moves on a member (something proposed through the raw peer `propose`
 route, or a member on an older build that joined before any finalize),
 upgrade it, then wipe its volume and let it rejoin: it rebuilds from the
@@ -1353,7 +1489,7 @@ member neither reads a 0.9 member's store nor talks to it. What follows is
 how that step was made safe.
 
 The workspace pins openraft 0.10 exactly, and the control plane runs that
-pin: today one commit just past 0.10.0, and `=0.10.1` once that is released
+pin: one upstream commit past 0.10.1, until a release carries its memory fixes
 ([`replication-engine.md`](replication-engine.md), "openraft version"). It
 moved first, still on redb and still with its leader id (a term and a node
 id), so the library change and the store change are separate steps.
@@ -1878,7 +2014,7 @@ is the umbrella.
 | Raft core: seam, log/vote/snapshot store (redb until 0.8), HTTP transport, group lifecycle | [#337](https://github.com/GetFelix/felix/issues/337) | **Landed**: `services/felix-controlplane-service/src/raft/`. The store passes openraft's own storage conformance suite; group tests cover election, replication, restart-as-rejoin, wiped-volume rebuild by snapshot, and learner-first growth. Nothing serves metadata from it yet. |
 | Metadata state machine | [#338](https://github.com/GetFelix/felix/issues/338) | **Landed**: `store/raft/command.rs` (the versioned, API-shaped command set) and `store/raft/state_machine.rs` (`MetadataStateMachine`, the in-memory store behind the seam). The determinism harness applies a full-coverage script to two machines and requires byte-identical snapshots; a real three-node group settles eight concurrent bootstraps by log order alone with byte-identical replicas. Landing it surfaced and fixed real iteration-order leaks: multi-node expiry and cascading deletes published change events in HashMap order. Nothing serves API traffic from it yet. |
 | Store backend, forwarding, read semantics | [#339](https://github.com/GetFelix/felix/issues/339) | **Landed**: `store/raft.rs` (`RaftStore`), the third backend behind the store traits: reads from local applied state, writes proposed through the seam with follower→leader forwarding inside it, sweep and placement gated to the leader by a linearizable read-index check, and `StorageBackend::Raft` selectable via `FELIX_RAFT_NODE_ID` / `FELIX_RAFT_DATA_DIR` / `FELIX_RAFT_PEERS`. Passes the same node/shard contract suites as memory; a binary-level test serves the HTTP API with no database and keeps its metadata across a restart. Finding recorded below. Probes are minimal (leader-known) until #341. |
-| Postgres migration | [#340](https://github.com/GetFelix/felix/issues/340) | **Removed**: the Postgres backend and its export are gone, and Raft is the only production backend. The `ImportState` command (used-store guard, `overwrite`) remains for the tests; no shipped tool proposes it. |
+| Postgres migration | [#340](https://github.com/GetFelix/felix/issues/340) | **Removed**: the Postgres backend and its export are gone, and Raft is the only production backend. The `ImportState` command (used-store guard, `overwrite`) is the restore path, taken through `POST /internal/bootstrap/import-state` under the operator token. |
 | Probes, packaging, configuration | [#341](https://github.com/GetFelix/felix/issues/341) | **Landed**: readiness answers from consensus state (leader known, apply-lag bounded, and a leader counts only while a quorum has acknowledged it within 5s; a quorumless leader leaves rotation, proven by test); liveness stays process-local. Timings are tunable (`FELIX_RAFT_HEARTBEAT_MS`, `FELIX_RAFT_ELECTION_TIMEOUT_MIN/MAX_MS`, snapshot/write knobs) with unworkable combinations refused at startup. Consensus position ships as `felix_meta_raft_*` gauges plus forwarded-proposal and write-timeout counters. Kubernetes shape documented on the docs-site page. Known fact below. |
 | The segment store, then the only store | [#2230](https://github.com/GetFelix/felix/issues/2230), [#2236](https://github.com/GetFelix/felix/issues/2236) | **Landed in 0.8**: the group runs on `felix-storage`'s metadata store (`raft/store.rs`) with the standard leader id, snapshots streamed in one request to a file with a size cap and one install at a time ([#2364](https://github.com/GetFelix/felix/issues/2364)), and every peer route under `/internal/raft/v2`. It passes openraft's storage suite, the contract suites, `raft_core`, `raft_runtime` and `raft_chaos`. redb, its chunked snapshots and the 0.9 wire forms are gone; a `raft.redb` in the data directory is refused (`tests/raft_runtime.rs` starts this build on a directory v0.7.1 wrote). `scripts/check-openraft-containment.sh` keeps openraft out of `felix-broker`. No conversion tool ([#2234](https://github.com/GetFelix/felix/issues/2234)). |
 | openraft 0.10 on redb | [#2225](https://github.com/GetFelix/felix/issues/2225) | **Landed, then superseded**: the move to 0.10 kept the peer and stored formats of 0.9 so a group could roll through it; the redb store and those forms left with the move to the segment store. The redb baseline for the perf gate is [#2224](https://github.com/GetFelix/felix/issues/2224). |

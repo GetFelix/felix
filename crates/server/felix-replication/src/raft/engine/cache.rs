@@ -13,6 +13,41 @@ use crate::raft::cache::{Answer, CacheCommand, Condition, Request};
 /// with none, so a client's id can never collide with one.
 const ANONYMOUS: u64 = 1 << 63;
 
+/// Where a cache watch joins a Raft cache shard's member. See
+/// [`RaftEngine::cache_watch_point`].
+#[derive(Debug, Clone)]
+pub struct CacheWatchPoint {
+    /// Changes from this offset on reach the watch live.
+    pub tail: u64,
+    /// Values below `tail`, in offset order. A value's offset is the index
+    /// of the put that wrote it.
+    pub entries: Vec<felix_storage::CacheSnapshotEntry>,
+}
+
+/// What a watch resuming on a Raft cache shard's member is replayed. See
+/// [`RaftEngine::cache_replay`].
+#[derive(Debug, Clone)]
+pub struct CacheReplay {
+    /// Changes from this offset on reach the watch live.
+    pub tail: u64,
+    /// Every change in `[from, tail)` the watch takes, in offset order, or
+    /// `None` when the member's snapshot covers `from` and the watch has to
+    /// be handed the current values instead.
+    pub changes: Option<Vec<CacheReplayed>>,
+}
+
+/// One change a resuming watch is replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheReplayed {
+    pub key: String,
+    /// The value written, or `None` for a removal.
+    pub value: Option<bytes::Bytes>,
+    /// The index of the entry that made it.
+    pub offset: u64,
+    /// Zero is never.
+    pub expires_at_millis: u64,
+}
+
 /// A cache or counter write to a Raft cache shard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheOp {
@@ -57,6 +92,11 @@ pub enum CacheReply {
     /// A client's request below its floor: it was applied by an earlier
     /// entry, and its answer is gone.
     Forgotten,
+    /// A put or an add refused because the shard's values and counters
+    /// are at their bound, which keeps every snapshot small enough to
+    /// send to a member. Nothing was written. Deletes and expiries go on
+    /// and free value bytes; counter bytes are never freed (#3243).
+    Full,
 }
 
 /// A client producer's request, which the shard applies at most once across
@@ -124,13 +164,16 @@ impl Anonymous {
     }
 
     fn take<'a>(&'a self, shard: &'a ShardKey) -> (Request, Waiting<'a>) {
+        // Taken and recorded under one lock: a later sequence recorded
+        // first would floor past this one, which the shard would then
+        // answer forgotten without applying it.
+        let mut waiting = self.waiting.lock();
         let sequence = {
             let mut next = self.next.lock();
             let taken = *next;
             *next += 1;
             taken
         };
-        let mut waiting = self.waiting.lock();
         let held = waiting.entry(shard.clone()).or_default();
         held.insert(sequence);
         let floor = held.first().copied().unwrap_or(sequence);
@@ -164,7 +207,9 @@ impl RaftEngine {
     /// one there is no such guarantee: the write is applied at most once
     /// per call, and a retry after an error may apply it again.
     ///
-    /// An error is an unknown outcome: the write may still commit.
+    /// An error is an unknown outcome, so the write may still commit,
+    /// except [`CommitError::NotAppended`] and [`CommitError::TooLarge`]:
+    /// both are refused before the log took anything.
     pub async fn write_cache(
         &self,
         shard: &ShardKey,
@@ -248,6 +293,7 @@ fn reply(answer: Answer) -> CacheReply {
         Answer::Refused { version } => CacheReply::Refused { version },
         Answer::Sum(sum) => CacheReply::Sum(sum),
         Answer::Forgotten => CacheReply::Forgotten,
+        Answer::Full => CacheReply::Full,
     }
 }
 

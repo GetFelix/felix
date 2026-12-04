@@ -13,7 +13,6 @@ fn no_catalog() -> Option<CatalogSource<HttpControlPlaneLink>> {
 }
 
 mod hold;
-mod quorum;
 
 fn key(shard: u32) -> ShardKey {
     ShardKey {
@@ -42,6 +41,13 @@ fn assignment(shard: u32, leader: &str, generation: u64) -> ShardAssignment {
         readmitted: Default::default(),
         target: None,
         targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
     }
 }
 
@@ -92,17 +98,20 @@ fn ingress(assignments: &[ShardAssignment], opened: &[u32]) -> IngressRouter {
 /// behaves exactly as it did before clustering existed.
 #[tokio::test]
 async fn a_single_node_broker_always_serves_locally() {
-    assert_eq!(dispatch(None, &key(0)), Dispatch::Local { generation: 0 });
-    assert_eq!(dispatch(None, &key(41)), Dispatch::Local { generation: 0 });
+    assert_eq!(
+        dispatch(None, &StreamEngine::default(), &key(0)),
+        Dispatch::Local { generation: 0 }
+    );
+    assert_eq!(
+        dispatch(None, &StreamEngine::default(), &key(41)),
+        Dispatch::Local { generation: 0 }
+    );
 }
 
 #[tokio::test]
 async fn an_owned_and_open_shard_is_served_locally() {
     let ingress = ingress(&[assignment(0, "broker-a", 3)], &[0]);
-    assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
-        Dispatch::Local { generation: 3 }
-    );
+    assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 3 });
 }
 
 /// The reason ownership and readiness are two separate sources: the cluster
@@ -112,7 +121,7 @@ async fn an_owned_and_open_shard_is_served_locally() {
 async fn an_owned_shard_still_opening_is_not_served() {
     let ingress = ingress(&[assignment(0, "broker-a", 3)], &[]);
     assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
+        ingress.dispatch(&key(0)),
         Dispatch::Unavailable(Reason::NotReady),
     );
 }
@@ -123,7 +132,7 @@ async fn an_owned_shard_still_opening_is_not_served() {
 async fn a_shard_owned_elsewhere_is_forwardable() {
     let ingress = ingress(&[assignment(0, "broker-b", 2)], &[]);
     assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
+        ingress.dispatch(&key(0)),
         Dispatch::Forward {
             node_id: "broker-b".to_string(),
             advertise_addr: SocketAddr::from(([10, 0, 0, 4], 7002)),
@@ -140,7 +149,7 @@ async fn a_shard_owned_elsewhere_is_forwardable() {
 async fn an_unassigned_shard_is_refused() {
     let ingress = ingress(&[], &[]);
     assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
+        ingress.dispatch(&key(0)),
         Dispatch::Unavailable(Reason::NotAssigned),
     );
 }
@@ -165,7 +174,7 @@ async fn an_unavailable_owner_is_reported_with_its_reason() {
     router.publish(routing_table_from(&owned, &nodes), &nodes);
 
     let ingress = IngressRouter::new(router, Arc::default());
-    match dispatch(Some(&ingress), &key(0)) {
+    match ingress.dispatch(&key(0)) {
         Dispatch::Unavailable(Reason::OwnerUnavailable(detail)) => {
             assert!(detail.contains("broker-dead"), "{detail}");
         }
@@ -192,10 +201,7 @@ async fn losing_a_shard_stops_local_service() {
     router.publish(routing_table_from(&owned, &nodes), &nodes);
     let ingress = IngressRouter::new(Arc::clone(&router), Arc::clone(lifecycle.fence()));
     ingress.publish_servable(lifecycle.servable());
-    assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
-        Dispatch::Local { generation: 1 }
-    );
+    assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 });
 
     // Reassigned to broker-b. Local state has not caught up yet, and the new
     // route alone decides.
@@ -209,7 +215,7 @@ async fn losing_a_shard_stops_local_service() {
     );
 
     assert!(
-        matches!(dispatch(Some(&ingress), &key(0)), Dispatch::Forward { .. }),
+        matches!(ingress.dispatch(&key(0)), Dispatch::Forward { .. }),
         "a reassigned shard must stop being served here",
     );
 }
@@ -238,7 +244,7 @@ async fn a_local_route_at_a_newer_generation_is_not_served_until_reopened() {
     let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
     ingress.publish_servable(lifecycle.servable());
     assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
+        ingress.dispatch(&key(0)),
         Dispatch::Unavailable(Reason::NotReady),
         "local state must catch up before serving the new generation",
     );
@@ -255,18 +261,12 @@ async fn a_multi_shard_stream_dispatches_per_shard() {
         &[0, 2],
     );
 
-    assert_eq!(
-        dispatch(Some(&ingress), &key(0)),
-        Dispatch::Local { generation: 1 }
-    );
+    assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 });
     assert!(matches!(
-        dispatch(Some(&ingress), &key(1)),
+        ingress.dispatch(&key(1)),
         Dispatch::Forward { .. }
     ));
-    assert_eq!(
-        dispatch(Some(&ingress), &key(2)),
-        Dispatch::Local { generation: 1 }
-    );
+    assert_eq!(ingress.dispatch(&key(2)), Dispatch::Local { generation: 1 });
 }
 
 /// Without a routing key on the wire there is only one shard to choose, and
@@ -429,10 +429,9 @@ mod feed {
                 assignments_changed: Arc::default(),
                 routes_changed: Arc::default(),
                 joint_fence: None,
-                prefetch: None,
-                elections: None,
                 nodes: HashMap::default(),
                 engine_shards: None,
+                memory: None,
             },
             router,
         )
@@ -497,6 +496,40 @@ mod feed {
             _key: &ShardKey,
             _nodes: &dyn Fn(&str) -> Option<std::net::SocketAddr>,
         ) -> Option<Dispatch> {
+            None
+        }
+
+        fn serves_reads(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn holds(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn leads_unheard(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
+            false
+        }
+
+        fn backup_members(&self) -> Vec<BackupMember> {
+            Vec::new()
+        }
+
+        fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
+
+        fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
+
+        fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
+
+        fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+
+        fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
             None
         }
     }
@@ -584,7 +617,6 @@ mod feed {
             _key: &ShardKey,
             _generation: u64,
             _incarnation: u64,
-            _begins_here: bool,
         ) -> anyhow::Result<()> {
             tokio::time::sleep(self.delay).await;
             Ok(())
@@ -726,76 +758,6 @@ mod feed {
         let _ = feed.await;
     }
 
-    /// **A shard whose fence finishes mid-pass stays served.** The fence
-    /// publishes it on its own; the pass's interim publishes must not put it
-    /// back to not ready until the pass ends.
-    #[tokio::test]
-    async fn a_shard_fenced_mid_pass_stays_served() {
-        let (mut state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        state.lifecycle.lock().await.fence_promotions();
-        state.store = Arc::new(SlowStore {
-            delay: Duration::from_millis(150),
-        });
-        let ingress = Arc::clone(&state.ingress);
-        let lifecycle = Arc::clone(&state.lifecycle);
-        let ownership = Arc::clone(&state.ownership);
-        let changed = Arc::clone(&state.assignments_changed);
-        let fencing = || async {
-            lifecycle
-                .lock()
-                .await
-                .counts()
-                .get(&crate::shards::lifecycle::Phase::Fencing)
-                .copied()
-                .unwrap_or(0)
-        };
-        let shutdown = CancellationToken::new();
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        for _ in 0..200 {
-            if fencing().await == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Let the first pass end and publish shard 0 as not yet servable.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        ownership.write().await.reset(
-            (0..5)
-                .map(|shard| assignment(shard, "broker-a", 1))
-                .collect(),
-        );
-        changed.notify_one();
-        for _ in 0..200 {
-            if fencing().await >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        {
-            let mut owned = lifecycle.lock().await;
-            assert!(owned.fenced(&key(0), 1), "shard 0 was not fencing");
-            ingress.publish_servable(owned.servable());
-        }
-        // Long enough for at least one interim publish.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let mid_pass = ingress.dispatch(&key(0));
-        let opened = fencing().await;
-
-        assert!(opened < 4, "the pass ended before the check");
-        assert!(
-            matches!(mid_pass, Dispatch::Local { generation: 1 }),
-            "shard 0 went back mid-pass: {mid_pass:?}"
-        );
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
     /// **A removal a fence publishes mid-pass stays published.** The pass
     /// holds back its own removals, but must not put back one the fence's
     /// publish already made.
@@ -842,59 +804,6 @@ mod feed {
         assert!(
             !matches!(mid_pass, Dispatch::Local { .. }),
             "shard 0 was served again mid-pass: {mid_pass:?}"
-        );
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
-    /// **A fence finishing as the pass publishes stays published.** The pass
-    /// reads the servable set and then publishes it; a fence that lands in
-    /// between must not be overwritten by the older set.
-    #[tokio::test]
-    async fn a_fence_finishing_during_the_end_of_pass_publish_is_kept() {
-        let (state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        state.lifecycle.lock().await.fence_promotions();
-        let ingress = Arc::clone(&state.ingress);
-        let lifecycle = Arc::clone(&state.lifecycle);
-        let publishes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        // A fence finishing just before the view is stored, if it can get
-        // the lock it finishes under.
-        *ingress.before_publish.lock().unwrap() = Some(Box::new({
-            let lifecycle = Arc::clone(&lifecycle);
-            let publishes = Arc::clone(&publishes);
-            move |ingress: &IngressRouter| {
-                if let Ok(mut owned) = lifecycle.try_lock()
-                    && owned.fenced(&key(0), 1)
-                {
-                    ingress.publish_servable(owned.servable());
-                }
-                publishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }));
-        let shutdown = CancellationToken::new();
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        // One interim publish for the new shard, then the end-of-pass one.
-        until("the first pass to publish", || {
-            publishes.load(std::sync::atomic::Ordering::SeqCst) >= 2
-        })
-        .await;
-        // The fence finishes after the pass, if the pass kept it out.
-        {
-            let mut owned = lifecycle.lock().await;
-            if owned.fenced(&key(0), 1) {
-                ingress.publish_servable(owned.servable());
-            }
-        }
-
-        let after = ingress.dispatch(&key(0));
-        assert!(
-            matches!(after, Dispatch::Local { generation: 1 }),
-            "the pass undid the fence's publish: {after:?}"
         );
         shutdown.cancel();
         let _ = feed.await;
@@ -1281,7 +1190,7 @@ async fn a_leader_in_an_unbridged_region_is_refused_by_name() {
         router.publish(routing_table_from(&owned, &nodes), &nodes);
         let lifecycle = ShardLifecycle::new("broker-a");
         let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
-        dispatch(Some(&ingress), &key(0))
+        ingress.dispatch(&key(0))
     };
 
     let refused = dispatch_with(RegionRouter::new("us-west-2".to_string()));
@@ -1366,152 +1275,415 @@ async fn a_shard_whose_followers_have_no_address_is_still_replicated() {
     assert_eq!(followers, ["broker-b", "broker-c"]);
 }
 
-/// **The feed names a copy for an early confirmed read only when it is new
-/// (#1791):** a move's destination or a follower just added, not the routes
-/// a broker starts with, not a copy it already followed, and not a shard's
-/// creation, which skips the read.
-#[test]
-fn only_newly_named_followers_are_read_early() {
-    let map = |assignments: Vec<ShardAssignment>| {
-        assignments
-            .into_iter()
-            .map(|assignment| (assignment.key.clone(), assignment))
-            .collect::<HashMap<_, _>>()
-    };
-    let named = |before: &HashMap<_, _>, after: &HashMap<_, _>| {
-        let mut shards: Vec<u32> = newly_named(before, after, "broker-b")
-            .map(|(key, _)| key.shard)
-            .collect();
-        shards.sort_unstable();
-        shards
-    };
-    let staged = ShardAssignment {
-        successor: Some("broker-b".to_string()),
-        replicas: vec!["broker-b".to_string()],
-        ..assignment(0, "broker-a", 3)
-    };
-    let followed = ShardAssignment {
-        replicas: vec!["broker-b".to_string()],
-        ..assignment(1, "broker-a", 2)
-    };
-    let created = ShardAssignment {
-        replicas: vec!["broker-b".to_string()],
-        incarnation: 4,
-        member_storage_ids: [("broker-b".to_string(), "00".to_string())].into(),
-        ..assignment(2, "broker-a", 1)
-    };
-    let led = ShardAssignment {
-        replicas: vec!["broker-c".to_string()],
-        ..assignment(3, "broker-b", 1)
-    };
-    let joining = ShardAssignment {
-        replicas: vec!["broker-c".to_string()],
-        pending_set: Some(crate::shards::watch::PendingSet {
-            replicas: vec!["broker-b".to_string(), "broker-c".to_string()],
-            generation: 6,
-        }),
-        ..assignment(4, "broker-a", 5)
-    };
-    let before = map(vec![assignment(0, "broker-a", 2), followed.clone()]);
-    let after = map(vec![
-        staged.clone(),
-        followed.clone(),
-        created,
-        led,
-        joining,
-    ]);
-    assert_eq!(named(&before, &after), [0, 4]);
-    assert!(
-        named(&HashMap::default(), &after).is_empty(),
-        "the first view"
-    );
-    // A re-created stream is another log, so its copy is new again.
-    let recreated = ShardAssignment {
-        incarnation: 9,
-        ..followed
-    };
-    assert_eq!(named(&before, &map(vec![staged, recreated])), [0, 1]);
+/// Another engine running `key(0)`, which places its leader on `leader` and
+/// holds a member here when `member` is set. Forwards like the Raft engine.
+struct PlacedOn {
+    leader: &'static str,
+    member: bool,
 }
 
-/// **An elected leadership is laid over the control plane's assignment**
-/// until the control plane names its generation: the elected leader at its
-/// generation, on the set it stood on, with nothing pending or moving. The
-/// control plane's own set is kept aside for a later candidate to compare
-/// with. One for a shard with no assignment is dropped.
-#[test]
-fn an_elected_leadership_is_laid_over_the_assignment_until_named() {
-    use felix_replication::election::{Elected, Elections};
-    use felix_storage::StorageId;
-    use felix_storage::disk_log::{Member, Membership};
-
-    let copy = StorageId::from_bytes([7; 16]);
-    let elections = Elections::new("broker-b", Arc::new(tokio::sync::Notify::new()));
-    let elected = || Elected {
-        leader: "broker-b".to_string(),
-        generation: 6,
-        set: Membership {
-            generation: 5,
-            members: ["broker-a", "broker-b", "broker-c"]
-                .into_iter()
-                .map(|node| Member {
-                    node: node.to_string(),
-                    storage: (node == "broker-a").then_some(copy),
-                    learner: false,
-                    wiped: false,
-                })
-                .collect(),
-        },
-        leaving: None,
-        incarnation: 0,
-    };
-    for shard in [0, 1] {
-        elections.record(to_router_key(&key(shard)), elected());
+impl EngineShards for PlacedOn {
+    fn take<'a>(
+        &'a self,
+        _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
+        Box::pin(async { Taken::new() })
     }
-    let mut named = assignment(0, "broker-a", 5);
-    named.replicas = vec!["broker-b".to_string(), "broker-c".to_string()];
-    named.successor = Some("broker-c".to_string());
-    named.fence_storage_ids = [("broker-c".to_string(), "00".to_string())].into();
-    let assignments: HashMap<ShardKey, ShardAssignment> = HashMap::from_iter([(key(0), named)]);
 
-    let laid = with_elected(assignments.clone(), &elections);
-    let route = &laid[&key(0)];
-    assert_eq!(route.leader, "broker-b");
-    assert_eq!(route.generation, 6);
-    assert_eq!(route.replicas, ["broker-a", "broker-c"]);
+    fn dispatch(
+        &self,
+        _key: &ShardKey,
+        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+    ) -> Option<Dispatch> {
+        Some(Dispatch::Forward {
+            node_id: self.leader.to_string(),
+            advertise_addr: nodes(self.leader)?,
+            generation: 0,
+            incarnation: 0,
+        })
+    }
+
+    fn holds(&self, _key: &ShardKey) -> bool {
+        self.member
+    }
+
+    fn serves_reads(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn leads_unheard(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn backup_members(&self) -> Vec<BackupMember> {
+        Vec::new()
+    }
+
+    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
+
+    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
+
+    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
+
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
+    fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
+        None
+    }
+}
+
+/// An ingress router on `broker-a` (us-west-2) whose shard 0 another engine
+/// runs as `engine` says, with `broker-b` in `b_region` and `b_live`.
+fn engine_ingress(
+    engine: impl EngineShards + 'static,
+    b_region: &str,
+    b_live: bool,
+) -> IngressRouter {
+    let mut nodes = catalog();
+    let b = nodes.get_mut("broker-b").expect("broker-b");
+    b.region = b_region.to_string();
+    b.live = b_live;
+    let router = Arc::new(ShardRouter::new(
+        "broker-a",
+        "us-west-2",
+        RegionRouter::new("us-west-2".to_string()),
+    ));
+    router.publish(routing_table_from(&HashMap::default(), &nodes), &nodes);
+    let lifecycle = ShardLifecycle::new("broker-a");
+    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
+    ingress.set_engine_shards(Arc::new(engine));
+    ingress
+}
+
+fn subscribe_answer(ingress: &IngressRouter) -> Option<felix_wire::Message> {
+    crate::serving::quic::handlers::redirect::redirect_for(
+        Some(ingress),
+        None,
+        "t1",
+        "ns",
+        "orders",
+        0,
+        crate::shards::ShardKind::Stream,
+        felix_wire::FEATURE_REDIRECT,
+    )
+}
+
+/// **Another engine's leader in an unbridged region is refused as the
+/// hybrid's is**, for a publish and a subscribe alike, instead of forwarded.
+#[test]
+fn another_engines_leader_in_an_unbridged_region_is_refused() {
+    let engine = || PlacedOn {
+        leader: "broker-b",
+        member: false,
+    };
+    let refused = engine_ingress(engine(), "eu-west-1", true);
     assert_eq!(
-        route.member_storage_ids,
-        [("broker-a".to_string(), copy.to_hex())].into()
+        dispatch(Some(&refused), &StreamEngine::default(), &key(0)),
+        Dispatch::Unavailable(Reason::RegionNotRoutable {
+            region: "eu-west-1".to_string()
+        })
     );
-    assert!(route.fence_storage_ids.is_empty());
-    assert_eq!(route.successor, None);
-    assert_eq!(route.state, "active");
-    let recorded = elections
-        .recorded(&to_router_key(&key(0)))
-        .expect("the control plane's set");
-    assert_eq!(recorded.generation, 5);
-    assert_eq!(
-        recorded
-            .members
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["broker-a", "broker-b", "broker-c"]
-    );
+    let answer = subscribe_answer(&refused);
     assert!(
-        elections.get(&to_router_key(&key(1))).is_none(),
-        "no assignment"
+        matches!(&answer, Some(felix_wire::Message::Error { message, .. }) if message.contains("eu-west-1")),
+        "{answer:?}"
     );
 
-    // Named broker-a at the elected generation: the standing stays, so its
-    // reports can tell the control plane.
-    let mut collided = assignments;
-    collided.get_mut(&key(0)).expect("assigned").generation = 6;
-    let laid = with_elected(collided.clone(), &elections);
-    assert_eq!(laid[&key(0)].leader, "broker-b");
+    let same_region = engine_ingress(engine(), "us-west-2", true);
+    assert!(matches!(
+        dispatch(Some(&same_region), &StreamEngine::default(), &key(0)),
+        Dispatch::Forward { .. }
+    ));
+}
 
-    let mut caught_up = collided;
-    caught_up.get_mut(&key(0)).expect("assigned").generation = 7;
-    let laid = with_elected(caught_up, &elections);
-    assert_eq!(laid[&key(0)].leader, "broker-a");
-    assert!(elections.is_empty());
+/// **A subscribe to a broker with no member of another engine's shard is
+/// redirected to the placed leader**, as the hybrid redirects to the owner.
+/// A member that has not heard its leader still refuses retryably, and a
+/// placed leader the cluster reports down is refused rather than named.
+#[test]
+fn a_subscribe_without_a_member_is_redirected_to_the_placed_leader() {
+    let redirected = engine_ingress(
+        PlacedOn {
+            leader: "broker-b",
+            member: false,
+        },
+        "us-west-2",
+        true,
+    );
+    let answer = subscribe_answer(&redirected);
+    assert!(
+        matches!(&answer, Some(felix_wire::Message::NotLeader { node_id, .. }) if node_id == "broker-b"),
+        "{answer:?}"
+    );
+
+    let member = engine_ingress(
+        PlacedOn {
+            leader: "broker-b",
+            member: true,
+        },
+        "us-west-2",
+        true,
+    );
+    let answer = subscribe_answer(&member);
+    assert!(
+        matches!(&answer, Some(felix_wire::Message::Error { message, .. }) if message.contains("still opening")),
+        "{answer:?}"
+    );
+
+    let down = engine_ingress(
+        PlacedOn {
+            leader: "broker-b",
+            member: false,
+        },
+        "us-west-2",
+        false,
+    );
+    let answer = subscribe_answer(&down);
+    assert!(
+        matches!(&answer, Some(felix_wire::Message::Error { message, .. }) if message.contains("not live")),
+        "{answer:?}"
+    );
+}
+
+/// A member left open on a broker placement moved `key(0)` off, hearing no
+/// leader: what a member removed from its group sees. Routes to the placed
+/// leader, `broker-b`, as the Raft engine does.
+struct RemovedMember;
+
+impl EngineShards for RemovedMember {
+    fn take<'a>(
+        &'a self,
+        _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
+        Box::pin(async { Taken::new() })
+    }
+
+    fn dispatch(
+        &self,
+        _key: &ShardKey,
+        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+    ) -> Option<Dispatch> {
+        Some(Dispatch::Forward {
+            node_id: "broker-b".to_string(),
+            advertise_addr: nodes("broker-b")?,
+            generation: 0,
+            incarnation: 0,
+        })
+    }
+
+    fn holds(&self, _key: &ShardKey) -> bool {
+        true
+    }
+
+    fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
+        true
+    }
+
+    fn serves_reads(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn leads_unheard(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn backup_members(&self) -> Vec<BackupMember> {
+        Vec::new()
+    }
+
+    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
+
+    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
+
+    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
+
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
+    fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
+        None
+    }
+}
+
+/// **A subscribe to a broker whose member placement moved off is redirected
+/// to the placed leader.** The member hears no leader and may never again:
+/// answering "not ready" would keep a client that enters here retrying here.
+#[test]
+fn a_subscribe_to_a_member_placed_elsewhere_is_redirected() {
+    let ingress = engine_ingress(RemovedMember, "us-west-2", true);
+    let answer = subscribe_answer(&ingress);
+    assert!(
+        matches!(&answer, Some(felix_wire::Message::NotLeader { node_id, .. }) if node_id == "broker-b"),
+        "{answer:?}"
+    );
+}
+
+/// A member of `key(0)` on this broker that follows `leader`, its group's
+/// elected leader, and forwards to it when it may, as the Raft engine does.
+struct FollowsElected {
+    leader: &'static str,
+}
+
+impl EngineShards for FollowsElected {
+    fn take<'a>(
+        &'a self,
+        _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
+        Box::pin(async { Taken::new() })
+    }
+
+    fn dispatch(
+        &self,
+        _key: &ShardKey,
+        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+    ) -> Option<Dispatch> {
+        Some(match nodes(self.leader) {
+            Some(advertise_addr) => Dispatch::Forward {
+                node_id: self.leader.to_string(),
+                advertise_addr,
+                generation: 3,
+                incarnation: 0,
+            },
+            None => Dispatch::Unavailable(Reason::OwnerUnavailable(self.leader.to_string())),
+        })
+    }
+
+    fn holds(&self, _key: &ShardKey) -> bool {
+        true
+    }
+
+    fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
+        Some(self.leader.to_string())
+    }
+
+    fn serves_reads(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn leads_unheard(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
+        false
+    }
+
+    fn backup_members(&self) -> Vec<BackupMember> {
+        Vec::new()
+    }
+
+    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
+
+    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
+
+    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
+
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+/// Who Kafka `Metadata` names as `key(0)`'s leader on `ingress`.
+fn kafka_placement(ingress: IngressRouter) -> felix_kafka::Placement {
+    use felix_kafka::Cluster;
+    let cluster = crate::serving::kafka::BrokerCluster::new(
+        Arc::new(crate::serving::auth::BrokerAuth::new(
+            "http://127.0.0.1:1".to_string(),
+        )),
+        Arc::new(StreamEngine::new(Some(Arc::new(ingress)))),
+        None,
+        "broker-a",
+        "127.0.0.1:9092",
+    )
+    .expect("kafka cluster");
+    cluster.placement(&felix_kafka::ShardRef {
+        tenant_id: "t1",
+        namespace: "ns",
+        stream: "orders",
+        shard: 0,
+    })
+}
+
+/// **Kafka `Metadata` names the leader a member here follows, even where a
+/// forward could not go (#3105).** Only the elected leader takes a Kafka
+/// produce or fetch, and a Kafka client connects to it itself. A leader in a
+/// region this broker does not forward to, or one this broker has no peer
+/// address for, used to be answered `LEADER_NOT_AVAILABLE` for good. With no
+/// member here, placement's leader is still named.
+#[test]
+fn kafka_metadata_names_the_elected_leader_a_forward_cannot_reach() {
+    let remote = |leader: &str| felix_kafka::Placement::Remote {
+        leader: leader.to_string(),
+        replicas: Vec::new(),
+    };
+    let unbridged = engine_ingress(FollowsElected { leader: "broker-b" }, "eu-west-1", true);
+    assert!(matches!(
+        unbridged.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::RegionNotRoutable { .. })
+    ));
+    assert_eq!(kafka_placement(unbridged), remote("broker-b"));
+
+    // The catalog has no peer address for broker-c.
+    let unaddressed = engine_ingress(FollowsElected { leader: "broker-c" }, "us-west-2", true);
+    assert!(matches!(
+        unaddressed.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::OwnerUnavailable(_))
+    ));
+    assert_eq!(kafka_placement(unaddressed), remote("broker-c"));
+
+    let reachable = engine_ingress(FollowsElected { leader: "broker-b" }, "us-west-2", true);
+    assert_eq!(kafka_placement(reachable), remote("broker-b"));
+
+    let no_member = engine_ingress(
+        PlacedOn {
+            leader: "broker-b",
+            member: false,
+        },
+        "us-west-2",
+        true,
+    );
+    assert_eq!(kafka_placement(no_member), remote("broker-b"));
+}
+
+/// The publish path's one dispatch gives what `dispatch_write` and then
+/// `engine_dispatch` gave it as two: the same answer, and "another engine
+/// runs it" exactly when the engine answers.
+#[tokio::test]
+async fn a_write_dispatch_names_the_engine_exactly_when_it_answers() {
+    let routers = [
+        ingress(&[assignment(0, "broker-a", 3)], &[0]),
+        ingress(&[assignment(0, "broker-b", 2)], &[]),
+        ingress(&[], &[]),
+        engine_ingress(
+            PlacedOn {
+                leader: "broker-b",
+                member: true,
+            },
+            "us-west-2",
+            true,
+        ),
+        engine_ingress(
+            PlacedOn {
+                leader: "broker-b",
+                member: true,
+            },
+            "eu-west-1",
+            true,
+        ),
+    ];
+    for (n, ingress) in routers.iter().enumerate() {
+        let (expected, _) = ingress.dispatch_write(&key(0)).await;
+        let expected_engine = ingress.engine_dispatch(&key(0)).is_some();
+        let (dispatch, _, other_engine) = ingress.dispatch_write_engine(&key(0)).await;
+        assert_eq!(dispatch, expected, "router {n}");
+        assert_eq!(other_engine, expected_engine, "router {n}");
+    }
+    assert!(routers[3].engine_dispatch(&key(0)).is_some());
 }

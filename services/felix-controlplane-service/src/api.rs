@@ -3,12 +3,14 @@
 pub mod api_ui;
 pub mod bootstrap;
 pub mod caches;
+pub(crate) mod delete_fence;
 pub mod error;
 pub mod identity;
 pub mod namespaces;
 pub mod nodes;
 pub mod openapi;
 pub(crate) mod pagination;
+pub mod raft_reform;
 pub mod readiness;
 pub mod regions;
 pub(crate) mod resources;

@@ -7,15 +7,14 @@
 //! it or taking a slot that step took; the caller re-reads and decides again.
 //! That is how a request on any instance keeps to the same limits as the
 //! lease holder's placement.
-use super::moves::{
-    AtGeneration, MovePolicy, Moves, keep_copy_pins, retake, spread_if_led_by, start, undo_fenced,
-    undo_needs_fence, undo_replacement, undo_staged,
-};
-use super::plan::{assignment_for, owner_of, plan_abandoning, replication_factors};
+use std::collections::BTreeSet;
+
+use super::moves::MovePolicy;
+use super::plan::plan_with;
 use super::{Blocked, CaughtUp, Decision, MoveStep, Unplaceable, zones};
 use crate::model::{
-    Cache, ConsistencyLevel, MoveReason, Node, NodeLifecycle, ShardAssignment, ShardKey, ShardKind,
-    ShardState, Stream,
+    AbandonEpochStart, AbandonError, Cache, MoveReason, Node, NodeLifecycle, ShardAssignment,
+    ShardKey, ShardKind, ShardState, Stream,
 };
 
 /// What an operator's request is decided against: one read of the catalog.
@@ -86,6 +85,9 @@ pub enum Refused {
     AtCapacity(String),
     /// The destination is marked internal, which holds no tenant's shard.
     InternalNode(String),
+    /// The destination has no durable storage, and the shard is a durable
+    /// stream's or a cache's.
+    NoDurableStorage(String),
     /// The destination's region may not hold this stream's data: it is not
     /// the stream's region and has no bridge from it.
     RegionNotAllowed {
@@ -112,9 +114,22 @@ pub enum Refused {
     /// The shard's engine is Raft. The control plane no longer places it, so
     /// there is nothing to move, cancel or give up here.
     Switched,
-    /// A Raft shard's leader moves only to a voting member of its set, and
-    /// the destination is not one.
+    /// A Raft shard's destination is a learner of its group: a change that
+    /// adds it is still in progress.
     NotAMember(String),
+    /// A Raft shard's log cannot be abandoned while this broker, placed in
+    /// its group's epoch and so possibly holding a copy, is not declared dead.
+    NotDeclaredDead(String),
+    /// An abandon of a Raft shard's log needs every broker to support it.
+    AbandonUnsupported,
+    /// The abandon of a Raft shard's log cannot be written as asked.
+    AbandonRefused(String),
+    /// A Raft shard's set cannot change yet: the group's target for its
+    /// current set is not stored, or the group has not formed on it.
+    SetUnsettled,
+    /// A Raft shard's set cannot change while this member is not serving:
+    /// the joint change needs a majority of both sets.
+    MemberDown(String),
 }
 
 impl Refused {
@@ -128,6 +143,7 @@ impl Refused {
             Self::AlreadyLeads(_) => "already_leader",
             Self::AtCapacity(_) => "at_capacity",
             Self::InternalNode(_) => "internal_node",
+            Self::NoDurableStorage(_) => "no_durable_storage",
             Self::RegionNotAllowed { .. } => "region_not_allowed",
             Self::Moving => "already_moving",
             Self::LeaderUnavailable(_) => "leader_unavailable",
@@ -138,6 +154,11 @@ impl Refused {
             Self::SetChangePending => "set_change_pending",
             Self::Switched => "switched",
             Self::NotAMember(_) => "not_a_member",
+            Self::NotDeclaredDead(_) => "not_declared_dead",
+            Self::AbandonUnsupported => "abandon_unsupported",
+            Self::AbandonRefused(_) => "abandon_refused",
+            Self::SetUnsettled => "set_unsettled",
+            Self::MemberDown(_) => "member_down",
         }
     }
 }
@@ -160,6 +181,10 @@ impl std::fmt::Display for Refused {
             Self::InternalNode(node) => write!(
                 f,
                 "node {node} is marked internal (FELIX_NODE_ROLE) and holds no tenant shards"
+            ),
+            Self::NoDurableStorage(node) => write!(
+                f,
+                "node {node} has no durable storage and holds only in-memory stream shards"
             ),
             Self::RegionNotAllowed { node, region, home } => write!(
                 f,
@@ -191,9 +216,26 @@ impl std::fmt::Display for Refused {
                 f,
                 "this shard switched to Raft; its leader and members are no longer placed by the control plane"
             ),
+            Self::NotDeclaredDead(node) => write!(
+                f,
+                "broker {node} may hold a copy of this Raft shard's log and is not declared dead; declare it dead first"
+            ),
+            Self::AbandonUnsupported => write!(
+                f,
+                "abandoning a Raft shard's log needs the fleet feature raft_abandon, which not every broker supports"
+            ),
+            Self::AbandonRefused(why) => write!(f, "the abandon cannot be written: {why}"),
             Self::NotAMember(node) => write!(
                 f,
-                "node {node} is not a voting member of this Raft shard; its leader moves only within its set"
+                "node {node} is still being added to this Raft shard's group; move it once the change is done"
+            ),
+            Self::SetUnsettled => write!(
+                f,
+                "this Raft shard's membership target for its current set is not stored yet, or its group has not formed; a set change waits for it"
+            ),
+            Self::MemberDown(node) => write!(
+                f,
+                "member {node} of this Raft shard is not serving; its set changes once it is"
             ),
         }
     }
@@ -227,6 +269,9 @@ pub fn start_move(
     if node.spec.is_internal() {
         return Err(Refused::InternalNode(destination.to_string()));
     }
+    if durable && !node.spec.has_durable_storage() {
+        return Err(Refused::NoDurableStorage(destination.to_string()));
+    }
     if let Some(home) = home
         && !catalog.policy.regions.can_route(home, &node.spec.region)
     {
@@ -237,13 +282,13 @@ pub fn start_move(
         });
     }
     if existing.leader == destination {
+        if durable {
+            return raft_move_back(catalog, existing, destination, replication_factor);
+        }
         return Err(Refused::AlreadyLeads(destination.to_string()));
     }
-    if let Some(halt) = catalog.caught_up.halted(key, destination) {
-        return Err(Refused::DestinationHalted {
-            node: destination.to_string(),
-            reason: halt.reason.clone(),
-        });
+    if !durable {
+        return in_memory_move(catalog, existing, destination);
     }
     if existing.pending_set.is_some() {
         return Err(Refused::SetChangePending);
@@ -251,64 +296,59 @@ pub fn start_move(
     if moving(existing) {
         return Err(Refused::Moving);
     }
-    if super::raft_leaders::on_raft(existing, catalog.policy.raft_streams, durable) {
-        return raft_leader_move(catalog, existing, destination, replication_factor, home);
+    raft_leader_move(catalog, existing, destination, replication_factor, home)
+}
+
+/// Release an in-memory shard from its owner to `destination`, as placement
+/// releases one from a draining owner: `destination` is named owner once the
+/// old owner reports the shard closed. Nothing is copied, so it takes no move
+/// slot. The old owner must be live, as for any move: one that is not is
+/// placement's to replace.
+fn in_memory_move(
+    catalog: &Catalog<'_>,
+    existing: &ShardAssignment,
+    destination: &str,
+) -> Result<OperatorStep, Refused> {
+    if existing.pending_set.is_some() {
+        return Err(Refused::SetChangePending);
     }
-    // The same condition that sends a shard down placement's move path: a
-    // leader still serving, and a log to move unless the leader is live.
-    let leader_live = lifecycle_of(catalog, &existing.leader) == Some(NodeLifecycle::Live);
-    let leader_serving = leader_live
-        || (lifecycle_of(catalog, &existing.leader) == Some(NodeLifecycle::Draining) && durable);
-    if !leader_serving {
+    if moving(existing) {
+        return Err(Refused::Moving);
+    }
+    if lifecycle_of(catalog, &existing.leader) != Some(NodeLifecycle::Live) {
         return Err(Refused::LeaderUnavailable(existing.leader.clone()));
     }
-    if let Some(max) = node.spec.capacity.max_shards
-        && !existing.replicas.iter().any(|r| r == destination)
+    if let Some(max) = catalog
+        .nodes
+        .iter()
+        .find(|node| node.node_id == destination)
+        .and_then(|node| node.spec.capacity.max_shards)
         && roles_on(catalog, destination) >= max
     {
         return Err(Refused::AtCapacity(destination.to_string()));
     }
-    let factors = replication_factors(catalog.streams, catalog.caches);
-    let unpaced_max = catalog.policy.fence_max_lag_records;
-    let mut moves = Moves::counting(catalog.existing, catalog.policy.clone(), &|assignment| {
-        let replication_factor = factors
-            .get(&owner_of(&assignment.key))
-            .copied()
-            .unwrap_or(1);
-        super::restore::unpaced(
-            assignment,
-            replication_factor,
-            catalog.caught_up,
-            unpaced_max,
-        )
-    });
-    moves
-        .begin_requested(&existing.leader, destination)
-        .map_err(Refused::Blocked)?;
-    let caught_up = AtGeneration::new(catalog.caught_up, existing.generation);
-    let (step, mut assignment) = start(
-        existing,
-        destination,
-        MoveReason::Operator,
-        &caught_up,
-        catalog.caught_up.as_of_millis(),
-        &moves,
-    );
-    keep_copy_pins(existing, &mut assignment, catalog.caught_up, None);
-    // Reported, never refused: an operator moving a shard by hand may have a
-    // reason to accept less spread, and placement repairs it when it can.
-    let zones = zone_impact(catalog, existing, destination, replication_factor, home);
     Ok(OperatorStep {
-        step,
-        assignment,
+        step: MoveStep::OwnerReleased {
+            from: existing.leader.clone(),
+            to: destination.to_string(),
+        },
+        assignment: super::in_memory::release_of(
+            &existing.key,
+            &existing.leader,
+            destination,
+            crate::model::MoveReason::Operator,
+        ),
         expected_generation: existing.generation,
-        zones,
+        zones: None,
     })
 }
 
-/// Name `destination`, a member of a Raft shard's set, its leader: one write
-/// that changes nothing else. Nothing is copied, so no move slot is taken. A leader that is down may be moved too,
-/// since this only says which member placement wants leading.
+/// Name `destination` a Raft shard's leader. A member of the set: one write
+/// that changes nothing else, so no move slot is taken, and a leader that is
+/// down may be moved too, since this only says which member placement wants
+/// leading. A broker outside the set: one write that gives it the leader's
+/// seat, and the group's leader carries the change out through its
+/// membership (`raft_leaders::seat_moved`).
 fn raft_leader_move(
     catalog: &Catalog<'_>,
     existing: &ShardAssignment,
@@ -316,10 +356,24 @@ fn raft_leader_move(
     replication_factor: u32,
     home: Option<&String>,
 ) -> Result<OperatorStep, Refused> {
-    if !existing.replicas.iter().any(|node| node == destination)
-        || existing.learners.contains(destination)
-    {
+    if existing.learners.contains(destination) {
         return Err(Refused::NotAMember(destination.to_string()));
+    }
+    // A set over the factor is an RF 1 move placement has not finished.
+    if existing.nodes().count() > replication_factor.max(1) as usize {
+        return Err(Refused::SetUnsettled);
+    }
+    if !existing.replicas.iter().any(|node| node == destination) {
+        return raft_seat_move(catalog, existing, destination, replication_factor, home);
+    }
+    // With a member down the group's leader hands over to an operator's
+    // name only while the members still up are a majority, so a move that
+    // could never land is refused here rather than given up later.
+    let serving = |node: &str| lifecycle_of(catalog, node).is_some_and(|l| l.is_serving());
+    let members: Vec<&String> = existing.nodes().collect();
+    if members.iter().filter(|node| serving(node)).count() <= members.len() / 2 {
+        let down = members.iter().find(|node| !serving(node)).copied();
+        return Err(Refused::MemberDown(down.cloned().unwrap_or_default()));
     }
     // The set stays, so the spread does too.
     let zones =
@@ -329,14 +383,98 @@ fn raft_leader_move(
                 ..zones
             }
         });
+    // Marked as an operator's, so the group's leader hands over even with a
+    // member down, and placement leaves the name alone until it lands or
+    // `RAFT_OPERATOR_LEADER_MILLIS` runs out (#3234).
+    let assignment = ShardAssignment {
+        move_reason: Some(MoveReason::Operator),
+        move_started_at_millis: catalog.caught_up.as_of_millis(),
+        ..super::raft_leaders::led_by(existing, destination)
+    };
     Ok(OperatorStep {
         step: MoveStep::RaftLeader {
             from: existing.leader.clone(),
             to: destination.to_string(),
         },
-        assignment: super::raft_leaders::led_by(existing, destination),
+        assignment,
         expected_generation: existing.generation,
         zones,
+    })
+}
+
+/// Move an RF 1 shard mid-move back to its leader, `destination`: the
+/// destination leaves the set again. Once it votes the group needs its vote
+/// to remove it, so a voting destination that is not serving is refused, and
+/// so is a set the reported voters do not yet keep a majority of.
+fn raft_move_back(
+    catalog: &Catalog<'_>,
+    existing: &ShardAssignment,
+    destination: &str,
+    replication_factor: u32,
+) -> Result<OperatorStep, Refused> {
+    let Some((node, assignment)) =
+        super::raft_leaders::single_move_undone(existing, replication_factor)
+    else {
+        return Err(Refused::AlreadyLeads(destination.to_string()));
+    };
+    if existing.reports_voting(node) && !lifecycle_of(catalog, node).is_some_and(|l| l.is_serving())
+    {
+        return Err(Refused::MemberDown(node.to_string()));
+    }
+    // The grow cleared the copy ids, so until they and a voter report are
+    // back the store refuses the old leader alone (#2905).
+    if existing.holds_formed_set(&assignment.nodes().cloned().collect()) {
+        return Err(Refused::SetUnsettled);
+    }
+    Ok(OperatorStep {
+        step: MoveStep::RaftMoveUndone {
+            node: node.to_string(),
+        },
+        assignment,
+        expected_generation: existing.generation,
+        zones: None,
+    })
+}
+
+/// Give a Raft shard's leader seat to `destination`, outside its set. Every
+/// member must be serving, since the group's leader runs the change, and
+/// the set must be settled: one set change at a time.
+fn raft_seat_move(
+    catalog: &Catalog<'_>,
+    existing: &ShardAssignment,
+    destination: &str,
+    replication_factor: u32,
+    home: Option<&String>,
+) -> Result<OperatorStep, Refused> {
+    let serving = |node: &str| lifecycle_of(catalog, node).is_some_and(|l| l.is_serving());
+    if let Some(down) = existing.nodes().find(|node| !serving(node)) {
+        return Err(Refused::MemberDown(down.clone()));
+    }
+    let max_shards = catalog
+        .nodes
+        .iter()
+        .find(|node| node.node_id == destination)
+        .and_then(|node| node.spec.capacity.max_shards);
+    if let Some(max) = max_shards
+        && roles_on(catalog, destination) >= max
+    {
+        return Err(Refused::AtCapacity(destination.to_string()));
+    }
+    super::raft_leaders::seat_open(existing).map_err(|_| Refused::SetUnsettled)?;
+    Ok(OperatorStep {
+        step: MoveStep::RaftReplace {
+            from: existing.leader.clone(),
+            to: destination.to_string(),
+        },
+        // One member has no voter both sets keep, so an RF 1 shard grows
+        // first and placement shrinks it once the destination votes.
+        assignment: if existing.replicas.is_empty() {
+            super::raft_leaders::grown(existing, destination)
+        } else {
+            super::raft_leaders::seat_moved(existing, destination)
+        },
+        expected_generation: existing.generation,
+        zones: zone_impact(catalog, existing, destination, replication_factor, home),
     })
 }
 
@@ -349,6 +487,8 @@ fn zone_impact(
     replication_factor: u32,
     home: Option<&String>,
 ) -> Option<ZoneImpact> {
+    // A node without storage never holds a durable shard's copy.
+    let durable = placeable_of(catalog, &existing.key).is_none_or(|(_, durable, _)| durable);
     let eligible: Vec<&Node> = catalog
         .nodes
         .iter()
@@ -357,6 +497,7 @@ fn zone_impact(
         .filter(|node| {
             home.is_none_or(|home| catalog.policy.regions.can_route(home, &node.spec.region))
         })
+        .filter(|node| !durable || node.spec.has_durable_storage())
         .collect();
     if !eligible.iter().any(|node| node.spec.zone.is_some()) {
         return None;
@@ -367,147 +508,104 @@ fn zone_impact(
         .filter(|id| eligible.iter().any(|node| node.node_id == *id));
     Some(ZoneImpact {
         before: zones::spread(&eligible, live_copies),
-        after: spread_if_led_by(existing, destination, replication_factor, &eligible),
+        after: zones::spread_if_led_by(existing, destination, replication_factor, &eligible),
     })
 }
 
-/// Cancel `key`'s move or replacement, whoever started it.
-///
-/// Before the fence the destination is dropped, as a timeout would. After
-/// the fence the leader that stopped serves again at a new generation: it
-/// still holds every write it accepted, since nobody else has led since,
-/// and the ones still in flight when it stopped land in the same log. Once
-/// the move has cut over there is nothing to cancel.
-///
-/// A replacement on a fenced stream whose undo leaves an even set is fenced
-/// instead, and placement drops the copy once the leader's drained report
-/// shows enough of the rest holding its log. Cancelling again while that
-/// fence is up takes the shard back as after any fence: the copy stays, as
-/// a full member, and a set left above its factor is trimmed back.
-///
-/// Either way the start time stays, so placement queues this shard behind
-/// others for its next move. Pause placement first to stop it choosing the
-/// same move again.
+/// Cancel `key`'s move. Refused as not moving for every shard placement
+/// writes: neither a Raft shard nor an in-memory one has a move in flight
+/// that an operator could take back.
 pub fn cancel_move(catalog: &Catalog<'_>, key: &ShardKey) -> Result<OperatorStep, Refused> {
     let existing = assignment_of(catalog, key)?;
     refuse_switched(existing)?;
-    let (replication_factor, _, _) = placeable_of(catalog, key).ok_or(Refused::UnknownShard)?;
-    if existing.pending_set.is_some() {
-        // Back to the control plane's own set, which a pending change never
-        // left.
-        let mut assignment = ShardAssignment {
-            pending_set: None,
-            ..existing.renamed()
-        };
-        keep_copy_pins(existing, &mut assignment, catalog.caught_up, None);
-        return Ok(OperatorStep {
-            step: MoveStep::PendingSetCancelled,
-            assignment,
-            expected_generation: existing.generation,
-            zones: None,
-        });
-    }
-    let (step, mut assignment) = if existing.state == ShardState::Draining {
-        // A leader that is down cannot take the shard back; failover
-        // promotes a replica that holds the log instead.
-        if !matches!(
-            lifecycle_of(catalog, &existing.leader),
-            Some(NodeLifecycle::Live | NodeLifecycle::Draining)
-        ) {
-            return Err(Refused::LeaderUnavailable(existing.leader.clone()));
-        }
-        (
-            MoveStep::Retake {
-                successor: existing.successor.clone(),
-            },
-            retake(existing, replication_factor),
-        )
-    } else if let Some(successor) = existing.successor.as_deref() {
-        (
-            MoveStep::Cancel {
-                successor: successor.to_string(),
-            },
-            undo_staged(existing, successor, replication_factor),
-        )
-    } else if let Some(joining) = existing.joining.as_deref() {
-        // See `undo_or_fence`. With no move reason, placement drops the copy
-        // after the fence rather than seating it.
-        let assignment = if undo_needs_fence(existing, fenced_of(catalog, key)) {
-            ShardAssignment {
-                move_reason: None,
-                ..undo_fenced(existing)
-            }
-        } else {
-            undo_replacement(existing, joining)
-        };
-        (
-            MoveStep::Cancel {
-                successor: joining.to_string(),
-            },
-            assignment,
-        )
-    } else {
-        return Err(Refused::NotMoving);
-    };
-    keep_copy_pins(existing, &mut assignment, catalog.caught_up, None);
-    Ok(OperatorStep {
-        step,
-        assignment,
-        expected_generation: existing.generation,
-        zones: None,
-    })
+    placeable_of(catalog, key).ok_or(Refused::UnknownShard)?;
+    // A Raft group's set step is one membership change its leader commits,
+    // and an in-memory release ends on its owner's next heartbeat, so
+    // neither is left in flight for an operator to take back.
+    Err(Refused::NotMoving)
 }
 
-/// Give up the log of a shard whose only copies are out of reach, and place
-/// it afresh.
-///
-/// Only for a durable shard that placement is holding unplaced: its leader is not
-/// serving and no replica holds everything it may have acknowledged. The new
-/// leader is chosen as for any new shard and starts from whatever it holds,
-/// usually nothing, at a new generation. Every record only the old leader
-/// held is lost, including acknowledged ones, and a returning old leader does
-/// not get them back.
-pub fn abandon_log(catalog: &Catalog<'_>, key: &ShardKey) -> Result<OperatorStep, Refused> {
-    let existing = assignment_of(catalog, key)?;
-    refuse_switched(existing)?;
-    placeable_of(catalog, key).ok_or(Refused::UnknownShard)?;
-    let decide = |abandoned: Option<&ShardKey>| {
-        plan_abandoning(
-            catalog.streams,
-            catalog.caches,
-            catalog.nodes,
-            catalog.existing,
-            catalog.caught_up,
-            catalog.policy.clone(),
-            abandoned,
-        )
-        .shards
-        .into_iter()
-        .find(|shard| &shard.key == key)
-        .map(|shard| shard.decision)
+/// Why `key`, which [`abandons_on_raft`] turned down, cannot be abandoned:
+/// it has no assignment, its stream or cache is gone, the in-place switch
+/// sealed it, or it is an in-memory shard with no log to give up.
+pub fn abandon_refused(catalog: &Catalog<'_>, key: &ShardKey) -> Refused {
+    let existing = match assignment_of(catalog, key) {
+        Ok(existing) => existing,
+        Err(refused) => return refused,
     };
-    // Decided by placement itself, so this refuses exactly when placement
-    // would do something better than lose the log.
-    if !matches!(
-        decide(None),
-        Some(Decision::Unplaceable(
-            Unplaceable::NoCaughtUpReplica | Unplaceable::OwnerUnavailable { .. }
-        ))
-    ) {
-        return Err(Refused::NotStranded);
+    if let Err(refused) = refuse_switched(existing) {
+        return refused;
     }
-    match decide(Some(key)) {
-        Some(Decision::Place(leader, replicas)) => Ok(OperatorStep {
-            step: MoveStep::Discard {
-                from: existing.leader.clone(),
-                to: leader.clone(),
-            },
-            assignment: assignment_for(key, &leader, replicas),
-            expected_generation: existing.generation,
-            zones: None,
-        }),
-        Some(Decision::Unplaceable(why)) => Err(Refused::Unplaceable(why)),
-        _ => Err(Refused::NotStranded),
+    if placeable_of(catalog, key).is_none() {
+        return Refused::UnknownShard;
+    }
+    Refused::NotStranded
+}
+
+/// Whether `key` is a shard on Raft, whose abandon is [`abandon_raft_log`].
+pub fn abandons_on_raft(catalog: &Catalog<'_>, key: &ShardKey) -> bool {
+    let Ok(existing) = assignment_of(catalog, key) else {
+        return false;
+    };
+    let durable = placeable_of(catalog, key).is_none_or(|(_, durable, _)| durable);
+    super::raft_leaders::on_raft(existing, durable)
+}
+
+/// [`abandon_log`] for a shard on Raft: the command that gives up its
+/// group's log and starts the next epoch empty, above every offset the lost
+/// group can have given out (`docs/per-shard-raft.md`, "Abandoning a lost
+/// group").
+///
+/// Refused unless every broker placed in the group's epoch is in `dead`,
+/// so a copy that may come back is never left out. The new leader is
+/// chosen as for a new shard. The store checks the same conditions again
+/// in the write, against its own dead set, so this only answers an operator
+/// early.
+pub fn abandon_raft_log(
+    catalog: &Catalog<'_>,
+    key: &ShardKey,
+    dead: &BTreeSet<String>,
+    planned_at_millis: u64,
+) -> Result<AbandonEpochStart, Refused> {
+    let existing = assignment_of(catalog, key)?;
+    placeable_of(catalog, key).ok_or(Refused::UnknownShard)?;
+    // Placed as a new shard: placement keeps a Raft shard's down owner.
+    let others: Vec<ShardAssignment> = catalog
+        .existing
+        .iter()
+        .filter(|assignment| &assignment.key != key)
+        .cloned()
+        .collect();
+    let decision = plan_with(
+        catalog.streams,
+        catalog.caches,
+        catalog.nodes,
+        &others,
+        catalog.caught_up,
+        catalog.policy.clone(),
+    )
+    .shards
+    .into_iter()
+    .find(|shard| &shard.key == key)
+    .map(|shard| shard.decision);
+    let leader = match decision {
+        Some(Decision::Place(leader, _)) => leader,
+        Some(Decision::Unplaceable(why)) => return Err(Refused::Unplaceable(why)),
+        _ => return Err(Refused::NotStranded),
+    };
+    let start = AbandonEpochStart {
+        incarnation: existing.incarnation,
+        expected_epoch: existing.group_epoch(),
+        expected_generation: existing.generation,
+        leader,
+        planned_at_millis,
+        offset_gap: felix_storage::raft_copy::DEFAULT_OFFSET_GAP,
+    };
+    match existing.abandon_epoch(&start, dead) {
+        Ok(_) => Ok(start),
+        Err(AbandonError::Unaccounted(node)) => Err(Refused::NotDeclaredDead(node)),
+        Err(AbandonError::NotPlaced) => Err(Refused::NotStranded),
+        Err(other) => Err(Refused::AbandonRefused(other.to_string())),
     }
 }
 
@@ -565,27 +663,6 @@ fn placeable_of<'a>(
             })
             .filter(|c| key.shard < c.shards)
             .map(|c| (c.replication_factor.max(1), true, None)),
-    }
-}
-
-/// Whether `key`'s failover fences a majority of its set: a durable `Quorum`
-/// stream or a `Quorum` cache, as placement decides it.
-fn fenced_of(catalog: &Catalog<'_>, key: &ShardKey) -> bool {
-    let quorum = |consistency: &ConsistencyLevel| matches!(consistency, ConsistencyLevel::Quorum);
-    match key.kind {
-        ShardKind::Stream => catalog.streams.iter().any(|s| {
-            s.tenant_id == key.tenant_id
-                && s.namespace == key.namespace
-                && s.stream == key.stream
-                && s.durable
-                && quorum(&s.consistency)
-        }),
-        ShardKind::Cache => catalog.caches.iter().any(|c| {
-            c.tenant_id == key.tenant_id
-                && c.namespace == key.namespace
-                && c.cache == key.stream
-                && quorum(&c.consistency)
-        }),
     }
 }
 
@@ -649,7 +726,6 @@ pub async fn run_operator(
             .map_err(OperatorError::Store)?
         {
             OperatorWrite::Written(written) => {
-                wakes.assignment_written();
                 // The next step, a fence or the move this one freed a slot
                 // for, need not wait for the tick.
                 wakes.request_pass();

@@ -96,7 +96,7 @@ pub(super) fn not_served_here(
         kind: ShardKind::Stream,
     };
     let publish_ctx = cx.publish_ctx;
-    match dispatch(publish_ctx.ingress.as_deref(), &key) {
+    match dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key) {
         Dispatch::Local { .. } => None,
         dispatched => {
             let not_here = match &dispatched {
@@ -108,14 +108,13 @@ pub(super) fn not_served_here(
                     format!("shard {} of {} is served elsewhere", key.shard, key.stream),
                 ),
             };
-            if felix_wire::supports_feature(peer_features, felix_wire::FEATURE_REDIRECT)
-                && let Some(answer @ Message::NotLeader { .. }) =
-                    crate::serving::quic::handlers::redirect::redirect_from(
-                        dispatched,
-                        publish_ctx.client_endpoints.as_deref(),
-                        &target.stream,
-                        peer_features,
-                    )
+            if let Some(answer @ Message::NotLeader { .. }) =
+                crate::serving::quic::handlers::redirect::redirect_from(
+                    dispatched,
+                    publish_ctx.client_endpoints.as_deref(),
+                    &target.stream,
+                    peer_features,
+                )
             {
                 return Some(answer);
             }

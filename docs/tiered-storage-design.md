@@ -404,8 +404,8 @@ incarnation in the key means a stream created again under the same name
 never sees the old objects.
 
 **The bridge and the upgrade.** Tiering is a fleet feature,
-`tiered_storage`. It can be finalized only after `hybrid_retired`, so no
-hybrid shard and no bridge build ever writes or applies a tier record. A
+`tiered_storage`. It can be finalized only once every broker runs 0.8, so no
+older build ever writes or applies a tier record. A
 broker that does not know the record kind never receives one.
 
 A 0.7 cluster that used `FELIX_DURABLE_OFFLOAD_DIR` arrives with per-broker

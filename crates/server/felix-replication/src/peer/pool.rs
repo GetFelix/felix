@@ -47,7 +47,7 @@ use tokio::time::Instant;
 use crate::peer::identity::PeerIdentity;
 use anyhow::{Context, Result};
 use felix_transport::QuicClient;
-use felix_wire::internal::{InternalMessage, PeerCapabilities, ReplicaLog};
+use felix_wire::internal::{InternalMessage, PeerCapabilities};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -63,6 +63,7 @@ pub struct PeerPool {
     config: PeerTransportConfig,
     /// Test-only peer severing. `None` in any deployment that did not ask for
     /// it by setting `FELIX_PEER_PARTITION_FILE`.
+    #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     partition: Option<super::PartitionInjector>,
     local_node_id: String,
     client: QuicClient,
@@ -71,6 +72,8 @@ pub struct PeerPool {
     /// Whether this broker presents a certificate and verifies each peer's
     /// against the node id it dials.
     authenticated: bool,
+    /// When a peer's certificate ends, under mTLS.
+    cert_expiry: Option<felix_common::tls::ChainExpiry>,
     /// What each peer said it can do, shared with this broker's listener.
     known: KnownCapabilities,
 }
@@ -104,8 +107,12 @@ impl PeerPool {
         )
         .context("bind peer QUIC endpoint")?;
         let authenticated = tls.is_some();
+        let cert_expiry = tls
+            .as_ref()
+            .map(|tls| tls.chain_expiry(felix_common::tls::Presenter::Server));
 
         let pool = Arc::new(Self {
+            #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
             partition: config
                 .partition_file
                 .clone()
@@ -116,6 +123,7 @@ impl PeerPool {
             peers: Mutex::new(HashMap::default()),
             shutdown,
             authenticated,
+            cert_expiry,
             known: KnownCapabilities::default(),
         });
         pool.clone().spawn_reaper();
@@ -166,11 +174,25 @@ impl PeerPool {
         Ok(self.connection(node_id, addr).await?.capabilities())
     }
 
+    /// What `node_id` can do and the Raft layouts it reads, from one
+    /// handshake, dialling it if there is no connection yet.
+    pub(crate) async fn raft_offer(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+    ) -> std::result::Result<RaftOffer, PeerError> {
+        let connection = self.connection(node_id, addr).await?;
+        Ok(RaftOffer {
+            capabilities: connection.capabilities(),
+            layouts: connection.raft_layouts(),
+        })
+    }
+
     /// What `node_id`'s listener offered on a live connection this pool
     /// holds, without dialling or waiting on a dial in progress.
     pub(crate) fn connected_capabilities(&self, node_id: &str) -> Option<PeerCapabilities> {
         let peer = self.peers.lock().get(node_id).cloned()?;
-        let state = peer.state.try_lock().ok()?;
+        let state = peer.state.lock();
         state
             .connections
             .iter()
@@ -190,6 +212,7 @@ impl PeerPool {
         if self.shutdown.is_cancelled() {
             return Err(PeerError::ShuttingDown);
         }
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
         if let Some(partition) = &self.partition
             && partition.blocks(node_id)
         {
@@ -214,17 +237,24 @@ impl PeerPool {
         Ok(self.connection(node_id, addr).await?.identity())
     }
 
-    /// Whether this broker offers the promotion fence to its peers.
-    pub(crate) fn offers_fence(&self) -> bool {
-        self.config
-            .capabilities()
-            .contains(crate::promotion::REQUIRED)
-    }
-
     /// What each peer said in its latest handshake with this broker, in
     /// either direction. Hand it to the listener so inbound handshakes count.
     pub fn known_capabilities(&self) -> &KnownCapabilities {
         &self.known
+    }
+
+    /// Peers the pool holds an entry for.
+    #[cfg(test)]
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peers.lock().len()
+    }
+
+    /// Hold `node_id`'s dial lock until the guard drops, as a dial in
+    /// progress would.
+    #[cfg(test)]
+    pub(crate) async fn hold_dialing(&self, node_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let peer = self.peer(node_id);
+        Arc::clone(&peer.dialing).lock_owned().await
     }
 
     /// Live connections across all peers. Test and metrics surface.
@@ -233,7 +263,7 @@ impl PeerPool {
         let peers: Vec<_> = self.peers.lock().values().cloned().collect();
         let mut total = 0;
         for peer in peers {
-            total += peer.state.lock().await.live_connections();
+            total += peer.state.lock().live_connections();
         }
         total
     }
@@ -243,7 +273,9 @@ impl PeerPool {
         self.shutdown.cancel();
         let peers: Vec<_> = self.peers.lock().drain().map(|(_, peer)| peer).collect();
         for peer in peers {
-            peer.state.lock().await.close_all("broker shutting down");
+            // After any dial in progress, so its connection is closed too.
+            let _dialing = peer.dialing.lock().await;
+            peer.state.lock().close_all("broker shutting down");
         }
         metrics::set_connections(0);
         metrics::set_streams(0);
@@ -257,6 +289,7 @@ impl PeerPool {
         if self.shutdown.is_cancelled() {
             return Err(PeerError::ShuttingDown);
         }
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
         if let Some(partition) = &self.partition
             && partition.blocks(node_id)
         {
@@ -283,6 +316,7 @@ impl PeerPool {
         // every partition test wait out a timeout, and what is under test is how
         // the broker behaves when a peer is unreachable, not how long the
         // transport takes to notice.
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
         if let Some(partition) = &self.partition
             && partition.blocks(node_id)
         {
@@ -303,14 +337,44 @@ impl PeerPool {
             (_, LaneClass::Forward) => &peer.inflight,
             _ => &peer.replication_inflight,
         };
-        let Ok(_permit) = Arc::clone(budget).try_acquire_owned() else {
+        // A Raft leader keeps a window of appends in flight to each member,
+        // so a slow but healthy peer fills this budget in the normal course.
+        // Those wait for room, as one append at a time would have waited for
+        // its answer, and are refused as busy only if none comes in time.
+        let raft_entries = matches!(
+            (&message, class),
+            (InternalMessage::Raft(_), LaneClass::Replication)
+        );
+        let permit = match Arc::clone(budget).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) if raft_entries => {
+                // Half the sender's deadline, so the refusal reaches it
+                // before its own timeout, which would count the peer lost.
+                let deadline = match &message {
+                    InternalMessage::Raft(call) => super::raft_deadline(&call.body),
+                    _ => super::RAFT_MAX_DEADLINE,
+                };
+                let wait = (deadline / 2).min(request_timeout(&self.config, &message));
+                tokio::select! {
+                    permit = tokio::time::timeout(wait, Arc::clone(budget).acquire_owned()) => {
+                        permit.ok().and_then(Result::ok)
+                    }
+                    () = self.shutdown.cancelled() => return Err(PeerError::ShuttingDown),
+                }
+            }
+            Err(_) => None,
+        };
+        let Some(_permit) = permit else {
             metrics::record_request_shed();
-            return Err(PeerError::Unavailable {
-                node_id: node_id.to_string(),
-                detail: format!(
-                    "{} requests already in flight",
-                    self.config.max_inflight_per_peer
-                ),
+            let detail = format!(
+                "{} requests already in flight",
+                self.config.max_inflight_per_peer
+            );
+            let node_id = node_id.to_string();
+            return Err(if raft_entries {
+                PeerError::Busy { node_id, detail }
+            } else {
+                PeerError::Unavailable { node_id, detail }
             });
         };
 
@@ -334,12 +398,19 @@ impl PeerPool {
 
     fn peer(&self, node_id: &str) -> Arc<Peer> {
         let mut peers = self.peers.lock();
-        Arc::clone(peers.entry(node_id.to_string()).or_insert_with(|| {
-            Arc::new(Peer::new(
-                node_id.to_string(),
-                self.config.max_inflight_per_peer,
-            ))
-        }))
+        // A borrowed lookup: the hit path, taken for every request, must not
+        // allocate a key.
+        if let Some(peer) = peers.get(node_id) {
+            return Arc::clone(peer);
+        }
+        #[cfg(test)]
+        KEY_ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        let peer = Arc::new(Peer::new(
+            node_id.to_string(),
+            self.config.max_inflight_per_peer,
+        ));
+        peers.insert(node_id.to_string(), Arc::clone(&peer));
+        peer
     }
 
     /// Close connections that have gone unused, and republish the gauges.
@@ -362,7 +433,7 @@ impl PeerPool {
         });
     }
 
-    async fn reap(&self) {
+    pub(crate) async fn reap(&self) {
         let peers: Vec<_> = self
             .peers
             .lock()
@@ -374,7 +445,7 @@ impl PeerPool {
         let mut streams = 0;
         let mut idle_peers = Vec::new();
         for (id, peer) in peers {
-            let mut state = peer.state.lock().await;
+            let mut state = peer.state.lock();
             state.evict_idle(self.config.idle_timeout);
             let live = state.live_connections();
             connections += live;
@@ -447,6 +518,7 @@ impl PeerPool {
             self.config.outgoing_capabilities(),
             self.config.streams_per_conn,
             self.config.handshake_timeout,
+            self.cert_expiry.as_ref(),
         )
         .await;
 
@@ -479,6 +551,11 @@ pub enum PeerError {
     /// Nothing was sent.
     #[error("peer {node_id} is unavailable: {detail}")]
     Unavailable { node_id: String, detail: String },
+    /// This broker has as many requests in flight to the peer as it allows,
+    /// and none finished in time. Nothing was sent, and the peer may well be
+    /// up: it says nothing about whether it can be reached.
+    #[error("peer {node_id} is busy: {detail}")]
+    Busy { node_id: String, detail: String },
     /// The connection could not be established or the handshake was refused.
     #[error("peer {node_id} handshake failed: {detail}")]
     Handshake { node_id: String, detail: String },
@@ -488,9 +565,12 @@ pub enum PeerError {
     /// The request was sent and no answer arrived in time.
     #[error("peer {node_id} did not respond within {timeout:?}")]
     Timeout { node_id: String, timeout: Duration },
-    /// The pool is shutting down.
+    /// The pool is shutting down. Nothing was sent.
     #[error("peer transport is shutting down")]
     ShuttingDown,
+    /// The request was sent and the pool shut down before an answer arrived.
+    #[error("peer transport shut down while waiting on peer {node_id}")]
+    Abandoned { node_id: String },
     /// The peer did not say it understands this request, so it was not sent.
     #[error("peer {node_id} does not support {kind:?}")]
     Unsupported {
@@ -507,18 +587,38 @@ impl PeerError {
     /// rather than a repair. Deciding that is the caller's, with the ack mode in
     /// hand.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. })
+        matches!(self, Self::Unavailable { .. } | Self::Busy { .. })
+    }
+
+    /// Whether the peer may have received the request. Every other variant
+    /// is returned before the frame left this broker, so a write that failed
+    /// with one of them was certainly not applied.
+    pub fn may_have_been_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected { .. } | Self::Timeout { .. } | Self::Abandoned { .. }
+        )
     }
 
     fn outcome(&self) -> &'static str {
         match self {
-            Self::Unavailable { .. } | Self::ShuttingDown => metrics::OUTCOME_UNREACHABLE,
+            Self::Unavailable { .. } | Self::Busy { .. } | Self::ShuttingDown => {
+                metrics::OUTCOME_UNREACHABLE
+            }
             Self::Handshake { .. } => metrics::OUTCOME_HANDSHAKE,
-            Self::Disconnected { .. } => metrics::OUTCOME_DISCONNECTED,
+            Self::Disconnected { .. } | Self::Abandoned { .. } => metrics::OUTCOME_DISCONNECTED,
             Self::Timeout { .. } => metrics::OUTCOME_TIMEOUT,
             Self::Unsupported { .. } => metrics::OUTCOME_UNSUPPORTED,
         }
     }
+}
+
+/// What a peer said in one handshake about taking Raft messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaftOffer {
+    pub capabilities: PeerCapabilities,
+    /// The layouts it reads, or `None` for a peer that did not say.
+    pub layouts: Option<felix_wire::internal::RaftLayouts>,
 }
 
 /// The one thing forwarding asks of the connection pool.
@@ -547,6 +647,22 @@ pub trait PeerRequester: Sync {
         async { Ok(PeerCapabilities::NONE) }
     }
 
+    /// What `node_id` said it can do and the Raft layouts it said it reads,
+    /// from the same handshake. A requester that cannot tell the layouts
+    /// says none were given.
+    fn raft_offer(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+    ) -> impl std::future::Future<Output = std::result::Result<RaftOffer, PeerError>> + Send {
+        async move {
+            Ok(RaftOffer {
+                capabilities: self.capabilities(node_id, addr).await?,
+                layouts: None,
+            })
+        }
+    }
+
     /// What `node_id` said in its latest handshake with this broker, in
     /// either direction, without reaching it.
     fn recorded_capabilities(&self, _node_id: &str) -> Option<PeerCapabilities> {
@@ -570,18 +686,6 @@ pub trait PeerRequester: Sync {
     ) -> impl std::future::Future<Output = std::result::Result<PeerCapabilities, PeerError>> + Send
     {
         self.capabilities(node_id, addr)
-    }
-
-    /// Whether this broker offers `ELECTION`, so may send set fields to a
-    /// peer that offered it too. A requester that cannot tell does not.
-    fn offers_election(&self) -> bool {
-        false
-    }
-
-    /// Whether this broker offers the promotion fence to its peers. A
-    /// requester that cannot tell does not.
-    fn offers_fence(&self) -> bool {
-        false
     }
 
     /// The storage identity and incarnation `node_id` gave in its
@@ -635,6 +739,14 @@ impl<T: PeerRequester + Send> PeerRequester for std::sync::Arc<T> {
         T::capabilities(self, node_id, addr)
     }
 
+    fn raft_offer(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+    ) -> impl std::future::Future<Output = std::result::Result<RaftOffer, PeerError>> + Send {
+        T::raft_offer(self, node_id, addr)
+    }
+
     fn recorded_capabilities(&self, node_id: &str) -> Option<PeerCapabilities> {
         T::recorded_capabilities(self, node_id)
     }
@@ -650,14 +762,6 @@ impl<T: PeerRequester + Send> PeerRequester for std::sync::Arc<T> {
     ) -> impl std::future::Future<Output = std::result::Result<PeerCapabilities, PeerError>> + Send
     {
         T::probe_capabilities(self, node_id, addr)
-    }
-
-    fn offers_election(&self) -> bool {
-        T::offers_election(self)
-    }
-
-    fn offers_fence(&self) -> bool {
-        T::offers_fence(self)
     }
 
     fn identity(
@@ -699,6 +803,14 @@ impl PeerRequester for PeerPool {
         PeerPool::capabilities(self, node_id, addr).await
     }
 
+    async fn raft_offer(
+        &self,
+        node_id: &str,
+        addr: SocketAddr,
+    ) -> std::result::Result<RaftOffer, PeerError> {
+        PeerPool::raft_offer(self, node_id, addr).await
+    }
+
     fn recorded_capabilities(&self, node_id: &str) -> Option<PeerCapabilities> {
         self.known.get(node_id)
     }
@@ -713,16 +825,6 @@ impl PeerRequester for PeerPool {
         addr: SocketAddr,
     ) -> std::result::Result<PeerCapabilities, PeerError> {
         PeerPool::probe_capabilities(self, node_id, addr).await
-    }
-
-    fn offers_election(&self) -> bool {
-        self.config
-            .capabilities()
-            .contains(PeerCapabilities::ELECTION)
-    }
-
-    fn offers_fence(&self) -> bool {
-        PeerPool::offers_fence(self)
     }
 
     async fn identity(
@@ -756,34 +858,13 @@ pub fn request_timeout(config: &PeerTransportConfig, message: &InternalMessage) 
 
 /// The capability a peer must have said it has before `message` goes to it.
 pub fn required_capability(message: &InternalMessage) -> Option<PeerCapabilities> {
-    match (message_capability(message), message.required_capability()) {
-        (Some(base), Some(wire)) => Some(base.union(wire)),
-        (base, wire) => base.or(wire),
-    }
+    message.required_capability()
 }
 
-fn message_capability(message: &InternalMessage) -> Option<PeerCapabilities> {
-    let (base, log) = match message {
-        // The envelope changes nothing about what the request inside needs.
-        InternalMessage::FromCopy(stamped) => return message_capability(&stamped.message),
-        InternalMessage::ClientCertified(certified) => {
-            return message_capability(&certified.message);
-        }
-        InternalMessage::Fence(fence) => (PeerCapabilities::FENCE, fence.log),
-        InternalMessage::ReplicateFetch(fetch) => (PeerCapabilities::TAIL_FETCH, fetch.log),
-        // An older follower refuses the mark and its replication stops there.
-        InternalMessage::ReplicateMarkedRecords(batch) if batch.holds_trim() => {
-            return Some(PeerCapabilities::HEAD_TRIM);
-        }
-        _ => return None,
-    };
-    Some(match log {
-        ReplicaLog::Counters => base.union(PeerCapabilities::CACHE_FENCE),
-        ReplicaLog::GroupCursors | ReplicaLog::GroupDeadLetters => {
-            base.union(PeerCapabilities::GROUP_FENCE)
-        }
-        ReplicaLog::Stream | ReplicaLog::Cache => base,
-    })
+#[cfg(test)]
+thread_local! {
+    /// Peer keys allocated on this thread: one per miss, none per hit.
+    pub(crate) static KEY_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

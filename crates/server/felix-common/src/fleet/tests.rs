@@ -91,17 +91,6 @@ fn this_build_reports_what_it_implements() {
 }
 
 #[test]
-fn record_generations_is_reported_and_waits_for_generation_start() {
-    assert!(IMPLEMENTED.contains(&RECORD_GENERATIONS));
-    assert!(
-        FleetGate::for_this_build()
-            .reported()
-            .contains(RECORD_GENERATIONS.name())
-    );
-    assert_eq!(prerequisites(RECORD_GENERATIONS.name()), [GENERATION_START]);
-}
-
-#[test]
 fn record_headers_is_implemented() {
     assert!(IMPLEMENTED.contains(&RECORD_HEADERS));
     assert!(
@@ -266,6 +255,10 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         | "raft_atomic_commit"
         | "raft_stream_purge"
         | "raft_consumer_groups"
+        // Off, a conditional publish of several records is refused.
+        | "raft_conditional_batches"
+        // Off, an RF 1 group stays not ready after a crash, as before.
+        | "raft_alone_reform"
         // Off, a follower sends such reads to the leader.
         | "raft_follower_read"
         | "atomic_commit"
@@ -273,13 +266,17 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         | "group_cursor_dependencies"
         // Off, a clustered broker refuses records with headers.
         | "record_headers"
-        // Off, a log stays on the format every broker reads.
-        | "record_generations"
         // Off, a Raft log fsyncs before openraft counts an entry.
         | "raft_written_commit"
         // Off, a broker does not stand or re-send kept sets.
         | "replica_election" => Off::FailsClosed,
-        "jump_hash_routing" | "peer_election" | "start_holders" | "non_voting" => Off::NotRead,
+        // Read by the control plane, which refuses an abandon until it is
+        // finalized.
+        "raft_abandon"
+        | "jump_hash_routing"
+        | "peer_election"
+        | "start_holders"
+        | "non_voting" => Off::NotRead,
         "fenced_caches" => Off::CheckedPerShard,
         other => panic!("classify `{other}` before a broker can read it as off unregistered"),
     };

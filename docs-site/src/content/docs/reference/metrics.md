@@ -27,7 +27,6 @@ Counted at the QUIC publish handlers and the broker's publish workers. A publish
 | `felix_broker_publish_claim_jobs` | histogram | - | Publishes folded into one durable claim. Near 1 means the lanes are not backing up and nothing is being batched. |
 | `felix_broker_publish_worker_restarts_total` | counter | - | Publish executors replaced after a panic. Should stay 0; any increase is a bug worth reporting. |
 | `felix_broker_acked_publishes_dropped_total` | counter | `reason` | Publishes the client was told succeeded because they were queued, which then could not be written, by `reason`. This is the loss path of acknowledging on enqueue. |
-| `felix_broker_json_publishes_total` | counter | `frame` | Publishes that still arrived as JSON, by `frame`. Should be flat at zero; a rise means an older client is connected. |
 | `felix_broker_publish_order_stalls_total` | counter | - | Control streams closed because a pipelined publish was never answered in order. Telemetry build only. |
 | `felix_broker_publish_window_full_total` | counter | - | Publishes refused because the connection's window of unanswered publishes was full. Telemetry build only. |
 | `felix_broker_ack_waiter_timeout_total` | counter | - | Commit-ack waiters that expired before the commit finished; the publish is answered with an error. Telemetry build only. |
@@ -91,6 +90,7 @@ Connection admission and protocol failures on the client listener.
 | `felix_quic_connections_refused_total` | counter | `reason` | Client connections refused on arrival, by `reason`. |
 | `felix_quic_handshake_failures_total` | counter | - | Client handshakes that failed. |
 | `felix_quic_auth_timeout_total` | counter | - | Connections closed for not authenticating in time. |
+| `felix_quic_credential_expired_total` | counter | - | Client connections closed because their client certificate passed `notAfter`. |
 | `felix_quic_protocol_violation_total` | counter | `stream` | Streams closed for violating the protocol, by stream kind. Telemetry build only. |
 
 ## Broker: caches, queues and groups
@@ -176,7 +176,6 @@ How a broker joins the cluster, holds its lease and follows shard assignments.
 | `felix_broker_shard_watch_resyncs_total` | counter | `reason` | Forced resyncs: `gap_in_history` or `sequence_reset`. |
 | `felix_broker_shard_watch_failures_total` | counter | - | Watch polls that failed outright. |
 | `felix_broker_shard_watch_withheld_rereads_total` | counter | - | Snapshots a Raft broker took to read again a target the control plane withheld from a shard it holds none for. Rising for long means a registered broker has not acknowledged the placement incarnation. |
-| `felix_broker_shard_confirmed_reads_total` | counter | `outcome` | Confirmed assignment reads for a copy with no election promise: `assigned`, `unassigned`, `not_served` or `unavailable`. `not_served` means the control plane cannot confirm a read and the routing view decides alone. A broker reads in the background, one read per shard at a time, never while a peer request waits. |
 | `felix_broker_shard_changes_applied_total` | counter | - | Assignment changes applied. |
 | `felix_broker_shard_changes_stale_total` | counter | - | Changes ignored for carrying a generation at or below the one held. Routine in small numbers; it is what makes duplicate delivery harmless. |
 | `felix_broker_shard_stale_events_total` | counter | - | Events ignored for naming a generation at or below the one already acted on. |
@@ -199,50 +198,39 @@ Broker-to-broker traffic: publishes forwarded to a shard's owner and the peer co
 | `felix_broker_peer_requests_shed_total` | counter | - | Requests refused before sending because the peer was at its in-flight limit. Nothing was attempted. |
 | `felix_broker_peer_request_seconds` | histogram | `outcome` | Round-trip latency of a request to a peer. |
 | `felix_broker_peer_served_total` | counter | `outcome` | Requests this broker served for a peer. |
-| `felix_broker_shard_engine_refused_total` | counter | `engine` | Durable stream shards this broker closed because a broker that shares them runs the other shard engine. `engine` is this broker's own (`hybrid` or `raft`). Anything above zero means `FELIX_SHARD_ENGINE` differs between brokers. |
+| `felix_broker_shard_engine_refused_total` | counter | `engine` | Durable stream shards this broker closed because a broker that shares them runs another shard engine. `engine` is this broker's own. With Raft the only engine, it stays at zero. |
 | `felix_broker_raft_shards_short_placement` | gauge | - | Raft shards on this broker that no group forms for because placement names fewer brokers than the stream's replication factor. The broker also warns once per shard and placement generation, naming the shard, the replication factor and the brokers placed. A value that stays above zero means too few brokers are registered for the stream: register more, or create the stream with a lower replication factor. |
-| `felix_broker_raft_shards_off_placement` | gauge | - | Raft shards open on this broker whose group's voters are not the brokers placement names for the shard. The group's leader moves it to the target the control plane sends, so this drops back to zero once the group converges. The control plane does not move Raft shards yet, so a value that stays above zero means placement moved, drained or replaced a broker of a Raft shard, which is not supported yet. |
+| `felix_broker_raft_shards_off_placement` | gauge | - | Raft shards open on this broker whose group's voters are not the brokers placement names for the shard. The group's leader moves it to the target the control plane sends, so this drops back to zero once the group converges. A value that stays above zero is a member swap that is not finishing: a member of the group is down, or the new copy has not caught up. |
 | `felix_broker_raft_shards_led` | gauge | - | Raft shards whose current term this broker leads and serves writes for. Refreshed every shard feed pass, so it can trail a leader change by a couple of seconds. |
 | `felix_broker_raft_shards_led_off_placement` | gauge | - | Raft shards this broker leads whose placement names another broker as leader. The leader hands such a shard over once the named broker is caught up, so this stays above zero while a hand-over is held back (that broker is behind or down, another voter is, or the transfer is backing off), or for good when the named broker holds no voter of the group, as after a move placement staged but Raft did not carry out. |
+| `felix_broker_raft_shards_stopped_on_storage_error` | gauge | - | Raft shards whose copy on this broker was stopped by a storage error, such as a failed fsync, and has not heard a leader since. The other copies serve the shard, and this broker reopens its copy under a new copy id. `shard_inspect` on this broker shows the term and the error; a client refused for the shard is not told the error. A value that stays above zero is a copy that cannot catch up: with one replica, or when every copy stopped, the shard needs a re-form. Check the disk either way. |
+| `felix_broker_raft_append_ended_behind_ack_total` | counter | `answer` (`refused`, `error`) | Streams of appends from a Raft leader to a follower that ended on a refusal or an error coming after an acknowledgement in the same stream. The leader sends the rest again from what was acknowledged, one round trip later. A follower takes a leader's appends in the order sent, so this stays near zero; a steady rate means appends are lost or reordered between the brokers. |
 | `felix_broker_raft_retention_trims_refused_total` | counter | - | Retention passes on a Raft shard's leader that could not hide what the stream's retention drops: the trim was refused, for example before the fleet finalizes `raft_head_trim` or on a stream holding atomic commits, or it failed. The leader logs a warning when the reason changes. |
 | `felix_broker_raft_root_held` | gauge | - | `1` while the broker holds its data root because neither the run witness nor the control plane has a copy of its root sequence, so no Raft member on the broker opens, and `0` once the broker starts opening its root otherwise. The log says why once. Anything that stays at `1` needs an operator: see [the root sequence](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md). Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_peer_inbound_rejected_total` | counter | `reason` | Inbound peer connections refused: `alpn` or `handshake`. |
 
 ## Replication
 
-Replication from a shard's leader to its followers, and the `Quorum` publish path. See [Durable storage](/architecture/durable-storage/) for how the log underneath behaves.
+The per-shard Raft groups: elections, membership, snapshots and how a leader replicates to its followers. See [Durable storage](/architecture/durable-storage/) for how the log underneath behaves.
 
 | Metric | Type | Labels | Measures |
 | --- | --- | --- | --- |
-| `felix_broker_replication_shipped_total` | counter | `outcome` | Replication batches shipped as a leader. `trim_unsupported` is a batch holding a head trim that was not sent because the follower does not offer `head_trim`; that follower stays behind until it is upgraded. `headers_unsupported` is a batch holding a record with headers that was not sent because the follower does not offer `record_headers`; that follower stays behind the record until it is upgraded. `kind_unsupported` is a batch not sent because its next record is a membership or counter record, which this build cannot replicate yet; the follower stays behind it. |
-| `felix_broker_replication_lag_records` | gauge | - | How far the slowest follower is behind, in records, across every shard this broker leads. This is the loss window for `Leader` consistency. |
-| `felix_broker_replication_halted` | gauge | - | Followers replication has stopped for because their log diverged or this broker was superseded. Any non-zero value needs attention. |
-| `felix_broker_replication_rebuilding` | gauge | - | Followers being rebuilt right now. |
+| `felix_broker_raft_peer_refusals_total` | counter | `reason` | Sends of Raft messages this broker refused to a peer, by `reason`; a refused batch of heartbeats counts once. `layout`: the peer's handshake states Raft layouts this build does not write, as when two builds on different layouts meet in an upgrade. Raft sees that peer as unreachable, and the broker logs a warning naming both ranges about once a minute per peer. A value that keeps rising means a group's voters run builds that cannot talk; finish the upgrade or roll back. |
 | `felix_broker_raft_ticker_restarts_total` | counter | - | Times the per-shard Raft ticker ended on a panic and was started again. Any increase is a bug: no Raft group on the broker heartbeats or notices a timeout while the ticker is down. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_elections_in_flight` | gauge | - | Raft members on this broker let stand whose election is not over. Starts at `FELIX_SHARD_RAFT_ELECTIONS_AT_ONCE` and may reach four times that while elections win and vote saves keep up. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_elections_waiting` | gauge | - | Raft members on this broker whose wait for a leader ran out and that wait for a place to stand. Many for long means the groups here lost their leaders together and the disk is slow to take the votes. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_dropped_ticks_total` | counter | - | Timer checks the per-shard Raft ticker dropped because a group had not taken the previous one by the next interval, across every group on the broker. A dropped check loses nothing, since the next one does the same work; a rising count means some group is too busy to look at its timers. Only in builds with the `raft` feature, which no release enables. |
-| `felix_broker_raft_tail_cache_bytes` | gauge | - | Record bytes the Raft logs on the broker hold in memory so replication reads the newest entries without the segments, across the shard groups (the metadata group's log is not counted). Bounded, softly, by `RuntimeConfig::tail_cache_bytes` (256 MiB by default). With several runtimes in one process, the last to report wins. A read the cache cannot serve goes to the segments, so a value at the cap costs reads, not correctness. Only in builds with the `raft` feature, which no release enables. |
+| `felix_broker_raft_tail_cache_bytes` | gauge | - | Record bytes the Raft logs on the broker hold in memory so replication and apply read the newest entries without the segments, across the shard groups (the metadata group's log is not counted). Bounded, softly, by `RuntimeConfig::tail_cache_bytes` (256 MiB by default). With several runtimes in one process, the last to report wins. A read the cache cannot serve goes to the segments, so a value at the cap costs reads, not correctness. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_membership_converging` | gauge | - | Per-shard Raft groups this broker leads whose membership is on the way to the control plane's target: a step is being written, or the leader is waiting for one to commit or for a new member to catch up. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_membership_stuck` | gauge | - | Per-shard Raft groups this broker leads where no membership step has gone through after repeated tries, or where a step was refused outright. The group keeps serving with the membership it has. A value that stays above zero means a target cannot be reached. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_membership_steps_total` | counter | `step` | Membership steps this broker wrote as a group's leader: `add_learner`, `change`, `stamp`, `leave_joint`, `transfer`, or `placed_transfer` for a hand-over to placement's leader. Only in builds with the `raft` feature, which no release enables. |
 | `felix_broker_raft_placed_transfers_total` | counter | `outcome`, `why` | Hand-overs to the leader placement names, by `outcome`: `landed` (this broker stopped leading), `failed` (it still led after the term ended, so it backs off), or `held`, counted once per reason, with `why` one of `unsettled`, `lagging`, `degraded`, `budget`. Only in builds with the `raft` feature. |
+| `felix_broker_raft_snapshot_unsendable_total` | counter | - | Snapshot sends a Raft group's leader refused to start, one per attempt, because the snapshot was over the 1 GiB a member takes. Counts stream and cache groups. A member behind its leader's purge cannot catch up while this grows, and openraft tries again after its backoff, so one stuck member adds one per retry. A warning names the group and the member, once a minute per member. A cache group stays under the cap unless it is already past its state bound. Only in builds with the `raft` feature. |
+| `felix_broker_raft_held_base_refusals_total` | counter | `reason` | Gap snapshots a learner of a re-formed stream group refused although it held the records below the gap it pulled. `reason` is `held_above_floor` (its log starts above the snapshot's floor), `floor_past_base`, `not_gap_end` (the snapshot is not the one at the gap's end, or the learner's epoch file names an older base) or `unreadable`. Any increase means the learner is not catching up: it logs why every 30 seconds, and drops the base and pulls it again up to four times per re-form, waiting longer each time. Only in builds with the `raft` feature. |
+| `felix_broker_raft_snapshots_installed_total` | counter | `kind` | Snapshots a Raft member on this broker was sent by its group's leader and installed, by `kind`: `cache` or `stream`. A member that builds its own snapshot does not count one. A cache member installs one when it is further behind than the entries its leader keeps under its last snapshot (`FELIX_SHARD_RAFT_CACHE_LOG_KEEP`). Only in builds with the `raft` feature. |
 | `felix_broker_raft_membership_refusals_total` | counter | `kind` | Membership steps that were not written: `transient` (tried again), `permanent` (reported stuck) or `broken` (a safety check failed, which is a bug). Only in builds with the `raft` feature, which no release enables. |
-| `felix_broker_replication_rebuilds_total` | counter | `outcome` | Follower rebuilds by outcome. |
-| `felix_broker_replication_move_throttled_bytes_total` | counter | - | Bytes shipped to a move's destination under `FELIX_SHARD_MOVE_BYTES_PER_SEC`. |
-| `felix_broker_replication_scans_total` | counter | `wake` | Scans of the shards this broker leads, by what woke the driver: `append`, `tick` or `routes`. Its rate is scans per second. |
-| `felix_broker_replication_passes_waiting` | gauge | - | Shards waiting for a pass or fence slot right now. Staying high means more shards have work than this broker ships at once. |
-| `felix_broker_replication_slot_wait_seconds` | histogram | `queue` | How long a shard waited for a slot before its pass or fence started. `appended` is an append since the shard was last asked; `urgent` is a write waiting on the mark, a shard new to this leader, or a follower answer; `refresh` is the regular pass; `fence` is a promoted shard's fence. |
-| `felix_broker_replication_drain_withheld_total` | counter | `log` | Drained reports held back because a follower was still behind on a log. A planned move waits on this. |
-| `felix_broker_replicated_total` | counter | `outcome` | Replication batches stored as a follower. `gap` is ordinary during catch-up; other failure outcomes need different responses. |
-| `felix_broker_replica_reports_per_request` | histogram | - | Shards' reports sharing one control-plane request. One means nothing was batched. |
-| `felix_broker_quorum_marks_withheld_total` | counter | - | Quorum marks held back because the replica report did not reach the control plane. `Quorum` publishes time out on those shards while nothing else looks unwell. |
-| `felix_broker_publish_quorum_failed_total` | counter | `reason` | `Quorum` publishes that did not reach a majority. |
-| `felix_broker_publish_quorum_wait_seconds` | histogram | - | How long a `Quorum` publish waited for its majority, whatever the outcome. |
-| `felix_broker_promotions_opened_total` | counter | `path` | Shards opened for writes at a new leadership. `path` is `fenced` once a majority took the fence and `lease` when some replica did not offer it. |
-| `felix_broker_promotion_truncated_total` | counter | - | Times a promoted leader dropped records of its own that a replica's newer log had superseded. |
-| `felix_broker_fence_set_unknown_total` | counter | - | Fences under `joint_fence` that could not learn the set before this generation but proved this broker opened it (its own set kept at the generation, or its own ballot and start record there), or a shard at generation 0, and reported the generation refused so the control plane names the leader again one generation up. |
-| `felix_broker_fence_refused_ids_beyond_two_total` | counter | - | Fences a crashed leader's copy refused because the failover's fence ids also name a copy beside the set of two. With this control plane that is a staged or joining successor the failover left out. The shard stays closed; the [remedy](https://github.com/GetFelix/felix/blob/main/docs/replication-design.md#a-leaders-own-crash) is in the replication design ([#1635](https://github.com/GetFelix/felix/issues/1635)). |
+| `felix_broker_raft_fault_withheld_total` | counter | - | Appends to a member that were cut short or not sent because they carried a voter change the test fault hook withholds. Counts only in debug and `fault-injection` builds with `FELIX_RAFT_WITHHOLD_FILE` set. A release broker never records it. |
+| `felix_broker_raft_fault_change_delivered_total` | counter | - | Appends to a member that carried a voter change a withhold line names, sent whole and acknowledged past it, so the member now holds the change. Counts only when the test fault hook is active, like `felix_broker_raft_fault_withheld_total`. |
 
 ## Storage
 
@@ -272,6 +260,9 @@ The durable log. Every series is process-wide, not per stream. Compare `felix_st
 | `felix_storage_raft_kept_copies` | gauge | - | Shard directories a Raft rotation moved aside that are still on disk, summed over data roots. Measured in the background after a rotation, a reclaim or a stream delete. |
 | `felix_storage_raft_kept_copy_bytes` | gauge | - | Bytes those directories hold. |
 | `felix_storage_raft_log_mark_age_seconds` | gauge | - | Seconds since the batched Raft log marks of a data root were last written up to the flushed logs. About the batch interval (1 s) when healthy. From five intervals the root's Raft shards' appends wait until the marks are written again. |
+| `felix_storage_raft_log_slow_calls_total` | counter | `call` | Calls openraft made into a Raft log on the member's core that took longer than a heartbeat: `append`, `purge`, `truncate_after`, `save_vote`, `save_committed` or `get_log_state`. While one runs the member sends no heartbeat and takes no write. Each is also logged as a warning, at most every ten seconds per log. |
+| `felix_storage_raft_log_seal_ceiling_total` | counter | - | Raft log appends that filled a segment to its ceiling while the seal of the segment before it was still pending. Each waited for that seal before it went on. |
+| `felix_storage_raft_log_roll_fallback_total` | counter | - | Raft log segment rolls that found no spare segment ready and created the file under the log's lock. |
 | `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose file and index are open, across every log. |
 | `felix_storage_retention_segments_deleted_total` | counter | - | Sealed segments deleted by retention. |
 | `felix_storage_retention_bytes_reclaimed_total` | counter | - | Bytes reclaimed by retention. |
@@ -342,14 +333,11 @@ Shard placement and moves, run by the instance holding the placement lease.
 | `felix_shards_under_replicated` | gauge | - | Shards with fewer copies on serving brokers than their replication factor. |
 | `felix_shards_zone_unspread` | gauge | - | Shards whose copies share a zone although live brokers in other zones could hold them. |
 | `felix_shard_replicas_missing` | gauge | - | Copies that under-replicated shards are missing between them. |
-| `felix_shard_replicas_halted` | gauge | - | Copies whose leader has stopped shipping to them. Placement keeps new copies off those nodes. |
 | `felix_shard_moves_waiting` | gauge | - | Moves that could not advance in the last pass. |
-| `felix_shard_moves_timed_out_total` | counter | - | Moves and follower replacements given up because they did not get close enough to the leader within the move timeout. |
+| `felix_shards_on_internal_nodes` | gauge | - | Shards with a copy on an internal node and no live node to move it to, as of the last placement pass. |
+| `felix_shard_moves_timed_out_total` | counter | - | Operator moves of a Raft shard's leader within its set that did not land in time and were given up. |
 | `felix_shard_move_steps_total` | counter | `step` | Move steps written, by step. |
-| `felix_shard_move_duration_seconds` | histogram | - | Seconds from the first step of a move to its cut-over. |
-| `felix_shard_move_fence_seconds` | histogram | - | Seconds from the fence to the cut-over: the window in which the shard is not served. |
 | `felix_shard_reconcile_failures_total` | counter | - | Passes that could not read the catalog at all. |
-| `felix_replica_status_rejected_total` | counter | `reason` | Replica status reports from brokers that were rejected. |
 
 ## Control plane: nodes and catalog
 
@@ -365,6 +353,7 @@ Broker membership and the stream, cache and tenant catalog.
 | `felix_node_changes_total` | counter | `op` | Membership changes published to the changefeed, by `op`. |
 | `felix_streams_total` | gauge | - | Streams in the catalog. |
 | `felix_stream_changes_total` | counter | `op` | Stream catalog changes, by `op`. |
+| `felix_stream_delete_fences_completed_total` | counter | | Stream deletes whose deleted Raft groups a majority of every voter set reported stopped. |
 | `felix_caches_total` | gauge | - | Caches in the catalog. |
 | `felix_cache_changes_total` | counter | `op` | Cache catalog changes, by `op`. |
 
@@ -375,6 +364,7 @@ Token issue, refresh and revocation on the control plane.
 | Metric | Type | Labels | Measures |
 | --- | --- | --- | --- |
 | `felix_controlplane_auth_rejected_total` | counter | `reason` | Credential refusals, by `reason` from a closed set. |
+| `felix_audit_records_dropped_total` | counter | `reason` | [Audit records](/security/audit-log/) not committed: `rate_limited`, `busy`, `store`, `level_pending`, `closed`. |
 | `felix_bootstrap_attempts_total` | counter | `outcome`, `reason` | Tenant bootstrap attempts. Bootstrap is presented once per tenant by an operator, so anything but the normal outcomes is a misconfigured deploy or someone probing. |
 | `felix_delegated_tokens_issued_total` | counter | - | Delegated tokens minted. |
 | `felix_refresh_tokens_issued_total` | counter | `via` | Refresh tokens issued, by how (`via`). |
@@ -402,7 +392,7 @@ Present when the control plane runs its metadata Raft group.
 | `felix_meta_raft_forwarded_proposals_total` | counter | - | Proposals a follower forwarded to the leader. Informational; forwarding is correct, one hop more. |
 | `felix_meta_raft_deduplicated_proposals_total` | counter | - | Proposals answered from the applied record because a retry carried an id already applied. |
 | `felix_meta_raft_write_timeouts_total` | counter | - | Proposals that ran out their whole budget, which means no leader or no quorum. Alert on this. |
-| `felix_meta_raft_peer_rejected_total` | counter | `reason` | Raft peer requests refused, by `reason`: `cluster_id`, `token`, or `target` for a request meant for another member. |
+| `felix_meta_raft_peer_rejected_total` | counter | `reason` | Raft peer requests refused, by `reason`: `cluster_id`, `token`, `target` for a request meant for another member, or `command` for a proposal a peer may not send (an import, or audit records under another member's name). |
 | `felix_meta_raft_peer_token_accepted_total` | counter | `token` | Raft peer requests accepted, by which configured token they carried: `current`, `next` or `previous`. When `previous` stops growing during a rotation, nothing sends the old token. |
 | `felix_meta_raft_unsupported_commands_total` | counter | - | Commands this member's build does not understand. In a mixed-version group the member's state now differs from a newer leader's. |
 
@@ -463,7 +453,6 @@ Stage timings for performance work, recorded in nanoseconds only when the broker
 | `broker_sub_stream_mode_fallback_total` | counter | `mode` | Subscribes that asked for the `hashed_pool` stream mode, which is not enabled yet, and got a stream per subscriber instead. |
 | `broker_sub_write_blocked_ns` | histogram | - | Time a subscriber write was blocked. |
 | `client_pub_enqueue_wait_ns` | histogram | - | Waiting to enqueue a publish. |
-| `client_text_batch_build_ns` | histogram | - | Building a text batch. |
 | `client_send_await_ns` | histogram | - | Awaiting a send to complete. |
 | `client_ack_read_wait_ns` | histogram | - | Waiting to read an ack. |
 | `client_ack_decode_ns` | histogram | - | Decoding an ack. |

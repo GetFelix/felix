@@ -86,7 +86,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.0"
           components: rustfmt
 
       - name: Rust cache
@@ -137,6 +137,9 @@ jobs:
           cp "$GITHUB_WORKSPACE/scripts/perf/ci_subset_large_payload.yml" scripts/perf/ci_subset_large_payload.yml
           cp "$GITHUB_WORKSPACE/scripts/perf/ci_subset_fanout.yml" scripts/perf/ci_subset_fanout.yml
 
+      # The features a release ships plus `demo`, which latency-demo needs.
+      # --all-features would also measure perf_debug, telemetry and fault
+      # injection hooks, none of which a release carries.
       # Both binaries are built before any trial runs, so compile time never
       # sits between two measurements and neither side's first trial pays for it.
       - name: Build baseline and candidate
@@ -146,9 +149,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd /tmp/felix-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
-            cargo build --locked --release --bin latency-demo --all-features)
+            cargo build --locked --release --bin latency-demo --features demo)
           CARGO_TARGET_DIR="$CARGO_TARGET_DIR_CANDIDATE" \
-            cargo build --locked --release --bin latency-demo --all-features
+            cargo build --locked --release --bin latency-demo --features demo
 
       - name: Run benchmarks, alternating baseline and candidate
         id: bench

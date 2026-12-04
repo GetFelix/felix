@@ -120,7 +120,7 @@ fn a_follower_stopped_before_it_learns_a_commit_is_credited_with_it() {
     felix_common::jitter::sim::seed(seed);
     let runtime = builder.build().expect("build the simulation runtime");
     runtime.block_on(async {
-        crate::clock::install(crate::clock::Clocks::default());
+        crate::clock::install();
         let config = RaftSimConfig {
             disks: Disks::Wipe,
             ..RaftSimConfig::default()
@@ -184,4 +184,214 @@ fn a_follower_stopped_before_it_learns_a_commit_is_credited_with_it() {
             name(follower)
         );
     });
+}
+
+/// A relaxed cut of a majority closes the shards, so it is the last cut of
+/// the run, and before it come single cuts. A strict run cuts together once
+/// or twice and goes on cutting.
+#[test]
+fn the_cuts_of_a_majority_run_come_as_drawn() {
+    let length = Duration::from_secs(60);
+    for count in [3, 5] {
+        for seed in 1..20 {
+            let mut rng = Rng::new(seed);
+            let end = Instant::now();
+            let mut cuts = Cuts::new(Disks::MajorityCutRelaxed, &mut rng, end, length);
+            let together = cuts.next(count, false, &mut rng).expect("a cut is due");
+            assert!(together.len() >= 2 && together.len() <= count / 2 + 1);
+            let distinct: BTreeSet<_> = together.iter().collect();
+            assert_eq!(distinct.len(), together.len(), "{together:?}");
+            let closes = together.len() > count / 2;
+            assert_eq!(cuts.next(count, true, &mut rng).is_none(), closes);
+
+            let mut cuts = Cuts::new(Disks::MajorityCut, &mut rng, end, length);
+            let mut together = 0;
+            for _ in 0..4 {
+                let cut = cuts.next(count, true, &mut rng).expect("due");
+                together += usize::from(cut.len() > 1);
+            }
+            assert!((1..=2).contains(&together), "{together} cuts together");
+            assert_eq!(cuts.next(count, true, &mut rng).map(|c| c.len()), Some(1));
+        }
+    }
+    let mut rng = Rng::new(1);
+    let mut off = Cuts::new(Disks::Wipe, &mut rng, Instant::now(), length);
+    assert!(off.next(3, true, &mut rng).is_none());
+}
+
+/// Each power mode cuts and checks what came back: a strict cut keeps every
+/// copy and recovery repairs each torn tail it reopens, a relaxed one
+/// rotates every copy of the member, and a majority mode cuts several
+/// members at once.
+#[test]
+fn every_power_mode_cuts_and_passes() {
+    for disks in [
+        Disks::PowerLoss,
+        Disks::RelaxedPowerLoss,
+        Disks::MajorityCut,
+        Disks::MajorityCutRelaxed,
+    ] {
+        let config = RaftSimConfig {
+            disks,
+            ..RaftSimConfig::default()
+        };
+        let shards = config.shards as usize;
+        let outcome = run_seed(1, config);
+        println!("{outcome}");
+        assert!(outcome.passed(), "{disks:?}: {}", outcome.first_failure());
+        let power = outcome.power;
+        assert!(power.cuts > 0, "{disks:?} cut nothing");
+        assert_eq!(power.together > 0, disks.together(), "{disks:?}: {power:?}");
+        if disks.relaxed() {
+            assert_eq!(power.rotated, power.cuts * shards, "{disks:?}: {power:?}");
+        } else {
+            assert_eq!(power.rotated, 0, "{disks:?}: {power:?}");
+            assert_eq!(power.repaired, power.torn, "{disks:?}: {power:?}");
+        }
+    }
+}
+
+/// A run on real threads is not the seed's run: the blocking pool finishes
+/// in real time, so a slow build (coverage) interleaves differently from a
+/// fast one (#3126). A relaxed power run restarts members, opens groups,
+/// reserves log indexes and vouches for unsynced writes, all of which once
+/// went to the pool.
+#[test]
+fn a_run_hands_no_work_to_real_threads() {
+    let config = RaftSimConfig {
+        disks: Disks::RelaxedPowerLoss,
+        nemesis: Duration::from_secs(40),
+        ..RaftSimConfig::default()
+    };
+    let outcome = run_seed(1, config);
+    assert!(outcome.power.cuts > 0, "no member started again");
+    let off: Vec<_> = outcome
+        .findings
+        .iter()
+        .filter(|finding| finding.contains("real thread"))
+        .collect();
+    assert!(off.is_empty(), "{off:?}");
+}
+
+#[test]
+fn work_on_real_threads_is_a_finding() {
+    assert_eq!(off_the_runtime(0), None);
+    let finding = off_the_runtime(2).expect("a finding");
+    assert!(finding.contains("2 real thread(s)"), "{finding}");
+}
+
+/// Logs whose flushes keep nothing answer writes that a power cut takes.
+/// `raft-power-loss` must catch that: the cut member comes back without
+/// records it had flushed, or with a hole recovery refuses to read past.
+#[test]
+fn ignored_flushes_are_caught_by_power_loss() {
+    for seed in [1, 2, 3] {
+        let config = RaftSimConfig {
+            disks: Disks::PowerLoss,
+            ignored_flushes: true,
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        println!("{outcome}");
+        let caught = outcome.findings.iter().any(|f| {
+            f.contains("in a power cut, which it had flushed")
+                || (f.contains("did not start again") && f.contains("Corruption"))
+        });
+        assert!(caught, "seed {seed}: {}", outcome.first_failure());
+    }
+}
+
+fn page(offsets: &[u64], next: u64) -> felix_storage::log::ReadPage {
+    felix_storage::log::ReadPage {
+        records: offsets
+            .iter()
+            .map(|offset| felix_storage::log::LogRecord {
+                offset: *offset,
+                timestamp_micros: 0,
+                checksum: 0,
+                payload: Bytes::from_static(b"x"),
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+                generation: 1,
+            })
+            .collect(),
+        next,
+    }
+}
+
+/// A read that fails mid-log is an error naming the offset, not a short log
+/// that the term judges would call a missing entry (#3126).
+#[tokio::test]
+async fn a_read_error_while_collecting_a_log_is_reported() {
+    let mut calls = 0;
+    let got = collect_below(10, async |range: ReadRange| {
+        calls += 1;
+        if calls == 1 {
+            Ok(page(&[0, 1, 2], 3))
+        } else {
+            assert_eq!(range.start, 3);
+            Err(felix_storage::StorageError::InvalidRange)
+        }
+    })
+    .await;
+    let (offset, error) = got.unwrap_err();
+    assert_eq!(offset, 3);
+    assert!(!error.is_empty());
+}
+
+/// The end of the log, and a start below a trimmed base, end the read
+/// quietly.
+#[tokio::test]
+async fn a_clean_end_of_log_is_not_an_error() {
+    let mut calls = 0;
+    let got = collect_below(10, async |_| {
+        calls += 1;
+        Ok(if calls == 1 {
+            page(&[0, 1], 2)
+        } else {
+            page(&[], 2)
+        })
+    })
+    .await;
+    assert_eq!(got.unwrap().len(), 2);
+    let trimmed = collect_below(10, async |_| {
+        Err(felix_storage::StorageError::Trimmed {
+            requested: 0,
+            oldest: 5,
+            trim_headers: None,
+        })
+    })
+    .await;
+    assert!(trimmed.unwrap().is_empty());
+}
+
+/// After the heal nothing is injected, so a leadership that moved did so
+/// by a placement hand-over to the broker placement names (#2990).
+#[test]
+fn only_a_hand_over_to_placement_moves_leadership_after_the_heal() {
+    let handed = [(5, "b2".to_string())];
+    assert!(moved_by_placement(5, 5, "b5", "b2", &[]), "nothing moved");
+    assert!(moved_by_placement(5, 6, "b2", "b2", &handed));
+    // A hand-over can fail and the target still win the next election.
+    assert!(moved_by_placement(5, 7, "b2", "b2", &handed));
+    assert!(
+        !moved_by_placement(5, 6, "b2", "b2", &[]),
+        "a new term with no hand-over is an election"
+    );
+    assert!(
+        !moved_by_placement(5, 6, "b3", "b2", &handed),
+        "a member placement does not name took over"
+    );
+    assert!(
+        !moved_by_placement(5, 6, "b2", "b2", &[(4, "b2".to_string())]),
+        "a hand-over before the heal does not explain a term after it"
+    );
+    assert!(!moved_by_placement(
+        5,
+        6,
+        "b2",
+        "b2",
+        &[(5, "b3".to_string())]
+    ));
 }

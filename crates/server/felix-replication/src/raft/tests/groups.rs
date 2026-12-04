@@ -7,6 +7,7 @@ use openraft::entry::RaftEntry;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{EntryOf, LogIdOf};
 
+use super::super::GroupWriteError;
 use super::super::machine::{Machine, Opened};
 use super::commit::led;
 use super::*;
@@ -134,7 +135,7 @@ async fn every_member_folds_the_same_group_table_and_keeps_it_across_a_restart()
 async fn stream_machine(dir: &std::path::Path) -> (Machine, super::super::machine::Groups) {
     let log = open_log(dir, "m", 0, log_config());
     let snapshots = felix_storage::raft_log::SnapshotStore::open(dir).expect("store");
-    let opened = Machine::open(snapshots, ShardKind::Stream, Some(&log)).await;
+    let opened = Machine::open(snapshots, ShardKind::Stream, Some(&log), None).await;
     let Opened {
         machine, groups, ..
     } = opened.expect("open");
@@ -163,6 +164,7 @@ fn group_entries(
                 publisher: None,
                 headers: None,
                 written: None,
+                cond: None,
             };
             [
                 (index, command(write.encode(), true)),
@@ -256,6 +258,7 @@ async fn a_group_entry_that_does_not_decode_stops_the_apply() {
         publisher: None,
         headers: None,
         written: None,
+        cond: None,
     };
     let id = LogIdOf::<ShardTypes>::new(1.into(), 1);
     let entries = [Ok((EntryOf::<ShardTypes>::new_normal(id, command), None))];
@@ -281,7 +284,10 @@ async fn a_group_write_outside_its_term_is_refused_and_appends_nothing() {
         assert!(
             matches!(
                 refused,
-                Err(crate::engine::CommitError::LeadershipLost { .. })
+                Err(GroupWriteError {
+                    error: crate::engine::CommitError::LeadershipLost { .. },
+                    ..
+                })
             ),
             "term {other}: {refused:?}"
         );
@@ -332,6 +338,196 @@ async fn an_ambiguous_group_write_steps_the_leader_down() {
         .await_commit(&shard(0), written, PATIENCE)
         .await
         .expect("committed");
+    let mut cluster = led.cluster;
+    cluster.stop().await;
+}
+
+/// **A group write refused before anything was appended says it cannot
+/// commit**: one with no group to go to, and one openraft refused on a
+/// lapsed lease. The broker answers both retryable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_write_refused_before_its_append_cannot_commit() {
+    let mut led = led().await;
+    let write = entry("a", GroupOp::Advance { cre: CRE, to: 1 });
+    let no_group = led
+        .engine
+        .propose_group(&shard(1), led.term, 1_700_000_000, &write)
+        .await;
+    assert!(
+        matches!(
+            no_group,
+            Err(GroupWriteError {
+                may_commit: false,
+                ..
+            })
+        ),
+        "{no_group:?}"
+    );
+
+    led.cluster.net.cut.lock().extend(BROKERS.map(String::from));
+    tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
+    let lapsed = led
+        .engine
+        .propose_group(&shard(0), led.term, 1_700_000_000, &write)
+        .await
+        .expect_err("refused");
+    assert!(!lapsed.may_commit, "{lapsed:?}");
+    assert!(
+        matches!(
+            lapsed.error,
+            crate::engine::CommitError::LeadershipLost {
+                detail: "no majority has answered this leader lately, so nothing was written",
+                ..
+            }
+        ),
+        "{lapsed:?}"
+    );
+    led.heal();
+    led.cluster.stop().await;
+}
+
+/// **A group write the proposer took says it may commit when its wait
+/// ends without an answer**, here because the group stopped under it. The
+/// broker answers it outcome unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_write_stopped_after_it_was_queued_may_commit() {
+    let mut led = led().await;
+    let write = entry("a", GroupOp::Advance { cre: CRE, to: 1 });
+    let group = led
+        .cluster
+        .runtime(&led.leader.broker)
+        .group(&shard(0))
+        .expect("group");
+    // Cut off past half its lease, the proposer spends a whole lease asking
+    // for a majority before it hands openraft the write, so the write sits
+    // queued while the group stops.
+    led.cluster.net.cut.lock().extend(BROKERS.map(String::from));
+    tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
+    let held = led
+        .engine
+        .propose_group(&shard(0), led.term, 1_700_000_000, &write);
+    group.stopped().cancel();
+    let stopped = held.await;
+    assert!(
+        matches!(
+            stopped,
+            Err(GroupWriteError {
+                may_commit: true,
+                ..
+            })
+        ),
+        "{stopped:?}"
+    );
+    led.heal();
+    led.cluster.stop().await;
+}
+
+/// **A voter's snapshot at a re-form's gap end holds the stream shard's
+/// group table as of the base.** One member folds from a snapshot part
+/// way, the others from their whole log, and all store the same bytes:
+/// the table the group folded, at the gap's end, with the new voters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_forms_gap_snapshot_folds_the_group_table_through_the_base() {
+    let led = led().await;
+    let mut last = 0;
+    for write in &writes() {
+        let written = led
+            .engine
+            .propose_group(&shard(0), led.term, 1_700_000_000, write)
+            .await
+            .expect("written");
+        led.engine
+            .await_commit(&shard(0), written, PATIENCE)
+            .await
+            .expect("committed");
+        last = written.end - 1;
+    }
+    let mut cluster = led.cluster;
+    let folded = eventually(|| {
+        let tables: Vec<_> = BROKERS
+            .iter()
+            .map(|broker| table_on(&cluster, broker))
+            .collect();
+        tables
+            .iter()
+            .all(|table| table.applied() == last)
+            .then(|| tables[0].clone())
+    })
+    .await;
+    cluster.snapshot("b", 0, last - 3).await;
+    let base = eventually(|| {
+        BROKERS
+            .iter()
+            .map(|broker| cluster.last_applied(broker, 0))
+            .collect::<Option<Vec<_>>>()
+            .filter(|applied| applied.windows(2).all(|pair| pair[0] == pair[1]))
+            .map(|applied| applied[0])
+    })
+    .await;
+    cluster.stop().await;
+
+    let gap_end = LogPoint {
+        term: base.term,
+        index: base.index + 100,
+    };
+    let voters: BTreeSet<_> = [MemberId::new("a", 9), MemberId::new("d", 4)].into();
+    let mut stored = Vec::new();
+    for broker in BROKERS {
+        let snapshot = super::super::machine::gap_snapshot_in(
+            &cluster.dir(broker, 0),
+            &log_config(),
+            ShardKind::Stream,
+            &voters,
+            Some(base),
+            gap_end,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{broker}: {err}"));
+        let data =
+            super::super::stream_snapshot::StreamSnapshot::decode(&snapshot.data).expect("decode");
+        assert_eq!(data.groups, folded, "{broker}");
+        let membership = super::super::machine::snapshot_membership(&snapshot.meta)
+            .expect("meta")
+            .expect("a membership");
+        assert_eq!(
+            membership,
+            (gap_end.index, vec![voters.clone()]),
+            "{broker}"
+        );
+        stored.push(snapshot);
+    }
+    assert!(stored.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+/// **Group writes proposed as one are appended at consecutive indexes and
+/// fold in the order given.** A consumer group's settle relies on it: its
+/// finish, ack and advance go out as one write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_writes_proposed_together_fold_in_order() {
+    let led = led().await;
+    let groups = led.engine.groups(&shard(0)).expect("groups");
+    let writes = writes();
+    let written = led
+        .engine
+        .propose_groups(&shard(0), led.term, 1_700_000_000, &writes)
+        .await
+        .expect("written");
+    led.engine
+        .await_commit(&shard(0), written, PATIENCE)
+        .await
+        .expect("committed");
+    let last = written.end - 1;
+    let folded = groups.read().table().clone();
+    assert_eq!(folded.applied(), last);
+    let a = folded.group("a").expect("a");
+    assert_eq!(a.cursor, 5);
+    assert_eq!(a.dead.iter().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(a.redriven.iter().copied().collect::<Vec<_>>(), [2]);
+    // Deleted after it was created: in the order given.
+    assert!(folded.group("b").is_none());
+    assert_eq!(folded.group("c").expect("c").cursor, 4);
+    // The delete was second to last, one index below the seek.
+    assert_eq!(folded.last_delete(), last - 1);
     let mut cluster = led.cluster;
     cluster.stop().await;
 }

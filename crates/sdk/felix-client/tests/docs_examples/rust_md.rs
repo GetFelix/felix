@@ -72,14 +72,16 @@ mod basic_cache_operations_1 {
     }
 }
 
-/// rust.md line 200: "Getting and refreshing a token", block 1.
+/// rust.md line 199: "Getting and refreshing a token", block 1.
 mod getting_and_refreshing_a_token_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
+    use std::future::Future;
     use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::Result;
     use felix_client::{ClientConfig, RefreshingToken};
+    use reqwest::StatusCode;
     use serde::Deserialize;
     use serde_json::json;
     use tokio::sync::Mutex;
@@ -90,7 +92,8 @@ mod getting_and_refreshing_a_token_1 {
     #[derive(Deserialize)]
     struct Minted {
         felix_token: String,
-        refresh_token: String,
+        // Absent when the IdP's issuer turned refresh off for its tokens.
+        refresh_token: Option<String>,
     }
 
     async fn exchange(http: &reqwest::Client, oidc_token: &str) -> Result<Minted> {
@@ -109,33 +112,52 @@ mod getting_and_refreshing_a_token_1 {
         Ok(minted)
     }
 
-    async fn refresh(http: &reqwest::Client, refresh_token: &str) -> Result<Minted> {
-        let minted = http
+    /// `None` when the chain has ended or was revoked: exchange again.
+    async fn refresh(http: &reqwest::Client, refresh_token: &str) -> Result<Option<Minted>> {
+        let response = http
             .post(format!("{CONTROLPLANE}/token/refresh"))
             .json(&json!({ "refresh_token": refresh_token }))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
-        Ok(minted)
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.json().await?))
     }
 
-    async fn configure(config: &mut ClientConfig, oidc_token: &str) -> Result<()> {
+    // `oidc_token` fetches a current IdP token. It runs again whenever there is no
+    // refresh token to use, or the control plane refused the last one.
+    async fn configure<F, Fut>(config: &mut ClientConfig, oidc_token: F) -> Result<()>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String>> + Send,
+    {
         // Well inside the client's 30 second limit on one fetch.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?;
-        let first = exchange(&http, oidc_token).await?;
+        let first = exchange(&http, &oidc_token().await?).await?;
         // The client runs one fetch at a time, so this lock is never contended;
         // it only gives the `Fn` closure somewhere to keep the newest refresh token.
         let refresh_token = Arc::new(Mutex::new(first.refresh_token));
+        let oidc_token = Arc::new(oidc_token);
 
         let tokens = RefreshingToken::with_initial(first.felix_token, move || {
             let (http, refresh_token) = (http.clone(), Arc::clone(&refresh_token));
+            let oidc_token = Arc::clone(&oidc_token);
             async move {
                 let mut refresh_token = refresh_token.lock().await;
-                let minted = refresh(&http, &refresh_token).await?;
+                let refreshed = match refresh_token.as_deref() {
+                    Some(token) => refresh(&http, token).await?,
+                    None => None,
+                };
+                let minted = match refreshed {
+                    Some(minted) => minted,
+                    None => exchange(&http, &oidc_token().await?).await?,
+                };
                 *refresh_token = minted.refresh_token;
                 Ok(minted.felix_token)
             }
@@ -146,7 +168,7 @@ mod getting_and_refreshing_a_token_1 {
     }
 }
 
-/// rust.md line 284: "ClientConfig", block 1.
+/// rust.md line 307: "ClientConfig", block 1.
 mod clientconfig_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -187,7 +209,7 @@ mod clientconfig_1 {
     }
 }
 
-/// rust.md line 323: "Acting for many users", block 1.
+/// rust.md line 346: "Acting for many users", block 1.
 mod acting_for_many_users_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -215,7 +237,7 @@ mod acting_for_many_users_1 {
     }
 }
 
-/// rust.md line 388: "TLS and ALPN", block 1.
+/// rust.md line 411: "TLS and ALPN", block 1.
 mod tls_and_alpn_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -229,7 +251,7 @@ mod tls_and_alpn_1 {
     }
 }
 
-/// rust.md line 402: "TLS and ALPN", block 2.
+/// rust.md line 425: "TLS and ALPN", block 2.
 mod tls_and_alpn_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -246,7 +268,7 @@ mod tls_and_alpn_2 {
     }
 }
 
-/// rust.md line 421: "Configuration Tuning", block 1.
+/// rust.md line 444: "Configuration Tuning", block 1.
 mod configuration_tuning_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -264,7 +286,7 @@ mod configuration_tuning_1 {
     }
 }
 
-/// rust.md line 434: "Configuration Tuning", block 2.
+/// rust.md line 457: "Configuration Tuning", block 2.
 mod configuration_tuning_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -412,7 +434,7 @@ mod leases_and_lease_tokens_1 {
     }
 }
 
-/// rust/cache.md line 146: "Watch", block 1.
+/// rust/cache.md line 145: "Watch", block 1.
 mod watch_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -462,7 +484,7 @@ mod watch_1 {
     }
 }
 
-/// rust/cache.md line 213: "Retained Watch", block 1.
+/// rust/cache.md line 212: "Retained Watch", block 1.
 mod retained_watch_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -485,7 +507,7 @@ mod retained_watch_1 {
     }
 }
 
-/// rust/cache.md line 241: "Counters", block 1.
+/// rust/cache.md line 239: "Counters", block 1.
 mod counters_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -504,7 +526,7 @@ mod counters_1 {
     }
 }
 
-/// rust/cache.md line 262: "Concurrent Cache Operations", block 1.
+/// rust/cache.md line 260: "Concurrent Cache Operations", block 1.
 mod concurrent_cache_operations_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -534,7 +556,7 @@ mod concurrent_cache_operations_1 {
     }
 }
 
-/// rust/cache.md line 287: "Cache Namespacing", block 1.
+/// rust/cache.md line 285: "Cache Namespacing", block 1.
 mod cache_namespacing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1147,7 +1169,7 @@ mod single_message_publish_1 {
     }
 }
 
-/// rust/publishing.md line 56: "The routing key decides the shard", block 1.
+/// rust/publishing.md line 58: "The routing key decides the shard", block 1.
 mod the_routing_key_decides_the_shard_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1169,7 +1191,7 @@ mod the_routing_key_decides_the_shard_1 {
     }
 }
 
-/// rust/publishing.md line 85: "Naming the shard", block 1.
+/// rust/publishing.md line 87: "Naming the shard", block 1.
 mod naming_the_shard_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1183,7 +1205,7 @@ mod naming_the_shard_1 {
     }
 }
 
-/// rust/publishing.md line 111: "What an ack means", block 1.
+/// rust/publishing.md line 116: "What an ack means", block 1.
 mod what_an_ack_means_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1201,7 +1223,7 @@ mod what_an_ack_means_1 {
     }
 }
 
-/// rust/publishing.md line 136: "At-least-once may duplicate", block 1.
+/// rust/publishing.md line 141: "At-least-once may duplicate", block 1.
 mod at_least_once_may_duplicate_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1214,7 +1236,7 @@ mod at_least_once_may_duplicate_1 {
     }
 }
 
-/// rust/publishing.md line 155: "Batch Publishing", block 1.
+/// rust/publishing.md line 160: "Batch Publishing", block 1.
 mod batch_publishing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1233,7 +1255,7 @@ mod batch_publishing_1 {
     }
 }
 
-/// rust/publishing.md line 173: "Batches through a Client", block 1.
+/// rust/publishing.md line 178: "Batches through a Client", block 1.
 mod batches_through_a_client_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1263,7 +1285,7 @@ mod batches_through_a_client_1 {
     }
 }
 
-/// rust/publishing.md line 238: "Keys and headers", block 1.
+/// rust/publishing.md line 244: "Keys and headers", block 1.
 mod keys_and_headers_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1310,7 +1332,7 @@ mod keys_and_headers_1 {
     }
 }
 
-/// rust/publishing.md line 305: "Publisher API", block 1.
+/// rust/publishing.md line 311: "Publisher API", block 1.
 mod publisher_api_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1334,7 +1356,7 @@ mod publisher_api_1 {
     }
 }
 
-/// rust/publishing.md line 326: "Publisher Sharding", block 1.
+/// rust/publishing.md line 332: "Publisher Sharding", block 1.
 mod publisher_sharding_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1348,7 +1370,7 @@ mod publisher_sharding_1 {
     }
 }
 
-/// rust/publishing.md line 426: "Errors you can act on", block 1.
+/// rust/publishing.md line 437: "Errors you can act on", block 1.
 mod errors_you_can_act_on_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1374,7 +1396,7 @@ mod errors_you_can_act_on_1 {
     }
 }
 
-/// rust/publishing.md line 483: "Errors you can act on", block 2.
+/// rust/publishing.md line 502: "Errors you can act on", block 2.
 mod errors_you_can_act_on_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1393,7 +1415,7 @@ mod errors_you_can_act_on_2 {
     }
 }
 
-/// rust/publishing.md line 514: "Idempotent producers", block 1.
+/// rust/publishing.md line 533: "Idempotent producers", block 1.
 mod idempotent_producers_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1410,7 +1432,7 @@ mod idempotent_producers_1 {
     }
 }
 
-/// rust/publishing.md line 534: "Idempotent producers", block 2.
+/// rust/publishing.md line 553: "Idempotent producers", block 2.
 mod idempotent_producers_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1425,7 +1447,7 @@ mod idempotent_producers_2 {
     }
 }
 
-/// rust/publishing.md line 546: "Idempotent producers", block 3.
+/// rust/publishing.md line 565: "Idempotent producers", block 3.
 mod idempotent_producers_3 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1440,7 +1462,7 @@ mod idempotent_producers_3 {
     }
 }
 
-/// rust/publishing.md line 566: "Idempotent producers", block 4.
+/// rust/publishing.md line 584: "Idempotent producers", block 4.
 mod idempotent_producers_4 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1633,7 +1655,7 @@ mod subscribing_to_a_range_1 {
     }
 }
 
-/// rust/subscribing.md line 206: "Offsets are how you notice a drop", block 1.
+/// rust/subscribing.md line 208: "Offsets are how you notice a drop", block 1.
 mod offsets_are_how_you_notice_a_drop_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1657,7 +1679,7 @@ mod offsets_are_how_you_notice_a_drop_1 {
     }
 }
 
-/// rust/subscribing.md line 230: "A consumer that survives a restart", block 1.
+/// rust/subscribing.md line 232: "A consumer that survives a restart", block 1.
 mod a_consumer_that_survives_a_restart_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1719,7 +1741,7 @@ mod a_consumer_that_survives_a_restart_1 {
     }
 }
 
-/// rust/subscribing.md line 287: "Where a subscription joined", block 1.
+/// rust/subscribing.md line 289: "Where a subscription joined", block 1.
 mod where_a_subscription_joined_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1734,7 +1756,7 @@ mod where_a_subscription_joined_1 {
     }
 }
 
-/// rust/subscribing.md line 320: "When a shard moves", block 1.
+/// rust/subscribing.md line 322: "When a shard moves", block 1.
 mod when_a_shard_moves_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1755,7 +1777,7 @@ mod when_a_shard_moves_1 {
     }
 }
 
-/// rust/subscribing.md line 348: "When a subscription falls behind", block 1.
+/// rust/subscribing.md line 350: "When a subscription falls behind", block 1.
 mod when_a_subscription_falls_behind_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1787,7 +1809,7 @@ mod when_a_subscription_falls_behind_1 {
     }
 }
 
-/// rust/subscribing.md line 380: "Multiple Subscriptions", block 1.
+/// rust/subscribing.md line 382: "Multiple Subscriptions", block 1.
 mod multiple_subscriptions_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1823,7 +1845,7 @@ mod multiple_subscriptions_1 {
     }
 }
 
-/// rust/subscribing.md line 413: "Async Event Processing", block 1.
+/// rust/subscribing.md line 415: "Async Event Processing", block 1.
 mod async_event_processing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1853,7 +1875,7 @@ mod async_event_processing_1 {
     }
 }
 
-/// rust/subscribing.md line 439: "Subscription Lifecycle", block 1.
+/// rust/subscribing.md line 441: "Subscription Lifecycle", block 1.
 mod subscription_lifecycle_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

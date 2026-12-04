@@ -63,24 +63,24 @@ Signing in goes like this:
 3. Its first WebSocket message is `join`, carrying the scope's value and the
    ID token.
 4. The gateway calls the control plane's
-   [token exchange](/features/security/#token-exchange-oidc--felix) and asks
+   [token exchange](/security/authentication/#token-exchange-oidc--felix) and asks
    for exactly the permissions the scope file lists on that scope's resources.
-   The exchange only narrows what RBAC already grants the person, so whether
-   they may open the scope is decided by Felix roles, not by the gateway.
+   The exchange only narrows what RBAC already grants the person, so Felix
+   roles decide whether they may open the scope. The gateway does not.
 5. It opens a Felix connection with the narrowed token and answers `hello`.
    The token is refreshed before it expires, and each refresh re-runs RBAC with
    the same narrowing.
 
 The broker enforces the narrowing. A token for one scope cannot reach another
 scope's resources, even for someone allowed in both, so a bug in the gateway
-cannot leak across scopes. The gateway narrows by cache name, which is why each
-scope gets its own caches; Felix itself can also grant one key or key prefix of
-a cache (see [Security](/features/security/)).
+cannot leak across scopes. The gateway narrows by cache name, so each
+scope gets its own caches. Felix itself can also grant one key or key prefix of
+a cache (see [Authentication and RBAC](/security/authentication/#rbac-model-casbin)).
 
-The gateway never creates resources or grants. The tenant, its trust in the
-identity provider (with the gateway's client ID as audience), every scope's
-streams and caches, and the roles that let people open them exist before the
-gateway starts. Each action needs one Felix permission:
+The gateway never creates resources or grants. Before it starts, you need the
+tenant, its trust in the identity provider (with the gateway's client ID as
+audience), every scope's streams and caches, and the roles that let people open
+them. Each action needs one Felix permission:
 
 | Action | Felix permission |
 |---|---|
@@ -115,7 +115,7 @@ file.
 | `cache_watch` | `cache_entries` with every entry, then a `cache_change` per write or delete |
 | `throttle` (only if the scope file sets `allow_throttle`) | nothing |
 
-The rules that matter when writing a browser app:
+Rules to know when writing a browser app:
 
 - On a durable stream every `event` carries its log offset, and events arrive
   in increasing offset order. Subscribing again from the last offset handled
@@ -132,8 +132,8 @@ The rules that matter when writing a browser app:
   answers with `offset: null`.
 - When a cache holds a snapshot of a stream up to some offset, subscribe first,
   wait for `subscribed`, then read the cache. Reading first loses whatever is
-  published in between. This is the same ordering rule Felix itself follows
-  when it registers a subscriber before reading history.
+  published in between. Felix follows the same order itself when it registers
+  a subscriber before reading history.
 - The protocol has a version and negotiated features, the way the
   [Felix wire protocol](/architecture/wire-protocol/) does. Version 1 is
   frozen, and an older browser keeps working against a newer gateway.
@@ -283,7 +283,7 @@ deployment needs.
 
 ## Compared with a native client
 
-The browser protocol above is the whole surface. It has no message for anything else, so these are things a native [Felix client](/clients/overview/) does that a browser app cannot do through the gateway:
+The browser protocol above is the whole surface and has no message for anything else. These are things a native [Felix client](/clients/overview/) does that a browser app cannot do through the gateway:
 
 | Feature | Native clients | Through the gateway |
 | --- | --- | --- |
@@ -316,8 +316,8 @@ Use a native client on a server you control when you need these, and the gateway
   plane's `/token/delegate` first, which names the gateway as the token's
   actor; the gateway's principal needs `token.delegate` on the tenant. The
   gateway does not do either yet.
-- Events carry no publisher, which is why sender stamping lives in the gateway
-  and only on streams marked `stamp_sender`.
+- Events carry no publisher, so the gateway does the sender stamping, and only
+  on streams marked `stamp_sender`.
 - The scope file describes one kind of scope. An app with two kinds runs two
   gateways.
 - The gateway never retries a publish or a counter add. A counter add retried

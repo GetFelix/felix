@@ -3,9 +3,9 @@ title: "Local Development Deployment"
 description: "Run a Felix cluster on your own machine, run a broker by hand, tune it, and run the demos."
 ---
 
-Running Felix directly on your machine: a local cluster in one command, a
-broker by hand when you need one, the settings development needs, and the
-demos.
+This page shows how to run Felix directly on your machine. You can start a
+local cluster with one command, run a broker by hand, change the settings
+development needs, and try the demos.
 
 ## Prerequisites
 
@@ -48,6 +48,14 @@ directory, with the tenant, namespace, client token and broker addresses.
 cluster. The [Quickstart](/getting-started/quickstart/) walks through
 them.
 
+The brokers and the control plane run the Raft shard engine, the default on
+`main`: each shard is one Raft group. `up` creates the stream `orders` with one
+shard and one copy. To watch a shard replicate and fail over, give it three:
+
+```bash
+cargo run --release -p felix-cluster -- up --nodes 3 --replication-factor 3
+```
+
 The tool runs the broker binary from `target/`, which is why the broker is
 built first. Set `FELIX_CLUSTER_VERBOSE=1` to see the brokers' own logs.
 
@@ -82,7 +90,7 @@ bootstrap and a token exchange with your identity provider; the
 [Docker Compose page](/deployment/docker-compose/#broker-credential)
 shows the requests. A development stack with no identity provider can ask the
 bootstrap listener for a
-[development token](/features/security/#development-tokens) instead;
+[development token](/security/authentication/#development-tokens) instead;
 `felix-cluster` mints its tokens itself.
 
 A started broker logs a `quic listener started` line with its address for

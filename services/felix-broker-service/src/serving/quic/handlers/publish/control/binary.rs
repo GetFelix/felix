@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow};
-use felix_authz::{Action, Namespace, StreamName, TenantId, stream_resource};
+use felix_authz::Action;
 use felix_broker::Broker;
 use felix_wire::Frame;
 use tokio::sync::{mpsc, watch};
@@ -64,15 +64,10 @@ pub(crate) async fn handle_binary_publish_batch_control(
         }
     };
     let auth_ctx = auth_ctx.ok_or_else(|| anyhow!("auth required"))?;
-    if auth_ctx.tenant_id != batch.tenant_id {
+    if auth_ctx.tenant_id() != batch.tenant_id {
         return Err(anyhow!("tenant mismatch"));
     }
-    let resource = stream_resource(
-        &TenantId::new(batch.tenant_id.as_str()),
-        &Namespace::new(batch.namespace.as_str()),
-        &StreamName::new(batch.stream.as_str()),
-    );
-    if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+    if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
         return Err(anyhow!("forbidden"));
     }
     #[cfg(feature = "telemetry")]
@@ -89,10 +84,9 @@ pub(crate) async fn handle_binary_publish_batch_control(
         timings::record_decode_ns(decode_ns);
         t_histogram!("felix_broker_decode_ns").record(decode_ns as f64);
     }
-    // An unkeyed frame still resolves to shard 0, so this is the same routing
-    // decision the JSON path makes -- the key just arrives in a cheaper frame.
-    // Unacknowledged, so a batch routed by a stale width is dropped like one
-    // to a stream that does not resolve.
+    // Unacknowledged, so a batch routed by a stale width, or to a shard the
+    // stream does not have, is dropped like one to a stream that does not
+    // resolve.
     let Ok(shard) = resolve_declared_shard(
         publish_ctx,
         declared,
@@ -100,9 +94,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
         &batch.namespace,
         &batch.stream,
         batch.key.as_deref(),
-        // The binary frames have no room for a shard; a named shard goes as
-        // JSON.
-        None,
+        batch.shard,
     ) else {
         return Ok(());
     };
@@ -128,7 +120,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
         felix_wire::internal::AckMode::None,
         &auth_ctx.forward_credential(),
     ) else {
-        count_publish("error");
+        // The router counted the refusal.
         return Ok(());
     };
     // Unacknowledged, so there is nobody to tell: a batch with a reserved
@@ -141,7 +133,7 @@ pub(crate) async fn handle_binary_publish_batch_control(
             return Ok(());
         }
     };
-    let span = tracing::info_span!(
+    let span = tracing::trace_span!(
         "publish_batch_binary",
         tenant_id = %batch.tenant_id,
         namespace = %batch.namespace,
@@ -198,11 +190,10 @@ pub(crate) async fn handle_binary_publish_batch_control(
 
 /// Handle a binary publish batch that asked to be acknowledged.
 ///
-/// This is the binary counterpart of the JSON acked publish path. It decodes the
-/// frame and then delegates to [`handle_publish_batch_message`] with
-/// [`AckEncoding::Binary`], so both encodings share one set of admission,
-/// authorization, overload and commit-ack semantics — the encoding only decides
-/// how the reply is framed.
+/// It decodes the frame and then delegates to [`handle_publish_batch_message`]
+/// with [`AckEncoding::Binary`], which `publish_idempotent` shares, so both get
+/// one set of admission, authorization, overload and commit-ack semantics; the
+/// encoding only decides how the reply is framed.
 ///
 /// Failures here reply with an error ack rather than tearing down the stream.
 /// Frames are length-prefixed, so a malformed *body* does not desynchronise the
@@ -226,14 +217,6 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
     ack_timeout_state: &Arc<parking_lot::Mutex<AckTimeoutState>>,
     cancel_tx: &watch::Sender<bool>,
     commit_acks: &CommitAcks,
-    // Frame-flag bits this client advertised. Read only to decide whether the
-    // ack may name a forwarding owner: that sets a flag bit, and a client that
-    // did not advertise it rejects the whole frame rather than masking the bit
-    // off -- rejecting an acknowledgement for a publish that worked.
-    peer_flags: u16,
-    // Feature bits this client offered, for what an idempotent batch under a
-    // reused sequence is answered with.
-    peer_features: u32,
 ) -> Result<()> {
     // Read the correlation prefix before the body, so even an undecodable batch
     // can be answered with an ack the client is able to match to its request.
@@ -292,17 +275,12 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         reply_error(ClientError::unauthenticated("auth required")).await?;
         return Ok(());
     };
-    if auth_ctx.tenant_id != batch.tenant_id {
+    if auth_ctx.tenant_id() != batch.tenant_id {
         count_publish("error");
         reply_error(ClientError::forbidden("tenant mismatch")).await?;
         return Ok(());
     }
-    let resource = stream_resource(
-        &TenantId::new(batch.tenant_id.as_str()),
-        &Namespace::new(batch.namespace.as_str()),
-        &StreamName::new(batch.stream.as_str()),
-    );
-    if !auth_ctx.matcher.allows(Action::StreamPublish, &resource) {
+    if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
         count_publish("error");
         reply_error(ClientError::forbidden("forbidden")).await?;
         return Ok(());
@@ -317,7 +295,6 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         }
     };
     handle_publish_batch_message(
-        peer_flags,
         broker,
         publish_ctx,
         declared,
@@ -344,7 +321,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         batch.payloads,
         headers,
         batch.key,
-        None,
+        batch.shard,
         Some(request_id),
         // Always per batch for a producer: the sequence names the batch.
         Some(if producer.is_some() {
@@ -358,7 +335,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
             (
                 producer.producer_id,
                 producer.sequence,
-                super::batch::sequence_reuse(peer_features),
+                felix_broker::SequenceReuse::Refuse,
             )
         }),
     )

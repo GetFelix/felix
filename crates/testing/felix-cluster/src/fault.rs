@@ -60,8 +60,14 @@ pub enum Fault {
     },
     /// `node`'s flushes are slow or fail. See [`FsyncFault`].
     Fsync { node: String, fault: FsyncFault },
-    /// `node`'s segment writes fail. See [`WriteFault`].
+    /// `node`'s writes fail. See [`WriteFault`].
     Write { node: String, fault: WriteFault },
+    /// Whichever broker leads a Raft group sends `to` no voter change that
+    /// makes `voter` a voter, and nothing after one, through the broker's
+    /// test-only withhold file. Holds a grown voter set written on the
+    /// leader and not committed for as long as the fault stays. Debug and
+    /// `fault-injection` builds only.
+    WithholdVoter { to: String, voter: String },
 }
 
 impl Fault {
@@ -126,23 +132,37 @@ pub enum FsyncFault {
     Fail,
     /// The next flush fails with `EIO` and later ones succeed, the way Linux
     /// reports a writeback error once. What catches code that retries a
-    /// failed fsync and trusts the retry.
+    /// failed fsync and trusts the retry. Which flush takes it, a segment's,
+    /// a mark's or another file's, is down to timing.
     FailOnce,
+    /// As [`Self::FailOnce`], but only the flush that makes segment appends
+    /// durable takes it; every other flush goes through.
+    SegmentFailOnce,
+    /// As [`Self::FailOnce`], but only a Raft mark flush takes it.
+    MarkFailOnce,
 }
 
-/// How a broker's disk refuses a segment write.
+/// How a broker's disk refuses a write.
 ///
 /// Every record a broker appends, as leader or as follower, reaches its log
-/// through one write per batch, and that write passes the fault first. A
-/// failed write lands half its batch before it reports, like a disk that
-/// fills mid-write, so the broker has a partial record to clean up.
-/// Flushes, indexes and the small metadata files are not affected.
+/// through one write per batch, and that write passes the fault first, as do
+/// the Raft mark writes. A failed write lands half its batch before it
+/// reports, like a disk that fills mid-write, so the broker has a partial
+/// record to clean up. Flushes, indexes and the other small metadata files
+/// are not affected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteFault {
     /// Every write fails with `ENOSPC` until healed: a full disk.
     NoSpace,
     /// Every write fails with `EIO` until healed: a disk that has gone bad.
     Io,
-    /// The next write fails with `EIO` and later ones succeed.
+    /// The next write fails with `EIO` and later ones succeed. Which write
+    /// that is, a segment append or a mark, is down to timing.
     IoOnce,
+    /// The next segment append fails with `EIO` and later writes succeed.
+    /// Mark writes are left alone.
+    SegmentIoOnce,
+    /// The next Raft mark write fails with `EIO` and later writes succeed.
+    /// Segment appends are left alone.
+    MarkIoOnce,
 }

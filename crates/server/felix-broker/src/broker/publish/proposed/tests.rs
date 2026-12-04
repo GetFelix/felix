@@ -77,8 +77,12 @@ impl ReadBounds for Bound {
 }
 
 async fn broker(bound: ReadBound) -> (Broker, StreamHandle, Arc<Bound>) {
+    broker_on(Broker::new(EphemeralCache::new().into()), bound).await
+}
+
+/// [`broker`], on a broker built by the caller.
+async fn broker_on(broker: Broker, bound: ReadBound) -> (Broker, StreamHandle, Arc<Bound>) {
     let bounds = Arc::new(Bound(Mutex::new(bound)));
-    let broker = Broker::new(EphemeralCache::new().into());
     broker.set_read_bounds(Arc::clone(&bounds) as Arc<dyn ReadBounds>);
     broker.register_tenant("t1").await.expect("tenant");
     broker
@@ -169,6 +173,380 @@ async fn batches_go_out_in_hand_over_order_whoever_hears_first() {
         third.await.expect("joined").expect("committed").offsets,
         Some((2, 2))
     );
+}
+
+/// **A committed batch with nothing held ahead of it is answered first and
+/// then fanned out on its publisher's task, once each and in order.** Left
+/// to a release task, every publish would wake one more task; the
+/// single-thread runtime has not run any other task when `complete_then`
+/// returns.
+#[tokio::test]
+async fn a_batch_with_nothing_held_goes_out_on_its_publishers_task() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    for (at, payload) in [b"a", b"b", b"c"].into_iter().enumerate() {
+        let engine_ = Arc::clone(&engine);
+        let proposed = broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from_static(payload)],
+                Duration::MAX,
+                move |_| engine_.propose(1),
+            )
+            .expect("handed over");
+        engine.commit(at, Ok(()));
+        let mut answered = None;
+        proposed
+            .complete_then(|outcome| answered = Some(outcome))
+            .await;
+        let offset = at as u64;
+        let outcome = answered.expect("answered").expect("committed");
+        assert_eq!(outcome.offsets, Some((offset, offset)));
+        let envelope = receiver.try_recv().expect("delivered on the same task");
+        assert_eq!(envelope.base_offset(), Some(offset));
+        assert_eq!(envelope.payloads(), [Bytes::from_static(payload)]);
+        assert!(receiver.try_recv().is_err(), "delivered twice");
+    }
+    assert!(!handle.state.held.is_busy());
+    assert!(handle.state.proposals.is_idle());
+    nothing(&mut receiver).await;
+}
+
+/// Propose one record `payload`, on `engine`'s next offset.
+fn propose_one(
+    broker: &Broker,
+    handle: &StreamHandle,
+    engine: &Arc<Engine>,
+    payload: Bytes,
+) -> crate::ProposedPublish<&'static str> {
+    let engine = Arc::clone(engine);
+    broker
+        .propose_publish(handle, vec![payload], Duration::MAX, move |_| {
+            engine.propose(1)
+        })
+        .expect("handed over")
+}
+
+/// `count` subscribers, each with its guard.
+async fn subscribers(
+    broker: &Broker,
+    count: usize,
+) -> (Vec<SubscriptionReceiver>, Vec<crate::SubscriptionGuard>) {
+    let mut receivers = Vec::new();
+    let mut guards = Vec::new();
+    for _ in 0..count {
+        let (receiver, guard) = subscriber(broker).await;
+        receivers.push(receiver);
+        guards.push(guard);
+    }
+    (receivers, guards)
+}
+
+/// Wait until `done` holds, or fail.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// **A publisher is answered before its batch is fanned out, however many
+/// subscribers there are, batch after batch.** Answered after, its ack
+/// would wait on one queue per subscriber. The batch has already left the
+/// order, so the next one need not wait on the fanout either, and the hold
+/// stays busy until the fanout is done, so a pass over the log cannot read
+/// in under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_does_not_wait_for_the_fanout() {
+    const SUBSCRIBERS: usize = 1000;
+    const BATCHES: usize = 5;
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receivers, _guards) = subscribers(&broker, SUBSCRIBERS).await;
+    let engine = Arc::new(Engine::default());
+    for at in 0..BATCHES {
+        let proposed = propose_one(&broker, &handle, &engine, Bytes::from(at.to_string()));
+        engine.commit(at, Ok(()));
+        let mut at_answer = None;
+        proposed
+            .complete_then(|outcome| {
+                outcome.expect("committed");
+                let queued: usize = receivers.iter().map(|r| r.receiver.len()).sum();
+                at_answer = Some((
+                    queued,
+                    handle.state.proposals.is_idle(),
+                    handle.state.held.is_busy(),
+                ));
+            })
+            .await;
+        assert_eq!(
+            at_answer,
+            Some((at * SUBSCRIBERS, true, true)),
+            "(batches queued for subscribers, order empty, hold busy) at answer {at}"
+        );
+        assert!(!handle.state.held.is_busy());
+    }
+    for receiver in &mut receivers {
+        for at in 0..BATCHES {
+            let envelope = receiver.try_recv().expect("delivered");
+            assert_eq!(envelope.base_offset(), Some(at as u64));
+        }
+    }
+}
+
+/// **Batches published at once reach every subscriber in offset order,
+/// each once, and a subscriber that joins while they go out sees a run with
+/// no gap and no repeat, from where it joined to the end.** Commits arrive
+/// in bursts in reverse, so releases run on publishers' tasks, hand over to
+/// tasks, and overlap fanouts of more subscribers than one offer run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_batches_go_out_in_order_to_every_subscriber() {
+    const BATCHES: usize = 200;
+    const SUBSCRIBERS: usize = 100;
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let broker = Arc::new(broker);
+    let (mut receivers, _guards) = subscribers(&broker, SUBSCRIBERS).await;
+    let engine = Arc::new(Engine::default());
+    let mut publishes = Vec::new();
+    for at in 0..BATCHES {
+        let proposed = propose_one(&broker, &handle, &engine, Bytes::from(at.to_string()));
+        publishes.push(tokio::spawn(proposed.complete_then(|outcome| {
+            outcome.expect("committed");
+        })));
+    }
+    let joining = {
+        let broker = Arc::clone(&broker);
+        tokio::spawn(async move {
+            let mut joined = Vec::new();
+            for _ in 0..20 {
+                let resumed = broker
+                    .subscribe_from("t1", "ns", "raft", 0, crate::StartPosition::Latest)
+                    .await
+                    .expect("subscribe");
+                joined.push(resumed);
+                tokio::task::yield_now().await;
+            }
+            joined
+        })
+    };
+    for burst in (0..BATCHES).collect::<Vec<_>>().chunks(25).rev() {
+        for &at in burst.iter().rev() {
+            engine.commit(at, Ok(()));
+        }
+        tokio::task::yield_now().await;
+    }
+    for publish in publishes {
+        publish.await.expect("joined");
+    }
+    // A release handed to a task may still be going.
+    until("the release ended", || !handle.state.held.is_busy()).await;
+    for receiver in &mut receivers {
+        for at in 0..BATCHES {
+            let envelope = next(receiver).await;
+            assert_eq!(envelope.base_offset(), Some(at as u64));
+            assert_eq!(envelope.payloads(), [Bytes::from(at.to_string())]);
+        }
+        assert!(receiver.try_recv().is_err(), "delivered twice");
+    }
+    for resumed in joining.await.expect("joined") {
+        assert!(resumed.history.is_none());
+        let mut seen: Vec<u64> = resumed.backlog.iter().map(|record| record.offset).collect();
+        let first = seen.first().copied().unwrap_or(resumed.backlog_start);
+        let (mut receiver, _guard) = resumed.subscription.into_parts();
+        while let Ok(envelope) = receiver.try_recv() {
+            seen.push(envelope.base_offset().expect("offset"));
+        }
+        let run: Vec<u64> = (first..BATCHES as u64).collect();
+        assert_eq!(
+            seen, run,
+            "a gap or a repeat for a reader that joined at {first}"
+        );
+    }
+}
+
+/// **Batches committed out of order reach slow subscribers in offset
+/// order.** Under `Block` every subscriber gets every batch; under
+/// `DropNew` a slow one may lose some but never sees a later batch before
+/// an earlier one. Answered before the fanout, a batch whose publisher
+/// released it on its own task could otherwise pass one a full subscriber
+/// still holds up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_subscribers_get_interleaved_batches_in_offset_order() {
+    const BATCHES: usize = 120;
+    for policy in [crate::SubQueuePolicy::Block, crate::SubQueuePolicy::DropNew] {
+        let configured = Broker::new(EphemeralCache::new().into())
+            .with_topic_capacity(2)
+            .expect("capacity")
+            .with_subscriber_queue_policy(policy);
+        let (broker, handle, _) = broker_on(configured, ReadBound::Unbounded).await;
+        let (receivers, _guards) = subscribers(&broker, 8).await;
+        // Half the subscribers read slowly, so their queues stay full and
+        // the fanouts of later batches meet them mid-wait.
+        let readers: Vec<_> = receivers
+            .into_iter()
+            .enumerate()
+            .map(|(at, mut receiver)| {
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    while let Ok(Some(envelope)) =
+                        tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await
+                    {
+                        seen.push(envelope.base_offset().expect("offset"));
+                        if at % 2 == 0 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let engine = Arc::new(Engine::default());
+        let publishes: Vec<_> = (0..BATCHES)
+            .map(|at| {
+                let proposed = propose_one(&broker, &handle, &engine, Bytes::from(at.to_string()));
+                tokio::spawn(proposed.complete_then(|outcome| {
+                    outcome.expect("committed");
+                }))
+            })
+            .collect();
+        // Commits land in reversed bursts, so publishers hear back out of
+        // order and several releases could be wanted at once.
+        for burst in (0..BATCHES).collect::<Vec<_>>().chunks(10) {
+            for &at in burst.iter().rev() {
+                engine.commit(at, Ok(()));
+            }
+            tokio::task::yield_now().await;
+        }
+        for publish in publishes {
+            publish.await.expect("joined");
+        }
+        for (at, reader) in readers.into_iter().enumerate() {
+            let seen = reader.await.expect("reader");
+            assert!(
+                seen.windows(2).all(|pair| pair[0] < pair[1]),
+                "{policy:?} subscriber {at} saw batches out of order: {seen:?}"
+            );
+            if policy == crate::SubQueuePolicy::Block {
+                let all: Vec<u64> = (0..BATCHES as u64).collect();
+                assert_eq!(seen, all, "{policy:?} subscriber {at} missed a batch");
+            }
+        }
+        until("the release ended", || !handle.state.held.is_busy()).await;
+    }
+}
+
+/// **A release on a publisher's task hands what is left to a task once it
+/// has made its passes.** Left there, a publisher's task under steady load
+/// would release every batch behind its own and keep its publish permits.
+#[tokio::test]
+async fn an_inline_release_hands_over_after_its_passes() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    handle
+        .state
+        .inline_passes
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    handle.state.stall_release.set(true);
+    let first = propose_one(&broker, &handle, &engine, Bytes::from_static(b"a"));
+    let first = tokio::spawn(first.complete_then(|outcome| {
+        outcome.expect("committed");
+    }));
+    engine.commit(0, Ok(()));
+    until("the first release is held", || {
+        handle.state.stall_release.holds()
+    })
+    .await;
+    // Pushed while the first pass runs, so a second pass has work.
+    let second = propose_one(&broker, &handle, &engine, Bytes::from_static(b"b"));
+    let second = tokio::spawn(second.complete_then(|outcome| {
+        outcome.expect("committed");
+    }));
+    engine.commit(1, Ok(()));
+    second.await.expect("answered without releasing");
+    assert_eq!(
+        handle
+            .state
+            .release_handoffs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    handle.state.stall_release.set(false);
+    first.await.expect("released");
+    assert_eq!(
+        handle
+            .state
+            .release_handoffs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(1));
+    until("the handed-over release ended", || {
+        !handle.state.held.is_busy()
+    })
+    .await;
+    nothing(&mut receiver).await;
+}
+
+/// **Once the hold is full, the next batch waits with its turn, so the
+/// batches behind it wait, and the engine is handed no more once they
+/// have waited too long.** By count and by bytes. Answered and settled
+/// on joining the hold, publishers would otherwise pile batches into a
+/// hold a slow release cannot drain.
+#[tokio::test]
+async fn a_full_hold_holds_back_its_publishers() {
+    for (batches, bytes) in [(2, usize::MAX), (usize::MAX, 2)] {
+        let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+        let (mut receiver, _guard) = subscriber(&broker).await;
+        let engine = Arc::new(Engine::default());
+        handle.state.held.set_limits(batches, bytes);
+        handle.state.stall_release.set(true);
+        let mut publishes = Vec::new();
+        for at in 0..4 {
+            let proposed = propose_one(&broker, &handle, &engine, Bytes::from(at.to_string()));
+            publishes.push(tokio::spawn(proposed.complete_then(|outcome| {
+                outcome.expect("committed");
+            })));
+            engine.commit(at, Ok(()));
+        }
+        until("the first release is held", || {
+            handle.state.stall_release.holds()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The first is releasing, the second joined the hold, the rest wait.
+        assert!(publishes[1].is_finished(), "the second never joined");
+        assert!(!publishes[2].is_finished(), "answered past a full hold");
+        assert!(!publishes[3].is_finished(), "answered past a full hold");
+        assert_eq!(handle.state.held.occupancy(), (2, 2));
+        let refused = broker.propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"x")],
+            Duration::from_millis(100),
+            |_| engine.propose(1),
+        );
+        assert!(
+            matches!(refused, Err(BrokerError::ProposalsStalled { .. })),
+            "handed over behind batches waiting for room: {:?}",
+            refused.err()
+        );
+
+        handle.state.stall_release.set(false);
+        for publish in publishes {
+            publish.await.expect("answered");
+        }
+        for at in 0..4 {
+            assert_eq!(next(&mut receiver).await.base_offset(), Some(at));
+        }
+        until("the hold emptied", || {
+            handle.state.held.occupancy() == (0, 0)
+        })
+        .await;
+    }
 }
 
 /// **Nothing is delivered before the engine says it is committed, and a
@@ -429,6 +807,84 @@ async fn a_refused_conditional_publish_keeps_the_ring() {
         0,
         "the ring still holds offset 0"
     );
+}
+
+/// **A refused conditional publish of three records releases all three
+/// offsets in its turn.** The engine stores the batch as three blanks, so the
+/// stream's sequence moves past all of them while the ring stays. Moved past
+/// only one, the stream would expect the next record two offsets too low.
+#[tokio::test]
+async fn a_refused_conditional_batch_releases_every_offset() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    broker.allow_raft_conditional_batches_when(|| true);
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let first = {
+        let engine = Arc::clone(&engine);
+        broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from_static(b"a")],
+                Duration::MAX,
+                move |_| engine.propose(1),
+            )
+            .expect("handed over")
+    };
+    let first = tokio::spawn(first.complete());
+    engine.commit(0, Ok(()));
+    first.await.expect("joined").expect("committed");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+    let next_seq = || handle.state.log_state.lock().next_seq;
+    assert_eq!(next_seq(), 1);
+
+    let refused = {
+        let engine = Arc::clone(&engine);
+        broker
+            .propose_publish_at(
+                &handle,
+                vec![Bytes::from_static(b"x"); 3],
+                crate::Attribution::default(),
+                0,
+                Duration::MAX,
+                |_| "offset mismatch",
+                move |_| engine.propose(3),
+            )
+            .expect("handed over")
+    };
+    let refused = tokio::spawn(refused.complete());
+    engine.commit(1, Ok(()));
+    assert_eq!(
+        refused.await.expect("joined").err(),
+        Some("offset mismatch")
+    );
+    // The release runs on its own task and moves the sequence in one step.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while next_seq() == 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the blank released");
+    assert_eq!(next_seq(), 4, "every offset of the blanked batch");
+    assert_eq!(handle.state.oldest_seq(), 0, "the ring stays");
+
+    let last = {
+        let engine = Arc::clone(&engine);
+        broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from_static(b"b")],
+                Duration::MAX,
+                move |_| engine.propose(1),
+            )
+            .expect("handed over")
+    };
+    let last = tokio::spawn(last.complete());
+    engine.commit(2, Ok(()));
+    last.await.expect("joined").expect("committed");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(4));
+    assert_eq!(next_seq(), 5);
+    assert_eq!(handle.state.oldest_seq(), 0);
 }
 
 /// **A reader resuming right after a batch the engine gave up on starts
@@ -721,4 +1177,237 @@ async fn complete_then_answers_early_and_finishes_on_its_own_task() {
     engine.commit(0, Ok(()));
     finished.await.expect("finished");
     assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+}
+
+/// **A batch the engine refused before writing any of it is answered at
+/// once, behind an earlier batch answered on its write and never
+/// committed.** It holds no offset, so its refusal says nothing about the
+/// order. Answered only at its turn, its publisher waits out the timeout
+/// and is told the outcome is unknown, where "not written" is known.
+#[tokio::test]
+async fn a_refusal_is_answered_at_once_behind_an_unsettled_batch() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let engine = Arc::new(Engine::default());
+    let earlier = publish_written(&broker, &handle, &engine, Duration::MAX);
+    let earlier = earlier
+        .await
+        .expect("joined")
+        .expect("answered on its write");
+    assert_eq!(earlier.offsets, Some((0, 0)));
+
+    let started = tokio::time::Instant::now();
+    let refused = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"refused")],
+            Duration::MAX,
+            |_| async { Err::<ProposalCommitted, _>(ProposalFailed::refused("refused")) },
+        )
+        .expect("handed over")
+        .answer_within(Duration::from_secs(2), || "timed out");
+    let answer = refused.complete().await;
+    let waited = started.elapsed();
+    assert!(
+        matches!(answer, Err("refused")),
+        "told {answer:?} after {waited:?}"
+    );
+    assert!(waited < Duration::from_secs(1), "answered after {waited:?}");
+}
+
+/// A refused publish and its re-send behind a batch answered on its write,
+/// then `earlier`'s outcome. Returns what subscribers got, in order.
+async fn resend_behind_unsettled(earlier: Result<(), &'static str>) -> Vec<(u64, Bytes)> {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    publish_written(&broker, &handle, &engine, Duration::MAX)
+        .await
+        .expect("joined")
+        .expect("answered on its write");
+    let refused = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"r")],
+            Duration::MAX,
+            |_| async { Err::<ProposalCommitted, _>(ProposalFailed::refused("refused")) },
+        )
+        .expect("handed over");
+    let refused = tokio::time::timeout(Duration::from_secs(1), refused.complete()).await;
+    assert!(matches!(refused, Ok(Err("refused"))), "{refused:?}");
+
+    // The client, told nothing was written, sends it again.
+    let proposer = Arc::clone(&engine);
+    let resent = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"r")],
+            Duration::MAX,
+            move |_| proposer.propose(1),
+        )
+        .expect("handed over");
+    let resent = tokio::spawn(resent.complete());
+    engine.commit(1, Ok(()));
+    nothing(&mut receiver).await;
+    assert!(!resent.is_finished(), "answered ahead of the earlier batch");
+
+    engine.commit(0, earlier);
+    let resent = resent.await.expect("joined").expect("committed");
+    assert_eq!(resent.offsets, Some((1, 1)));
+    let mut got = Vec::new();
+    while let Ok(Some(envelope)) =
+        tokio::time::timeout(Duration::from_millis(150), receiver.recv()).await
+    {
+        let first = envelope.base_offset().expect("offsets");
+        for (at, payload) in envelope.payloads().iter().enumerate() {
+            got.push((first + at as u64, payload.clone()));
+        }
+    }
+    got
+}
+
+/// **The re-send of a refused publish lands once, after the earlier batch,
+/// when that batch commits.**
+#[tokio::test]
+async fn a_resent_refusal_lands_once_after_an_earlier_batch_that_commits() {
+    let got = resend_behind_unsettled(Ok(())).await;
+    assert_eq!(
+        got,
+        [(0, Bytes::from_static(b"p")), (1, Bytes::from_static(b"r"))]
+    );
+}
+
+/// **The re-send of a refused publish lands once when the earlier batch is
+/// lost.** Nothing of the refused one is delivered, and the lost batch
+/// never appears after it.
+#[tokio::test]
+async fn a_resent_refusal_lands_once_when_the_earlier_batch_is_lost() {
+    let got = resend_behind_unsettled(Err("deposed")).await;
+    assert_eq!(got, [(1, Bytes::from_static(b"r"))]);
+}
+
+/// **A failure the engine cannot say wrote nothing still waits for its
+/// turn.** It may yet commit, so it is answered in order, as before.
+#[tokio::test]
+async fn an_unknown_failure_waits_behind_an_unsettled_batch() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let engine = Arc::new(Engine::default());
+    publish_written(&broker, &handle, &engine, Duration::MAX)
+        .await
+        .expect("joined")
+        .expect("answered on its write");
+    let unknown = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"u")],
+            Duration::MAX,
+            |_| async { Err::<ProposalCommitted, _>(ProposalFailed::unwritten("unknown")) },
+        )
+        .expect("handed over");
+    let unknown = tokio::spawn(unknown.complete());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!unknown.is_finished(), "answered ahead of its turn");
+    engine.commit(0, Ok(()));
+    assert!(matches!(unknown.await.expect("joined"), Err("unknown")));
+}
+
+/// **`answer_within` answers an uncommitted batch when its timeout passes,
+/// on one timer, and `without_deadline` arms none.** Forwarded, direct,
+/// Kafka and MQTT publishes are bounded by the first; a caller that bounds
+/// the answer itself, as a client's control stream does, uses the second.
+#[tokio::test(start_paused = true)]
+async fn answer_within_bounds_the_answer_on_one_timer_and_without_deadline_on_none() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let engine = Arc::new(Engine::default());
+    let publish = |payload: &'static [u8]| {
+        let engine = Arc::clone(&engine);
+        broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from_static(payload)],
+                Duration::MAX,
+                move |_| engine.propose(1),
+            )
+            .expect("handed over")
+    };
+    let timeout = Duration::from_secs(5);
+
+    let armed = crate::timer_probe::armed();
+    let started = tokio::time::Instant::now();
+    let bounded = publish(b"bounded").answer_within(timeout, || "timed out");
+    assert!(matches!(bounded.complete().await, Err("timed out")));
+    assert_eq!(started.elapsed(), timeout);
+    assert_eq!(crate::timer_probe::armed() - armed, 1);
+
+    let armed = crate::timer_probe::armed();
+    let unbounded = publish(b"unbounded")
+        .answer_within(timeout, || "timed out")
+        .without_deadline();
+    let waited = tokio::time::timeout(10 * timeout, unbounded.complete()).await;
+    assert!(waited.is_err(), "answered with no commit: {waited:?}");
+    assert_eq!(crate::timer_probe::armed() - armed, 0);
+}
+
+/// **`complete_then` under `answer_within` returns once the timeout
+/// answers, and the batch is still delivered when it commits later.**
+/// Waiting there for the commit would hold a direct publish to a leader
+/// cut off from its followers for as long as the cut lasts.
+#[tokio::test]
+async fn complete_then_returns_at_its_timeout_and_delivers_on_a_late_commit() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let bounded = propose_one(&broker, &handle, &engine, Bytes::from_static(b"late"))
+        .answer_within(Duration::from_millis(50), || "timed out");
+    let mut answered = None;
+    let returned = tokio::time::timeout(
+        Duration::from_secs(5),
+        bounded.complete_then(|outcome| answered = Some(outcome)),
+    )
+    .await;
+    assert!(returned.is_ok(), "held past its timeout");
+    assert!(matches!(answered, Some(Err("timed out"))));
+    engine.commit(0, Ok(()));
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+}
+
+/// **A publisher dropped while its commit's state updates reach the view
+/// still has its batch released, once, and the stream goes on.** The
+/// finished batch is not run again, and its release is not lost with it:
+/// a lost release leaves the hold busy, and nothing after it is delivered.
+#[tokio::test]
+async fn a_publisher_dropped_waiting_on_the_view_still_releases_its_batch() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let proposer = Arc::clone(&engine);
+    let ops: Arc<[crate::commit::StateOp]> = Arc::new([crate::commit::StateOp::Put {
+        key: "k".to_owned(),
+        value: Bytes::from_static(b"v"),
+    }]);
+    let proposed = broker
+        .propose(
+            &handle,
+            vec![Bytes::from_static(b"first")],
+            crate::Attribution::default(),
+            None::<crate::broker::publish::Expected<&'static str>>,
+            None,
+            Some(ops),
+            Duration::MAX,
+            move |_| proposer.propose(1),
+        )
+        .expect("handed over");
+    // The release stalls before its append, so the view never applies.
+    handle.stall_releases(true);
+    let waiting = tokio::spawn(async move { proposed.complete().await.map(|_| ()) });
+    engine.commit(0, Ok(()));
+    until("the release is held", || handle.release_stalled()).await;
+    waiting.abort();
+    assert!(waiting.await.expect_err("dropped").is_cancelled());
+    handle.stall_releases(false);
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+    let second = propose_one(&broker, &handle, &engine, Bytes::from_static(b"second"));
+    engine.commit(1, Ok(()));
+    second.complete().await.expect("answered");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(1));
+    until("the hold is idle", || !handle.state.held.is_busy()).await;
 }

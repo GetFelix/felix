@@ -17,6 +17,7 @@ pub(crate) async fn run_raft_floor_contract(store: Arc<dyn ControlPlaneStore>) {
         a_bad_entry_skips_only_itself(store).await;
         other_writes_keep_the_floor(store).await;
         an_empty_batch_raises_nothing(store).await;
+        a_report_names_the_elected_broker(store).await;
     })
     .await;
 }
@@ -28,6 +29,7 @@ pub(crate) fn entry(a: &ShardAssignment, index: u64, term: u64) -> RaftFloorRepo
         epoch: 0,
         index,
         term,
+        voters: None,
     }
 }
 
@@ -47,7 +49,29 @@ async fn floor(store: &dyn ControlPlaneStore, key: &ShardKey) -> Option<(u64, u6
 
 async fn the_floor_only_rises(store: &dyn ControlPlaneStore) {
     let shard = switched(store).await;
-    assert_eq!(raise(store, vec![entry(&shard, 10, 2)]).await, 1);
+    for (id, node) in (1..).zip(shard.raft_set()) {
+        let process = store.get_node(&node).await.expect("node").status;
+        store
+            .record_raft_copy_id(
+                &shard.key,
+                &node,
+                process.registered_at_millis,
+                process.incarnation,
+                id,
+                None,
+                None,
+            )
+            .await
+            .expect("copy id");
+    }
+    // Each report carries voters from a target member. The floor does not
+    // decide whose voters count, since any broker raises it (#2909).
+    let copy = read(store, &shard.key).await.raft_copy_ids["broker-x"];
+    let entry = |index: u64, term: u64| RaftFloorReport {
+        voters: Some([("broker-x".to_string(), copy)].into()),
+        ..entry(&shard, index, term)
+    };
+    assert_eq!(raise(store, vec![entry(10, 2)]).await, 1);
     let held = read(store, &shard.key).await;
     assert_eq!(held.generation, shard.generation, "written in place");
     assert_eq!(floor(store, &shard.key).await, Some((10, 2)));
@@ -56,15 +80,19 @@ async fn the_floor_only_rises(store: &dyn ControlPlaneStore) {
     // contradicts the floor and is refused.
     for (index, term) in [(10, 2), (9, 4), (12, 1)] {
         assert_eq!(
-            raise(store, vec![entry(&shard, index, term)]).await,
+            raise(store, vec![entry(index, term)]).await,
             0,
             "{index}@{term}"
         );
     }
-    assert_eq!(read(store, &shard.key).await, held);
+    let after = read(store, &shard.key).await;
+    assert_eq!(after.raft_floor, held.raft_floor);
+    assert_eq!(after.raft_voters.map(|voters| voters.index), Some(12));
 
-    assert_eq!(raise(store, vec![entry(&shard, 15, 3)]).await, 1);
+    assert_eq!(raise(store, vec![entry(15, 3)]).await, 1);
     assert_eq!(floor(store, &shard.key).await, Some((15, 3)));
+    let voters = read(store, &shard.key).await.raft_voters;
+    assert_eq!(voters.map(|voters| voters.index), Some(15));
     clear(store).await;
 }
 
@@ -123,6 +151,7 @@ async fn other_writes_keep_the_floor(store: &dyn ControlPlaneStore) {
             process.incarnation,
             3,
             None,
+            None,
         )
         .await
         .expect("copy id");
@@ -132,4 +161,43 @@ async fn other_writes_keep_the_floor(store: &dyn ControlPlaneStore) {
 
 async fn an_empty_batch_raises_nothing(store: &dyn ControlPlaneStore) {
     assert_eq!(raise(store, Vec::new()).await, 0);
+}
+
+/// Each floor report names its reporter as the broker the group elected,
+/// at the highest term, and only from a broker in the set (#3041).
+async fn a_report_names_the_elected_broker(store: &dyn ControlPlaneStore) {
+    let shard = switched(store).await;
+    let set: Vec<String> = shard.raft_set().into_iter().collect();
+    let [first, second, ..] = set.as_slice() else {
+        panic!("a switched shard has two brokers: {set:?}");
+    };
+    let report = |node: &str, index: u64, term: u64| {
+        let floors = vec![entry(&shard, index, term)];
+        let node = node.to_string();
+        async move {
+            store
+                .record_raft_floors(&node, floors)
+                .await
+                .expect("floors")
+        }
+    };
+    let leader = || async {
+        read(store, &shard.key)
+            .await
+            .raft_leader
+            .map(|l| (l.node, l.term))
+    };
+
+    report(first, 10, 2).await;
+    assert_eq!(leader().await, Some((first.clone(), 2)));
+    // The same term from another member, and an older one, keep it.
+    report(second, 11, 2).await;
+    report(second, 9, 1).await;
+    assert_eq!(leader().await, Some((first.clone(), 2)));
+    report(second, 12, 3).await;
+    assert_eq!(leader().await, Some((second.clone(), 3)));
+    // A broker outside the set never names itself.
+    report("broker-outside", 20, 9).await;
+    assert_eq!(leader().await, Some((second.clone(), 3)));
+    clear(store).await;
 }

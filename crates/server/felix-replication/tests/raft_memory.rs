@@ -141,16 +141,18 @@ static ALLOCATOR: Counting = Counting;
 
 const BROKERS: [&str; 3] = ["a", "b", "c"];
 const GROUPS: u32 = 40;
-/// The design measured 180 KB for a leader and 145 KB for a follower, so
-/// about 157 KB a member with a third of them leading. The bound leaves room
-/// for a debug build. A member that costs more than this breaks the
-/// 5,000-member gate, and the design has to hear about it. See "The
-/// groups-per-broker gate" in the design.
-const MEMBER_BUDGET: usize = 256 * 1024;
-/// What the process may hold in allocations of [`RESERVATION`] or more.
-/// openraft's tables are 26 MiB. One such buffer in every member would add
-/// at least 15 MB, as the 8,192-slot responder queue once did (openraft#2323).
-const PROCESS_RESERVE: usize = 32 * 1024 * 1024;
+/// A drift alarm, not the memory bound: the release gate's row 10 (250 MB over
+/// v0.7 at 1,500 members a broker) is that. Linux CI measures about 87 KB a member
+/// here in a debug build (120 members), so this is that plus 10%. A member at the
+/// budget is 2,600 members in 250 MB of heap, before the process's own base. If it
+/// fails, the cost per member grew, and the design has to hear about it. See
+/// "The groups-per-broker gate" in the design.
+const MEMBER_BUDGET: usize = 96 * 1024;
+/// What the process may hold in allocations of [`RESERVATION`] or more:
+/// none at the pinned rev (25 MiB of histograms on 0.10.1). One such buffer
+/// in every member would add at least 15 MB, as the 8,192-slot responder
+/// queue once did (openraft#2323).
+const PROCESS_RESERVE: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 struct Net {
@@ -162,7 +164,7 @@ impl RaftTransport for Net {
     async fn send(&self, request: RaftRequest) -> Result<RaftReply, Refused> {
         let runtime = self.brokers.lock().get(&*request.to().broker).cloned();
         match runtime {
-            Some(runtime) => runtime.handle(request).await,
+            Some(runtime) => runtime.handle_unchecked(request).await,
             None => Err(Refused::Unreachable("no such broker".into())),
         }
     }
@@ -310,16 +312,25 @@ async fn an_idle_member_stays_within_the_designs_memory() {
     let reserved = RESERVED
         .load(Ordering::Relaxed)
         .saturating_sub(reserved_before);
-    println!(
-        "{members} idle members, leaders per broker {leaders:?}: {} KB each, after {} KB for a \
-         written log, and {} MiB in large allocations for the whole process that are not counted",
-        each / 1024,
-        a_written_log / 1024,
-        reserved / (1024 * 1024)
-    );
+    // Written to stderr directly: `println!` is swallowed when the test passes, and the
+    // figure is what the budget is set from.
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "raft_memory: {members} idle members, leaders per broker {leaders:?}: {} KB each \
+             ({each} bytes), after {} KB for a written log, and {} MiB in large allocations \
+             for the whole process that are not counted",
+            each / 1024,
+            a_written_log / 1024,
+            reserved / (1024 * 1024)
+        );
+    }
     print_trace(members);
+    // The budget is set from Linux CI. The macOS allocator and thread stacks give other
+    // sizes, so there the figure is printed and not asserted.
     assert!(
-        each <= MEMBER_BUDGET,
+        cfg!(not(target_os = "linux")) || each <= MEMBER_BUDGET,
         "a member costs {each} bytes, over the {MEMBER_BUDGET} budget"
     );
 

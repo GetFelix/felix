@@ -124,7 +124,6 @@ fn apply(dir: &Path, label: &str, config: &LogConfig, plan: RecoveryPlan) -> Res
                 0,
                 now_micros(),
                 (config.reserve_limit_bytes(), config.index_spacing_bytes),
-                config.first_segment_version(),
             )?,
             truncated_bytes: 0,
             index_rebuilds: 0,
@@ -270,7 +269,6 @@ fn resume_active(dir: &Path, label: &str, config: &LogConfig, resume: Resume) ->
             next_offset: outcome.next_offset,
             record_count: outcome.record_count,
             index: outcome.index,
-            version: outcome.header.version,
             generation_floor,
             known: Some(outcome.known),
         },
@@ -282,8 +280,7 @@ fn resume_active(dir: &Path, label: &str, config: &LogConfig, resume: Resume) ->
         sealed: sealed
             .into_iter()
             .map(|planned| {
-                SealedEntry::new(planned.descriptor, planned.holds_marks, planned.holds_trims)
-                    .with_last_generation(planned.last_generation)
+                SealedEntry::new(planned.descriptor).with_last_generation(planned.last_generation)
             })
             .collect(),
         active,
@@ -324,7 +321,6 @@ pub(super) fn place_empty_shard(
         base_offset,
         now_micros(),
         (config.reserve_limit_bytes(), config.index_spacing_bytes),
-        config.first_segment_version(),
     )?;
     // The header is flushed before anything can append to it, and its name by
     // `DiskLog::open_shared`'s directory sync: a base offset that did not
@@ -442,7 +438,7 @@ thread_local! {
 
 /// Files whose last write may have failed, each read back from the page
 /// cache as if it were durable.
-const STATE_FILES: [&str; 4] = ["ballot", "replica", "replica-set", "epochs"];
+const STATE_FILES: [&str; 3] = ["ballot", "replica", "epochs"];
 
 /// Drop everything past `mark`: the segments after its own, and its own
 /// bytes past `synced_bytes`, then write `mark` as the durable mark. A mark
@@ -533,7 +529,7 @@ fn rewrite_from(path: &Path, from: u64) -> Result<u64> {
         .open(path)?;
     let len = file.metadata()?.len();
     let mut at = from;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; len.saturating_sub(from).min(1 << 20) as usize];
     while at < len {
         let want = usize::try_from(len - at).map_or(buf.len(), |left| left.min(buf.len()));
         let read = crate::io::read_at(&file, &mut buf[..want], at)?;

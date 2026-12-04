@@ -5,15 +5,34 @@
 #   gate-perf-cell.sh <bin dir> <side> <cell> <rf> <payload bytes> <batch> <secs> <round> <results.jsonl>
 #
 # <bin dir> holds felix-cluster, felix-loadgen and the side's felix-broker, which
-# the cluster finds next to its own executable. Both sides run the same
-# harness and load generator, so only the broker differs.
+# the cluster finds next to its own executable. The gate gives each side its own
+# harness and load generator (see gate-perf.yml for why).
 #
-# Optional environment, for the Raft against hybrid comparison
-# (.github/workflows/perf-raft-rf3.yml):
-#   ENGINE=raft|hybrid     sets FELIX_SHARD_ENGINE for the brokers, then checks the shard
-#                          directories: Raft leaves an engine marker, the hybrid leaves none.
-#                          A cell that ran the other engine fails instead of reporting.
-#   FELIX_DURABLE_FSYNC_MODE is passed through to the brokers as it is.
+# Optional environment:
+#   ENGINE=raft            sets FELIX_SHARD_ENGINE for the brokers, then checks the shard
+#                          directories carry the Raft engine marker. A cell that ran without
+#                          it fails instead of reporting. A build before the hybrid's removal
+#                          also takes ENGINE=hybrid.
+#   FELIX_DURABLE_FSYNC_MODE and FELIX_DURABLE_FSYNC_INTERVAL_MS are passed through to the
+#   brokers as they are.
+#   UP_LOG_DIR=<dir>       keeps the cluster's up.log there, gzipped, win or lose.
+#   Without ENGINE the side must carry no raft marker, so a baseline that ran on Raft fails.
+#   BROKER_ENV="K=V K2=V2" exported for the brokers only (felix-cluster and its children), not for
+#                          the loadgen. Keys must match ^[A-Z][A-Z0-9_]*$ and values hold no spaces.
+#                          Never evaluated: each pair goes to `env` as one argument.
+#   IN_FLIGHT=N            ingest only: N acked batches outstanding in total (one publisher,
+#                          --in-flight N). Unset keeps the gate's 4 publishers x 8 in flight.
+#   CLUSTER=on|off         ingest only, default on: publishers send straight to each shard's
+#                          leader, as real clients do. on fails the trial if this side's
+#                          felix-loadgen cannot (no --cluster in its --help) or if the client
+#                          still forwarded over 1% of its acked sends (fewer only warn, #3474); off uses plain
+#                          connections that a non-owner forwards. The gate passes the same
+#                          value to both sides. pubsub has no such flag and ignores it.
+#   FANOUT_TOTAL=N         runs felix-loadgen's pubsub scenario instead of ingest: one
+#                          publisher sends N records unacked in <batch>-record batches to
+#                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
+#                          the delivered rate and p50/p99 are publish-to-delivery, so a
+#                          backlog the engine drains slowly shows up in p99.
 set -euo pipefail
 
 bin=${1:?bin dir}; side=${2:?side}; cell=${3:?cell}; rf=${4:?replication factor}
@@ -25,10 +44,34 @@ export TMPDIR=$work
 # Brokers would otherwise reserve full segments up front.
 export FELIX_DURABLE_PREALLOCATE=false
 cluster_pid=
+# Word-splitting without globbing; every pair is checked before anything starts.
+broker_env=()
+read -ra broker_env <<<"${BROKER_ENV:-}"
+for kv in ${broker_env[@]+"${broker_env[@]}"}; do
+  [[ "$kv" =~ ^[A-Z][A-Z0-9_]*= ]] || { echo "BROKER_ENV needs KEY=VALUE with KEY matching ^[A-Z][A-Z0-9_]*\$" >&2; exit 2; }
+done
+in_flight=8; publishers=4
+if [ -n "${IN_FLIGHT:-}" ]; then
+  [[ "$IN_FLIGHT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "IN_FLIGHT must be a number" >&2; exit 2; }
+  in_flight=$IN_FLIGHT; publishers=1
+fi
 engine=${ENGINE:-}
 case "$engine" in ''|raft|hybrid) ;; *) echo "ENGINE must be raft or hybrid" >&2; exit 2 ;; esac
 [ -z "$engine" ] || export FELIX_SHARD_ENGINE=$engine
+cluster_mode=${CLUSTER:-on}
+case "$cluster_mode" in on|off) ;; *) echo "CLUSTER must be on or off" >&2; exit 2 ;; esac
+# Checked before anything starts. A loadgen from before the flag rejects it, so ask the
+# binary instead of assuming; current builds list --cluster as a no-op (it is their default).
+use_cluster=false
+if [ -z "${FANOUT_TOTAL:-}" ] && [ "$cluster_mode" = on ]; then
+  "$(dirname "$0")/loadgen-supports-cluster.sh" "$bin/felix-loadgen" \
+    || { echo "::error::$side's felix-loadgen has no --cluster, so $cell cannot publish to shard leaders" >&2; exit 2; }
+  use_cluster=true
+fi
 cleanup() {
+  if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
+    mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
+  fi
   if [ -n "$cluster_pid" ]; then
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
@@ -40,7 +83,7 @@ trap cleanup EXIT
 # RF 1 is the single-node cell: one broker, no peers.
 nodes=3
 [ "$rf" = 1 ] && nodes=1
-"$bin/felix-cluster" up --nodes "$nodes" --stream perf --replication-factor "$rf" >"$work/up.log" 2>&1 &
+env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up --nodes "$nodes" --stream perf --replication-factor "$rf" >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 240); do
   grep -q '^cluster up\.' "$work/up.log" && break
@@ -49,31 +92,68 @@ for _ in $(seq 1 240); do
 done
 grep -q '^cluster up\.' "$work/up.log" || { cat "$work/up.log"; echo "cluster did not come up" >&2; exit 1; }
 
+# What the brokers resolved, once per side and cell, so a mislabelled side shows in the log.
+if [ "$round" = 1 ]; then
+  echo "broker settings: $side $cell (FELIX_DURABLE_FSYNC_MODE=${FELIX_DURABLE_FSYNC_MODE:-unset} FELIX_DURABLE_FSYNC_INTERVAL_MS=${FELIX_DURABLE_FSYNC_INTERVAL_MS:-unset} FELIX_SHARD_ENGINE=${FELIX_SHARD_ENGINE:-unset} extra broker env: ${broker_env[*]:-none} in-flight: ${IN_FLIGHT:-default})"
+  sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | grep -iE "fsync every|engine|ack level|ack_level|AckLevel|quorum" | sort -u | head -8 | sed "s/^/  [$side $cell] /" || true
+fi
+
 session=$work/felix-cluster.json
 brokers=$(jq -r '[.nodes[].client_addr] | join(",")' "$session")
 # Let placement and the first leases settle before measuring.
 sleep 5
+if [ -n "${FANOUT_TOTAL:-}" ]; then
+  load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
+else
+  load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
+  [ "$use_cluster" = true ] && load+=(--cluster)
+  echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
+fi
+echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
 "$bin/felix-loadgen" --brokers "$brokers" \
   --tenant "$(jq -r .tenant_id "$session")" --namespace "$(jq -r .namespace "$session")" \
   --token "$(jq -r .client_token "$session")" \
-  --scenario ingest --stream perf --payload-bytes "$payload" --batch "$batch" \
-  --in-flight 8 --concurrency 4 --duration-secs "$secs" \
+  --stream perf --payload-bytes "$payload" --batch "$batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
 
-if [ -n "$engine" ]; then
-  markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
-  echo "engine check: $side $cell round $round asked for $engine, $markers shard directories carry the raft marker"
-  case "$engine:$markers" in
-    raft:0) echo "asked for raft but no shard directory carries the raft marker" >&2; exit 1 ;;
-    hybrid:0|raft:*) ;;
-    *) echo "asked for hybrid but $markers shard directories carry the raft marker" >&2; exit 1 ;;
-  esac
-fi
+markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
+echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"
+case "${engine:-default}:$markers" in
+  raft:0) echo "asked for raft but no shard directory carries the raft marker" >&2; exit 1 ;;
+  raft:*|hybrid:0) ;;
+  default:0) ;;
+  *) echo "asked for ${engine:-the release default} but $markers shard directories carry the raft marker" >&2; exit 1 ;;
+esac
 
 line=$(grep '^LOADGEN_JSON ' "$work/loadgen.out" | head -1 | cut -d' ' -f2-)
 [ -n "$line" ] || { echo "no LOADGEN_JSON line" >&2; exit 1; }
-jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
-  '{side: $side, cell: $cell, round: $round, engine: $engine,
-    msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
-    p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends}' <<<"$line" >>"$results"
+# In cluster mode a client sends to the owner, so a forwarded send means it did not.
+# A few forwards are a finding (#3474): keep the row and warn. Over 1% of acked sends the
+# trial no longer measures direct publishing, so it fails. Acked 0 with any forward fails.
+if [ "$use_cluster" = true ]; then
+  fwd=$(jq -r '.forwarded_sends // 0' <<<"$line")
+  acked=$(jq -r '.acked_sends // 0' <<<"$line")
+  if [ "$fwd" -gt 0 ]; then
+    share=$(awk -v f="$fwd" -v a="$acked" 'BEGIN { if (a > 0) printf "%.2f", f * 100 / a; else print "n/a" }')
+    if [ "$acked" -le 0 ] || [ $((fwd * 100)) -gt "$acked" ]; then
+      echo "::error::$side $cell round $round: cluster mode forwarded $fwd of $acked acked sends (${share}%, allowed: 1%)" >&2
+      exit 1
+    fi
+    echo "::warning::$side $cell round $round: cluster mode forwarded $fwd of $acked acked sends (${share}%), see #3474" >&2
+  fi
+fi
+if [ -n "${FANOUT_TOTAL:-}" ]; then
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine,
+      msg_s: .delivered_throughput_msg_s, publish_msg_s: .publish_throughput_msg_s,
+      p50_us: .delivery_latency_us.p50, p99_us: .delivery_latency_us.p99,
+      received_per_sub: .healthy_received_per_sub, expected_per_sub: .expected_per_sub}' <<<"$line" >>"$results"
+else
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
+    --argjson cluster "$use_cluster" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: $cluster,
+      forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
+      msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
+      p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends}' <<<"$line" >>"$results"
+fi

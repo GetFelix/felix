@@ -61,6 +61,45 @@ pub struct ShardInspection {
     /// The leader's view of every other replica. Empty from a follower.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replicas: Vec<InspectedReplica>,
+    /// This broker's member of the shard's Raft group. Absent when the shard
+    /// is not run by Raft here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft: Option<InspectedRaft>,
+}
+
+/// One broker's member of a Raft shard's group, as it last saw the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectedRaft {
+    /// `leader`, `candidate`, `follower`, `learner` or `stopped`.
+    pub role: String,
+    pub term: u64,
+    /// The broker this member follows, itself included, while it hears one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+    /// The index of the last entry in this member's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_index: Option<u64>,
+    /// The commit index this member knows of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed: Option<u64>,
+    /// The brokers that vote in the group, by the latest membership this
+    /// member's log holds. A member that was removed does not hear of its
+    /// removal, so only a current member's list is the group's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voters: Vec<String>,
+    /// Set when this broker's copy was stopped by a storage error, such as
+    /// a failed fsync, and has not rejoined a working group since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<InspectedStop>,
+}
+
+/// Why a broker's copy of a Raft shard stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectedStop {
+    /// The term the copy was at when it stopped.
+    pub term: u64,
+    /// The storage error that stopped it.
+    pub error: String,
 }
 
 /// A shard's assignment: who leads it, who holds copies, and where a move is

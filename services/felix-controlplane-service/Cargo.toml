@@ -18,11 +18,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+arc-swap = { workspace = true }
 axum = { workspace = true }
-felix-common = { path = "../../crates/server/felix-common", version = "0.8.0-preview.2", features = ["hasher", "lifecycle", "logging", "openapi", "tls", "yaml"] }
-felix-router = { path = "../../crates/server/felix-router", version = "0.8.0-preview.2" }
+felix-common = { path = "../../crates/server/felix-common", version = "0.8.0-preview.3", features = ["hasher", "lifecycle", "logging", "openapi", "tls", "yaml"] }
+felix-router = { path = "../../crates/server/felix-router", version = "0.8.0-preview.3" }
 # The name grammar and lease templates, shared with the brokers that expand them.
-felix-authz = { path = "../../crates/server/felix-authz", version = "0.8.0-preview.2" }
+felix-authz = { path = "../../crates/server/felix-authz", version = "0.8.0-preview.3" }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 opentelemetry = { workspace = true }
@@ -46,14 +47,16 @@ dashmap = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = "0.4"
-jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest = { workspace = true, features = ["stream"] }
 sha2 = "0.11"
+parking_lot = { workspace = true }
 rand = "0.10"
 # The bootstrap listener's optional mTLS termination (`src/server/tls.rs`). PEM
 # loading comes from pki-types' own "pem" feature, not rustls-pemfile, which
 # is unmaintained (RUSTSEC-2025-0134).
 rustls = { workspace = true }
+x509-parser = { workspace = true }
 tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["server-auto", "http1", "http2", "tokio", "service"] }
 # The metadata Raft core (`src/raft/`), per docs/metadata-raft-design.md.
@@ -63,7 +66,7 @@ futures-util = { version = "0.3", default-features = false }
 uuid = { workspace = true }
 # The Raft log, vote, snapshot and member file (`src/raft/store.rs`): the
 # same storage engine the broker uses (docs/metadata-raft-design.md).
-felix-storage = { path = "../../crates/server/felix-storage", version = "0.8.0-preview.2", features = ["raft"] }
+felix-storage = { path = "../../crates/server/felix-storage", version = "0.8.0-preview.3", features = ["raft"] }
 bytes = { workspace = true }
 
 [dev-dependencies]

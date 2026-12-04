@@ -75,6 +75,19 @@ async fn a_named_shard_goes_to_its_owner() -> Result<()> {
         [("publish_batch", Some(3)), ("publish_batch", Some(1))]
     );
     assert_eq!(shards_named(&a), [("publish_batch", Some(2))]);
+    // Each is a binary batch frame carrying its own record.
+    let payloads = |broker: &StubBroker| {
+        broker
+            .named()
+            .into_iter()
+            .map(|(_, _, payloads)| payloads)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        payloads(&b),
+        [vec![b"to-3".to_vec()], vec![b"to-1".to_vec()]]
+    );
+    assert_eq!(payloads(&a), [vec![b"to-2".to_vec()]]);
     assert!(a.batches().is_empty() && b.batches().is_empty());
     Ok(())
 }
@@ -114,48 +127,27 @@ async fn a_commit_to_a_named_shard_follows_the_leader() -> Result<()> {
     Ok(())
 }
 
-/// **A broker that did not advertise the bit is sent nothing.** It would
-/// ignore the shard and write wherever the key hashes, so the client refuses
-/// before sending.
+/// **The `Auth` offers the named-shard extension**, whatever else is on.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_broker_without_the_feature_is_not_sent_a_named_shard() -> Result<()> {
+async fn auth_offers_the_named_shard_extension() -> Result<()> {
     let (server_config, cert) = build_server_config()?;
-    let a = StubBroker::start_with(server_config, ok)?;
-    let cluster =
-        Client::connect_with_policy(&[a.addr], "localhost", default_config(cert)?, policy())
+    let broker = StubBroker::start_with(server_config, ok)?;
+    let _cluster =
+        Client::connect_with_policy(&[broker.addr], "localhost", default_config(cert)?, policy())
             .await?;
 
-    let published = cluster
-        .publish_on_shard(
-            "t1",
-            "default",
-            "orders",
-            1,
-            b"x".to_vec(),
-            AckMode::PerMessage,
-        )
-        .await
-        .expect_err("no FEATURE_EXPLICIT_SHARD");
-    assert!(
-        format!("{published:#}").contains("FEATURE_EXPLICIT_SHARD"),
-        "{published:#}"
-    );
-    let committed = cluster
-        .commit_on_shard(
-            "t1",
-            "default",
-            1,
-            b"d01",
-            vec![CommitOp::enqueue("orders", "tick")],
-        )
-        .await
-        .expect_err("no FEATURE_EXPLICIT_SHARD");
-    assert!(
-        format!("{committed:#}").contains("FEATURE_EXPLICIT_SHARD"),
-        "{committed:#}"
-    );
-    assert!(a.named().is_empty());
-    assert_eq!(a.publishes(), 0);
+    let offered = broker.offers();
+    assert!(!offered.is_empty(), "no stream authenticated");
+    for (flags, ext) in offered {
+        assert!(felix_wire::supports(
+            flags.expect("flags"),
+            felix_wire::FLAG_EXTENDED
+        ));
+        assert_ne!(
+            ext.expect("extension word") & felix_wire::EXT_PUBLISH_SHARD,
+            0
+        );
+    }
     Ok(())
 }

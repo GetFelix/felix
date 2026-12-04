@@ -3,36 +3,57 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use felix_replication::engine::{CommitError, Engine, Hybrid, Placement, Written};
-use felix_replication::quorum::{Access, CacheWrite, QuorumMarks, Unreadable};
-use felix_wire::internal::{InternalMessage, PeerCapabilities};
+use felix_replication::engine::{CommitError, Engine, Placement, Unreadable};
 
 use super::ShardKey;
 use super::routing::IngressRouter;
 
-/// The engines this broker runs, read against how it serves each shard.
-/// What the stream write and read paths hold in place of the marks and the
-/// router.
+mod local;
+
+/// The engine this broker runs, read against how it serves each shard. What
+/// the stream write and read paths hold in place of the router.
 ///
-/// A shard has one engine: a Raft group's when this broker holds a member
-/// of it ([`StreamEngine::raft`]), the hybrid's otherwise. A Raft shard is
-/// written through [`StreamEngine::publish_on_raft`] and read up to its
-/// commit index. Every other [`Engine`] call goes to the hybrid, whose own
-/// methods are reached by deref.
+/// A shard a Raft member runs here ([`StreamEngine::raft`]) is written
+/// through [`StreamEngine::publish_on_raft`] and read up to its commit
+/// index. Any other shard has no follower to wait on: an in-memory stream
+/// shard, or a shard of a standalone broker without durable storage. Those
+/// answer from how this broker serves them (`local`).
 pub struct StreamEngine {
-    hybrid: Hybrid<IngressRouter>,
+    local: local::Local<IngressRouter>,
+    /// The fleet's features, for the paths that wait for one. `None` outside
+    /// a cluster.
+    fleet: Option<Arc<felix_common::fleet::FleetGate>>,
     #[cfg(feature = "raft")]
     raft: std::sync::OnceLock<Arc<super::raft::RaftShards>>,
 }
 
 impl StreamEngine {
-    /// `None` for either outside a cluster, where nothing is replicated.
-    pub fn new(marks: Option<Arc<QuorumMarks>>, serving: Option<Arc<IngressRouter>>) -> Self {
+    /// `serving` is `None` outside a cluster.
+    pub fn new(serving: Option<Arc<IngressRouter>>) -> Self {
         Self {
-            hybrid: Hybrid::new(marks, serving),
+            local: local::Local::new(serving),
+            fleet: None,
             #[cfg(feature = "raft")]
             raft: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Read the fleet's features from `fleet`.
+    pub fn with_fleet(mut self, fleet: Arc<felix_common::fleet::FleetGate>) -> Self {
+        self.fleet = Some(fleet);
+        self
+    }
+
+    /// The shard routing this broker serves by, in a cluster.
+    pub fn serving(&self) -> Option<&Arc<IngressRouter>> {
+        self.local.serving()
+    }
+
+    /// Whether the fleet has enabled `feature`. False outside a cluster.
+    pub fn fleet_supports(&self, feature: felix_common::fleet::FleetFeature) -> bool {
+        self.fleet
+            .as_ref()
+            .is_some_and(|fleet| fleet.supports(feature))
     }
 
     /// Send the shards `raft` holds to their groups. Only the first call
@@ -55,6 +76,108 @@ impl StreamEngine {
         self.raft.get()?.leading(shard)
     }
 
+    /// This broker's member of `shard`'s Raft group as it last saw the group,
+    /// for `shard_inspect`.
+    pub(crate) fn raft_view(&self, shard: &ShardKey) -> Option<felix_wire::InspectedRaft> {
+        #[cfg(feature = "raft")]
+        {
+            use felix_replication::raft::Role;
+            let shards = self.raft.get()?;
+            let stopped = shards
+                .stopped_copy(shard)
+                .map(|stopped| felix_wire::InspectedStop {
+                    term: stopped.term,
+                    error: stopped.error,
+                });
+            // A stopped copy is closed until it reopens, and still reported.
+            let Some((engine, status)) = self
+                .raft(shard)
+                .and_then(|engine| Some((engine, engine.status(shard)?)))
+            else {
+                let stopped = stopped?;
+                return Some(felix_wire::InspectedRaft {
+                    role: "stopped".to_string(),
+                    term: stopped.term,
+                    leader: None,
+                    last_index: None,
+                    committed: None,
+                    voters: Vec::new(),
+                    stopped: Some(stopped),
+                });
+            };
+            let voters = engine.voters(shard).unwrap_or_default();
+            Some(felix_wire::InspectedRaft {
+                role: match status.role {
+                    Role::Leader => "leader",
+                    Role::Candidate => "candidate",
+                    Role::Follower => "follower",
+                    Role::Learner => "learner",
+                    Role::Stopped => "stopped",
+                }
+                .to_string(),
+                term: status.term,
+                leader: status.leader.map(|member| member.broker.to_string()),
+                last_index: status.last_index,
+                committed: status.committed,
+                voters: voters
+                    .into_iter()
+                    .map(|member| member.broker.to_string())
+                    .collect(),
+                stopped,
+            })
+        }
+        #[cfg(not(feature = "raft"))]
+        {
+            let _ = shard;
+            None
+        }
+    }
+
+    /// The leader's account of each other member of `shard`'s Raft group,
+    /// for `shard_inspect`. `None` unless this broker's member leads it.
+    pub(crate) fn raft_replicas(
+        &self,
+        shard: &ShardKey,
+    ) -> Option<Vec<felix_wire::InspectedReplica>> {
+        #[cfg(feature = "raft")]
+        {
+            let followers = self.raft(shard)?.followers(shard)?;
+            Some(
+                followers
+                    .into_iter()
+                    .map(|follower| felix_wire::InspectedReplica {
+                        node_id: follower.member.broker.to_string(),
+                        role: if follower.voter {
+                            "follower"
+                        } else {
+                            "learner"
+                        }
+                        .to_string(),
+                        // Raft tracks entries, not stream offsets, so neither
+                        // is reported here; the member's own view has its tail.
+                        next_offset: None,
+                        lag: None,
+                        fence: None,
+                        // A member that has not answered this leader yet
+                        // is stalled, as on the hybrid.
+                        state: if follower.live && follower.matched.is_some() {
+                            "shipping"
+                        } else {
+                            "stalled"
+                        }
+                        .to_string(),
+                        halted: None,
+                    })
+                    .collect(),
+            )
+        }
+        #[cfg(not(feature = "raft"))]
+        {
+            let _ = shard;
+            None
+        }
+    }
+
     #[cfg(not(feature = "raft"))]
     pub fn raft_term(&self, _shard: &ShardKey) -> Option<u64> {
         None
@@ -72,7 +195,7 @@ impl StreamEngine {
 impl StreamEngine {
     /// Confirm by a read-index round that this broker still leads `shard`'s
     /// Raft group in `term`, before a read of the shard's state takes its
-    /// value. `None` when the hybrid runs the shard.
+    /// value. `None` when no Raft member runs it here.
     pub async fn confirm_raft_read(
         &self,
         shard: &ShardKey,
@@ -88,6 +211,31 @@ impl StreamEngine {
             let _ = (shard, term);
             None
         }
+    }
+}
+
+/// Leave every durable shard on `broker` to its engine. Each one, with its
+/// cache entries, counters, group positions and dead letters, lives in a Raft
+/// group's log, so neither the broker nor any hybrid store may open a log for
+/// one by itself: what it wrote would be served by nothing, and its directory
+/// would keep the group from claiming the shard. Call it before the first
+/// stream or cache is registered. An in-memory stream still runs on the
+/// hybrid lifecycle: registration keeps its group and dead-letter state open
+/// in the hybrid stores (`Broker::settle_incarnation`), and a group op checks
+/// for the member itself (`group_ops::raft::on_raft`).
+pub(crate) fn leave_stores_to_engines(broker: &felix_broker::Broker) {
+    broker.leave_durable_streams_to_engines();
+    if let Some(groups) = broker.consumer_groups() {
+        groups.leave_to_engines();
+    }
+    if let Some(reader) = broker.group_reader() {
+        reader.dead_letters().leave_to_engines();
+    }
+    if let Some(cache) = broker.cache().as_log_cache() {
+        cache.leave_to_engines();
+    }
+    if let Some(counters) = broker.counters() {
+        counters.leave_to_engines();
     }
 }
 
@@ -122,7 +270,35 @@ impl RaftRefusal {
 /// A batch proposed to a Raft shard, or an empty one, which proposes nothing.
 pub struct RaftPublish(Option<felix_broker::ProposedPublish<CommitError>>);
 
+/// A shard's Raft group as one lookup found it ([`StreamEngine::raft_shard`]).
+/// Held past a close or a re-form of the shard, it refuses every publish
+/// as finding no group would.
+#[cfg(feature = "raft")]
+#[derive(Clone)]
+pub(crate) struct RaftShard(felix_replication::raft::RaftShard);
+
+/// No shard is on Raft in this build.
+#[cfg(not(feature = "raft"))]
+#[derive(Clone)]
+pub(crate) enum RaftShard {}
+
 impl RaftPublish {
+    /// Arm no deadline for the answer: the caller answers a publish still
+    /// unsettled after `timeout` with [`Self::timed_out`] itself, as
+    /// [`Self::complete`] otherwise would. Saves a timer per publish.
+    pub fn without_deadline(self) -> Self {
+        Self(self.0.map(felix_broker::ProposedPublish::without_deadline))
+    }
+
+    /// What [`Self::complete`] answers a publish not committed within the
+    /// `timeout` it was proposed with.
+    pub fn timed_out(timeout: Duration) -> CommitError {
+        CommitError::TimedOut {
+            what: "batch",
+            timeout,
+        }
+    }
+
     /// Wait for the acknowledgement. Returns the first record's offset.
     pub async fn complete(self) -> Result<Option<u64>, CommitError> {
         Ok(self.complete_offsets().await?.map(|(first, _)| first))
@@ -183,6 +359,18 @@ impl RaftIdempotentPublish {
     pub async fn complete_outcome(self) -> Result<felix_broker::IdempotentOutcome, CommitError> {
         self.0.complete().await
     }
+
+    /// [`Self::complete`], handing the answer to `answered` and then
+    /// finishing the batch's delivery on this task rather than one spawned
+    /// for it.
+    pub async fn complete_then(
+        self,
+        answered: impl FnOnce(Result<Option<(u64, u64)>, CommitError>),
+    ) {
+        self.0
+            .complete_then(|outcome| answered(outcome.map(|outcome| outcome.outcome.offsets)))
+            .await;
+    }
 }
 
 /// What an idempotent publish waits on when no Raft group can run a shard.
@@ -198,6 +386,10 @@ impl RaftIdempotentPublish {
     pub async fn complete_outcome(self) -> Result<felix_broker::IdempotentOutcome, CommitError> {
         match self {}
     }
+
+    pub async fn complete_then(self, _: impl FnOnce(Result<Option<(u64, u64)>, CommitError>)) {
+        match self {}
+    }
 }
 
 impl StreamEngine {
@@ -209,6 +401,26 @@ impl StreamEngine {
         {
             let _ = shard;
             false
+        }
+    }
+
+    /// Where a request for `key` goes on a broker with no ingress router,
+    /// which is a standalone one: the Raft group's answer when a group runs
+    /// the shard here, `None` for a shard that is simply local.
+    pub(crate) fn standalone_dispatch(&self, key: &ShardKey) -> Option<super::routing::Dispatch> {
+        if self.serving().is_some() {
+            return None;
+        }
+        #[cfg(feature = "raft")]
+        {
+            use super::routing::EngineShards;
+            // A single voter forwards nowhere, so no broker has an address.
+            self.raft.get()?.dispatch(key, &|_| None)
+        }
+        #[cfg(not(feature = "raft"))]
+        {
+            let _ = key;
+            None
         }
     }
 
@@ -234,8 +446,21 @@ impl StreamEngine {
         Ok(())
     }
 
+    /// `shard`'s Raft group on this broker, looked up once.
+    /// [`Self::publish_to_raft`] given it looks the shard up no more. `None`
+    /// when no Raft member runs it here.
+    pub(crate) fn raft_shard(&self, shard: &ShardKey) -> Option<RaftShard> {
+        #[cfg(feature = "raft")]
+        return self.raft.get()?.shard_for(shard).map(RaftShard);
+        #[cfg(not(feature = "raft"))]
+        {
+            let _ = shard;
+            None
+        }
+    }
+
     /// Propose a plain publish to `shard`'s Raft group, at the `term`
-    /// routing answered. `None` when the hybrid runs the shard.
+    /// routing answered. `None` when no Raft member runs it here.
     ///
     /// Call it in the shard's publish order: the batch takes its offsets
     /// and its place in the delivery order here. [`RaftPublish::complete`]
@@ -244,8 +469,7 @@ impl StreamEngine {
     /// written the batch, if that is first. A `Leader` stream's publisher is answered once the
     /// batch is on this leader's log, while the group's leader lease holds,
     /// and at the commit while it does not. Subscribers get the batch at
-    /// its commit either way. No write waits on the hybrid's marks or this
-    /// broker's lease.
+    /// its commit either way. No write waits on this broker's lease.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_on_raft(
         &self,
@@ -257,19 +481,44 @@ impl StreamEngine {
         attribution: felix_broker::Attribution,
         timeout: Duration,
     ) -> Option<Result<RaftPublish, RaftRefusal>> {
+        let raft = self.raft_shard(shard)?;
+        Some(self.publish_to_raft(
+            &raft,
+            broker,
+            handle,
+            shard,
+            term,
+            payloads,
+            attribution,
+            timeout,
+        ))
+    }
+
+    /// [`Self::publish_on_raft`] to the group [`Self::raft_shard`] found.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_to_raft(
+        &self,
+        raft: &RaftShard,
+        broker: &felix_broker::Broker,
+        handle: &felix_broker::StreamHandle,
+        shard: &ShardKey,
+        term: u64,
+        payloads: Vec<bytes::Bytes>,
+        attribution: felix_broker::Attribution,
+        timeout: Duration,
+    ) -> Result<RaftPublish, RaftRefusal> {
         #[cfg(feature = "raft")]
         {
             use felix_replication::raft::{AckAt, AnswerAt};
-            let raft = self.raft(shard)?;
             // A term is served only once its stream is at the committed
             // tail, and only the term the write was routed at. The group
             // can move on between this check and the proposal, so the term
             // goes with the batch and one written at another is given up.
             if self.raft_term(shard) != Some(term) {
-                return Some(Err(RaftRefusal::NotLeading { term }));
+                return Err(RaftRefusal::NotLeading { term });
             }
             if payloads.is_empty() {
-                return Some(Ok(RaftPublish(None)));
+                return Ok(RaftPublish(None));
             }
             let ack = broker.durable_storage().map_or(AckAt::Flushed, |storage| {
                 AckAt::for_fsync(&storage.config().fsync_mode)
@@ -285,10 +534,9 @@ impl StreamEngine {
                 (felix_broker::ConsistencyLevel::Quorum, AckAt::Written) => AnswerAt::Majority,
                 (felix_broker::ConsistencyLevel::Quorum, AckAt::Flushed) => AnswerAt::Commit,
             };
-            let proposed = raft.publish_with(
+            let proposed = raft.0.publish_with(
                 broker,
                 handle,
-                shard,
                 Some(term),
                 payloads,
                 attribution,
@@ -296,16 +544,14 @@ impl StreamEngine {
                 answer,
                 timeout,
             );
-            Some(
-                proposed
-                    .map(|proposed| RaftPublish(Some(proposed)))
-                    .map_err(RaftRefusal::Broker),
-            )
+            proposed
+                .map(|proposed| RaftPublish(Some(proposed)))
+                .map_err(RaftRefusal::Broker)
         }
         #[cfg(not(feature = "raft"))]
         {
             let _ = (broker, handle, shard, term, payloads, attribution, timeout);
-            None
+            match *raft {}
         }
     }
 }
@@ -313,7 +559,7 @@ impl StreamEngine {
 impl StreamEngine {
     /// Propose a conditional publish to `shard`'s Raft group, at the `term`
     /// routing answered: one record, written only at offset `expected`.
-    /// `None` when the hybrid runs the shard.
+    /// `None` when no Raft member runs it here.
     ///
     /// The leader's log decides the condition at the entry's final index and
     /// followers copy it, so a refused publish still takes an offset (a blank readers skip) and is
@@ -379,7 +625,7 @@ impl StreamEngine {
 impl StreamEngine {
     /// Propose an atomic commit to `shard`'s Raft group, at the `term`
     /// routing answered: `event` and `ops` as one entry, only at offset
-    /// `expected` when there is one. `None` when the hybrid runs the shard.
+    /// `expected` when there is one. `None` when no Raft member runs it here.
     ///
     /// A commit refused at its final index takes an offset, as a
     /// conditional publish does. Either answer waits for the commit.
@@ -437,7 +683,7 @@ impl StreamEngine {
 impl StreamEngine {
     /// Propose a head trim to `shard`'s Raft group, at the `term` routing
     /// answered: hide the shard below `before`, only if its next offset is
-    /// `expected`. `None` when the hybrid runs the shard.
+    /// `expected`. `None` when no Raft member runs it here.
     ///
     /// Checked and answered as on the hybrid, except that a trim the
     /// leader's log refuses at its final index still takes an offset, as a
@@ -492,7 +738,7 @@ impl StreamEngine {
 
 impl StreamEngine {
     /// Propose an idempotent producer's batch to `shard`'s Raft group, at
-    /// the `term` routing answered. `None` when the hybrid runs the shard.
+    /// the `term` routing answered. `None` when no Raft member runs it here.
     ///
     /// The sequence is checked against this broker's log, which holds what
     /// every earlier leader committed, and a batch it already holds is
@@ -561,7 +807,7 @@ impl StreamEngine {
     /// records, not batches (Kafka, and MQTT on Raft): `payloads` are
     /// records `first_sequence..`, each its own one-record batch, proposed
     /// together under one turn. `reuse` says how a held record whose payload
-    /// differs is answered. `None` when the hybrid runs the shard.
+    /// differs is answered. `None` when no Raft member runs it here.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_records_idempotent_on_raft(
         &self,
@@ -620,25 +866,30 @@ impl StreamEngine {
 }
 
 impl Default for StreamEngine {
-    /// For tests only. See [`Hybrid::default`].
+    /// For tests only: a standalone broker's engine, with no router, so a
+    /// `Quorum` wait has nothing to wait on and returns at once.
     fn default() -> Self {
-        Self::new(None, None)
+        Self::new(None)
     }
 }
 
-impl std::ops::Deref for StreamEngine {
-    type Target = Hybrid<IngressRouter>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.hybrid
+impl StreamEngine {
+    /// How far the broker core's readers of stream `shard` (subscribe fanout,
+    /// cursor replay) may see. A Raft shard's is its commit index. Any other
+    /// shard's is refused once this broker stops serving it, and, for one
+    /// placed with followers, once its lease lapses.
+    pub fn committed_bound(&self, shard: &ShardKey) -> felix_broker::ReadBound {
+        // Asked once per publish, before the broker releases the batch: one
+        // lookup, not one to pick the engine and one to read it.
+        #[cfg(feature = "raft")]
+        if let Some(raft) = self.raft_shard(shard) {
+            return felix_broker::ReadBound::Committed(raft.0.read_bound());
+        }
+        self.local.committed_bound(shard)
     }
 }
 
 impl Engine for StreamEngine {
-    fn appended(&self, shard: &ShardKey, written: Written) {
-        self.hybrid.appended(shard, written);
-    }
-
     async fn await_commit(
         &self,
         handle: &felix_broker::StreamHandle,
@@ -647,13 +898,20 @@ impl Engine for StreamEngine {
         generation: u64,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        self.hybrid
-            .await_commit(handle, shard, outcome, generation, timeout)
-            .await
+        // An in-memory publish takes no offset, so there is nothing to
+        // commit: it was acknowledged when it was enqueued.
+        if outcome.offsets.is_none() {
+            return Ok(());
+        }
+        let _ = (generation, timeout);
+        Ok(self
+            .local
+            .await_commit(handle.consistency(), shard, outcome.offsets)?)
     }
 
-    fn admit_local_ack(&self, shard: &ShardKey, generation: u64) -> Result<(), CommitError> {
-        self.hybrid.admit_local_ack(shard, generation)
+    /// The lease was checked when the write entered the write fence.
+    fn admit_local_ack(&self, _shard: &ShardKey, _generation: u64) -> Result<(), CommitError> {
+        Ok(())
     }
 
     fn read_bound(
@@ -663,21 +921,10 @@ impl Engine for StreamEngine {
     ) -> Result<Option<u64>, Unreadable> {
         // One bound for every level: nothing above the commit index is read.
         #[cfg(feature = "raft")]
-        if let Some(raft) = self.raft(shard) {
-            return raft.read_bound(shard).map(Some);
+        if let Some(raft) = self.raft_shard(shard) {
+            return Ok(Some(raft.0.read_bound()));
         }
-        self.hybrid.read_bound(consistency, shard)
-    }
-
-    fn committed_bound(&self, shard: &ShardKey) -> felix_broker::ReadBound {
-        #[cfg(feature = "raft")]
-        if let Some(raft) = self.raft(shard) {
-            return match raft.read_bound(shard) {
-                Ok(bound) => felix_broker::ReadBound::Committed(bound),
-                Err(_) => felix_broker::ReadBound::Refused,
-            };
-        }
-        self.hybrid.committed_bound(shard)
+        self.local.read_bound(consistency, shard)
     }
 
     fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
@@ -685,75 +932,66 @@ impl Engine for StreamEngine {
         if let Some(raft) = self.raft(shard) {
             return raft.records_end(shard, end);
         }
-        self.hybrid.records_end(shard, end)
+        end
     }
 
-    async fn confirm_read(&self, shard: &ShardKey) -> anyhow::Result<()> {
-        self.hybrid.confirm_read(shard).await
+    async fn confirm_read(&self, _shard: &ShardKey) -> anyhow::Result<()> {
+        Ok(self.local.confirm_read()?)
     }
 
-    async fn cache_write_at(
+    /// A Raft group follows its placement through the routing feed.
+    fn placement_changed(&self, _shard: &ShardKey, _placement: &Placement) {}
+}
+
+/// [`StreamEngine::committed_bound`] as the broker core asks for it
+/// (`felix_broker::ReadBounds`).
+pub struct CommittedReads {
+    engine: Arc<StreamEngine>,
+}
+
+impl CommittedReads {
+    pub fn new(engine: Arc<StreamEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl std::fmt::Debug for CommittedReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommittedReads").finish_non_exhaustive()
+    }
+}
+
+impl felix_broker::ReadBounds for CommittedReads {
+    fn stream_bound(
         &self,
-        broker: &felix_broker::Broker,
-        shard: &ShardKey,
-        generation: u64,
-    ) -> Option<CacheWrite> {
-        self.hybrid.cache_write_at(broker, shard, generation).await
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+    ) -> felix_broker::ReadBound {
+        self.engine
+            .committed_bound(&stream_key(tenant_id, namespace, stream, shard))
     }
 
-    async fn await_cache_quorum(
+    fn records_end(
         &self,
-        broker: &felix_broker::Broker,
-        shard: &ShardKey,
-        timeout: Duration,
-        access: Access,
-        written: Option<CacheWrite>,
-    ) -> anyhow::Result<()> {
-        self.hybrid
-            .await_cache_quorum(broker, shard, timeout, access, written)
-            .await
-    }
-
-    async fn await_counter_quorum(
-        &self,
-        broker: &felix_broker::Broker,
-        shard: &ShardKey,
-        timeout: Duration,
-        end: Option<u64>,
-        generation: u64,
-        what: &'static str,
-    ) -> anyhow::Result<()> {
-        self.hybrid
-            .await_counter_quorum(broker, shard, timeout, end, generation, what)
-            .await
-    }
-
-    async fn read_skips_lease(&self, broker: &felix_broker::Broker, shard: &ShardKey) -> bool {
-        self.hybrid.read_skips_lease(broker, shard).await
-    }
-
-    async fn await_readable(
-        &self,
-        consistency: Option<felix_broker::ConsistencyLevel>,
-        key: &ShardKey,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
         end: u64,
-        timeout: Duration,
-    ) -> Result<(), CommitError> {
-        self.hybrid
-            .await_readable(consistency, key, end, timeout)
-            .await
+    ) -> u64 {
+        self.engine
+            .records_end(&stream_key(tenant_id, namespace, stream, shard), end)
     }
+}
 
-    fn placement_changed(&self, shard: &ShardKey, placement: &Placement) {
-        self.hybrid.placement_changed(shard, placement);
-    }
-
-    async fn handle(
-        &self,
-        from: Option<&str>,
-        caller: PeerCapabilities,
-        request: InternalMessage,
-    ) -> InternalMessage {
-        self.hybrid.handle(from, caller, request).await
+fn stream_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32) -> ShardKey {
+    ShardKey {
+        tenant_id: tenant_id.to_string(),
+        namespace: namespace.to_string(),
+        stream: stream.to_string(),
+        shard,
+        kind: felix_replication::ShardKind::Stream,
     }
 }

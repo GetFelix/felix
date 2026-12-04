@@ -26,8 +26,8 @@ binaries do not read, so pinning an older `image.tag` under it is not a match
 either. Use one of these:
 
 - **A release.** Check out the release tag and install the chart from there.
-  Its `appVersion` is that release's image tag (`v0.7.2` renders
-  `ghcr.io/getfelix/felix-broker:0.7.2`), and its templates match those
+  Its `appVersion` is that release's image tag (`v0.7.3` renders
+  `ghcr.io/getfelix/felix-broker:0.7.3`), and its templates match those
   binaries.
 - **`main`.** Build both images from the same commit as the chart (the
   [Docker Compose page](/deployment/docker-compose/) has the build
@@ -44,7 +44,7 @@ workflow's OIDC identity, so there is no key to store or rotate and the
 signature names the workflow that produced the image. Verify before you pin:
 
 ```bash
-cosign verify ghcr.io/getfelix/felix-broker:0.7.2 \
+cosign verify ghcr.io/getfelix/felix-broker:0.7.3 \
   --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
   --certificate-identity-regexp='^https://github.com/GetFelix/felix/\.github/workflows/release\.yml@refs/tags/v'
 ```
@@ -70,7 +70,7 @@ cosign verify ghcr.io/getfelix/felix-broker:0.7.2 \
 | Component | Runs as | Listens on | Reached by |
 | --- | --- | --- | --- |
 | Control plane | StatefulSet of 3+ under Raft | `8443` TCP (REST API), `8080` TCP (metrics, `/ready`), `9095` TCP (bootstrap, only while enabled) | Brokers and operators on `8443`; under Raft, members reach each other on `8444`, token-authenticated, which nothing else needs |
-| Broker | StatefulSet, one volume per pod | `5000` UDP (client QUIC, `ports.listeners` consecutive ports from there), `5001` UDP (internal QUIC), `8080` TCP (metrics, `/ready`, `/replication/halted`) | Clients on `5000`; other brokers on `5001`; Prometheus on `8080` |
+| Broker | StatefulSet, one volume per pod | `5000` UDP (client QUIC, `ports.listeners` consecutive ports from there), `5001` UDP (internal QUIC), `8080` TCP (metrics, `/ready`) | Clients on `5000`; other brokers on `5001`; Prometheus on `8080` |
 
 The `8080` metrics ports have no authentication. They expose names of tenants,
 streams and brokers, so keep them reachable from Prometheus and operators only,
@@ -152,12 +152,43 @@ than start an empty one. The hook gives up after
 The Raft peer port (`8444`) is admitted only from control-plane pods by the
 chart's NetworkPolicy (add the migration tool's pods under
 `controlplane.networkPolicy.raftPeerFrom`). Without peer TLS the peer token
-crosses the pod network in cleartext. To encrypt and authenticate it, create a
-Secret with a certificate for `*.<release>-felix-controlplane-headless`
-(server and client usages), its key and the CA, and pass
-`--set controlplane.storage.raft.tls.enabled=true
---set controlplane.storage.raft.tls.existingSecret=<secret>`. The chart mounts
-it and sets `FELIX_RAFT_TLS_CERT`, `FELIX_RAFT_TLS_KEY` and `FELIX_RAFT_TLS_CA`.
+crosses the pod network in cleartext. To encrypt and authenticate it, give
+each member its own certificate. Member `n` runs in pod ordinal `n-1` and reads
+the Secret `<release>-felix-controlplane-raft-tls-<n>` (or
+`<secretPrefix>-<n>` with `controlplane.storage.raft.tls.secretPrefix`),
+holding `tls.crt`, `tls.key` and `ca.crt`. Each certificate needs server and
+client usages, the DNS name
+`<release>-felix-controlplane-<n-1>.<release>-felix-controlplane-headless`,
+and the URI SAN `felix:principal:raft-member:<cluster_id>:<n>`, where
+`<cluster_id>` is `controlplane.storage.raft.clusterId` (the control plane's
+full name by default). With cert-manager, one `Certificate` per member does
+it:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: felix-controlplane-raft-tls-1
+spec:
+  secretName: felix-controlplane-raft-tls-1
+  issuerRef: { name: felix-raft-ca, kind: Issuer }
+  dnsNames: [felix-controlplane-0.felix-controlplane-headless]
+  uris: ["felix:principal:raft-member:felix-controlplane:1"]
+  usages: [server auth, client auth]
+```
+
+Then pass `--set controlplane.storage.raft.tls.enabled=true`. An init
+container copies the member's own certificate into memory, so the control
+plane container never sees another member's key, and a pod whose Secret is
+missing fails in that init container with a message naming the Secret. A
+renewed certificate reaches a member at its next restart. See
+[Raft member certificates](/security/hardening/#raft-member-certificates) for
+revocation.
+
+The whole-store routes on the bootstrap listener (restore import and floor
+waiver) take an operator token that members hold only as a digest: set
+`controlplane.bootstrap.operatorTokenSha256` when you need one of them, and
+leave it empty otherwise. See [operator routes](/security/hardening/#operator-routes).
 
 The bootstrap listener is on its own ClusterIP Service, never behind the API's,
 so it is reachable only through a port-forward.
@@ -193,7 +224,7 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
 ```
 
 Then exchange an IdP token for the broker principal (the
-[token exchange](/features/security/#token-exchange-oidc--felix) flow)
+[token exchange](/security/authentication/#token-exchange-oidc--felix) flow)
 and put the Felix token in a Secret:
 
 ```bash
@@ -381,11 +412,11 @@ helm upgrade felix deploy/helm/felix -n felix --reuse-values \
   --set controlplane.image.digest=sha256:... --set broker.image.digest=sha256:...
 kubectl -n felix rollout status statefulset/felix-controlplane
 kubectl -n felix rollout status statefulset/felix-broker
-# Between brokers, and after: nothing halted.
-kubectl -n felix exec felix-broker-0 -- wget -qO- http://127.0.0.1:8080/replication/halted
+# Between brokers, and after: no copy stopped on a storage error.
+kubectl -n felix exec felix-broker-0 -- wget -qO- http://127.0.0.1:8080/metrics | grep felix_broker_raft_shards_stopped
 ```
 
-`[]` is the answer to want. A release that changes `INTERNAL_VERSION` is not
+You want `0`. A release that changes `INTERNAL_VERSION` is not
 rolling: scale brokers to zero, upgrade, scale back.
 
 From 0.7 to 0.8 nothing rolls. A 0.8 control-plane pod refuses its 0.7
@@ -430,13 +461,12 @@ kubectl -n felix delete pvc data-felix-broker-2 --wait=false
 kubectl -n felix delete pod felix-broker-2
 ```
 
-It is done when the replacement is ready, `felix_broker_replication_lag_records`
-on each leader it follows has fallen to where it was before, and
-`/replication/halted` is empty on every broker:
+It is done when the replacement is ready and
+`felix_broker_raft_shards_stopped_on_storage_error` is `0` on every broker:
 
 ```bash
 for i in 0 1 2; do
-  kubectl -n felix exec felix-broker-$i -- wget -qO- http://127.0.0.1:8080/replication/halted
+  kubectl -n felix exec felix-broker-$i -- wget -qO- http://127.0.0.1:8080/metrics | grep felix_broker_raft_shards_stopped
 done
 ```
 
@@ -499,4 +529,4 @@ by symptom.
 - **Control-plane HA**: [what the database must provide](/deployment/control-plane-ha/)
 - **Graceful shutdown**: [what the probes and drain do](/deployment/graceful-shutdown/)
 - **Configure fully**: [Configuration Reference](/reference/configuration/)
-- **Secure deployment**: [Security Guide](/features/security/)
+- **Secure deployment**: [Hardening a deployment](/security/hardening/)

@@ -3,16 +3,17 @@
 //! up to what it has applied.
 
 use felix_broker::{
-    Broker, BrokerError, ConsistencyLevel, DeliveryEnvelope, ReadBound, StartPosition,
+    Attribution, Broker, BrokerError, ConsistencyLevel, DeliveryEnvelope, ReadBound, StartPosition,
     StreamHandle, StreamMetadata, SubscriptionGuard, SubscriptionReceiver,
 };
 use felix_storage::EphemeralCache;
+use felix_storage::log::{AppendOnlyLog, CondPiece, ReadRange, RecordMark};
 use tokio::sync::oneshot;
 
 use super::super::deliver::{Proposed, settled};
 use super::super::lease;
-use super::super::propose::Unacknowledged;
-use super::commit::{Led, led, lost};
+use super::super::propose::{Heard, Unacknowledged};
+use super::commit::{Led, led, led_with, lost};
 use super::propose::cut_after_first;
 use super::*;
 use crate::engine::{CommitError, Written};
@@ -290,6 +291,62 @@ async fn a_batch_committed_after_its_timeout_goes_out_before_the_next() {
     led.cluster.stop().await;
 }
 
+/// **Publishes dropped while their leader cannot commit leave no task or
+/// waiter behind once the shard closes.** The commit wait behind a delivery
+/// has no deadline, so nothing but the commit, a lost leadership or the
+/// member's stop ends it; a dropped publisher's delivery runs on a task of
+/// its own until one does. Closing the stream ends its release of the gaps
+/// they leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publishes_dropped_on_a_leader_that_cannot_commit_end_when_the_shard_closes() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    // Only the publishes run here, so its live tasks are theirs.
+    let publishers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    led.cut_followers();
+    let mut publishing = Vec::new();
+    for _ in 0..8 {
+        let proposed = led.engine.publish(
+            &broker,
+            &handle,
+            &shard(0),
+            None,
+            vec![Bytes::from_static(b"never")],
+            AckAt::Flushed,
+            AnswerAt::Commit,
+            PATIENCE,
+        );
+        publishing.push(publishers.spawn(proposed.expect("proposed").complete()));
+    }
+    // The publishers' connections drop before any commit.
+    for publish in &publishing {
+        publish.abort();
+    }
+    for publish in publishing {
+        assert!(publish.await.expect_err("aborted").is_cancelled());
+    }
+    let metrics = publishers.metrics();
+    assert!(
+        metrics.num_alive_tasks() > 0,
+        "the deliveries ended before the shard closed"
+    );
+
+    let runtime = led.cluster.runtime(&led.leader.broker);
+    assert!(runtime.close(&shard(0)).await, "the shard was open");
+    // As a broker closes a shard: its group, then the stream's state, whose
+    // release of held batches ends with it.
+    let close = broker.close_stream_shard("t", "ns", "orders", 0, None);
+    close.await.expect("closed");
+    eventually(|| (metrics.num_alive_tasks() == 0).then_some(())).await;
+    publishers.shutdown_background();
+    led.cluster.stop().await;
+}
+
 /// **Offsets the log used for entries holding no record reach subscribers
 /// as skipped.** A new group's first entries are its membership and the
 /// leader's blank entry; reported as nothing, the first record would arrive
@@ -345,7 +402,7 @@ async fn a_batch_admitted_at_another_term_is_not_written() {
 
     let outcome = at(term - 1, b"stale").await.expect("joined");
     assert!(
-        matches!(outcome, Err(CommitError::LeadershipLost { .. })),
+        matches!(outcome, Err(CommitError::NotAppended { .. })),
         "{outcome:?}"
     );
     nothing(&mut receiver).await;
@@ -399,14 +456,14 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
         };
         let batch = Proposed {
             skips: None,
-            shard: shard(0),
+            group: engine.looked_up(&shard(0)),
             term: Some(term),
             count: 2,
             timeout: PATIENCE,
             on_lease: None,
             on_majority: None,
         };
-        settled(engine, batch, written)
+        settled(batch, written)
     });
     let outcome = proposed.expect("proposed").complete().await;
     assert!(
@@ -525,7 +582,7 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
             producer: None,
             publisher: None,
         };
-        let written = engine.propose_reaching(&shard(0), batch);
+        let written = engine.propose_reaching(&shard(0), batch, Heard::Written);
         let written = async move {
             let written = written.await;
             let _ = landing.send(());
@@ -534,14 +591,14 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
         };
         let batch = Proposed {
             skips: None,
-            shard: shard(0),
+            group: engine.looked_up(&shard(0)),
             term,
             count: 1,
             timeout: PATIENCE,
             on_lease: Some((AckAt::Flushed, on_lease)),
             on_majority: None,
         };
-        settled(engine, batch, written)
+        settled(batch, written)
     });
     let proposed = proposed.expect("proposed").answer_at(answered);
     Held {
@@ -699,7 +756,7 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
     let (on_lease, mut answered) = oneshot::channel();
     let batch = Proposed {
         skips: None,
-        shard: shard(0),
+        group: led.engine.looked_up(&shard(0)),
         term: Some(written.generation + 1),
         count: 1,
         timeout: PATIENCE,
@@ -709,7 +766,7 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
     let admitted = led.engine.admit_local_ack(&shard(0), written.generation);
     admitted.expect("the lease holds");
     let landed = async move { Ok::<_, Unacknowledged>(written) };
-    let outcome = settled(led.engine.clone(), batch, landed).await;
+    let outcome = settled(batch, landed).await;
     assert!(outcome.is_err(), "settled at another term");
     assert_eq!(
         answered.try_recv(),
@@ -881,6 +938,39 @@ async fn a_followers_subscriber_gets_what_its_member_applied() {
         ]
     );
     nothing(&mut receiver).await;
+    led.cluster.stop().await;
+}
+
+/// **A follower's fanout runs on the broker runtime, not its group's
+/// thread.** A pass can hand a page of records to many subscribers without
+/// yielding, and every group on the thread would wait behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_fanout_runs_off_its_group_thread() {
+    let threads = RuntimeConfig {
+        group_threads: 2,
+        ..timers()
+    };
+    let mut led = led_with(threads).await;
+    let follower = led.followers().next().expect("a follower");
+    assert!(
+        !led.cluster
+            .runtime(&follower)
+            .group_thread_loads()
+            .is_empty()
+    );
+    let (broker, _handle) = broker_on_log_of(&led, &follower).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let one = led.cluster.write(0, b"one").await;
+    assert_eq!(
+        records(&mut receiver, 1).await,
+        [(one, Bytes::from_static(b"one"))]
+    );
+    let on = super::FOLLOWED_ON.lock().clone();
+    assert!(!on.is_empty());
+    assert!(
+        on.iter().all(|name| !name.starts_with("felix-raft-group-")),
+        "ran on {on:?}"
+    );
     led.cluster.stop().await;
 }
 
@@ -1287,8 +1377,9 @@ async fn a_read_is_refused_if_the_shard_closes_while_it_waits_for_the_apply() {
     led.cluster.stop().await;
 }
 
-/// **A conditional publish of no record, or of several, proposes nothing.**
-/// No record has no offset to land at, and the condition covers one entry.
+/// **A conditional publish of no record proposes nothing, and one of
+/// several waits for its gate.** No record has no offset to land at, and
+/// several are pieces a member that predates them refuses.
 #[tokio::test]
 async fn a_conditional_publish_of_other_than_one_record_is_refused() {
     let mut led = led().await;
@@ -1315,6 +1406,61 @@ async fn a_conditional_publish_of_other_than_one_record_is_refused() {
         publish_at(two),
         Err(BrokerError::NotOnEngineStream { .. })
     ));
+    led.cluster.stop().await;
+}
+
+/// The marks every member's log holds from `start`, once it has `count`
+/// records there.
+async fn marks_on_every_member(led: &Led, start: u64, count: usize) -> Vec<Vec<RecordMark>> {
+    let mut all = Vec::new();
+    for log in led.cluster.logs.values() {
+        eventually(|| (log.durable_offset() >= start + count as u64).then_some(())).await;
+        let read = ReadRange {
+            start,
+            max_bytes: 1 << 20,
+        };
+        let page = log.read_range(read).await.expect("read");
+        all.push(page.records.iter().take(count).map(|r| r.mark).collect());
+    }
+    all
+}
+
+/// **A conditional batch of several records is kept whole at its offsets,
+/// or blanked whole, on every member.** Each entry is a piece naming its
+/// place and kept only at `expected + position`, so a batch that misses
+/// its offset leaves no record of it on any member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_batch_is_kept_or_blanked_whole_on_every_member() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    broker.allow_raft_conditional_batches_when(|| true);
+    let at = led.committed + 1;
+    let publish_at = |payloads: &[&'static [u8]], expected: u64| {
+        let proposed = led.engine.publish_at(
+            &broker,
+            &handle,
+            &shard(0),
+            None,
+            payloads.iter().copied().map(Bytes::from_static).collect(),
+            Default::default(),
+            expected,
+            AckAt::Flushed,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    };
+    let landed = publish_at(&[b"a", b"b", b"c"], at).await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at, at + 2)));
+    let piece = |position| RecordMark::CondPiece(CondPiece { position, len: 3 });
+    for marks in marks_on_every_member(&led, at, 3).await {
+        assert_eq!(marks, [piece(0), piece(1), piece(2)]);
+    }
+
+    let refused = publish_at(&[b"x", b"y"], at).await.expect("joined");
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 5 }));
+    for marks in marks_on_every_member(&led, at + 3, 2).await {
+        assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
+    }
     led.cluster.stop().await;
 }
 
@@ -1400,6 +1546,47 @@ async fn a_trim_entry_is_counted_as_skipped() {
     let envelope = next(&mut receiver).await;
     assert_eq!(envelope.base_offset(), Some(at + 2));
     assert_eq!(envelope.skipped_before(), 1, "the trim's offset was a drop");
+    led.cluster.stop().await;
+}
+
+/// **A conditional batch of three blanked off its offset goes through the
+/// hold as a blank of three.** The next record goes out after it with the
+/// three offsets reported as skipped, not as a drop. On Raft that count
+/// comes from the engine; how far the blank moves the stream is checked in
+/// `stream/state/tests.rs`, `a_blanked_batch_of_three_releases_three_offsets`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blanked_batch_of_three_is_skipped_by_the_next_record() {
+    let mut led = led().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_conditional_batches_when(|| true);
+    let (mut receiver, _guard) = subscriber(&broker).await;
+
+    let at = led.committed + 1;
+    let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
+    let outcome = first.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at, at)));
+    let proposed = led.engine.publish_at(
+        &broker,
+        &handle,
+        &shard(0),
+        None,
+        vec![Bytes::from_static(b"x"); 3],
+        Default::default(),
+        at,
+        AckAt::Flushed,
+        PATIENCE,
+    );
+    let refused = proposed.expect("proposed").complete().await;
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 4 }));
+
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at + 4, at + 4)));
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(at));
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(at + 4));
+    assert_eq!(envelope.skipped_before(), 3, "the blanked batch's offsets");
     led.cluster.stop().await;
 }
 
@@ -1678,6 +1865,13 @@ async fn records_between_group_entries_in_one_apply_run_count_no_drop() {
             .await
             .expect("written");
     }
+    // Released with the tail still uncommitted, the applier takes the run
+    // in pieces as the commits land, and it never outgrows the history.
+    eventually(|| {
+        let status = led.cluster.runtime(&led.leader.broker).status(&shard(0))?;
+        (status.last_index.is_some() && status.committed == status.last_index).then_some(())
+    })
+    .await;
     drop(held);
 
     // The claim only matters if the run outgrows what a bounded history
@@ -1701,4 +1895,188 @@ async fn records_between_group_entries_in_one_apply_run_count_no_drop() {
         previous = Some(offset);
     }
     led.cluster.stop().await;
+}
+
+/// A future that counts its polls: one per wake of the task running it.
+struct Counted<F> {
+    run: std::pin::Pin<Box<F>>,
+    polls: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<F: std::future::Future> std::future::Future for Counted<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.polls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.run.as_mut().poll(cx)
+    }
+}
+
+/// **A publish answered at its commit wakes its publisher at the write and
+/// at the commit, not for the flush in between, and is fanned out in order
+/// after its answer.** The commit covers the flush, so waiting on both is
+/// one more wake per publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_answered_at_its_commit_does_not_wait_for_the_flush_too() {
+    let mut cluster = Cluster::new(true);
+    let (engine, _) = sole_voter(&mut cluster).await;
+    let (broker, handle) = broker_on(&engine).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let polls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    const PUBLISHES: u64 = 50;
+    let mut last = None;
+    for _ in 0..PUBLISHES {
+        let proposed = engine.publish(
+            &broker,
+            &handle,
+            &shard(0),
+            None,
+            vec![Bytes::from_static(b"w")],
+            AckAt::Flushed,
+            AnswerAt::Commit,
+            PATIENCE,
+        );
+        let run = Box::pin(proposed.expect("proposed").complete());
+        let polls = Arc::clone(&polls);
+        let outcome = tokio::spawn(Counted { run, polls }).await;
+        let (first, _) = outcome
+            .expect("joined")
+            .expect("committed")
+            .offsets
+            .expect("offsets");
+        let envelope = next(&mut receiver).await;
+        assert_eq!(envelope.base_offset(), Some(first));
+        assert!(last.is_none_or(|last| first == last + 1), "out of order");
+        last = Some(first);
+    }
+    let polls = polls.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        polls < 4 * PUBLISHES,
+        "{polls} polls for {PUBLISHES} publishes"
+    );
+    assert!(receiver.try_recv().is_err(), "delivered twice");
+    cluster.stop().await;
+}
+
+/// Lookups of shard groups `engine`'s runtime made while `publish` ran to
+/// its commit and its subscriber got it.
+async fn lookups_of(
+    engine: &RaftEngine,
+    receiver: &mut SubscriptionReceiver,
+    publish: impl FnOnce() -> Publishing,
+) -> u64 {
+    let before = engine.lookups();
+    let published = publish();
+    published.await.expect("joined").expect("answered");
+    // Delivered only once the batch's wait for its commit has ended.
+    next(receiver).await;
+    engine.lookups() - before
+}
+
+/// **A publish looks its shard's group up once**: its proposal, its skip
+/// count, its lease answer, its written majority and its commit wait all use
+/// the group it found. Each lookup is a read lock and a hash of the shard key.
+/// The other lookup counted is the broker's: it asks the read bound
+/// ([`RaftReads`]) before it releases the committed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_looks_its_shards_group_up_once() {
+    let mut cluster = Cluster::new(true);
+    let (engine, term) = sole_voter(&mut cluster).await;
+    tokio::time::sleep(timers().lease + Duration::from_millis(100)).await;
+    assert_eq!(engine.admit_local_ack(&shard(0), term), Ok(()));
+    let (broker, handle) = broker_on(&engine).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+
+    for (ack, answer) in [
+        (AckAt::Written, AnswerAt::Lease),
+        (AckAt::Written, AnswerAt::Majority),
+        (AckAt::Flushed, AnswerAt::Commit),
+    ] {
+        let payload = Bytes::from_static(b"once");
+        let looked = lookups_of(&engine, &mut receiver, || {
+            publish_acked(&engine, &broker, &handle, payload, ack, answer, PATIENCE)
+        })
+        .await;
+        assert_eq!(looked, 2, "{answer:?}");
+    }
+    // Looked up ahead, the publish itself looks up nothing.
+    let held = engine.shard(&shard(0)).expect("a member here");
+    let looked = lookups_of(&engine, &mut receiver, || {
+        let proposed = held.publish_with(
+            &broker,
+            &handle,
+            None,
+            vec![Bytes::from_static(b"held")],
+            Attribution::default(),
+            AckAt::Written,
+            AnswerAt::Lease,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    })
+    .await;
+    assert_eq!(looked, 1);
+    cluster.stop().await;
+}
+
+/// **A publish to a shard's group looked up before the group closed, or
+/// before another member of the shard opened in its place, is refused as a
+/// publish finding no group is, and reaches neither.** Held past the close,
+/// the old member would take a write no member of the shard serves, or
+/// answer one the new member never saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_to_a_closed_or_replaced_group_is_refused_as_with_no_group() {
+    let mut cluster = Cluster::new(true);
+    let (engine, _) = sole_voter(&mut cluster).await;
+    let (broker, handle) = broker_on(&engine).await;
+    let held = engine.shard(&shard(0)).expect("a member here");
+    let publish_held = || {
+        let proposed = held.publish_with(
+            &broker,
+            &handle,
+            None,
+            vec![Bytes::from_static(b"stale")],
+            Attribution::default(),
+            AckAt::Written,
+            AnswerAt::Lease,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    };
+
+    let runtime = cluster.runtime("a");
+    assert!(runtime.close(&shard(0)).await, "the shard was open");
+    let unheld = publish_acked(
+        &engine,
+        &broker,
+        &handle,
+        Bytes::from_static(b"none"),
+        AckAt::Written,
+        AnswerAt::Lease,
+        PATIENCE,
+    );
+    let refused = unheld.await.expect("joined").expect_err("no group");
+    assert!(
+        matches!(refused, CommitError::LeadershipLost { .. }),
+        "{refused:?}"
+    );
+    let closed = publish_held().await.expect("joined");
+    assert_eq!(closed.expect_err("closed"), refused);
+
+    // The shard's member opens again on the same log: another group.
+    let log = cluster.logs[&("a".to_string(), 0)].clone();
+    log.close().await.expect("close");
+    let log = open_log(cluster.root.path(), "a", 0, log_config());
+    cluster.logs.insert(("a".into(), 0), log.clone());
+    runtime.open(group(0), 1, log).await.expect("reopen");
+    assert!(engine.shard(&shard(0)).is_some(), "a member again");
+    assert_eq!(engine.proposals(&shard(0)), 0, "a new member");
+    let replaced = publish_held().await.expect("joined");
+    assert_eq!(replaced.expect_err("replaced"), refused);
+    assert_eq!(engine.proposals(&shard(0)), 0, "reached the new member");
+    cluster.stop().await;
 }

@@ -20,7 +20,7 @@ pub(crate) async fn run_raft_target_contract(store: Arc<dyn ControlPlaneStore>) 
     on_streams_of_its_own(store, async {
         copy_ids_write_the_target_and_only_a_change_moves_it(store).await;
         only_a_broker_in_a_raft_shards_set_reports(store).await;
-        reports_of_other_kinds_keep_the_counter(store).await;
+        a_seal_report_sent_again_keeps_the_counter(store).await;
         a_report_from_an_earlier_process_is_refused(store).await;
         a_report_from_before_a_delete_is_refused(store).await;
         each_target_is_listed_in_the_write_that_stores_it(store).await;
@@ -39,13 +39,14 @@ pub(crate) async fn run_raft_native_target_contract(store: Arc<dyn ControlPlaneS
         a_native_report_names_the_streams_incarnation(store).await;
         a_native_set_short_of_the_replica_count_takes_no_copy_id(store).await;
         a_cache_shard_started_on_raft_gets_its_target(store).await;
+        a_set_holds_until_its_group_forms(store).await;
     })
     .await;
 }
 
 /// A report for a shard that started on Raft, from the process `node` is
 /// registered as now.
-async fn try_native_report(
+pub(crate) async fn try_native_report(
     store: &dyn ControlPlaneStore,
     a: &ShardAssignment,
     node: &str,
@@ -61,8 +62,185 @@ async fn try_native_report(
             process.incarnation,
             id,
             shard_incarnation,
+            None,
         )
         .await
+}
+
+/// An active shard that started on Raft, on {broker-x, broker-y} with its
+/// first target stored and no leader reported yet, so its set is held.
+/// Registers broker-z, outside the set, which the caller deregisters.
+pub(crate) async fn held_set(store: &dyn ControlPlaneStore) -> ShardAssignment {
+    let shard = active(store, 0).await;
+    let at = Some(shard.incarnation);
+    store
+        .register_node(super::nodes::node("broker-z", 7598))
+        .await
+        .expect("register");
+    let current = store.placement_incarnation().await.expect("incarnation");
+    for node in ["broker-x", "broker-y", "broker-z"] {
+        let heard = PlacementAck {
+            incarnation: current,
+            node_incarnation: store.get_node(node).await.expect("node").status.incarnation,
+        };
+        store.record_placement_ack(node, heard).await.expect("ack");
+    }
+    try_native_report(store, &shard, "broker-x", 41, at)
+        .await
+        .expect("x");
+    try_native_report(store, &shard, "broker-y", 42, at)
+        .await
+        .expect("y");
+    let held = read(store, &shard.key).await;
+    assert!(held.holds_unformed_set());
+    held
+}
+
+/// A broker cut off from the control plane keeps forming the first target
+/// it read. A second set with its own target would let another broker form
+/// a second group beside it (#2794), so the set holds until a leader the
+/// target names reports, and only then moves.
+async fn a_set_holds_until_its_group_forms(store: &dyn ControlPlaneStore) {
+    // What the cut-off broker-x will keep reading.
+    let stale = held_set(store).await;
+    let shard = stale.clone();
+    let at = Some(shard.incarnation);
+    let first = stale.raft_target.clone().expect("first target");
+
+    let mut moved = stale.clone();
+    moved.replicas = vec!["broker-z".to_string()];
+    let refused = store.put_shard_assignment(moved.clone()).await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "a set change before the group forms: {refused:?}"
+    );
+    let _ = try_native_report(store, &shard, "broker-z", 43, at).await;
+    // A broker outside the target leads no group of it.
+    let mut report = super::raft_floors::entry(&shard, 1, 1);
+    report.voters = Some(first.members.clone());
+    let floor = |node: &'static str| {
+        let report = report.clone();
+        async move {
+            store
+                .record_raft_floors(node, vec![report])
+                .await
+                .expect("floors")
+        }
+    };
+    floor("broker-z").await;
+    assert!(store.put_shard_assignment(moved.clone()).await.is_err());
+    let held = read(store, &shard.key).await;
+    assert_eq!(
+        held.raft_target.as_ref(),
+        Some(&first),
+        "every view names one target"
+    );
+
+    floor("broker-x").await;
+    store
+        .put_shard_assignment(moved)
+        .await
+        .expect("the group formed, so its set moves");
+    // The move cleared the copy ids, so no reported voter counts yet: a step
+    // back to broker-x alone could drop the copy that holds the data before
+    // the store knows it votes (#3336).
+    let mut back = read(store, &shard.key).await;
+    back.replicas.clear();
+    assert!(
+        matches!(
+            store.put_shard_assignment(back).await,
+            Err(StoreError::Conflict(_))
+        ),
+        "a step back before the copy ids are reported"
+    );
+    // broker-y left the set but is still a kept voter. Naming itself at a
+    // huge index, it neither gets back into the voters a blank copy admits
+    // nor shuts out the reports that follow (#2909).
+    let mut removed = super::raft_floors::entry(&shard, u64::MAX / 2, 1);
+    removed.voters = Some(first.members.clone());
+    store
+        .record_raft_floors("broker-y", vec![removed])
+        .await
+        .expect("floors");
+    let after = read(store, &shard.key).await.raft_voters.expect("voters");
+    assert_eq!(after.index, 1, "a removed broker's voters");
+    // The move cleared the target; a voter already kept still reports.
+    let mut lagging = super::raft_floors::entry(&shard, 1, 1);
+    lagging.voters = Some([("broker-x".to_string(), 41)].into());
+    store
+        .record_raft_floors("broker-x", vec![lagging])
+        .await
+        .expect("floors");
+    let kept = read(store, &shard.key).await.raft_voters.expect("voters");
+    assert_eq!(kept.members.keys().collect::<Vec<_>>(), ["broker-x"]);
+    for (node, id) in [("broker-x", 41), ("broker-z", 43)] {
+        try_native_report(store, &shard, node, id, at)
+            .await
+            .expect(node);
+    }
+    let target = read(store, &shard.key).await.raft_target.expect("retarget");
+    assert_eq!(
+        target.members.keys().collect::<Vec<_>>(),
+        ["broker-x", "broker-z"]
+    );
+    // The group's membership carries the first target's version and its
+    // leader takes only a newer one, so the count goes on past the move.
+    assert!(
+        target.counter > first.counter,
+        "the target after a set change is at {}, the dropped one was at {}",
+        target.counter,
+        first.counter
+    );
+
+    // The group has not reported adding broker-z, so a set of broker-z
+    // alone would name only a broker it never reached (#2905). That holds
+    // with broker-z's target stored, and against a late report of the old
+    // voters, until a leader reports the new ones.
+    let mut alone = read(store, &shard.key).await;
+    alone.leader = "broker-z".to_string();
+    alone.replicas.clear();
+    assert!(
+        matches!(
+            store.put_shard_assignment(alone.clone()).await,
+            Err(StoreError::Conflict(_))
+        ),
+        "a step the reported voters keep no majority of"
+    );
+    // A broker that lists itself among the voters, outside the target,
+    // leads no group of it, and its voters would let the step through.
+    let mut outsider = super::raft_floors::entry(&shard, 1, 1);
+    let mut listed = target.members.clone();
+    listed.insert("broker-q".to_string(), 9);
+    outsider.voters = Some(listed);
+    store
+        .record_raft_floors("broker-q", vec![outsider])
+        .await
+        .expect("floors");
+    assert!(
+        matches!(
+            store.put_shard_assignment(alone.clone()).await,
+            Err(StoreError::Conflict(_))
+        ),
+        "voters from outside the target"
+    );
+    let mut applied = super::raft_floors::entry(&shard, 2, 1);
+    applied.voters = Some(target.members.clone());
+    let mut late = super::raft_floors::entry(&shard, 1, 1);
+    late.voters = Some(first.members.clone());
+    store
+        .record_raft_floors("broker-x", vec![applied])
+        .await
+        .expect("floors");
+    store
+        .record_raft_floors("broker-x", vec![late])
+        .await
+        .expect("floors");
+    store
+        .put_shard_assignment(alone)
+        .await
+        .expect("the group reported broker-z, so the step goes ahead");
+    clear(store).await;
+    store.delete_node("broker-z").await.expect("deregister");
 }
 
 async fn a_shard_started_on_raft_gets_its_target(store: &dyn ControlPlaneStore) {
@@ -116,7 +294,8 @@ async fn a_native_report_names_the_streams_incarnation(store: &dyn ControlPlaneS
 }
 
 /// The control plane checks the set against the stream's replica count
-/// itself: a broker's view of placement may be stale.
+/// itself: a broker's view of placement may be stale. Once placement writes
+/// the set in full, the members' copy ids store a target.
 async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &dyn ControlPlaneStore) {
     next_stream();
     seed_with_replicas(store, 3).await;
@@ -128,7 +307,57 @@ async fn a_native_set_short_of_the_replica_count_takes_no_copy_id(store: &dyn Co
     let stored = read(store, &shard.key).await;
     assert!(stored.raft_copy_ids.is_empty());
     assert!(stored.raft_ordered.is_none(), "no list starts either");
+
+    // Placement's fill (#3331): the full set in one write, here without
+    // broker-x, as when the lone placed leader is down. broker-x is in no
+    // set now, so it reports nothing, and the new members settle a target.
+    for (node, port) in [("broker-z", 7598), ("broker-w", 7599)] {
+        store
+            .register_node(super::nodes::node(node, port))
+            .await
+            .expect("register");
+    }
+    let mut filled = stored.clone();
+    filled.leader = "broker-y".to_string();
+    filled.replicas = vec!["broker-z".to_string(), "broker-w".to_string()];
+    let filled = store.put_shard_assignment(filled).await.expect("the fill");
+    let current = store.placement_incarnation().await.expect("incarnation");
+    for node in ["broker-x", "broker-y", "broker-z", "broker-w"] {
+        let heard = PlacementAck {
+            incarnation: current,
+            node_incarnation: store.get_node(node).await.expect("node").status.incarnation,
+        };
+        store.record_placement_ack(node, heard).await.expect("ack");
+    }
+    let at = Some(filled.incarnation);
+    assert!(
+        try_native_report(store, &filled, "broker-x", 62, at)
+            .await
+            .is_err(),
+        "the dropped leader is in no set"
+    );
+    for (node, id) in [("broker-y", 63), ("broker-z", 64), ("broker-w", 65)] {
+        try_native_report(store, &filled, node, id, at)
+            .await
+            .expect(node);
+    }
+    let settled = read(store, &shard.key).await;
+    assert_eq!(
+        settled
+            .raft_target
+            .as_ref()
+            .map(|target| target.members.clone()),
+        Some(BTreeMap::from([
+            ("broker-w".to_string(), 65),
+            ("broker-y".to_string(), 63),
+            ("broker-z".to_string(), 64),
+        ])),
+        "{settled:?}"
+    );
     clear(store).await;
+    for node in ["broker-z", "broker-w"] {
+        store.delete_node(node).await.expect("deregister");
+    }
     next_stream();
     seed(store).await;
 }
@@ -260,6 +489,7 @@ async fn try_report(
             process.incarnation,
             id,
             None,
+            None,
         )
         .await
 }
@@ -298,7 +528,7 @@ async fn copy_ids_write_the_target_and_only_a_change_moves_it(store: &dyn Contro
 async fn only_a_broker_in_a_raft_shards_set_reports(store: &dyn ControlPlaneStore) {
     let shard = switched(store).await;
     let err = store
-        .record_raft_copy_id(&shard.key, "broker-z", 1, 1, 1, None)
+        .record_raft_copy_id(&shard.key, "broker-z", 1, 1, 1, None, None)
         .await
         .expect_err("not in the set");
     assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
@@ -336,6 +566,7 @@ async fn a_report_from_an_earlier_process_is_refused(store: &dyn ControlPlaneSto
             before.registered_at_millis,
             before.incarnation,
             41,
+            None,
             None,
         )
         .await
@@ -375,6 +606,7 @@ async fn a_report_from_before_a_delete_is_refused(store: &dyn ControlPlaneStore)
             old.incarnation,
             51,
             None,
+            None,
         )
         .await
         .expect_err("a process from before the delete");
@@ -386,8 +618,8 @@ async fn a_report_from_before_a_delete_is_refused(store: &dyn ControlPlaneStore)
     clear(store).await;
 }
 
-/// A seal report sent again and a replica report leave the target as it is.
-async fn reports_of_other_kinds_keep_the_counter(store: &dyn ControlPlaneStore) {
+/// A seal report sent again leaves the target as it is.
+async fn a_seal_report_sent_again_keeps_the_counter(store: &dyn ControlPlaneStore) {
     let shard = switched(store).await;
     report(store, &shard, "broker-x", 21).await;
     report(store, &shard, "broker-y", 22).await;
@@ -396,12 +628,6 @@ async fn reports_of_other_kinds_keep_the_counter(store: &dyn ControlPlaneStore) 
         .accept_seal_report(&shard.key, both(shard.generation), "broker-x")
         .await
         .expect("report again");
-    let _ = store
-        .record_replica_report(
-            super::replica_reports::report(shard.key.shard, shard.generation, &["broker-y"], 0),
-            "broker-x",
-        )
-        .await;
     assert_eq!(read(store, &shard.key).await, before);
     clear(store).await;
 }

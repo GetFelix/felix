@@ -127,6 +127,7 @@ async fn compaction_moves_neither_the_sum_nor_the_offsets() {
     // And the whole thing still reopens to the same answer: the checkpoint on
     // disk is the fold, restated.
     store.shutdown().await.expect("shutdown");
+    drop((shard, store));
     let reopened = CounterStore::open(dir.path(), config()).expect("reopen");
     assert_eq!(
         reopened.get(T, NS, C, 0, "hot").await.expect("get"),
@@ -173,7 +174,7 @@ async fn adds_do_not_wait_on_a_slow_compaction() {
 async fn a_crash_mid_compaction_keeps_every_sum() {
     let dir = tempfile::tempdir().expect("tempdir");
     let keys = 3 * crate::compaction::COPY_BATCH;
-    {
+    let dir = {
         let store = store(dir.path());
         for round in 0..3i64 {
             for key in 0..keys {
@@ -191,7 +192,9 @@ async fn a_crash_mid_compaction_keeps_every_sum() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         pass.abort();
         let _ = pass.await;
-    }
+        store.compactor.kill().await;
+        crate::disk_log::dir_lock::crash_image(dir.path())
+    };
 
     let expected = |key: usize| 3 + 3 * key as i64;
     let reopened = store(dir.path());
@@ -213,6 +216,7 @@ async fn a_crash_mid_compaction_keeps_every_sum() {
         .expect("a later pass finishes the job");
     assert!(shard.current_log().await.base_offset() >= tail_before);
     reopened.shutdown().await.expect("shutdown");
+    drop((shard, reopened));
 
     let again = store(dir.path());
     for key in 0..keys {
@@ -321,7 +325,7 @@ async fn the_fold_steps_over_membership_and_counter_records() {
         headers: None,
     })
     .collect();
-    log.append_v9_for_tests(&records, 1)
+    log.append_at_generation_for_tests(&records, 1)
         .await
         .expect("append behind the fold");
 
@@ -499,4 +503,108 @@ async fn opens_only_the_registered_incarnation() {
         store.dirs_on_disk(T, NS, C).await.expect("dirs"),
         vec![(0, 3)]
     );
+}
+
+/// **A store left to engines opens no counter log**: an add is refused and
+/// no directory is made.
+#[tokio::test]
+async fn a_store_left_to_engines_opens_no_counter_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store(dir.path());
+    store.leave_to_engines();
+    store
+        .add(T, NS, C, 0, "k", 1)
+        .await
+        .expect_err("opened a log");
+    assert!(
+        store
+            .dirs_on_disk(T, NS, C)
+            .await
+            .expect("listed")
+            .is_empty(),
+        "made a directory"
+    );
+}
+
+/// **Both counter ops round trip through their on-disk bytes**, at the
+/// extremes of the value range and with an empty or multi-byte key.
+#[test]
+fn counter_records_round_trip() {
+    for op in [
+        CounterOp::Delta {
+            key: "k".to_string(),
+            delta: -1,
+        },
+        CounterOp::Delta {
+            key: String::new(),
+            delta: i64::MIN,
+        },
+        CounterOp::Checkpoint {
+            key: "zähler".to_string(),
+            sum: i64::MAX,
+        },
+    ] {
+        let bytes = op.encode();
+        assert_eq!(bytes[0], record::VERSION);
+        assert_eq!(CounterOp::decode(&bytes).expect("decode"), op);
+    }
+}
+
+/// The corruption a counter record's bytes decode to.
+fn refused(bytes: Vec<u8>) -> (&'static str, u64, String) {
+    let err = CounterOp::decode(&bytes::Bytes::from(bytes)).expect_err("refused");
+    let message = err.to_string();
+    match err.kind {
+        crate::CorruptionKind::CounterRecord { detail, found } => (detail, found, message),
+        other => panic!("not a counter record corruption: {other:?}"),
+    }
+}
+
+/// **Every way a counter record can be unreadable is refused, never guessed
+/// at**: a short header, another version, a key length that disagrees with
+/// the record, a key that is not UTF-8, and an unknown op. A counter folded
+/// over a misread record would be wrong forever after.
+#[test]
+fn unreadable_counter_records_are_refused() {
+    let good = CounterOp::Delta {
+        key: "key".to_string(),
+        delta: 7,
+    }
+    .encode()
+    .to_vec();
+
+    let (detail, found, message) = refused(good[..record::HEADER_LEN - 1].to_vec());
+    assert_eq!(detail, "is shorter than its fixed header");
+    assert_eq!(found, record::HEADER_LEN as u64 - 1);
+    assert_eq!(
+        message,
+        format!(
+            "counter record is shorter than its fixed header ({})",
+            record::HEADER_LEN - 1
+        )
+    );
+
+    let mut other_version = good.clone();
+    other_version[0] = record::VERSION + 1;
+    let (detail, found, _) = refused(other_version);
+    assert_eq!(detail, "version is not readable by this build");
+    assert_eq!(found, u64::from(record::VERSION + 1));
+
+    let mut long_key = good.clone();
+    long_key.push(b'!');
+    let (detail, found, _) = refused(long_key);
+    assert_eq!(detail, "key length does not match the record");
+    assert_eq!(found, 3, "the length the record claims");
+
+    let mut not_utf8 = good.clone();
+    let at = not_utf8.len() - 1;
+    not_utf8[at] = 0xff;
+    let (detail, _, _) = refused(not_utf8);
+    assert_eq!(detail, "key is not valid UTF-8");
+
+    let mut unknown_op = good;
+    unknown_op[1] = 9;
+    let (detail, found, _) = refused(unknown_op);
+    assert_eq!(detail, "op is not one this build knows");
+    assert_eq!(found, 9);
 }

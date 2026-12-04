@@ -207,6 +207,13 @@ impl Owner {
                 readmitted: Default::default(),
                 target: None,
                 targets_withheld: false,
+                raft_formed: None,
+                raft_voters: None,
+                raft_bases: None,
+                raft_seed: None,
+                raft_floor: None,
+                move_reason: None,
+                placed: None,
             },
         )]
         .into_iter()
@@ -233,7 +240,6 @@ impl Owner {
             // No quorum marks: these exercise forwarding itself, and every
             // stream here is leader-acknowledged.
             Arc::new(felix_broker_service::shards::routing::StreamEngine::new(
-                None,
                 Some(Arc::clone(&self.ingress)),
             )),
             Arc::clone(&self.router),

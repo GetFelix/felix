@@ -95,6 +95,17 @@ impl Cluster {
             .with_context(|| format!("publish to {stream} via {node_id}"))
     }
 
+    /// Publish through `node_id` and answer the log offset the broker acked.
+    pub async fn publish_acked_via(
+        &self,
+        node_id: &str,
+        stream: &str,
+        payload: Vec<u8>,
+    ) -> Result<Option<u64>> {
+        self.publish_through(node_id, stream, payload, &self.client_token())
+            .await
+    }
+
     /// Publish through whichever broker in the cluster answers, the way an
     /// application with a seed list would.
     pub async fn publish_via_any(&self, stream: &str, payload: Vec<u8>) -> Result<()> {
@@ -141,6 +152,46 @@ impl Cluster {
             .await
             .with_context(|| format!("publish to {stream} key {key:?} via {node_id}"))
             .map(|_| ())
+    }
+
+    /// Wait until every shard of `stream` has taken a publish through its
+    /// owner.
+    ///
+    /// `Cluster::start` proves shard 0 serves; a shard past it can still be
+    /// between its fence and serving, and a test that counts forwards would
+    /// see its first batches forwarded. One `harness-probe` record is written
+    /// to each shard past 0, so a test that reads the shards back skips that
+    /// payload, as it already does for shard 0. Assumes the stream's default
+    /// key-to-shard mapping.
+    pub async fn await_every_shard_serving(&self, stream: &str, shards: u32) -> Result<()> {
+        for shard in 1..shards {
+            let key = (0u32..)
+                .map(|n| format!("harness-probe-{n}"))
+                .find(|key| felix_wire::routing::shard_for(shards, Some(key.as_bytes())) == shard)
+                .expect("a key for every shard");
+            crate::wait::until(
+                super::READY_TIMEOUT,
+                &format!("shard {shard} of {stream} to take a publish"),
+                || {
+                    let key = key.clone();
+                    async move {
+                        let Ok(owner) = self.shard_owner_of("stream", stream, shard).await else {
+                            return false;
+                        };
+                        self.publish_keyed_via(
+                            &owner,
+                            stream,
+                            key.as_bytes(),
+                            b"harness-probe".to_vec(),
+                        )
+                        .await
+                        .is_ok()
+                    }
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Publish with a routing key, waiting out the window where two brokers
@@ -262,6 +313,80 @@ impl Cluster {
             .await
             .with_context(|| format!("replay {stream} on {node_id}"))?;
         Ok((client, subscription))
+    }
+
+    /// Everything `node_id` replays from the start of `stream`: one whole
+    /// replay, read until nothing has come for `quiet`.
+    ///
+    /// A broker may refuse the subscribe, or end the subscription part way
+    /// through the history, while it is still settling (a follower that
+    /// cannot pass its read barrier, a leader whose term is not open). Both
+    /// are retryable, and what was read before the end is a prefix, not what
+    /// the broker holds. So the replay is started again, for up to `within`,
+    /// until one runs to its end. See [`crate::replay::drain`].
+    pub async fn whole_replay_on(
+        &self,
+        node_id: &str,
+        stream: &str,
+        quiet: Duration,
+        within: Duration,
+    ) -> Result<Vec<felix_client::Event>> {
+        self.whole_replay(node_id, stream, None, quiet, within)
+            .await
+    }
+
+    /// [`Self::whole_replay_on`] for one shard of a stream.
+    pub async fn whole_replay_of_shard(
+        &self,
+        node_id: &str,
+        stream: &str,
+        shard: u32,
+        quiet: Duration,
+        within: Duration,
+    ) -> Result<Vec<felix_client::Event>> {
+        self.whole_replay(node_id, stream, Some(shard), quiet, within)
+            .await
+    }
+
+    async fn whole_replay(
+        &self,
+        node_id: &str,
+        stream: &str,
+        shard: Option<u32>,
+        quiet: Duration,
+        within: Duration,
+    ) -> Result<Vec<felix_client::Event>> {
+        let within = crate::wait::budget(within);
+        let deadline = Instant::now() + within;
+        loop {
+            let opened = match shard {
+                Some(shard) => self.replay_shard(node_id, stream, shard).await,
+                None => self.replay_on(node_id, stream).await,
+            };
+            // The connection is held until the replay is read.
+            let read = match opened {
+                Ok((_client, mut subscription)) => {
+                    crate::replay::drain(&mut subscription, quiet).await
+                }
+                Err(err) => Err(err),
+            };
+            match read {
+                Ok(events) => return Ok(events),
+                // Only a refusal or a lost subscription is the broker asking for
+                // a fresh subscribe; a clean end after a prefix is a defect.
+                Err(err) if err.downcast_ref::<crate::replay::ReplayEnded>().is_some() => {
+                    return Err(err.context(format!(
+                        "{node_id} ended a replay of {stream} cleanly before its end"
+                    )));
+                }
+                Err(err) if Instant::now() >= deadline => {
+                    return Err(err.context(format!(
+                        "{node_id} served no whole replay of {stream} within {within:?}"
+                    )));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
     }
 
     /// Replay one shard of a stream from the broker that owns it.

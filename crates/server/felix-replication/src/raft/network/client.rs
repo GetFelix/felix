@@ -1,0 +1,418 @@
+//! openraft's client to one member of one group.
+//!
+//! It keeps up to [`WINDOW`] appends in flight to the member, where
+//! openraft's default sends one and waits for its answer. Answers go back
+//! to openraft in the order the appends went out. See
+//! docs/per-shard-raft.md, "Appends in flight to a follower".
+//!
+//! Right after a commit, openraft sends an append with no entries whose
+//! only news is the new commit index. Such an append waits up to the
+//! runtime's `commit_hold` for the append after it, which carries the same
+//! or a later commit and so replaces it. Under load that saves one message
+//! per follower per commit; with nothing more to send, the commit goes out
+//! once the hold ends. Heartbeats do not come through here. See
+//! docs/per-shard-raft.md, "A commit goes on the next append".
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::stream::FuturesOrdered;
+use futures::{Stream, StreamExt};
+use openraft::base::{BoxFuture, BoxStream};
+use openraft::entry::RaftEntry;
+use openraft::error::{RPCError, ReplicationClosed, StreamingError};
+use openraft::network::{Backoff, RPCOption, RaftNetworkV2};
+use openraft::raft::{
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft::type_config::alias::{LogIdOf, SnapshotOf, VoteOf};
+use openraft_multi::{GroupNetworkAdapter, GroupRouter};
+
+use super::Router;
+use crate::raft::machine::SnapshotData;
+use crate::raft::types::{GroupId, MemberId, ShardTypes};
+
+type Append = AppendEntriesRequest<ShardTypes>;
+type Answer = Result<AppendResult<ShardTypes>, RPCError<ShardTypes>>;
+type LogId = LogIdOf<ShardTypes>;
+
+/// The most appends in flight to one follower. More lets a write that
+/// comes while a slow append is out go at once instead of a round trip
+/// later. Each costs the peer link a request slot, and each lost one ends
+/// the stream and is sent again (see [`Lane::answer`]).
+const WINDOW: usize = crate::peer::RAFT_APPEND_WINDOW;
+
+/// Streams ended on an answer that came behind an acknowledgement in the same
+/// stream, by whether it was a refusal or an error. Each costs a resend.
+const ENDED_BEHIND_ACK_TOTAL: &str = "felix_broker_raft_append_ended_behind_ack_total";
+
+pub(crate) struct Client {
+    pub(super) adapter: GroupNetworkAdapter<ShardTypes, GroupId, Router>,
+    /// The same member, for appends sent side by side.
+    pub(super) target: Arc<Target>,
+    /// The longest an append with no entries waits for the next one.
+    pub(super) hold: Duration,
+}
+
+/// One member of one group, which appends go to.
+pub(super) struct Target {
+    pub(super) router: Router,
+    pub(super) to: MemberId,
+    pub(super) group: GroupId,
+}
+
+/// Sends one append and waits for its answer. Callers run several at once.
+trait Appender: Send + Sync + 'static {
+    fn append(&self, rpc: Append, option: RPCOption) -> impl Future<Output = Answer> + Send;
+}
+
+impl Appender for Target {
+    fn append(&self, rpc: Append, option: RPCOption) -> impl Future<Output = Answer> + Send {
+        GroupRouter::append_entries(
+            &self.router,
+            self.to.clone(),
+            self.group.clone(),
+            rpc,
+            option,
+        )
+    }
+}
+
+impl RaftNetworkV2<ShardTypes> for Client {
+    type SnapshotData = SnapshotData;
+
+    async fn append_entries(&mut self, rpc: Append, option: RPCOption) -> Answer {
+        RaftNetworkV2::append_entries(&mut self.adapter, rpc, option).await
+    }
+
+    fn stream_append<'s, S>(
+        &'s mut self,
+        input: S,
+        option: RPCOption,
+    ) -> BoxFuture<'s, Result<BoxStream<'s, Answer>, RPCError<ShardTypes>>>
+    where
+        S: Stream<Item = Append> + Send + Unpin + 'static,
+    {
+        let hold = self.hold;
+        stream_append(Arc::clone(&self.target), input, option, hold, WINDOW)
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<ShardTypes>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<ShardTypes>, RPCError<ShardTypes>> {
+        self.adapter.vote(rpc, option).await
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<ShardTypes>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<ShardTypes>, RPCError<ShardTypes>> {
+        self.adapter.pre_vote(rpc, option).await
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<ShardTypes>,
+        snapshot: SnapshotOf<ShardTypes, SnapshotData>,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<ShardTypes>, StreamingError<ShardTypes>> {
+        self.adapter
+            .full_snapshot(vote, snapshot, cancel, option)
+            .await
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<ShardTypes>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<ShardTypes>, RPCError<ShardTypes>> {
+        self.adapter.transfer_leader(req, option).await
+    }
+
+    fn backoff(&self) -> Option<Backoff> {
+        self.adapter.backoff()
+    }
+}
+
+/// openraft's requests, with the entry-less ones that a later request
+/// replaces taken out.
+struct Appends<S> {
+    input: S,
+    /// A request taken from `input` while holding, that did not replace
+    /// the held one.
+    next: Option<Append>,
+    /// `input` has ended and must not be polled again.
+    ended: bool,
+    hold: Duration,
+}
+
+impl<S: Stream<Item = Append> + Unpin> Appends<S> {
+    async fn next(&mut self) -> Option<Append> {
+        let mut held = match self.next.take() {
+            Some(append) => append,
+            None if self.ended => return None,
+            None => match self.input.next().await {
+                Some(append) => append,
+                None => {
+                    self.ended = true;
+                    return None;
+                }
+            },
+        };
+        if !held.entries.is_empty() {
+            return Some(held);
+        }
+        // Dropping `input.next()` at the deadline loses nothing: the stream
+        // keeps the request it was building and hands it over next time.
+        let until = tokio::time::Instant::now() + self.hold;
+        while !self.ended {
+            match tokio::time::timeout_at(until, self.input.next()).await {
+                Err(_) => break,
+                Ok(None) => self.ended = true,
+                Ok(Some(next)) if replaces(&next, &held) => {
+                    let entries = !next.entries.is_empty();
+                    held = next;
+                    if entries {
+                        break;
+                    }
+                }
+                Ok(Some(next)) => {
+                    self.next = Some(next);
+                    break;
+                }
+            }
+        }
+        Some(held)
+    }
+}
+
+/// The requests the lane has taken from `input`, handed back with the
+/// next one. Owning the requests lets a pull still waiting on openraft
+/// survive an answer coming in first.
+async fn pull<S: Stream<Item = Append> + Unpin>(
+    mut appends: Appends<S>,
+) -> (Appends<S>, Option<Append>) {
+    let next = appends.next().await;
+    (appends, next)
+}
+
+type Sending = futures::future::BoxFuture<'static, (Option<LogId>, Option<LogId>, Answer)>;
+
+/// openraft's stream of appends to one follower, up to `window` of them in
+/// flight, with an entry-less append held for up to `hold` (see the module
+/// docs).
+struct Lane<A, S> {
+    target: Arc<A>,
+    option: RPCOption,
+    window: usize,
+    /// openraft's requests while no pull is under way; `None` while one is,
+    /// and once `input` has ended.
+    appends: Option<Appends<S>>,
+    pulling: Option<futures::future::BoxFuture<'static, (Appends<S>, Option<Append>)>>,
+    /// The appends sent and not yet answered, each with its range, in the
+    /// order they went out.
+    sent: FuturesOrdered<Sending>,
+    /// An append with no entries, kept back while others are in flight. It
+    /// would go on another stream than theirs and could arrive first, to be
+    /// refused; held, the next append usually replaces it.
+    held: Option<Append>,
+    /// An answer of this stream acknowledged its append whole.
+    acked: bool,
+    /// When each append in `sent` went out, in the same order.
+    sent_at: std::collections::VecDeque<tokio::time::Instant>,
+    /// The last round trip of an append answered whole. While answers come
+    /// within it, the next append waits for the one before, as openraft's
+    /// own client does, and so carries every entry that came meanwhile;
+    /// sent ahead, each would carry one, which costs more than it saves
+    /// under steady load. Only an answer out twice this long opens the
+    /// window: round trips vary by more than that under load.
+    round_trip: Duration,
+}
+
+impl<A, S> Lane<A, S>
+where
+    A: Appender,
+    S: Stream<Item = Append> + Send + Unpin + 'static,
+{
+    /// The next answer for openraft, and whether the stream goes on after
+    /// it. `None` ends the stream.
+    async fn next(&mut self) -> Option<(Answer, bool)> {
+        loop {
+            if self.sent.is_empty()
+                && let Some(held) = self.held.take()
+            {
+                self.send(held);
+            }
+            let late = self.sent_at.front().map(|sent| *sent + 2 * self.round_trip);
+            let open = late.is_none_or(|late| tokio::time::Instant::now() >= late);
+            if self.pulling.is_none()
+                && self.sent.len() < self.window
+                && open
+                && let Some(appends) = self.appends.take()
+            {
+                self.pulling = Some(Box::pin(pull(appends)));
+            }
+            if self.pulling.is_none() && self.sent.is_empty() {
+                return None;
+            }
+            // Wakes the loop when the oldest answer turns late, to open the
+            // window then.
+            let wake = late.filter(|_| !open && self.appends.is_some());
+            let opens = async move {
+                match wake {
+                    Some(late) => tokio::time::sleep_until(late).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // select! builds every branch's future, disabled ones included.
+            let pulled = async {
+                match self.pulling.as_mut() {
+                    Some(pulling) => pulling.await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                Some((prev, last, answer)) = self.sent.next(), if !self.sent.is_empty() => {
+                    return self.answer(prev, last, answer);
+                }
+                () = opens => {}
+                (appends, append) = pulled => {
+                    self.pulling = None;
+                    if let Some(append) = append {
+                        self.appends = Some(appends);
+                        self.take(append);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends `append`, or holds it back if it has no entries and others are
+    /// in flight.
+    fn take(&mut self, append: Append) {
+        match self.held.take() {
+            Some(held) if replaces(&append, &held) => {}
+            Some(held) => self.send(held),
+            None => {}
+        }
+        if append.entries.is_empty() && !self.sent.is_empty() {
+            self.held = Some(append);
+        } else {
+            self.send(append);
+        }
+    }
+
+    fn send(&mut self, append: Append) {
+        let prev = append.prev_log_id;
+        let last = append.entries.last().map(|entry| entry.log_id()).or(prev);
+        let target = Arc::clone(&self.target);
+        let option = self.option.clone();
+        self.sent_at.push_back(tokio::time::Instant::now());
+        self.sent.push_back(Box::pin(async move {
+            (prev, last, target.append(append, option).await)
+        }));
+    }
+
+    /// openraft's rules for its sequential stream, applied in send order: a
+    /// whole acknowledgement lets the stream go on, anything else ends it.
+    ///
+    /// One more: after an acknowledgement in this stream, a refusal or an
+    /// error ends the stream without reaching openraft. Each append starts
+    /// where the one before ended, so the follower held the entry a refusal
+    /// says it lacks: the append got there first, or the one before it was
+    /// still on its way. openraft takes a refusal at an entry it counts as
+    /// held for a follower's log going back, which it forbids. Ended
+    /// quietly, it resends from what was acknowledged, without the backoff
+    /// an error would earn. A newer vote is always passed on.
+    fn answer(
+        &mut self,
+        prev: Option<LogId>,
+        last: Option<LogId>,
+        answer: Answer,
+    ) -> Option<(Answer, bool)> {
+        let sent_at = self.sent_at.pop_front();
+        if let Ok(Ok(acked)) = &answer {
+            debug_assert!(
+                prev <= *acked && *acked <= last,
+                "acknowledged outside the sent range"
+            );
+        }
+        if matches!(&answer, Ok(Ok(acked)) if *acked == last) {
+            self.acked = true;
+            if let Some(sent_at) = sent_at {
+                self.round_trip = sent_at.elapsed();
+            }
+            return Some((answer, true));
+        }
+        let behind =
+            self.acked && !matches!(&answer, Ok(Ok(_)) | Ok(Err(AppendError::HigherVote(_))));
+        if behind {
+            let kind = if answer.is_ok() { "refused" } else { "error" };
+            metrics::counter!(ENDED_BEHIND_ACK_TOTAL, "answer" => kind).increment(1);
+        }
+        (!behind).then_some((answer, false))
+    }
+}
+
+/// openraft's `stream_append`, pipelined (see [`Lane`]).
+///
+/// openraft needs no answer per request: an answer for the replacing
+/// append acknowledges every request up to its matching log id, the held
+/// one included, and is the answer the follower would give to the two in
+/// a row.
+fn stream_append<'s, A, S>(
+    target: Arc<A>,
+    input: S,
+    option: RPCOption,
+    hold: Duration,
+    window: usize,
+) -> BoxFuture<'s, Result<BoxStream<'s, Answer>, RPCError<ShardTypes>>>
+where
+    A: Appender,
+    S: Stream<Item = Append> + Send + Unpin + 'static,
+{
+    let lane = Lane {
+        target,
+        option,
+        window: window.max(1),
+        appends: Some(Appends {
+            input,
+            next: None,
+            ended: false,
+            hold,
+        }),
+        pulling: None,
+        sent: FuturesOrdered::new(),
+        held: None,
+        acked: false,
+        sent_at: std::collections::VecDeque::new(),
+        round_trip: Duration::ZERO,
+    };
+    let answers = futures::stream::unfold(Some(lane), |state| async move {
+        let mut lane = state?;
+        let (answer, more) = lane.next().await?;
+        Some((answer, more.then_some(lane)))
+    });
+    let answers: BoxStream<'s, Answer> = Box::pin(answers);
+    Box::pin(async move { Ok(answers) })
+}
+
+/// Whether the follower's answer to `next` is also its answer to `held`,
+/// an entry-less append sent just before. Under the same vote and at the
+/// same previous log id, the follower checks the same entry, and it
+/// commits at least as far, since `next` names a commit no lower.
+fn replaces(next: &Append, held: &Append) -> bool {
+    next.vote == held.vote
+        && next.prev_log_id == held.prev_log_id
+        && next.leader_commit >= held.leader_commit
+}
+
+#[cfg(test)]
+mod tests;

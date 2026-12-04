@@ -1,7 +1,7 @@
 //! Purging a Raft stream shard's log below its floor (#2602). The fleet
 //! gate is off in these brokers, so only a test's own calls purge.
 
-use felix_broker::StartPosition;
+use felix_broker::{BrokerError, StartPosition};
 use felix_storage::log::LogConfig;
 
 use super::trim::{publish, too_old, trim};
@@ -69,18 +69,52 @@ async fn purge(member: &Member) -> Option<u64> {
         .await
 }
 
+/// Run purge passes on `shards` until one reports, as the retention loop
+/// does. A pass reports only a purge openraft ran within its wait, and a
+/// loaded device can take longer.
+async fn purged_on(shards: &RaftShards) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(at) = shards.runtime.purge_below_floor(&key("orders", 0)).await {
+            return at;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no purge pass reported"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `member` answers a resume from `offset` with "too old". A read it serves
+/// fails at once. Any other refusal means it cannot answer yet (a restarted
+/// member still learning who leads), so it is asked again.
+async fn refuses_below(member: &Member, offset: u64, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let answer = member
+            .broker
+            .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(offset))
+            .await;
+        match answer {
+            Err(BrokerError::CursorTooOld { .. }) => return,
+            Ok(_) => panic!("{} {what}", member.name),
+            Err(err) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{} never answered a resume from {offset}: {err:?}",
+                    member.name
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
 /// `member` refuses a resume below `floor` and serves `r4` and `r5` from it.
 async fn serves_from(member: &Member, floor: u64) {
-    assert!(
-        too_old(&member.broker, floor - 1).await,
-        "{} read below the floor",
-        member.name
-    );
-    assert!(
-        too_old(&member.broker, 0).await,
-        "{} read the purged head",
-        member.name
-    );
+    refuses_below(member, floor - 1, "read below the floor").await;
+    refuses_below(member, 0, "read the purged head").await;
     let records = member
         .broker
         .read_committed("t1", "ns", "orders", 0, floor, 1 << 16)
@@ -127,8 +161,8 @@ async fn a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor() {
     } = cut_and_trimmed().await;
     let orders = key("orders", 0);
     assert_eq!(
-        purge(&members[2]).await,
-        Some(floor - 1),
+        purged_on(&members[2].shards).await,
+        floor - 1,
         "a follower purges uncapped"
     );
 
@@ -171,7 +205,7 @@ async fn no_member_is_read_below_the_floor_after_a_purge() {
         ..
     } = cut_and_trimmed().await;
     let orders = key("orders", 0);
-    assert_eq!(purge(&members[2]).await, Some(floor - 1));
+    assert_eq!(purged_on(&members[2].shards).await, floor - 1);
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
     for member in &members {
@@ -252,10 +286,10 @@ async fn a_leader_keeps_the_log_a_lagging_member_needs() {
         net.answered_by(members[1].name) >= before + 2
     })
     .await;
-    let purged = purge(&members[0]).await;
+    let purged = purged_on(&members[0].shards).await;
     assert!(
-        purged.is_some_and(|at| at < held),
-        "the leader purged to {purged:?}, past broker-b's {held}"
+        purged < held,
+        "the leader purged to {purged}, past broker-b's {held}"
     );
     net.starved.lock().clear();
     let orders = key("orders", 0);
@@ -451,8 +485,17 @@ async fn a_member_restarted_after_a_purge_serves_from_its_floor() {
             .expect("trimmed");
         let log = shards.log_of(&orders).await.expect("log");
         until("the trim applies", || log.readable_base() == floor).await;
-        let purged = shards.runtime.purge_below_floor(&orders).await;
-        assert!(purged.is_some_and(|at| at < floor), "purged to {purged:?}");
+        // A pass reports a purge once its purged id is on disk. The
+        // segments go behind it, so a device that holds their removal does
+        // not hold the pass or the member's Raft core (#3263).
+        let held = log.hold_head_trims().await;
+        let segments = log.segments().len();
+        let early = shards.runtime.purge_below_floor(&orders).await;
+        assert!(early.is_some_and(|at| at < floor), "{early:?}");
+        assert_eq!(log.segments().len(), segments, "removed while held");
+        drop(held);
+        let purged = purged_on(&shards).await;
+        assert!(purged < floor, "purged to {purged}");
         until("the purge drops the early segments", || {
             log.segments()
                 .first()

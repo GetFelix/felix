@@ -2,6 +2,8 @@
 //! [`RaftTransport`] to send, and the router that turns openraft's calls
 //! into them.
 
+mod client;
+
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -10,31 +12,38 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use openraft::entry::RaftEntry;
-use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::impls::EmptyNode;
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::type_config::alias::{EntryOf, SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::{Config, EntryPayload};
 use openraft_multi::{GroupNetworkAdapter, GroupRouter};
 
 use felix_storage::raft_log::LogPoint;
 
 use super::group::{Pace, Sent};
+use super::install::Unsendable;
 use super::lease::Lease;
 use super::machine::SnapshotData;
 use super::reach::{Reach, Refusals, Waits};
+use super::read_rounds::Reading;
 use super::types::{GroupId, MemberId, ShardTypes};
 use super::written::Reports;
 use crate::ShardKind;
+use client::Client;
 
 /// One Raft message for one member of one group. What is in it is this
 /// module's business; a transport carries it to [`Self::to`]'s broker.
 pub struct RaftRequest {
     pub(crate) group: GroupId,
+    /// The re-form epoch of the sending copy (its `raft-epoch`, 0 without
+    /// one). A member takes a message only from its own epoch, so a copy a
+    /// re-form left behind never votes in or appends to the new group.
+    pub(crate) reform_epoch: u64,
     pub(crate) to: MemberId,
     /// On a leader's append: the gap it names. Zero on every other message.
     pub(crate) beat: Beat,
@@ -55,26 +64,23 @@ pub struct RaftRequest {
 pub(crate) struct Beat {
     pub(crate) gap: u64,
     pub(crate) seq: u64,
+    /// A read waits on this heartbeat's answer, so it goes on its own
+    /// rather than in a batch (`raft/beats.rs`). Not on the wire.
+    pub(crate) alone: bool,
 }
 
 /// What a leader's append asks a follower for: a written report
 /// (`Request::Written`) once its entries are written, before their fsync.
-/// The leader's mode picks the ask and the follower's mode answers it, so
-/// neither keeps the other's mode. See `docs/per-shard-raft.md`, "What each
-/// signal means".
+/// See `docs/per-shard-raft.md`, "What each signal means".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ask {
     /// No report: not an append with entries, or no write waits on reports.
     Nothing,
-    /// From a leader whose log fsyncs before Raft counts an entry. Every
-    /// follower reports, since only a report lets a `Quorum` write go
-    /// before the commit.
+    /// Report once written. The report lets a `Quorum` write go without
+    /// waiting for the commit to reach the leader's state machine. A
+    /// follower whose log answers at the write sends none: the leader
+    /// counts its answer instead.
     Written,
-    /// From a leader on a written-commit log. A follower on one too answers
-    /// the append at the write, and that answer counts toward the commit,
-    /// so it does not report. A follower that fsyncs first still reports:
-    /// without it a `Quorum` write would wait for that fsync.
-    WrittenIfStrict,
 }
 
 pub(crate) enum Request {
@@ -105,6 +111,18 @@ pub(crate) enum Request {
     /// A follower asking its leader for a read index before it serves a
     /// read that could start below a head trim's floor.
     ReadIndex,
+    /// A member serving a cache watch asking its leader to append a
+    /// [`super::cache::CacheCommand::Watched`], so every member records.
+    Watched,
+    /// A learner of a re-formed stream, `from`, asking a voter for the base
+    /// entries from `start`, at most `max_bytes` and `max_count` of them.
+    /// Sent only to a peer that offered `RAFT_BASE_PULL`.
+    BasePull {
+        from: MemberId,
+        start: u64,
+        max_bytes: u32,
+        max_count: u32,
+    },
 }
 
 impl RaftRequest {
@@ -123,6 +141,13 @@ impl RaftRequest {
     pub fn carries_entries(&self) -> bool {
         matches!(&self.body, Request::Append(append) if !append.entries.is_empty())
     }
+
+    /// Whether this is a learner asking a voter for its re-form base, for a
+    /// test network that holds those back.
+    #[cfg(feature = "testing")]
+    pub fn asks_for_base(&self) -> bool {
+        matches!(self.body, Request::BasePull { .. })
+    }
 }
 
 impl fmt::Debug for RaftRequest {
@@ -135,6 +160,8 @@ impl fmt::Debug for RaftRequest {
             Request::TransferLeader(_) => "transfer-leader",
             Request::Written { .. } => "written",
             Request::ReadIndex => "read-index",
+            Request::Watched => "watched",
+            Request::BasePull { .. } => "base-pull",
         };
         write!(f, "{kind} for {} of {}", self.to, self.group)
     }
@@ -142,6 +169,19 @@ impl fmt::Debug for RaftRequest {
 
 /// The answer to a [`RaftRequest`].
 pub struct RaftReply(pub(crate) Reply);
+
+impl RaftReply {
+    /// Give every entry of a base chunk the next term, as a voter of
+    /// another history would serve it, for a test network.
+    #[cfg(feature = "testing")]
+    pub fn bend_base(&mut self) {
+        if let Reply::Base { entries, .. } = &mut self.0 {
+            for entry in entries {
+                entry.log_id.leader_id.term += 1;
+            }
+        }
+    }
+}
 
 pub(crate) enum Reply {
     Append(AppendResult<ShardTypes>),
@@ -155,6 +195,15 @@ pub(crate) enum Reply {
     /// majority did not confirm that it still does.
     ReadIndex {
         index: Option<u64>,
+    },
+    /// A watched ask was taken. Whether a mark follows shows in the log.
+    Watched,
+    /// Base entries from the asked start, in order, and the lowest index
+    /// the voter serves (`base_pull::BaseChunk::floor`). Empty when that
+    /// floor is above the start.
+    Base {
+        floor: u64,
+        entries: Vec<EntryOf<ShardTypes>>,
     },
 }
 
@@ -182,6 +231,16 @@ pub enum Refused {
     /// one would purge records it was never sent. No member takes one.
     #[error("{0} takes no snapshot: a shard's records are only in its log")]
     NoSnapshots(Box<Addressee>),
+    /// Its broker is up but the message got no answer: sent with other
+    /// groups' heartbeats, the member had not answered by the time the
+    /// others had, or the peer's listener had no room for it.
+    #[error("{0} did not answer, though its broker is up")]
+    Slow(Box<Addressee>),
+    /// Never sent: this broker's in-flight budget to the member's broker
+    /// stayed full. Raised and consumed on the sending side, so it never
+    /// crosses the wire.
+    #[error("{0} was not sent: too many requests already in flight to its broker")]
+    Shed(Box<Addressee>),
 }
 
 /// The member a message was for. Boxed in [`Refused`] to keep the error
@@ -207,9 +266,34 @@ impl fmt::Display for Addressee {
 /// Raft capability; it answers [`Refused::Unreachable`] instead.
 ///
 /// [`handle`]: super::GroupRuntime::handle
+///
+/// [`send_beats`](Self::send_beats) takes heartbeats for members on one
+/// broker that were sent within a short window, and answers each in order.
+/// By default it sends each on its own.
 #[async_trait]
 pub trait RaftTransport: Send + Sync + 'static {
     async fn send(&self, request: RaftRequest) -> Result<RaftReply, Refused>;
+
+    /// Heartbeats (appends with no entries) for members on one broker, all
+    /// to go at once: one answer for each, in the same order. `wait` is how
+    /// long the receiver waits for a member's answer once the others have
+    /// answered.
+    async fn send_beats(
+        &self,
+        beats: Vec<RaftRequest>,
+        wait: Duration,
+    ) -> Vec<Result<RaftReply, Refused>> {
+        let _ = wait;
+        send_each(self, beats).await
+    }
+}
+
+/// Sends each heartbeat on its own, all at once.
+pub(crate) async fn send_each<T: RaftTransport + ?Sized>(
+    transport: &T,
+    beats: Vec<RaftRequest>,
+) -> Vec<Result<RaftReply, Refused>> {
+    futures::future::join_all(beats.into_iter().map(|beat| transport.send(beat))).await
 }
 
 /// A transport whose peers are not there: every vote is granted and every
@@ -235,7 +319,7 @@ impl RaftTransport for AgreeingPeers {
                 return Err(Refused::Unreachable("no peer to lead".into()));
             }
             Request::Written { .. } => Reply::Written,
-            Request::ReadIndex => {
+            Request::ReadIndex | Request::Watched | Request::BasePull { .. } => {
                 return Err(Refused::Unreachable("no peer leads".into()));
             }
         }))
@@ -252,18 +336,30 @@ pub(crate) struct Router {
     reports: Arc<Reports>,
     reach: Arc<Reach>,
     refusals: Arc<Refusals>,
+    /// [`RaftRequest::reform_epoch`] of every message this copy sends.
+    reform_epoch: u64,
     /// openraft's settings, for its usual retry delays.
     config: Arc<Config>,
+    /// The members a snapshot could not be sent to, shared by the broker.
+    unsendable: Arc<Unsendable>,
     /// The broker of the one member this copy calls, when its retries may
     /// wait longer while that broker is down.
     to: Option<Arc<str>>,
+    /// Reads of this group waiting on a read-index round.
+    reading: Arc<Reading>,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("the answer was to another kind of message")]
 struct WrongReply;
 
+#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+#[derive(Debug, thiserror::Error)]
+#[error("a voter change withheld from this member (fault injection)")]
+struct Withheld;
+
 impl Router {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         transport: Arc<dyn RaftTransport>,
         pace: Arc<Pace>,
@@ -271,7 +367,9 @@ impl Router {
         reports: Arc<Reports>,
         reach: Arc<Reach>,
         refusals: Arc<Refusals>,
+        reform_epoch: u64,
         config: Arc<Config>,
+        unsendable: Arc<Unsendable>,
     ) -> Self {
         Self {
             transport,
@@ -280,9 +378,18 @@ impl Router {
             reports,
             reach,
             refusals,
+            reform_epoch,
             config,
+            unsendable,
             to: None,
+            reading: Arc::default(),
         }
+    }
+
+    /// This router, sending its heartbeats on their own while `reading`
+    /// has a read waiting.
+    pub(crate) fn reading(self, reading: Arc<Reading>) -> Self {
+        Self { reading, ..self }
     }
 
     /// This router, for openraft's client to `target` in `group`. A cache
@@ -303,7 +410,7 @@ impl Router {
         group: GroupId,
         mut body: Request,
         option: &RPCOption,
-    ) -> Result<Reply, Unreachable<ShardTypes>> {
+    ) -> Result<Reply, RPCError<ShardTypes>> {
         // A transport inside one process hands the message over as it is.
         // A token that went with it would be resolved by the follower's
         // append and tell the publisher the leader had written.
@@ -329,6 +436,8 @@ impl Router {
             },
         };
         let append = sent.sent.is_some();
+        let alone = matches!(&body, Request::Append(rpc) if rpc.entries.is_empty())
+            && self.reading.waiting();
         // The members that take this stop refusing votes, and the target
         // stands at once. The lease for the term ends before it leaves.
         if let Request::TransferLeader(transfer) = &body {
@@ -341,17 +450,20 @@ impl Router {
             self.pace.asking_at(term_of(&vote.vote));
         }
         let deadline = super::wire::append_deadline(option.hard_ttl(), &body);
+        let report = match &body {
+            Request::Append(rpc) if !rpc.entries.is_empty() => self.reports.ask(),
+            _ => Ask::Nothing,
+        };
         let request = RaftRequest {
             group,
+            reform_epoch: self.reform_epoch,
             to: to.clone(),
             beat: sent.sent.as_ref().map_or(Beat::default(), |sent| Beat {
                 gap: sent.gap,
                 seq: sent.seq,
+                alone,
             }),
-            report: match &body {
-                Request::Append(rpc) if !rpc.entries.is_empty() => self.reports.ask(),
-                _ => Ask::Nothing,
-            },
+            report,
             deadline,
             body,
         };
@@ -362,6 +474,11 @@ impl Router {
                 Ok(Ok(RaftReply(Reply::Append(Ok(_))))) => self.pace.answered(&to, &sent),
                 _ => self.pace.unanswered(&to),
             }
+        }
+        if report == Ask::Written
+            && let Ok(Ok(RaftReply(Reply::Append(Ok(Some(last)))))) = &answer
+        {
+            self.reports.answered(&to, last);
         }
         // Before openraft sees the answer: it adopts the vote and may grant
         // that candidate at once.
@@ -384,6 +501,11 @@ impl Router {
                 self.reach.answered(&to.broker);
                 self.refusals.refused(&to.broker);
             }
+            // The broker answered for the other groups in the batch.
+            Ok(Err(Refused::Slow(_))) => self.reach.answered(&to.broker),
+            // Nothing was sent, so the peer said nothing either way. Its
+            // requests already in flight answer or time out and move `reach`.
+            Ok(Err(Refused::Shed(_))) => {}
             Ok(_) => {
                 self.reach.answered(&to.broker);
                 if self.refusals.answered(&to.broker, self.reach.now()) {
@@ -393,8 +515,8 @@ impl Router {
         }
         match answer {
             Ok(Ok(reply)) => Ok(reply.0),
-            Ok(Err(refused)) => Err(Unreachable::new(&refused)),
-            Err(elapsed) => Err(Unreachable::new(&elapsed)),
+            Ok(Err(refused)) => Err(refusal_error(&refused)),
+            Err(elapsed) => Err(Unreachable::new(&elapsed).into()),
         }
     }
 }
@@ -432,12 +554,35 @@ pub(crate) fn named(reply: &Reply, pre_vote: bool) -> Option<u64> {
         | Reply::Vote(_)
         | Reply::TransferLeader(_)
         | Reply::Written
-        | Reply::ReadIndex { .. } => None,
+        | Reply::ReadIndex { .. }
+        | Reply::Watched
+        | Reply::Base { .. } => None,
     }
 }
 
-fn wrong_reply() -> Unreachable<ShardTypes> {
-    Unreachable::new(&WrongReply)
+/// A pre-vote answer as the candidate takes it: a refusal names its vote
+/// uncommitted, so only a really higher vote ends the round (#2889). See
+/// `docs/per-shard-raft.md`, "Idle groups".
+pub(crate) fn pre_vote_answer(mut answer: VoteResponse<ShardTypes>) -> VoteResponse<ShardTypes> {
+    use openraft::vote::RaftVote;
+    if !answer.vote_granted && answer.vote.is_committed() {
+        answer.vote = VoteOf::<ShardTypes>::from_leader_id(answer.vote.leader_id().clone(), false);
+    }
+    answer
+}
+
+fn wrong_reply() -> RPCError<ShardTypes> {
+    Unreachable::new(&WrongReply).into()
+}
+
+/// What openraft is told of a refusal. A slow group's broker is up, and a
+/// busy group's replication must not back off for it (`Unreachable` ranks
+/// past openraft's backoff threshold, `Network` does not).
+pub(crate) fn refusal_error(refused: &Refused) -> RPCError<ShardTypes> {
+    match refused {
+        Refused::Slow(_) | Refused::Shed(_) => NetworkError::new(refused).into(),
+        _ => Unreachable::new(refused).into(),
+    }
 }
 
 impl GroupRouter<ShardTypes, GroupId> for Router {
@@ -450,13 +595,36 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
         rpc: AppendEntriesRequest<ShardTypes>,
         option: RPCOption,
     ) -> Result<AppendResult<ShardTypes>, RPCError<ShardTypes>> {
-        match self
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        let mut rpc = rpc;
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        let carries = match super::withhold::cut(&target, &mut rpc.entries) {
+            super::withhold::Cut::Untouched => None,
+            super::withhold::Cut::Carries(at) => Some((at, Arc::clone(&target.broker))),
+            super::withhold::Cut::Withheld => {
+                metrics::counter!(super::withhold::WITHHELD_TOTAL, "to" => target.broker.to_string())
+                    .increment(1);
+                if rpc.entries.is_empty() {
+                    return Err(Unreachable::new(&Withheld).into());
+                }
+                None
+            }
+        };
+        let answer = match self
             .call(target, group_id, Request::Append(rpc), &option)
             .await?
         {
             Reply::Append(result) => Ok(result),
-            _ => Err(wrong_reply().into()),
+            _ => Err(wrong_reply()),
+        };
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        if let (Some((at, to)), Ok(Ok(Some(acked)))) = (carries, &answer)
+            && *acked >= at
+        {
+            metrics::counter!(super::withhold::DELIVERED_TOTAL, "to" => to.to_string())
+                .increment(1);
         }
+        answer
     }
 
     async fn vote(
@@ -471,7 +639,7 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
             .await?
         {
             Reply::Vote(response) => Ok(response),
-            _ => Err(wrong_reply().into()),
+            _ => Err(wrong_reply()),
         }
     }
 
@@ -486,8 +654,8 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
             .call(target, group_id, Request::PreVote(rpc), &option)
             .await?
         {
-            Reply::Vote(response) => Ok(response),
-            _ => Err(wrong_reply().into()),
+            Reply::Vote(response) => Ok(pre_vote_answer(response)),
+            _ => Err(wrong_reply()),
         }
     }
 
@@ -505,6 +673,11 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
         option: RPCOption,
     ) -> Result<SnapshotResponse<ShardTypes>, StreamingError<ShardTypes>> {
         let data = snapshot.snapshot.bytes;
+        // Checked here, not left to the member: it would refuse the first
+        // piece on every retry with nothing to say why it never catches up.
+        if let Err(why) = self.unsendable.check(&group_id, &target, data.len() as u64) {
+            return Err(Unreachable::new(&Refused::Unreachable(why)).into());
+        }
         let piece = super::wire::append_budget(option.hard_ttl());
         let sent = async {
             let mut offset = 0;
@@ -548,7 +721,7 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
             .await?
         {
             Reply::TransferLeader(response) => Ok(response),
-            _ => Err(wrong_reply().into()),
+            _ => Err(wrong_reply()),
         }
     }
 
@@ -569,13 +742,23 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
 pub(crate) struct Network {
     pub(crate) router: Router,
     pub(crate) group: GroupId,
+    /// [`super::RuntimeConfig::commit_hold`].
+    pub(crate) commit_hold: Duration,
 }
 
 impl RaftNetworkFactory<ShardTypes> for Network {
-    type Network = GroupNetworkAdapter<ShardTypes, GroupId, Router>;
+    type Network = Client;
 
     async fn new_client(&mut self, target: MemberId, _node: &EmptyNode) -> Self::Network {
         let router = self.router.toward(&target, &self.group);
-        GroupNetworkAdapter::new(router, target, self.group.clone())
+        Client {
+            adapter: GroupNetworkAdapter::new(router.clone(), target.clone(), self.group.clone()),
+            target: Arc::new(client::Target {
+                router,
+                to: target,
+                group: self.group.clone(),
+            }),
+            hold: self.commit_hold,
+        }
     }
 }

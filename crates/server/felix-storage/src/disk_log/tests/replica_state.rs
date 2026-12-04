@@ -159,6 +159,35 @@ async fn a_given_up_generation_takes_no_leader_until_a_newer_one() {
     assert!(!log.gave_up());
 }
 
+/// A vote at a new generation is durable through its ballot alone, so it
+/// costs one file's fsyncs, not two (#2317). The open takes the generation
+/// from the ballot, and the next commit write carries it to `replica`.
+#[tokio::test]
+async fn a_vote_at_a_new_generation_writes_only_the_ballot() {
+    let dir = tempdir().expect("tempdir");
+    let on_disk = || {
+        crate::disk_log::replica_state::load(dir.path())
+            .expect("replica state")
+            .accepted_generation
+    };
+    {
+        let log = open(&dir, FsyncMode::OnCommit);
+        log.save_vote(5, "broker-a", false).await.expect("vote");
+        assert_eq!(on_disk(), 0, "the vote waited for the replica state too");
+        log.save_vote(6, "broker-b", true).await.expect("vote");
+        assert_eq!(on_disk(), 0);
+    }
+    let log = open(&dir, FsyncMode::OnCommit);
+    assert_eq!(log.accepted_generation(), 6);
+    assert_eq!(log.accepted_leader().as_deref(), Some("broker-b"));
+    log.save_vote(6, "broker-a", true)
+        .await
+        .expect_err("a second committed leader after the restart");
+    log.save_vote(5, "broker-a", false)
+        .await
+        .expect_err("a lower generation after the restart");
+}
+
 /// A candidate that lost votes for itself, then follows the winner at the
 /// same term: openraft saves the committed vote over its own.
 #[tokio::test]
@@ -307,7 +336,7 @@ async fn on_disk(dir: &TempDir, offset: u64) {
 #[tokio::test]
 async fn the_commit_offset_is_written_behind_every_advance_under_on_commit() {
     let dir = tempdir().expect("tempdir");
-    {
+    let image = {
         let log = open(&dir, FsyncMode::OnCommit);
         log.append(&records(&["a", "b", "c"]))
             .await
@@ -316,9 +345,10 @@ async fn the_commit_offset_is_written_behind_every_advance_under_on_commit() {
         log.advance_commit_offset(3).await.expect("commit");
         // Without waiting for an interval or another advance.
         on_disk(&dir, 3).await;
-    }
-    // Reopened without a shutdown.
-    assert_eq!(open(&dir, FsyncMode::OnCommit).commit_offset(), 3);
+        // A crash here: the disk as it is, with the log still open.
+        crate::disk_log::dir_lock::crash_image(dir.path())
+    };
+    assert_eq!(open(&image, FsyncMode::OnCommit).commit_offset(), 3);
 }
 
 /// **An advance does not wait on a replica-state write** (#1456). Under
@@ -362,8 +392,10 @@ async fn an_advance_does_not_wait_on_a_replica_state_write() {
 
     drop(held);
     on_disk(&dir, 2).await;
+    // A crash here: the disk as it is, with the log still open.
+    let image = crate::disk_log::dir_lock::crash_image(dir.path());
     drop(log);
-    let reopened = open(&dir, FsyncMode::OnCommit);
+    let reopened = open(&image, FsyncMode::OnCommit);
     assert_eq!(reopened.commit_offset(), 2);
     assert!(matches!(
         reopened.truncate(1).await,
@@ -493,6 +525,7 @@ async fn close_waits_for_a_replica_state_write_in_flight() {
 #[tokio::test]
 async fn a_raised_generation_is_written_through_while_the_commit_offset_is_behind() {
     let dir = tempdir().expect("tempdir");
+    let image = tempdir().expect("image");
     {
         let log = open(&dir, FsyncMode::OnCommit);
         log.append(&records(&["a", "b"])).await.expect("append");
@@ -501,10 +534,13 @@ async fn a_raised_generation_is_written_through_while_the_commit_offset_is_behin
             log.accept_generation(7, None).await.expect("accept"),
             GenerationCheck::Raised
         );
+        // The disk as a crash right now leaves it, before a write behind
+        // can land: the log itself stays locked while one may still run.
+        copy_files(dir.path(), image.path());
     }
-    // Reopened at once: the raise was durable when it returned, and carried
-    // the commit offset raised before it.
-    let log = open(&dir, FsyncMode::OnCommit);
+    // The raise was durable when it returned, and carried the commit offset
+    // raised before it.
+    let log = open(&image, FsyncMode::OnCommit);
     assert_eq!(log.accepted_generation(), 7);
     assert_eq!(log.commit_offset(), 2);
 }
@@ -630,12 +666,7 @@ async fn a_committed_vote_survives_a_restart() {
             .await
             .expect("accept");
         assert!(!log.accepted_vote_committed());
-        assert_eq!(
-            log.commit_vote_for_tests(5, "broker-a")
-                .await
-                .expect("commit"),
-            GenerationCheck::Current
-        );
+        log.save_vote(5, "broker-a", true).await.expect("commit");
         assert!(log.accepted_vote_committed());
     }
     assert_eq!(ballot_version(&dir), 2);
@@ -668,33 +699,12 @@ async fn a_vote_without_the_mark_is_kept_in_the_old_format() {
 }
 
 #[tokio::test]
-async fn a_vote_promised_to_another_leader_is_not_committed() {
-    let dir = tempdir().expect("tempdir");
-    let log = open(&dir, FsyncMode::OnCommit);
-    log.accept_generation(5, Some("broker-a"))
-        .await
-        .expect("accept");
-    assert_eq!(
-        log.commit_vote_for_tests(5, "broker-b")
-            .await
-            .expect("commit"),
-        GenerationCheck::Promised {
-            leader: "broker-a".to_string()
-        }
-    );
-    assert!(!log.accepted_vote_committed());
-    assert_eq!(ballot_version(&dir), 1);
-}
-
-#[tokio::test]
 async fn a_raise_clears_the_committed_mark() {
     for leader in [None, Some("broker-b")] {
         let dir = tempdir().expect("tempdir");
         {
             let log = open(&dir, FsyncMode::OnCommit);
-            log.commit_vote_for_tests(5, "broker-a")
-                .await
-                .expect("commit");
+            log.save_vote(5, "broker-a", true).await.expect("commit");
             log.accept_generation(6, leader).await.expect("accept");
             assert!(!log.accepted_vote_committed(), "{leader:?}");
         }
@@ -718,7 +728,7 @@ async fn a_committed_vote_for_no_leader_is_refused_and_writes_nothing() {
     log.give_up_generation().await.expect("give up");
     let before = std::fs::read(dir.path().join("ballot")).expect("read");
     for generation in [5, 6] {
-        assert!(log.commit_vote_for_tests(generation, "").await.is_err());
+        assert!(log.save_vote(generation, "", true).await.is_err());
     }
     assert!(!log.accepted_vote_committed());
     assert_eq!(log.accepted_generation(), 5);
@@ -730,4 +740,17 @@ async fn a_committed_vote_for_no_leader_is_refused_and_writes_nothing() {
     let log = open(&dir, FsyncMode::OnCommit);
     assert_eq!(log.accepted_generation(), 5);
     assert!(log.gave_up());
+}
+
+fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            std::fs::create_dir_all(&target).expect("mkdir");
+            copy_files(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy");
+        }
+    }
 }

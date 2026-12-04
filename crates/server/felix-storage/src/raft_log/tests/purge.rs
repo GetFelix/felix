@@ -33,6 +33,7 @@ async fn a_purge_drops_entries_through_its_id() {
     let segments = raft.disk_log().segments().len();
 
     raft.purge(log_id(1, 10)).await.expect("purge");
+    raft.drain_flushes().await.expect("the removal");
     assert!(raft.disk_log().segments().len() < segments, "nothing went");
     assert!(
         raft.disk_log().base_offset() < 11,
@@ -301,6 +302,50 @@ async fn a_paged_read_restarts_when_entries_are_purged_under_it() {
     assert_eq!(read.await.expect("join").expect("read"), entries[16..25]);
 }
 
+/// A purge returns with its removal still to run: the log starts after the
+/// id at once, a read of the range below it returns nothing purged while
+/// the segments are still on disk, and a read paused across the purge
+/// restarts above it. The removal then runs and changes no read (#3263).
+#[tokio::test]
+async fn a_read_over_a_purge_whose_removal_is_held_returns_nothing_purged() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    let entries = thirty();
+    append_flushed(&mut raft, &entries).await;
+    let segments = raft.disk_log().segments().len();
+    let log = raft.disk_log().clone();
+    let removal = log.hold_head_trims().await;
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *raft.shared.pause_after_page.lock() = Some((reached_tx, resume_rx));
+    let mut paused = raft.reader();
+    let read = tokio::spawn(async move { paused.try_get_log_entries(3..25).await });
+    reached_rx.await.expect("the first page");
+    tokio::time::timeout(std::time::Duration::from_secs(5), raft.purge(log_id(1, 15)))
+        .await
+        .expect("the purge waits on no removal")
+        .expect("purge");
+    assert_eq!(
+        raft.disk_log().segments().len(),
+        segments,
+        "removed already"
+    );
+    resume_tx.send(()).expect("resume");
+    assert_eq!(read.await.expect("join").expect("read"), entries[16..25]);
+    let below = raft
+        .reader()
+        .try_get_log_entries(0..25)
+        .await
+        .expect("read");
+    assert_eq!(below, entries[16..25]);
+
+    drop(removal);
+    raft.drain_flushes().await.expect("drain");
+    assert!(raft.disk_log().segments().len() < segments, "nothing went");
+    assert_eq!(all(&raft).await.expect("read"), entries[16..]);
+}
+
 /// A committed trim hides the entries below its floor but deletes none of
 /// them: only a purge may delete a Raft log's entries, so openraft never
 /// reads a log that starts above what it purged.
@@ -390,4 +435,267 @@ async fn the_first_index_reader_follows_a_purge() {
     assert_eq!(first(), 0);
     raft.purge(log_id(3, 40)).await.expect("purge");
     assert_eq!(first(), 41);
+}
+
+/// A re-formed voter keeps its base, gets a purged id at the gap's end, and
+/// its first append lands past the gap. Every record of the base stays
+/// readable below the gap, across a reopen. The epoch's first append over a
+/// log whose tail is not the base's end is refused, the log untouched: no
+/// snapshot below the first index carries a stream's base. One whose tail is
+/// the base's end but whose append is past the epoch's first index starts
+/// afresh, as after any purge past its end: a snapshot installed past the
+/// gap came first.
+#[tokio::test]
+async fn a_re_formed_voters_base_stays_below_the_gap() {
+    use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
+    use crate::raft_log::purged::{self, Purged};
+
+    let first = 12 + (1 << 40);
+    for (base_end, first_index, keeps) in [
+        (12, first, Some(true)),
+        (11, first, None),
+        (12, 12 + (1 << 20), Some(false)),
+    ] {
+        let dir = tempdir().expect("dir");
+        let mut raft = open(&dir);
+        append_flushed(&mut raft, &thirty()[..12]).await;
+        raft.disk_log().close().await.expect("close");
+        drop(raft);
+        let base = EpochBase {
+            base_last: Some(EpochLogId {
+                index: base_end - 1,
+                epoch: 0,
+                term: 1,
+            }),
+            first_index,
+        };
+        epoch_file::store(
+            dir.path(),
+            &EpochFile {
+                incarnation: 1,
+                bases: vec![base],
+            },
+        )
+        .expect("epoch");
+        purged::store(
+            dir.path(),
+            &Purged {
+                index: first - 1,
+                generation: 2,
+            },
+        )
+        .expect("purged");
+
+        let mut raft = open(&dir);
+        let next = normal(3, first, "next");
+        let Some(keeps) = keeps else {
+            let refused = super::writes::append(&mut raft, std::slice::from_ref(&next)).await;
+            assert!(refused.is_err(), "base end {base_end}: appended");
+            raft.disk_log().close().await.expect("close");
+            drop(raft);
+            let raft = open(&dir);
+            assert_eq!(raft.disk_log().base_offset(), 0);
+            assert_eq!(raft.disk_log().tail_offset().await.expect("tail"), 12);
+            continue;
+        };
+        append_flushed(&mut raft, std::slice::from_ref(&next)).await;
+        assert_eq!(all(&raft).await.expect("read"), std::slice::from_ref(&next));
+        raft.disk_log().close().await.expect("close");
+        drop(raft);
+
+        let raft = open(&dir);
+        // Paged, as a reader steps over the gap.
+        let mut offsets: Vec<Offset> = Vec::new();
+        loop {
+            let start = offsets
+                .last()
+                .map_or(raft.disk_log().base_offset(), |last| last + 1);
+            let page = raft
+                .disk_log()
+                .read_range(ReadRange {
+                    start,
+                    max_bytes: usize::MAX,
+                })
+                .await
+                .expect("read")
+                .records;
+            if page.is_empty() {
+                break;
+            }
+            offsets.extend(page.iter().map(|record| record.offset));
+        }
+        let mut expected: Vec<Offset> = if keeps { (0..12).collect() } else { vec![] };
+        expected.push(first);
+        assert_eq!(
+            offsets, expected,
+            "base end {base_end}, first index {first_index}"
+        );
+        assert_eq!(all(&raft).await.expect("read"), [next]);
+    }
+}
+
+/// A learner that pulled a re-formed group's base and then installs the
+/// snapshot at the gap's end is asked by openraft to purge through the gap's
+/// end. That keeps the base below the purged id, as a re-formed voter holds
+/// it, instead of emptying the log; any other purge past the end still does.
+#[tokio::test]
+async fn a_purge_at_the_gap_end_keeps_the_base_below_it() {
+    use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
+
+    let first = 12 + (1 << 40);
+    for (first_index, keeps) in [(first, true), (first + 1, false)] {
+        let dir = tempdir().expect("dir");
+        let mut raft = open(&dir);
+        append_flushed(&mut raft, &thirty()[..12]).await;
+        let base = EpochBase {
+            base_last: Some(EpochLogId {
+                index: 11,
+                epoch: 0,
+                term: 1,
+            }),
+            first_index,
+        };
+        epoch_file::store(
+            dir.path(),
+            &EpochFile {
+                incarnation: 1,
+                bases: vec![base],
+            },
+        )
+        .expect("epoch");
+        raft.purge(log_id(2, first - 1)).await.expect("purge");
+        assert_eq!(
+            state(&raft).await,
+            (Some(log_id(2, first - 1)), Some(log_id(2, first - 1)))
+        );
+        assert_eq!(all(&raft).await.expect("read"), []);
+        let held =
+            raft.disk_log().base_offset()..raft.disk_log().tail_offset().await.expect("tail");
+        assert_eq!(held, if keeps { 0..12 } else { first..first });
+        if !keeps {
+            continue;
+        }
+        let next = normal(3, first, "next");
+        append_flushed(&mut raft, std::slice::from_ref(&next)).await;
+        raft.disk_log().close().await.expect("close");
+        drop(raft);
+        let raft = open(&dir);
+        let mut offsets: Vec<Offset> = Vec::new();
+        loop {
+            let start = offsets.last().map_or(0, |last| last + 1);
+            let page = raft
+                .disk_log()
+                .read_range(ReadRange {
+                    start,
+                    max_bytes: usize::MAX,
+                })
+                .await
+                .expect("read")
+                .records;
+            if page.is_empty() {
+                break;
+            }
+            offsets.extend(page.iter().map(|record| record.offset));
+        }
+        let mut expected: Vec<Offset> = (0..12).collect();
+        expected.push(first);
+        assert_eq!(offsets, expected, "the base survives a reopen");
+        assert_eq!(all(&raft).await.expect("read"), [next]);
+    }
+}
+
+/// An adopted base is hidden from openraft, across restarts, until the
+/// install's purge at the gap's end: the log shows no entry and no purged
+/// id, a truncation keeps the base, and an append or a purge into it is
+/// refused. The base reads stay open, and once the purge lands the log
+/// looks as a re-formed voter's does.
+#[tokio::test]
+async fn an_adopted_base_is_hidden_until_the_gap_purge() {
+    use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
+
+    let first = 12 + (1 << 40);
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    append_flushed(&mut raft, &thirty()[..12]).await;
+    epoch_file::store(
+        dir.path(),
+        &EpochFile {
+            incarnation: 1,
+            bases: vec![EpochBase {
+                base_last: Some(EpochLogId {
+                    index: 11,
+                    epoch: 0,
+                    term: 1,
+                }),
+                first_index: first,
+            }],
+        },
+    )
+    .expect("epoch");
+    raft.disk_log().close().await.expect("close");
+    drop(raft);
+    crate::raft_log::adopted::store(dir.path()).expect("mark");
+
+    // Each open is a restart between the adoption and the install.
+    for _ in 0..2 {
+        let mut raft = open(&dir);
+        assert_eq!(state(&raft).await, (None, None));
+        assert_eq!(all(&raft).await.expect("read"), []);
+        assert_eq!(raft.read_committed().await.expect("committed"), None);
+        assert_eq!(base_page(&raft).await, thirty()[11..12]);
+        raft.truncate_after(None).await.expect("truncate");
+        assert_eq!(raft.disk_log().tail_offset().await.expect("tail"), 12);
+        assert!(append(&mut raft, &[normal(1, 12, "over")]).await.is_err());
+        assert!(raft.purge(log_id(1, 5)).await.is_err());
+        raft.disk_log().close().await.expect("close");
+    }
+
+    let mut raft = open(&dir);
+    raft.purge(log_id(2, first - 1)).await.expect("purge");
+    assert!(!crate::raft_log::adopted::held(dir.path()).expect("mark"));
+    assert_eq!(
+        state(&raft).await,
+        (Some(log_id(2, first - 1)), Some(log_id(2, first - 1)))
+    );
+    let next = normal(3, first, "next");
+    append_flushed(&mut raft, std::slice::from_ref(&next)).await;
+    raft.disk_log().close().await.expect("close");
+    drop(raft);
+    let raft = open(&dir);
+    assert_eq!(all(&raft).await.expect("read"), [next]);
+    assert_eq!(base_page(&raft).await, thirty()[11..12]);
+}
+
+/// The base's last entry, as the gap snapshot's install looks for it.
+async fn base_page(raft: &RaftLog<Types, Codec>) -> Vec<TestEntry> {
+    raft.reader().base_page(11, 13).await.expect("base")
+}
+
+/// A call that outlasts the threshold is warned about; one under it, and
+/// any call before a threshold is set, is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_longer_than_the_threshold_is_warned_about() {
+    let warned = |raft: &RaftLog<Types, Codec>| raft.shared.slow.warned.lock().is_some();
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    append_flushed(&mut raft, &thirty()).await;
+    assert!(!warned(&raft), "warned with no threshold");
+    raft.warn_slow_calls(std::time::Duration::from_secs(60));
+    raft.purge(log_id(1, 10)).await.expect("purge");
+    assert!(!warned(&raft), "warned under the threshold");
+
+    // A purge to the end drains the flushes, and its sync waits behind a
+    // held one.
+    let dir = tempdir().expect("dir");
+    let mut raft = open(&dir);
+    raft.warn_slow_calls(std::time::Duration::from_millis(20));
+    append_flushed(&mut raft, &thirty()).await;
+    let log = raft.disk_log().clone();
+    let flushes = log.hold_flushes().await;
+    let mut purging = raft.clone();
+    let purge = tokio::spawn(async move { purging.purge(log_id(2, 29)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(flushes);
+    purge.await.expect("join").expect("purge");
+    assert!(warned(&raft), "a 100 ms purge was not warned about");
 }

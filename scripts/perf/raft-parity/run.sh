@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Raft vs hybrid parity matrix on the GCP build boxes (felix-build-1..3,
-# us-central1-a, internal network). One binary on both sides; FELIX_SHARD_ENGINE
+# Raft vs hybrid parity matrix on three boxes: the GCP build boxes (felix-build-1..3,
+# us-central1-a) by default, or three Azure VMs with PARITY_PROVIDER=azure (see hosts.sh and
+# azure.sh, which sets that up). One binary on both sides; FELIX_SHARD_ENGINE
 # picks the engine. See docs/perf-raft-parity.md for how to read the result.
 #
 # Every cell, on each side, in each round gets a fresh cluster: a control plane
@@ -14,7 +15,7 @@
 # box 2 and its generator on box 3. While it runs it holds all four build slots
 # on every box, and refuses to start unless every box is quiet.
 #
-#   scripts/perf/raft-parity/build.sh       # once per revision
+#   scripts/perf/raft-parity/build.sh       # once per revision (on Azure: azure.sh build)
 #   scripts/perf/raft-parity/run.sh         # the whole matrix
 #   scripts/perf/raft-parity/run.sh --smoke # one round, one cheap cell, one box
 #
@@ -23,7 +24,8 @@
 #   CELLS="..."   cell ids, default all (see summarize.py); names are
 #                 <single|rf3>-<oncommit|quorum|leader>-<lat|tput>, rf3-failover,
 #                 rf3-kafka, rf3-mqtt, rf3-mqtt-lat, rf3-fanout, and the read cells
-#                 rf3-kafka-tail, rf3-mqtt-tail, rf3-resume, rf3-follower-tail (single-resume
+#                 rf3-kafka-tail, rf3-mqtt-tail, rf3-resume, rf3-follower-tail, and
+#                 rf3-idle-tput (rf3-oncommit-tput plus IDLE_GROUPS idle groups; single-resume
 #                 is a one-node check of the resume loop; it is not in the default list)
 #   BOXES="1 2 3" the first holds the control plane. A smoke run uses one.
 #   SECS=60 LAT_SECS=30 FAIL_SECS=40 PAYLOAD=1024 BATCH=16 PUBLISHERS=8 IN_FLIGHT=4
@@ -47,21 +49,27 @@
 #   RESUME_SPAN=100 RESUME_WORKERS=4 TAIL_SUBS=4 RESUME_HISTORY=20000
 #                 records per resume, resume loops, follower subscribers, records prefilled
 #                 before a resume cell measures (offsets are drawn from them)
-#   SIDES="hybrid raft"   the engines to run, per cell and round. Add "baseline" to measure
-#                 the release build too (needs `BASELINE_REF=v0.7.2 build.sh` first): the
+#   SIDES="raft baseline"   the sides to run, per cell and round. "baseline" measures
+#                 the release build (needs `BASELINE_REF=v0.7.2 build.sh` first): the
 #                 release's broker and control plane, hybrid by construction, with the current
 #                 loadgen. The order of the sides rotates by round, so ROUNDS a multiple of 6
 #                 balances it for two sides or three.
 #   BASELINE_REF=v0.7.2   the tag build.sh built, named in the results (default v0.7.2)
 #   BASELINE_NA="..."   cell ids the baseline cannot run; recorded as n/a, not failed (default none)
-#   ONLY_SIDE=hybrid|raft|baseline   one engine only (a harness check, not a comparison)
+#   ONLY_SIDE=raft|baseline   one engine only (a harness check, not a comparison)
+#   IDLE_GROUPS=2000 IDLE_SHARDS=10 IDLE_BATCH=200 IDLE_BATCH_WAIT_SECS=180 IDLE_SETTLE_SECS=30
+#                 rf3-idle-tput: groups (shards) created on the same brokers that no publisher
+#                 touches, IDLE_SHARDS per stream, created IDLE_BATCH groups at a time. Each batch
+#                 must have leaders (and, on Raft, an open member on every broker) within
+#                 IDLE_BATCH_WAIT_SECS before the next starts; the cell fails if one does not.
+#                 IDLE_SETTLE_SECS of quiet follow the last batch, then the same window as
+#                 rf3-oncommit-tput. The formation time is recorded. IDLE_GROUPS=0 is plain cell 2.
 #   SLOT_WAIT_SECS=3600 QUIET_WAIT_SECS=300
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-RSSH=/Volumes/External/worktrees/.build/remote-ssh
-user=hello_getfelix_dev
-export CLOUDSDK_PYTHON=/Volumes/External/worktrees/.build/gcloud-venv/bin/python
+# shellcheck source=hosts.sh
+. "$here/hosts.sh"
 R=/mnt/build/raft-parity
 
 SMOKE=0
@@ -76,19 +84,24 @@ fi
 : "${KEYS:=$((SHARDS * 8))}" "${FANOUT:=4}" "${FANOUT_TOTAL:=200000}"
 : "${KAFKA_RECORDS:=1000000}" "${MQTT_CONNS:=8}" "${MQTT_WINDOW:=64}"
 : "${TAIL_SECS:=30}" "${TAIL_PUBLISHERS:=4}" "${TAIL_IN_FLIGHT:=4}" "${KAFKA_TAIL_RATE:=15000}" "${MQTT_TAIL_RATE:=15000}" "${RESUME_HISTORY:=20000}" "${RESUME_SPAN:=100}" "${RESUME_WORKERS:=4}" "${TAIL_SUBS:=4}"
-: "${SIDES:=hybrid raft}" "${BASELINE_REF:=v0.7.2}" "${BASELINE_NA:=}"
+: "${SIDES:=raft baseline}" "${BASELINE_REF:=v0.7.2}" "${BASELINE_NA:=}"
 : "${SLOT_WAIT_SECS:=3600}" "${QUIET_WAIT_SECS:=300}" "${SETTLE_SECS:=10}" "${REPL_WAIT_SECS:=180}" "${RAFT_OPEN_WAIT_SECS:=30}"
+: "${IDLE_GROUPS:=2000}" "${IDLE_SHARDS:=10}" "${IDLE_BATCH:=200}" "${IDLE_BATCH_WAIT_SECS:=180}" "${IDLE_SETTLE_SECS:=30}"
+for v in IDLE_GROUPS IDLE_SHARDS IDLE_BATCH IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS; do
+  [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "!! $v must be a whole number" >&2; exit 2; }
+done
+[ "$IDLE_SHARDS" -ge 1 ] && [ "$IDLE_BATCH" -ge 1 ] || { echo "!! IDLE_SHARDS and IDLE_BATCH must be at least 1" >&2; exit 2; }
 if [ -z "${CELLS:-}" ]; then
   CELLS=""
   for topo in single rf3; do for mode in oncommit quorum leader; do
     CELLS="$CELLS $topo-$mode-lat $topo-$mode-tput"
   done; done
-  CELLS="$CELLS rf3-failover rf3-kafka rf3-mqtt rf3-mqtt-lat rf3-fanout rf3-kafka-tail rf3-mqtt-tail rf3-resume rf3-follower-tail"
+  CELLS="$CELLS rf3-failover rf3-kafka rf3-mqtt rf3-mqtt-lat rf3-fanout rf3-kafka-tail rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-idle-tput"
 fi
 MAX_HOLD_SECS=$(( 3600 + ROUNDS * 40 * 600 ))
 
 RUNID=$(date -u +%Y%m%dT%H%M%SZ)$([ "$SMOKE" = 1 ] && echo -smoke || true)
-OUT=${OUT:-/Volumes/External/worktrees/.scratch/raft-parity/runs/$RUNID}
+OUT=${OUT:-${PARITY_STATE:-/Volumes/External/worktrees/.scratch/raft-parity}/runs/$RUNID}
 mkdir -p "$OUT/cells"
 exec > >(tee -a "$OUT/run.log") 2>&1 < /dev/null
 
@@ -96,17 +109,22 @@ read -ra BOXES <<< "$BOXES"
 read -ra SIDE_LIST <<< "${ONLY_SIDE:-$SIDES}"
 WANT_BASELINE=0
 for sd in "${SIDE_LIST[@]}"; do
-  case "$sd" in hybrid|raft) ;; baseline) WANT_BASELINE=1 ;; *) echo "!! unknown side $sd" >&2; exit 2 ;; esac
+  case "$sd" in
+    raft) ;;
+    baseline) WANT_BASELINE=1 ;;
+    # The hybrid was removed: this tree's broker refuses FELIX_SHARD_ENGINE=hybrid.
+    hybrid) echo "!! side hybrid: the hybrid engine was removed; compare raft with baseline" >&2; exit 2 ;;
+    *) echo "!! unknown side $sd" >&2; exit 2 ;;
+  esac
 done
 CP_BOX=${BOXES[0]}
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-raw() { local b=$1; shift; "$RSSH" "$user@felix-build-$b" "$@"; }
+raw() { host_raw "$@"; }
 on() { local b=$1; shift; raw "$b" "bash $R/node.sh $*"; }
 IP=(); MT=()
 for b in "${BOXES[@]}"; do
-  read -r st ip mt < <(gcloud compute instances describe "felix-build-$b" --zone=us-central1-a \
-    --format='value(status,networkInterfaces[0].networkIP,machineType.basename())')
-  [ "$st" = RUNNING ] || { echo "!! felix-build-$b is not running; start it with remote.sh first" >&2; exit 1; }
+  read -r st ip mt < <(host_info "$b")
+  [ "$st" = RUNNING ] || { echo "!! $(host_name "$b") is not running; start it first" >&2; exit 1; }
   IP[$b]=$ip; MT[$b]=$mt
   # A box that just (re)started can answer ssh before its disk is mounted writable.
   ok=0
@@ -114,26 +132,32 @@ for b in "${BOXES[@]}"; do
     raw "$b" "test -w /mnt/build" 2>/dev/null && { ok=1; break; }
     sleep 5
   done
-  [ "$ok" = 1 ] || { echo "!! felix-build-$b: /mnt/build is not writable after 5 min" >&2; exit 1; }
+  [ "$ok" = 1 ] || { echo "!! $(host_name "$b"): /mnt/build is not writable after 5 min" >&2; exit 1; }
 done
 
 # --- the binary, the same on every box -------------------------------------------
 for b in "${BOXES[@]}"; do
   raw "$b" "mkdir -p $R/hold $R/run && cat > $R/node.sh" < "$here/node.sh"
 done
+# Nothing from an earlier run may survive into this one: stop what its pid files name, delete
+# its run directories, and refuse to start if a perf process is still alive. CLEAN_RUNS=0 skips it; on by default only on Azure.
+# Azure only: the GCP boxes are shared with other lanes, whose processes this would trip over.
+if [ "${CLEAN_RUNS:-$([ "$PARITY_PROVIDER" = azure ] && echo 1 || echo 0)}" = 1 ]; then
+  for b in "${BOXES[@]}"; do on "$b" clean-runs || { echo "!! $(host_name "$b") is not clean" >&2; exit 1; }; done
+fi
 sums=""
 for b in "${BOXES[@]}"; do
   s=$(raw "$b" "cd $R/bin 2>/dev/null && sha256sum -c --quiet SHA256SUMS >&2 && cat REV SHA256SUMS") \
-    || { echo "!! felix-build-$b has no intact $R/bin; run build.sh" >&2; exit 1; }
-  [ -z "$sums" ] || [ "$s" = "$sums" ] || { echo "!! felix-build-$b has different binaries; run build.sh" >&2; exit 1; }
+    || { echo "!! $(host_name "$b") has no intact $R/bin; run build.sh" >&2; exit 1; }
+  [ -z "$sums" ] || [ "$s" = "$sums" ] || { echo "!! $(host_name "$b") has different binaries; run build.sh" >&2; exit 1; }
   sums=$s
 done
 bsums=""
 if [ "$WANT_BASELINE" = 1 ]; then
   for b in "${BOXES[@]}"; do
     s=$(raw "$b" "cd $R/bin-baseline 2>/dev/null && sha256sum -c --quiet SHA256SUMS >&2 && cat REV SHA256SUMS") \
-      || { echo "!! felix-build-$b has no intact $R/bin-baseline; run BASELINE_REF=$BASELINE_REF build.sh" >&2; exit 1; }
-    [ -z "$bsums" ] || [ "$s" = "$bsums" ] || { echo "!! felix-build-$b has different baseline binaries; run build.sh" >&2; exit 1; }
+      || { echo "!! $(host_name "$b") has no intact $R/bin-baseline; run BASELINE_REF=$BASELINE_REF build.sh" >&2; exit 1; }
+    [ -z "$bsums" ] || [ "$s" = "$bsums" ] || { echo "!! $(host_name "$b") has different baseline binaries; run build.sh" >&2; exit 1; }
     bsums=$s
   done
   case "$(echo "$bsums" | head -1)" in "$BASELINE_REF "*) ;; *) echo "!! $R/bin-baseline holds $(echo "$bsums" | head -1), not $BASELINE_REF" >&2; exit 1 ;; esac
@@ -167,8 +191,8 @@ case " $CELLS " in *-kafka*)
   for b in "${BOXES[@]}"; do
     echo "box$b ${IP[$b]} ${MT[$b]} $(on "$b" sysinfo)"
   done
-  echo "control plane on felix-build-$CP_BOX"
-  echo "config SIDES=\"${ONLY_SIDE:-$SIDES}\" ROUNDS=$ROUNDS CELLS=\"$(echo $CELLS)\" SECS=$SECS LAT_SECS=$LAT_SECS FAIL_SECS=$FAIL_SECS PAYLOAD=$PAYLOAD BATCH=$BATCH PUBLISHERS=$PUBLISHERS IN_FLIGHT=$IN_FLIGHT LAT_PUBLISHERS=$LAT_PUBLISHERS SHARDS=$SHARDS KEYS=$KEYS FANOUT=$FANOUT FANOUT_TOTAL=$FANOUT_TOTAL KAFKA_RECORDS=$KAFKA_RECORDS MQTT_CONNS=$MQTT_CONNS MQTT_WINDOW=$MQTT_WINDOW TAIL_SECS=$TAIL_SECS TAIL_PUBLISHERS=$TAIL_PUBLISHERS TAIL_IN_FLIGHT=$TAIL_IN_FLIGHT KAFKA_TAIL_RATE=$KAFKA_TAIL_RATE MQTT_TAIL_RATE=$MQTT_TAIL_RATE RESUME_HISTORY=$RESUME_HISTORY RESUME_SPAN=$RESUME_SPAN RESUME_WORKERS=$RESUME_WORKERS TAIL_SUBS=$TAIL_SUBS"
+  echo "control plane on $(host_name "$CP_BOX")"
+  echo "config SIDES=\"${ONLY_SIDE:-$SIDES}\" ROUNDS=$ROUNDS CELLS=\"$(echo $CELLS)\" SECS=$SECS LAT_SECS=$LAT_SECS FAIL_SECS=$FAIL_SECS PAYLOAD=$PAYLOAD BATCH=$BATCH PUBLISHERS=$PUBLISHERS IN_FLIGHT=$IN_FLIGHT LAT_PUBLISHERS=$LAT_PUBLISHERS SHARDS=$SHARDS KEYS=$KEYS FANOUT=$FANOUT FANOUT_TOTAL=$FANOUT_TOTAL KAFKA_RECORDS=$KAFKA_RECORDS MQTT_CONNS=$MQTT_CONNS MQTT_WINDOW=$MQTT_WINDOW TAIL_SECS=$TAIL_SECS TAIL_PUBLISHERS=$TAIL_PUBLISHERS TAIL_IN_FLIGHT=$TAIL_IN_FLIGHT KAFKA_TAIL_RATE=$KAFKA_TAIL_RATE MQTT_TAIL_RATE=$MQTT_TAIL_RATE RESUME_HISTORY=$RESUME_HISTORY RESUME_SPAN=$RESUME_SPAN RESUME_WORKERS=$RESUME_WORKERS TAIL_SUBS=$TAIL_SUBS IDLE_GROUPS=$IDLE_GROUPS IDLE_SHARDS=$IDLE_SHARDS IDLE_BATCH=$IDLE_BATCH IDLE_BATCH_WAIT_SECS=$IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS=$IDLE_SETTLE_SECS"
 } | tee "$OUT/run.env"
 
 # --- reservation -----------------------------------------------------------------
@@ -227,10 +251,12 @@ log "quiet:$report"
 echo "quiet_at_start $report" >> "$OUT/run.env"
 
 # --- one cell --------------------------------------------------------------------
-# cell_shape <id>: sets TOPO CONS FSYNC KIND RF NSHARDS MOUNT STREAM_NAME
+# cell_shape <id>: sets TOPO CONS FSYNC KIND RF NSHARDS MOUNT STREAM_NAME IDLE
 cell_shape() {
-  MOUNT="" STREAM_NAME=bench NSHARDS=$SHARDS
+  MOUNT="" STREAM_NAME=bench NSHARDS=$SHARDS IDLE=0
   case "$1" in
+    # Cell 2 (rf3-oncommit-tput) with idle groups on the same brokers.
+    rf3-idle-tput) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=ingest-tput IDLE=$IDLE_GROUPS ;;
     # The read cells run on one shard so an offset or a follower means one thing,
     # and the kafka-tail consumer reads partition 0 only.
     single-resume|rf3-resume) TOPO=${1%%-*} CONS=Quorum FSYNC=on_commit KIND=resume NSHARDS=1 ;;
@@ -291,7 +317,7 @@ run_cell() {
   else
     brokers=("${BOXES[@]}"); lg=${BOXES[$(( (r - 1) % ${#BOXES[@]} ))]}
   fi
-  log "== $name: $KIND, $CONS, fsync $FSYNC, rf $RF, brokers on ${brokers[*]}, loadgen on felix-build-$lg"
+  log "== $name: $KIND, $CONS, fsync $FSYNC, rf $RF, brokers on ${brokers[*]}, loadgen on $(host_name "$lg")"
   for b in "${BOXES[@]}"; do on "$b" touch "$RUNID"; done
   wait_quiet cell || exit 3
   echo "$report" > "$loc/quiet.txt"
@@ -356,6 +382,44 @@ run_cell() {
     done
     [ "$side" != raft ] || [ "$status" != ok ] || echo "raft members open after $((SECONDS - t0)) s" >> "$loc/engine.txt"
   fi
+  # Idle groups: streams nothing publishes to, created in bounded batches, each waited on
+  # until it has leaders, so the window opens on a settled cluster. Both engines go through
+  # the same calls. Formation time is the first batch to the last leader.
+  if [ "$status" = ok ] && [ "$IDLE" -gt 0 ]; then
+    local made=0 idx=0 total=$NSHARDS nb=0 t_idle=$SECONDS this full part w ready
+    while [ "$made" -lt "$IDLE" ]; do
+      this=$(( IDLE - made < IDLE_BATCH ? IDLE - made : IDLE_BATCH ))
+      full=$(( this / IDLE_SHARDS )); part=$(( this % IDLE_SHARDS ))
+      if [ "$full" -gt 0 ]; then
+        on "$CP_BOX" idle "$dir" $((idx + 1)) $((idx + full)) "$IDLE_SHARDS" "$CONS" "$RF" >> "$loc/idle-create.txt" 2>&1 || { status=idle-create-failed; break; }
+        idx=$((idx + full))
+      fi
+      if [ "$part" -gt 0 ]; then
+        on "$CP_BOX" idle "$dir" $((idx + 1)) $((idx + 1)) "$part" "$CONS" "$RF" >> "$loc/idle-create.txt" 2>&1 || { status=idle-create-failed; break; }
+        idx=$((idx + 1))
+      fi
+      made=$((made + this)); total=$((total + this)); nb=$((nb + 1))
+      ready=0; st=
+      for ((w = 0; w < IDLE_BATCH_WAIT_SECS; w += 3)); do
+        st=$(on "$CP_BOX" repl "$dir" 2>/dev/null || true)
+        case "$st" in "under=0 shards=$total "*) case "$st" in *none:*) ;; *) ready=1 ;; esac ;; esac
+        if [ "$ready" = 1 ] && [ "$side" = raft ]; then
+          for b in "${brokers[@]}"; do
+            e=$(on "$b" engine "$dir" 2>/dev/null || true); n=${e#*raft_dirs=}; n=${n%% *}
+            [ "$n" -ge "$total" ] || ready=0
+          done
+        fi
+        [ "$ready" = 1 ] && break
+        sleep 3
+      done
+      echo "batch $nb: $made idle groups, $total shards, ready=$ready after $((SECONDS - t_idle)) s: $st" >> "$loc/idle.txt"
+      [ "$ready" = 1 ] || { status=idle-not-formed; break; }
+    done
+    if [ "$status" = ok ]; then
+      echo "idle_groups=$IDLE streams=$idx batches=$nb form_secs=$((SECONDS - t_idle))" >> "$loc/idle.txt"
+      sleep "$IDLE_SETTLE_SECS"
+    fi
+  fi
   if [ "$status" = ok ]; then
     sleep "$SETTLE_SECS"
     local lgbrokers="" kafka_boot="" mqtt_addrs=""
@@ -363,7 +427,7 @@ run_cell() {
       lgbrokers="$lgbrokers,${IP[$b]}:15000"; kafka_boot="$kafka_boot,${IP[$b]}:19092"; mqtt_addrs="$mqtt_addrs,${IP[$b]}:11883"
     done
     lgbrokers=${lgbrokers#,}; kafka_boot=${kafka_boot#,}; mqtt_addrs=${mqtt_addrs#,}
-    local common="--brokers $lgbrokers --environment gcp-build-$side --stream $STREAM_NAME"
+    local common="--brokers $lgbrokers --environment $PARITY_ENV-$side --stream $STREAM_NAME"
     case "$KIND" in
       ingest-tput)
         args="--scenario ingest --payload-bytes $PAYLOAD --batch $BATCH --concurrency $PUBLISHERS --in-flight $IN_FLIGHT --duration-secs $SECS --keys $KEYS --shards $NSHARDS --cluster"
@@ -418,7 +482,7 @@ run_cell() {
         else
           args="--scenario resume --concurrency $RESUME_WORKERS --resume-span $RESUME_SPAN --resume-history $RESUME_HISTORY --duration-secs $TAIL_SECS"
         fi
-        fg_common="--brokers $fb --environment gcp-build-$side --stream $STREAM_NAME"
+        fg_common="--brokers $fb --environment $PARITY_ENV-$side --stream $STREAM_NAME"
         if [ "$KIND" = mqtt-tail ]; then
           bg_args="--scenario mqtt-publish --payload-bytes $PAYLOAD --concurrency $TAIL_PUBLISHERS --in-flight $TAIL_IN_FLIGHT --rate $tail_rate --duration-secs $TAIL_SECS --mqtt-addrs $mqtt_addrs --mqtt-topic-prefix bench/"
         else
@@ -488,6 +552,16 @@ run_cell() {
     fi
     grep -m1 '^LOADGEN_JSON ' "$loc/loadgen.txt" | sed 's/^LOADGEN_JSON //' > "$loc/loadgen.json" || true
     [ -s "$loc/loadgen.json" ] || { [ "$status" != ok ] || status=loadgen-failed; }
+    # The idle cell carries its formation time into the JSON the summary reads.
+    if [ "$status" = ok ] && [ "$IDLE" -gt 0 ]; then
+      python3 - "$loc/loadgen.json" "$loc/idle.txt" <<'PY' || status=idle-record-failed
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+m = re.search(r"idle_groups=(\d+) .* form_secs=(\d+)", open(sys.argv[2]).read())
+d.update({"idle_groups": int(m.group(1)), "idle_form_s": int(m.group(2))})
+json.dump(d, open(sys.argv[1], "w"))
+PY
+    fi
     # The background publisher is part of the measurement: it must have finished, sent
     # nothing that failed, and held 95% of the target rate. Otherwise the two engines were
     # not read under the same load and the cell is invalid, not a pass.

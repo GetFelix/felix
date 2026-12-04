@@ -262,16 +262,15 @@ it finds anything.
 
 ## Changing, stopping and removing
 
-**Changing.** Run `felixd run` again with the same id. It writes a new spec and the
-agent restarts the workload under it, resuming from its latest snapshot. Limits,
-and snapshot settings can change freely.
+Changing: run `felixd run` again with the same id. It writes a new spec and the
+agent restarts the workload under it, resuming from its latest snapshot. Limits and snapshot settings can change freely.
 The module and the input cannot change once `wl.<id>.out` or `wl.<id>.snap` holds a
 record: `felixd run` refuses with a message to submit the change under a new id,
 because the new code would not reproduce what is already written. A new module
 needs a new id until [#64](https://github.com/GetFelix/felixd/issues/64) lands. Running it again also
 puts a `failed` workload back to `running`.
 
-**Stopping and removing.** There is no `felixd stop` or `felixd rm`. The agents act
+Stopping and removing: there is no `felixd stop` or `felixd rm`. The agents act
 on the cache, so the cache is the control. A spec whose `state` is `stopped`, or no
 spec at all, makes the holder stop the workload and release its lease. With
 `felixctl`:
@@ -297,6 +296,5 @@ is running, and `felixd drain` moves a node's workloads away.
 | Fuel or memory is too low, but the code is right | The same failure | Raise `--fuel` or `--max-memory` and run `felixd run` again for the same id |
 | The module is built for contract 0.1, or a restore runs out of `snapshot_fuel` | [Needs operator](/built-on-felix/felixd/terminology/#needs-operator). The node records a needs-operator reason on the output stream and releases the lease if it held one; `felixd ps` shows it. Nothing is marked failed | Rebuild against 0.3, or raise `--snapshot-fuel` and run `felixd run` again for the same id. The agent starts the workload when the spec changes |
 
-Needs-operator is a recorded state, so `felixd ps` shows the reason. A workload
-that never starts producing, with no failure record, is worth looking up there
-first.
+If a workload never starts producing and has no failure record, check
+`felixd ps` first: it shows the needs-operator reason.

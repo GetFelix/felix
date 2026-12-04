@@ -1,11 +1,10 @@
 ---
-title: "Felix Durable Segment Format (v8)"
+title: "Felix Durable Segment Format (v9)"
 description: "The versioned on-disk byte layout for Felix durable stream segments and indexes."
 ---
 
 import segmentFile from '../../../../../docs/assets/storage/segment-file.svg';
 import segmentHeader from '../../../../../docs/assets/storage/segment-header.svg';
-import record from '../../../../../docs/assets/storage/record.svg';
 import indexHeader from '../../../../../docs/assets/storage/index-header.svg';
 import indexEntry from '../../../../../docs/assets/storage/index-entry.svg';
 
@@ -134,40 +133,43 @@ file:
 ### Segment header (32 bytes)
 
 <p align="center">
-  <img src={segmentHeader.src} alt="Segment header byte layout: magic, version, flags, base_offset, created_at_micros, header_crc, reserved" width="882" />
+  <img src={segmentHeader.src} alt="Segment header byte layout: magic, version, flags, base_offset, created_at_micros, header_crc, gap_from" width="882" />
 </p>
 
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
-| 4 | 2 | `version` | `3` when written; `4` to `8` for a segment that holds a record kind or part only that version allows (below); `2` is still read |
-| 6 | 2 | `flags` | `0`; any other value is rejected |
+| 4 | 2 | `version` | `9`. Any other version is refused at open (`SegmentVersion`): an older layout would be misread or cut off as a torn tail |
+| 6 | 2 | `flags` | `0`, or `1` (`FOLLOWS_GAP`) for a segment that starts past a re-formed Raft copy's gap; any other bit is rejected |
 | 8 | 8 | `base_offset` | logical offset of this segment's first record |
 | 16 | 8 | `created_at_micros` | wall clock at creation, informational |
 | 24 | 4 | `header_crc` | CRC-32 (IEEE) over bytes `0..24` |
-| 28 | 4 | `reserved` | `0` |
+| 28 | 4 | `gap_from` | with `FOLLOWS_GAP`, the low 32 bits of the offset the gap starts at; else `0`. Recovery accepts the hole only when the segment before ends there |
 
 The header is written once and fsynced before any record claims to live in the
 segment, so damage here is never a torn write. It is always an error.
 
 ### Record
 
-<p align="center">
-  <img src={record.src} alt="Record byte layout: payload_len, offset, timestamp_micros, header_crc over bytes 0 to 20, checksum over bytes 0 to 24 and the payload, then the payload" width="882" />
-</p>
-
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
 | 0 | 4 | `payload_len` | the body's length, ≤ `MAX_PAYLOAD_BYTES` (64 MiB); bits 28 to 31: the record's kind, bit 27: the body ends with a publisher, bit 26: the body starts with a key and headers |
 | 4 | 8 | `offset` | logical offset; ascends by exactly 1 within a segment |
 | 12 | 8 | `timestamp_micros` | publish time |
-| 20 | 4 | `header_crc` | CRC-32 over bytes `0..20` |
-| 24 | 4 | `checksum` | CRC-32 over bytes `0..24`, **followed by** the tag and the body |
-| 28 | 20, 24 or 8 | `tag` | 20 bytes when only bit 31 is set: `producer_id u64`, `sequence u64`, `len u32`. 24 bytes on a batch piece (bits 31 and 30): the same, then `position u32`. 8 bytes on a trim record: `floor u64` |
-| 28, 36 or 48 | n | body | the payload, opaque bytes; with bit 26, preceded by the key and headers and their `u32` length; with bit 27, followed by the publisher and its `u8` length |
+| 20 | 8 | `generation` | the generation that wrote the record, or `0` for an unknown writer |
+| 28 | 4 | `header_crc` | CRC-32 over bytes `0..28` |
+| 32 | 4 | `checksum` | CRC-32 over bytes `0..32`, **followed by** the tag and the body |
+| 36 | 20, 24 or 8 | `tag` | 20 bytes when only bit 31 is set: `producer_id u64`, `sequence u64`, `len u32`. 24 bytes on a batch piece (bits 31 and 30): the same, then `position u32`. 8 bytes on a conditional piece (bits 31 and 28): `len u32`, `position u32`. 8 bytes on a trim record: `floor u64` |
+| 36, 44, 56 or 60 | n | body | the payload, opaque bytes; with bit 26, preceded by the key and headers and their `u32` length; with bit 27, followed by the publisher and its `u8` length |
 
-The diagram shows a record without a tag, which is every record not written by
-an idempotent producer.
+Most records have no tag: only an idempotent producer's records, conditional
+pieces and trim records carry one.
+
+A Raft log's leader stamps `generation` with the generation it leads at, and
+a follower stores the one the leader sent. A log that is not a Raft log has
+one writer and no replicas, so it stamps every record `0`, "unknown writer".
+Generation `0` is never compared. Known generations never fall along a log:
+a record below the one before it is `GenerationFell` corruption.
 
 `header_crc` is what makes recovery decidable. It is verified *before* any other
 field is used, so `payload_len` is only ever acted on once it is known to be
@@ -177,12 +179,13 @@ recovery would have to guess. Guessing wrong means silently truncating a
 record that had been fsynced and acknowledged.
 
 `payload_len` comes first and is covered by both checksums, so a reader can step
-to the next record with `position + 28 + tag + payload_len` without touching payload
+to the next record with `position + 36 + tag + payload_len` without touching payload
 bytes. That keeps the cost of the index rebuild and the recovery scan
 proportional to record *count* rather than to bytes decoded.
 
 The checksum covers the header prefix as well as the payload, so a corrupted
-offset or timestamp is caught by the same check as a corrupted payload.
+offset, timestamp or generation is caught by the same check as a corrupted
+payload.
 
 ### Producer marks
 
@@ -192,7 +195,7 @@ every copy of the log says whose it is:
 - **Bit 31** of `payload_len`: the record opens a batch. The 20-byte tag names
   the producer, the batch's sequence, and how many records the batch has.
 - **Bit 30**: the record continues the batch the record before it belongs to.
-- **Bits 31 and 30**, from v9 and only on a Raft log: a batch piece. Its
+- **Bits 31 and 30**, only on a Raft log: a batch piece. Its
   24-byte tag names the producer, the sequence, the batch's length and the
   record's own position in the batch. A Raft log writes every record after
   a batch's first this way, because a leader change can put other records
@@ -204,15 +207,8 @@ every copy of the log says whose it is:
 Marking every record rather than only the first lets a log tell a batch it
 holds all of from one whose leader stopped partway: a batch is held
 once its last record is, and one whose next record does not continue it was
-abandoned. The step to the next record is `28 + tag + payload_len`, where the
-tag is 20 bytes with bit 31, 8 on a trim record and none otherwise, still from
-the header alone.
-
-Only a v3 or later segment may hold marks. A v2 build reading a mark's bits would see a
-length past the limit, and recovery could take that for a torn tail and cut it
-off; a v3 header makes the v2 build refuse the segment instead. So a v3 build
-that reopens a v2 active segment rolls it before writing the first marked
-record, and leaves unmarked records in it as before.
+abandoned. The step to the next record is `36 + tag + payload_len`, still
+from the header alone.
 
 ### Generation-start records
 
@@ -226,18 +222,8 @@ It takes an offset like any record, and every reader but replication skips it:
 subscriptions and replay, Kafka fetch, consumer groups, and the cache and
 counter projections. Replication ships and compares it exactly as stored.
 
-At most one of bits 28 to 31 is set, apart from the trim record's pair (bits 29
-and 28, from v7); any other combination is `RecordFlags`. Only a v4
-segment may hold the record, for the reason only a v3 one may hold marks: a v3
-build reading bit 29 would see a length past the limit and could cut the record
-off as a torn tail, where a v4 header makes it refuse the segment. A v4 build
-that reopens an older active segment rolls it before writing the record.
-
-A segment is written at v4 only to hold that record, and the record is written
-only once the fleet has finalized `generation_start` (see the upgrades page in
-the docs site). Until then this build creates v3 segments and a v3 build can
-still open everything it wrote; after it, the first record rolls the log onto a
-v4 segment, and later segments stay at v4. Indexes stay at v3.
+Bit 29 alone is this record. A combination of kind bits that is not a known
+kind is `RecordFlags`.
 
 ## Index file
 
@@ -255,7 +241,7 @@ its segment. So they carry no checksums.
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5349` (`"FLSI"`) |
-| 4 | 2 | `version` | `3` when written; `2` and `4` are still read, the layout is the same |
+| 4 | 2 | `version` | `3`; any other version is not read, and the index is rebuilt from its segment |
 | 6 | 2 | `flags` | `0` |
 | 8 | 8 | `base_offset` | must equal the segment's `base_offset` |
 | 16 | 8 | `reserved` | `0` |
@@ -289,10 +275,11 @@ load: the file is read up to the last whole entry.
 | Short read | `Truncated { needed, available }`, the one shape recovery may repair |
 | Bad record header CRC | `RecordHeaderChecksum`; the length cannot be trusted |
 | Bad record CRC | `RecordChecksum` |
-| More than one kind bit set, other than bits 29 and 28 together in a v7 or later segment | `RecordFlags` |
-| `payload_len` over the limit | `RecordTooLarge`, raised *before* any allocation. In a v8 segment bit 26 over a non-zero length is a flag, so every length fits |
+| A combination of kind bits that is not a known kind | `RecordFlags` |
+| `payload_len` over the limit | `RecordTooLarge`, raised *before* any allocation |
 | A publisher or a key-and-headers block that does not fit its body | `RecordPublisher`, `RecordHeaders` |
 | Offset gap within a segment | `OffsetOutOfOrder` |
+| A record whose known generation is below the known one before it | `GenerationFell` |
 
 Every error carries a `CorruptionSite` naming the shard, segment id and byte
 position, because "corruption detected" alone is not enough to act on.
@@ -338,51 +325,38 @@ The full rules live in `is_repairable_tail` in
 ## Golden vectors
 
 `format.rs` pins exact bytes for a segment header and a record. Changing either
-is a format change: bump `FORMAT_VERSION`, update this document, and state the
-migration path.
+is a format change: bump `FORMAT_VERSION` and update this document.
 
 ```text
 SegmentHeader::new(base_offset = 1, created_at_micros = 2):
-  46 4C 53 47  00 03  00 00
+  46 4C 53 47  00 09  00 00
   00 00 00 00 00 00 00 01
   00 00 00 00 00 00 00 02
-  AD EB 65 E9
+  D0 FE 7E 9D
   00 00 00 00
 
-SegmentHeader::at_version(1, 2, version = 4), for a segment holding a
-generation-start record, differs only in the version and the CRC:
-  version 00 04, header crc E7 D5 EE A2
-
-encode_record(offset = 7, timestamp = 9, payload = "hi"):
+encode_record(offset = 7, timestamp = 9, payload = "hi"), generation 0:
   00 00 00 02
   00 00 00 00 00 00 00 07
   00 00 00 00 00 00 00 09
-  C6 54 DE 27
-  24 02 15 2C
+  00 00 00 00 00 00 00 00
+  9C 27 9B A4
+  68 4A BC 2F
   68 69
 ```
 
-## Version history
+## Versions
 
-| Version | Change |
-| --- | --- |
-| 1 | Initial format. Unreleased. |
-| 2 | Added `header_crc` to the record header (24 → 28 bytes), making a corrupted length field detectable without reading the payload. |
-| 3 | Producer marks: two flag bits in `payload_len` and an optional 20-byte tag. A v2 segment is read unchanged; an unmarked record is byte for byte a v2 record. |
-| 4 | Generation-start records: a third flag bit in `payload_len`. Written only to hold that record, once `generation_start` is finalized; v2 and v3 segments are read unchanged. |
-| 5 | Commit records: a fourth flag bit. Written only to hold one, once `atomic_commit` is finalized. |
-| 6 | Publishers: bit 27 and a trailer on the body. Written only to hold a record with one; a record without a publisher is byte for byte a v5 record. |
-| 7 | Trim records: bits 29 and 28 together, and an 8-byte floor tag. Written only to hold one; every other record is byte for byte what v6 wrote. |
-| 8 | Keys and headers: bit 26 and a length-prefixed block at the front of the body. Written only to hold a record with one; a record without them is byte for byte what v7 wrote. |
+This build reads segment version 9 only and index version 3 only. A segment
+of any other version is refused at open with `CorruptionKind::SegmentVersion`,
+naming the version found. The header is checked before any record, so
+recovery never takes a segment of another layout for a torn tail and nothing
+is cut. Segments are the data, so they are refused, never rebuilt. The index
+and the producer snapshot are derived from the segments, so one of another
+version is refused and rebuilt.
 
 Each kind and part is described in full in
 [`docs/storage-format.md`](https://github.com/GetFelix/felix/blob/main/docs/storage-format.md).
-
-A v1 segment is rejected on open with `CorruptionKind::SegmentVersion`, naming
-the version found. v1 was only ever written by unreleased builds, so the
-migration path is to discard the data directory rather than carry a second
-decoder. Rejecting is the safe failure, because a v1 record read as v2
-would misparse every field after the length.
 
 ## Versioning policy
 
@@ -574,14 +548,15 @@ partial = producer_id u64, sequence u64, len u32,
 digest  = present u8, value u64
 ```
 
-This is version 4. A cut batch is one whose writer stopped partway and that
+This is version 5. A cut batch is one whose writer stopped partway and that
 another record has followed; it is kept so the missing records can finish it
 and so it is never written again whole. Once a purge removes its last record,
 or past 4096 cut batches, only its producer and sequence stay (`forgotten`),
 and its re-send is refused. Those entries are in no record, so they are also
 saved, flushed, in `producers.forgotten` before a purge or a reset removes
-anything, and merged back at every open. Versions 1 to 3 are still read. `docs/storage-format.md` in the repository has every
-field.
+anything, and merged back at every open. Only version 5 is read: the snapshot
+is derived, so one of any other version is rebuilt from the log.
+`docs/storage-format.md` in the repository has every field.
 
 An open reads it and replays only the marks after `as_of`. Those are normally
 all in the active segment, which recovery scans in full anyway, so a current

@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cluster::credential::NodeCredential;
 use felix_replication::controlplane_link::{ControlPlaneLink, RaftCopyId};
-use felix_replication::reporter::Credential;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -39,8 +39,11 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 /// while its target still does not name the copy.
 pub(crate) const RESEND: Duration = Duration::from_secs(30);
 
-/// Most reports one tick sends. The rest wait for later ticks.
-const MAX_PER_TICK: usize = 32;
+/// How long one tick keeps starting reports. They go one at a time, so the
+/// control plane's answers set the pace: a fixed count per tick held a new
+/// cluster of thousands of shards to that count per broker per second, and
+/// no target is written before every placed broker has reported.
+const TICK_BUDGET: Duration = INTERVAL;
 
 /// How long one report may take before the tick gives up on it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,6 +56,8 @@ pub(crate) struct Held {
     pub(crate) incarnation: u64,
     /// The copy id the member votes under.
     pub(crate) copy: u64,
+    /// The group epoch the copy proved, which is the shard record's.
+    pub(crate) epoch: u64,
     /// The brokers placement names for the shard. The control plane keeps
     /// copy ids only while this stays the same.
     pub(crate) set: BTreeSet<String>,
@@ -69,6 +74,7 @@ pub(crate) struct Held {
 #[derive(Debug, Clone)]
 struct Sent {
     copy: u64,
+    epoch: u64,
     set: BTreeSet<String>,
     at: Instant,
     taken: bool,
@@ -82,6 +88,13 @@ struct Sent {
     seen_withheld: bool,
 }
 
+impl Sent {
+    /// Whether this report was for `held`'s copy, epoch and set.
+    fn same_as(&self, held: &Held) -> bool {
+        self.copy == held.copy && self.epoch == held.epoch && self.set == held.set
+    }
+}
+
 /// The reports owed to the control plane, by shard and stream incarnation.
 #[derive(Debug, Default)]
 pub(crate) struct CopyIds {
@@ -89,8 +102,8 @@ pub(crate) struct CopyIds {
 }
 
 impl CopyIds {
-    /// The members owed a report now, oldest attempt first, at most
-    /// [`MAX_PER_TICK`]. Forgets members no longer held.
+    /// The members owed a report now, oldest attempt first. Forgets members
+    /// no longer held.
     fn owed(&mut self, held: &[Held], now: Instant) -> Vec<Held> {
         let keys: BTreeSet<(ShardKey, u64)> = held
             .iter()
@@ -109,7 +122,7 @@ impl CopyIds {
                 let last = self
                     .sent
                     .get(&(held.key.clone(), held.incarnation))
-                    .filter(|sent| sent.copy == held.copy && sent.set == held.set);
+                    .filter(|sent| sent.same_as(held));
                 let wait = match last {
                     None => return Some((None, held)),
                     Some(sent) if sent.taken => RESEND,
@@ -122,10 +135,7 @@ impl CopyIds {
             })
             .collect();
         owed.sort_by_key(|(at, _)| *at);
-        owed.into_iter()
-            .take(MAX_PER_TICK)
-            .map(|(_, held)| held.clone())
-            .collect()
+        owed.into_iter().map(|(_, held)| held.clone()).collect()
     }
 
     /// Records a report sent for `held`. Returns how many answered
@@ -135,7 +145,7 @@ impl CopyIds {
         let before = self
             .sent
             .get(&key)
-            .filter(|sent| sent.copy == held.copy && sent.set == held.set)
+            .filter(|sent| sent.same_as(held))
             .map_or(0, |sent| sent.refused);
         let refused = match outcome {
             Outcome::Taken => 0,
@@ -146,6 +156,7 @@ impl CopyIds {
             key,
             Sent {
                 copy: held.copy,
+                epoch: held.epoch,
                 set: held.set.clone(),
                 at: now,
                 taken: outcome == Outcome::Taken,
@@ -177,9 +188,11 @@ fn retry_after(refused: u32) -> Duration {
 /// `registered_at_millis`.
 pub(crate) type Registration = (u64, u64);
 
-/// One tick: send each owed report. Anything but a 200 leaves it owed, to
-/// be sent again after a wait that grows from [`RETRY`]. The first refusal
-/// for a copy and set is logged; the rest are debug.
+/// One tick: send owed reports, one at a time, until none is left or
+/// [`TICK_BUDGET`] has passed; the rest wait for the next tick. Anything but
+/// a 200 leaves a report owed, to be sent again after a wait that grows from
+/// [`RETRY`]. The first refusal for a copy and set is logged; the rest are
+/// debug.
 pub(crate) async fn tick<L: ControlPlaneLink>(
     ids: &mut CopyIds,
     held: &[Held],
@@ -189,13 +202,18 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
     bearer: Option<&str>,
 ) {
     let (incarnation, registered_at_millis) = registration;
-    for held in ids.owed(held, Instant::now()) {
+    let started = Instant::now();
+    for held in ids.owed(held, started) {
+        if started.elapsed() >= TICK_BUDGET {
+            break;
+        }
         let report = RaftCopyId {
             key: held.key.clone(),
             copy_id: held.copy,
             incarnation,
             registered_at_millis,
             shard_incarnation: held.incarnation,
+            group_epoch: held.epoch,
         };
         let sent = tokio::time::timeout(
             REQUEST_TIMEOUT,
@@ -228,7 +246,7 @@ pub(crate) async fn run<L: ControlPlaneLink>(
     shards: Arc<RaftShards>,
     link: L,
     node_id: String,
-    credential: Option<Arc<dyn Credential>>,
+    credential: Option<NodeCredential>,
     registration: RootSequenceSlot,
     stop: CancellationToken,
 ) {

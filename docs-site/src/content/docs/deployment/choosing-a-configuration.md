@@ -47,24 +47,13 @@ three copies in three zones, one zone can go down and the stream keeps
 taking writes. `on_commit` makes every acknowledged record reach the device
 before the answer, so a power loss loses nothing that was acknowledged.
 
-`Leader` cannot promise that. A `Leader` acknowledgement means one broker has
-the record. The leader reports to the control plane which followers hold its
-whole log, and when it dies only a follower named in its last report can be
-promoted. Anything the leader acknowledged after that report is lost. Under
-steady writes a follower is usually a few records behind, so the report
-often names none, and the shard then waits for the old leader to come back
-with its disk. `felix_broker_replication_lag_records` shows how far behind
-the followers are.
+`Leader` cannot promise that. A `Leader` acknowledgement means the leader has
+the record on its own log. If the leader dies before a majority of the copies
+holds it, the shard's Raft group elects another copy that never had it, and the
+record is gone, though the publisher was told it was stored.
 
-`Quorum` also keeps working through a control-plane outage. A `Quorum` stream
-goes on acknowledging writes its followers hold, while a `Leader` stream
-stops once its lease runs out, 5 to 11 seconds into the outage with the
-defaults.
-
-With the control plane up, a `Quorum` stream also fails over faster. Once a
-majority of its copies have not heard from the leader for about 5 seconds,
-the control plane promotes one of them, without waiting for the leader's
-lease to run out and the leader to be marked down.
+Both levels keep taking writes through a control-plane outage, since a shard's
+Raft group, not the control plane, decides which copy leads.
 
 **Settings.** On every broker, in addition to the cluster settings from
 [Kubernetes](/deployment/kubernetes/) or [Docker Compose](/deployment/docker-compose/):
@@ -77,7 +66,7 @@ FELIX_DURABLE_RETENTION_BYTES=10737418240 # per shard; unset keeps everything
 ```
 
 Run at least three brokers in at least three zones. Leave
-`FELIX_INTERNAL_FENCE` and `FELIX_QUORUM_READS` unset, and leave
+`FELIX_QUORUM_READS` unset, and leave
 `FELIX_ACK_ON_COMMIT` unset so a publish is answered after it is written.
 
 ```bash
@@ -85,14 +74,12 @@ felixctl stream create orders --shards 4 --replication 3 --consistency quorum
 ```
 
 **Fleet features.** A new cluster finalizes the ones this set relies on by
-itself at its first broker registration: `generation_start`, `majority_ack`,
-`lease_free_reads` and `fenced_caches`, along with the rest except
-`publisher_principal`. Check with `felixctl features ls`. On a cluster
-upgraded from an older release, finalize those four in that order once every
-broker and control-plane member runs the new release, as in the
+itself at its first broker registration, all but `publisher_principal`. Check with `felixctl features ls`. On a cluster upgraded
+from an older release, finalize them once every broker and control-plane member
+runs the new release, as in the
 [upgrade runbook](/deployment/upgrades/#runbook-rolling-out-a-fleet-feature).
-Finalizing is one-way. Leave `joint_fence` and `replica_election` alone
-unless you want [elections](#riding-out-a-control-plane-outage).
+Finalizing is one-way. `majority_ack` changes nothing on a Raft shard, which
+acknowledges on a majority commit either way.
 
 **Trade-off.** Each publish waits for a second broker and for a device flush.
 Concurrent publishes to a shard share one flush (group commit), so the cost
@@ -160,8 +147,8 @@ one still answers reads. You care that a read never returns a value older than
 one you were told was written.
 
 **Why.** A replicated `Quorum` cache acknowledges a put once a majority holds
-it, and with `lease_free_reads` finalized a read confirms with a majority
-that its broker still leads the shard before it answers. That rules out a
+it, and a get confirms with a majority that its broker still leads the shard
+before it answers. That rules out a
 stale read from a replaced leader without relying on clocks.
 
 **Settings.** The production default broker settings. A cache is backed by a
@@ -172,15 +159,13 @@ in memory and lost on restart.
 felixctl cache create sessions --shards 4 --replication 3 --consistency quorum
 ```
 
-**Fleet features.** `fenced_caches` and `lease_free_reads`, after
-`generation_start` and `majority_ack`. A new cluster finalizes all four by
-itself.
+**Fleet features.** A new cluster finalizes them by itself. `fenced_caches` and
+`lease_free_reads` change nothing on a Raft shard.
 
 **Trade-off.** Every read costs a round trip to the nearest majority, shared
-by concurrent reads of the shard. `FELIX_QUORUM_READS=lease` makes reads
-cheaper by trusting the lease and the clocks, but a broker started with it
-does not report `lease_free_reads`, so the fleet cannot finalize it, and once
-it is finalized such a broker is refused. A `Leader` cache is faster still
+by concurrent reads of the shard. `FELIX_QUORUM_READS=lease` does not make
+reads cheaper on Raft (see
+[`FELIX_QUORUM_READS`](/reference/environment-variables/)). A `Leader` cache is faster still
 and can lose its newest writes on a failover.
 
 Depth: [Cache](/features/cache/#6-consistency-levels),
@@ -221,8 +206,8 @@ batch. More shards spread the load over more brokers and cores.
 **Trade-off.** If a majority of a shard's brokers lose power at once, the
 last 250 ms they acknowledged can be lost. `Leader` consistency would also
 save the replication round trip, but as the production default explains, a
-`Leader` failover under steady writes usually waits for the old leader, so
-it is not recommended here either.
+`Leader` failover can lose records that were already acknowledged, so it is
+not recommended here either.
 
 Depth: [Performance](/features/performance/),
 [Benchmarks](/features/benchmarks/).
@@ -257,12 +242,13 @@ change `Quorum` streams and caches.
 
 **Trade-off.**
 
-- If the leader dies holding records no follower has, the control plane does
-  not promote a follower. The shard waits for the old leader and its disk. It
-  does not silently lose data. Under steady writes that is the usual case.
-- The single writer rests on the leader's lease. A control-plane outage longer
-  than the expiry window (5 to 11 seconds with the defaults) stops writes to
-  `Leader` shards.
+- If the leader dies before a majority of the copies holds its latest
+  records, the group elects another copy and those records are lost, though
+  each was acknowledged.
+- The early answer rests on the group's leader lease
+  ([`FELIX_SHARD_RAFT_LEASE_MS`](/reference/environment-variables/)). While
+  the lease does not hold, a write is answered at its commit, as on a
+  `Quorum` stream.
 - If the disk itself is lost, an operator has to act, for example with
   `felixctl placement abandon`, which gives up the newest records.
 
@@ -298,8 +284,8 @@ loses records cannot tell from the stream; only
 ## Development
 
 **The story.** You are trying Felix, writing code against it, or running CI.
-What usually fails is your own code, not a machine. You care that it starts
-with one command and behaves like the real thing.
+Your own code usually fails, not a machine. You want Felix to start with one
+command and behave like the real thing.
 
 **Why.** One command starts a control plane and brokers on free ports.
 
@@ -342,14 +328,10 @@ See [Adding and removing brokers](/deployment/scaling/) and
 ## Riding out a control-plane outage
 
 Run the control plane highly available, with three or five Raft members
-([Control-plane HA](/deployment/control-plane-ha/)). That is the main
-defence.
+([Control-plane HA](/deployment/control-plane-ha/)). This is your best
+protection.
 
-With the production default, brokers keep serving `Quorum` streams and caches
-while the control plane is down. What they cannot do on 0.7.0 by default is
-replace a leader that dies during the outage: that shard waits until the
-control plane is back. Replica elections close that gap. They are off by
-default in 0.7.0 and need `FELIX_INTERNAL_ELECTION=true` on every broker and
-the `joint_fence` and `replica_election` fleet features finalized; see
-[Failover without the control plane](/deployment/failover-without-control-plane/)
-before turning them on.
+Brokers keep serving streams and caches while the control plane is down. Every
+shard is a Raft group, so a leader that dies during the outage is replaced by
+its members without the control plane. Nothing needs turning on. See
+[While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
