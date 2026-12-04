@@ -61,7 +61,8 @@ cycle, from sending the poll to the last ack's answer), beside the older
 `group_describe` show whether the drain finished. Only records this run published count
 toward `acked`: an offset handed out that holds none is counted in `foreign_records`, a
 record handed out again at another offset in `duplicate_records`, and the first of each is
-printed to stderr.
+printed to stderr. The `felix-cluster` harness writes `harness-probe` records at startup, which
+show up as foreign records.
 
 ```text
 felix-loadgen ... --scenario queue --stream perf --shards 2 --consumers 2 \

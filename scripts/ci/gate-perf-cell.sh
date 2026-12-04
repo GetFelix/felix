@@ -214,10 +214,11 @@ if [ -n "$queue_total" ]; then
     echo "::error::$side $cell round $round: the group did not finish the drain (acked $acked of $published, $in_flight in flight, $undone shard(s) without a cursor)" >&2
     exit 1
   fi
-  # Not this run's records, so they do not count, but the broker handed them out.
-  if [ "$foreign" -gt 0 ] || [ "$dups" -gt 0 ]; then
-    echo "::warning::$side $cell round $round: the group handed out $foreign offsets holding no published record and $dups records twice" >&2
-    grep -E '^queue: shard' "$work/loadgen.err" | head -2 >&2 || true
+  # Offsets holding no record of this run do not count. The harness's own probe records
+  # are among them, so they are only reported. A record handed out twice is a finding.
+  if [ "$dups" -gt 0 ]; then
+    echo "::warning::$side $cell round $round: the group handed out $dups records a second time at another offset" >&2
+    grep -E '^queue: shard .* again' "$work/loadgen.err" | head -1 >&2 || true
   fi
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
     '{side: $side, cell: $cell, round: $round, engine: $engine,
