@@ -900,6 +900,21 @@ async fn serve_durable_orders(
     felix_broker_service::config::BrokerConfig,
     tokio::task::JoinHandle<Result<()>>,
 )> {
+    serve_durable_orders_with(dir, |_| {}).await
+}
+
+/// [`serve_durable_orders`], with the broker's config changed by `tune`.
+async fn serve_durable_orders_with(
+    dir: &std::path::Path,
+    tune: impl FnOnce(&mut felix_broker_service::config::BrokerConfig),
+) -> Result<(
+    Arc<Broker>,
+    std::net::SocketAddr,
+    CertificateDer<'static>,
+    AuthFixture,
+    felix_broker_service::config::BrokerConfig,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
     unsafe {
         std::env::set_var("FELIX_ACK_ON_COMMIT", "false");
     }
@@ -934,7 +949,8 @@ async fn serve_durable_orders(
         TransportConfig::default(),
     )?);
     let addr = server.local_addr()?;
-    let config = felix_broker_service::config::BrokerConfig::from_env()?;
+    let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
+    tune(&mut config);
     let auth = auth_fixture("t1", vec!["stream.publish:stream:t1/*/*".to_string()]);
     let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
         Arc::clone(&server),
@@ -1124,3 +1140,6 @@ mod head_trim;
 
 #[path = "quic_publish/record_headers.rs"]
 mod record_headers;
+
+#[path = "quic_publish/frame_limit.rs"]
+mod frame_limit;

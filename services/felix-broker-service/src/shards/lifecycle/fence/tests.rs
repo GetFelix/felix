@@ -173,21 +173,11 @@ async fn a_lease_that_lapses_between_the_claim_and_the_answer_leaves_the_outcome
 
     let mut held = None;
     let claimed = enter_or_keep(&mut held, Some(&ingress), Some(&stream), 1).expect("leased");
-    let answered = answer(
-        Some(&ingress),
-        Some(&stream),
-        1,
-        Ok::<u64, anyhow::Error>(7),
-    );
+    let answered = answer(Some(&ingress), Some(&stream), Ok::<u64, anyhow::Error>(7));
     assert_eq!(answered.expect("lease held"), 7);
 
     lease.surrender();
-    let answered = answer(
-        Some(&ingress),
-        Some(&stream),
-        1,
-        Ok::<u64, anyhow::Error>(8),
-    );
+    let answered = answer(Some(&ingress), Some(&stream), Ok::<u64, anyhow::Error>(8));
     drop(claimed);
     let err = answered.expect_err("acknowledged after the lease lapsed");
     assert!(

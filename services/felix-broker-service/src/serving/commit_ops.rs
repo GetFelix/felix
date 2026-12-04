@@ -327,13 +327,8 @@ pub(crate) async fn trim_at(
         .finish_trim(&handle, step)
         .await
         .map_err(|err| NotWritten::from_broker(&err, &err.to_string()))?;
-    fence::answer::<_, anyhow::Error>(
-        publish_ctx.ingress.as_deref(),
-        Some(&key),
-        generation,
-        Ok(trimmed),
-    )
-    .map_err(|err| ClientError::from_anyhow(&err).into())
+    fence::answer::<_, anyhow::Error>(publish_ctx.ingress.as_deref(), Some(&key), Ok(trimmed))
+        .map_err(|err| ClientError::from_anyhow(&err).into())
 }
 
 /// [`trim_at`] on a shard a Raft group runs here. Checked as on the hybrid;
@@ -452,13 +447,8 @@ where
         )
         .await
         .map_err(|err| ClientError::from_anyhow(&err))?;
-    fence::answer::<_, anyhow::Error>(
-        publish_ctx.ingress.as_deref(),
-        Some(key),
-        generation,
-        Ok(offset),
-    )
-    .map_err(|err| ClientError::from_anyhow(&err).into())
+    fence::answer::<_, anyhow::Error>(publish_ctx.ingress.as_deref(), Some(key), Ok(offset))
+        .map_err(|err| ClientError::from_anyhow(&err).into())
 }
 
 /// Read `key` in the state of the shard `entity_key` routes to, or of

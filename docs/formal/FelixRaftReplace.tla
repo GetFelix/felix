@@ -3,8 +3,9 @@
 (* Moving an in-memory stream shard: one shard, a group per placement, and *)
 (* the two fences that keep two groups from serving it at once, as         *)
 (* docs/memory-groups-design.md ("The fence", "Moving a live owner's       *)
-(* shard") decides them and #3526's fix builds them on today's in-memory   *)
-(* path (`shards/memory.rs`, `shards/lifecycle/fence.rs`,                  *)
+(* shard") decides them and #3526's fix builds them, now served by the     *)
+(* Raft engine's memory groups (`shards/raft/memory.rs`, the group's       *)
+(* admission and answer checks in `felix-replication`,                     *)
 (* `placement/in_memory.rs` and `place_released`).                         *)
 (*                                                                         *)
 (* A group here is a broker serving the shard at a generation. Each broker *)
@@ -21,14 +22,15 @@
 (* then simply serves again.                                               *)
 (*                                                                         *)
 (* A broker reads the assignments in order but may skip versions, and      *)
-(* applies one in a pass (`MemoryShards::apply`). A pass that closes the   *)
+(* applies one in a pass (`EngineMemory::apply`). A pass that closes the   *)
 (* group shuts its gate at once (no write enters), waits for the writes in *)
 (* it until they are done or a deadline passes, abandons any still         *)
-(* unanswered (`ShardFence::abandon`), and only then finishes. Each step   *)
-(* is its own action with no fairness, so a close can take any number of   *)
-(* steps. A finished pass whose assignment is a release of this broker,    *)
-(* with nothing open, lists the release's generation (`released`), and     *)
-(* every heartbeat carries the list.                                       *)
+(* unanswered, and only then finishes. The group refuses every answer      *)
+(* once its close began, which abandons sooner than the model needs. Each  *)
+(* step is its own action with no fairness, so a close can take any        *)
+(* number of steps. A finished pass whose assignment is a release of this  *)
+(* broker, with nothing open, lists the release's generation (`released`), *)
+(* and every heartbeat carries the list.                                   *)
 (*                                                                         *)
 (* On a heartbeat from a broker that is up, the control plane renews it    *)
 (* and names the successor when the assignment is still that release at    *)
@@ -54,16 +56,16 @@
 (* surrenders its lease (`LeaseState::surrender`). It may register again.  *)
 (* Its renewals then count only once it has applied the assignments that   *)
 (* were current when the first of them arrived (`routes_current`, after    *)
-(* `MemoryShards::apply` in the feed pass). The heartbeat loop reads       *)
+(* `EngineMemory::apply` in the feed pass). The heartbeat loop reads       *)
 (* only the answer to its current request, so an answer older than a       *)
 (* refusal is dropped with it.                                             *)
 (*                                                                         *)
 (* A write is admitted through the gate at the generation it is open at,   *)
-(* with the lease read on the clock (`ShardFence::admit`; the claim's      *)
-(* recheck is folded in), and answered later. The answer check refuses a   *)
-(* write that a close abandoned (`AnswerAbandon`, `fence::answer`), and    *)
-(* with `AnswerLease` one whose broker's lease has lapsed, as the design   *)
-(* puts the lease check at the answer.                                     *)
+(* with the lease read on the clock (the memory group's admission check;   *)
+(* the claim's recheck is folded in), and answered later. The answer check *)
+(* refuses a write that a close abandoned (`AnswerAbandon`, the group's    *)
+(* answer check), and with `AnswerLease` one whose broker's lease has      *)
+(* lapsed, as the design puts the lease check at the answer.               *)
 (*                                                                         *)
 (* Where this differs from the design, it follows the code: a closed       *)
 (* release is reported by its generation, not by a feed checkpoint and a   *)
@@ -379,7 +381,7 @@ Finish(b, j, open) ==
     /\ released' = [released EXCEPT ![b] =
                       IF hist[j].release /\ hist[j].leader = b /\ open = 0 THEN j ELSE 0]
 
-\* `MemoryShards::apply`, for assignment `j`, any newer than the last.
+\* `EngineMemory::apply`, for assignment `j`, any newer than the last.
 StartPass(b, j) ==
     /\ ~suspended[b] /\ pass[b] = NoPass
     /\ j \in (applied[b] + 1)..Gen
@@ -424,7 +426,8 @@ FinishPass(b) ==
 (* A broker: writes.                                                       *)
 (***************************************************************************)
 
-\* `ShardFence::admit`: the gate's generation, and the lease on the clock.
+\* The memory group's admission: the gate's generation, and the lease on
+\* the clock.
 Admit(b) ==
     /\ ~suspended[b] /\ writes < MaxWrites
     /\ CanAdmit(b)
@@ -434,7 +437,8 @@ Admit(b) ==
     /\ top' = Max(top, openGen[b])
     /\ UNCHANGED <<cpVars, leaseVars, shardVars, msgs, answered, movedAt>>
 
-\* `fence::answer`, then the reply. A refused write is answered with the
+\* The memory group's answer check, then the reply. A refused write is
+\* answered with the
 \* refusal, which is not an answer to the write.
 Answer(b, g) ==
     /\ ~suspended[b]

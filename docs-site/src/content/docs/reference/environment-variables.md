@@ -500,7 +500,9 @@ export FELIX_RECORD_HEADERS="false"
 
 ### `FELIX_MAX_FRAME_BYTES`
 
-**Description**: Maximum frame size accepted on QUIC streams.
+**Description**: Maximum frame size accepted on QUIC streams. A larger frame on an
+authenticated control stream is refused with `limit_exceeded`, `detail.reason` =
+`frame_too_large` and this limit in `detail.limit_bytes`, and that stream is closed.
 
 **Type**: Positive integer (bytes)
 

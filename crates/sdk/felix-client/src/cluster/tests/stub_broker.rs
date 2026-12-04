@@ -140,12 +140,6 @@ impl StubBroker {
         self.seen.named.lock().unwrap().clone()
     }
 
-    /// Advertise `FEATURE_EXPLICIT_SHARD` to streams authenticated from now
-    /// on.
-    pub(super) fn honour_named_shards(&self) {
-        self.seen.explicit_shard.store(true, Ordering::SeqCst);
-    }
-
     /// Advertise `FEATURE_HEAD_TRIM` to streams authenticated from now on.
     pub(super) fn honour_head_trim(&self) {
         self.seen.head_trim.store(true, Ordering::SeqCst);
@@ -355,8 +349,6 @@ struct Seen {
     producers: Arc<Mutex<Vec<(u64, u64)>>>,
     /// The routing key and payloads of each acked batch it received.
     batches: Arc<Mutex<Vec<Received>>>,
-    /// Advertise `FEATURE_EXPLICIT_SHARD`.
-    explicit_shard: Arc<AtomicBool>,
     /// Advertise `FEATURE_HEAD_TRIM`.
     head_trim: Arc<AtomicBool>,
     ack_durability: Arc<Mutex<Option<felix_wire::AckDurability>>>,
@@ -394,7 +386,6 @@ impl Default for Seen {
             next_producer: Arc::new(AtomicU64::new(1)),
             producers: Arc::default(),
             batches: Arc::default(),
-            explicit_shard: Arc::default(),
             head_trim: Arc::default(),
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
@@ -508,20 +499,12 @@ async fn serve_stream(
                         felix_wire::EXT_RECORD_HEADERS
                     } else {
                         0
-                    } | if seen.explicit_shard.load(Ordering::SeqCst) {
-                        felix_wire::EXT_PUBLISH_SHARD
-                    } else {
-                        0
-                    },
+                    } | felix_wire::BROKER_BASELINE_FLAGS_EXT,
                     client_flags.unwrap_or(0),
                 );
                 checks_width = seen.checks_width.load(Ordering::SeqCst);
                 let features_hi = if checks_width {
                     felix_wire::FEATURE_PUBLISH_WIDTH
-                } else {
-                    0
-                } | if seen.explicit_shard.load(Ordering::SeqCst) {
-                    felix_wire::FEATURE_EXPLICIT_SHARD
                 } else {
                     0
                 } | if seen.head_trim.load(Ordering::SeqCst) {

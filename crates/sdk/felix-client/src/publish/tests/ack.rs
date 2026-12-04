@@ -270,6 +270,7 @@ async fn a_binary_ack_carries_its_detail_to_the_caller() -> Result<()> {
         Some(&felix_wire::ErrorDetail {
             reason: Some("moving".to_string()),
             retry_after_ms: Some(100),
+            limit_bytes: None,
         }),
         None,
     )?;

@@ -164,9 +164,6 @@ pub struct IngressRouter {
     /// Routes for the shards the hybrid does not run. They never reach the
     /// view, so they are asked for first.
     engine_shards: std::sync::OnceLock<Arc<dyn EngineShards>>,
-    /// The in-memory shards serving here, which every view's servable set
-    /// includes.
-    memory: std::sync::OnceLock<Arc<super::memory::MemoryShards>>,
     /// Runs inside [`IngressRouter::publish`] just before the view is stored,
     /// so a test can land a change between the read and the store. Held while
     /// the hook runs, so a hook must not call `publish` itself.
@@ -201,7 +198,6 @@ impl IngressRouter {
             fence,
             hold: MoveHold::disabled(),
             engine_shards: std::sync::OnceLock::new(),
-            memory: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
         }
@@ -213,25 +209,13 @@ impl IngressRouter {
         let _ = self.engine_shards.set(engine_shards);
     }
 
-    /// Serve the shards `memory` holds as well as the lifecycle's. Only the
-    /// first call counts.
-    pub(crate) fn set_memory(&self, memory: Arc<super::memory::MemoryShards>) {
-        let _ = self.memory.set(memory);
-    }
-
     /// The in-memory shards released from this broker and closed here, for
     /// the heartbeat. Empty until the feed runs.
     pub(crate) fn released_memory_shards(&self) -> Vec<(ShardKey, u64)> {
-        let mut released = self
-            .memory
+        self.engine_shards
             .get()
-            .map(|memory| memory.released())
-            .unwrap_or_default();
-        if let Some(engine) = self.engine_shards.get() {
-            released.extend(engine.released_memory());
-            released.sort();
-        }
-        released
+            .map(|engine| engine.released_memory())
+            .unwrap_or_default()
     }
 
     /// [`EngineShards::memory_reads`] of the engine that serves `key` in
@@ -691,12 +675,7 @@ impl IngressRouter {
         }
     }
 
-    fn store(&self, mut view: View) {
-        // Every publish goes through here, the lifecycle's own included, so
-        // none leaves the in-memory shards out.
-        if let Some(memory) = self.memory.get() {
-            view.servable.extend(memory.servable());
-        }
+    fn store(&self, view: View) {
         self.view.store(Arc::new(view));
         self.fence.changed().notify_waiters();
     }
@@ -950,24 +929,8 @@ pub trait EngineShards: Send + Sync {
     /// assignment feed's head.
     fn follow_lease(&self, lease: Arc<crate::cluster::lease::LeaseState>);
 
-    /// Decide, for this feed pass, whether this engine serves the in-memory
-    /// stream shards, or `None` when neither it nor `shards::memory` may
-    /// serve them yet. Read once a pass, before [`Self::serve_memory`].
-    fn runs_memory(&self) -> Option<bool> {
-        Some(false)
-    }
-
-    /// The generations `shards::memory` served each shard at, as it hands
-    /// them over in the pass that switches. The engine opens none of them
-    /// at those generations, since its groups start empty.
-    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
-        let _ = served;
-    }
-
     /// Serve the in-memory stream shards in `assignments`, every one of
-    /// this pass's feed, and close any other it serves. Called each pass
-    /// [`Self::runs_memory`] said yes, after `shards::memory` has closed
-    /// what it held.
+    /// this pass's feed, and close any other it serves. Called every pass.
     fn serve_memory<'a>(
         &'a self,
         assignments: &'a HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
@@ -992,9 +955,7 @@ pub trait EngineShards: Send + Sync {
     }
 
     /// The in-memory shards released from this broker whose groups have
-    /// closed here, by the release's generation, and the ones held back
-    /// for a new generation ([`Self::memory_superseded`]), by the one
-    /// they were served at.
+    /// closed here, by the release's generation.
     fn released_memory(&self) -> Vec<(ShardKey, u64)> {
         Vec::new()
     }
@@ -1035,9 +996,6 @@ pub struct FeedState {
     pub nodes: HashMap<String, felix_router::NodeRef>,
     /// Whoever runs the shards the hybrid does not. `None` when it runs all.
     pub engine_shards: Option<Arc<dyn EngineShards>>,
-    /// Takes every stream shard `engine_shards` left, on a broker whose
-    /// durable shards run on Raft: those are the in-memory ones.
-    pub(crate) memory: Option<Arc<super::memory::MemoryShards>>,
 }
 
 /// What the feed needs to read the node catalog.
@@ -1047,6 +1005,22 @@ pub struct CatalogSource<L> {
     /// `/v1/shard-assignments` both require `node.view:cluster:*`. Held, not
     /// copied, so a refresh reaches this feed too.
     pub token: Option<crate::cluster::credential::NodeCredential>,
+}
+
+/// Take every stream shard out of `assignments`. Called with what the Raft
+/// engine left, which is only shards of streams registered in memory, so no
+/// in-memory shard reaches the lifecycle.
+fn take_stream_shards(
+    assignments: &mut HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
+) -> HashMap<ShardKey, crate::shards::watch::ShardAssignment> {
+    let keys: Vec<ShardKey> = assignments
+        .keys()
+        .filter(|key| key.kind == ShardKind::Stream)
+        .cloned()
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| assignments.remove_entry(&key))
+        .collect()
 }
 
 /// Keep local shard state and the routing table in step with the watch.
@@ -1082,7 +1056,6 @@ pub fn spawn_feed<L: ControlPlaneLink>(
         joint_fence,
         nodes,
         engine_shards,
-        memory,
     } = state;
     // Seeded with the kept addresses, so a first read that fails still leaves
     // the feed something to route by.
@@ -1158,19 +1131,11 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 }
                 None => Taken::new(),
             };
-            // Once the fleet has finalized `raft_memory_shards`, the engine
-            // serves the in-memory shards and `shards::memory` closes what
-            // it held. Decided once, so both agree for the whole pass.
-            let memory_path = match (&engine_shards, &memory) {
-                (Some(engine), Some(_)) => engine.runs_memory(),
-                _ => Some(false),
-            };
-            let engine_memory = engine_shards.as_ref().filter(|_| memory_path == Some(true));
             // After the Raft engine took the durable ones, so only in-memory
             // shards are left to take. None of them reaches the lifecycle
             // below.
-            let in_memory = match &memory {
-                Some(memory) => memory.take(&mut assignments, memory_path == Some(false)),
+            let in_memory = match &engine_shards {
+                Some(_) => take_stream_shards(&mut assignments),
                 None => HashMap::default(),
             };
 
@@ -1199,32 +1164,11 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 &mut early,
             )
             .await;
-            if let Some(memory) = &memory {
-                match (engine_memory, memory_path) {
-                    // Closed by `shards::memory` first, so the engine opens
-                    // each group with nothing else holding the shard.
-                    (Some(engine), _) => {
-                        engine.memory_superseded(&memory.servable());
-                        memory.apply(&HashMap::default()).await;
-                        engine.serve_memory(&in_memory).await;
-                    }
-                    // The engine closes whatever it still serves first, in
-                    // case the fleet turned the feature off again.
-                    (None, Some(false)) => {
-                        if let Some(engine) = &engine_shards {
-                            engine.serve_memory(&HashMap::default()).await;
-                        }
-                        memory.apply(&in_memory).await;
-                    }
-                    // Undecided: neither path has served anything yet.
-                    (None, _) => {}
-                }
+            if let Some(engine) = &engine_shards {
+                engine.serve_memory(&in_memory).await;
                 // Routed like any other shard, so every broker forwards to
-                // the owner. Not while undecided, as nothing here serves
-                // them.
-                if memory_path.is_some() {
-                    assignments.extend(in_memory);
-                }
+                // the owner.
+                assignments.extend(in_memory);
             }
             let newest = Arc::clone(&fetched.borrow_and_update());
             if !Arc::ptr_eq(&newest, &catalog) {

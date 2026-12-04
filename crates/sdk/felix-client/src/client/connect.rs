@@ -769,7 +769,6 @@ pub(super) fn spawn_publish_worker(
         server_flags: negotiated.server_flags,
         publish_window: negotiated.publish_window,
         takes_record_headers: negotiated.server_flags_ext & felix_wire::EXT_RECORD_HEADERS != 0,
-        takes_named_shard: negotiated.server_flags_ext & felix_wire::EXT_PUBLISH_SHARD != 0,
     }
 }
 

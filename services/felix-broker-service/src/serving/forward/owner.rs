@@ -311,20 +311,6 @@ impl ForwardingHandler {
                     };
                     return error(correlation_id, code, err.to_string());
                 }
-                // Closed and reported since this write came in: a successor
-                // may be answering for the shard now. The engine's group
-                // says so at its answer check below instead.
-                if turn.is_none()
-                    && !self
-                        .ingress
-                        .fence()
-                        .answerable(&key, publish.shard.generation)
-                {
-                    return self
-                        .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
-                        .await
-                        .into_publish_answer(correlation_id);
-                }
                 // The lease lapsed after the claim: a successor may own the
                 // shard without this write, so its outcome is unknown.
                 let answerable = match &turn {

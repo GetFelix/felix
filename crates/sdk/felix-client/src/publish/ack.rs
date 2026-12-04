@@ -153,6 +153,20 @@ pub(crate) async fn read_ack(
             request_id,
             Err(crate::PublishRefused { reason, message }.into()),
         )),
+        // Not an answer to one request: the broker is ending the stream, as
+        // it does for a frame over its limit.
+        Some(Message::Error {
+            message,
+            code: code @ Some(_),
+            retry,
+            detail,
+        }) => Err(crate::error::refused(
+            "publish failed",
+            message,
+            code,
+            retry,
+            detail,
+        )),
         other => Err(anyhow::anyhow!("publish failed: {other:?}")),
     }
 }

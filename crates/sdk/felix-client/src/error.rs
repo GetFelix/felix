@@ -298,6 +298,13 @@ impl BrokerError {
     pub fn reason(&self) -> Option<&str> {
         self.detail.as_ref()?.reason.as_deref()
     }
+
+    /// The limit the request exceeded, in bytes, when the broker named one:
+    /// the frame limit, for a `limit_exceeded` with reason
+    /// [`felix_wire::limit_reason::FRAME_TOO_LARGE`].
+    pub fn limit_bytes(&self) -> Option<u64> {
+        self.detail.as_ref()?.limit_bytes
+    }
 }
 
 impl std::fmt::Display for BrokerError {

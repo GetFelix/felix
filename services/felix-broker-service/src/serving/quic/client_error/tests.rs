@@ -304,3 +304,19 @@ fn a_full_cache_shard_is_limit_exceeded_with_its_reason() {
         );
     }
 }
+
+/// A frame over the limit is `limit_exceeded` and `fatal`, with the reason
+/// and the limit a client needs to size its next request.
+#[test]
+fn a_frame_over_the_limit_names_the_limit() {
+    let error = ClientError::frame_too_large(20 << 20, 16 << 20);
+    assert_eq!(error.code(), &ErrorCode::LimitExceeded);
+    assert_eq!(error.retry(), RetryClass::Fatal);
+    let detail = error.detail().expect("detail");
+    assert_eq!(
+        detail.reason.as_deref(),
+        Some(felix_wire::limit_reason::FRAME_TOO_LARGE)
+    );
+    assert_eq!(detail.limit_bytes, Some(16 << 20));
+    assert_eq!(detail.retry_after_ms, None);
+}
