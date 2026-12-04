@@ -58,7 +58,10 @@ plus the acks of what it returned is one cycle. The JSON reports `acked_throughp
 cycle, from sending the poll to the last ack's answer), beside the older
 `drain_throughput_msg_s` and enqueue-to-delivery `delivery_latency_us`. `acked`,
 `ack_failures`, `redeliveries`, and each shard's `group_committed` and `group_tail` from
-`group_describe` show whether the drain finished.
+`group_describe` show whether the drain finished. Only records this run published count
+toward `acked`: an offset handed out that holds none is counted in `foreign_records`, a
+record handed out again at another offset in `duplicate_records`, and the first of each is
+printed to stderr.
 
 ```text
 felix-loadgen ... --scenario queue --stream perf --shards 2 --consumers 2 \

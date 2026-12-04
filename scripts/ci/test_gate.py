@@ -589,7 +589,7 @@ class Workflow(unittest.TestCase):
             self.assertIn("forwarded 1 of 0 acked", done.stderr)
             self.assertFalse(pathlib.Path(tmp, "r").exists())
 
-    def fake_queue_side(self, tmp, acked=1100, in_flight=0, durable="true"):
+    def fake_queue_side(self, tmp, acked=1100, in_flight=0, durable="true", foreign=0):
         """A bin dir whose harness reports a stream and whose loadgen drains a queue."""
         b = pathlib.Path(tmp) / "bin"
         b.mkdir()
@@ -599,7 +599,7 @@ class Workflow(unittest.TestCase):
             'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
             ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n' % (tmp, durable))
         row = {"published": 1100, "acked": acked, "group_in_flight": in_flight, "group_committed": [1100],
-               "group_tail": [1300], "ack_failures": 0, "acked_throughput_msg_s": 900.0,
+               "group_tail": [1300], "ack_failures": 0, "foreign_records": foreign, "duplicate_records": 0, "acked_throughput_msg_s": 900.0,
                "poll_ack_latency_us": {"p50": 40, "p99": 90}, "poll_batch": 100, "consumers": 1,
                "shards": 1, "polls": 10, "redeliveries": 0, "drain_throughput_msg_s": 800.0}
         (b / "felix-loadgen").write_text(
@@ -619,11 +619,20 @@ class Workflow(unittest.TestCase):
             self.assertNotIn("--cluster", args)
             self.assertIn("--shards 1", pathlib.Path(tmp, "cluster-args").read_text())
             self.assertIn("group check: head c round 1: engine release default, durable stream, 1 shard(s), "
-                          "acked 1100 of 1100 records, 0 in flight, ack failures 0, log tail 1300 for 1100 "
+                          "acked 1100 of 1100 records, 0 in flight, ack failures 0, 0 handed out that were not published, "
+                          "0 handed out twice, log tail 1300 for 1100 "
                           "records (200 other entries)", done.stdout)
             row = json.loads(pathlib.Path(tmp, "r").read_text())
             self.assertEqual((row["msg_s"], row["p50_us"], row["p99_us"]), (900.0, 40, 90))
             self.assertNotIn("cluster", row)
+            self.assertNotIn("::warning::", done.stderr)
+
+    def test_a_queue_cell_warns_about_offsets_it_did_not_publish_and_keeps_the_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_queue_side(tmp, foreign=1), QUEUE_TOTAL="1000")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("1 offsets holding no published record", done.stderr)
+            self.assertEqual(json.loads(pathlib.Path(tmp, "r").read_text())["foreign_records"], 1)
 
     def test_a_queue_cell_that_did_not_finish_the_drain_fails(self):
         for kw in ({"acked": 1099}, {"in_flight": 3}, {"durable": "false"}):

@@ -79,7 +79,7 @@ pub(crate) async fn queue(
         warmup: common.warmup as u64,
         epoch,
         acked: AtomicU64::new(0),
-        seen: Mutex::new(HashSet::with_capacity(expected as usize)),
+        seen: Mutex::new(Seen::default()),
     });
     let mut consumers = JoinSet::new();
     let mut clients = Vec::new();
@@ -96,15 +96,18 @@ pub(crate) async fn queue(
     }
     let mut cycles = Vec::new();
     let mut delivery = Samples::with_capacity(common.total);
-    let (mut redeliveries, mut ack_failures) = (0u64, 0u64);
+    let (mut redeliveries, mut ack_failures, mut foreign, mut duplicates) =
+        (0u64, 0u64, 0u64, 0u64);
     while let Some(joined) = consumers.join_next().await {
         let report = joined.context("queue consumer panicked")??;
         cycles.extend(report.cycles);
         delivery.merge(report.delivery);
         redeliveries += report.redeliveries;
         ack_failures += report.ack_failures;
+        foreign += report.foreign;
+        duplicates += report.duplicates;
     }
-    let delivered = drain.seen.lock().expect("seen").len() as u64;
+    let delivered = drain.seen.lock().expect("seen").seqs.len() as u64;
     let acked = drain.acked.load(Ordering::Relaxed);
     let drained_at = cycles.iter().map(|c| c.end).max().unwrap_or(started);
     let drain_secs = drained_at.duration_since(started).as_secs_f64();
@@ -163,6 +166,8 @@ pub(crate) async fn queue(
         "shards": options.shards,
         "acked": acked,
         "ack_failures": ack_failures,
+        "foreign_records": foreign,
+        "duplicate_records": duplicates,
         "polls": measured.polls,
         "acked_throughput_msg_s": measured.throughput,
         "poll_ack_latency_us": { "p50": a.p50_us, "p99": a.p99_us, "p999": a.p999_us, "max": a.max_us },
@@ -179,8 +184,16 @@ struct Drain {
     warmup: u64,
     epoch: Instant,
     acked: AtomicU64,
-    /// (shard, offset) of every record delivered.
-    seen: Mutex<HashSet<(u32, u64)>>,
+    seen: Mutex<Seen>,
+}
+
+/// What the consumers were handed so far.
+#[derive(Default)]
+struct Seen {
+    /// (shard, offset) of everything handed out.
+    offsets: HashSet<(u32, u64)>,
+    /// Sequence numbers of the records this run published.
+    seqs: HashSet<u64>,
 }
 
 /// Where a consumer reads, owned so its ack tasks can hold it.
@@ -218,6 +231,10 @@ struct ConsumerReport {
     delivery: Samples,
     redeliveries: u64,
     ack_failures: u64,
+    /// Offsets handed out that hold no record this run published.
+    foreign: u64,
+    /// Records handed out a second time at another offset.
+    duplicates: u64,
 }
 
 async fn consume(
@@ -268,16 +285,42 @@ async fn consume(
                 if rec.attempts > 1 {
                     report.redeliveries += 1;
                 }
-                if seen.insert((scope.shard, rec.offset)) {
-                    fresh.insert(rec.offset);
-                    if let Some((seq, t0)) = read_header(&rec.payload)
-                        && seq >= drain.warmup
-                    {
-                        let now = drain.epoch.elapsed().as_nanos() as u64;
-                        report
-                            .delivery
-                            .record(Duration::from_nanos(now.saturating_sub(t0)));
+                if !seen.offsets.insert((scope.shard, rec.offset)) {
+                    continue;
+                }
+                // Only a record this run published, seen for the first time,
+                // counts toward the drain. Anything else is reported.
+                let header = read_header(&rec.payload).filter(|(seq, _)| *seq < drain.expected);
+                let Some((seq, t0)) = header else {
+                    report.foreign += 1;
+                    if report.foreign == 1 {
+                        eprintln!(
+                            "queue: shard {} handed out offset {} ({} bytes, attempts {}) that this run did not publish: {:02x?}",
+                            scope.shard,
+                            rec.offset,
+                            rec.payload.len(),
+                            rec.attempts,
+                            &rec.payload[..rec.payload.len().min(32)]
+                        );
                     }
+                    continue;
+                };
+                if !seen.seqs.insert(seq) {
+                    report.duplicates += 1;
+                    if report.duplicates == 1 {
+                        eprintln!(
+                            "queue: shard {} handed out record {seq} again at offset {}",
+                            scope.shard, rec.offset
+                        );
+                    }
+                    continue;
+                }
+                fresh.insert(rec.offset);
+                if seq >= drain.warmup {
+                    let now = drain.epoch.elapsed().as_nanos() as u64;
+                    report
+                        .delivery
+                        .record(Duration::from_nanos(now.saturating_sub(t0)));
                 }
             }
         }

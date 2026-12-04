@@ -204,20 +204,27 @@ if [ -n "$queue_total" ]; then
   # entries: on Raft that includes the group's claim and advance entries.
   grep -q '^stream perf: .*durable: true$' "$work/up.log" \
     || { echo "::error::$side $cell round $round: the harness did not create perf as a durable stream" >&2; exit 1; }
-  read -r published acked in_flight undone tail_sum fails <<<"$(jq -r '[.published, .acked, .group_in_flight,
-      ([.group_committed[] | select(. == null)] | length), (.group_tail | add), .ack_failures] | @tsv' <<<"$line")"
-  [[ "$published $acked $in_flight $undone $tail_sum $fails" =~ ^[0-9]+( [0-9]+){5}$ ]] \
+  read -r published acked in_flight undone tail_sum fails foreign dups <<<"$(jq -r '[.published, .acked, .group_in_flight,
+      ([.group_committed[] | select(. == null)] | length), (.group_tail | add), .ack_failures,
+      .foreign_records, .duplicate_records] | @tsv' <<<"$line")"
+  [[ "$published $acked $in_flight $undone $tail_sum $fails $foreign $dups" =~ ^[0-9]+( [0-9]+){7}$ ]] \
     || { echo "::error::$side $cell round $round: the loadgen's queue row lacks the group fields" >&2; exit 1; }
-  echo "group check: $side $cell round $round: engine ${engine:-release default}, durable stream, $queue_shards shard(s), acked $acked of $published records, $in_flight in flight, ack failures $fails, log tail $tail_sum for $published records ($((tail_sum - published)) other entries)"
+  echo "group check: $side $cell round $round: engine ${engine:-release default}, durable stream, $queue_shards shard(s), acked $acked of $published records, $in_flight in flight, ack failures $fails, $foreign handed out that were not published, $dups handed out twice, log tail $tail_sum for $published records ($((tail_sum - published)) other entries)"
   if [ "$acked" -ne "$published" ] || [ "$in_flight" -ne 0 ] || [ "$undone" -ne 0 ]; then
     echo "::error::$side $cell round $round: the group did not finish the drain (acked $acked of $published, $in_flight in flight, $undone shard(s) without a cursor)" >&2
     exit 1
+  fi
+  # Not this run's records, so they do not count, but the broker handed them out.
+  if [ "$foreign" -gt 0 ] || [ "$dups" -gt 0 ]; then
+    echo "::warning::$side $cell round $round: the group handed out $foreign offsets holding no published record and $dups records twice" >&2
+    grep -E '^queue: shard' "$work/loadgen.err" | head -2 >&2 || true
   fi
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
     '{side: $side, cell: $cell, round: $round, engine: $engine,
       msg_s: .acked_throughput_msg_s, p50_us: .poll_ack_latency_us.p50, p99_us: .poll_ack_latency_us.p99,
       poll_batch: .poll_batch, consumers: .consumers, shards: .shards, acked: .acked,
       published: .published, polls: .polls, redeliveries: .redeliveries, ack_failures: .ack_failures,
+      foreign_records: .foreign_records, duplicate_records: .duplicate_records,
       group_tail: .group_tail, drain_msg_s: .drain_throughput_msg_s}' <<<"$line" >>"$results"
 elif [ -n "${FANOUT_TOTAL:-}" ]; then
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
