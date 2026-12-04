@@ -51,6 +51,9 @@ struct FakeState {
     fold_term: Option<u64>,
     /// Read-index rounds taken: calls to `fresh`.
     read_rounds: u64,
+    /// Waits for this leader's own applies with no round: calls to
+    /// `caught_up`.
+    caught_up: u64,
     /// `leading` reports this term, as a deposed leader that has not heard
     /// of its successor would.
     stale_leading: Option<u64>,
@@ -127,6 +130,15 @@ impl GroupConsensus for Fake {
             term: state.stale_leading.unwrap_or_else(|| state.term()),
             groups: Arc::clone(&self.groups),
         })
+    }
+
+    async fn caught_up(&self, _key: &GroupKey, term: u64, _deadline: Instant) -> Result<()> {
+        let mut state = self.state.lock();
+        state.caught_up += 1;
+        if term != state.stale_leading.unwrap_or_else(|| state.term()) {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
+        Ok(())
     }
 
     async fn propose(
@@ -1434,6 +1446,82 @@ async fn a_deposed_leaders_ack_after_a_seek_back_fails() {
         "a deposed leader acked a record its successor owes again: {answered:?}"
     );
     assert_eq!(fx.cursor(G), Some(0), "the seek back applied");
+}
+
+fn caught_up(fx: &Fixture) -> u64 {
+    fx.fake().state.lock().caught_up
+}
+
+/// A poll on a tracker current in the term this member still serves takes
+/// no read-index round: the claim entry it answers on is bound to that term
+/// and answered once applied. It still waits for this member's own applies,
+/// so it sees every publish acknowledged before it.
+#[tokio::test]
+async fn a_poll_on_a_current_tracker_takes_no_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    // The first poll hydrates, after a read index.
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let (rounds, applies) = (read_rounds(&fx), caught_up(&fx));
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![2]);
+    assert_eq!(read_rounds(&fx), rounds, "a poll took a read index");
+    assert_eq!(caught_up(&fx), applies + 2, "a poll skipped its apply wait");
+    assert!(
+        fx.fake()
+            .written()
+            .iter()
+            .filter(|op| matches!(op, GroupOp::Claim { .. }))
+            .count()
+            >= 3,
+        "a hand-out went out without its claim entry"
+    );
+}
+
+/// A poll that hands nothing out writes nothing, so no entry proves the
+/// term. It answers empty only after a read index.
+#[tokio::test]
+async fn an_empty_poll_takes_a_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let before = read_rounds(&fx);
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), Vec::<u64>::new());
+    assert_eq!(
+        read_rounds(&fx),
+        before + 1,
+        "an empty poll took no read index"
+    );
+}
+
+/// A deposed leader whose tracker still looks current skips the read index,
+/// but the claim entry its poll writes is bound to the old term and refused,
+/// so the poll fails and hands nothing out.
+#[tokio::test]
+async fn a_deposed_leaders_poll_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    let before = fx.fake().written().len();
+    let rounds = read_rounds(&fx);
+    let polled = fx.poll(G, 1).await;
+    assert_eq!(read_rounds(&fx), rounds, "the poll took a read index");
+    assert!(
+        matches!(
+            polled,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a deposed leader handed out a record: {polled:?}"
+    );
+    assert_eq!(
+        fx.fake().written().len(),
+        before,
+        "an old term's claim applied"
+    );
 }
 
 /// #3620, AckedStaysSettled: a retried ack of a redriven record below the
