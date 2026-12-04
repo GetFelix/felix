@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796395293910,
+  "lastUpdate": 1796395660897,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80288,6 +80288,58 @@ window.BENCHMARK_DATA = {
             "range": "3437.05",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1012405.04\nmean: 1014256.59\nstdev: 3437.05\ncv: 0.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ae55573b4d4446ad7241f1da2ed3b244425677d9",
+          "message": "test(storage): wait for background work before the inline-append and crash-reopen checks (#3646)\n\n* test(storage): wait for background work before the inline-append and crash-reopen checks\n\nSpec-Unaffected: tests only\n\n* test(storage): wait for the log thread to go idle before asking for its inline turn\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-04T14:32:49Z",
+          "tree_id": "0407a6ced13fb83284ef9dc88be9da573be7c521",
+          "url": "https://github.com/GetFelix/felix/commit/ae55573b4d4446ad7241f1da2ed3b244425677d9"
+        },
+        "date": 1796395660145,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 602411.53,
+            "range": "45641.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 602411.53\nmean: 584933.21\nstdev: 45641.39\ncv: 7.80%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 602411.53,
+            "range": "45641.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 602411.53\nmean: 584933.21\nstdev: 45641.39\ncv: 7.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 139616.95,
+            "range": "8874.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 139616.95\nmean: 137967.99\nstdev: 8874.28\ncv: 6.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1396169.5,
+            "range": "88742.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1396169.50\nmean: 1379679.87\nstdev: 88742.74\ncv: 6.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
