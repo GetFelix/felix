@@ -563,28 +563,38 @@ PrevCfg(s) ==
 
 \* AppendEntries with one entry after the highest index the two logs agree
 \* on, to a voter or a learner of the leader's configuration, by member id.
+\*
 \* With IncCheck a replication stream built under the previous membership
 \* may still send entries up to the latest membership entry, addressed as
-\* that membership addressed them: openraft rebuilds its streams after the
-\* entry is in the log. It drops that stream's answers.
+\* that membership addressed them: openraft rebuilds its streams once the
+\* entry is in the log, and drops the old stream's answers. Only a receiver
+\* the latest membership does not address takes that path here, such as the
+\* old process of a slot the entry claimed. Any other receiver would get
+\* the same entry from the new stream; the old stream differs only in the
+\* answer it drops, and this spec never loses an answer anywhere else: a
+\* lost answer only leaves the leader counting less, and no invariant reads
+\* what it counts.
 Replicate(i, j) ==
     /\ i # j
     /\ role[i] = "leader"
     /\ Serves(i, j)
     /\ term[j] <= term[i]
-    /\ \E c \in {Cfg(i)} \cup (IF IncCheck THEN {PrevCfg(i)} ELSE {}) :
-       \E m \in Members(c) :
-        /\ Answers(j, m, c)
-        /\ LET p == MaxOf({q \in 0..Min(LastIdx(i), LastIdx(j)) :
-                            q = 0 \/ log[i][q].term = log[j][q].term})
-           IN /\ p < LastIdx(i)
-              /\ c = Cfg(i) \/ p + 1 <= LastMember(i)
-              /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), log[i][p + 1])]
-              /\ match' = IF c # Cfg(i) THEN match
-                           ELSE [match EXCEPT ![i][m] =
-                                    IF hold[j] # 0 /\ ~WithheldCounts THEN 0 ELSE p + 1]
-              /\ commitIdx' = [commitIdx EXCEPT ![j] = Max(Min(@, p), Min(commitIdx[i], p + 1))]
-              /\ delivered' = Given(log'[j], commitIdx'[j])
+    /\ LET c == Cfg(i)
+           p == MaxOf({q \in 0..Min(LastIdx(i), LastIdx(j)) :
+                        q = 0 \/ log[i][q].term = log[j][q].term})
+       IN /\ p < LastIdx(i)
+          /\ \/ \E m \in Members(c) :
+                  /\ Answers(j, m, c)
+                  /\ match' = [match EXCEPT ![i][m] =
+                                IF hold[j] # 0 /\ ~WithheldCounts THEN 0 ELSE p + 1]
+             \/ /\ IncCheck
+                /\ p + 1 <= LastMember(i)
+                /\ \A m \in Members(c) : ~Answers(j, m, c)
+                /\ \E m \in Members(PrevCfg(i)) : Answers(j, m, PrevCfg(i))
+                /\ UNCHANGED match
+          /\ log' = [log EXCEPT ![j] = Append(SubSeq(@, 1, p), log[i][p + 1])]
+          /\ commitIdx' = [commitIdx EXCEPT ![j] = Max(Min(@, p), Min(commitIdx[i], p + 1))]
+          /\ delivered' = Given(log'[j], commitIdx'[j])
     /\ term' = [term EXCEPT ![j] = term[i]]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF term[j] < term[i] THEN i ELSE @]
     /\ granted' = [granted EXCEPT ![j] = {}]
