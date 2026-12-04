@@ -386,8 +386,8 @@ async fn a_forgotten_producers_re_send_is_refused() {
             .await
             .expect("written");
     }
-    let outcome = log(&handle).disk_log().enforce_retention_now().await;
-    assert!(outcome.expect("retention").segments_deleted > 0);
+    let outcome = log(&handle).enforce_retention_now().await;
+    assert!(outcome.expect("retention") > 0);
     let tail = log(&handle).tail_offset().await.expect("tail");
 
     let resent = broker

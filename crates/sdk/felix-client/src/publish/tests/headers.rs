@@ -21,7 +21,6 @@ fn publisher(takes_record_headers: bool) -> (Publisher, mpsc::Receiver<PublishRe
                 request_counter: AtomicU64::new(1),
                 server_flags: felix_wire::KNOWN_FLAGS | felix_wire::FLAG_EXTENDED,
                 publish_window: 0,
-                takes_width: false,
                 takes_record_headers,
                 takes_named_shard: false,
             }]),

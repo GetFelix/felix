@@ -750,7 +750,7 @@ StateValue state = await client.GetStateAsync(
   Pass `shard:` to commit to a named shard instead of the one the entity key hashes to, and read the
   state back with `GetStateAsync(..., shard:)`, which takes no entity key.
 - A commit with no event, two events or two streams fails with `InvalidArgument` before anything is
-  sent. A broker that does not serve commits fails with `Unsupported`. A commit is a write: cancelled
+  sent. A commit is a write: cancelled
   after it may have been sent it fails with `OutcomeUnknown`, and is not sent again.
 - `GetStateAsync` returns a `StateValue` with `Value`, `Version` (the offset of the commit that wrote it)
   and `AsOf` (the last commit the answer reflects). A key never written or deleted has a null `Value`,

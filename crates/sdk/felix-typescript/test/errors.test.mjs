@@ -89,10 +89,6 @@ test("a commit refusal carries which op was wrong", () => {
   const count = errors.typed(native('FELIX_EVENT_COUNT {"count":2}\ntwo events'));
   assert.ok(count instanceof errors.EventCountError);
   assert.equal(count.count, 2);
-
-  const old = errors.typed(native("FELIX_COMMIT: this broker does not support atomic commits"));
-  assert.ok(old instanceof errors.CommitError);
-  assert.equal(old.retryable, false);
 });
 
 test("a publish refusal carries its reason and fields", () => {

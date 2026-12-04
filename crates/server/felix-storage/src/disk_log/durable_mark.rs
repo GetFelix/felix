@@ -148,7 +148,7 @@ pub(crate) fn left_poisoned(dir: &Path) -> std::io::Result<bool> {
 static POISONED_DIRS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
 /// Count `dir` as poisoned for the rest of this process.
-pub(super) fn note_poisoned_dir(dir: &Path) {
+pub(crate) fn note_poisoned_dir(dir: &Path) {
     let dir = canonical_dir(dir);
     let mut dirs = POISONED_DIRS.lock();
     if !dirs.contains(&dir) {
@@ -158,7 +158,7 @@ pub(super) fn note_poisoned_dir(dir: &Path) {
 
 /// `dir` with its links resolved, so one directory reached by two paths is
 /// one entry. A directory that was moved aside resolves through its parent.
-fn canonical_dir(dir: &Path) -> std::path::PathBuf {
+pub(crate) fn canonical_dir(dir: &Path) -> std::path::PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(dir) {
         return resolved;
     }

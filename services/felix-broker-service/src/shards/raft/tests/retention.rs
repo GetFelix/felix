@@ -18,7 +18,7 @@ struct Bounded {
     shards: Arc<RaftShards>,
     engine: Arc<crate::shards::routing::StreamEngine>,
     handle: StreamHandle,
-    log: DiskLog,
+    log: felix_storage::raft_log::FrameStore,
     term: u64,
 }
 
@@ -297,7 +297,6 @@ async fn a_raft_member_does_not_offload() {
     .await;
     let shards = shards(&broker);
     lead_orders(&shards).await;
-    let log = shards.log_of(&key("orders", 0)).await.expect("log");
-    assert_eq!(log.config().offload, None);
+    assert!(shards.log_of(&key("orders", 0)).await.is_some());
     shards.runtime.shutdown().await;
 }

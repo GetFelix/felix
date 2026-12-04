@@ -7,6 +7,7 @@ mod gate;
 mod judge;
 mod marks;
 mod placement_ack;
+mod pre_frame;
 mod reclaim;
 mod reform;
 mod report;
@@ -26,6 +27,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::StorageId;
 use crate::log::{FsyncMode, LogConfig};
+use crate::raft_log::RaftStore;
 use crate::storage_identity;
 
 pub(crate) const SHARD: &str = "t/ns/orders/0/Stream";
@@ -134,6 +136,31 @@ pub(crate) fn config() -> LogConfig {
         raft_log: true,
         ..LogConfig::default()
     }
+}
+
+/// A frame log in `dir` as a group opens one, for a test to fill or read.
+pub(crate) fn frame_open(
+    dir: impl AsRef<Path>,
+    label: &str,
+) -> crate::Result<crate::raft_log::FrameStore> {
+    crate::raft_log::FrameStore::open(
+        dir.as_ref(),
+        label,
+        crate::raft_log::FrameStoreConfig::from(&config()),
+    )
+}
+
+/// Wait for the spare segment `store`'s open builds in the background, so
+/// a test that compares a directory's files before and after sees it in
+/// both.
+pub(crate) async fn spare_built(store: &crate::raft_log::FrameStore) {
+    for _ in 0..2_000 {
+        if store.spare_path().is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("no spare segment was built");
 }
 
 pub(crate) fn vote(generation: u64, leader: &str, committed: bool) -> VoteMark {

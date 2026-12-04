@@ -24,7 +24,11 @@ use super::types::{MemberId, ShardTypes};
 /// [`super::GroupRuntime::open`] starts the member: its log begins after the
 /// base, its state machine has applied the base with `voters` as the
 /// membership, and its first election is at a term above the base's.
-/// Records up to the base stay readable and are never entries.
+/// Records up to the base stay in the hybrid's record segments and are
+/// never entries. The member's frame log does not read them, so the shard
+/// serves nothing at or below the base. No broker calls this, so no release
+/// can switch a shard; before one does, the frame log has to read those
+/// segments.
 ///
 /// `Ok(Err(_))` leaves the directory as it was: the copy does not hold the
 /// base, so it cannot vote and starts as a learner. Calling this again

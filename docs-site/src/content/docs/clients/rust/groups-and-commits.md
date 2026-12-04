@@ -218,9 +218,7 @@ if let Err(err) = refused {
 }
 ```
 
-`CommitError::EventCount` refuses a commit without exactly one event, and
-`CommitError::Unsupported` a broker that did not advertise
-`FEATURE_ATOMIC_COMMIT`.
+`CommitError::EventCount` refuses a commit without exactly one event.
 
 `commit_if` and `publish_if` write only at an expected offset, the shard's
 next, for a single writer that must not append after it has been replaced:

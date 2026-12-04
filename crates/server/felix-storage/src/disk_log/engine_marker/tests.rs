@@ -38,9 +38,10 @@ async fn a_raft_directory_is_refused_by_the_hybrid() {
         panic!("opened");
     };
     assert!(why(err).contains("holds a Raft member's log"));
-    // Claiming again is how every restart opens it.
-    claim_for_raft(&dir, "t/n/s/0").expect("claim again");
-    DiskLog::open(&dir, "t/n/s/0", raft()).expect("open as raft again");
+    // A Raft shard's log in record segments is what 0.8.0-preview.2 left;
+    // this build keeps Raft shards in frames and refuses it.
+    let err = claim_for_raft(&dir, "t/n/s/0").expect_err("claimed again");
+    assert!(why(err).contains("0.8.0-preview.2 or older"));
 }
 
 #[tokio::test]

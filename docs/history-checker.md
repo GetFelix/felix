@@ -156,20 +156,25 @@ append whose outcome is unknown never starts an rt edge, because it may land
 late.
 
 The rw edge needs reads that stop at the true end of the log. A live
-subscriber may drop its newest records, so the campaign leaves
-`History::exact_tails` off (`crates/testing/felix-cluster/src/history/campaign.rs`),
-and the simulator records with `History::default()`, where it is off too.
-Nothing in the tree turns it on outside the checker's own tests
-(`crates/testing/felix-cluster/src/history/checker/elle/tests.rs`). So no run
-reports an rw edge, and the forms that need one, `G-single` and `G2`, the
-stale read `G-single-realtime` among them, are checked only by those tests.
-With it on, a read that returned nothing means the list was empty, so reads
-start at the list's base.
+subscriber may drop its newest records, so the cluster runs leave
+`History::exact_tails` off and report no rw edges. The Raft simulator turns it
+on. Its reads end at the member's read bound and start at offset 0, the
+list's base, so a read that returned nothing means the list was empty.
 
 A leader that was replaced and has not heard yet still serves reads up to its
-own committed mark, which is short of what its successor acknowledged. So the
-simulator records a read only once the broker confirms it still leads the
-shard at the generation it read at.
+own committed mark, which is short of what its successor acknowledged. So each
+simulator read goes through the broker's read barrier first, as a replay does,
+and only then takes the read bound. On a leader the barrier is its lease or a
+read-index round, and it passes only while the leader still has the term it
+confirmed open. A follower applies the leader's read index instead. A read the
+barrier refuses is not recorded. Where the run's clocks drift further apart
+than the lease is sized for, the lease is not judged, and a leader confirms by
+a round.
+
+> `a_deposed_leaders_read_without_the_barrier_is_reported_stale`: a leader
+> cut off by a leader change serves a read with no barrier, short of what its
+> successor acknowledged, and the checker reports it as `G-single-realtime`.
+> It fails with `exact_tails` off.
 
 The loops are
 found with Tarjan's strongly connected components, then one short loop per

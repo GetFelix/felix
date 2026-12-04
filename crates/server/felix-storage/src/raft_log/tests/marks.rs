@@ -16,7 +16,7 @@ use crate::raft_copy::tests::{Root, SHARD, config, point, vote};
 use crate::raft_copy::{CopyRoot, LogMarkMode, OpenedCopy};
 use crate::raft_log::RaftLog;
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 fn raft_vote(term: u64, node: u64, committed: bool) -> VoteOf<Types> {
     let leader = <Types as openraft::RaftTypeConfig>::LeaderId::new(term, node);
@@ -28,7 +28,12 @@ async fn opened(root: &Root, copies: &CopyRoot, mode: LogMarkMode) -> (OpenedCop
         .open_copy(SHARD, &root.shard_dir(), "t/ns/orders/0", config())
         .await
         .expect("open copy");
-    let log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), mode).expect("marks");
     (opened, log)
 }
@@ -78,8 +83,8 @@ async fn the_exact_log_mark_is_synced_before_the_callback() {
     let root = Root::new();
     let copies = root.open();
     let (_opened, mut log) = opened(&root, &copies, LogMarkMode::Exact).await;
-    let disk = log.disk_log().clone();
-    let held = disk.hold_flushes().await;
+    let disk = log.frame_store().clone();
+    let held = disk.hold_syncs().await;
     let mut flushed = append(&mut log, &[normal(1, 0, "a"), normal(1, 1, "b")])
         .await
         .expect("append");
@@ -121,8 +126,8 @@ async fn appends_in_one_flush_round_share_a_mark_write() {
     let copies = root.open();
     let (_opened, mut log) = opened(&root, &copies, LogMarkMode::Exact).await;
     let before = copies.mark_log().sequence();
-    let disk = log.disk_log().clone();
-    let held = disk.hold_flushes().await;
+    let disk = log.frame_store().clone();
+    let held = disk.hold_syncs().await;
     let mut callbacks = Vec::new();
     for index in 0..10 {
         callbacks.push(
@@ -221,8 +226,8 @@ async fn the_batched_mark_never_passes_the_flushed_log() {
         .expect("append")
         .await
         .expect("flush");
-    let disk = log.disk_log().clone();
-    let held = disk.hold_flushes().await;
+    let disk = log.frame_store().clone();
+    let held = disk.hold_syncs().await;
     let mut unflushed = append(&mut log, &[normal(1, 2, "c"), normal(1, 3, "d")])
         .await
         .expect("append");
@@ -290,7 +295,12 @@ async fn a_reopened_log_marks_what_it_recovered() {
         .expect("flush");
     assert_eq!(root.marks_on_disk().expect("marks").log, None);
     drop(log);
-    let reopened = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let reopened = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     reopened
         .mark_with(opened.marks.clone(), batched)
         .expect("marks");
@@ -383,7 +393,12 @@ async fn the_batched_mark_of_a_written_commit_log_names_only_synced_entries() {
         .open_copy(SHARD, &root.shard_dir(), "t/ns/orders/0", relaxed)
         .await
         .expect("open copy");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a written-commit log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a written-commit log");
     let batched = LogMarkMode::Batched(std::time::Duration::from_secs(3600));
     log.mark_with(opened.marks.clone(), batched).expect("marks");
     append(&mut log, &[normal(1, 0, "a"), normal(1, 1, "b")])
@@ -393,7 +408,7 @@ async fn the_batched_mark_of_a_written_commit_log_names_only_synced_entries() {
         .expect("counted before any fsync");
     copies.mark_log().mark_batched().await.expect("batch");
     assert_eq!(root.marks_on_disk().expect("marks").log, None);
-    log.disk_log().sync().await.expect("sync");
+    log.frame_store().sync().await.expect("sync");
     let mut positions = log.positions();
     positions
         .wait_for(|at| at.flushed == Some(point(1, 1)))
@@ -419,7 +434,12 @@ async fn a_failed_exact_mark_of_a_written_commit_log_stops_the_log() {
         .open_copy(SHARD, &root.shard_dir(), "t/ns/orders/0", relaxed)
         .await
         .expect("open copy");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a written-commit log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a written-commit log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
     copies.mark_log().fail_next_write();
@@ -428,9 +448,9 @@ async fn a_failed_exact_mark_of_a_written_commit_log_stops_the_log() {
         .expect("append")
         .await
         .expect("counted before any fsync");
-    log.disk_log().sync().await.expect("sync");
+    log.frame_store().sync().await.expect("sync");
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !log.disk_log().is_poisoned() {
+        while !log.frame_store().is_poisoned() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -460,7 +480,12 @@ async fn adopted_copy(root: &Root, copies: &CopyRoot) -> u64 {
         .open_copy(SHARD, &root.shard_dir(), "t/ns/orders/0", config())
         .await
         .expect("open copy");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     append(
         &mut log,
         &[normal(1, 0, "a"), normal(1, 1, "b"), normal(1, 2, "c")],

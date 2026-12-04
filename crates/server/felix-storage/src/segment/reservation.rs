@@ -71,6 +71,12 @@ impl Reservation {
         })
     }
 
+    /// Bytes reserved, or handed out to an extension that will reserve them.
+    #[cfg(any(feature = "raft", test))]
+    pub(crate) fn claimed(&self) -> u64 {
+        self.claimed
+    }
+
     /// Refuse every extension from now on. Called before a seal trims the
     /// file to its records.
     pub(crate) fn close(&self) {

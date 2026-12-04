@@ -697,8 +697,8 @@ directory as it is would need proof that it was not put back from a copy,
 and it never had marks to give one. So the broker refuses it: a shard
 directory that holds a log and no copy file is not opened, is left
 untouched, and is logged once at error level, and the shard answers "not
-ready". No release ran Raft shards, so only test clusters hold such
-directories. To clear one, delete the stream and create it again, or stop
+ready". Every release with Raft shards writes the copy file first, so only
+test clusters hold such directories. To clear one, delete the stream and create it again, or stop
 every broker that holds the shard and remove the shard's directory on each.
 Removing a copy file by hand is refused the same way; to make a copy start
 over, remove its whole shard directory. A directory from such a build that
@@ -711,8 +711,8 @@ refused, so the group does not form again.
 A kept directory that holds records is deleted once the copy now in the
 shard directory shows all four of these in its own log:
 
-- its saved committed index, the commit offset in the log's replica state
-  on disk, is at or above the kept log's last index. A snapshot install does
+- its saved committed index, the commit the frame log keeps in
+  `raft-committed` on disk, is at or above the kept log's last index. A snapshot install does
   not move it, and the state machine's applied index, which an install
   publishes early, is not used. Neither is the commit offset in memory, which
   is saved behind the call that raises it: after a power cut the copy comes
@@ -1206,10 +1206,10 @@ mechanism:
   alone covers it then only when this restore's gap is no smaller than
   that epoch's and it comes more than twice as long after that epoch began
   as the earlier clock ran ahead of this one.
-- The gap costs no space. The first append past it starts a segment whose
-  header carries `FOLLOWS_GAP` and the low 32 bits of where the gap starts
-  (`docs/storage-format.md`), so neither the segments nor the sparse
-  indexes grow with it.
+- The gap costs no space. The first append past it starts a frame segment
+  at the first index, and the epoch file names the jump
+  (`docs/storage-format.md`, "A Raft log of frames"), so neither the segments nor
+  the sparse indexes grow with it.
 
 **An RF 1 copy restored alone.** An RF 1 group re-forms like any other: its
 only copy is the source and the only voter, and the plan is unmarked when
@@ -1412,8 +1412,9 @@ copied in under a temporary name and synced, then renamed into place. So
 are the kept log's forgotten batches (`producers.forgotten`) and carried
 floor (`raft-floor`), which no record holds; the voter's own are removed
 first, since they describe the log being replaced. Without that a re-send
-of a batch the kept log forgot would be taken as new. A start or restore refuses a frame log, kept or its
-own, until it reads the commit a frame log keeps in `raft-committed`. The kept directory is only read, and
+of a batch the kept log forgot would be taken as new. A start or restore reads a copy's commit, kept or its
+own, from `raft-committed`, and writes it only there, even into a directory it
+has just emptied. The kept directory is only read, and
 read whole before the voter's own log is touched, so a missing or damaged one fails the start with that log intact. A voter holding records past the base cuts
 them. When its saved commit covers any of them (for a copy rebuilt from a kept
 directory, the higher of its own and the kept one's), those records were acknowledged, and
@@ -1695,9 +1696,8 @@ is mostly dead, the group is marked and the plan names the voter set.
 What the implementation stores for this:
 
 - **Each copy keeps its commit index on disk.** It is the log id openraft
-  passes to `save_committed`, kept in the shard's Raft log next to the
-  records (the segment store's commit offset, with the term of the entry
-  there). It is written behind the call and is not fsynced before the
+  passes to `save_committed`, kept in the shard's frame log as
+  `raft-committed`, with the term of the entry there. It is written behind the call and is not fsynced before the
   commit or the client's acknowledgement: after a crash it can read back
   older, never newer, and a stale one only cuts a base shorter. It never
   names an entry the log does not hold: an open lowers a saved id whose
@@ -6172,6 +6172,25 @@ a `Leader` stream at RF 3 is not tested.
 > `a_closed_terms_write_the_new_leader_truncates_is_not_acked` and
 > `a_closed_terms_waiter_is_told_promptly_once_a_later_term_is_seen`.
 
+With eight publishers on a `Quorum` stream at RF 3, the longest stretch with
+no publish acknowledged was 38 to 255 ms across an operator move of the
+leader's seat (20 CI runs) and 35 to 666 ms across a SIGTERM hand-over (30
+runs). The tests hold it under 2 s.
+
+A consumer-group call on the new leader confirms its term with a read-index
+round, like any read ("Reads"). Placement names the destination before its
+group hands leadership over. Past a group's first term, the transfer waits
+until the old leader has led its term for `led_min` (10 s) and the
+destination has been caught up for `settle` (5 s), so until then a call
+pinned to the destination is redirected. Once the destination leads, the call lands
+without a `ProposalsStalled` refusal (in 7 to 28 ms on CI). That refusal
+comes only when no majority answers heartbeats for a read's whole bound,
+which means the leader is cut off.
+
+> `crates/testing/felix-cluster/tests/routing/handover_window.rs`,
+> `a_planned_move_keeps_the_hand_over_window_bounded` and
+> `a_graceful_shutdown_keeps_the_hand_over_window_bounded`.
+
 A new group goes through this once: the broker that formed it leads its
 first term, then hands over. `Cluster::start` waits for every placed leader
 (`Cluster::await_raft_leaders_placed`) unless the test sets
@@ -8039,7 +8058,7 @@ not a weaker flush.
   an unsynced entry. A truncation, a purge and a cache log's admit sync
   first, since under `none` nothing else would.
 - A snapshot, of either shard kind, syncs the log before it is stored.
-- The frame store (`raft_log::frame_store`) raises `flushed` only after a sync, to the end it noted.
+- The frame store (`raft_log::frame_store`), which every stream and cache group opens on, raises `flushed` only after a sync, to the end it noted.
 - A failed fsync, the periodic tick's included, wakes every flush waiting
   on the log, and `flushed` stays behind.
 - A crash under `periodic` restarted on `on_commit` rotates, and the
@@ -8131,7 +8150,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:96` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:771` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:780` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

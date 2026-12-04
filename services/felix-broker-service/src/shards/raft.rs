@@ -28,9 +28,9 @@ use felix_replication::engine::WriteFence;
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
-use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::raft_copy::{CopyRoot, EpochBase, holds_log_without_copy};
+use felix_storage::raft_log::FrameStore;
 use futures::StreamExt;
 
 use super::routing::{Dispatch, EngineShards, Reason, Taken};
@@ -291,7 +291,7 @@ struct Member {
     incarnation: u64,
     /// The copy id the member votes under, synced before the member opened.
     copy: u64,
-    log: DiskLog,
+    log: FrameStore,
     follow: Option<tokio::task::JoinHandle<()>>,
     /// The leader's retention timer (`retention`), run on every member so
     /// a member that wins a term enforces it at once.
@@ -953,7 +953,7 @@ impl RaftShards {
                 &key.namespace,
                 &key.stream,
                 key.shard,
-                StreamLog::from_log(member.log.clone()),
+                StreamLog::from_frames(member.log.clone()),
             )
             .await
             .context("open the stream on the member's log");
@@ -1399,7 +1399,7 @@ impl RaftShards {
     }
 
     #[cfg(test)]
-    pub(crate) async fn log_of(&self, shard: &ShardKey) -> Option<DiskLog> {
+    pub(crate) async fn log_of(&self, shard: &ShardKey) -> Option<FrameStore> {
         self.open
             .lock()
             .await
@@ -1784,7 +1784,7 @@ impl EngineShards for RaftShards {
                         voter,
                         member.log.dir().to_path_buf(),
                         member.incarnation,
-                        member.log.config().index_spacing_bytes,
+                        member.log.config().frames.index_spacing_bytes,
                     ))
                 })
                 .collect();

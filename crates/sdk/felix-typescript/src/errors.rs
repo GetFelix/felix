@@ -56,7 +56,6 @@ pub(crate) const KIND_OUTCOME_UNKNOWN: &str = "FELIX_OUTCOME_UNKNOWN";
 pub(crate) const KIND_GENERIC: &str = "FELIX_ERROR";
 /// A bad argument to this binding, rather than a failure of the call.
 pub(crate) const KIND_INVALID: &str = "FELIX_INVALID";
-pub(crate) const KIND_COMMIT: &str = "FELIX_COMMIT";
 pub(crate) const KIND_NOT_ON_OWNING_SHARD: &str = "FELIX_NOT_ON_OWNING_SHARD";
 pub(crate) const KIND_EVENT_COUNT: &str = "FELIX_EVENT_COUNT";
 /// A head trim was refused before it was sent: the broker does not support them.
@@ -101,7 +100,6 @@ pub(crate) fn encode(err: &anyhow::Error) -> String {
                 let meta = serde_json::json!({ "count": count });
                 format!("{KIND_EVENT_COUNT} {meta}\n{text}")
             }
-            _ => format!("{KIND_COMMIT}{KIND_SEPARATOR}{text}"),
         };
     }
     // Nothing was sent, and no retry changes it.

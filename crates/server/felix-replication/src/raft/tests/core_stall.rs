@@ -12,7 +12,7 @@ const SLOW_FLUSH: Duration = Duration::from_secs(3);
 
 /// Hold `log`'s flushes for [`SLOW_FLUSH`] from when this returns, as one
 /// slow fsync would.
-async fn hold_flushes_a_while(log: DiskLog) {
+async fn hold_flushes_a_while(log: FrameStore) {
     let (held, holding) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let guard = log.hold_flushes().await;
@@ -73,7 +73,7 @@ async fn slow_leader(
 ) -> (
     MemberId,
     openraft::Raft<ShardTypes, machine::Machine>,
-    DiskLog,
+    FrameStore,
     u64,
 ) {
     cluster.form_relaxed(0, &BROKERS).await;
