@@ -2344,6 +2344,41 @@ impl Group {
         Ok(())
     }
 
+    /// Wait, with no read-index round, until this member has applied every
+    /// write of `term` committed or answered here before the call. Only for
+    /// a reader whose answer rests on a write of its own proposed in `term`
+    /// and answered once applied: that write proves the term, so nothing
+    /// here does. Refused once `term` is not the one open.
+    pub(crate) async fn applied_own_term(&self, term: u64) -> Result<(), CommitError> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let lost = |detail| CommitError::LeadershipLost {
+            what: "read",
+            detail,
+        };
+        if self.open_term() != Some(term) {
+            return Err(lost("this broker does not have the shard open in the term"));
+        }
+        let committed = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            metrics.local_committed.map_or(0, |id| id.index + 1)
+        };
+        let bound = committed.max(self.answered_end(term));
+        if let Some(last) = bound.checked_sub(1) {
+            let patience = Duration::from_millis(self.pace.timers.election_max);
+            let timed_out = CommitError::TimedOut {
+                what: "read",
+                timeout: patience,
+            };
+            self.applied_through(last, tokio::time::Instant::now() + patience, timed_out)
+                .await?;
+        }
+        if self.open_term() != Some(term) {
+            return Err(lost("the shard closed while the read waited for its apply"));
+        }
+        Ok(())
+    }
+
     /// Before this member serves a read that could start below a head
     /// trim's floor. A follower asks the leader for a read index and waits
     /// until it has applied it, so a trim answered before the read began is

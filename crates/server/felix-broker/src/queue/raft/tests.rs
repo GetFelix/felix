@@ -58,9 +58,14 @@ struct FakeState {
     fold_term: Option<u64>,
     /// Read-index rounds taken: calls to `fresh`.
     read_rounds: u64,
+    /// Waits for this leader's own applies with no round: calls to
+    /// `caught_up`.
+    caught_up: u64,
     /// `leading` reports this term, as a deposed leader that has not heard
     /// of its successor would.
     stale_leading: Option<u64>,
+    /// The read index is refused, as a deposed leader's finds the newer term.
+    refuse_reads: bool,
     /// The next proposal is refused while this member still leads, as
     /// openraft refuses one it provably did not append.
     refuse_next: bool,
@@ -122,6 +127,9 @@ impl GroupConsensus for Fake {
     async fn fresh(&self, _key: &GroupKey, _deadline: Instant) -> Result<FreshGroups> {
         let mut state = self.state.lock();
         state.read_rounds += 1;
+        if state.refuse_reads {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
         if !state.stalled && !state.lag_reads {
             self.apply_through(&mut state, u64::MAX);
         }
@@ -141,6 +149,15 @@ impl GroupConsensus for Fake {
             term: state.stale_leading.unwrap_or_else(|| state.term()),
             groups: Arc::clone(&self.groups),
         })
+    }
+
+    async fn caught_up(&self, _key: &GroupKey, term: u64, _deadline: Instant) -> Result<()> {
+        let mut state = self.state.lock();
+        state.caught_up += 1;
+        if term != state.stale_leading.unwrap_or_else(|| state.term()) {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
+        Ok(())
     }
 
     async fn propose(
@@ -1523,6 +1540,15 @@ async fn an_ack_that_writes_nothing_takes_a_read_index() {
     );
 }
 
+/// A poll that skipped the read index and wrote no entry has nothing proving
+/// the term, whatever records it returned.
+#[test]
+fn a_poll_without_an_entry_needs_a_read_index() {
+    assert!(needs_read_index(Read::Skipped, false));
+    assert!(!needs_read_index(Read::Skipped, true));
+    assert!(!needs_read_index(Read::Index, false));
+}
+
 /// A deposed leader whose tracker still looks current skips the read index,
 /// but the entries its ack writes are bound to the old term and refused, so
 /// the ack fails and the table takes nothing.
@@ -2056,6 +2082,125 @@ async fn a_restored_claim_at_its_bound_is_dead_lettered_when_it_lapses() {
         "a record was handed out past its bound"
     );
     assert_eq!(fx.dead(G), vec![0]);
+}
+
+fn caught_up(fx: &Fixture) -> u64 {
+    fx.fake().state.lock().caught_up
+}
+
+/// A poll on a tracker current in the term this member still serves takes
+/// no read-index round: the claim entry it answers on is bound to that term
+/// and answered once applied. It still waits for this member's own applies,
+/// so it sees every publish acknowledged before it.
+#[tokio::test]
+async fn a_poll_on_a_current_tracker_takes_no_read_index() {
+    let fx = fixture(5);
+    fx.durable(G).await;
+    publish(&fx.log, 3).await;
+    // The first poll hydrates, after a read index.
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let (rounds, applies) = (read_rounds(&fx), caught_up(&fx));
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![2]);
+    assert_eq!(read_rounds(&fx), rounds, "a poll took a read index");
+    assert_eq!(caught_up(&fx), applies + 2, "a poll skipped its apply wait");
+    assert!(
+        fx.fake()
+            .written()
+            .iter()
+            .filter(|op| matches!(op, GroupOp::Claim { .. }))
+            .count()
+            >= 3,
+        "a hand-out went out without its claim entry"
+    );
+}
+
+/// A leader-held claim writes no entry for a first delivery, so nothing
+/// proves the term. Every poll takes the read index before it claims, and a
+/// poll that did not claim anything before the round has nothing to lose.
+#[tokio::test]
+async fn a_leader_held_poll_takes_the_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let rounds = read_rounds(&fx);
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![2]);
+    assert_eq!(
+        read_rounds(&fx),
+        rounds + 2,
+        "a leader-held poll skipped the read index"
+    );
+}
+
+/// A deposed leader whose tracker looks current hands nothing out of a
+/// leader-held group: the poll writes no entry, so the read index refuses it.
+#[tokio::test]
+async fn a_deposed_leaders_leader_held_poll_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| {
+        s.stale_leading = Some(deposed);
+        s.refuse_reads = true;
+    });
+    fx.fake().new_term();
+    let polled = fx.poll(G, 1).await;
+    assert!(
+        matches!(
+            polled,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a deposed leader handed out a record: {polled:?}"
+    );
+}
+
+/// A poll that hands nothing out writes nothing, so no entry proves the
+/// term. It answers empty only after a read index.
+#[tokio::test]
+async fn an_empty_poll_takes_a_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let before = read_rounds(&fx);
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), Vec::<u64>::new());
+    assert_eq!(
+        read_rounds(&fx),
+        before + 1,
+        "an empty poll took no read index"
+    );
+}
+
+/// A deposed leader whose tracker still looks current skips the read index,
+/// but the claim entry its poll writes is bound to the old term and refused,
+/// so the poll fails and hands nothing out.
+#[tokio::test]
+async fn a_deposed_leaders_poll_fails() {
+    let fx = fixture(5);
+    fx.durable(G).await;
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    let before = fx.fake().written().len();
+    let rounds = read_rounds(&fx);
+    let polled = fx.poll(G, 1).await;
+    assert_eq!(read_rounds(&fx), rounds, "the poll took a read index");
+    assert!(
+        matches!(
+            polled,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a deposed leader handed out a record: {polled:?}"
+    );
+    assert_eq!(
+        fx.fake().written().len(),
+        before,
+        "an old term's claim applied"
+    );
 }
 
 /// RefuseStaleRedrive (`FelixRaftGroupsStaleAckFinishesRedrive` fails

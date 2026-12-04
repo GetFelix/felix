@@ -436,6 +436,52 @@ async fn a_poll_after_a_written_ack_waits_for_the_commit_and_hands_it_out() {
     stop(&members).await;
 }
 
+/// **A poll on a current tracker, which takes no read index, still hands
+/// out a record acknowledged on a written majority before it.** The first
+/// poll hydrates the tracker; the second skips the round and waits for this
+/// member to apply what the leader acknowledged instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poll_on_a_current_tracker_after_a_written_ack_hands_it_out() {
+    let periodic = FsyncMode::Periodic {
+        interval: Duration::from_millis(250),
+    };
+    let (_net, members, leader) = trio_fsync(ConsistencyLevel::Quorum, periodic).await;
+    let term = members[leader].shards.leading(&key("orders", 0));
+    let term = term.expect("term");
+    let first = members[leader].publish(term, b"q0").await;
+    let got = poll_now(&members[leader]).await.expect("joined");
+    assert_eq!(got.expect("polled"), vec![first], "the first poll");
+
+    // Committed, so a poll that missed the next one would still hand this
+    // one out and answer without waiting for anything.
+    let committed = members[leader].publish(term, b"q1").await;
+    let applied = soon();
+    while members[leader].bound() <= committed {
+        assert!(
+            std::time::Instant::now() < applied,
+            "{committed} never applied"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let logs = follower_logs(&members, leader).await;
+    let held = futures::future::join_all(logs.iter().map(|log| log.hold_flushes())).await;
+    let answered = members[leader].publish_within(term, b"q2", Duration::from_secs(10));
+    let offset = answered.await.expect("answered before its commit");
+    assert!(members[leader].bound() <= offset, "it committed");
+
+    let polled = poll_now(&members[leader]);
+    tokio::time::sleep(HELD).await;
+    assert!(!polled.is_finished(), "a poll answered above the commit");
+    drop(held);
+    let got = polled.await.expect("joined").expect("polled");
+    assert_eq!(
+        got,
+        vec![committed, offset],
+        "{offset} acked, poll gave {got:?}"
+    );
+    stop(&members).await;
+}
+
 /// **A poll right after a `Leader` publish answered on the lease hands the
 /// record out, and not before it commits.** The followers answer heartbeats
 /// but take no entries, so the lease holds and the write cannot commit.

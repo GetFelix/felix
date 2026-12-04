@@ -197,6 +197,9 @@ impl OnRaft {
                     )
                     .await
                     .map_err(|err| {
+                        // A claim that may still commit only holds its
+                        // records until it lapses, so polling again is safe.
+                        let err = retryable_unsettled(err);
                         let moved = moved(&err);
                         (broker(err), moved)
                     })
@@ -236,7 +239,7 @@ impl OnRaft {
                 .groups
                 .ack(&self.key, offset, deadline)
                 .await
-                .map_err(retryable_ack),
+                .map_err(retryable_unsettled),
             Settle::Nack { delay, attempts } => {
                 self.groups
                     .nack_after(&self.key, offset, attempts, delay, Instant::now(), deadline)
@@ -410,11 +413,12 @@ pub(super) fn moved(err: &BrokerError) -> bool {
     )
 }
 
-/// An ack whose entries may still commit, answered as retryable rather than
-/// outcome unknown: acking a record again is harmless (it writes nothing new,
-/// or an ack the table already holds), so the client resends it. The codes
-/// are the ones a read-index failure before the write gives.
-pub(super) fn retryable_ack(err: BrokerError) -> BrokerError {
+/// An ack or poll whose entries may still commit, answered as retryable
+/// rather than outcome unknown: acking a record again is harmless (it writes
+/// nothing new, or an ack the table already holds), and a claim nobody was
+/// told about only holds its records until it lapses, so the client resends
+/// it. The codes are the ones a read-index failure before the write gives.
+pub(super) fn retryable_unsettled(err: BrokerError) -> BrokerError {
     match err {
         BrokerError::WriteUnsettled {
             timed_out: true, ..
