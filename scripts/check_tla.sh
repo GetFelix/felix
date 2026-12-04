@@ -1184,7 +1184,7 @@ weights=(
   "FelixRaftGroupsLeaderClaims 24"
   "FelixRaftGroupsLeaderClaimsTwoChanges 38"
   "FelixRaftGroupsTransferOpsTwoChanges 3"
-  "FelixRaftGroupsTransferOpsTwoChangesRefusals 72"
+  "FelixRaftGroupsTransferOpsTwoChangesRefusals 85"
   "FelixRaftGroupsAckRefusedSettled 1"
   "FelixRaftGroupsAckDeadLetter 1"
   "FelixRaftGroupsDurableFirstCountLost 1"
