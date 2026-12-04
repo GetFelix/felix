@@ -579,7 +579,8 @@ A request failed.
   "message": "string",
   "code": "string | absent",
   "retry": "retry | retry_after | redirect | outcome_unknown | fatal | absent",
-  "detail": { "reason": "string | absent", "retry_after_ms": "number | absent" }
+  "detail": { "reason": "string | absent", "retry_after_ms": "number | absent",
+              "limit_bytes": "number | absent" }
 }
 ```
 
@@ -788,7 +789,8 @@ Every 0.8 client and broker has to offer the whole baseline: the frame flags and
 features listed in the [specification](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#08-baseline).
 A broker refuses an `auth` that is missing a baseline bit, or carries no
 `client_flags`, with a fatal `below_baseline` error (code 20), before it checks
-the token. A client refuses an `auth_ok` that is short of the broker baseline.
+the token. A client refuses an `auth_ok` that is short of the broker baseline,
+which includes answering the `EXT_PUBLISH_SHARD` extension the client offers.
 There is no plain `ok` answer to `auth`, so there is no older behaviour to fall
 back to.
 

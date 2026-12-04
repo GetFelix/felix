@@ -458,10 +458,8 @@ const offset = await client.publishOnShard("t1", "default", "orders", 2, [
 The batch is one frame and the call resolves to the first record's offset, or
 `null` as `publish` does. Arguments are `(tenantId, namespace, stream, shard,
 payloads, ack?)`. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that answered the
-`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
-not, it rejects without sending anything. Like `publish`, it is not idempotent: a failure that may have applied
-is reported, not re-sent.
+`invalid_request` and nothing is written. Like `publish`, it is not idempotent:
+a failure that may have applied is reported, not re-sent.
 
 ### Batches
 
@@ -888,7 +886,9 @@ Every error carries what the broker said about it:
 - `retry`: what you may do about it: `"retry"`, `"retry_after"`,
   `"redirect"`, `"outcome_unknown"` or `"fatal"`.
 - `detail`: extra facts, such as `{ reason: "fenced" }` for an unavailable
-  shard or `retry_after_ms`.
+  shard or `retry_after_ms`. A request too big for one frame is a
+  `limit_exceeded` whose detail is
+  `{ reason: "frame_too_large", limit_bytes }`, the broker's frame limit.
 
 `retryable` follows `retry` when the broker sent one: `true` for `retry`,
 `retry_after` and `redirect`, `false` otherwise. So a `NotFoundError` can be

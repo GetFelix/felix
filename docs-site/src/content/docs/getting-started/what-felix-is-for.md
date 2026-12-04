@@ -140,7 +140,7 @@ At a glance:
 
 | Area | Status | In one line |
 |---|---|---|
-| Streams | ✅ Today | Ephemeral and durable streams. A durable stream is replicated, with quorum acknowledgement and failover. An ephemeral one has one owner the control plane places, is acknowledged on enqueue and runs as a single-voter Raft group kept in memory, which the Raft engine serves once the cluster finalizes `raft_memory_shards`; when its owner is lost it is placed again and the new owner starts empty |
+| Streams | ✅ Today | Ephemeral and durable streams. A durable stream is replicated, with quorum acknowledgement and failover. An ephemeral one has one owner the control plane places, is acknowledged on enqueue and runs as a single-voter Raft group kept in memory, which the Raft engine serves; when its owner is lost it is placed again and the new owner starts empty |
 | Cache | ✅ Today | Key/value with TTL, compare-and-set, counters and keyed watches; the key index is held in memory |
 | Queues | 🚧 Partial | Consumer groups with acks, redelivery and dead letters, one shard per group |
 | Clustering | 🚧 Partial | Placement, replication, failover and online rebalancing work; fault coverage is single-machine |
@@ -177,7 +177,7 @@ Rows marked ✅ are shipped and measured; 🚧 rows are partial, and the Notes c
 | Prometheus metrics, health endpoints | ✅ Today | Plus opt-in `telemetry` feature for per-stage timings |
 | Kubernetes packaging | ✅ Today | A Helm chart at `deploy/helm/felix` runs the control plane and the brokers with probes, drain grace periods, disruption budgets and optional peer mTLS, and refuses value combinations that would deploy something broken. Details: [Kubernetes](/deployment/kubernetes/) |
 | Durable streams | ✅ Today | Opt-in per stream with `durable: true` when the broker has `FELIX_DURABLE_STORAGE_DIR`: a crash-safe segmented log that is replicated to followers and survives losing its leader. Retention is off by default, so a log grows without bound until you set it. On a Raft shard the leader hides what retention drops with a head trim, and every member frees that disk once the cluster finalizes `raft_stream_purge`. Under the default `periodic` fsync a machine crash can lose the last 250 ms ([durability policies](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md#durability-policies)). Details: [Durable storage](/architecture/durable-storage/) |
-| In-memory streams on a Raft cluster | ✅ Today | A stream created without `durable: true` has one owner the control plane places, runs as a single-voter Raft group kept in memory and is not replicated. Once the cluster finalizes `raft_memory_shards`, as a new cluster does, the Raft engine serves the shard itself: the group is the only gate a write passes, reading the owner's control-plane lease when it admits a write and again before it answers, and subscribers get records in the group's log order. Until then the shard is served behind the old write fence. Records are acknowledged on enqueue and lost when the owner dies; the new owner starts empty under a new generation, which a subscriber sees. A broker with no disk can serve them. Details: [Durable storage](/architecture/durable-storage/) |
+| In-memory streams on a Raft cluster | ✅ Today | A stream created without `durable: true` has one owner the control plane places, runs as a single-voter Raft group kept in memory and is not replicated. The Raft engine serves the shard itself: the group is the only gate a write passes, reading the owner's control-plane lease when it admits a write and again before it answers, and subscribers get records in the group's log order. Records are acknowledged on enqueue and lost when the owner dies; the new owner starts empty under a new generation, which a subscriber sees. A broker with no disk can serve them. Details: [Durable storage](/architecture/durable-storage/) |
 | Tiered storage | 🚧 Partial | Offload only. With `FELIX_DURABLE_OFFLOAD_DIR` set, sealed segments are copied to a local directory and verified before retention may delete them. Nothing reads the copies back yet (a read below the local head still gets `CursorTooOld`), and there is no cloud backend. Details: [Durable storage](/architecture/durable-storage/) |
 | Resumable subscriptions | ✅ Today | `Subscribe` takes `latest` / `earliest` / an offset; every delivered event carries its offset (`Event.offset`) so an application can checkpoint and resume at `offset + 1`. Stored history joins live delivery with no gap, backfilling from disk if the live queue overflowed. Durable streams only; bounded by retention when it is configured, unbounded otherwise |
 | Bounded range reads | ✅ Today | `stream_read` returns one page of a durable shard's committed records from a start offset, without registering a subscriber. A subscription with an `end` offset (`subscribe_range`) stops at the bound on the binary event path, the faster way to export a large range. Every client has both: the bounded subscription is `subscribe_range` in Rust, an `end` on `subscribe` in Python and Node.js, `felix_client_subscribe_range` in C and `SubscribeRangeAsync` in C#. Details: [Rust client](/clients/rust/) |
@@ -249,11 +249,10 @@ own code and are not a measure of a deployment.
   redelivery. Deduplicate there, keyed on something in the record.
 - **Per-shard ordering** preserved for a given subscriber on a durable
   stream, which means per key on a multi-shard stream and total order on a
-  single-shard one. No ordering across streams. An in-memory stream on a
-  cluster that has finalized `raft_memory_shards`, as a new cluster does, is
-  delivered in its memory group's log order. Anywhere else an in-memory
-  stream's fanout is not ordered against concurrent publishes, so different
-  subscribers of the same in-memory stream can see a racing pair in different
+  single-shard one. No ordering across streams. An in-memory stream in a
+  cluster is delivered in its memory group's log order. On a standalone
+  broker an in-memory stream's fanout is not ordered against concurrent
+  publishes, so different subscribers of the same in-memory stream can see a racing pair in different
   orders.
 - **Resumable subscriptions over the wire, for durable streams.** `Subscribe`
   carries an optional `start` (`latest`, the default and what every older

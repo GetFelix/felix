@@ -12,6 +12,8 @@ use felix_controlplane_service::store::memory::InMemoryStore;
 use felix_controlplane_service::store::{ControlPlaneStore, StoreConfig};
 
 use super::*;
+use crate::shards::watch::ShardAssignment;
+use crate::test_support::memory_groups::{EngineServed, engine_served_as};
 
 fn node(node_id: &str, port: u16) -> Node {
     Node {
@@ -101,30 +103,39 @@ async fn current(store: &InMemoryStore) -> model::ShardAssignment {
 }
 
 /// What a broker's feed reads for `assignment`, through the wire format.
-fn fed(assignment: &model::ShardAssignment) -> HashMap<ShardKey, ShardAssignment> {
+fn fed(assignment: &model::ShardAssignment) -> ShardAssignment {
     let mut read: ShardAssignment =
         serde_json::from_value(serde_json::to_value(assignment).expect("encode")).expect("decode");
     // The test brokers register the stream without an incarnation.
     read.incarnation = 0;
-    assignments(&[read])
+    read
 }
 
-async fn feed(memory: &MemoryShards, assignment: &model::ShardAssignment) {
-    let mut assignments = fed(assignment);
-    memory.apply(&memory.take(&mut assignments, true)).await;
+async fn feed(served: &EngineServed, assignment: &model::ShardAssignment) {
+    served.feed(&[fed(assignment)]).await;
 }
 
-/// Whether `memory` would take a write for the shard right now.
-fn admits(memory: &MemoryShards, fence: &ShardFence) -> bool {
-    memory
-        .servable()
-        .get(&key(0))
-        .is_some_and(|generation| fence.admit(&key(0), *generation).is_ok())
+/// Whether the broker would take a write for the shard right now.
+async fn admits(served: &EngineServed) -> bool {
+    let Some(generation) = served.runtime.memory_generation(&ticks()) else {
+        return false;
+    };
+    let written = served
+        .engine
+        .write_in_memory(
+            Some(&ticks()),
+            generation,
+            &[bytes::Bytes::from_static(b"tick")],
+            None,
+        )
+        .await;
+    written.is_ok_and(|turn| turn.on_engine() && turn.answer_lease(Some(&served.ingress)).is_ok())
 }
 
-fn report(memory: &MemoryShards) -> Vec<ReleasedShard> {
-    memory
-        .released()
+fn report(served: &EngineServed) -> Vec<ReleasedShard> {
+    served
+        .shards
+        .released_memory()
         .into_iter()
         .map(|(key, generation)| ReleasedShard {
             tenant_id: key.tenant_id,
@@ -140,7 +151,7 @@ fn report(memory: &MemoryShards) -> Vec<ReleasedShard> {
 /// The control plane releases the shard first, so the successor's feed,
 /// even when ahead, opens nothing; it names the successor owner only once
 /// the old owner reports the shard closed.
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drained_owner_whose_feed_lags_is_the_only_one_that_admits() {
     let store = control_plane().await;
     reconcile_once(&store, &Default::default(), MovePolicy::default()).await;
@@ -151,32 +162,18 @@ async fn a_drained_owner_whose_feed_lags_is_the_only_one_that_admits() {
         .await
         .expect("broker-b");
 
-    let (root_a, root_b) = (
-        tempfile::tempdir().expect("tempdir"),
-        tempfile::tempdir().expect("tempdir"),
+    let (a, b) = (
+        engine_served_as("broker-a").await,
+        engine_served_as("broker-b").await,
     );
-    let (broker_a, broker_b) = (broker(root_a.path()).await, broker(root_b.path()).await);
-    let ((fence_a, _lease_a), (fence_b, _lease_b)) = (leased(), leased());
-    let a = MemoryShards::new(
-        "broker-a",
-        Arc::clone(&broker_a),
-        Arc::clone(&fence_a),
-        ShardReaders::new(Arc::clone(&broker_a)),
-    );
-    let b = MemoryShards::new(
-        "broker-b",
-        Arc::clone(&broker_b),
-        Arc::clone(&fence_b),
-        ShardReaders::new(Arc::clone(&broker_b)),
-    );
-    let one_owner = |step: &str| {
-        let (on_a, on_b) = (admits(&a, &fence_a), admits(&b, &fence_b));
+    let one_owner = async |step: &str| {
+        let (on_a, on_b) = (admits(&a).await, admits(&b).await);
         assert!(!(on_a && on_b), "{step}: both brokers take writes");
         (on_a, on_b)
     };
     feed(&a, &placed).await;
     feed(&b, &placed).await;
-    assert_eq!(one_owner("placed"), (true, false));
+    assert_eq!(one_owner("placed").await, (true, false));
 
     store
         .set_node_lifecycle("broker-a", NodeLifecycle::Draining)
@@ -189,7 +186,7 @@ async fn a_drained_owner_whose_feed_lags_is_the_only_one_that_admits() {
     // broker-b's feed reads the change first; broker-a's still holds the
     // placement it had.
     feed(&b, &moved).await;
-    assert_eq!(one_owner("successor's feed ahead"), (true, false));
+    assert_eq!(one_owner("successor's feed ahead").await, (true, false));
 
     // Nothing more is written while broker-a has not reported.
     reconcile_once(&store, &Default::default(), MovePolicy::default()).await;
@@ -197,7 +194,7 @@ async fn a_drained_owner_whose_feed_lags_is_the_only_one_that_admits() {
     assert!(report(&a).is_empty());
 
     feed(&a, &moved).await;
-    assert_eq!(one_owner("owner closed"), (false, false));
+    assert_eq!(one_owner("owner closed").await, (false, false));
     let released = report(&a);
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].generation, moved.generation);
@@ -231,39 +228,63 @@ async fn a_drained_owner_whose_feed_lags_is_the_only_one_that_admits() {
     assert!(successor.generation > moved.generation);
 
     feed(&b, &successor).await;
-    assert_eq!(one_owner("successor placed"), (false, true));
+    assert_eq!(one_owner("successor placed").await, (false, true));
     feed(&a, &successor).await;
-    assert_eq!(one_owner("both caught up"), (false, true));
+    assert_eq!(one_owner("both caught up").await, (false, true));
     assert!(report(&a).is_empty());
 }
 
 /// **A write still unanswered when its shard closes is refused at its
 /// answer**, and a write admitted at the next generation is not.
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let broker = broker(root.path()).await;
-    let (fence, _lease) = leased();
-    let memory = memory(&broker, &fence);
-    let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    memory.apply(&memory.take(&mut fed, true)).await;
-    let held = fence.admit(&key(0), 5).expect("a write in flight");
-    assert!(fence.answerable(&key(0), 5));
-
-    let release = ShardAssignment {
-        state: "draining".to_string(),
-        successor: Some("broker-b".to_string()),
-        replicas: vec!["broker-b".to_string()],
-        ..assigned(LOCAL, 6)
+    let served = engine_served_as(LOCAL).await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    let write = async |generation| {
+        served
+            .engine
+            .write_in_memory(
+                Some(&ticks()),
+                generation,
+                &[bytes::Bytes::from_static(b"tick")],
+                None,
+            )
+            .await
+            .expect("admitted")
     };
-    let mut fed = assignments(&[release]);
-    memory.apply(&memory.take(&mut fed, true)).await;
-    assert!(!fence.answerable(&key(0), 5));
-    assert_eq!(memory.released(), vec![(key(0), 6)]);
-    drop(held);
+    let in_flight = write(5).await;
+    assert!(in_flight.answer_lease(Some(&served.ingress)).is_ok());
 
-    let mut fed = assignments(&[assigned(LOCAL, 7)]);
-    memory.apply(&memory.take(&mut fed, true)).await;
-    assert!(fence.answerable(&key(0), 7));
-    assert!(memory.released().is_empty());
+    let mut release = ticks_on(LOCAL, 6);
+    release.state = "draining".to_string();
+    release.successor = Some("broker-b".to_string());
+    release.replicas = vec!["broker-b".to_string()];
+    let closing = tokio::spawn({
+        let served_shards = std::sync::Arc::clone(&served.shards);
+        let fed = [(ticks(), release)].into_iter().collect();
+        async move { served_shards.serve_memory(&fed).await }
+    });
+    // Up to two seconds for the close to begin: the group then refuses a
+    // new reader as stopped.
+    let mut began = false;
+    for _ in 0..200 {
+        if served.runtime.memory_reads(&ticks()) == Err(MemoryRefusal::Stopped) {
+            began = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(began, "the close never began");
+    assert!(
+        in_flight.answer_lease(Some(&served.ingress)).is_err(),
+        "a write was answered after its shard's close began",
+    );
+    drop(in_flight);
+    closing.await.expect("joined");
+    assert_eq!(served.shards.released_memory(), vec![(ticks(), 6)]);
+
+    served.feed(&[ticks_on(LOCAL, 7)]).await;
+    let next = write(7).await;
+    assert!(next.answer_lease(Some(&served.ingress)).is_ok());
+    assert!(served.shards.released_memory().is_empty());
 }

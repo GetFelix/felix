@@ -5261,8 +5261,8 @@ operation on one is refused as `invalid_request`, since an older member
 refuses the entry. Only the shard's leader serves its groups. Every
 operation, read or write, first confirms the leader's term by a read index
 and waits for this member to apply it, so it sees every group write
-committed before it. An ack on a tracker of the term still served skips
-it (`docs/group-claims-design.md`). A write is proposed at that term, refused
+committed before it. An ack, or a poll that hands records out, on a
+tracker of the term still served skips it (`docs/group-claims-design.md`). A write is proposed at that term, refused
 by openraft if the member no longer leads it, and answered once applied. If the
 append's outcome is unknown, the leader closes the term before answering, so
 only a later term's read index can see the entry. A write is retryable
@@ -5273,9 +5273,11 @@ wait ran out, otherwise `leadership_lost`), as a stream write is: the entry
 may commit under the next leader, and a retry there would redrive, delete
 or claim a second time (an ack is answered retryable). Claims are group entries
 too: a poll that hands records out, and an extension, writes a claim and
-answers once it applied. A poll waits for the read index first and then
-hands out only what this member has applied, so a poll sent after a
-publish's ack includes the record at every ack level (#3146). An ack sent on
+answers once it applied. A poll waits for the read index first, or on a
+current tracker for this member to apply every write the leader
+acknowledged, and then hands out only what this member has applied, so a
+poll sent after a publish's ack includes the record at every ack level
+(#3146). An ack sent on
 enqueue comes before the write and is the one exception.
 A leader that stops leading drops the shard's
 trackers, and the next one rebuilds them from the table, claims included,
@@ -5813,8 +5815,8 @@ connection to it, and the broker keeps asking it on every routing pass.
 Every 0.8 broker runs Raft, so this refusal needs a peer from an older release;
 the fix is to replace the odd one. The refusal ends on its own at the first routing pass after
 the restarted broker answers with the matching engine. Durable cache
-shards are checked the same way. Streams and caches in memory are not: they
-run on `shards::memory`, one owner and no group (#3065).
+shards are checked the same way. Streams in memory are not: each runs as a
+memory group with one voter and no peers to disagree with (#3361).
 
 A broker asks without waiting for the answer, and asks again on every
 routing pass until the peer answers, and after that only while the peer's
@@ -8147,7 +8149,7 @@ before `save_vote` returns in every mode.
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:147` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:169` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
-| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:254` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
+| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:253` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |

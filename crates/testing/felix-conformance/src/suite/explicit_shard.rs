@@ -31,17 +31,27 @@ pub(crate) async fn run_explicit_shard(
         (*flags, *client_flags_ext) = felix_wire::offer_flags(*flags, EXT_PUBLISH_SHARD);
     }
     quic::write_message(&mut send, offer).await?;
-    // explicit_shard.negotiated
+    // explicit_shard.negotiated: the whole broker baseline, extension word
+    // included, to a client that offered the extension.
     match quic::read_message_limited(&mut recv, MAX_TEST_FRAME_BYTES, &mut scratch).await? {
         Some(Message::AuthOk {
-            server_features_hi: Some(hi),
-            server_flags_ext: Some(ext),
+            server_flags,
+            server_features,
+            server_features_hi,
+            server_flags_ext,
             ..
-        }) if felix_wire::supports_feature(hi, felix_wire::FEATURE_EXPLICIT_SHARD)
-            && ext & EXT_PUBLISH_SHARD != 0 => {}
-        other => bail!(
-            "auth_ok did not advertise FEATURE_EXPLICIT_SHARD and EXT_PUBLISH_SHARD: {other:?}"
-        ),
+        }) => {
+            let missing = felix_wire::broker_missing_baseline(
+                server_flags,
+                server_features,
+                server_features_hi,
+                server_flags_ext,
+            );
+            if missing != (0, 0, 0, 0) {
+                bail!("auth_ok is short of the 0.8 broker baseline: missing {missing:#x?}");
+            }
+        }
+        other => bail!("a baseline auth was not answered with auth_ok: {other:?}"),
     }
 
     // explicit_shard.commit_lands_on_the_named_shard

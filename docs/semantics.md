@@ -478,7 +478,8 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
   > `a_read_confirmed_after_a_leader_answer_sees_the_write_or_is_refused`,
   > `a_read_confirmed_after_a_majority_answer_sees_the_write_or_is_refused`,
   > `a_poll_after_a_written_ack_waits_for_the_commit_and_hands_it_out`,
-  > `a_poll_after_a_lease_ack_waits_for_the_commit_and_hands_it_out`.
+  > `a_poll_after_a_lease_ack_waits_for_the_commit_and_hands_it_out`,
+  > `a_poll_on_a_current_tracker_after_a_written_ack_hands_it_out`.
 - **Replayed history is never dropped.** The overflow policy governs live
   records only. History below the join's `live_offset` is read off disk for
   that subscriber alone, so there is no publisher to protect: it waits for room

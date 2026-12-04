@@ -68,8 +68,8 @@ pub async fn publish(
    the same body with a `request_id` and the ack mode. The broker replies with a
    binary ack frame (`0x0010`), not a JSON `PublishOk`/`PublishError`. A batch
    for a named shard (`publish_on_shard`) also sets `EXTENDED` with
-   `EXT_PUBLISH_SHARD`, which the client sends only after the broker answered it
-   in `auth_ok`. See
+   `EXT_PUBLISH_SHARD`, which every 0.8 broker answers in `auth_ok`; the client
+   refuses one that does not. See
    [Wire Protocol](/architecture/wire-protocol/#binary-publish-batch-encoding).
 
    The binary path decodes the frame and calls `handle_publish_batch_message` with `AckEncoding::Binary`, so

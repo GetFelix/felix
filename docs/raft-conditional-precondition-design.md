@@ -128,7 +128,7 @@ By the previous section this is not an approximation: the precondition holds
 if and only if the write would land at `X`. It cannot refuse a write that
 would have landed at its offset, and it cannot admit one that would not.
 The term is always known: every served route admits a conditional write at a
-term (`services/felix-broker-service/src/shards/engine.rs:654` `raft_term`).
+term (`services/felix-broker-service/src/shards/engine.rs:76` `raft_term`).
 A write expecting `X = 0` has no `X - 1` to name, and a writable leader's
 log is never empty (it holds at least its blank), so it is refused without
 proposing, with the leader's tail.

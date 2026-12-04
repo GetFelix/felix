@@ -214,6 +214,7 @@ fn a_failed_ack_carries_its_detail_under_the_flag() {
     let detail = ErrorDetail {
         reason: Some("moving".to_string()),
         retry_after_ms: Some(100),
+        limit_bytes: None,
     };
     let bytes = binary::encode_publish_ack_bytes_detailed(
         15,
@@ -258,6 +259,7 @@ fn detail_needs_a_failure_and_a_code() {
     let detail = ErrorDetail {
         reason: Some("fenced".to_string()),
         retry_after_ms: None,
+        limit_bytes: None,
     };
     let uncoded =
         binary::encode_publish_ack_bytes_detailed(17, Some("x"), None, Some(&detail), None)
@@ -291,6 +293,7 @@ fn a_truncated_detail_is_an_error() {
         Some(&ErrorDetail {
             reason: Some("not_ready".to_string()),
             retry_after_ms: Some(5),
+            limit_bytes: None,
         }),
         None,
     )

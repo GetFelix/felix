@@ -65,6 +65,19 @@ impl GroupConsensus for OnRaft {
         Some(FreshGroups { term, groups })
     }
 
+    async fn caught_up(
+        &self,
+        key: &GroupKey,
+        term: u64,
+        deadline: Instant,
+    ) -> felix_broker::Result<()> {
+        let shard = shard_of(key);
+        if self.serving(&shard)? != term {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
+        within(deadline, self.engine.applied_own_term(&shard, term)).await
+    }
+
     async fn propose(
         &self,
         key: &GroupKey,

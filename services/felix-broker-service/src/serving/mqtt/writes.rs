@@ -491,11 +491,6 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 Err(_) => Sent::Unanswered("memory_group_unanswered"),
             };
         }
-        // Closed and reported since this write came in: a successor may be
-        // answering for the shard now.
-        if ingress.is_some_and(|ingress| !ingress.fence().answerable(key, generation)) {
-            return Sent::Refused(Refusal::NotOwner);
-        }
         // The lease lapsed after the claim: a successor may already own the
         // shard without this batch. Sent again under its sequence, it settles.
         if ingress.is_some_and(|ingress| ingress.fence().answer_lease().is_err()) {
