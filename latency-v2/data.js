@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796401780340,
+  "lastUpdate": 1796405197667,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102102,6 +102102,72 @@ window.BENCHMARK_DATA = {
             "range": "152.38",
             "unit": "us",
             "extra": "trials: 5\nmedian: 547.00\nmean: 628.60\nstdev: 152.38\ncv: 24.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b82a78c97a2ce33a06e1c6aacd6d9c36c57d3fe8",
+          "message": "memory groups: delete the pre-engine in-memory path (#3361) (#3651)\n\n* memory groups: delete the pre-engine in-memory path (#3361)\n\nIn a cluster the Raft engine now serves every in-memory stream shard as a\nmemory group, whatever the fleet has finalized. `shards::memory` and its\ntests, the fleet switch between the two paths (the engine's superseded\ngenerations and the hand-back on an off flip), the fence's in-memory set\nand abandon mark, and the control plane's handling of a switch report in\n`place_released` and its `raft_memory_shards` member check are deleted.\n\nA 0.8 cluster is always new and finalizes the feature at its first\nregistration, and a 0.7 broker is refused there for lacking the Raft\nfeatures, so no fleet needs the old path. Brokers still report the\nfeature so a fleet that finalized it admits them.\n\nThe tests that still apply move to the engine: a lapse ends an engine\nshard's readers, only a registered in-memory incarnation is served, and the\nfeed leaves cache shards alone. New: the feed serves on the engine on a\nfleet that never finalized the feature, and a report of a shard that is\nnot released moves nothing.\n\nSpec-Unaffected: FelixRaftReplace's comments now name the engine code; no action or invariant changes, and the engine's close refuses answers from its start, a subset of the model's behaviours.\n\n* test(raft): port the live-owner release tests to the engine memory path\n\nA drained owner whose feed lags is the only broker that admits, and a write\nunanswered at the close is refused at its answer, now driven through\nEngineMemory instead of the deleted MemoryShards.\n\nSpec-Unaffected: tests only\n\n* memory groups: point the docs at the engine path, wait for the close in the answer test (#3361)\n\nThe no-answer-check config, the formal README, the control-plane pin and\nthe design doc no longer name ShardFence::abandon or MemoryShards. The\nunanswered-write test waits, bounded, for the group's close to begin\ninstead of sleeping 50 ms.\n\nSpec-Unaffected: comment and citation text only.\n\n* test(routing): port the feed's other-engine tests to the engine-only feed (#3361)\n\nWith an engine present every stream shard it leaves is a memory group's,\nso neither test's stream shard 0 reaches the lifecycle any more. Both\nguards still matter and keep their assertions:\n\n- a_shard_another_engine_took_is_left_alone: the lifecycle's shard is now\n  a cache shard, which the engine and the memory groups leave to it, and\n  the test also checks the engine's shard is not handed to the memory\n  groups.\n- a_stream_another_engine_runs_keeps_its_width_and_key_mapping: waits for\n  shard 0 to be routed as a memory shard instead of served by the\n  lifecycle; width, key mapping and the engine shard's missing route are\n  checked as before.\n\nSpec-Unaffected: tests only.",
+          "timestamp": "2026-12-04T17:16:17Z",
+          "tree_id": "4e9728de79a5e25affce3da8fa7a3767fab85d35",
+          "url": "https://github.com/GetFelix/felix/commit/b82a78c97a2ce33a06e1c6aacd6d9c36c57d3fe8"
+        },
+        "date": 1796405168576,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 67,
+            "range": "1.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 67.00\nmean: 67.60\nstdev: 1.34\ncv: 1.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 121,
+            "range": "2.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 121.60\nstdev: 2.41\ncv: 1.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 146,
+            "range": "4.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 147.40\nstdev: 4.83\ncv: 3.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 81.00\nstdev: 1.22\ncv: 1.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 181,
+            "range": "10.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 181.00\nmean: 187.00\nstdev: 10.65\ncv: 5.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 453,
+            "range": "308.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 453.00\nmean: 544.60\nstdev: 308.07\ncv: 56.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
