@@ -885,7 +885,8 @@ typedef void (*FelixShardItemCallback)(void *user_data,
                                        uint32_t shard,
                                        struct FelixEvent *event);
 
-// Called once when `felix_client_subscribe` finishes. On `FELIX_STATUS_OK`,
+// Called once when `felix_client_subscribe` or
+// `felix_client_subscribe_range` finishes. On `FELIX_STATUS_OK`,
 // `subscription` is a new subscription the callee owns; otherwise it is
 // null.
 typedef void (*FelixSubscribeCallback)(void *user_data,
@@ -1127,6 +1128,10 @@ typedef void (*FelixTrimCallback)(void *user_data,
 
 // The stream was deleted. There is nothing to resubscribe to.
 #define FELIX_CLOSE_STREAM_DELETED 2
+
+// A subscription made with `felix_client_subscribe_range` delivered every
+// record below its `end`.
+#define FELIX_CLOSE_REACHED_END 3
 
 // The client's default, which drops the arriving item.
 #define FELIX_QUEUE_DEFAULT 0
@@ -3126,6 +3131,35 @@ FelixStatus felix_client_subscribe(const struct FelixClient *client,
                                    FelixSubscribeCallback callback,
                                    void *user_data);
 
+// Subscribe to `[start, end)` of one shard of a durable stream.
+//
+// The subscription delivers every record below `end`, the offset after the
+// last one wanted, and then ends: the read returns `FELIX_STATUS_CLOSED` and
+// `felix_subscription_close_reason` reports `FELIX_CLOSE_REACHED_END`. A
+// range at or below the committed tail is read from history; one past it
+// follows live delivery and stops at `end`.
+//
+// Unlike `felix_client_subscribe` it is not followed to a new owner and does
+// not resubscribe after falling behind: a read then fails, or the
+// subscription closes with `FELIX_CLOSE_ENDED`, and the caller subscribes
+// again from the offset after its last event. Everything else is as
+// `felix_client_subscribe`.
+//
+// # Safety
+//
+// As `felix_client_subscribe`.
+FelixStatus felix_client_subscribe_range(const struct FelixClient *client,
+                                         const char *tenant_id,
+                                         const char *ns,
+                                         const char *stream,
+                                         uint32_t shard,
+                                         FelixStartKind start,
+                                         uint64_t start_offset,
+                                         uint64_t end,
+                                         const struct FelixCancelToken *cancel,
+                                         FelixSubscribeCallback callback,
+                                         void *user_data);
+
 // Read the next event.
 //
 // `callback` runs once: with `FELIX_STATUS_OK` and an event to free with
@@ -3149,7 +3183,8 @@ FelixStatus felix_subscription_next(const struct FelixSubscription *subscription
                                     void *user_data);
 
 // Why the subscription ended: `FELIX_CLOSE_OPEN` while it is live, else
-// `FELIX_CLOSE_ENDED` or `FELIX_CLOSE_STREAM_DELETED`. A read that returned
+// `FELIX_CLOSE_ENDED`, `FELIX_CLOSE_STREAM_DELETED` or
+// `FELIX_CLOSE_REACHED_END`. A read that returned
 // `FELIX_STATUS_CLOSED` has already set it.
 //
 // # Safety

@@ -323,13 +323,44 @@ public sealed partial class FelixClient : IAsyncDisposable, IDisposable
     /// Subscribes to one shard of a stream. Subscribe before publishing if the
     /// subscription must not miss the publish.
     /// </summary>
-    public unsafe Task<FelixSubscription> SubscribeAsync(
+    public Task<FelixSubscription> SubscribeAsync(
         string tenant,
         string ns,
         string stream,
         uint shard,
         StartPosition start,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        SubscribeAsync(tenant, ns, stream, shard, start, null, cancellationToken);
+
+    /// <summary>
+    /// Subscribes to the records of one shard of a durable stream from <paramref name="start"/> up to,
+    /// and not including, <paramref name="end"/>. Once they are delivered the subscription ends with
+    /// <see cref="FelixSubscription.CloseReason"/> at <see cref="CloseReason.ReachedEnd"/>. A range below
+    /// the stream's tail is read from history; one past it follows live delivery and stops at
+    /// <paramref name="end"/>.
+    /// </summary>
+    /// <remarks>
+    /// A range is not followed to a new owner and does not resubscribe after falling behind. If it ends
+    /// any other way, subscribe again from the offset after the last event.
+    /// </remarks>
+    public Task<FelixSubscription> SubscribeRangeAsync(
+        string tenant,
+        string ns,
+        string stream,
+        uint shard,
+        StartPosition start,
+        ulong end,
+        CancellationToken cancellationToken = default) =>
+        SubscribeAsync(tenant, ns, stream, shard, start, end, cancellationToken);
+
+    private unsafe Task<FelixSubscription> SubscribeAsync(
+        string tenant,
+        string ns,
+        string stream,
+        uint shard,
+        StartPosition start,
+        ulong? end,
+        CancellationToken cancellationToken)
     {
         Arg.Text(tenant);
         Arg.Text(ns);
@@ -348,17 +379,30 @@ public sealed partial class FelixClient : IAsyncDisposable, IDisposable
             try
             {
                 var userData = state.Pin();
-                status = NativeMethods.felix_client_subscribe(
-                    call.Pointer,
-                    tenant,
-                    ns,
-                    stream,
-                    shard,
-                    start.Kind,
-                    start.Offset,
-                    state.Cancel.Pointer,
-                    &Callbacks.OnSubscribe,
-                    userData);
+                status = end is { } bound
+                    ? NativeMethods.felix_client_subscribe_range(
+                        call.Pointer,
+                        tenant,
+                        ns,
+                        stream,
+                        shard,
+                        start.Kind,
+                        start.Offset,
+                        bound,
+                        state.Cancel.Pointer,
+                        &Callbacks.OnSubscribe,
+                        userData)
+                    : NativeMethods.felix_client_subscribe(
+                        call.Pointer,
+                        tenant,
+                        ns,
+                        stream,
+                        shard,
+                        start.Kind,
+                        start.Offset,
+                        state.Cancel.Pointer,
+                        &Callbacks.OnSubscribe,
+                        userData);
                 error = status != 0 ? NativeMethods.LastError() : null;
             }
             catch

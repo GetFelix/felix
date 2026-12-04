@@ -4,6 +4,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::feed::Feed;
+
 #[derive(Default)]
 pub(crate) struct WatchProgress {
     resume_from: AtomicU64,
@@ -56,24 +58,27 @@ pub(crate) struct SubscriptionProgress {
     moves: AtomicU64,
     reconnects: AtomicU64,
     stream_deleted: AtomicBool,
+    reached_end: AtomicBool,
     // `u64::MAX` is "not granted"; a granted capacity is a `u32`.
     queue_capacity: AtomicU64,
 }
 
 impl SubscriptionProgress {
-    pub(crate) fn of(subscription: &felix_client::ClusterSubscription) -> Self {
+    pub(crate) fn of(subscription: &Feed) -> Self {
         let progress = Self::default();
         progress.record(subscription);
         progress
     }
 
-    pub(crate) fn record(&self, subscription: &felix_client::ClusterSubscription) {
+    pub(crate) fn record(&self, subscription: &Feed) {
         self.store(
             subscription.moves(),
             subscription.reconnects(),
             subscription.stream_deleted(),
             subscription.queue_capacity(),
         );
+        self.reached_end
+            .store(subscription.reached_end(), Ordering::Release);
     }
 
     /// Replaces every value, the capacity too: a resubscribe is granted its
@@ -96,6 +101,10 @@ impl SubscriptionProgress {
 
     pub(crate) fn stream_deleted(&self) -> bool {
         self.stream_deleted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reached_end(&self) -> bool {
+        self.reached_end.load(Ordering::Acquire)
     }
 
     pub(crate) fn queue_capacity(&self) -> Option<u32> {
