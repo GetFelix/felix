@@ -195,6 +195,11 @@ export interface ErrorDetail {
    * `retry` for a shard that is `moving`.
    */
   retry_after_ms?: number;
+  /**
+   * For `limit_exceeded` with reason `frame_too_large`: the broker's frame
+   * limit, in bytes.
+   */
+  limit_bytes?: number;
 }
 
 /** Base class for every error this client raises. */

@@ -127,6 +127,7 @@ pub(crate) struct Classified {
     pub(crate) retry: Option<&'static str>,
     pub(crate) reason: Option<String>,
     pub(crate) retry_after_ms: Option<u64>,
+    pub(crate) limit_bytes: Option<u64>,
     pub(crate) refusal: Option<PublishRefused>,
     pub(crate) cursor: Option<SubscribeCursorError>,
 }
@@ -145,6 +146,7 @@ pub(crate) fn classify(err: &anyhow::Error) -> Classified {
         retry: None,
         reason: None,
         retry_after_ms: None,
+        limit_bytes: None,
         refusal: None,
         cursor: None,
     };
@@ -177,6 +179,7 @@ pub(crate) fn classify(err: &anyhow::Error) -> Classified {
         if let Some(detail) = &broker.detail {
             out.reason = detail.reason.clone();
             out.retry_after_ms = detail.retry_after_ms;
+            out.limit_bytes = detail.limit_bytes;
         }
         return out;
     }
@@ -435,6 +438,9 @@ fn annotate(py: Python<'_>, err: &PyErr, classified: &Classified) -> PyResult<()
     }
     if let Some(ms) = classified.retry_after_ms {
         detail.set_item("retry_after_ms", ms)?;
+    }
+    if let Some(limit) = classified.limit_bytes {
+        detail.set_item("limit_bytes", limit)?;
     }
     if !detail.is_empty() {
         value.setattr("detail", detail)?;
