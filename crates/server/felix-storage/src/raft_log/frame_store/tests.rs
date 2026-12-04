@@ -932,6 +932,10 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
     };
     let before = store.inner.log.read().active().reserved_bytes();
     let reserved = crate::io::PREALLOCATIONS.with(std::cell::Cell::get);
+    // The spare `open` builds and any reservation take the log's write lock
+    // on the pool, which turns an inline append away. Both run under
+    // `spare_build`, so holding it keeps them out until the appends finish.
+    let pool = store.inner.spare_build.lock();
     // On this thread, without an await, so the count is this thread's.
     for index in 0..12 {
         let record = AppendRecord {
@@ -954,6 +958,7 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
         "an append reserved blocks on its own thread"
     );
     assert!(store.inner.log.read().active().reserved_bytes() > before);
+    drop(pool);
     apply_extensions(&store.inner);
     assert!(
         until(|| store.inner.extensions_applied.load(Ordering::Relaxed) > 0).await,
