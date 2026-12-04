@@ -240,7 +240,7 @@ async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
             (
                 2,
                 felix_wire::ErrorCode::StaleClaim,
-                felix_wire::RetryClass::Retry,
+                felix_wire::RetryClass::Fatal,
             ),
             (
                 7,

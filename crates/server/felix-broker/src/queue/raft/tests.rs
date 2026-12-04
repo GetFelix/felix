@@ -37,6 +37,8 @@ struct FakeState {
     lost: Vec<Proposed>,
     /// Committed by another proposer just before the next proposal.
     inject: Vec<GroupEntry>,
+    /// Injected entries wait to apply with the proposal after them.
+    defer_inject: bool,
     /// Nothing commits: waits for an entry time out, and a read index
     /// covers nothing pending.
     stalled: bool,
@@ -157,7 +159,9 @@ impl GroupConsensus for Fake {
                 index: state.next_index,
             };
             state.pending.push_back((at, injected));
-            self.apply_through(&mut state, at.index);
+            if !state.defer_inject {
+                self.apply_through(&mut state, at.index);
+            }
         }
         let mut proposed = None;
         for entry in entries {
@@ -1929,4 +1933,70 @@ async fn a_step_down_forgets_the_terms_trackers() {
     fx.fake().new_term();
     fx.groups.step_down(&key(G), term);
     assert_eq!(fx.fake().groups.read().tracker(G), None);
+}
+
+/// #3620: a retried ack that writes nothing waits for the first ack's
+/// entry, and when the fold drops that entry (a seek came between) it
+/// answers the claim lapsed, never OK.
+#[tokio::test]
+async fn a_retried_ack_whose_first_entry_the_fold_dropped_is_lapsed() {
+    retried_ack_whose_entry_was_dropped(ClaimsSetting::Leader).await;
+    retried_ack_whose_entry_was_dropped(ClaimsSetting::Durable).await;
+}
+
+async fn retried_ack_whose_entry_was_dropped(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    // Another proposer's seek lands just ahead of the first ack's finish,
+    // which the fold will drop; neither applies yet, so the retry still holds
+    // a current tracker. The seek keeps the cursor above 0, so the retry has
+    // nothing of its own to write.
+    fx.set(|s| {
+        s.stalled = true;
+        s.defer_inject = true;
+        s.inject.push(GroupEntry {
+            group: G.to_owned(),
+            op: GroupOp::Seek {
+                to: 2,
+                if_new: false,
+            },
+        });
+    });
+    assert!(fx.groups.ack(&key(G), 0, later()).await.is_err());
+    // The retry's read index sees none of it; its wait for the first ack's
+    // entry applies the drop.
+    fx.set(|s| {
+        s.stalled = false;
+        s.lag_reads = true;
+    });
+    let before = fx.fake().state.lock().proposals.len();
+    let retried = fx.groups.ack(&key(G), 0, later()).await;
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        before,
+        "the retry wrote"
+    );
+    assert!(
+        matches!(retried, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{retried:?}"
+    );
 }
