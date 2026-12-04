@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796412416384,
+  "lastUpdate": 1796415975843,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80652,6 +80652,58 @@ window.BENCHMARK_DATA = {
             "range": "61168.31",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1545442.51\nmean: 1537607.77\nstdev: 61168.31\ncv: 3.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4091f5b3b89d4a2ece7bc4bcf2eb1ce8dbbfda6e",
+          "message": "fix(transport): log the UDP buffer warning once per process; the link interposer closes idle flows (#2503) (#3663)\n\n* transport: log the UDP buffer clamp warning once per process (#2503)\n\nThe limit is the host's, so every endpoint after the first repeated the\nsame line. A conformance fixture opens enough endpoints for that to be\nabout 52 KB of startup output on a CI runner.\n\n* conformance: the link interposer closes a flow its client went quiet on (#2503)\n\nA flow kept its upstream socket for the life of the fixture. One the\nclient has not sent on for 30 seconds, five times the transport's idle\ntimeout, is now closed. Discarded datagrams count as activity, so a flow\nkilled by a reset stays dead while its client keeps trying.",
+          "timestamp": "2026-12-04T12:18:49-08:00",
+          "tree_id": "043ef8dfa1b782e11a3fe360a813437e1e1b14bc",
+          "url": "https://github.com/GetFelix/felix/commit/4091f5b3b89d4a2ece7bc4bcf2eb1ce8dbbfda6e"
+        },
+        "date": 1796415975174,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 635136.22,
+            "range": "64909.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 635136.22\nmean: 650310.30\nstdev: 64909.89\ncv: 9.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 635136.22,
+            "range": "64909.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 635136.22\nmean: 650310.30\nstdev: 64909.89\ncv: 9.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 164330.82,
+            "range": "4625.12",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 164330.82\nmean: 163137.79\nstdev: 4625.12\ncv: 2.84%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1643308.21,
+            "range": "46251.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1643308.21\nmean: 1631377.91\nstdev: 46251.28\ncv: 2.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
