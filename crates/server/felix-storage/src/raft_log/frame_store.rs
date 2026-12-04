@@ -556,6 +556,9 @@ impl Inner {
             return Ok(false);
         }
         {
+            // `synced_by` writes the frame log's durable mark, so a poison
+            // waits for it like any other change to the directory.
+            let _fence = self.fence.read();
             let mut log = self.log.write();
             if self.cuts.load(Ordering::Acquire) != cuts {
                 return Ok(false);

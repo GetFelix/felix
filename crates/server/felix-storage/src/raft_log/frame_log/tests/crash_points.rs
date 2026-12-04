@@ -196,6 +196,123 @@ fn a_newest_segment_of_garbage_the_size_of_a_header_is_dropped() {
     }
 }
 
+const PAGE: usize = 4096;
+
+/// Whether the cut changed a byte at or past `from` and kept a later page
+/// whole and not blank: a writeback that reached the disk out of order.
+fn lost_a_page_and_kept_a_later_one(before: &[u8], after: &[u8], from: usize) -> bool {
+    let len = before.len().min(after.len());
+    let Some(bad) = (from..len).find(|&at| before[at] != after[at]) else {
+        return false;
+    };
+    (bad / PAGE + 1..)
+        .map(|page| page * PAGE)
+        .take_while(|start| start + PAGE <= len)
+        .any(|start| {
+            let kept = &after[start..start + PAGE];
+            kept == &before[start..start + PAGE] && kept.iter().any(|byte| *byte != 0)
+        })
+}
+
+/// What the cut left of the newest segment's unsynced pages must read as a
+/// torn tail, however the pages landed: a page lost before one that was
+/// kept is an unfinished write, not rot. `setup` leaves the log with
+/// `kept` entries synced and returns it; then entries up to `written` go
+/// in unsynced.
+fn cut_unsynced_pages(
+    name: &str,
+    segment_bytes: u64,
+    kept: u64,
+    written: u64,
+    setup: impl Fn(&Sim) -> FrameLog,
+) {
+    let mut reordered = 0;
+    for seed in 0..64 {
+        let at = format!("{name}, seed {seed}");
+        let sim = Sim::new(name, seed);
+        let mut log = setup(&sim);
+        let mark_from = log.active.header().first_index;
+        let synced = log.active.size_bytes();
+        append(&mut log, &wide(kept + 1, written, 2)).expect("unsynced");
+        // The segment the mark names, from where its sync ended. A roll
+        // syncs nothing, so after one it is unsynced past that too, and the
+        // segment after it, still provisional, had only its header synced.
+        // Either can be the newest after the cut.
+        let mut segments = vec![(segment_path(&sim.dir(), mark_from), synced)];
+        if log.active.header().first_index != mark_from {
+            segments.push((log.active.path().to_path_buf(), FRAME_SEGMENT_HEADER_LEN));
+        }
+        drop(log);
+        let before: Vec<_> = segments
+            .iter()
+            .map(|(path, _)| crate::fs::read(path).expect("read"))
+            .collect();
+        sim_fs::crash(&sim.0, seed).expect("crash");
+        for ((path, from), before) in segments.iter().zip(&before) {
+            let after = crate::fs::read(path).unwrap_or_default();
+            if lost_a_page_and_kept_a_later_one(before, &after, *from as usize) {
+                reordered += 1;
+                break;
+            }
+        }
+
+        let mut log =
+            open_wide(&sim.dir(), segment_bytes).unwrap_or_else(|err| panic!("{at}: {err}"));
+        let held = log.next_index() - 1;
+        assert!(held >= kept, "{at}: {held} of {kept} kept");
+        assert!(held <= written, "{at}: {held} past the {written} written");
+        let mut expected = wide(1, kept.min(held), 1);
+        if held > kept {
+            expected.extend(wide(kept + 1, held, 2));
+        }
+        assert_eq!(entries(&log, 1, held + 1), expected, "{at}");
+        append(&mut log, &wide(held + 1, held + 1, 3)).expect("append");
+        log.sync().expect("sync");
+    }
+    assert!(
+        reordered > 0,
+        "{name}: no seed lost a page and kept a later one"
+    );
+}
+
+#[test]
+fn a_cut_that_loses_a_page_before_a_kept_one_is_a_torn_tail() {
+    cut_unsynced_pages("reordered", 1 << 20, 20, 120, |sim| {
+        let mut log = open_wide(&sim.dir(), 1 << 20).expect("open");
+        append(&mut log, &wide(1, 20, 1)).expect("append");
+        log.sync().expect("sync");
+        log
+    });
+}
+
+#[test]
+fn a_cut_that_reorders_a_just_rolled_segment_is_a_torn_tail() {
+    // The first segment fills and rolls during the unsynced append, so the
+    // new segment, still provisional, has had nothing synced but its header.
+    cut_unsynced_pages("rolled", 16 * 1024, 20, 90, |sim| {
+        let mut log = open_wide(&sim.dir(), 16 * 1024).expect("open");
+        append(&mut log, &wide(1, 20, 1)).expect("append");
+        log.sync().expect("sync");
+        log
+    });
+}
+
+#[test]
+fn a_cut_after_a_truncation_reads_the_pages_past_the_cut_as_a_torn_tail() {
+    // Synced well past the cut, and reopened so the mark says so on disk.
+    // The truncation must move it back before anything goes past the cut.
+    cut_unsynced_pages("cut-then-reordered", 1 << 20, 20, 120, |sim| {
+        let mut log = open_wide(&sim.dir(), 1 << 20).expect("open");
+        append(&mut log, &wide(1, 20, 1)).expect("append");
+        append(&mut log, &wide(21, 150, 9)).expect("append");
+        log.sync().expect("sync");
+        drop(log);
+        let mut log = open_wide(&sim.dir(), 1 << 20).expect("reopen");
+        log.truncate_after(Some(20)).expect("truncate");
+        log
+    });
+}
+
 /// **A truncation below a provisional segment syncs its removal.** The
 /// flush synced the retired segment N and the provisional N+1, then lost
 /// the race to a truncation below N+1. A new term fills N up to where N+1
