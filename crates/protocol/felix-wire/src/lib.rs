@@ -30,7 +30,8 @@ pub use client::baseline::{
 };
 pub use client::binary;
 pub use client::error_code::{
-    ErrorCode, ErrorDetail, RetryClass, feature_reason, shard_unavailable_reason, trim_reason,
+    ErrorCode, ErrorDetail, RetryClass, feature_reason, limit_reason, shard_unavailable_reason,
+    trim_reason,
 };
 pub use client::features::{
     FEATURE_ACK_DURABILITY, FEATURE_ACK_ON_COMMIT, FEATURE_ATOMIC_COMMIT,

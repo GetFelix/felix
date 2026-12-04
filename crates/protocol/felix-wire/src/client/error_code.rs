@@ -330,6 +330,19 @@ pub struct ErrorDetail {
     /// "at once", as it does for a shard that is `moving`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// The limit the request exceeded, in bytes. Sent with `limit_exceeded`
+    /// and reason [`limit_reason::FRAME_TOO_LARGE`]. JSON only: the binary
+    /// publish ack does not carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+}
+
+/// The `reason` values `limit_exceeded` carries.
+pub mod limit_reason {
+    /// A frame's declared length was over the broker's frame limit. The
+    /// frame was not read, and the stream it came on is closed.
+    /// `ErrorDetail::limit_bytes` is the limit.
+    pub const FRAME_TOO_LARGE: &str = "frame_too_large";
 }
 
 /// The `reason` values `shard_unavailable` carries.
