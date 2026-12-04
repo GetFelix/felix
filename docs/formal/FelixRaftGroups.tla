@@ -649,7 +649,7 @@ CanAck(o) ==
     /\ Claims => ~Busy
     /\ \/ Unsettled(t, o) /\ (o \in t.out \/ seen[o].d > 0)
        \/ Unsettled(t, o) /\ ~RefuseStaleRedrive /\ Claims /\ o \in t.owed
-       \/ /\ MaxRefusals > 0 /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
+       \/ /\ MaxRefusals > 0 /\ ~RollbackSettle /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
           /\ AckRefusesDead => o \notin Fold(Full).dead
        \/ /\ ~AckRefusesDead /\ "redrive" \in UserOps
           /\ ~Unsettled(t, o) /\ o < t.pos /\ o \in Fold(Full).dead
