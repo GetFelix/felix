@@ -1852,7 +1852,7 @@ wait may already have reached the old owner's subscribers. The design is
 > Pinned by `cluster/placement/tests/in_memory.rs`,
 > `a_draining_owner_is_released_before_its_successor_is_named` among them,
 > `api/nodes/reports/tests.rs`, `a_reported_release_names_the_successor`,
-> the broker's `shards/raft/memory/tests.rs`,
+> the broker's `shards/raft/memory/tests/release.rs`,
 > `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits`, and
 > `crates/testing/felix-cluster/tests/routing/in_memory.rs`.
 

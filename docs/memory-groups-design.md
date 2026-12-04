@@ -107,16 +107,16 @@ region. An owner that is draining is not live for this purpose
 a region change placed the shard on another broker in the same pass while the
 old owner was alive and held a valid lease, and the two owners acted on their
 own feeds with nothing ordering them, so both could admit writes while the old
-owner's feed trailed. Today's in-memory path now releases the shard first (see
+owner's feed trailed. The in-memory path now releases the shard first (see
 "Moving a live owner's shard"): `in_memory_step` writes the release, the old
-owner's `MemoryShards` closes it and lists it in the heartbeat's
+owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/lifecycle/fence.rs:170` `check_lease`). The lease is bound to the
 fence at startup (`felix-broker-service/src/node.rs:263` `bind_lease`). On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
-and every shard `MemoryShards` serves
+and every shard the engine serves in memory
 (`shards/lifecycle.rs:981` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
 (`publish/route.rs:142-144` `looks_valid`), or wait when it is about to run
@@ -139,7 +139,7 @@ one is seeded from the restore incarnation and the change sequence
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:697` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2361` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
-| `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine and `MemoryShards` take every stream and cache shard before it, as #3362's review suspected | Deleted |
+| `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
 The routing feed also keeps the servable set and the move hold for these
@@ -490,11 +490,12 @@ shards:
   has applied that release and holds nothing open for it. The control plane
   needs no per-node state for it, and the write that names the successor is
   conditional on the release's generation and the placement token.
-- The close waits up to `QUIESCE_BOUND`, then marks every write admitted at
-  or below the closed generation as abandoned
-  (`ShardFence::abandon`), and the in-memory answer paths (`publish_in_memory`,
-  `publish_idempotent`, forwarded publishes, MQTT and the direct path) check
-  it right before answering. The release is listed only after that.
+- The close stops the group answering at once and waits up to
+  `QUIESCE_BOUND` for writes still fanning out. Every in-memory answer path
+  (`publish_in_memory`, `publish_idempotent`, forwarded publishes, MQTT and
+  the direct path) asks the group right before answering
+  (`MemoryWrite::answer`), so a write still unanswered when the close began
+  is refused. The release is listed only after the close.
 - A release whose successor is no longer live is released again to another
   broker, or handed back to its owner if the owner is live and no other can
   take it. Nobody else opened it, so either is safe.

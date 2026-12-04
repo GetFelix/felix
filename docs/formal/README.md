@@ -765,7 +765,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReplaceDrift.cfg` | `FelixRaftReplace.cfg` with clocks gaining 1 or 2 a tick, lease 2 against an expiry of 4, one suspend | not registered: no violation by the six-hour limit (710M distinct, 264M queued) |
 | `FelixRaftReplaceNoReport.cfg` | the successor is placed in the same write that moves a live owner, as before #3526 | violate `AtMostOneAdmitting`: the drain overlap, at depth 5 |
 | `FelixRaftReplaceIgnoresLease.cfg` | a group ignores the lease | violate `AtMostOneAdmitting`: the partition overlap, at depth 6 |
-| `FelixRaftReplaceNoAnswerCheck.cfg` | no answer check for a close (`ShardFence::abandon`) | violate `AtMostOneAdmitting`: a write admitted before the close is answered after the successor opens |
+| `FelixRaftReplaceNoAnswerCheck.cfg` | no answer check for a close (the memory group's `MemoryWrite::answer`) | violate `AtMostOneAdmitting`: a write admitted before the close is answered after the successor opens |
 | `FelixRaftReplaceAnswerNoLease.cfg` | the answer check reads the close but not the lease, as #3526's `fence::answer` does | violate `AtMostOneAdmitting`: a write admitted under the lease is answered after the silent owner was declared down and the shard placed again |
 | `FelixRaftReplaceClockStops.cfg` | the lease clock stops while the broker is suspended | violate `AtMostOneAdmitting` |
 | `FelixRaftReplaceReachMove.cfg` | witness: the first owner answers a write, the successor is placed on its report and answers one | violate `NeverMoves` |

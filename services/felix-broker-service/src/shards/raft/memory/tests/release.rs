@@ -264,7 +264,17 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
         let fed = [(ticks(), release)].into_iter().collect();
         async move { served_shards.serve_memory(&fed).await }
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Up to two seconds for the close to begin: the group then refuses a
+    // new reader as stopped.
+    let mut began = false;
+    for _ in 0..200 {
+        if served.runtime.memory_reads(&ticks()) == Err(MemoryRefusal::Stopped) {
+            began = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(began, "the close never began");
     assert!(
         in_flight.answer_lease(Some(&served.ingress)).is_err(),
         "a write was answered after its shard's close began",
