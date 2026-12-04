@@ -41,7 +41,8 @@ use felix_replication::{ShardKey, ShardKind};
 use felix_storage::log::{AppendOnlyLog, FsyncMode, LogConfig, ReadRange, RecordMark};
 use felix_storage::raft_copy::{ControlPlaneCopy, CopyRoot, Rotation};
 use felix_storage::raft_log::term_of_generation;
-use felix_storage::{DiskLog, EphemeralCache, StorageId, run_state, sim_fs, storage_identity};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
+use felix_storage::{EphemeralCache, StorageId, run_state, sim_fs, storage_identity};
 use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -91,6 +92,12 @@ pub struct RaftSimConfig {
     /// Isolate a leader once early so every seed moves leadership. Off for
     /// the pinned seeds, whose regressions depend on their original schedule.
     pub leader_change: bool,
+    /// While the early leader change has the old leader cut off, read its
+    /// log below its own read bound with no read barrier and record that
+    /// read. The successor has acknowledged writes past that bound by then,
+    /// so the history checker must report a stale read. Only the test that
+    /// shows the checker catches one turns this on.
+    pub stale_read: bool,
     /// Seeds the runtime's `select!` order with this instead of the seed,
     /// under `--cfg tokio_unstable`. Replays an interleaving that a loaded
     /// or coverage run found but the seed alone does not reach.
@@ -175,6 +182,7 @@ impl Default for RaftSimConfig {
             disks: Disks::Off,
             ignored_flushes: false,
             leader_change: true,
+            stale_read: false,
             runtime_seed: None,
         }
     }
@@ -413,7 +421,7 @@ struct Member {
     broker: Broker,
     /// Per shard: the broker's stream and the Raft log under it.
     streams: Vec<StreamHandle>,
-    logs: Vec<DiskLog>,
+    logs: Vec<FrameStore>,
     /// Per shard: the member this broker runs, by the copy its directory
     /// holds.
     copies: Vec<MemberId>,
@@ -613,7 +621,8 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
             None => {
                 let path = dir.join(stream(shard));
                 std::fs::create_dir_all(&path)?;
-                let log = DiskLog::open(path, list(shard), log_config.clone())?;
+                let log =
+                    FrameStore::open(&path, &list(shard), FrameStoreConfig::from(&log_config))?;
                 runtime
                     .open(group, 1, log.clone())
                     .await
@@ -733,6 +742,7 @@ struct Sim {
     links: Arc<Links>,
     shards: u32,
     disks: Disks,
+    stale_read: bool,
     begun: Instant,
     history: Mutex<History>,
     findings: Mutex<Vec<String>>,
@@ -1019,7 +1029,12 @@ impl Sim {
                 member.runtime.prefer(&key(shard), &placed(shard, count));
             }
         }
-        let mut history = History::default();
+        // Reads end at the read bound after the broker's read barrier, so a
+        // read that missed a record really missed it ([`Sim::confirmed_read`]).
+        let mut history = History {
+            exact_tails: true,
+            ..History::default()
+        };
         for shard in 0..config.shards {
             // The stream's level is `Leader`, but a Raft shard acknowledges
             // at commit whatever the level. Checked as `Leader`, a lost
@@ -1042,6 +1057,7 @@ impl Sim {
             links,
             shards: config.shards,
             disks: config.disks,
+            stale_read: config.stale_read,
             begun: Instant::now(),
             history: Mutex::new(history),
             findings: Mutex::new(Vec::new()),
@@ -1504,7 +1520,62 @@ impl Sim {
     /// What `member` serves of `shard`: its log below its read bound. `None`
     /// when it refuses reads.
     async fn read(&self, member: usize, shard: u32) -> Option<Vec<Element>> {
+        Self::read_below_bound(&self.at(member), shard).await
+    }
+
+    /// A read as the broker serves a replay: its read barrier first
+    /// (`FollowerReads::before_read`), then the log below the read bound.
+    /// The barrier is a lease or a read-index round on a leader, and the
+    /// leader's read index on a follower, so the bound then covers every
+    /// write acknowledged before the read began. A deposed leader fails it.
+    /// `None` when the barrier refuses, or the member stops or loses power
+    /// before the read ends.
+    async fn confirmed_read(&self, member: usize, shard: u32) -> Option<Vec<Element>> {
         let at = self.at(member);
+        let key = key(shard);
+        let confirmed = match at.runtime.led_term(&key) {
+            // On clocks further apart than the lease is sized for, two
+            // leaders can both pass it, so a lease read promises nothing.
+            // A round does not lean on the clocks.
+            Some(term) if !self.lease_judged => at.engine.confirm_read(&key, term).await.is_ok(),
+            _ => at.runtime.read_barrier(&key).await.is_ok(),
+        };
+        if !confirmed {
+            return None;
+        }
+        let read = Self::read_below_bound(&at, shard).await;
+        if at.down.is_cancelled() {
+            return None;
+        }
+        read
+    }
+
+    /// The read [`RaftSimConfig::stale_read`] asks for: `member`'s log below
+    /// its read bound, with no barrier.
+    async fn unconfirmed_read(&self, member: usize, shard: u32) {
+        let process = self.next_process.fetch_add(1, Ordering::Relaxed);
+        let invoke = self.now();
+        if let Some(observed) = self.read(member, shard).await {
+            self.fault(format!(
+                "{} serves a read of {} with no read barrier (process {process})",
+                name(member),
+                list(shard)
+            ));
+            self.history.lock().ops.push(Op {
+                process,
+                invoke,
+                complete: self.now(),
+                action: Action::Read {
+                    list: list(shard),
+                    observed,
+                },
+            });
+        }
+    }
+
+    /// `at`'s log of `shard` below its read bound, from the first record.
+    /// `None` when it refuses reads or the log cannot be read.
+    async fn read_below_bound(at: &Member, shard: u32) -> Option<Vec<Element>> {
         let bound = at.engine.read_bound(&key(shard)).ok()?;
         let log = &at.logs[shard as usize];
         let (mut elements, mut skipped, mut start) = (Vec::new(), 0, 0);
@@ -1560,7 +1631,7 @@ impl Sim {
                 .await;
             let member = rng.below(self.members.len() as u64) as usize;
             let invoke = self.now();
-            if let Some(observed) = self.read(member, shard).await {
+            if let Some(observed) = self.confirmed_read(member, shard).await {
                 self.history.lock().ops.push(Op {
                     process,
                     invoke,
@@ -1646,6 +1717,9 @@ impl Sim {
         ));
         // Long enough for the rest to elect before the link heals.
         tokio::time::sleep(Duration::from_secs(8)).await;
+        if self.stale_read {
+            self.unconfirmed_read(leader, shard).await;
+        }
         self.links.heal();
         self.fault("heal".into());
     }
@@ -2092,7 +2166,7 @@ impl Sim {
     /// Cut `member`'s power now. Its peers hear nothing from it after.
     fn cut_now(&self, member: usize, rng: &mut Rng) -> Cut {
         let at = self.at(member);
-        let durable = at.logs.iter().map(DiskLog::durable_offset).collect();
+        let durable = at.logs.iter().map(FrameStore::durable_offset).collect();
         if let Err(err) = sim_fs::cut_power(&self.dirs[member].0, rng.below(u64::MAX)) {
             self.finding(format!("could not cut {}'s power: {err}", name(member)));
         }
@@ -2118,7 +2192,7 @@ impl Sim {
             let (fired, slot) = (fired.clone(), slot.clone());
             // Inside the member's write: stop it before it runs on.
             move |segment: &Path, from: u64| {
-                let durable: Vec<u64> = logs.iter().map(DiskLog::durable_offset).collect();
+                let durable: Vec<u64> = logs.iter().map(FrameStore::durable_offset).collect();
                 links.set_down(member, true);
                 down.cancel();
                 *slot.lock() = Some((segment.to_path_buf(), from, durable));

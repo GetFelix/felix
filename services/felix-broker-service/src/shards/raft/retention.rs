@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use felix_broker::{StreamHandle, TrimFailed};
 use felix_replication::raft::AckAt;
-use felix_storage::DiskLog;
+use felix_storage::raft_log::FrameStore;
 
 use super::{RaftShards, ShardKey};
 
@@ -68,7 +68,7 @@ impl RaftShards {
     pub(super) fn spawn_retention(
         me: Weak<Self>,
         key: ShardKey,
-        log: DiskLog,
+        log: FrameStore,
         stream: StreamHandle,
         interval: Duration,
     ) -> tokio::task::JoinHandle<()> {
@@ -126,7 +126,7 @@ impl RaftShards {
     pub(super) async fn enforce_retention(
         &self,
         key: &ShardKey,
-        log: &DiskLog,
+        log: &FrameStore,
         stream: &StreamHandle,
     ) -> Pass {
         let Some(term) = self.leading(key) else {

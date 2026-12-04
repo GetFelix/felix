@@ -424,6 +424,52 @@ impl StreamEngine {
         }
     }
 
+    /// Pass a write to an in-memory shard through the shard's memory group,
+    /// routed at `generation`. The group refuses it unless it serves the
+    /// shard at that generation and the broker's lease holds, at admission
+    /// and again at the answer.
+    ///
+    /// Only a cluster member running the Raft engine has memory groups;
+    /// anywhere else there is nothing to pass and this is `Ok`. On such a
+    /// member a shard with no group here is refused.
+    pub(crate) async fn write_in_memory(
+        &self,
+        shard: Option<&ShardKey>,
+        generation: u64,
+        payloads: &[bytes::Bytes],
+        headers: Option<&[Option<bytes::Bytes>]>,
+    ) -> Result<(), CommitError> {
+        if self.serving().is_none() {
+            return Ok(());
+        }
+        #[cfg(feature = "raft")]
+        if let Some(raft) = self.raft.get() {
+            let Some(shard) = shard else {
+                return Err(CommitError::NotAppended {
+                    what: "write",
+                    detail: "the write names no shard",
+                });
+            };
+            // Nothing reads these records back, so they carry no time.
+            let timestamp_micros = 0;
+            let mut headers = headers.into_iter().flatten();
+            let records = payloads
+                .iter()
+                .map(|payload| felix_replication::raft::Record {
+                    timestamp_micros,
+                    payload: payload.clone(),
+                    headers: headers.next().cloned().flatten(),
+                })
+                .collect();
+            raft.runtime()
+                .write_memory(shard, generation, records)
+                .await?;
+        }
+        #[cfg(not(feature = "raft"))]
+        let _ = (shard, generation, payloads, headers);
+        Ok(())
+    }
+
     /// Whether this broker runs stream shards on Raft groups. Another
     /// broker's shard it forwards to may be on one too.
     pub fn runs_raft(&self) -> bool {

@@ -26,6 +26,7 @@ mod client;
 mod commit;
 mod conditional;
 mod errors;
+mod feed;
 mod group_admin;
 mod headers;
 mod inspect;

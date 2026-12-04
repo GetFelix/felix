@@ -1636,7 +1636,7 @@ async fn snapshot_apply_stall() {
 /// lost the entries it covers.
 #[tokio::test]
 async fn a_snapshot_syncs_a_written_commit_log_first() {
-    use felix_storage::log::{AppendOnlyLog, AppendRecord, LogConfig, RecordMark};
+    use felix_storage::log::{AppendRecord, LogConfig, RecordMark};
     use openraft::entry::RaftEntry;
     use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
     use openraft::type_config::alias::{EntryOf, LogIdOf};
@@ -1645,7 +1645,12 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
         fsync_mode: FsyncMode::None,
         ..LogConfig::default()
     };
-    let log = DiskLog::open(dir.path().join("log"), "t/ns/c/0", config).expect("log");
+    let log = felix_storage::raft_log::FrameStore::open(
+        &dir.path().join("log"),
+        "t/ns/c/0",
+        felix_storage::raft_log::FrameStoreConfig::from(&config),
+    )
+    .expect("log");
     let record = AppendRecord {
         payload: bytes::Bytes::from_static(b"entry"),
         timestamp_micros: 1_700_000_000,
@@ -1653,7 +1658,9 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
         publisher: None,
         headers: None,
     };
-    log.append(&[record]).await.expect("append");
+    log.append_for_tests(0, vec![record], 0)
+        .await
+        .expect("append");
     assert_eq!(log.durable_offset(), 0, "nothing synced yet");
     let snapshots = felix_storage::raft_log::SnapshotStore::open(dir.path()).expect("store");
     let opened =

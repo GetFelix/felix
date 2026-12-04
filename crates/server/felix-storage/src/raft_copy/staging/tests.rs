@@ -10,18 +10,12 @@ use crate::raft_log::frame_log::FrameLogConfig;
 use crate::raft_log::tests::writes::append_flushed;
 use crate::raft_log::tests::{Codec, TestEntry, Types, all, blank, normal};
 use crate::segment::frame::parse_frame_segment_file_name;
-use crate::segment::parse_segment_file_name;
 
-/// Run each test over both stores.
-macro_rules! over_both {
+/// Run each test on a frame store.
+macro_rules! on_frames {
     ($($test:ident),* $(,)?) => {
         $(
             mod $test {
-                #[tokio::test]
-                async fn disk_log() {
-                    super::$test::<crate::DiskLog>().await;
-                }
-
                 #[tokio::test]
                 async fn frame_log() {
                     super::$test::<crate::raft_log::FrameStore>().await;
@@ -31,7 +25,7 @@ macro_rules! over_both {
     };
 }
 
-over_both!(
+on_frames!(
     a_staged_base_holds_the_sources_records_byte_for_byte,
     a_crash_in_the_adoption_leaves_the_copy_blank_or_rolls_forward,
     an_unfinished_or_other_base_is_discarded,
@@ -49,34 +43,6 @@ trait Store: StagingStore {
     fn raft(dir: &Path) -> RaftLog<Types, Codec, Self>;
     fn store(raft: &RaftLog<Types, Codec, Self>) -> &Self;
     fn is_segment(name: &str) -> bool;
-}
-
-impl Store for DiskLog {
-    const BLANK_TIME: bool = true;
-
-    fn test_config() -> LogConfig {
-        LogConfig {
-            // Small, so a base spans segments and an adoption renames several.
-            segment_size_bytes: crate::segment::SEGMENT_HEADER_LEN + 200,
-            fsync_mode: FsyncMode::OnCommit,
-            preallocate_segments: false,
-            raft_log: true,
-            ..LogConfig::default()
-        }
-    }
-
-    fn raft(dir: &Path) -> RaftLog<Types, Codec, Self> {
-        let log = DiskLog::open(dir, "t/ns/raft/0", Self::test_config()).expect("open");
-        RaftLog::new(log, Codec).expect("a Raft log")
-    }
-
-    fn store(raft: &RaftLog<Types, Codec, Self>) -> &Self {
-        raft.disk_log()
-    }
-
-    fn is_segment(name: &str) -> bool {
-        parse_segment_file_name(name).is_some()
-    }
 }
 
 impl Store for FrameStore {
@@ -319,7 +285,7 @@ async fn a_copy_that_holds_entries_keeps_them<S: Store>() {
 mod power_cuts {
     use super::*;
 
-    over_both!(a_power_cut_in_the_adoption_leaves_the_copy_blank_or_whole);
+    on_frames!(a_power_cut_in_the_adoption_leaves_the_copy_blank_or_whole);
     use crate::sim_fs;
 
     /// A power cut after each step of an adoption, and one after it

@@ -71,7 +71,7 @@ confirmed when stream shards on Raft (#2233) lands.
 | `cluster/lease.rs` | 470 | Kept | The control-plane lease. Durable shards stop using it, but an in-memory shard's owner still needs it to refuse once cut off. See "In-memory shards" |
 | `shards/lifecycle/fence.rs` | 663 | Part | The write fence stays as `opened`, `deposed` and `quiesced`. The withheld, probed and gave-up callbacks go. The lease gate (`ShardFence::enter`, `check_lease`) stays for in-memory shards. PR 5 removed the promotion, refusal, reclaim, lease-free and deposal state the hybrid set |
 | `shards/lifecycle.rs` | 2,445 | Part | Ownership follows the engine's `opened` and `deposed`. The fencing states go: PR 5 removed the `Fencing` phase, promotion and joint fencing. `ShardReaders::watch_leadership` and `close_stream_shard` stay for in-memory shards. The watch takes no `QuorumMarks` (only an optional round check, which goes with the hybrid) and ends the readers of the shards `shards::memory` serves as well as `lifecycle.active()` |
-| `shards/memory.rs` | | Kept | Serves in-memory stream shards on a Raft broker. See "In-memory shards" |
+| `shards/memory.rs` | | Kept | Serves in-memory stream shards on a Raft broker, each as a memory group. See "In-memory shards" |
 | `shards/routing.rs` | 1,181 | Part | The router stays. `ShardServing` and the generation it serves at go; the leader is a hint from broker reports |
 | `node/cluster.rs`, `node/startup.rs`, `node/peer_dispatch.rs` | | Part | Wire one engine. No `Hybrid::start`, no read-round binding, no election table |
 | `node/handoff.rs` | 218 | Part | Shutdown handoff becomes a Raft leadership transfer |
@@ -269,8 +269,10 @@ shards in `.github/workflows/ci.yml`, and the 36 Rust files that cite a
 
 ## In-memory shards
 
-An in-memory stream has no log, so it never becomes a Raft group
-(`shards/raft.rs`, `Durable::No`). It has one owner placed by the control
+An in-memory stream has no log on disk, so the Raft engine leaves its
+shards alone (`shards/raft.rs`, `Durable::No`). Each shard runs instead as a
+memory group: a Raft group with one voter, over a log kept in memory
+(`docs/memory-groups-design.md`). It has one owner placed by the control
 plane, no offsets, an ack on enqueue and at-most-once delivery, and it is
 placed again at once when its owner is lost. That stays in 0.8 (#3064).
 Replicated in-memory streams are out of scope.
@@ -280,13 +282,13 @@ A Raft broker serves one on a path of its own, `shards::memory` (#3065):
 | Stage | Code it runs | Hybrid code left |
 | --- | --- | --- |
 | Placement intake | The routing feed hands `shards::memory` every stream shard `RaftShards::take` leaves, which is only `Durable::No` ones. It opens a shard at the assigned generation when this broker is named leader and the stream is registered in memory at the assignment's incarnation. A stream that is not, such as one recreated durable, is routed and not served until the Raft engine takes it. There is no fence round, no disk log and no engine. The hybrid lifecycle, the elections and the confirmed-reads prefetch never see the shard, and replication passes skip it (`ShardFence::withheld`) | None |
-| Owner lease | `cluster/lease.rs`, checked by the lease gate (`ShardFence::enter` and `check_lease`) at enqueue. A lapse ends the shard's readers (`ShardReaders::watch_leadership`), naming no owner and the generation served | The watch's optional round check, for the hybrid's lease-free shards. An in-memory shard never serves without its lease |
+| Owner lease | `cluster/lease.rs`, read by the shard's memory group before it admits a write and again before it answers one, and checked by the lease gate (`ShardFence::enter` and `check_lease`) at enqueue. A lapse ends the shard's readers (`ShardReaders::watch_leadership`), naming no owner and the generation served | The watch's optional round check, for the hybrid's lease-free shards. An in-memory shard never serves without its lease |
 | Ingress | `IngressRouter::dispatch_in`: local only when the servable generation is the route's, else forward | The move hold's `awaiting_promotion` and Fencing checks, which an in-memory shard never meets |
-| Generation | From the assignment. The next generation on the same owner carries on. Any other change of generation, owner or assignment closes the shard (`close_stream_shard`), and readers end with the new owner, or none, and the generation. A new owner starts empty | None |
-| Publish and fanout | `publish_in_memory` and the broker's fanout. Acknowledged on enqueue. `StreamEngine::await_commit` returns at once for a publish with no offsets, so neither branch reaches the hybrid | None |
+| Generation | From the assignment. The memory group opens at it and refuses a write routed at another one. The next generation on the same owner keeps the group and serves at the new generation. Any other change of generation, owner or assignment closes the group and the shard (`close_stream_shard`), and readers end with the new owner, or none, and the generation. A new owner starts empty | None |
+| Publish and fanout | Every write path (`publish_in_memory`, idempotent, direct, forwarded and MQTT publishes) writes through the memory group, then `publish_in_memory` and the broker's fanout. A shard with no memory group here takes no write. Acknowledged on enqueue. `StreamEngine::await_commit` returns at once for a publish with no offsets, so neither branch reaches the hybrid | None |
 | Idempotent sequences | The stream's `ProducerTable`, in memory, empty on a new owner | None |
 | Reports | One: the heartbeat's `released_shards`, the shards the control plane released from this broker that it has closed. A release (`Draining`, this broker leader, a successor named) is never served, and a closing shard refuses at their answer the writes still unanswered once its two-second wait is over, before it is listed | None |
-| Brokers without a disk | A broker with a node id and no durable storage starts on the Raft engine, runs no group and registers `felix.dev/node-storage=none` (#3067). The control plane places only in-memory stream shards on it, at metadata level 54 and above. It serves those through `shards::memory`, routes a cache's shard to its group like any broker outside it, and never registers a durable stream | None |
+| Brokers without a disk | A broker with a node id and no durable storage starts on the Raft engine, runs memory groups only and registers `felix.dev/node-storage=none` (#3067). The control plane places only in-memory stream shards on it, at metadata level 54 and above. It serves those through `shards::memory`, routes a cache's shard to its group like any broker outside it, and never registers a durable stream | None |
 | Control plane | Its own step, `cluster/placement/in_memory.rs` (#3066): one owner from `choose` and no followers, kept while it is live, placed again in the same pass when it is down or gone. An owner that is up but draining, internal or outside the stream's region, or that an operator moves the shard off, is released first, and the successor is named owner only on the owner's report that it closed the shard, or once it is down. No replica report is read. Every owner change is a new assignment at the next generation | No |
 
 The design, in three issues that block the deletion:
@@ -316,7 +318,7 @@ The design, in three issues that block the deletion:
    a broker without a disk routes cache requests to the group.
 
 The behaviour is pinned by `crates/testing/felix-cluster/tests/routing/in_memory.rs`:
-served through any broker with no Raft group, owner loss gives a new
+served through any broker, owner loss gives a new
 generation and an empty new owner, and a cut-off owner refuses after its
 lease, which ends its readers with the reason.
 

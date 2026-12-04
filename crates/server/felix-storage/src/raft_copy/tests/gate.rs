@@ -6,7 +6,7 @@ use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, normal};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 /// Three mark writes, so the root's sequence is 3.
 async fn three_writes(root: &Root) {
@@ -84,7 +84,12 @@ async fn a_root_behind_a_batched_log_mark_fails_the_gate() {
         .open_copy(SHARD, &root.shard_dir(), "t/ns/orders/0", config())
         .await
         .expect("open copy");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(
         opened.marks.clone(),
         LogMarkMode::Batched(std::time::Duration::from_secs(3600)),

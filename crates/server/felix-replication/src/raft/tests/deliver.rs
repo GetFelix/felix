@@ -872,7 +872,7 @@ async fn broker_on_log_of(led: &Led, member: &str) -> (Broker, StreamHandle) {
     let registered = broker.register_stream("t", "ns", "orders", metadata);
     registered.await.expect("stream");
     let log = led.cluster.logs[&(member.to_string(), 0)].clone();
-    let log = felix_broker::StreamLog::from_log(log);
+    let log = felix_broker::StreamLog::from_frames(log);
     let opened = broker.open_stream_on_engine_log("t", "ns", "orders", 0, log);
     let handle = opened.await.expect("open");
     engine
@@ -1421,7 +1421,7 @@ async fn a_conditional_publish_behind_a_new_leaders_blank_is_refused() {
 const ON_MAJORITY: Duration = Duration::from_secs(10);
 
 /// The logs of `members`, to hold their flushes.
-fn logs_of(led: &Led, members: &[String]) -> Vec<DiskLog> {
+fn logs_of(led: &Led, members: &[String]) -> Vec<FrameStore> {
     let log = |member: &String| led.cluster.logs[&(member.clone(), 0)].clone();
     members.iter().map(log).collect()
 }

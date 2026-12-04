@@ -348,6 +348,33 @@ Unlike `FelixSubscription.ReadAsync`, it does not wait for the next live event. 
 the stream's tail when the subscription was registered: an event below it was already in the stream, and one at or
 past it was written after. A reader that reaches it has caught up. From `StartPosition.Latest` it equals `StartOffset`.
 
+### Subscribe to a range
+
+`SubscribeRangeAsync` takes an `end` after the start: the offset after the last record wanted. The subscription
+delivers every record below `end` and then ends by itself, with `CloseReason` at `CloseReason.ReachedEnd`. The
+records come on the binary event path, so it is the faster way to export a large range.
+
+```csharp
+await using var range = await client.SubscribeRangeAsync(
+    "t1", "default", "events", shard: 0, StartPosition.FromOffset(1200), end: 1700);
+long? last = null;
+await foreach (var ev in range)
+{
+    Console.WriteLine($"{ev.Offset}: {ev.Payload.Length} bytes");
+    last = ev.Offset;
+}
+
+if (range.CloseReason != CloseReason.ReachedEnd)
+{
+    // It stopped short. Subscribe again from last + 1.
+}
+```
+
+A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live
+delivery and stops at `end`. Unlike `SubscribeAsync`, a range is not followed to another broker and does not
+resubscribe after falling behind: a read then throws, or the subscription ends with `CloseReason.Ended`.
+Subscribe again from the offset after the last event. It needs a durable stream.
+
 ### Replay from an offset or a time
 
 To replay from an offset, subscribe with `StartPosition.FromOffset`. `StartPosition.Earliest`

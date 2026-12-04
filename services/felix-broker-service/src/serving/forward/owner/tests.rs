@@ -25,6 +25,8 @@ use tempfile::TempDir;
 use super::*;
 
 mod client_certs;
+#[cfg(feature = "raft")]
+mod memory_group;
 
 const TENANT: &str = "t1";
 const NAMESPACE: &str = "ns";

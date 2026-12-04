@@ -9,12 +9,12 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use std::path::Path;
 
-use felix_storage::DiskLog;
 use felix_storage::log::LogConfig;
 use felix_storage::raft_copy::{
     CopyMarks, CopyRoot, KeptReport, LogMarkMode, MarkLog, Rotation, StoppedCopy, reached_before,
     reclaim_kept,
 };
+use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{LogPoint, LogPositions, TailBudget};
 use openraft::impls::leader_id_std::LeaderId;
 use openraft::raft::{VoteRequest, VoteResponse};
@@ -27,6 +27,7 @@ use super::group::placed::{self, Placement};
 use super::group::{self, Group, Timers};
 use super::install::Unsendable;
 use super::membership::Target;
+use super::memory_group::MemoryGroup;
 use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request};
 use super::propose::Clock;
 use super::reach::Reach;
@@ -37,6 +38,7 @@ use crate::engine::{EngineHost, Host};
 use crate::{ShardKey, ShardKind};
 
 mod admission;
+mod memory;
 
 pub(crate) use admission::Admission;
 
@@ -450,7 +452,7 @@ pub struct OpenedMember {
     /// This broker and the copy id the directory holds.
     pub member: MemberId,
     /// The shard's log. Close it once the member is closed.
-    pub log: DiskLog,
+    pub log: FrameStore,
     /// Set when the directory's copy was rotated.
     pub rotation: Option<Rotation>,
     /// What reclaiming the copies earlier rotations kept did at open. The
@@ -548,6 +550,10 @@ enum Slot {
     /// Reserved by an open that is still starting the member.
     Opening,
     Open(Arc<Group>),
+    /// A memory group. Only the memory calls reach it: every path that
+    /// takes a Raft member, peer messages and membership changes among them,
+    /// finds none here.
+    Memory(Arc<MemoryGroup>),
     /// Held by a close until the member has stopped, so no second member
     /// starts on the log while the first can still write to it.
     Closing(Arc<Group>),
@@ -616,7 +622,7 @@ impl Registry {
             .values()
             .filter_map(|slot| match slot {
                 Slot::Open(group) => Some(Arc::clone(group)),
-                Slot::Opening | Slot::Closing(_) => None,
+                Slot::Opening | Slot::Closing(_) | Slot::Memory(_) => None,
             })
             .collect();
         self.ticked.store(Arc::new(open));
@@ -627,6 +633,13 @@ impl Registry {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         match self.slots.read().by_shard.get(shard) {
             Some(Slot::Open(group)) => Some(Arc::clone(group)),
+            _ => None,
+        }
+    }
+
+    fn memory(&self, shard: &ShardKey) -> Option<Arc<MemoryGroup>> {
+        match self.slots.read().by_shard.get(shard) {
+            Some(Slot::Memory(group)) => Some(Arc::clone(group)),
             _ => None,
         }
     }
@@ -852,7 +865,7 @@ impl GroupRuntime {
     /// and no marks are kept, so only tests open a member this way. A
     /// broker opens its members through [`Self::open_copy`].
     #[cfg(any(test, feature = "testing"))]
-    pub async fn open(&self, group: GroupId, copy: u64, log: DiskLog) -> Result<(), OpenError> {
+    pub async fn open(&self, group: GroupId, copy: u64, log: FrameStore) -> Result<(), OpenError> {
         self.open_in_epoch(group, 0, copy, log).await
     }
 
@@ -863,7 +876,7 @@ impl GroupRuntime {
         group: GroupId,
         reform_epoch: u64,
         copy: u64,
-        log: DiskLog,
+        log: FrameStore,
     ) -> Result<(), OpenError> {
         let reserved = self.reserve(&group)?;
         let member = MemberId::new(self.inner.broker.clone(), copy);
@@ -1071,7 +1084,10 @@ impl GroupRuntime {
         match slots.by_shard.get(&shard) {
             None => {}
             Some(Slot::Closing(_)) => return Err(OpenError::Closing),
-            Some(Slot::Opening | Slot::Open(_)) => return Err(OpenError::AlreadyOpen),
+            Some(Slot::Memory(group)) if group.stopping() => return Err(OpenError::Closing),
+            Some(Slot::Opening | Slot::Open(_) | Slot::Memory(_)) => {
+                return Err(OpenError::AlreadyOpen);
+            }
         }
         slots.by_shard.insert(shard.clone(), Slot::Opening);
         Ok(Reserved {
@@ -1090,7 +1106,7 @@ impl GroupRuntime {
         group: GroupId,
         reform_epoch: u64,
         member: MemberId,
-        log: DiskLog,
+        log: FrameStore,
         marks: Option<CopyMarks>,
         reached_before: bool,
     ) -> Result<(), OpenError> {
@@ -1431,6 +1447,10 @@ impl GroupRuntime {
     /// unless [`Self::shutdown`] has taken the member over by then.
     pub async fn close(&self, shard: &ShardKey) -> bool {
         self.inner.stopped.lock().remove(shard);
+        if let Some(memory) = self.inner.registry.memory(shard) {
+            self.close_memory(memory).await;
+            return true;
+        }
         let registry = Arc::clone(&self.inner.registry);
         let (shard, group) = {
             let mut slots = registry.slots.write();
@@ -1438,6 +1458,7 @@ impl GroupRuntime {
                 Some((shard, Slot::Open(group) | Slot::Closing(group))) => {
                     (Arc::clone(shard), Arc::clone(group))
                 }
+                Some((_, Slot::Memory(_))) => return false,
                 // A slot still opening is its open's to place or free.
                 Some((_, Slot::Opening)) | None => return false,
             };
@@ -1538,6 +1559,7 @@ impl GroupRuntime {
         if let Some(ticker) = ticker {
             let _ = ticker.await;
         }
+        let mut memory = Vec::new();
         let groups: Vec<Arc<Group>> = {
             let mut slots = inner.registry.slots.write();
             slots.closed = true;
@@ -1551,11 +1573,16 @@ impl GroupRuntime {
                         Some(group)
                     }
                     Slot::Opening => None,
+                    Slot::Memory(group) => {
+                        memory.push(group);
+                        None
+                    }
                 })
                 .collect();
             inner.registry.publish(&slots);
             groups
         };
+        futures::future::join_all(memory.iter().map(|group| group.shutdown())).await;
         futures::future::join_all(groups.iter().map(|group| group.shutdown())).await;
         // One last batch per root, so a planned stop leaves every batched log
         // mark at its flushed log, members closed before this included. A

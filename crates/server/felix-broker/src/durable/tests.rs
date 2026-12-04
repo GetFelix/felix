@@ -346,3 +346,97 @@ async fn a_shard_opened_at_a_base_begins_there_and_keeps_it() {
         "the base on disk wins"
     );
 }
+
+#[cfg(feature = "raft")]
+mod frames {
+    use felix_storage::raft_log::frame_log::FrameLogConfig;
+    use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
+
+    use super::*;
+
+    fn store(dir: &std::path::Path) -> FrameStore {
+        let config = FrameStoreConfig {
+            frames: FrameLogConfig {
+                segment_bytes: 1 << 20,
+                index_spacing_bytes: 4096,
+                preallocate: false,
+                repair_checksum_tail: false,
+            },
+            fsync_mode: FsyncMode::None,
+        };
+        FrameStore::open(dir, "t/ns/raft/0", config).expect("open")
+    }
+
+    fn record(payload: &'static str, mark: RecordMark) -> AppendRecord {
+        AppendRecord {
+            payload: Bytes::from_static(payload.as_bytes()),
+            timestamp_micros: 0,
+            mark,
+            publisher: None,
+            headers: None,
+        }
+    }
+
+    async fn filled(dir: &std::path::Path) -> StreamLog {
+        let frames = store(dir);
+        let records = vec![
+            record("a", RecordMark::None),
+            record("gen", RecordMark::GenerationStart),
+            record("b", RecordMark::None),
+        ];
+        frames
+            .append_for_tests(0, records, 1)
+            .await
+            .expect("append");
+        StreamLog::from_frames(frames)
+    }
+
+    #[tokio::test]
+    async fn a_frame_log_reads_data_records_and_skips_the_rest() {
+        let dir = tempdir().expect("dir");
+        let log = filled(dir.path()).await;
+
+        let records = log.read_from(0, 1 << 20).await.expect("read");
+        let seen: Vec<_> = records
+            .iter()
+            .map(|r| (r.offset, r.payload.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [(0, Bytes::from_static(b"a")), (2, Bytes::from_static(b"b"))]
+        );
+        assert_eq!(log.tail_offset().await.expect("tail"), 3);
+        assert_eq!(log.settled_tail_offset().await.expect("tail"), 3);
+        assert_eq!((log.physical_base(), log.readable_base()), (0, 0));
+        assert!(log.holds_no_client_record(1).await.expect("classify"));
+        assert!(!log.holds_no_client_record(2).await.expect("classify"));
+        assert_eq!(log.event_end(0, 3).await.expect("end"), 3);
+        assert!(log.disk_log().is_none());
+        assert!(log.poisoned_read_end().is_none());
+        assert!(!log.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_frame_log_refuses_what_only_a_record_log_does() {
+        let dir = tempdir().expect("dir");
+        let log = filled(dir.path()).await;
+
+        let refused = |result: Result<()>| match result {
+            Err(BrokerError::Storage(detail)) => assert!(detail.contains("Raft log"), "{detail}"),
+            other => panic!("not refused: {other:?}"),
+        };
+        refused(log.append(&payloads(&["x"])).await.map(drop));
+        refused(log.truncate(1).await);
+        refused(log.rebuild_at(0).await);
+        refused(log.append_generation_start(2).await.map(drop));
+        refused(log.enforce_retention_now().await.map(drop));
+        refused(log.record_generation(2, 3).map(drop));
+        refused(log.advance_commit_offset(1).await);
+        // Nothing was written.
+        assert_eq!(log.tail_offset().await.expect("tail"), 3);
+        assert_eq!((log.flushes(), log.unsynced_bytes()), (0, 0));
+        assert!(log.generations().is_empty());
+        log.sync().await.expect("sync");
+        log.wait_durable(3).await.expect("durable");
+    }
+}

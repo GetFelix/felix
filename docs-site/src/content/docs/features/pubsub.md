@@ -391,9 +391,9 @@ into live delivery until the client unsubscribes. To read a fixed slice of a
 durable stream, such as one match's events or a page of history in a UI, either
 subscribe with an end offset or use a range read.
 
-A subscription with an `end` (`subscribe_range` in Rust) delivers the records
-from its start up to, but not including, `end`, then finishes with a
-`subscription_ended` frame. It keeps the binary event path, so it is the faster
+A subscription with an `end` (`subscribe_range` in Rust, and in every other
+client) delivers the records from its start up to, but not including, `end`,
+then finishes with a `subscription_ended` frame. It keeps the binary event path, so it is the faster
 choice for exporting a large range. A range below the committed tail is read
 from disk and never joins fanout; a range reaching past it follows live
 delivery and stops at `end`. If the subscription falls behind, it ends with a
