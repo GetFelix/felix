@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use felix_client::{ClusterSubscription, StartPosition};
+use felix_client::StartPosition;
 use tokio_util::sync::CancellationToken;
 
 use crate::boundary::{Failure, guard, guard_void, required_str, write_optional};
@@ -13,6 +13,7 @@ use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::{FelixClient, Shared};
 use crate::completion::{Completion, Deliver, cancelled, is_cancelled};
 use crate::event::FelixEvent;
+use crate::feed::Feed;
 use crate::status::{
     FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_TIMEOUT, FelixStatus,
 };
@@ -38,8 +39,12 @@ pub const FELIX_CLOSE_OPEN: FelixCloseReason = 0;
 pub const FELIX_CLOSE_ENDED: FelixCloseReason = 1;
 /// The stream was deleted. There is nothing to resubscribe to.
 pub const FELIX_CLOSE_STREAM_DELETED: FelixCloseReason = 2;
+/// A subscription made with `felix_client_subscribe_range` delivered every
+/// record below its `end`.
+pub const FELIX_CLOSE_REACHED_END: FelixCloseReason = 3;
 
-/// Called once when `felix_client_subscribe` finishes. On `FELIX_STATUS_OK`,
+/// Called once when `felix_client_subscribe` or
+/// `felix_client_subscribe_range` finishes. On `FELIX_STATUS_OK`,
 /// `subscription` is a new subscription the callee owns; otherwise it is
 /// null.
 pub type FelixSubscribeCallback = Option<
@@ -99,7 +104,7 @@ struct Stats {
 const NO_CAPACITY: u64 = u64::MAX;
 
 impl Stats {
-    fn new(subscription: &ClusterSubscription) -> Arc<Self> {
+    fn new(subscription: &Feed) -> Arc<Self> {
         let stats = Arc::new(Self {
             moves: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
@@ -110,7 +115,7 @@ impl Stats {
         stats
     }
 
-    fn record(&self, subscription: &ClusterSubscription) {
+    fn record(&self, subscription: &Feed) {
         self.set(
             subscription.moves(),
             subscription.reconnects(),
@@ -133,7 +138,7 @@ impl Stats {
 }
 
 enum Slot {
-    Idle(Box<ClusterSubscription>),
+    Idle(Box<Feed>),
     /// A read has the subscription.
     Reading,
     /// The stream ended, for this reason.
@@ -156,7 +161,7 @@ impl Drop for FelixSubscription {
 struct Lease {
     slot: Arc<Mutex<Slot>>,
     /// `None` once the broker ended the stream.
-    subscription: Option<Box<ClusterSubscription>>,
+    subscription: Option<Box<Feed>>,
     /// Why, once `subscription` is `None`.
     closed: FelixCloseReason,
 }
@@ -289,6 +294,83 @@ pub unsafe extern "C" fn felix_client_subscribe(
     callback: FelixSubscribeCallback,
     user_data: *mut c_void,
 ) -> FelixStatus {
+    // SAFETY: the caller's contract is this function's.
+    unsafe {
+        subscribe(
+            client,
+            (tenant_id, ns, stream),
+            shard,
+            (start, start_offset),
+            None,
+            cancel,
+            callback,
+            user_data,
+        )
+    }
+}
+
+/// Subscribe to `[start, end)` of one shard of a durable stream.
+///
+/// The subscription delivers every record below `end`, the offset after the
+/// last one wanted, and then ends: the read returns `FELIX_STATUS_CLOSED` and
+/// `felix_subscription_close_reason` reports `FELIX_CLOSE_REACHED_END`. A
+/// range at or below the committed tail is read from history; one past it
+/// follows live delivery and stops at `end`.
+///
+/// Unlike `felix_client_subscribe` it is not followed to a new owner and does
+/// not resubscribe after falling behind: a read then fails, or the
+/// subscription closes with `FELIX_CLOSE_ENDED`, and the caller subscribes
+/// again from the offset after its last event. Everything else is as
+/// `felix_client_subscribe`.
+///
+/// # Safety
+///
+/// As `felix_client_subscribe`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_client_subscribe_range(
+    client: *const FelixClient,
+    tenant_id: *const c_char,
+    ns: *const c_char,
+    stream: *const c_char,
+    shard: u32,
+    start: FelixStartKind,
+    start_offset: u64,
+    end: u64,
+    cancel: *const FelixCancelToken,
+    callback: FelixSubscribeCallback,
+    user_data: *mut c_void,
+) -> FelixStatus {
+    // SAFETY: the caller's contract is this function's.
+    unsafe {
+        subscribe(
+            client,
+            (tenant_id, ns, stream),
+            shard,
+            (start, start_offset),
+            Some(end),
+            cancel,
+            callback,
+            user_data,
+        )
+    }
+}
+
+/// Both subscribe calls: followed when `end` is `None`, a range otherwise.
+///
+/// # Safety
+///
+/// As `felix_client_subscribe`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn subscribe(
+    client: *const FelixClient,
+    (tenant_id, ns, stream): (*const c_char, *const c_char, *const c_char),
+    shard: u32,
+    (start, start_offset): (FelixStartKind, u64),
+    end: Option<u64>,
+    cancel: *const FelixCancelToken,
+    callback: FelixSubscribeCallback,
+    user_data: *mut c_void,
+) -> FelixStatus {
     guard(|| {
         // SAFETY: null or a live client, per the contract above.
         let client =
@@ -312,7 +394,7 @@ pub unsafe extern "C" fn felix_client_subscribe(
         let handle = client.cancel.clone();
         let done = Completion::<Box<FelixSubscription>>::new(callback, user_data)?;
         client.shared.spawn(done, move |done| async move {
-            let subscribe = cluster.subscribe_shard(&tenant_id, &ns, &stream, shard, Some(start));
+            let subscribe = Feed::open(&cluster, &tenant_id, &ns, &stream, shard, Some(start), end);
             let outcome = tokio::select! {
                 biased;
                 () = cancelled(&handle, user.as_ref()) => None,
@@ -429,7 +511,7 @@ pub unsafe extern "C" fn felix_subscription_next(
             let outcome = match next {
                 Ok(Ok(Some(event))) => Ok(Box::new(FelixEvent::from(event))),
                 Ok(Ok(None)) => {
-                    lease.closed = close_reason(inner.stream_deleted());
+                    lease.closed = close_reason(inner.stream_deleted(), inner.reached_end());
                     lease.subscription = None;
                     Err(Ok(FELIX_STATUS_CLOSED))
                 }
@@ -450,7 +532,8 @@ pub unsafe extern "C" fn felix_subscription_next(
 }
 
 /// Why the subscription ended: `FELIX_CLOSE_OPEN` while it is live, else
-/// `FELIX_CLOSE_ENDED` or `FELIX_CLOSE_STREAM_DELETED`. A read that returned
+/// `FELIX_CLOSE_ENDED`, `FELIX_CLOSE_STREAM_DELETED` or
+/// `FELIX_CLOSE_REACHED_END`. A read that returned
 /// `FELIX_STATUS_CLOSED` has already set it.
 ///
 /// # Safety
@@ -747,9 +830,11 @@ pub(crate) fn start_position(
     }
 }
 
-fn close_reason(stream_deleted: bool) -> FelixCloseReason {
+fn close_reason(stream_deleted: bool, reached_end: bool) -> FelixCloseReason {
     if stream_deleted {
         FELIX_CLOSE_STREAM_DELETED
+    } else if reached_end {
+        FELIX_CLOSE_REACHED_END
     } else {
         FELIX_CLOSE_ENDED
     }
