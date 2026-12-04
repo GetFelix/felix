@@ -31,34 +31,34 @@ A poll does three things in order. It confirms the term with a read index and
 waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:50` `OnRaft::fresh`, which runs
 `felix-replication/src/raft/group.rs:3608` `ReadPolicy::ReadIndex`). On a
 new incarnation's first hand-out it writes the creation `Advance`
-(`queue/raft.rs:386` `GroupOp::Advance`). Then it writes one `GroupOp::Claim` entry naming every record
+(`queue/raft.rs:398` `GroupOp::Advance`). Then it writes one `GroupOp::Claim` entry naming every record
 it hands out, with the holder, the attempt counts and the visibility, and
-answers only once that entry has applied (`queue/raft.rs:392` `write_held`). An extension writes
-a one-record `Claim` the same way (`queue/raft.rs:630` `GroupOp::Claim`).
+answers only once that entry has applied (`queue/raft.rs:456` `write_held`). An extension writes
+a one-record `Claim` the same way (`queue/raft.rs:647` `GroupOp::Claim`).
 
 The table keeps every standing claim until the cursor passes it, a dead letter
 replaces it, or a seek voids it (`queue/table.rs:42` `claims`, `:148` `claims`). Nacks are not
 written, so their records stay in the table as claims. A new leader rebuilds every table claim as held for its full
-visibility from the moment it hydrates (`queue/raft.rs:1401` `visibility_ms`), with its attempt
+visibility from the moment it hydrates (`queue/raft.rs:1457` `visibility_ms`), with its attempt
 count, on connection 0 so a named member's `reclaim` takes it back
 (`queue/tracker.rs:531` `restore_claim`). The snapshot carries the claims, acks, counts and settings (table version 4,
 `queue/table.rs:294` `TABLE_VERSION`).
 
-Nacks and delayed nacks are leader memory already (`queue/raft.rs:575` `nack`).
+Nacks and delayed nacks are leader memory already (`queue/raft.rs:592` `nack`).
 An ack is not: every ack answered OK is durable, so it is never handed out
 again, even after a change of leader. An ack that closes a run writes the
 `Advance`; one that closes no run and is at or above the table's cursor (an
 ack above a gap, or of a redriven dead letter there) writes a `GroupOp::Ack`
 (op 8) of its own, which the table keeps until the cursor passes it and a new
-leader takes as settled (`queue/raft.rs:1087` `GroupOp::Ack`, `queue/table.rs:246` `GroupOp::Ack`,
-`queue/raft.rs:1383` `acked`). The ack is answered only after that entry has applied.
+leader takes as settled (`queue/raft.rs:1119` `GroupOp::Ack`, `queue/table.rs:246` `GroupOp::Ack`,
+`queue/raft.rs:1439` `acked`). The ack is answered only after that entry has applied.
 
 The ack proposes its entries while it holds the group's slot and waits for
-them after releasing it (`queue/raft.rs:460` `ack`), so acks on one group commit
+them after releasing it (`queue/raft.rs:477` `ack`), so acks on one group commit
 together instead of one commit apart. Apply is in log order, and an entry of
 a term commits only with every earlier one, so once the ack's last entry has
 applied, everything the leader proposed before it has too; an entry a new
-leader cuts fails the wait (`queue/raft.rs:870` `applied_kept`). The next ack on a current
+leader cuts fails the wait (`queue/raft.rs:902` `applied_kept`). The next ack on a current
 tracker skips the wait for the leader's earlier entries for the same reason;
 a hydrate still waits for all of them, since it reads the table.
 
@@ -116,7 +116,7 @@ one; the ack is answered only once the last has applied.
   flight, not by poll volume. Stream members refuse every snapshot install
   today (`docs/per-shard-raft.md`, "Group runtime"), so that path is not live.
 - "Each claim entry uses up a stream offset." Correct: the poll skips group
-  records as not data (`queue/raft.rs:346` `is_data`), and `skipped_before` counts them.
+  records as not data (`queue/raft.rs:356` `is_data`), and `skipped_before` counts them.
   #3359 removes this for every non-data entry, claims or not.
 
 ### Doc claims the code does not back
@@ -179,6 +179,21 @@ both their tokens. The durable acks KBL needs on `work.events` are a stream
 ack level and are unrelated; this setting is about the group. KBL configures
 its group once at setup; that change is filed against KBL.
 
+**A client that predates the setting creates `durable` groups.** Decided: a
+client keeps the claims it was built for. A client that knows about leader-held
+claims offers `FEATURE_LEADER_CLAIMS`, an extended feature bit that is not in the
+0.8 baseline. A group its first poll or `group_seek` creates gets `leader`. A
+group created by any other client gets `durable`: the broker puts a `Configure`
+in the proposal that creates the group, ahead of the creation, so every member
+folds the group with that setting from its first hand-out, and the poll that
+created it writes its claim before it answers. A group that already exists
+keeps its setting whichever client polls or seeks it, so a client without the
+bit on a `leader` group gets leader-held claims: its polls are not commits, and
+a change of leader hands out again what it held. Only `group_configure` changes
+an existing group's setting. A `leader` group created by a client with the bit
+writes no `Configure`, because a group with no setting in the table is `leader`
+on every member.
+
 The setting is per group, not per stream, because two groups on one stream
 can want different things (a durable work queue and a best-effort audit
 reader). It is stored in the shard's group table so every member agrees on
@@ -207,7 +222,7 @@ writes the setting into a shard-level map, `settings: BTreeMap<String,
 Claims>`, and nothing else. It never creates a group and never touches a
 group's token, cursor or claims, so writes in flight from the current tracker
 still apply. A group the table does not hold is still new to `seek if_new`
-(`queue/raft.rs:732` `if_new`) when it has a setting, and a hydrate of an absent group
+(`queue/raft.rs:749` `if_new`) when it has a setting, and a hydrate of an absent group
 reads its setting from the map. Only names someone configured have an entry,
 so the map is bounded by operator action.
 
@@ -321,7 +336,7 @@ holds, then the `Configure`. A `durable` leader writes nothing at a
 hand-over, so a count kept only in a `leader` tracker's memory would
 otherwise be lost at the next planned transfer, and that record would go
 out as attempt 1 again (found by the spec, `FelixRaftGroupsSwitchClaimsOnly`). A `Claim` entry has one holder and one `visibility_ms`
-(`queue/raft.rs:415` `visibility_ms`), so the flush writes one entry per holder at the
+(`queue/raft.rs:432` `visibility_ms`), so the flush writes one entry per holder at the
 longest remaining visibility among that holder's claims, rounded up to the
 millisecond. Rounding up only holds a record longer after a failover, never
 shorter, and a restore gives every claim its full visibility from takeover
@@ -338,7 +353,7 @@ A new leader hydrates the tracker from the table, as today:
 
 - the cursor, dead letters above it settled, redriven records owed;
 - every table claim, in both modes, restored for its full visibility from
-  now on connection 0, as today (`queue/raft.rs:1402` `restore_claim`). In a `durable` group
+  now on connection 0, as today (`queue/raft.rs:1458` `restore_claim`). In a `durable` group
   that is every claim answered. In a `leader` group it is what a hand-over
   or a switch from `durable` left there;
 - each record's attempt count is the larger of its table claim's `attempts`
@@ -429,18 +444,18 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 
 | Site | When | Leader-held rule |
 |---|---|---|
-| `write_held`, `queue/raft.rs:1132` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:136` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
-| `write_held`, `queue/raft.rs:1133` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
-| `seek`, `queue/raft.rs:771` `write` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
-| `seek`, `queue/raft.rs:777` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
-| `delete`, `queue/raft.rs:819` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
-| `locked`, `queue/raft.rs:1256` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:550` `tracker`), and an applied seek or delete leaves the registry as it was. |
+| `write_held`, `queue/raft.rs:1177` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:136` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
+| `write_held`, `queue/raft.rs:1178` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
+| `seek`, `queue/raft.rs:803` `write_all` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
+| `seek`, `queue/raft.rs:809` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
+| `delete`, `queue/raft.rs:851` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
+| `locked`, `queue/raft.rs:1312` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:567` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:590` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1265` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
-| `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. An entry the deposed leader proposed can still commit under its successor. Once it applies, the table's token decides the answer (`queue/raft.rs:1192` `kept`), so a write that took effect is answered OK. A lapsed answer would tell the consumer the record comes back, and a settled record never does. A retried ack with nothing to write falls back to the table only after waiting for its term's last entry: if the term moved on before that wait, the first ack's entry may have been cut, and the retry is answered lapsed. |
+| `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. An entry the deposed leader proposed can still commit under its successor. Once it applies, the table's token decides the answer (`queue/raft.rs:1237` `kept`), so a write that took effect is answered OK. A lapsed answer would tell the consumer the record comes back, and a settled record never does. A retried ack with nothing to write falls back to the table only after waiting for its term's last entry: if the term moved on before that wait, the first ack's entry may have been cut, and the retry is answered lapsed. |
 | `step_down` from `deposed`, `shards/raft.rs:2729` `step_down` | term over | Safe. |
-| `saw_term`, `queue/raft.rs:1462` `saw_term` | trackers of an older term | Safe. |
-| `evict_idle`, `queue/raft.rs:1440` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
+| `saw_term`, `queue/raft.rs:1518` `saw_term` | trackers of an older term | Safe. |
+| `evict_idle`, `queue/raft.rs:1496` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
 **The fold untracks on seek and delete.** `locked` keeps a tracker while its
 term is the one served and the registry holds its token, and the registry is cleared only when the fold
@@ -466,7 +481,7 @@ that term's trackers (`ShardGroups::end_term`). `evict_idle` also keeps a `leade
 group's tracker while it counts a delivery of an unsettled record, since a
 first delivery's count exists only there.
 
-`release` (`queue/raft.rs:1496` `release`) drops only a slot whose tracker is already
+`release` (`queue/raft.rs:1552` `release`) drops only a slot whose tracker is already
 gone. The snapshot-build fold at `raft/machine.rs:832` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
@@ -483,7 +498,7 @@ claim lapses, in any term, because the next leader restores it.
 `DeadLetter` and the `Advance` over it are written before any poll answers,
 so a dead letter is never lost and never redelivered. A dead letter whose
 advance did not commit before the leader changed is settled on hydrate
-(`queue/raft.rs:1376-1378` `dead`), unchanged. With `Attempts` entries a record that has been
+(`queue/raft.rs:1432-1434` `dead`), unchanged. With `Attempts` entries a record that has been
 retried keeps its count, so the bound is `FELIX_GROUP_MAX_ATTEMPTS + C` as
 stated in "Leader change". The undercount affects only a record's first
 delivery.
@@ -521,6 +536,12 @@ It needs the same permission as
 ([#3362](https://github.com/GetFelix/felix/issues/3362)), so every 0.8 broker
 serves it and there is no feature bit to negotiate. `group_describe` answers
 `claims` too.
+
+The default for a new group is negotiated: `FEATURE_LEADER_CLAIMS` (`0x200` in
+the extended word) is offered by a client whose new groups should be `leader`,
+and advertised by a broker that gives them that. The Rust client offers it, and
+so do the bindings built on it. It stays out of the baseline so that a client
+without it is still let in and keeps `durable` groups (see "The setting").
 
 `felixctl group configure --claims durable|leader`, and the call in the Rust
 client. The Python, TypeScript, C# and C clients follow in their own PRs.
@@ -618,7 +639,7 @@ partitioning leaders, in both modes.
 #3359 makes a Raft entry a record batch with its own base offset and count,
 so group entries stop using up stream offsets. Three consequences here:
 
-- The poll's skip of group records (`queue/raft.rs:346` `is_data`) and the `skipped_before`
+- The poll's skip of group records (`queue/raft.rs:356` `is_data`) and the `skipped_before`
   they cause go away with #3359, for every group entry, not just claims.
 - The new ops change the `GroupEntry` payload, not the segment format. If
   #3359 moves group entries out of segment records, the payload moves with

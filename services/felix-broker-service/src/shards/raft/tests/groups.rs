@@ -55,6 +55,7 @@ async fn claim(
             std::time::Instant::now(),
             Some(consumer),
             None,
+            felix_broker::ClaimsSetting::Leader,
             soon(),
         )
         .await?;
@@ -395,6 +396,7 @@ fn poll_now(
             Duration::ZERO,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         );
         Ok(polled.await?.iter().map(|record| record.offset).collect())
     })

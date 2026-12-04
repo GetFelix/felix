@@ -138,6 +138,14 @@ holders can extend them or take them back with `reclaim`, and no count goes
 back. Group requests on that shard are answered "not leader" while it does,
 and a client retries them on the new leader.
 
+A new group's setting comes from the client that creates it. The Rust client
+and the bindings built on it offer `FEATURE_LEADER_CLAIMS`, so their new groups
+are `leader`. A client that does not offer it, such as one built before the
+setting existed, creates `durable` groups and keeps the claims it was built
+for. A group that exists keeps its setting whichever client polls it, so check
+with `felixctl group describe` before you point an older consumer at a `leader`
+group.
+
 Attempt counts mostly survive. A record handed out again is answered only
 once its count is in the shard's log, so the next leader counts on from it
 and the attempt bound holds. Only a first delivery goes unrecorded: after a

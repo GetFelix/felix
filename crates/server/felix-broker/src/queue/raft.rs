@@ -25,6 +25,9 @@
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
 //! - A claim is held as the group's setting says (`docs/group-claims-design.md`).
+//!   A group created with a setting other than the default gets a
+//!   `Configure` in the proposal that creates it, so the setting is the
+//!   table's from the first hand-out on every member.
 //!   Under `leader`, the default, it is this tracker's memory: a poll writes
 //!   only the counts of the records it delivers again, and an extension
 //!   writes nothing. Under `durable`, a poll answers only once a claim entry
@@ -192,7 +195,9 @@ const TRACKER_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often an operation also sweeps for idle trackers.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
-/// How a group's claims are held until a `Configure` says otherwise.
+/// How a group's claims are held until a `Configure` says otherwise. The
+/// service asks for `durable` at creation for a client that did not offer
+/// `FEATURE_LEADER_CLAIMS`.
 pub(crate) const DEFAULT_CLAIMS: ClaimsSetting = ClaimsSetting::Leader;
 
 impl<C: GroupConsensus> RaftGroups<C> {
@@ -219,6 +224,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// `committed` gives one past the last committed record. It is asked
     /// only after the read index, so the poll hands out every record
     /// acknowledged before it began, and still nothing above the commit.
+    ///
+    /// `new_claims` is the setting a group this poll creates is given, when
+    /// the table holds none for it. A group that exists keeps its own.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_below(
         &self,
@@ -229,11 +237,12 @@ impl<C: GroupConsensus> RaftGroups<C> {
         now: Instant,
         consumer: Option<&GroupConsumer>,
         visibility: Option<Duration>,
+        new_claims: ClaimsSetting,
         deadline: Instant,
     ) -> Result<Vec<Claimed>> {
         let poll = || {
             self.poll_once(
-                key, log, &committed, max, now, consumer, visibility, deadline,
+                key, log, &committed, max, now, consumer, visibility, new_claims, deadline,
             )
         };
         match poll().await {
@@ -255,6 +264,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         now: Instant,
         consumer: Option<&GroupConsumer>,
         visibility: Option<Duration>,
+        new_claims: ClaimsSetting,
         deadline: Instant,
     ) -> Result<Vec<Claimed>> {
         let (_fresh, mut guard) = self.current(key, deadline).await?;
@@ -382,14 +392,21 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let held = guard.as_mut().expect("current hydrates");
         if !claimed.is_empty() && !held.created {
             // The group's first hand-out: commit its creation before any record
-            // goes out, so a delete elsewhere in the shard cannot void it.
-            let entry = GroupOp::Advance {
+            // goes out, so a delete elsewhere in the shard cannot void it. A
+            // setting other than the default goes in the same proposal, ahead
+            // of it, so every member folds the group with it from the start.
+            let advance = GroupOp::Advance {
                 cre: held.cre,
                 to: held.tracker.committed(),
             };
+            let ops: Vec<GroupOp> = setting_for_new(&held.groups, &key.group, new_claims)
+                .map(|claims| GroupOp::Configure { claims })
+                .into_iter()
+                .chain([advance])
+                .collect();
             let first = claimed[0].offset;
             if let Err(err) = self
-                .write_held(key, &mut guard, entry, first, deadline)
+                .write_held_all(key, &mut guard, ops, first, deadline)
                 .await
             {
                 if let Some(held) = guard.as_mut() {
@@ -732,11 +749,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// Move the group's cursor to `offset`. With `if_new`, a group the table
     /// holds or this leader has handed records out from is left alone, and
     /// nothing is proposed.
+    ///
+    /// A seek that creates the group gives it `new_claims` when the table
+    /// holds no setting for it, as a poll does.
     pub async fn seek(
         &self,
         key: &GroupKey,
         offset: u64,
         if_new: bool,
+        new_claims: ClaimsSetting,
         deadline: Instant,
     ) -> Result<Seek> {
         let (fresh, mut guard) = self.locked(key, deadline).await?;
@@ -760,15 +781,26 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 });
             }
         }
-        let entry = GroupEntry {
-            group: key.group.clone(),
-            op: GroupOp::Seek { to: offset, if_new },
-        };
+        let creates = fresh.groups.read().table().group(&key.group).is_none()
+            && guard
+                .as_ref()
+                .is_none_or(|held| held.tracker.high_water() == 0);
+        let entries: Vec<GroupEntry> = creates
+            .then(|| setting_for_new(&fresh.groups, &key.group, new_claims))
+            .flatten()
+            .map(|claims| GroupOp::Configure { claims })
+            .into_iter()
+            .chain([GroupOp::Seek { to: offset, if_new }])
+            .map(|op| GroupEntry {
+                group: key.group.clone(),
+                op,
+            })
+            .collect();
         // A refused seek changed nothing. One answered unsettled may still
         // apply in this term: the next operation's `ready` waits for it, and
         // the apply path forgets the tracker if it lands. Either way the
         // tracker's claims stand until then.
-        self.write(key, fresh.term, &entry, deadline).await?;
+        self.write_all(key, fresh.term, &entries, deadline).await?;
         // The table's token, not one made from the proposal: the fold names
         // the incarnation, and it is what later writes are checked against.
         let (cre, tracker) = {
@@ -1129,7 +1161,20 @@ impl<C: GroupConsensus> RaftGroups<C> {
         offset: u64,
         deadline: Instant,
     ) -> Result<()> {
-        let pending = self.propose_held(key, guard, vec![op]).await?;
+        self.write_held_all(key, guard, vec![op], offset, deadline)
+            .await
+    }
+
+    /// [`Self::write_held`] for several entries proposed as one write.
+    async fn write_held_all(
+        &self,
+        key: &GroupKey,
+        guard: &mut OwnedMutexGuard<Option<Tracked>>,
+        ops: Vec<GroupOp>,
+        offset: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        let pending = self.propose_held(key, guard, ops).await?;
         if !self.applied_kept(key, &pending, deadline).await? {
             guard.take();
             return Err(BrokerError::GroupClaimLapsed { offset });
@@ -1216,7 +1261,18 @@ impl<C: GroupConsensus> RaftGroups<C> {
         entry: &GroupEntry,
         deadline: Instant,
     ) -> Result<()> {
-        let proposed = self.propose(key, term, std::slice::from_ref(entry)).await?;
+        self.write_all(key, term, std::slice::from_ref(entry), deadline)
+            .await
+    }
+
+    async fn write_all(
+        &self,
+        key: &GroupKey,
+        term: u64,
+        entries: &[GroupEntry],
+        deadline: Instant,
+    ) -> Result<()> {
+        let proposed = self.propose(key, term, entries).await?;
         self.consensus
             .applied(key, proposed, deadline)
             .await
@@ -1564,6 +1620,18 @@ fn setting_of(held: &Tracked, group: &str) -> ClaimsSetting {
         .table()
         .setting(group)
         .unwrap_or(DEFAULT_CLAIMS)
+}
+
+/// The setting to record for `group` as it is created: `new_claims` when it
+/// is not the default and the table holds none. The default is what every
+/// member folds for a group with no setting, so it needs no entry.
+fn setting_for_new(
+    groups: &RwLock<ShardGroups>,
+    group: &str,
+    new_claims: ClaimsSetting,
+) -> Option<ClaimsSetting> {
+    (new_claims != DEFAULT_CLAIMS && groups.read().table().setting(group).is_none())
+        .then_some(new_claims)
 }
 
 /// The entries that put `held`'s leader-held claims and counts in the

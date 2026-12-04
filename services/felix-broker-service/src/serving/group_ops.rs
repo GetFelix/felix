@@ -36,6 +36,17 @@ use crate::shards::{ShardKey, ShardKind};
 /// This covers what does not signal, such as the shard moving away mid-wait.
 const WAIT_RECHECK: Duration = Duration::from_millis(100);
 
+/// The claims setting a group created by this client is given: `leader` only
+/// for a client that offered `FEATURE_LEADER_CLAIMS`. Any other client
+/// predates leader-held claims and keeps the durable ones it was built for.
+pub(crate) fn new_claims(peer_features_hi: u32) -> felix_broker::ClaimsSetting {
+    if felix_wire::supports_feature(peer_features_hi, felix_wire::FEATURE_LEADER_CLAIMS) {
+        felix_broker::ClaimsSetting::Leader
+    } else {
+        felix_broker::ClaimsSetting::Durable
+    }
+}
+
 /// Take up to `max_records` for a group, waiting up to `wait` for work.
 ///
 /// The wait happens on a stream of the client's own, so holding it open blocks
@@ -56,6 +67,7 @@ pub(crate) async fn poll(
     wait: Duration,
     consumer: Option<&felix_broker::GroupConsumer>,
     visibility: Option<Duration>,
+    new_claims: felix_broker::ClaimsSetting,
 ) -> Result<Vec<GroupRecord>, ClientError> {
     poll_rechecking(
         broker,
@@ -71,6 +83,7 @@ pub(crate) async fn poll(
         WAIT_RECHECK,
         consumer,
         visibility,
+        new_claims,
     )
     .await
 }
@@ -91,7 +104,10 @@ async fn poll_rechecking(
     recheck: Duration,
     consumer: Option<&felix_broker::GroupConsumer>,
     visibility: Option<Duration>,
+    new_claims: felix_broker::ClaimsSetting,
 ) -> Result<Vec<GroupRecord>, ClientError> {
+    #[cfg(not(feature = "raft"))]
+    let _ = new_claims;
     #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
@@ -122,6 +138,7 @@ async fn poll_rechecking(
                 recheck,
                 consumer,
                 visibility,
+                new_claims,
             )
             .await;
     }
@@ -346,7 +363,10 @@ pub(crate) async fn seek(
     group: &str,
     start: StartPosition,
     if_new: bool,
+    new_claims: felix_broker::ClaimsSetting,
 ) -> Result<felix_broker::Seek, ClientError> {
+    #[cfg(not(feature = "raft"))]
+    let _ = new_claims;
     #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
@@ -360,7 +380,7 @@ pub(crate) async fn seek(
     )
     .await?
     {
-        return on_raft.seek(publish_ctx, start, if_new).await;
+        return on_raft.seek(publish_ctx, start, if_new, new_claims).await;
     }
     let (reader, log, owned) =
         reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;

@@ -544,8 +544,9 @@ holder still works on it, and a first delivery's count can start again at 1.
 A group set to `durable` writes its claims (offsets, attempts, the member,
 the visibility) as a group entry, applied before the poll is answered, so the
 next leader holds them. It records them as held on a connection older than
-any of its own, so a member's first `reclaim` there takes them back. The
-setting has no request yet; every group is `leader`.
+any of its own, so a member's first `reclaim` there takes them back. See
+[GroupConfigure](#groupconfigure) for the setting and the default a new group
+gets.
 
 Both fields are optional and left out when unused, so an older broker reads the
 request it always did. Only a broker that advertised `FEATURE_GROUP_CONSUMER`
@@ -713,7 +714,18 @@ is held and two leaders of one shard must agree.
 - `leader`: claims are the leader's memory, held for the visibility timeout. A
   new leader hands out again what the old one had handed out.
 
-A group that was never configured is `leader`. A switch from `leader` to
+A new group's setting depends on the client that creates it, by its first
+poll or a `group_seek`. One that offered `FEATURE_LEADER_CLAIMS` creates a
+`leader` group. Any other client, such as one built before the setting existed
+or a wire client of your own that does not offer the bit, creates a `durable`
+group, so it keeps the claims it was built for: the setting is written in the
+same proposal as the group's creation, before anything is handed out. A group
+that exists keeps its setting whichever client uses it. A client without the
+bit that polls a `leader` group gets leader-held claims: a change of leader
+hands out again what it holds, and its first delivery's attempt count can
+start again at 1. A group no client has created yet describes as `leader`.
+
+A switch from `leader` to
 `durable` writes the claims the leader holds, in the same proposal as the
 setting, so from the answer on the next leader holds those claims too.
 
@@ -2334,6 +2346,7 @@ Bits in the extended word (see [Extended feature word](#extended-feature-word)):
 | `0x40` | `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` | Offered by a client with `FEATURE_PUBLISH_PIPELINE`, answered by a broker that grants it a window: plain acked publishes are answered as they complete, and only idempotent ones keep request order. See [answers on completion](#answers-on-completion) |
 | `0x80` | `FEATURE_SUBSCRIBE_END` | The broker honours `end` on `subscribe` and finishes such a subscription with `subscription_ended`. See [Subscribe](#subscribe) |
 | `0x100` | `FEATURE_ACK_DURABILITY` | Offered by a client and advertised by a broker: `stream_shards_view` says what an acknowledged publish to the stream means. See [AckDurability](#ackdurability) |
+| `0x200` | `FEATURE_LEADER_CLAIMS` | Offered by a client and advertised by a broker: a consumer group this client creates on a Raft shard holds `leader` claims. A group created by a client without it is `durable`. Not in the 0.8 baseline. See [GroupConfigure](#groupconfigure) |
 
 Features are advertised in **both** directions. A client offers its own in the
 `auth` it already sends:
@@ -2424,7 +2437,8 @@ ignores.
 `FEATURE_STREAM_DELETED` the second, `FEATURE_PUBLISH_WIDTH` the third,
 `FEATURE_EXPLICIT_SHARD` the fourth, `FEATURE_HEAD_TRIM` the fifth,
 `FEATURE_LEASE_TOKEN` the sixth, `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` the
-seventh, `FEATURE_SUBSCRIBE_END` the eighth and `FEATURE_ACK_DURABILITY` the ninth. The Rust constants are
+seventh, `FEATURE_SUBSCRIBE_END` the eighth, `FEATURE_ACK_DURABILITY` the ninth
+and `FEATURE_LEADER_CLAIMS` the tenth. The Rust constants are
 `FEATURE_EXTENDED` and `KNOWN_FEATURES_HI` in `felix-wire`, with
 `offer_features`, `answer_features` and `peer_features_hi` applying the rules
 above.

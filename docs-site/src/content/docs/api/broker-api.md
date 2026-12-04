@@ -959,7 +959,8 @@ starts the group afresh.
 `durable` each claim and extension is written to the shard's log before the
 answer, so a new leader keeps it. With `leader` claims are the leader's memory,
 and a new leader hands out again what the old one had handed out. A group
-never configured is `leader`. A seek or
+gets its first setting from the client that creates it: `leader` from a client
+that offered `FEATURE_LEADER_CLAIMS`, `durable` from any other. A seek or
 a delete leaves the setting as it is, and `group_info` reports it as `claims`.
 
 Seek, delete and configure need `group.manage`, describe needs `group.consume`.
