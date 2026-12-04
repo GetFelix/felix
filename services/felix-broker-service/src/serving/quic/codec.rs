@@ -82,6 +82,26 @@ pub async fn write_message(send: &mut SendStream, message: Message) -> Result<()
     write_frame(send, &frame).await
 }
 
+/// A frame header declared more than the reader's cap. The body was not
+/// read, so the stream is no longer on a frame boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameTooLarge {
+    pub(crate) length: usize,
+    pub(crate) limit: usize,
+}
+
+impl std::fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frame length {} exceeds max_payload_bytes {}",
+            self.length, self.limit
+        )
+    }
+}
+
+impl std::error::Error for FrameTooLarge {}
+
 /// Chunks taken off one receive stream and not yet returned as a frame.
 ///
 /// A batched chunk read takes whatever the stream has buffered, which often
@@ -205,9 +225,11 @@ pub async fn read_frame_limited_into(
         .context("decode frame header")?;
     let length = usize::try_from(header.length).context("frame length")?;
     if length > max_payload_bytes {
-        return Err(anyhow!(
-            "frame length {length} exceeds max_payload_bytes {max_payload_bytes}"
-        ));
+        return Err(FrameTooLarge {
+            length,
+            limit: max_payload_bytes,
+        }
+        .into());
     }
     // Buffering the chunks as they come means memory follows the bytes that
     // actually arrived, not the length the header claims.

@@ -1,8 +1,8 @@
-- On a cluster that has finalized the new fleet feature `raft_memory_shards`,
-  the Raft engine serves in-memory stream shards itself (#3361). A new cluster
-  finalizes it at its first registration; an upgraded fleet keeps the old path
-  until an operator finalizes it, which ends each in-memory subscription once.
-  Each shard's memory group is then the only gate a write passes, and
+- In a cluster the Raft engine serves in-memory stream shards itself
+  (#3361), whether or not the fleet finalized `raft_memory_shards`, and the
+  old in-memory serving path is gone. A broker still reports the feature, so
+  a fleet that finalized it admits the broker. A broker upgraded from a 0.8
+  preview starts its in-memory shards empty, as any restart does. Each shard's memory group is then the only gate a write passes, and
   subscribers get its records in the group's log order: two publishers racing
   on one in-memory stream no longer reach different subscribers in different
   orders. A write that a move or release interrupts is now answered as outcome

@@ -152,12 +152,6 @@ pub(super) fn is_release(existing: &ShardAssignment) -> bool {
 /// and the successor is still live. Called once the heartbeat that carried
 /// the report was accepted from the node's current process.
 ///
-/// A report at a generation that is not a release is a shard the broker
-/// closed when it moved its in-memory shards onto memory groups. Its new
-/// group starts empty, so it waits for a generation it never served at:
-/// the same broker is named again, at the next one. A release report never
-/// matches that way, since the release is the write at its generation.
-///
 /// Every write is conditional on the release's generation and on the
 /// placement token, as placement's own are. A write that loses either is
 /// left for the next beat, which reports the release again while it stands.
@@ -189,12 +183,10 @@ pub async fn place_released(
             Err(StoreError::NotFound(_)) => continue,
             Err(err) => return Err(err),
         };
-        if current.generation != report.generation || current.leader != node_id {
-            continue;
-        }
-        let reopened = !is_release(&current);
-        // A draining or moving shard is placement's.
-        if reopened && hybrid_leftovers(&current) {
+        if current.generation != report.generation
+            || current.leader != node_id
+            || !is_release(&current)
+        {
             continue;
         }
         let stream_key = crate::model::StreamKey {
@@ -207,13 +199,8 @@ pub async fn place_released(
             Ok(_) | Err(StoreError::NotFound(_)) => continue,
             Err(err) => return Err(err),
         }
-        let successor = if reopened {
-            node_id
-        } else {
-            let Some(successor) = current.successor.as_deref() else {
-                continue;
-            };
-            successor
+        let Some(successor) = current.successor.as_deref() else {
+            continue;
         };
         // One that left meanwhile is placement's to choose again.
         let live = nodes.iter().any(|node| {
@@ -233,16 +220,6 @@ pub async fn place_released(
             AssignmentWrite::Written(written) => {
                 fence += 1;
                 placed += 1;
-                if reopened {
-                    tracing::info!(
-                        name = %key.stream,
-                        shard = key.shard,
-                        owner = %node_id,
-                        generation = written.generation,
-                        "in-memory shard named again at a new generation for its memory group",
-                    );
-                    continue;
-                }
                 metrics::counter!(super::SHARD_MOVE_STEPS_TOTAL, "step" => "owner_replaced")
                     .increment(1);
                 tracing::info!(

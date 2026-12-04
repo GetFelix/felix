@@ -103,8 +103,7 @@ pub(crate) struct RaftShards {
     /// Set when a member's log failed to close: its last sync may not have
     /// run, so the broker must not record a clean stop.
     close_failed: std::sync::atomic::AtomicBool,
-    /// The in-memory stream shards this engine serves, once the fleet has
-    /// finalized `raft_memory_shards`.
+    /// The in-memory stream shards this engine serves.
     memory: memory::EngineMemory,
     /// Every Raft shard in the feed: the broker its placement names as
     /// leader and the voters its leader last reported. Where a request goes
@@ -335,12 +334,7 @@ impl RaftShards {
         if let Some(hub) = broker.cache_watches() {
             runtime.report_cache_changes(Arc::clone(hub) as Arc<dyn felix_storage::CacheObserver>);
         }
-        let memory = memory::EngineMemory::new(
-            local.clone(),
-            Arc::clone(&broker),
-            runtime.clone(),
-            Arc::clone(&fleet),
-        );
+        let memory = memory::EngineMemory::new(local.clone(), Arc::clone(&broker), runtime.clone());
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             memory,
@@ -2306,14 +2300,6 @@ impl EngineShards for RaftShards {
         self.memory
             .follow_lease(Arc::clone(&lease) as Arc<dyn felix_replication::raft::BrokerLease>);
         let _ = self.leading.lease.set(lease);
-    }
-
-    fn runs_memory(&self) -> Option<bool> {
-        self.memory.decide()
-    }
-
-    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
-        self.memory.supersede(served);
     }
 
     fn serve_memory<'a>(

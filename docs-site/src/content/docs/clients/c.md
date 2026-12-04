@@ -752,9 +752,7 @@ that the broker appends contiguously and accepts or refuses whole.
 shard and sends each share to its owner, so some shards can succeed while others
 fail. Only it can resend, with `FELIX_DELIVERY_AT_LEAST_ONCE`, and a resent batch
 lands after records sent later; the two single-shard batch calls never resend a
-batch that may have been written. `felix_client_publish_on_shard` fails without
-sending against a broker that did not answer the `EXT_PUBLISH_SHARD` extension, since it
-would otherwise write to the shard the key hashes to.
+batch that may have been written.
 
 A batch callback gets a `FelixRecordResult` per record, in the order passed: its
 status, its log offset when the broker reported one, and the failure's message.

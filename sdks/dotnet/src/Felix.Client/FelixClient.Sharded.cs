@@ -18,7 +18,7 @@ public sealed partial class FelixClient
     /// producer that does its own partitioning. Returns each record's offset, in order, null where the
     /// broker reported none. A shard the stream does not have is refused and nothing is written.
     /// </summary>
-    /// <exception cref="FelixException">The broker refused the batch, or did not answer the named-shard extension.</exception>
+    /// <exception cref="FelixException">The broker refused the batch.</exception>
     public unsafe Task<long?[]> PublishOnShardAsync(
         string tenant,
         string ns,

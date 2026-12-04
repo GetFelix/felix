@@ -567,10 +567,8 @@ offset = client.publish_on_shard("t1", "default", "orders", 2, [b"a", b"b"])
 
 The batch is one frame and the call returns the first record's offset, or `None`
 as `publish` does. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that answered the
-`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
-not, it raises without sending anything. Like `publish`, it is not idempotent: a failure that may have
-applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
+`invalid_request` and nothing is written. Like `publish`, it is not idempotent:
+a failure that may have applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
 
 ### Batches
 
@@ -947,7 +945,10 @@ Every exception carries three attributes from the broker:
 - `retry`: what you may do about it: `"retry"`, `"retry_after"`,
   `"redirect"`, `"outcome_unknown"` or `"fatal"`.
 - `detail`: a dict of extra facts, such as `{"reason": "fenced"}` for an
-  unavailable shard or `retry_after_ms`, or `None`.
+  unavailable shard or `retry_after_ms`, or `None`. A request too big for
+  one frame is a `limit_exceeded` whose detail is
+  `{"reason": "frame_too_large", "limit_bytes": ...}`, the broker's frame
+  limit.
 
 The class is picked from `code`, except that an `outcome_unknown` retry class
 always makes an `OutcomeUnknownError`: whatever went wrong, "this may have been

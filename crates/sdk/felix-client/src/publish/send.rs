@@ -190,11 +190,6 @@ impl Publisher {
         let worker = self
             .route_to_shard(tenant_id, namespace, stream, shard)
             .await?;
-        // Without the extension the broker would refuse the frame and close
-        // the stream, so nothing is sent.
-        if !worker.takes_named_shard {
-            anyhow::bail!("this broker does not accept a named shard; nothing was sent");
-        }
         let payloads = maybe_append_publish_ts_batch(payloads, self.inner.bench_embed_ts);
         let request_id =
             (ack != AckMode::None).then(|| worker.request_counter.fetch_add(1, Ordering::Relaxed));

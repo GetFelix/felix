@@ -458,8 +458,7 @@ impl LaneWork {
                 &engine,
                 quorum_timeout,
                 |result| {
-                    let result =
-                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
+                    let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
                     settle_group(members, shard.as_ref(), result);
                 },
             )
@@ -915,7 +914,7 @@ impl LaneWork {
                     let result = published
                         .map(|outcome| first_offset(&outcome))
                         .map_err(Into::into);
-                    let result = turn_ref.answer(ingress, shard.as_ref(), *generation, result);
+                    let result = turn_ref.answer(ingress, shard.as_ref(), result);
                     settle(response, acked_on_enqueue, shard.as_ref(), result);
                 };
                 match self
@@ -974,8 +973,7 @@ impl LaneWork {
                         )
                         .await
                         .map(|()| first_offset(&outcome));
-                    let result =
-                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
+                    let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
                     settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
                 });
             }
@@ -986,7 +984,6 @@ impl LaneWork {
                 fence::answer(
                     self.ingress.as_deref(),
                     shard.as_ref(),
-                    *generation,
                     Ok(first_offset(&outcome)),
                 ),
             ),
@@ -1086,8 +1083,8 @@ impl LaneWork {
             Err(err) => Err(err),
         };
         let result = match &turn {
-            Some(turn) => turn.answer(self.ingress.as_deref(), shard.as_ref(), *generation, result),
-            None => fence::answer(self.ingress.as_deref(), shard.as_ref(), *generation, result),
+            Some(turn) => turn.answer(self.ingress.as_deref(), shard.as_ref(), result),
+            None => fence::answer(self.ingress.as_deref(), shard.as_ref(), result),
         };
         drop(turn);
         settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);

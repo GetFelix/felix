@@ -14,6 +14,7 @@ fn the_baselines_are_frozen() {
     assert_eq!(BROKER_BASELINE_FLAGS, 0x7FFF);
     assert_eq!(BROKER_BASELINE_FEATURES, 0x762D_7E24);
     assert_eq!(BROKER_BASELINE_FEATURES_HI, 0x019F);
+    assert_eq!(BROKER_BASELINE_FLAGS_EXT, 0x0000_0002);
 }
 
 #[test]
@@ -31,6 +32,7 @@ fn the_baselines_are_known_bits_and_never_the_markers() {
     assert_eq!(CLIENT_BASELINE_FEATURES & FEATURE_EXTENDED, 0);
     assert_eq!(CLIENT_BASELINE_FEATURES_HI & !KNOWN_FEATURES_HI, 0);
     assert_eq!(BROKER_BASELINE_FEATURES_HI & !KNOWN_FEATURES_HI, 0);
+    assert_eq!(BROKER_BASELINE_FLAGS_EXT & !KNOWN_EXT_FLAGS, 0);
 }
 
 #[test]
@@ -136,16 +138,66 @@ fn an_unknown_layout_bit_is_still_rejected() {
 #[test]
 fn a_broker_missing_a_baseline_bit_is_named() {
     let (features, hi) = offer_features(BROKER_BASELINE_FEATURES, BROKER_BASELINE_FEATURES_HI);
+    let (flags, ext) = offer_flags(BROKER_BASELINE_FLAGS, BROKER_BASELINE_FLAGS_EXT);
     assert_eq!(
-        broker_missing_baseline(BROKER_BASELINE_FLAGS, Some(features), hi),
-        (0, 0, 0)
+        broker_missing_baseline(flags, Some(features), hi, ext),
+        (0, 0, 0, 0)
     );
     assert_eq!(
-        broker_missing_baseline(ORIGINAL_V1_FLAGS, None, None),
+        broker_missing_baseline(ORIGINAL_V1_FLAGS, None, None, None),
         (
             BROKER_BASELINE_FLAGS & !ORIGINAL_V1_FLAGS,
             BROKER_BASELINE_FEATURES,
-            BROKER_BASELINE_FEATURES_HI
+            BROKER_BASELINE_FEATURES_HI,
+            BROKER_BASELINE_FLAGS_EXT,
         )
+    );
+}
+
+#[test]
+fn a_broker_that_does_not_answer_a_named_shard_is_below_the_baseline() {
+    let (features, hi) = offer_features(BROKER_BASELINE_FEATURES, BROKER_BASELINE_FEATURES_HI);
+    // No extension word at all, and one without the bit.
+    assert_eq!(
+        broker_missing_baseline(BROKER_BASELINE_FLAGS, Some(features), hi, None),
+        (0, 0, 0, EXT_PUBLISH_SHARD)
+    );
+    let (flags, ext) = offer_flags(BROKER_BASELINE_FLAGS, EXT_RECORD_HEADERS);
+    assert_eq!(
+        broker_missing_baseline(flags, Some(features), hi, ext),
+        (0, 0, 0, EXT_PUBLISH_SHARD)
+    );
+    // A word without the `FLAG_EXTENDED` marker does not count.
+    assert_eq!(
+        broker_missing_baseline(
+            BROKER_BASELINE_FLAGS,
+            Some(features),
+            hi,
+            Some(EXT_PUBLISH_SHARD)
+        ),
+        (0, 0, 0, EXT_PUBLISH_SHARD)
+    );
+}
+
+#[test]
+fn the_stand_in_auth_ok_meets_the_broker_baseline() {
+    let Message::AuthOk {
+        server_flags,
+        server_features,
+        server_features_hi,
+        server_flags_ext,
+        ..
+    } = baseline_auth_ok()
+    else {
+        panic!("baseline_auth_ok is an AuthOk");
+    };
+    assert_eq!(
+        broker_missing_baseline(
+            server_flags,
+            server_features,
+            server_features_hi,
+            server_flags_ext
+        ),
+        (0, 0, 0, 0)
     );
 }

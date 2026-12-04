@@ -429,11 +429,9 @@ impl StreamEngine {
     /// routed at `generation`. The group refuses it unless it serves the
     /// shard at that generation and the broker's lease holds.
     ///
-    /// When the Raft engine serves the shard, the returned turn holds the
-    /// group's write order: keep it until the write's fanout is done, so
-    /// subscribers see writes in log order, and pass the answer through
-    /// [`MemoryTurn::answer`]. Otherwise `shards::memory` serves it behind
-    /// the fence, and the group reads the lease again before this returns.
+    /// The returned turn holds the group's write order: keep it until the
+    /// write's fanout is done, so subscribers see writes in log order, and
+    /// pass the answer through [`MemoryTurn::answer`].
     ///
     /// Only a cluster member running the Raft engine has memory groups;
     /// anywhere else there is nothing to pass and this is `Ok`. On such a
@@ -474,18 +472,13 @@ impl StreamEngine {
                     .await?;
                 return Ok(MemoryTurn { write: Some(write) });
             }
-            // The engine serves in-memory shards, but not this one any more:
-            // its group is closing, and a write that slipped in would bypass
-            // the order and the close's wait. Nothing is appended.
-            if raft.memory().runs() {
-                return Err(CommitError::NotAppended {
-                    what: "write",
-                    detail: "the shard's memory group is closing",
-                });
-            }
-            raft.runtime()
-                .write_memory(shard, generation, records)
-                .await?;
+            // Not served here: never opened, or its group is closing, and a
+            // write that slipped in would bypass the order and the close's
+            // wait. Nothing is appended.
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "no memory group serves the shard here",
+            });
         }
         #[cfg(not(feature = "raft"))]
         let _ = (shard, generation, payloads, headers);
@@ -1075,7 +1068,7 @@ pub(crate) struct MemoryTurn {
 }
 
 impl MemoryTurn {
-    /// A write `shards::memory` serves, behind the fence.
+    /// A write with no memory group to pass: on a broker outside a cluster.
     fn fenced() -> Self {
         Self {
             #[cfg(feature = "raft")]
@@ -1099,18 +1092,17 @@ impl MemoryTurn {
         &self,
         ingress: Option<&IngressRouter>,
         key: Option<&ShardKey>,
-        generation: u64,
         result: Result<T, E>,
     ) -> Result<T, E> {
         #[cfg(feature = "raft")]
         if let Some(write) = &self.write {
             return result.and_then(|value| write.answer().map(|()| value).map_err(E::from));
         }
-        fence::answer(ingress, key, generation, result)
+        fence::answer(ingress, key, result)
     }
 
-    /// The lease check a path with no abandon mark makes before it answers:
-    /// the memory group's answer check when the engine serves the shard.
+    /// The lease check a path makes before it answers: the memory group's
+    /// answer check when the engine serves the shard.
     pub(crate) fn answer_lease(&self, ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
         #[cfg(feature = "raft")]
         if let Some(write) = &self.write {

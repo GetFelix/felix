@@ -303,14 +303,33 @@ async fn a_stuck_member_does_not_take_the_stream_from_other_groups() {
             tokio::time::timeout(Duration::from_millis(100), pool.request(PEER, addr, call)).await
         }
     });
-    let cut_off = futures::future::join_all(calls)
-        .await
-        .into_iter()
-        .filter(Result::is_err)
-        .count();
+    // A call the sender cut off, or one the listener's own deadline answered
+    // first as unavailable, waited on the stuck group. On a busy runner the
+    // two race, so both count. Anything else, an overload refusal above all,
+    // means the listener turned work away that it should have held.
+    let mut waited = 0;
+    let mut other = std::collections::BTreeMap::<String, usize>::new();
+    for outcome in futures::future::join_all(calls).await {
+        match outcome {
+            Err(_) => waited += 1,
+            Ok(Ok(InternalMessage::ReplicateError(error)))
+                if error.code == ErrorCode::Unavailable =>
+            {
+                waited += 1;
+            }
+            Ok(other_outcome) => {
+                let kind = match other_outcome {
+                    Ok(InternalMessage::ReplicateError(error)) => format!("{:?}", error.code),
+                    Ok(message) => format!("answer {message:?}"),
+                    Err(error) => format!("error {error}"),
+                };
+                *other.entry(kind).or_default() += 1;
+            }
+        }
+    }
     assert!(
-        cut_off >= 1000,
-        "only {cut_off} calls waited on the stuck group"
+        other.is_empty() && waited == 1100,
+        "{waited} of 1100 calls waited on the stuck group; the rest returned: {other:?}"
     );
     // The listener's own deadlines run out just after the senders'.
     tokio::time::sleep(Duration::from_millis(300)).await;
