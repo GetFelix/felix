@@ -1854,3 +1854,60 @@ async fn a_restored_claim_at_its_bound_is_dead_lettered_when_it_lapses() {
     );
     assert_eq!(fx.dead(G), vec![0]);
 }
+
+/// #3620, AckedStaysSettled: a retried ack of a redriven record below the
+/// cursor proposes nothing, since the first ack already settled the
+/// tracker. It is answered only once the first ack's finish has applied,
+/// so a new leader never restores the redrive of a record acked OK.
+#[tokio::test]
+async fn a_retried_ack_of_a_redriven_record_waits_for_the_first_ack() {
+    retried_ack_of_a_redriven_record(ClaimsSetting::Leader).await;
+    retried_ack_of_a_redriven_record(ClaimsSetting::Durable).await;
+}
+
+async fn retried_ack_of_a_redriven_record(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert_eq!(fx.cursor(G), Some(2));
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    fx.set(|s| s.stalled = true);
+    let first = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(first, Err(BrokerError::WriteUnsettled { .. })),
+        "{first:?}"
+    );
+    let retried = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        retried.is_err(),
+        "the retry answered {retried:?} before the finish applied"
+    );
+    fx.set(|s| s.stalled = false);
+    fx.groups.ack(&key(G), 0, later()).await.expect("retry");
+    fx.fake().new_term();
+    let lapsed = Instant::now() + VIS * 3;
+    assert_eq!(
+        fx.poll_as(2, lapsed, &GroupConsumer::new("svc", "w", 1, false))
+            .await
+            .expect("poll"),
+        [],
+        "an acknowledged record was handed out again"
+    );
+}

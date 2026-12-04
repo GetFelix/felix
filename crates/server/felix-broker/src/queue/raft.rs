@@ -20,7 +20,8 @@
 //!   current tracker does not: its own entries follow that one in the log.
 //!   While its term is still served it skips the read index as well, since
 //!   its entries are bound to that term and answered only once applied.
-//!   One that writes nothing takes the read index before it answers.
+//!   One that writes nothing takes the read index, and waits for this
+//!   leader's own entries in flight, before it answers.
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
 //! - A claim is held as the group's setting says (`docs/group-claims-design.md`).
@@ -454,6 +455,14 @@ impl<C: GroupConsensus> RaftGroups<C> {
             // answer from a table a successor may have moved back.
             if read == Read::Skipped {
                 self.confirm_held(key, &guard, deadline).await?;
+            }
+            // Nothing new to write may mean an earlier ack of this record
+            // settled the tracker and its entry has not applied yet (#3620).
+            // Answered only once it has, and only if the fold kept it.
+            self.own_applied(key, fresh.term, deadline).await?;
+            let cre = guard.as_ref().expect("current hydrates").cre;
+            if fresh.groups.read().tracker(&key.group) != Some(cre) {
+                return Err(BrokerError::GroupClaimLapsed { offset });
             }
             return Ok(());
         };

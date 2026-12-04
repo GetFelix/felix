@@ -1,0 +1,1 @@
+- A retried ack of a redriven record on a Raft shard is answered only once the first ack's entry has applied (#3620). It used to be answered OK as soon as the first ack had settled the record in the leader's memory, so a leader change before that entry committed delivered the record again.
