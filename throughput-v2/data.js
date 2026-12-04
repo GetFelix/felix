@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796347183700,
+  "lastUpdate": 1796352855536,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79456,6 +79456,58 @@ window.BENCHMARK_DATA = {
             "range": "5405.39",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1272914.52\nmean: 1271128.80\nstdev: 5405.39\ncv: 0.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ead2109f03a2db788c3eee6f8a2a753782b6a10",
+          "message": "test(replication): a muted broker's send cannot slip past a cut that heals (#3613)\n\nThe test network checked a sender's mute, then the target's cut. Tests that\nisolate an old leader mute it and then swap the cut from the followers to it.\nAn append the old leader had in flight could pass the mute check before the\nmute and the cut check after the swap, and reach the followers. The new leader\nthen committed the old term's entry, so a_closed_terms_write_the_new_leader_\ntruncates_is_not_acked saw a correct Ok where it expected LeadershipLost.\n\nThe mute is now read again after the cut, so a send that sees the healed cut\nalso sees the mute.\n\nSpec-Unaffected: test harness only; no engine code changes.",
+          "timestamp": "2026-12-04T02:41:33Z",
+          "tree_id": "049ca19f162abb68276faa145adf5158b19d81d9",
+          "url": "https://github.com/GetFelix/felix/commit/0ead2109f03a2db788c3eee6f8a2a753782b6a10"
+        },
+        "date": 1796352854654,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 354494.69,
+            "range": "19336.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 354494.69\nmean: 352881.74\nstdev: 19336.47\ncv: 5.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 354494.69,
+            "range": "19336.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 354494.69\nmean: 352881.74\nstdev: 19336.47\ncv: 5.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84138.81,
+            "range": "7181.92",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84138.81\nmean: 81147.18\nstdev: 7181.92\ncv: 8.85%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 841388.07,
+            "range": "71819.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 841388.07\nmean: 811471.78\nstdev: 71819.26\ncv: 8.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
