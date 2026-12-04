@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796352855536,
+  "lastUpdate": 1796353617728,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79508,6 +79508,58 @@ window.BENCHMARK_DATA = {
             "range": "71819.26",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 841388.07\nmean: 811471.78\nstdev: 71819.26\ncv: 8.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dbc107c6abebbe597c9b839301c57aea38a60086",
+          "message": "test(raft): copy the saved commit only once it holds the first batch (#3615)\n\nThe re-form tests' write() slept 1.2 s after the first batch committed\nand then copied the replica file as the \"saved commit\". A Raft log saves\nits commit behind the group, up to a second after the previous save, so\non a loaded runner the copy could still hold only the membership commit.\nThe operator's re-form in a_conflict_leaves_the_shard_down_for_an_operator\nkeeps the log to that saved commit, so it kept nothing and failed with\n`kept []`.\n\nWait until the log's saved commit reaches the commit in memory instead.\nWith a 400 ms delay added to the replica write the old helper failed 5/5\nwith `kept []`; the new one passed 10/10.\n\nSpec-Unaffected: test harness timing only; no broker or storage behaviour changes",
+          "timestamp": "2026-12-04T02:50:12Z",
+          "tree_id": "709e3dade379ffd62f1de18d0c3e2e9747459cee",
+          "url": "https://github.com/GetFelix/felix/commit/dbc107c6abebbe597c9b839301c57aea38a60086"
+        },
+        "date": 1796353617060,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 428696.94,
+            "range": "14785.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 428696.94\nmean: 432313.54\nstdev: 14785.97\ncv: 3.42%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 428696.94,
+            "range": "14785.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 428696.94\nmean: 432313.54\nstdev: 14785.97\ncv: 3.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 101442.89,
+            "range": "490.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 101442.89\nmean: 101444.89\nstdev: 490.37\ncv: 0.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1014428.89,
+            "range": "4903.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1014428.89\nmean: 1014448.94\nstdev: 4903.66\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
