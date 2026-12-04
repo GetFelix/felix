@@ -2709,6 +2709,35 @@ impl WriteFence for Leading {
             }
         });
     }
+
+    fn handing_over(
+        &self,
+        key: &ShardKey,
+        term: u64,
+        deadline: std::time::Instant,
+    ) -> felix_replication::engine::HandOver {
+        let (groups, key) = (Arc::clone(&self.groups), key.clone());
+        Box::pin(async move {
+            if key.kind == ShardKind::Cache {
+                return Box::new(()) as Box<dyn Send>;
+            }
+            let (fenced, flushed) = groups
+                .hand_over(&groups::any_group_of(&key), term, deadline)
+                .await;
+            // The transfer goes ahead: claims the flush missed are
+            // redelivered, as after a crash.
+            if let Err(err) = flushed {
+                tracing::warn!(
+                    stream = %key.stream,
+                    shard = key.shard,
+                    term,
+                    %err,
+                    "a planned transfer could not write its groups' leader-held claims"
+                );
+            }
+            Box::new(fenced) as Box<dyn Send>
+        })
+    }
 }
 
 mod retention;

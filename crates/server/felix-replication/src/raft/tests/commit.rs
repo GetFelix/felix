@@ -16,7 +16,16 @@ use crate::engine::{CommitError, EngineHost, Written};
 
 /// What a runtime told its host, in order.
 #[derive(Default)]
-struct Told(parking_lot::Mutex<Vec<(&'static str, u64)>>);
+struct Told(Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>);
+
+/// A hand-over's guard, which notes when it is dropped.
+struct Unfence(Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>, u64);
+
+impl Drop for Unfence {
+    fn drop(&mut self) {
+        self.0.lock().push(("unfenced", self.1));
+    }
+}
 
 impl Told {
     fn all(&self) -> Vec<(&'static str, u64)> {
@@ -31,6 +40,17 @@ impl EngineHost for Told {
 
     fn deposed(&self, _key: &ShardKey, generation: u64) {
         self.0.lock().push(("deposed", generation));
+    }
+
+    fn handing_over(
+        &self,
+        _key: &ShardKey,
+        generation: u64,
+        _deadline: std::time::Instant,
+    ) -> crate::engine::HandOver {
+        self.0.lock().push(("handing_over", generation));
+        let told = Arc::clone(&self.0);
+        Box::pin(async move { Box::new(Unfence(told, generation)) as Box<dyn Send> })
     }
 }
 
@@ -835,6 +855,28 @@ async fn a_transfer_about_to_start_closes_the_shard() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(led.status().role, Role::Leader);
     assert_eq!(led.told(), [("opened", led.term), ("deposed", led.term)]);
+    led.cluster.stop().await;
+}
+
+/// **A planned transfer hands the term over while the shard is open, and
+/// the host's fence comes down only once the term is closed.** A consumer
+/// group serves nothing in between that its flush did not write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_transfer_hands_over_before_the_term_closes() {
+    let mut led = led().await;
+    let follower = led.followers().next().expect("a follower");
+    let (group, to) = member_of(&led, &follower);
+    assert_eq!(group.transfer_in(led.term, to).await, Some(led.term));
+    let term = led.term;
+    assert_eq!(
+        led.told()[..4],
+        [
+            ("opened", term),
+            ("handing_over", term),
+            ("deposed", term),
+            ("unfenced", term),
+        ]
+    );
     led.cluster.stop().await;
 }
 

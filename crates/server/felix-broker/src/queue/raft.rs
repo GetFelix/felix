@@ -131,6 +131,28 @@ pub struct RaftGroups<C> {
     slots: parking_lot::Mutex<Slots>,
     /// Per shard, the last group entry proposed from here.
     last_proposed: parking_lot::Mutex<HashMap<ShardId, Proposed>>,
+    /// Per shard, how many planned hand-overs fence it.
+    fences: Arc<parking_lot::Mutex<HashMap<ShardId, usize>>>,
+}
+
+/// A shard fenced for a planned transfer by [`RaftGroups::hand_over`]. The
+/// fence comes down when this is dropped.
+#[must_use = "dropping it lifts the fence"]
+pub struct Fenced {
+    fences: Arc<parking_lot::Mutex<HashMap<ShardId, usize>>>,
+    shard: ShardId,
+}
+
+impl Drop for Fenced {
+    fn drop(&mut self) {
+        let mut fences = self.fences.lock();
+        if let Some(count) = fences.get_mut(&self.shard) {
+            *count -= 1;
+            if *count == 0 {
+                fences.remove(&self.shard);
+            }
+        }
+    }
 }
 
 type ShardId = (String, String, String, u32);
@@ -182,6 +204,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             max_in_flight: super::reader::DEFAULT_MAX_IN_FLIGHT,
             slots: parking_lot::Mutex::default(),
             last_proposed: parking_lot::Mutex::default(),
+            fences: Arc::default(),
         }
     }
 
@@ -822,6 +845,83 @@ impl<C: GroupConsensus> RaftGroups<C> {
         written.map(|()| claims)
     }
 
+    /// Before a planned transfer of `shard` (its `group` is not read) in
+    /// `term`: fence the shard's groups, so an operation that takes its
+    /// group's slot from now on is refused as a moved shard; take each slot
+    /// once, which waits for the operations already inside; then write
+    /// every `leader` group's standing claims and the counts of records it
+    /// delivered and no longer holds, and wait until they and every entry
+    /// proposed here before them have applied. A new leader then holds each
+    /// of those claims and counts on from each of those counts.
+    ///
+    /// The fence stays up until [`Fenced`] is dropped, which the caller does
+    /// once the term is closed, so nothing is handed out in this term after
+    /// the flush. An error means the flush did not finish by `deadline`;
+    /// claims not in the table are then redelivered as after a crash.
+    pub async fn hand_over(
+        &self,
+        shard: &GroupKey,
+        term: u64,
+        deadline: Instant,
+    ) -> (Fenced, Result<()>) {
+        let id = shard_id(shard);
+        *self.fences.lock().entry(id.clone()).or_default() += 1;
+        let fenced = Fenced {
+            fences: Arc::clone(&self.fences),
+            shard: id.clone(),
+        };
+        let flushed = self.flush_shard(shard, &id, term, deadline).await;
+        (fenced, flushed)
+    }
+
+    async fn flush_shard(
+        &self,
+        shard: &GroupKey,
+        id: &ShardId,
+        term: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        // After the fence is up: a slot made later is refused at `locked`.
+        let cells: Vec<(String, Arc<Mutex<Option<Tracked>>>)> = self
+            .slots
+            .lock()
+            .slots
+            .iter()
+            .filter(|(key, _)| shard_id(key) == *id)
+            .map(|(key, slot)| (key.group.clone(), Arc::clone(&slot.cell)))
+            .collect();
+        let mut entries = Vec::new();
+        for (group, cell) in cells {
+            // Taking the slot waits for an operation that passed `locked`
+            // before the fence and may still be handing out (DrainBeforeFlush).
+            let lock = tokio::time::timeout_at(deadline.into(), cell.lock());
+            let mut held = lock.await.map_err(|_| BrokerError::ProposalsStalled {
+                waited: Duration::ZERO,
+            })?;
+            let Some(held) = held.as_mut() else {
+                continue;
+            };
+            let current = held.term == term && held.groups.read().tracker(&group) == Some(held.cre);
+            if !current || setting_of(held, &group) == ClaimsSetting::Durable {
+                continue;
+            }
+            entries.extend(
+                flush_ops(held, Instant::now())
+                    .into_iter()
+                    .map(|op| GroupEntry {
+                        group: group.clone(),
+                        op,
+                    }),
+            );
+        }
+        if !entries.is_empty() {
+            self.propose(shard, term, &entries).await?;
+        }
+        // Everything this leader proposed in the term, the flush last: an ack
+        // that settled a record in its tracker is in the table too.
+        self.own_applied(shard, term, deadline).await
+    }
+
     /// Once this returns, this member has applied every entry of the shard
     /// answered before it was called: a read index and the apply up to it.
     pub async fn confirm(&self, key: &GroupKey, deadline: Instant) -> Result<()> {
@@ -1110,6 +1210,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
             self.evict_idle(now);
         }
         let mut guard = slot.lock_owned().await;
+        // Checked once the slot is ours, so an operation either finished
+        // before a hand-over's drain took the slot or sees its fence.
+        if self.fences.lock().contains_key(&shard_id(key)) {
+            return Err(BrokerError::StateNotReadable(
+                crate::error::NotReadable::Refused,
+            ));
+        }
         let current_in = |fresh: &FreshGroups, guard: &Option<Tracked>| {
             guard.as_ref().is_some_and(|held| {
                 held.term == fresh.term && fresh.groups.read().tracker(&key.group) == Some(held.cre)

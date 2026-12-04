@@ -2166,3 +2166,132 @@ async fn a_claims_setting_survives_seek_and_delete() {
         .expect("configure leader");
     assert_eq!(describe(G).await, ClaimsSetting::Leader);
 }
+
+/// A planned transfer writes the standing leader-held claims before it is
+/// asked for, so the next leader holds them and hands the record to nobody
+/// else while the claim stands.
+#[tokio::test]
+async fn a_planned_transfer_keeps_a_standing_claim() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    assert_eq!(
+        fx.poll_as(1, Instant::now(), &worker).await.expect("poll"),
+        [(0, 1)]
+    );
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, later()).await;
+    flushed.expect("hand-over");
+    fx.fake().new_term();
+    drop(fenced);
+    let other = GroupConsumer::new("svc", "other", 2, false);
+    assert_eq!(
+        fx.poll_as(2, Instant::now(), &other).await.expect("poll"),
+        [(1, 1)],
+        "the next leader handed out a claim that stands"
+    );
+}
+
+/// HandOverAttempts (#3542): a record whose claim lapsed before the fence
+/// is no longer held, but its count is written with the claims, so the
+/// next leader delivers it as a second attempt.
+#[tokio::test]
+async fn a_lapsed_then_transferred_record_keeps_its_count() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    let long_ago = Instant::now()
+        .checked_sub(VIS * 2)
+        .expect("a clock this old");
+    assert_eq!(fx.poll_at(1, long_ago).await.expect("poll"), [(0, 1)]);
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, later()).await;
+    flushed.expect("hand-over");
+    fx.fake().new_term();
+    drop(fenced);
+    assert_eq!(
+        fx.poll_at(1, Instant::now()).await.expect("poll"),
+        [(0, 2)],
+        "the transfer forgot a delivery"
+    );
+}
+
+/// DrainBeforeFlush: a poll that took its slot before the fence is still
+/// handing out when the hand-over starts. The flush waits for it, so the
+/// claim it answers is written, and the next leader does not hand that
+/// record to someone else.
+#[tokio::test]
+async fn a_poll_racing_the_fence_is_in_the_flush() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    // The poll's creation advance does not apply until the gate opens, so
+    // the poll holds its slot with the claim handed out.
+    fx.set(|s| s.close_after_propose = true);
+    let advance_pending = || {
+        fx.fake()
+            .state
+            .lock()
+            .pending
+            .iter()
+            .any(|(_, entry)| matches!(entry.op, GroupOp::Advance { .. }))
+    };
+    let pending = || async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !advance_pending() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the poll's creation advance was never proposed");
+    };
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    let handed = AtomicBool::new(false);
+    let hand_over = async {
+        pending().await;
+        let handing = fx.groups.hand_over(&key(G), TERM, later()).await;
+        handed.store(true, Ordering::SeqCst);
+        handing
+    };
+    let gate = async {
+        pending().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let early = handed.load(Ordering::SeqCst);
+        fx.fake().closed.store(false, Ordering::SeqCst);
+        fx.fake().opened.notify_waiters();
+        early
+    };
+    let (polled, (fenced, flushed), early) =
+        tokio::join!(fx.poll_as(1, Instant::now(), &worker), hand_over, gate);
+    assert!(!early, "the hand-over finished before the poll in flight");
+    assert_eq!(polled.expect("poll"), [(0, 1)]);
+    flushed.expect("hand-over");
+    fx.fake().new_term();
+    drop(fenced);
+    let other = GroupConsumer::new("svc", "other", 2, false);
+    assert_eq!(
+        fx.poll_as(2, Instant::now(), &other).await.expect("poll"),
+        [(1, 1)],
+        "the flush missed a claim a poll in flight answered"
+    );
+}
+
+/// While the fence is up every operation is refused as a moved shard. A
+/// hand-over that fails, here a refused flush, lifts the fence once its
+/// guard is dropped, and the leader serves the shard's groups again.
+#[tokio::test]
+async fn a_failed_hand_over_unfences() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.set(|s| s.refuse_next = true);
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, later()).await;
+    assert!(flushed.is_err(), "a refused flush answered {flushed:?}");
+    let refused = fx.poll(G, 1).await;
+    assert!(
+        matches!(
+            refused,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a fenced poll answered {refused:?}"
+    );
+    drop(fenced);
+    assert_eq!(fx.poll(G, 1).await.expect("the fence stayed up"), vec![1]);
+}

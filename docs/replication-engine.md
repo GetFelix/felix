@@ -80,7 +80,7 @@ out through another:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
-| `engine::WriteFence` | `engine/host.rs:12` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
+| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
 | `engine::Engine` | `felix-replication/src/engine.rs:100` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:893` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
@@ -132,7 +132,7 @@ writes wait on the same commit index (`raft/cache.rs`).
 Raft elects the leader, and a term takes the place of the control plane's
 generation. A new leader opens when its blank entry commits. A follower
 refuses a stale leader's messages by term. The engine tells the broker
-through `WriteFence` callbacks (`engine/host.rs:12` `WriteFence`): `opened`, `deposed`
+through `WriteFence` callbacks (`engine/host.rs:24` `WriteFence`): `opened`, `deposed`
 and `quiesced`.
 
 A leader acknowledges on its own log only under a lease that a majority's
@@ -204,7 +204,7 @@ trait as it is now.
 | `opened(shard, generation)` | This broker leads the shard and may take writes. The default does nothing |
 | `deposed(shard, generation)` | A newer leader exists: stop taking writes. The default does nothing |
 
-The crate's own `EngineHost` trait (`engine/host.rs:28` `EngineHost`) is the
+The crate's own `EngineHost` trait (`engine/host.rs:49` `EngineHost`) is the
 two-callback view the engine uses, and `Host` adapts a `WriteFence` to it.
 
 ## Per-shard Raft behind the same traits

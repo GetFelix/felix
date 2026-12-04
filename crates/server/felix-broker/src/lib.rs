@@ -85,9 +85,9 @@ pub use cache::{CacheChangeEvent, CacheWatchFilter, CacheWatchHub, CacheWatchSub
 // Queues.
 pub use queue::{
     ClaimHolder, ClaimState, Claimed, Claims, ClaimsSetting, ConsumerGroups, CreatedBy,
-    CreationToken, DeadLetters, Folded, FreshGroups, GroupConsensus, GroupConsumer, GroupEntry,
-    GroupKey, GroupOp, GroupReader, GroupSnapshot, GroupState, GroupTable, Proposed, RaftGroups,
-    Seek, ShardGroups, TableRefused,
+    CreationToken, DeadLetters, Fenced, Folded, FreshGroups, GroupConsensus, GroupConsumer,
+    GroupEntry, GroupKey, GroupOp, GroupReader, GroupSnapshot, GroupState, GroupTable, Proposed,
+    RaftGroups, Seek, ShardGroups, TableRefused,
 };
 
 // Durability.

@@ -1679,6 +1679,84 @@ async fn a_leader_held_claim_is_redelivered_when_its_raft_leader_dies() {
     }
 }
 
+/// **A planned leadership transfer keeps a leader-held group's claims.**
+/// The leader is drained, so placement hands its leadership on. Before it
+/// asks for the transfer it writes the group's standing claims, so the new
+/// leader hands the claimed records to nobody else and the holder,
+/// reconnecting with `reclaim`, takes them back at the same attempt.
+#[tokio::test]
+#[serial]
+async fn a_planned_transfer_keeps_a_leader_held_claim() {
+    if !opted_in() {
+        return;
+    }
+    let cluster = Cluster::start(raft_cluster()).await.expect("start cluster");
+    cluster
+        .finalize_fleet_features(&["raft_consumer_groups"], Duration::from_secs(30))
+        .await
+        .expect("finalize the group feature");
+    let nodes = cluster.node_ids();
+    let leader = leader_among(&cluster, &nodes).await;
+    for payload in [b"one".as_slice(), b"two", b"three"] {
+        publish_acked(&cluster, &leader, payload).await;
+    }
+    let mut held = Vec::new();
+    while held.len() < 2 {
+        let records = cluster
+            .group_poll_as_via(&leader, STREAM, 0, "workers", "w", false, 1)
+            .await
+            .expect("poll as a member");
+        assert!(!records.is_empty(), "ran out of records: {held:?}");
+        for record in records {
+            if [b"one".as_slice(), b"two"].contains(&record.payload.as_ref()) {
+                held.push(record);
+            } else {
+                cluster
+                    .group_ack_via(&leader, STREAM, 0, "workers", record.offset)
+                    .await
+                    .expect("ack");
+            }
+        }
+    }
+
+    cluster.drain_node(&leader).await.expect("drain the leader");
+    let others: Vec<String> = nodes.into_iter().filter(|node| *node != leader).collect();
+    felix_cluster::wait::until(
+        Duration::from_secs(120),
+        "placement to move the leadership off the drained broker",
+        || async {
+            cluster.place_shards().await;
+            !leading_now(&cluster, &others).await.is_empty()
+        },
+    )
+    .await
+    .expect("the leadership moves");
+    let elected = leader_among(&cluster, &others).await;
+
+    let other = cluster
+        .group_poll_as_via(&elected, STREAM, 0, "workers", "other", false, 10)
+        .await
+        .expect("another member polls the new leader");
+    for record in &other {
+        assert!(
+            held.iter().all(|h| h.offset != record.offset),
+            "{elected} handed out a claim that stands: {record:?}"
+        );
+    }
+    let back = cluster
+        .group_poll_as_via(&elected, STREAM, 0, "workers", "w", true, 10)
+        .await
+        .expect("the holder reclaims on the new leader");
+    for h in &held {
+        let again = back
+            .iter()
+            .find(|record| record.offset == h.offset)
+            .unwrap_or_else(|| panic!("{} was not reclaimed: {back:?}", h.offset));
+        assert_eq!(again.attempts, h.attempts, "reclaiming spent an attempt");
+    }
+    cluster.shutdown().await;
+}
+
 /// **An idempotent producer keeps its sequence when its Raft leader dies.**
 /// The producer's id and sequences are in the entries, so the member
 /// elected next answers a re-send of the last batch from its own log
