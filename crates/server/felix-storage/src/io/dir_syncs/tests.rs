@@ -292,3 +292,25 @@ fn a_failure_outlives_its_log_until_the_directory_goes() {
     assert!(!tracked(&root.log()));
     assert!(crate::sim_fs::flush_failed(&root.0).is_ok());
 }
+
+/// **A directory is one entry however its path is spelled, and forgetting
+/// it spares a sibling whose name it prefixes.** `b-x` sorts between `b`
+/// and `b/c` byte by byte.
+#[cfg(feature = "sim")]
+#[test]
+fn a_directory_is_one_entry_and_forgetting_it_spares_its_siblings() {
+    let base = PathBuf::from(format!("/felix-dir-syncs-keys-{}", std::process::id()));
+    let dir = base.join("b");
+    let sibling = base.join("b-x");
+    let child = dir.join("c");
+    let _dir = track(&dir, true);
+    let _sibling = track(&sibling, true);
+    let _child = track(&child, true);
+    assert!(tracked(Path::new(&format!("{}/", dir.display()))));
+    assert!(tracked(Path::new(&format!("{}//./c", dir.display()))));
+
+    forget_under(&dir);
+    assert!(!tracked(&dir), "the directory stayed tracked");
+    assert!(!tracked(&child), "a directory below it stayed tracked");
+    assert!(tracked(&sibling), "a sibling was forgotten");
+}

@@ -44,12 +44,18 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::R
     Ok(())
 }
 
+/// [`std::fs::rename`] of a file, which forgets no directory's syncs: no
+/// directory is moved.
+#[cfg(not(feature = "sim"))]
+pub(crate) use std::fs::rename as rename_file;
+
 #[cfg(feature = "sim")]
 pub(crate) use mem::{Tree, claim, register, root_of, tree_at, unobserved, unregister};
 #[cfg(feature = "sim")]
 pub(crate) use routed::{
     File, OpenOptions, create_dir_all, metadata, note_torn_tail, read, read_dir, read_to_string,
-    remove_dir_all, remove_file, rename, sync_simulated_dir, sync_simulated_filesystem, write,
+    remove_dir_all, remove_file, rename, rename_file, sync_simulated_dir,
+    sync_simulated_filesystem, write,
 };
 
 use std::path::Path;

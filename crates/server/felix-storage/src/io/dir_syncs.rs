@@ -6,22 +6,56 @@
 //! dropped, until the directory is removed or moved aside ([`forget_under`]).
 //! So the map holds the live logs and the few directories that failed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Default)]
 struct Syncs {
     next: u64,
-    dirs: BTreeMap<PathBuf, Dir>,
+    /// By [`key`]: compared byte by byte, as a `Path` compared component by
+    /// component would cost every commit file write thousands of
+    /// instructions.
+    dirs: BTreeMap<OsString, Dir>,
+}
+
+/// `dir` as the map's key: its bytes, normalized only when it has a
+/// repeated or trailing separator or a `.` component, which no log's
+/// directory has.
+fn key(dir: &Path) -> Cow<'_, OsStr> {
+    let bytes = dir.as_os_str().as_encoded_bytes();
+    let mut plain =
+        !(bytes.len() > 1 && bytes.ends_with(b"/")) && bytes != b"." && !bytes.starts_with(b"./");
+    let mut at = 0;
+    while plain && let Some(slash) = bytes[at..].iter().position(|&byte| byte == b'/') {
+        let next = at + slash + 1;
+        plain = match bytes.get(next) {
+            Some(b'/') => false,
+            Some(b'.') => !matches!(bytes.get(next + 1), None | Some(b'/')),
+            _ => true,
+        };
+        at = next;
+    }
+    if plain {
+        Cow::Borrowed(dir.as_os_str())
+    } else {
+        Cow::Owned(dir.components().collect::<PathBuf>().into_os_string())
+    }
 }
 
 struct Dir {
+    /// Its key, shared with the tickets of its syncs.
+    key: Arc<OsStr>,
     /// The logs alive that opened it, closed or not: a closed log's clones
     /// can still sync it.
     handles: usize,
-    running: BTreeSet<u64>,
+    /// Ascending: ids only grow, and one taken over from an older log is
+    /// older than any this log starts.
+    running: Vec<u64>,
     /// Syncs that passed and wait for the syncs they overlapped.
     waiting: usize,
     /// When it was first tracked, so a sync started before the directory
@@ -39,6 +73,21 @@ impl Dir {
         self.failed_at > self.cleared
     }
 
+    /// Take `id` off the running syncs; false if it was not there.
+    fn stop(&mut self, id: u64) -> bool {
+        match self.running.iter().position(|&running| running == id) {
+            Some(at) => {
+                self.running.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn running_before(&self, end: u64) -> bool {
+        self.running.first().is_some_and(|&first| first < end)
+    }
+
     fn unused(&self) -> bool {
         self.handles == 0 && !self.failed() && self.running.is_empty() && self.waiting == 0
     }
@@ -50,21 +99,21 @@ static SYNCS: LazyLock<(parking_lot::Mutex<Syncs>, parking_lot::Condvar)> =
 /// Tracks a directory's syncs until dropped. Held by the log that opened it.
 #[derive(Debug)]
 pub(crate) struct TrackedDir {
-    dir: PathBuf,
+    dir: Arc<OsStr>,
     epoch: u64,
 }
 
 impl Drop for TrackedDir {
     fn drop(&mut self) {
         let mut syncs = SYNCS.0.lock();
-        if let Some(tracked) = syncs.dirs.get_mut(&self.dir)
+        if let Some(tracked) = syncs.dirs.get_mut(&*self.dir)
             && tracked.epoch == self.epoch
         {
             tracked.handles -= 1;
             // Kept while a sync runs, so a log opened there next still
             // waits for it.
             if tracked.unused() {
-                syncs.dirs.remove(&self.dir);
+                syncs.dirs.remove(&*self.dir);
             }
         }
     }
@@ -78,9 +127,11 @@ pub(super) fn track(dir: &Path, keep_failure: bool) -> TrackedDir {
     let mut syncs = SYNCS.0.lock();
     let seq = syncs.next;
     syncs.next += 1;
-    let tracked = syncs.dirs.entry(dir.to_path_buf()).or_insert(Dir {
+    let dir = key(dir).into_owned();
+    let tracked = syncs.dirs.entry(dir.clone()).or_insert_with(|| Dir {
+        key: Arc::from(dir),
         handles: 0,
-        running: BTreeSet::new(),
+        running: Vec::new(),
         waiting: 0,
         epoch: seq,
         failed_at: seq,
@@ -91,7 +142,7 @@ pub(super) fn track(dir: &Path, keep_failure: bool) -> TrackedDir {
         tracked.cleared = tracked.failed_at;
     }
     TrackedDir {
-        dir: dir.to_path_buf(),
+        dir: Arc::clone(&tracked.key),
         epoch: tracked.epoch,
     }
 }
@@ -99,7 +150,7 @@ pub(super) fn track(dir: &Path, keep_failure: bool) -> TrackedDir {
 std::thread_local! {
     /// Directories whose open is under way on this thread, with the failure
     /// it clears: `(dir, epoch, cleared)`. See [`track_opening`].
-    static OPENING: std::cell::RefCell<Vec<(PathBuf, u64, u64)>> =
+    static OPENING: std::cell::RefCell<Vec<(Arc<OsStr>, u64, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -109,7 +160,7 @@ std::thread_local! {
 /// sync the directory, and nothing has taken care of what the failure
 /// dropped.
 pub(crate) struct Opening {
-    dir: PathBuf,
+    dir: Arc<OsStr>,
     epoch: u64,
     clears: u64,
     /// The syncs it clears are this thread's.
@@ -120,7 +171,7 @@ impl Opening {
     /// The open took care of the failure: clear it for every sync.
     pub(crate) fn succeeded(self) {
         let mut syncs = SYNCS.0.lock();
-        if let Some(tracked) = syncs.dirs.get_mut(&self.dir)
+        if let Some(tracked) = syncs.dirs.get_mut(&*self.dir)
             && tracked.epoch == self.epoch
         {
             tracked.cleared = tracked.cleared.max(self.clears);
@@ -140,10 +191,12 @@ impl Drop for Opening {
 /// once it gets through: see [`Opening`].
 pub(super) fn track_opening(dir: &Path) -> (TrackedDir, Opening) {
     let tracked = track(dir, true);
-    let clears = SYNCS.0.lock().dirs[dir].failed_at;
-    OPENING.with_borrow_mut(|opening| opening.push((dir.to_path_buf(), tracked.epoch, clears)));
+    let clears = SYNCS.0.lock().dirs[&*tracked.dir].failed_at;
+    OPENING.with_borrow_mut(|opening| {
+        opening.push((Arc::clone(&tracked.dir), tracked.epoch, clears));
+    });
     let opening = Opening {
-        dir: dir.to_path_buf(),
+        dir: Arc::clone(&tracked.dir),
         epoch: tracked.epoch,
         clears,
         _thread: std::marker::PhantomData,
@@ -154,12 +207,18 @@ pub(super) fn track_opening(dir: &Path) -> (TrackedDir, Opening) {
 /// Forget `path` and every directory below it: it was removed or moved
 /// aside, so what is made there next is a new directory.
 pub(crate) fn forget_under(path: &Path) {
+    let path = key(path);
+    let base = path.as_encoded_bytes();
+    let base = base.strip_suffix(b"/").unwrap_or(base);
     let mut syncs = SYNCS.0.lock();
-    let gone: Vec<PathBuf> = syncs
+    // Every key that starts with `base` sorts together, `base/...` among
+    // them; only those are below it.
+    let gone: Vec<OsString> = syncs
         .dirs
-        .range(path.to_path_buf()..)
+        .range::<OsStr, _>((Bound::Included(&*path), Bound::Unbounded))
         .map(|(dir, _)| dir)
-        .take_while(|dir| dir.starts_with(path))
+        .take_while(|dir| dir.as_encoded_bytes().starts_with(base))
+        .filter(|dir| matches!(dir.as_encoded_bytes().get(base.len()), None | Some(b'/')))
         .cloned()
         .collect();
     if gone.is_empty() {
@@ -176,7 +235,7 @@ pub(crate) fn forget_under(path: &Path) {
 /// the sync may have taken an error nobody saw, and a sync waiting on it
 /// must not wait forever.
 pub(super) struct Ticket {
-    dir: PathBuf,
+    dir: Arc<OsStr>,
     id: u64,
     epoch: u64,
     /// The directory's `cleared` when it started. A later open that clears
@@ -193,8 +252,8 @@ impl Drop for Ticket {
         let mut syncs = SYNCS.0.lock();
         let failed_at = syncs.next;
         syncs.next += 1;
-        if let Some(tracked) = ours(&mut syncs, &self.dir, self)
-            && tracked.running.remove(&self.id)
+        if let Some(tracked) = ours(&mut syncs, self)
+            && tracked.stop(self.id)
         {
             tracked.failed_at = failed_at;
             SYNCS.1.notify_all();
@@ -206,16 +265,16 @@ impl Drop for Ticket {
 pub(super) fn started(dir: &Path) -> Option<Ticket> {
     let mut syncs = SYNCS.0.lock();
     let id = syncs.next;
-    let tracked = syncs.dirs.get_mut(dir)?;
-    tracked.running.insert(id);
+    let tracked = syncs.dirs.get_mut(&*key(dir))?;
+    tracked.running.push(id);
     let opening = OPENING.with_borrow(|opening| {
         opening
             .iter()
-            .find(|(opened, epoch, _)| opened == dir && *epoch == tracked.epoch)
+            .find(|(opened, epoch, _)| Arc::ptr_eq(opened, &tracked.key) && *epoch == tracked.epoch)
             .map(|(_, _, clears)| *clears)
     });
     let ticket = Ticket {
-        dir: dir.to_path_buf(),
+        dir: Arc::clone(&tracked.key),
         id,
         epoch: tracked.epoch,
         cleared: opening.map_or(tracked.cleared, |clears| clears.max(tracked.cleared)),
@@ -243,36 +302,39 @@ pub(super) fn finished(
     let end = syncs.next;
     syncs.next += 1;
     let passed = matches!(synced, Ok(Ok(())));
-    let Some(tracked) = ours(&mut syncs, dir, &ticket) else {
+    let Some(tracked) = ours(&mut syncs, &ticket) else {
         return synced;
     };
-    tracked.running.remove(&ticket.id);
+    tracked.stop(ticket.id);
     if matches!(synced, Ok(Err(_))) {
         tracked.failed_at = end;
     }
     done.notify_all();
     if !passed {
         if tracked.unused() {
-            syncs.dirs.remove(dir);
+            syncs.dirs.remove(&*ticket.dir);
         }
         return synced;
     }
     // Only the syncs that started before this one ended, whichever log
     // owns the directory now: one of them may have taken the error for
     // what this sync covered.
-    tracked.waiting += 1;
-    while ours(&mut syncs, dir, &ticket)
-        .is_some_and(|tracked| tracked.running.range(..end).next().is_some())
-    {
-        done.wait(&mut syncs);
-    }
-    let Some(tracked) = ours(&mut syncs, dir, &ticket) else {
-        return synced;
+    let tracked = if tracked.running_before(end) {
+        tracked.waiting += 1;
+        while ours(&mut syncs, &ticket).is_some_and(|tracked| tracked.running_before(end)) {
+            done.wait(&mut syncs);
+        }
+        let Some(tracked) = ours(&mut syncs, &ticket) else {
+            return synced;
+        };
+        tracked.waiting -= 1;
+        tracked
+    } else {
+        tracked
     };
-    tracked.waiting -= 1;
     let failed = tracked.failed_at > ticket.cleared;
     if tracked.unused() {
-        syncs.dirs.remove(dir);
+        syncs.dirs.remove(&*ticket.dir);
     }
     if failed {
         return Ok(Err(io::Error::other(format!(
@@ -285,17 +347,17 @@ pub(super) fn finished(
 
 /// The entry `ticket`'s sync counts toward. `None` once the directory was
 /// forgotten: what the sync covered is gone.
-fn ours<'a>(syncs: &'a mut Syncs, dir: &Path, ticket: &Ticket) -> Option<&'a mut Dir> {
+fn ours<'a>(syncs: &'a mut Syncs, ticket: &Ticket) -> Option<&'a mut Dir> {
     syncs
         .dirs
-        .get_mut(dir)
+        .get_mut(&*ticket.dir)
         .filter(|tracked| tracked.epoch == ticket.epoch)
 }
 
 /// Whether `dir` is tracked, for a test.
 #[cfg(all(test, feature = "sim"))]
 pub(crate) fn tracked(dir: &Path) -> bool {
-    SYNCS.0.lock().dirs.contains_key(dir)
+    SYNCS.0.lock().dirs.contains_key(&*key(dir))
 }
 
 #[cfg(test)]

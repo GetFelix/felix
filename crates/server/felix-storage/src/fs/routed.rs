@@ -364,6 +364,12 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result
     Ok(())
 }
 
+/// [`rename`] of a file, which forgets no directory's syncs: no directory
+/// is moved.
+pub(crate) fn rename_file(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    rename_routed(from.as_ref(), to.as_ref())
+}
+
 fn rename_routed(from: &Path, to: &Path) -> io::Result<()> {
     match (mem::route(from), mem::route(to)) {
         (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.tree, &b.tree) => {

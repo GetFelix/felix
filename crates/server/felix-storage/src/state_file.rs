@@ -35,7 +35,7 @@ pub(crate) fn store_at(
         crate::io::sync_all_at(site, &file)?;
     }
     step()?;
-    crate::fs::rename(&temporary, &path)?;
+    crate::fs::rename_file(&temporary, &path)?;
     step()?;
     crate::io::sync_dir(dir)
 }
@@ -52,7 +52,7 @@ pub(crate) fn store_through_faults(dir: &Path, name: &str, bytes: &[u8]) -> io::
         crate::io::write_all(&file, bytes)?;
         crate::io::sync_all(&file)?;
     }
-    crate::fs::rename(&temporary, &path)?;
+    crate::fs::rename_file(&temporary, &path)?;
     crate::io::sync_dir(dir)
 }
 
