@@ -501,6 +501,7 @@ async fn a_commit_at_the_purged_id_is_kept_at_open() {
     raft.save_committed(Some(log_id(1, 2)))
         .await
         .expect("committed");
+    raft.frame_store().commit_written().await;
     raft.purge(log_id(1, 2)).await.expect("purge");
     let saved = saved_committed(dir.path()).expect("saved");
     assert_eq!(saved.0, 3);
@@ -531,6 +532,7 @@ async fn a_commit_held_back_by_the_interval_is_written_later_and_at_close() {
     raft.save_committed(Some(log_id(1, 1)))
         .await
         .expect("first");
+    raft.frame_store().commit_written().await;
     raft.save_committed(Some(log_id(1, 3)))
         .await
         .expect("second");
@@ -555,6 +557,42 @@ async fn a_commit_held_back_by_the_interval_is_written_later_and_at_close() {
     );
 }
 
+/// **`save_committed` never waits on the commit file's write.** openraft
+/// awaits it before it applies, so a leader whose disk is slow or failing
+/// would otherwise hold back, or stop before answering, an entry its
+/// followers already hold. The write is held here by the fence, which every
+/// change to the directory takes; it lands once that goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_save_returns_while_its_write_is_held() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let holder = std::thread::spawn({
+        let inner = Arc::clone(&store.inner);
+        move || {
+            let _fence = inner.fence.write();
+            held.0.send(()).expect("held");
+            let _ = release.1.recv();
+        }
+    });
+    held.1.recv().expect("the fence is held");
+    let saved = tokio::time::timeout(
+        Duration::from_secs(2),
+        RaftStore::save_committed(&store, 4, 1),
+    )
+    .await;
+    drop(release.0);
+    holder.join().expect("holder");
+    saved
+        .expect("the save waited on the commit file's write")
+        .expect("save");
+    assert_eq!(RaftStore::committed(&store), (5, 1));
+    assert!(
+        until(|| saved_committed(dir.path()).is_ok_and(|saved| saved == (5, 1))).await,
+        "the commit was never written"
+    );
+}
+
 /// The vote and the commit id come back after a reopen, and a commit id
 /// above what the log kept is lowered to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -570,6 +608,7 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
     raft.save_committed(Some(log_id(1, 2)))
         .await
         .expect("committed");
+    raft.frame_store().commit_written().await;
     raft.frame_store().crash_for_tests();
     drop(raft);
 

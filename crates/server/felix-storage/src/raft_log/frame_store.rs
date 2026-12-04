@@ -184,6 +184,10 @@ struct Inner {
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
+    /// Held across each write of the commit file, so the last one to land
+    /// is of the newest id. `committed` is never held across one: every
+    /// `save_committed` and read takes it.
+    commit_write: parking_lot::Mutex<()>,
     /// Taken under `log`, so it changes in the log's order.
     producers: parking_lot::Mutex<FrameProducers>,
     /// The trims, taken under `log` when they change. `head_floor` and
@@ -396,6 +400,7 @@ impl FrameStore {
                 saved_at: None,
                 on_disk: committed,
             }),
+            commit_write: parking_lot::Mutex::new(()),
             producers: parking_lot::Mutex::new(producers),
             head: parking_lot::Mutex::new(head),
             head_floor: AtomicU64::new(0),
@@ -526,14 +531,15 @@ impl FrameStore {
         // the two can be run again.
         self.blocking(move |inner| {
             inner.check_usable()?;
-            let mut committed = inner.committed.lock();
-            if committed.on_disk != (point, below) {
+            let _writing = inner.commit_write.lock();
+            if inner.committed.lock().on_disk != (point, below) {
                 inner.poison_on_sync_failure(
                     "the commit file",
                     store_committed(&inner.dir, point, below),
                 )?;
-                committed.on_disk = (point, below);
             }
+            let mut committed = inner.committed.lock();
+            committed.on_disk = (point, below);
             committed.offset = point;
             committed.generation = below;
             Ok(())
@@ -821,6 +827,21 @@ impl FrameStore {
         self.inner.stop();
     }
 
+    /// Wait until the commit file holds the id in memory: `save_committed`
+    /// writes it behind the call.
+    #[cfg(test)]
+    pub(crate) async fn commit_written(&self) {
+        loop {
+            {
+                let committed = self.inner.committed.lock();
+                if committed.on_disk == (committed.offset, committed.generation) {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     /// Move the commit offset in memory and leave what is saved, which
     /// nothing outside a test can do.
     #[cfg(test)]
@@ -885,14 +906,17 @@ impl FrameStore {
 impl Inner {
     /// Write the commit id as it stands, if the file holds another.
     fn persist_commit(&self) -> Result<()> {
-        let mut committed = self.committed.lock();
-        let now = (committed.offset, committed.generation);
-        if committed.on_disk != now {
+        let _writing = self.commit_write.lock();
+        let (now, on_disk) = {
+            let committed = self.committed.lock();
+            ((committed.offset, committed.generation), committed.on_disk)
+        };
+        if on_disk != now {
             self.poison_on_sync_failure(
                 "the commit file",
                 store_committed(&self.dir, now.0, now.1),
             )?;
-            committed.on_disk = now;
+            self.committed.lock().on_disk = now;
         }
         Ok(())
     }
@@ -1621,6 +1645,23 @@ impl FrameStore {
         }
     }
 
+    /// Write the commit file on the blocking pool, behind the caller.
+    /// openraft awaits `save_committed` before it applies, so a slow or
+    /// failing write there would hold back an entry a majority already
+    /// holds, and a failed one would stop the group before it answers. A
+    /// failed flush poisons the log from here instead.
+    fn write_commit_now(&self) {
+        let inner = Arc::downgrade(&self.inner);
+        drop(felix_common::blocking::spawn(move || {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            if let Ok(_fence) = inner.fenced() {
+                let _ = inner.persist_commit();
+            }
+        }));
+    }
+
     /// A commit the interval held back is written once it passes, so a
     /// group that goes quiet leaves the file at its last commit.
     fn write_commit_later(&self) {
@@ -2195,15 +2236,12 @@ impl RaftStore for FrameStore {
             }
             due
         };
-        if !write {
+        if write {
+            self.write_commit_now();
+        } else {
             self.write_commit_later();
-            return Ok(());
         }
-        self.blocking(move |inner| {
-            let _fence = inner.fenced()?;
-            inner.persist_commit()
-        })
-        .await
+        Ok(())
     }
 }
 

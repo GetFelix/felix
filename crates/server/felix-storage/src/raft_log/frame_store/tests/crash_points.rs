@@ -388,6 +388,7 @@ async fn a_process_crash_at_each_step_of_a_seal_keeps_every_written_entry() {
             RaftStore::save_committed(&store, last, generation)
                 .await
                 .expect("save");
+            store.commit_written().await;
             sim_fs::process_died(&sim.0);
             // The dead process's flush stays where it stopped while the
             // new one opens, and goes, poisoned, even if a check fails.
