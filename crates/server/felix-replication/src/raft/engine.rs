@@ -270,6 +270,21 @@ impl RaftEngine {
         group.confirm_read(term).await
     }
 
+    /// Wait until this broker has applied every write of `shard` it
+    /// committed or answered in `term` before the call, with no read-index
+    /// round: unlike [`Self::confirm_read`] it does not show that this
+    /// broker still leads. For a reader whose own write, proposed in `term`
+    /// and answered once applied, proves that instead.
+    pub async fn applied_own_term(&self, shard: &ShardKey, term: u64) -> Result<(), CommitError> {
+        let Some(group) = self.runtime.group(shard) else {
+            return Err(CommitError::LeadershipLost {
+                what: "read",
+                detail: NO_GROUP,
+            });
+        };
+        group.applied_own_term(term).await
+    }
+
     /// A transfer of `shard`'s leadership away from this broker is about
     /// to be asked for. The lease for the term is given up and the shard
     /// closes (`deposed`) before this returns. Both come back only in a

@@ -16,12 +16,13 @@
 //!   of another group never voids a group still closing its first run.
 //! - A dead letter is written before the advance over it.
 //! - Hydrate and every operation first wait for the shard's last proposed
-//!   group entry, which a timed-out write leaves unanswered. An ack on a
-//!   current tracker does not: its own entries follow that one in the log.
-//!   While its term is still served it skips the read index as well, since
-//!   its entries are bound to that term and answered only once applied.
-//!   One that writes nothing takes the read index, and waits for this
-//!   leader's own entries in flight, before it answers.
+//!   group entry, which a timed-out write leaves unanswered. An ack or a
+//!   poll on a current tracker does not: its own entries follow that one in
+//!   the log. While its term is still served it skips the read index as
+//!   well, since its entries are bound to that term and answered only once
+//!   applied; a poll still waits for this member to apply what it
+//!   acknowledged. One that writes nothing takes the read index, and waits
+//!   for this leader's own entries in flight, before it answers.
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
 //! - A poll answers only once a claim entry for what it hands out has
@@ -60,6 +61,17 @@ pub trait GroupConsensus: Send + Sync {
     /// applied so far, with no read-index round: nothing says another
     /// leader has not been elected since. `None` when it serves none.
     fn leading(&self, key: &GroupKey) -> Option<FreshGroups>;
+
+    /// Wait, until `deadline`, for this member to have applied every write
+    /// of the shard it committed or answered in `term` before the call, with
+    /// no read-index round. Refused unless it still serves `term`. Unlike
+    /// [`Self::fresh`] this says nothing about another leader.
+    fn caught_up(
+        &self,
+        key: &GroupKey,
+        term: u64,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Append `entries` to the shard's log, in order at consecutive
     /// indexes, all or none, without waiting for them to commit. Refused
@@ -177,7 +189,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// shard. Gives up waiting for the shard at `deadline`.
     ///
     /// `committed` gives one past the last committed record. It is asked
-    /// only after the read index, so the poll hands out every record
+    /// only after the read index, or on a current tracker once this member
+    /// has applied what it acknowledged, so the poll hands out every record
     /// acknowledged before it began, and still nothing above the commit.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_below(
@@ -191,18 +204,25 @@ impl<C: GroupConsensus> RaftGroups<C> {
         visibility: Option<Duration>,
         deadline: Instant,
     ) -> Result<Vec<Claimed>> {
-        let poll = || {
+        let poll = |wait| {
             self.poll_once(
-                key, log, &committed, max, now, consumer, visibility, deadline,
+                key, log, &committed, max, now, consumer, visibility, deadline, wait,
             )
         };
-        match poll().await {
+        let polled = match poll(Await::Own).await {
+            // Only an applied entry bound to the term proves it. A poll that
+            // wrote none, whatever it returned, needs the read index.
+            Ok((_, read, wrote)) if needs_read_index(read, wrote) => poll(Await::All).await,
+            polled => polled,
+        };
+        match polled {
             // A delete of another group voided this one's hydrate before its
             // creation committed. Nothing went out; a fresh hydrate is after
             // that delete.
-            Err(BrokerError::GroupClaimLapsed { .. }) => poll().await,
+            Err(BrokerError::GroupClaimLapsed { .. }) => poll(Await::All).await,
             polled => polled,
         }
+        .map(|(claimed, ..)| claimed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -216,8 +236,18 @@ impl<C: GroupConsensus> RaftGroups<C> {
         consumer: Option<&GroupConsumer>,
         visibility: Option<Duration>,
         deadline: Instant,
-    ) -> Result<Vec<Claimed>> {
-        let (_fresh, mut guard) = self.current(key, deadline).await?;
+        wait: Await,
+    ) -> Result<(Vec<Claimed>, Read, bool)> {
+        // A current tracker skips the read index, as an ack does: the claim
+        // entry this poll answers on is bound to the term and answered once
+        // applied, so it proves the term. A poll that wrote no entry is taken
+        // again with the read index (`poll_below`).
+        let (fresh, mut guard, read) = self.current_with(key, wait, deadline).await?;
+        if read == Read::Skipped {
+            // What the read index would cover here: every publish this
+            // leader acknowledged before the poll, early acks included.
+            self.consensus.caught_up(key, fresh.term, deadline).await?;
+        }
         // After the read index `current` ran, not before: a bound taken
         // first misses a publish acknowledged ahead of its commit.
         let committed = committed()?;
@@ -235,6 +265,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
         held.tracker.set_max_in_flight(max_in_flight);
 
         let mut claimed: Vec<Claimed> = Vec::new();
+        // Set once an entry of this term has applied.
+        let mut wrote = false;
         let mut bytes = 0usize;
         let mut page: Option<(u64, ReadPage)> = None;
         loop {
@@ -259,6 +291,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                     }
                     return Err(err);
                 }
+                wrote = true;
             }
             let held = guard
                 .as_mut()
@@ -359,6 +392,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 }
                 return Err(err);
             }
+            wrote = true;
             guard.as_mut().expect("applied").created = true;
         }
         if !claimed.is_empty() {
@@ -385,8 +419,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 }
                 return Err(err);
             }
+            wrote = true;
         }
-        Ok(claimed)
+        Ok((claimed, read, wrote))
     }
 
     /// Finish one record. Answered once the entries it wrote have applied.
@@ -1239,6 +1274,12 @@ struct Pending {
 enum Settled {
     Acked,
     Dead,
+}
+
+/// Whether a poll's answer needs a read index. Skipping one is safe only
+/// when the poll wrote an entry bound to the term, whatever it returned.
+fn needs_read_index(read: Read, wrote: bool) -> bool {
+    read == Read::Skipped && !wrote
 }
 
 fn shard_id(key: &GroupKey) -> ShardId {
