@@ -453,6 +453,36 @@ async fn a_dead_letter_is_written_before_the_advance_over_it() {
     );
 }
 
+/// An ack of a dead letter is refused and leaves it listed: answered OK, a
+/// redrive would hand out a record the consumer was told is settled (#3595).
+/// A duplicate ack of a settled record is still answered OK.
+#[tokio::test]
+async fn an_ack_of_a_dead_letter_is_refused() {
+    let fx = fixture(1);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert_eq!(fx.dead(G), vec![0]);
+    assert!(matches!(
+        fx.groups.ack(&key(G), 0, later()).await,
+        Err(BrokerError::GroupClaimLapsed { offset: 0 })
+    ));
+    assert_eq!(fx.dead(G), vec![0], "an ack dropped a dead letter");
+    fx.groups
+        .ack(&key(G), 1, later())
+        .await
+        .expect("duplicate ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+}
+
 /// Req (e): a redrive whose wait timed out is applied before a tracker
 /// hydrated afresh in the same term reads the table, so the redriven record
 /// is owed rather than lost.

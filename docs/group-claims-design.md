@@ -33,31 +33,31 @@ new incarnation's first hand-out it writes the creation `Advance`
 (`queue/raft.rs:379` `GroupOp::Advance`). Then it writes one `GroupOp::Claim` entry naming every record
 it hands out, with the holder, the attempt counts and the visibility, and
 answers only once that entry has applied (`queue/raft.rs:412` `write_held`). An extension writes
-a one-record `Claim` the same way (`queue/raft.rs:562` `GroupOp::Claim`).
+a one-record `Claim` the same way (`queue/raft.rs:575` `GroupOp::Claim`).
 
 The table keeps every standing claim until the cursor passes it, a dead letter
-replaces it, or a seek voids it (`queue/table.rs:41` `claims`, `:133` `claims`). Nacks are not
+replaces it, or a seek voids it (`queue/table.rs:42` `claims`, `:147` `claims`). Nacks are not
 written, so their records stay in the table as claims. A new leader rebuilds every table claim as held for its full
-visibility from the moment it hydrates (`queue/raft.rs:1121` `visibility_ms`), with its attempt
+visibility from the moment it hydrates (`queue/raft.rs:1134` `visibility_ms`), with its attempt
 count, on connection 0 so a named member's `reclaim` takes it back
-(`queue/tracker.rs:513` `restore_claim`). The snapshot carries the claims and the acks (table version 3,
-`queue/table.rs:249` `TABLE_VERSION`).
+(`queue/tracker.rs:513` `restore_claim`). The snapshot carries the claims, acks, counts and settings (table version 4,
+`queue/table.rs:293` `TABLE_VERSION`).
 
-Nacks and delayed nacks are leader memory already (`queue/raft.rs:513` `nack`).
+Nacks and delayed nacks are leader memory already (`queue/raft.rs:526` `nack`).
 An ack is not: every ack answered OK is durable, so it is never handed out
 again, even after a change of leader. An ack that closes a run writes the
 `Advance`; one that closes no run and is at or above the table's cursor (an
 ack above a gap, or of a redriven dead letter there) writes a `GroupOp::Ack`
 (op 8) of its own, which the table keeps until the cursor passes it and a new
-leader takes as settled (`queue/raft.rs:853` `GroupOp::Ack`, `queue/table.rs:223` `GroupOp::Ack`,
-`queue/raft.rs:1103` `acked`). The ack is answered only after that entry has applied.
+leader takes as settled (`queue/raft.rs:866` `GroupOp::Ack`, `queue/table.rs:245` `GroupOp::Ack`,
+`queue/raft.rs:1116` `acked`). The ack is answered only after that entry has applied.
 
 The ack proposes its entries while it holds the group's slot and waits for
 them after releasing it (`queue/raft.rs:434` `ack`), so acks on one group commit
 together instead of one commit apart. Apply is in log order, and an entry of
 a term commits only with every earlier one, so once the ack's last entry has
 applied, everything the leader proposed before it has too; an entry a new
-leader cuts fails the wait (`queue/raft.rs:928` `applied_kept`). The next ack on a current
+leader cuts fails the wait (`queue/raft.rs:941` `applied_kept`). The next ack on a current
 tracker skips the wait for the leader's earlier entries for the same reason;
 a hydrate still waits for all of them, since it reads the table.
 
@@ -217,7 +217,7 @@ writes the setting into a shard-level map, `settings: BTreeMap<String,
 Claims>`, and nothing else. It never creates a group and never touches a
 group's token, cursor or claims, so writes in flight from the current tracker
 still apply. A group the table does not hold is still new to `seek if_new`
-(`queue/raft.rs:671` `if_new`) when it has a setting, and a hydrate of an absent group
+(`queue/raft.rs:673` `if_new`) when it has a setting, and a hydrate of an absent group
 reads its setting from the map. Only names someone configured have an entry,
 so the map is bounded by operator action.
 
@@ -270,8 +270,12 @@ answered only while it led. `durable`: today's one-record `Claim`.
 
 Unchanged in both modes, with two exceptions below. An ack writes the `Advance` it closes, or an `Ack`
 when it is above a gap (and `FinishRedrive` for a redriven record), and
-answers once applied, so an acknowledged ack is never handed out again. Nacks stay leader memory. A dead letter
-is written before the advance over it. Seek and delete are durable and void
+answers once applied, so an acknowledged ack is never handed out again. An
+ack of a listed dead letter is refused with `GroupClaimLapsed`, so a redrive
+never hands out a record the consumer was told is settled (#3595). It cannot
+drop the letter instead: an ack names only the offset, and discarding takes
+`group.manage`. Nacks stay leader
+memory. A dead letter is written before the advance over it. Seek and delete are durable and void
 every claim, leader-held or durable.
 
 **A refused settle is rolled back.** The settle path changes the tracker
@@ -299,7 +303,7 @@ engine closes the term before it returns, so the tracker ends with the term.
 
 **A stale ack does not finish a redrive.** An ack of a redriven record
 that has not been handed out since the redrive is refused as
-`group_claim_lapsed` and writes nothing (`queue/raft.rs:443` `delivered_since_redrive`). It comes from a consumer
+`group_claim_lapsed` and writes nothing (`queue/raft.rs:456` `delivered_since_redrive`). It comes from a consumer
 that held the record before it was dead-lettered, and taking it would write
 `FinishRedrive` and end the redrive with no delivery. "Handed out since"
 means a claim in flight or a count; a dead letter and a redrive both clear
@@ -340,7 +344,7 @@ A new leader hydrates the tracker from the table, as today:
 
 - the cursor, dead letters above it settled, redriven records owed;
 - every table claim, in both modes, restored for its full visibility from
-  now on connection 0, as today (`queue/raft.rs:1122` `restore_claim`). In a `durable` group
+  now on connection 0, as today (`queue/raft.rs:1135` `restore_claim`). In a `durable` group
   that is every claim answered. In a `leader` group it is what a hand-over
   or a switch from `durable` left there;
 - each record's attempt count is the larger of its table claim's `attempts`
@@ -367,7 +371,7 @@ standing claims and the counts of records already delivered (#3542).
 move, a drain, a rolling restart) is not a crash: the old leader knows its
 claims. Before it transfers, it fences the shard: a per-shard flag that
 `locked` checks after taking the slot, so it covers slots that already exist
-and the ones `locked` creates on demand (`queue/raft.rs:1011` `Slot`). A fenced
+and the ones `locked` creates on demand (`queue/raft.rs:1024` `Slot`). A fenced
 operation answers a retryable not-leader error. A poll or extension that
 passed `locked` before the flag was set may still be handing out, so after
 setting the flag the leader takes each existing slot lock once, which waits
@@ -403,22 +407,22 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 
 | Site | When | Leader-held rule |
 |---|---|---|
-| `write_held`, `queue/raft.rs:894` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:144` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
-| `write_held`, `queue/raft.rs:818` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
-| `seek`, `queue/raft.rs:695` `write` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
-| `seek`, `queue/raft.rs:704` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
-| `delete`, `queue/raft.rs:745` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
-| `locked`, `queue/raft.rs:983` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:490` `tracker`), and an applied seek or delete leaves the registry as it was. |
-| `ShardGroups::apply`, `queue/table.rs:480` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
+| `write_held`, `queue/raft.rs:897` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:144` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
+| `write_held`, `queue/raft.rs:831` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
+| `seek`, `queue/raft.rs:708` `write` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
+| `seek`, `queue/raft.rs:717` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
+| `delete`, `queue/raft.rs:758` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
+| `locked`, `queue/raft.rs:996` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:489` `tracker`), and an applied seek or delete leaves the registry as it was. |
+| `ShardGroups::apply`, `queue/table.rs:582` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:141` `reset`, `:1265` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading; a stream member refuses installs today. Assert it. |
-| `ShardGroups::end_term`, `queue/table.rs:509` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
+| `ShardGroups::end_term`, `queue/table.rs:614` `end_term` | no caller outside tests | Keep it that way or call it only from `deposed`. |
 | `step_down` from `deposed`, `shards/raft.rs:` `step_down` | term over | Safe. |
-| `saw_term`, `queue/raft.rs:1169` `saw_term` | trackers of an older term | Safe. |
-| `evict_idle`, `queue/raft.rs:1150` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
+| `saw_term`, `queue/raft.rs:1182` `saw_term` | trackers of an older term | Safe. |
+| `evict_idle`, `queue/raft.rs:1163` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
 **The fold untracks on seek and delete.** `locked` keeps a tracker while its
 term is the one served and the registry holds its token, and the registry is cleared only when the fold
-drops an entry carrying that token (`queue/table.rs:480` `apply`). A seek or delete
+drops an entry carrying that token (`queue/table.rs:585` `apply`). A seek or delete
 that applies after an unsettled answer leaves it alone, so a kept tracker
 would go on serving from the old cursor, and in `leader` mode nothing it
 writes would be checked by the fold. So `ShardGroups::apply` untracks the
@@ -430,7 +434,7 @@ the rule sits where the state changes and covers every reader of the
 registry. `seek` re-tracks its new incarnation after its own write applies,
 as it does today.
 
-`release` (`queue/raft.rs:1203` `release`) drops only a slot whose tracker is already
+`release` (`queue/raft.rs:1216` `release`) drops only a slot whose tracker is already
 gone. The snapshot-build fold at `raft/machine.rs:832` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
@@ -448,7 +452,7 @@ claim lapses, in any term, because the next leader restores it.
 `DeadLetter` and the `Advance` over it are written before any poll answers,
 so a dead letter is never lost and never redelivered. A dead letter whose
 advance did not commit before the leader changed is settled on hydrate
-(`queue/raft.rs:1100-1102` `dead`), unchanged. With `Attempts` entries a record that has been
+(`queue/raft.rs:1114` `dead`), unchanged. With `Attempts` entries a record that has been
 retried keeps its count, so the bound is `FELIX_GROUP_MAX_ATTEMPTS + C` as
 stated in "Leader change". The undercount affects only a record's first
 delivery.

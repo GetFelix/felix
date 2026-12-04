@@ -5284,8 +5284,7 @@ take stream offsets that readers skip. A poll passes over them, so they sit
 below the tracker's high water, yet nobody was handed one. A settle or an
 extension naming an offset the group holds no claim on is checked against
 the log first, and one that names an entry is refused as never handed out
-(#2784). A claim is always a record, so a settle for one skips that read. A group's writes (a cursor advance, a dead letter, a redrive and
-its finish, a discard, a seek, a delete, a claim) are entries in the shard's own Raft
+(#2784). A claim is always a record, so a settle for one skips that read. A group's writes (`GroupOp`: advance, dead letter, redrive, finish, discard, seek, delete, claim, ack, configure, attempts) are entries in the shard's own Raft
 log, stored as group records (`docs/storage-format.md`, "Group records").
 Every member folds them, in log order, into the same group table, so a
 new leader serves the group from exactly the state the old one committed.
@@ -5298,8 +5297,8 @@ holds every claim a consumer was told about is checked by tests only
 
 The group table is the shard's consumer groups as one member has applied
 them: per group, its creation token, its cursor (everything below it is
-settled, dead or redriven), its standing claims, its dead letters, and the dead letters redriven
-but not yet settled. The shard also keeps the index of its latest delete.
+settled, dead or redriven), its standing claims and attempt counts, its acks above the cursor, its dead letters, and the dead letters redriven but not yet settled. The shard also keeps the index of its
+latest delete and each group's claims setting by name, which a seek or a delete leaves; nothing reads it yet (`docs/group-claims-design.md`).
 The state machine folds a group entry when it applies it, before the commit
 table moves, so a write that waits for its apply finds it folded. It is
 kept in memory, and every member gets there the same way:
@@ -5345,7 +5344,9 @@ broker on this build reports.
 > `an_installed_snapshot_carries_the_group_table`,
 > `a_group_entry_that_does_not_decode_stops_the_apply`;
 > `crates/server/felix-broker/src/queue/table/tests.rs`,
-> `the_same_entries_fold_to_the_same_table`.
+> `the_same_entries_fold_to_the_same_table`,
+> `attempts_fold_until_the_record_is_passed`,
+> `a_setting_survives_seek_and_delete`.
 
 **Publishers and record headers.** A record on a Raft shard keeps the
 publisher id (the principal that published it,

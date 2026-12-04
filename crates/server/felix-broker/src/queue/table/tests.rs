@@ -448,12 +448,13 @@ fn a_stale_or_orphan_claim_changes_nothing() {
     );
 }
 
-/// Versions 1 and 2 held no acks above the cursor and no release wrote
-/// them: they are refused, never loaded as a table without acks.
+/// Versions 1 to 3 held no acks above the cursor, no attempt counts or no
+/// settings, and no release wrote them: they are refused, never loaded as a
+/// table without them.
 #[test]
-fn tables_before_version_3_are_refused() {
+fn tables_before_version_4_are_refused() {
     let mut bytes = busy_table().encode().to_vec();
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         bytes[0] = version;
         let refused = GroupTable::decode(&bytes).expect_err("an old table loaded");
         assert_eq!(refused, TableRefused::Version(version));
@@ -473,6 +474,13 @@ fn busy_table() -> GroupTable {
     log.apply("a", GroupOp::Advance { cre, to: 7 });
     log.apply("a", claim(cre, Some("w"), &[(8, 1), (9, 2)]));
     log.apply("a", GroupOp::Ack { cre, offset: 11 });
+    log.apply(
+        "a",
+        GroupOp::Attempts {
+            cre,
+            records: vec![(3, 2), (10, 3)],
+        },
+    );
     log.apply("b", GroupOp::Advance { cre, to: 1 });
     log.apply("b", GroupOp::Delete);
     log.apply(
@@ -480,6 +488,18 @@ fn busy_table() -> GroupTable {
         GroupOp::Seek {
             to: 2,
             if_new: false,
+        },
+    );
+    log.apply(
+        "a",
+        GroupOp::Configure {
+            claims: ClaimsSetting::Durable,
+        },
+    );
+    log.apply(
+        "b",
+        GroupOp::Configure {
+            claims: ClaimsSetting::Leader,
         },
     );
     log.table.table().clone()
@@ -493,10 +513,13 @@ fn a_table_round_trips() {
     assert_eq!(GroupTable::decode(&table.encode()), Ok(table.clone()));
     let empty = GroupTable::default();
     assert_eq!(GroupTable::decode(&empty.encode()), Ok(empty));
-    assert_eq!(table.last_delete(), 10);
-    assert_eq!(table.applied(), 11);
+    assert_eq!(table.last_delete(), 11);
+    assert_eq!(table.applied(), 14);
     assert_eq!(table.group("a").expect("a").claims.len(), 2);
     assert_eq!(table.group("a").expect("a").acked.len(), 1);
+    assert_eq!(table.group("a").expect("a").attempts.len(), 2);
+    assert_eq!(table.setting("a"), Some(ClaimsSetting::Durable));
+    assert_eq!(table.setting("b"), Some(ClaimsSetting::Leader));
 }
 
 /// Every prefix, a trailing byte, an unknown version or creation kind, and
@@ -511,8 +534,17 @@ fn a_damaged_table_is_refused() {
     long.push(0);
     assert!(GroupTable::decode(&long).is_err());
     let mut version = bytes.to_vec();
-    version[0] = 4;
+    version[0] = 5;
     assert!(GroupTable::decode(&version).is_err());
+    // The last setting's code, then the two settings' names swapped.
+    let mut setting = bytes.to_vec();
+    *setting.last_mut().expect("bytes") = 2;
+    assert!(GroupTable::decode(&setting).is_err());
+    let settings = bytes.len() - 2 * (4 + 1 + 1);
+    let mut unordered = bytes.to_vec();
+    unordered[settings + 4] = b'b';
+    unordered[settings + 6 + 4] = b'a';
+    assert!(GroupTable::decode(&unordered).is_err());
     // Group "a": header 21, name 4 + 1, token 17 (kind last).
     let mut by = bytes.to_vec();
     by[21 + 5 + 16] = 2;
@@ -565,4 +597,148 @@ fn acks_above_the_cursor_fold_until_the_cursor_passes() {
         }
     );
     assert!(log.state("g").expect("group").acked.is_empty());
+}
+
+fn attempts(cre: CreationToken, records: &[(u64, u32)]) -> GroupOp {
+    GroupOp::Attempts {
+        cre,
+        records: records.to_vec(),
+    }
+}
+
+/// Backs `AttemptsKept`: a new leader seeds each record's count from the
+/// table, so **attempt counts fold like claims**. A later count replaces an
+/// earlier one; the cursor passing a record, an ack, a dead letter or a seek
+/// ends it; a redriven record below the cursor keeps it. `Step`'s `attempts`
+/// and the pruning in `advance` (`Above`).
+#[test]
+fn attempts_fold_until_the_record_is_passed() {
+    let cre = hydrated(0);
+    let mut log = Log::new();
+    log.apply("g", GroupOp::Advance { cre, to: 0 });
+    log.apply(
+        "g",
+        attempts(cre, &[(0, 2), (1, 2), (2, 2), (3, 2), (4, 2)]),
+    );
+    log.apply("g", attempts(cre, &[(1, 3)]));
+    log.apply("g", GroupOp::DeadLetter { cre, offset: 0 });
+    log.apply("g", GroupOp::Redrive { cre, offset: 0 });
+    log.apply("g", attempts(cre, &[(0, 2)]));
+    log.apply("g", GroupOp::Advance { cre, to: 2 });
+    log.apply("g", GroupOp::Ack { cre, offset: 3 });
+    log.apply("g", GroupOp::DeadLetter { cre, offset: 4 });
+    let counts = |log: &Log| log.state("g").expect("group").attempts.clone();
+    assert_eq!(counts(&log), BTreeMap::from([(0, 2), (2, 2)]));
+
+    // Below the cursor and not redriven, or acked: a late count, ignored.
+    log.apply("g", attempts(cre, &[(1, 4), (3, 4)]));
+    assert_eq!(counts(&log), BTreeMap::from([(0, 2), (2, 2)]));
+
+    log.apply(
+        "g",
+        GroupOp::Seek {
+            to: 0,
+            if_new: false,
+        },
+    );
+    assert!(counts(&log).is_empty());
+}
+
+/// Counts decided for a gone incarnation are dropped like any other write,
+/// and counts never create a group.
+#[test]
+fn stale_or_orphan_attempts_change_nothing() {
+    let cre = hydrated(0);
+    let mut log = Log::new();
+    log.apply("g", attempts(cre, &[(0, 2)]));
+    assert!(log.state("g").is_none());
+    log.apply(
+        "g",
+        GroupOp::Seek {
+            to: 0,
+            if_new: false,
+        },
+    );
+    assert_eq!(
+        log.apply("g", attempts(cre, &[(0, 2)])),
+        Folded::Dropped {
+            tracker_dropped: false
+        }
+    );
+    assert!(log.state("g").expect("group").attempts.is_empty());
+}
+
+/// Backs `DurableExclusive`: **a group's setting is kept by name**, so a
+/// seek or a delete and re-creation leaves a `durable` group `durable`.
+/// `Step` keeps `dur` across both. A configure never creates the group and
+/// never touches its token, cursor or claims, so the tracker's writes in
+/// flight still apply.
+#[test]
+fn a_setting_survives_seek_and_delete() {
+    let cre = hydrated(0);
+    let mut log = Log::new();
+    let durable = GroupOp::Configure {
+        claims: ClaimsSetting::Durable,
+    };
+    log.apply("g", durable.clone());
+    assert!(log.state("g").is_none());
+    assert_eq!(log.table.table().setting("g"), Some(ClaimsSetting::Durable));
+
+    log.apply("g", GroupOp::Advance { cre, to: 0 });
+    log.apply("g", claim(cre, None, &[(0, 1)]));
+    log.apply(
+        "g",
+        GroupOp::Configure {
+            claims: ClaimsSetting::Leader,
+        },
+    );
+    let state = log.state("g").expect("group");
+    assert_eq!((state.cre, state.claims.len()), (cre, 1));
+    log.apply("g", durable);
+    assert_eq!(
+        log.apply("g", GroupOp::Advance { cre, to: 1 }),
+        Folded::Applied
+    );
+
+    log.apply(
+        "g",
+        GroupOp::Seek {
+            to: 0,
+            if_new: false,
+        },
+    );
+    assert_eq!(log.table.table().setting("g"), Some(ClaimsSetting::Durable));
+    log.apply("g", GroupOp::Delete);
+    assert!(log.state("g").is_none());
+    assert_eq!(log.table.table().setting("g"), Some(ClaimsSetting::Durable));
+    assert_eq!(log.table.table().setting("other"), None);
+}
+
+/// Backs `AttemptsKept`: a finish above the cursor keeps the record's count
+/// and claim. The ack or advance written with it settles the record; a
+/// change of leader can cut those and keep the finish, and the record must
+/// then go out with its count. `Step`'s `finish`.
+#[test]
+fn a_finish_above_the_cursor_keeps_the_count() {
+    let cre = hydrated(0);
+    let mut log = Log::new();
+    log.apply("g", GroupOp::Advance { cre, to: 0 });
+    log.apply("g", GroupOp::DeadLetter { cre, offset: 3 });
+    log.apply("g", GroupOp::Redrive { cre, offset: 3 });
+    log.apply("g", attempts(cre, &[(3, 2)]));
+    log.apply("g", claim(cre, None, &[(3, 2)]));
+    log.apply("g", GroupOp::FinishRedrive { cre, offset: 3 });
+    let state = log.state("g").expect("group");
+    assert!(state.redriven.is_empty());
+    assert_eq!(state.attempts.get(&3), Some(&2));
+    assert!(state.claims.contains_key(&3));
+
+    // Below the cursor the finish settles it, and the count goes.
+    log.apply("g", GroupOp::DeadLetter { cre, offset: 3 });
+    log.apply("g", GroupOp::Advance { cre, to: 5 });
+    log.apply("g", GroupOp::Redrive { cre, offset: 3 });
+    log.apply("g", attempts(cre, &[(3, 2)]));
+    assert_eq!(log.state("g").expect("group").attempts.get(&3), Some(&2));
+    log.apply("g", GroupOp::FinishRedrive { cre, offset: 3 });
+    assert!(log.state("g").expect("group").attempts.is_empty());
 }

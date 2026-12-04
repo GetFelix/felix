@@ -435,6 +435,19 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let (fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
         let tracker = &guard.as_ref().expect("current hydrates").tracker;
         check_handed_out(tracker, offset)?;
+        // A dead letter is not settled by an ack: answering OK would let a
+        // redrive hand out a record the consumer was told is settled. An ack
+        // names only the offset, so it cannot drop the letter either, which
+        // takes `group.manage` (#3595).
+        if fresh
+            .groups
+            .read()
+            .table()
+            .group(&key.group)
+            .is_some_and(|state| state.dead.contains(&offset))
+        {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
         // An ack of a redriven record nobody was given since the redrive is
         // from a consumer that held it before it was dead-lettered. Taking it
         // would finish the redrive with no delivery (RefuseStaleRedrive). If

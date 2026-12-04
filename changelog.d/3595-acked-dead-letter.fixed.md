@@ -1,0 +1,1 @@
+An ack of a record on the group's dead-letter list is now refused with `stale_claim` and the letter stays listed. It used to be answered OK with nothing written, so a later redrive delivered a record the consumer had been told was settled (#3595).

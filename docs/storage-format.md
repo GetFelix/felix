@@ -454,16 +454,18 @@ middle of a log stops the open.
 
 Bits 31, 30 and 29 mark a consumer group's write on a Raft stream shard: a
 cursor advance, a dead letter, a redrive or its finish, a discard, a seek, a
-delete, a claim, or an ack above the cursor. The record has no tag, so the step to the next record is still
+delete, a claim, an ack above the cursor, a claims setting, or the attempt
+counts of redelivered records. The record has no tag, so the step to the next record is still
 `36 + payload_len`. The body is the broker's group entry (`GroupEntry` in
 `felix-broker`):
 
 ```text
 u8   version (1)
 u8   op: 0 advance, 1 dead letter, 2 redrive, 3 finish redrive,
-         4 discard, 5 seek, 6 delete, 7 claim, 8 ack
+         4 discard, 5 seek, 6 delete, 7 claim, 8 ack, 9 configure,
+         10 attempts
 u32  group name length, then the name (UTF-8, never empty)
-creation token                                    (ops 0 to 4, 7, 8)
+creation token                                    (ops 0 to 4, 7, 8, 10)
   u64  term
   u64  index
   u8   by: 0 hydrate, 1 seek
@@ -474,7 +476,21 @@ claim                                             (op 7 only)
   u8   1 if a named member holds it, else 0
   u32  principal length, principal, u32 name length, name   (if named)
   u32  records, then per record ascending: u64 offset, u32 attempts
+u8   claims setting: 0 leader, 1 durable          (op 9 only)
+u32  records, then per record ascending:          (op 10 only)
+     u64 offset, u32 attempts
 ```
+
+A configure carries no creation token and always applies: the setting is
+kept by group name, so a seek or a delete of the group leaves it
+(`docs/group-claims-design.md`).
+Neither a claim nor an attempts entry creates a group; on a group the table
+does not hold, both are ignored.
+
+A member built before ops 9 and 10 fails the apply of either as invalid
+and stops. That is acceptable only because group entries are 0.8-only,
+there is no fleet bit for them, and 0.8 starts fresh, so a supported
+cluster never mixes the two builds.
 
 Big-endian, like the rest of the format. A reader refuses an unknown
 version, operation, creation kind or flag, and any byte past the end, rather
@@ -1883,14 +1899,15 @@ tombstones: the data does not parse.
 
 The group table is the shard's consumer groups as of the snapshot's last
 entry (`felix-broker`, `GroupTable::encode`). A reader refuses names or
-offsets out of order, so one table has one encoding. It reads version 3
+offsets out of order, so one table has one encoding. It reads version 4
 only. Versions 1 and 2 carried no acks above the cursor, so reading one as
-"no acks" could redeliver acked records. 0.8 starts fresh, so a snapshot
-with an older table, such as one v0.8.0-preview.1 wrote, is refused and the
-shard must be recreated.
+"no acks" could redeliver acked records, and version 3 carried no attempt
+counts or claims settings. 0.8 starts fresh, so a snapshot with an older
+table, such as one a v0.8.0 preview wrote, is refused and the shard must be
+recreated.
 
 ```text
-u8   version (3)
+u8   version (4)
 u64  last group entry applied
 u64  latest delete
 u32  groups, then per group in name order:
@@ -1904,6 +1921,11 @@ u32  groups, then per group in name order:
     u64  offset, u32 attempts, u64 visibility in milliseconds
     u8   1 if a named member holds it, else 0
     u32  principal length, principal, u32 name length, name   (if named)
+  u32  attempt counts, then each ascending by offset:
+    u64  offset, u32 attempts
+u32  settings, then per configured group in name order:
+  u32  name length, then the name (UTF-8)
+  u8   claims setting: 0 leader, 1 durable
 ```
 
 ## `member`: a metadata store's member file
