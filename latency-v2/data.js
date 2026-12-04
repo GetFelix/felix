@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796405197667,
+  "lastUpdate": 1796405788149,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102168,6 +102168,72 @@ window.BENCHMARK_DATA = {
             "range": "308.07",
             "unit": "us",
             "extra": "trials: 5\nmedian: 453.00\nmean: 544.60\nstdev: 308.07\ncv: 56.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f93267b4d3ab4d5822108dec3c2916120e41792a",
+          "message": "wire: EXT_PUBLISH_SHARD joins the 0.8 broker baseline (#3362) (#3650)\n\n* wire: EXT_PUBLISH_SHARD joins the 0.8 broker baseline (#3362)\n\nEvery 0.8 broker answers EXT_PUBLISH_SHARD to a client that offers it, and\nevery 0.8 client offers it. The client now refuses an auth_ok without it, as\nit refuses one missing any other baseline bit, and drops the per-stream\ncheck before a named-shard publish.\n\nbroker_missing_baseline takes server_flags_ext and reports missing extension\nbits; BROKER_BASELINE_FLAGS_EXT names them and baseline_auth_ok answers them.\n\nSpec-Unaffected: handshake refusal and client-side fallback only; publish order, acks and durability are unchanged\n\n* conformance: explicit_shard.negotiated is required and checks the whole broker baseline (#3362)\n\nThe protocol suite now checks that the reference broker answers the full\n0.8 broker baseline, extension word included, to a client that offered\nEXT_PUBLISH_SHARD. The C and C# suites claim the scenario with the existing\nbelow-baseline refusal test; Python and TypeScript already did. Also fixes\nthe C# exception doc and the broker_missing_baseline doc.\n\nSpec-Unaffected: conformance catalogue, tests and doc comments only",
+          "timestamp": "2026-12-04T17:23:24Z",
+          "tree_id": "0ab860669bf19ec572e8d1b0fee03561a9960c12",
+          "url": "https://github.com/GetFelix/felix/commit/f93267b4d3ab4d5822108dec3c2916120e41792a"
+        },
+        "date": 1796405769298,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 96,
+            "range": "6.53",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 96.00\nmean: 95.20\nstdev: 6.53\ncv: 6.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 142,
+            "range": "8.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 140.60\nstdev: 8.71\ncv: 6.19%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 179,
+            "range": "119.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 179.00\nmean: 229.80\nstdev: 119.92\ncv: 52.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 102,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 102.00\nmean: 102.60\nstdev: 0.89\ncv: 0.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 224,
+            "range": "6.50",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 224.00\nmean: 223.40\nstdev: 6.50\ncv: 2.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 341,
+            "range": "32.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 341.00\nmean: 332.40\nstdev: 32.55\ncv: 9.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
