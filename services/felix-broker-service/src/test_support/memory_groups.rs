@@ -23,3 +23,139 @@ pub(crate) fn set_raft_without_groups(engine: &StreamEngine, broker: &Arc<Broker
     ));
     runtime
 }
+
+/// A cluster broker whose Raft engine serves in-memory stream shards: the
+/// fleet has finalized `raft_memory_shards` when `finalized`, the lease
+/// holds, and stream `ticks` of tenant `t1` is registered in memory.
+pub(crate) struct EngineServed {
+    pub(crate) broker: Arc<Broker>,
+    pub(crate) shards: Arc<RaftShards>,
+    pub(crate) runtime: GroupRuntime,
+    pub(crate) lease: Arc<crate::cluster::lease::LeaseState>,
+    pub(crate) ingress: Arc<crate::shards::routing::IngressRouter>,
+    pub(crate) engine: Arc<StreamEngine>,
+    _root: tempfile::TempDir,
+}
+
+pub(crate) const LOCAL: &str = "broker-a";
+
+pub(crate) async fn engine_served(finalized: bool) -> EngineServed {
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = felix_storage::log::LogConfig {
+        fsync_mode: felix_storage::log::FsyncMode::None,
+        preallocate_segments: false,
+        ..Default::default()
+    };
+    let storage = felix_broker::DurableStorage::open(root.path(), config).expect("storage");
+    let broker =
+        Broker::new(felix_storage::EphemeralCache::new().into()).with_durable_storage(storage);
+    broker.register_tenant("t1").await.expect("tenant");
+    broker.register_namespace("t1", "ns").await.expect("ns");
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "ticks",
+            felix_broker::StreamMetadata {
+                durable: false,
+                shards: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stream");
+    let broker = Arc::new(broker);
+    let feature = felix_common::fleet::RAFT_MEMORY_SHARDS.name();
+    let fleet = Arc::new(felix_common::fleet::FleetGate::new([feature]));
+    if finalized {
+        fleet.restart([feature]);
+    }
+    let runtime =
+        GroupRuntime::start(LOCAL, Default::default(), Arc::new(NoPeers)).expect("runtime");
+    let shards = RaftShards::new(
+        Arc::clone(&broker),
+        runtime.clone(),
+        LOCAL.to_string(),
+        fleet,
+    );
+    let lease = Arc::new(crate::cluster::lease::LeaseState::on_tokio_clock(
+        std::time::Duration::from_secs(4),
+    ));
+    lease.renew();
+    shards.follow_lease(Arc::clone(&lease));
+    let fence = Arc::new(crate::shards::lifecycle::fence::ShardFence::default());
+    fence.bind_lease(Arc::clone(&lease));
+    let router = Arc::new(felix_router::ShardRouter::new(
+        LOCAL,
+        "us-west-2",
+        felix_router::RegionRouter::new("us-west-2".to_string()),
+    ));
+    let ingress = Arc::new(crate::shards::routing::IngressRouter::new(router, fence));
+    ingress.set_engine_shards(Arc::clone(&shards) as Arc<dyn EngineShards>);
+    let engine = Arc::new(StreamEngine::new(Some(Arc::clone(&ingress))));
+    engine.set_raft(Arc::clone(&shards));
+    EngineServed {
+        broker,
+        shards,
+        runtime,
+        lease,
+        ingress,
+        engine,
+        _root: root,
+    }
+}
+
+/// Shard 0 of `ticks`.
+pub(crate) fn ticks() -> crate::shards::ShardKey {
+    crate::shards::ShardKey {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "ticks".to_string(),
+        shard: 0,
+        kind: crate::shards::ShardKind::Stream,
+    }
+}
+
+/// An assignment of `ticks` to `leader` at `generation`.
+pub(crate) fn ticks_on(leader: &str, generation: u64) -> crate::shards::watch::ShardAssignment {
+    crate::shards::watch::ShardAssignment {
+        key: ticks(),
+        leader: leader.to_string(),
+        replicas: Vec::new(),
+        generation,
+        state: "active".to_string(),
+        successor: None,
+        routing: Default::default(),
+        incarnation: 0,
+        fence_storage_ids: Default::default(),
+        member_storage_ids: Default::default(),
+        pending_set: None,
+        previous_generation: None,
+        readmitted: Default::default(),
+        target: None,
+        targets_withheld: false,
+        raft_formed: None,
+        raft_voters: None,
+        raft_bases: None,
+        raft_seed: None,
+        raft_floor: None,
+        move_reason: None,
+        placed: None,
+    }
+}
+
+impl EngineServed {
+    /// One feed pass's in-memory shards, as the feed hands them over.
+    pub(crate) async fn feed(&self, of: &[crate::shards::watch::ShardAssignment]) -> bool {
+        use crate::shards::routing::EngineShards;
+        let fed: felix_common::random::HashMap<_, _> =
+            of.iter().map(|a| (a.key.clone(), a.clone())).collect();
+        let runs = self.shards.runs_memory();
+        if runs {
+            self.shards.serve_memory(&fed).await;
+        }
+        runs
+    }
+}

@@ -147,7 +147,7 @@ async fn opens_at_the_assigned_generation_without_touching_disk() {
     let memory = memory(&broker, &fence);
 
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     assert!(fed.is_empty(), "a stream shard was left to the lifecycle");
     memory.apply(&taken).await;
 
@@ -190,7 +190,7 @@ async fn refuses_when_the_route_names_another_generation() {
     ingress.set_memory(Arc::clone(&memory));
 
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     memory.apply(&taken).await;
     let nodes = HashMap::default();
     ingress.publish(
@@ -223,7 +223,7 @@ async fn refuses_after_the_lease_lapses() {
     let (fence, lease) = leased();
     let memory = memory(&broker, &fence);
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     memory.apply(&taken).await;
     assert!(fence.admit(&key(0), 5).is_ok());
 
@@ -244,7 +244,7 @@ async fn a_lapse_ends_its_readers() {
     let (fence, lease) = leased();
     let memory = Arc::new(memory(&broker, &fence));
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     memory.apply(&taken).await;
     let (mut receiver, _guard) = broker
         .subscribe("t1", "ns", "ticks", 0)
@@ -256,6 +256,7 @@ async fn a_lapse_ends_its_readers() {
         Arc::clone(&fence),
         Arc::new(tokio::sync::Mutex::new(ShardLifecycle::new(LOCAL))),
         Some(Arc::clone(&memory)),
+        None,
         shutdown.clone(),
     ));
     tokio::task::yield_now().await;
@@ -285,10 +286,10 @@ async fn closing_ends_readers_with_the_generation() {
     };
 
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     let (mut receiver, _guard) = subscribe().await;
     let mut fed = assignments(&[assigned("broker-b", 6)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     assert!(ended(&mut receiver).await);
     let moved = receiver.moved().expect("told the shard moved");
     assert_eq!(moved.to.node_id.as_deref(), Some("broker-b"));
@@ -297,7 +298,7 @@ async fn closing_ends_readers_with_the_generation() {
     assert_eq!(fence.admit(&key(0), 5).err(), Some(Fenced::NotServing));
 
     let mut fed = assignments(&[assigned(LOCAL, 7)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     let (mut receiver, _guard) = subscribe().await;
     memory.apply(&HashMap::default()).await;
     assert!(ended(&mut receiver).await);
@@ -316,7 +317,7 @@ async fn only_the_next_generation_keeps_its_readers() {
     let (fence, _lease) = leased();
     let memory = memory(&broker, &fence);
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     let (mut receiver, _guard) = broker
         .subscribe("t1", "ns", "ticks", 0)
         .await
@@ -324,7 +325,7 @@ async fn only_the_next_generation_keeps_its_readers() {
         .into_parts();
 
     let mut fed = assignments(&[assigned(LOCAL, 6)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     assert_eq!(memory.servable().get(&key(0)), Some(&6));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), receiver.recv())
@@ -334,7 +335,7 @@ async fn only_the_next_generation_keeps_its_readers() {
     );
 
     let mut fed = assignments(&[assigned(LOCAL, 9)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     assert!(ended(&mut receiver).await);
     assert_eq!(receiver.moved().expect("moved").to.generation, 9);
     assert_eq!(memory.servable().get(&key(0)), Some(&9));
@@ -355,7 +356,7 @@ async fn serves_only_a_registered_in_memory_incarnation() {
     };
     // The catalog still has incarnation 0.
     let mut fed = assignments(&[at(3)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     assert!(memory.servable().is_empty());
 
     broker
@@ -373,7 +374,7 @@ async fn serves_only_a_registered_in_memory_incarnation() {
         .await
         .expect("recreated durable");
     let mut fed = assignments(&[at(3)]);
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     assert!(fed.is_empty());
     memory.apply(&taken).await;
     assert!(
@@ -403,7 +404,7 @@ async fn take_leaves_cache_shards_in_the_feed() {
             ..assigned(LOCAL, 5)
         },
     );
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     assert_eq!(taken.keys().collect::<Vec<_>>(), vec![&key(0)]);
     assert_eq!(fed.keys().collect::<Vec<_>>(), vec![&cache]);
 }
@@ -483,7 +484,7 @@ async fn closes_share_one_bound() {
     };
     let closing: Vec<u32> = (0..10).collect();
     let mut fed = assignments(&closing.iter().map(|s| at(*s, LOCAL, 5)).collect::<Vec<_>>());
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     let held: Vec<_> = closing
         .iter()
         .map(|s| fence.admit(&key(*s), 5).expect("a write in flight"))
@@ -493,7 +494,7 @@ async fn closes_share_one_bound() {
     next.push(at(10, LOCAL, 6));
     let mut fed = assignments(&next);
     let started = tokio::time::Instant::now();
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     let took = started.elapsed();
     assert!(
         took <= QUIESCE_BOUND + Duration::from_millis(100),

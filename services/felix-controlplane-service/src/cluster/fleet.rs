@@ -270,7 +270,7 @@ pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 /// operator's: it grows every record by its publisher's id and keeps
 /// principal ids in the log, an opt-in a lone broker also leaves off unless
 /// `FELIX_RECORD_PUBLISHERS` asks for it.
-pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 21] = [
+pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 22] = [
     felix_common::fleet::GENERATION_START,
     felix_common::fleet::MAJORITY_ACK,
     felix_common::fleet::LEASE_FREE_READS,
@@ -292,6 +292,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 21] = [
     felix_common::fleet::RAFT_CONDITIONAL_BATCHES,
     felix_common::fleet::RAFT_ALONE_REFORM,
     felix_common::fleet::RAFT_ABANDON,
+    felix_common::fleet::RAFT_MEMORY_SHARDS,
 ];
 
 /// Whether no broker has served `store` yet: no stream or cache shard was

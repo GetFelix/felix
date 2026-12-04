@@ -765,7 +765,7 @@ async fn a_malformed_storage_id_is_a_bad_request() {
 }
 
 /// What a new cluster finalizes, in the order the enabled set answers it.
-const NEW_CLUSTER: [&str; 21] = [
+const NEW_CLUSTER: [&str; 22] = [
     "atomic_commit",
     "cache_incarnations",
     "fenced_caches",
@@ -782,6 +782,7 @@ const NEW_CLUSTER: [&str; 21] = [
     "raft_consumer_groups",
     "raft_follower_read",
     "raft_head_trim",
+    "raft_memory_shards",
     "raft_record_headers",
     "raft_stream_purge",
     "raft_written_commit",
