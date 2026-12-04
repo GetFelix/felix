@@ -193,6 +193,7 @@ async fn a_directory_restored_to_a_shorter_log_rotates() {
             .expect("append");
         flushed.await.expect("flush");
         copies.mark_log().mark_batched().await.expect("batch");
+        super::spare_built(log.frame_store()).await;
         drop(log);
         let old = close(opened).await;
         copy_tree(&root.shard_dir(), backup.path());
@@ -215,6 +216,7 @@ async fn a_directory_restored_to_a_shorter_log_rotates() {
             .expect("append");
         flushed.await.expect("flush");
         copies.mark_log().mark_batched().await.expect("batch");
+        super::spare_built(log.frame_store()).await;
         drop(log);
         close(opened).await;
         assert_eq!(
@@ -279,6 +281,7 @@ async fn a_copy_whose_flush_failed_rotates() {
         .expect("append");
     flushed.await.expect_err("the flush failed");
     assert_eq!(positions.borrow().written, Some(point(1, 1)));
+    super::spare_built(log.frame_store()).await;
     drop(log);
     let old = opened.copy;
     // A poisoned log has nothing left to flush, so its close may fail.
@@ -361,6 +364,7 @@ async fn a_poisoned_copy_with_no_marker_rotates_every_copy_on_restart() {
         .await
         .expect("append");
     flushed.await.expect_err("the flush failed");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     std::fs::remove_file(root.shard_dir().join("poisoned")).expect("drop the marker");
     let old = (opened.copy, other.copy);
@@ -647,6 +651,7 @@ async fn a_log_with_no_copy_file_is_told_apart() {
         .await
         .expect("append");
     flushed.await.expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     close(opened).await;
     assert!(!holds_log_without_copy(&dir).expect("a copy"));
@@ -682,6 +687,7 @@ async fn a_power_cut_rotation_keeps_the_vote() {
         .await
         .expect("append");
     flushed.await.expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     close(opened).await;
 
@@ -932,6 +938,7 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
     .expect("append")
     .await
     .expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     let copy = close(opened).await;
     crate::raft_log::adopted::store(&dir).expect("adopted");
@@ -949,6 +956,7 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
     log.purge(crate::raft_log::tests::log_id(2, 7))
         .await
         .expect("install");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     close(opened).await;
     let backup = tempfile::tempdir().expect("backup");
@@ -979,6 +987,7 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
             copies.mark_log().mark_batched().await.expect("batch");
             assert_eq!(root.marks_on_disk().expect("marks").log, Some(point(3, 9)));
         }
+        super::spare_built(log.frame_store()).await;
         drop(log);
         close(opened).await;
     }

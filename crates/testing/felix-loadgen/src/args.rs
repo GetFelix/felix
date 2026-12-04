@@ -3,7 +3,9 @@
 
 use anyhow::{Context, Result, bail};
 
-use felix_loadgen::{Common, IngestOptions, ResumeOptions, Scenario, SubscribeOptions};
+use felix_loadgen::{
+    Common, IngestOptions, QueueOptions, ResumeOptions, Scenario, SubscribeOptions,
+};
 
 /// What the command line asked for.
 pub(crate) struct Args {
@@ -27,7 +29,11 @@ pub(crate) fn usage() -> ! {
   --keys <n>                  ingest: spread batches over n routing keys (default 0,
                               unkeyed -- every record lands on shard 0)
   --shards <n>                ingest: the stream's shard count, so --keys can be chosen
-                              to cover every shard (default: ask the broker)
+                              to cover every shard (default: ask the broker); queue: the
+                              stream's shard count, records dealt over them in turn (default 1)
+  --poll-batch <n>            queue: most records one group poll asks for (default 512)
+  --consumers <n>             queue: consumers on each shard, each with its own
+                              connection (default 1)
   --in-flight <n>             ingest: acked batches each publisher keeps outstanding
                               (default 0, fire-and-forget)
   --no-cluster                ingest: plain connections spread over the brokers; a
@@ -112,6 +118,7 @@ pub(crate) fn parse_args() -> Result<Args> {
     let mut direct = false;
     let mut resume_span = 100usize;
     let mut resume_history: Option<u64> = None;
+    let mut queue = QueueOptions::default();
 
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -164,7 +171,17 @@ pub(crate) fn parse_args() -> Result<Args> {
             // shard 0 regardless of the stream's shard count -- which is what
             // made every multi-shard measurement so far a single-shard one.
             "--keys" => ingest.keys = value("--keys")?.parse().context("--keys")?,
-            "--shards" => ingest.shards = Some(value("--shards")?.parse().context("--shards")?),
+            "--shards" => {
+                let shards: u32 = value("--shards")?.parse().context("--shards")?;
+                ingest.shards = Some(shards);
+                queue.shards = shards;
+            }
+            "--poll-batch" => {
+                queue.poll_batch = value("--poll-batch")?.parse().context("--poll-batch")?
+            }
+            "--consumers" => {
+                queue.consumers = value("--consumers")?.parse().context("--consumers")?
+            }
             "--in-flight" => {
                 ingest.in_flight = value("--in-flight")?.parse().context("--in-flight")?
             }
@@ -231,7 +248,10 @@ pub(crate) fn parse_args() -> Result<Args> {
         "cache" => Scenario::Cache { cache },
         "counter" => Scenario::Counter { cache },
         "watch" => Scenario::Watch { cache },
-        "queue" => Scenario::Queue { stream },
+        "queue" => Scenario::Queue {
+            stream,
+            options: queue,
+        },
         "retained" => Scenario::Retained { cache },
         "subscribe" => Scenario::Subscribe {
             stream,

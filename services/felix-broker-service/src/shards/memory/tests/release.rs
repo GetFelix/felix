@@ -111,7 +111,7 @@ fn fed(assignment: &model::ShardAssignment) -> HashMap<ShardKey, ShardAssignment
 
 async fn feed(memory: &MemoryShards, assignment: &model::ShardAssignment) {
     let mut assignments = fed(assignment);
-    memory.apply(&memory.take(&mut assignments)).await;
+    memory.apply(&memory.take(&mut assignments, true)).await;
 }
 
 /// Whether `memory` would take a write for the shard right now.
@@ -246,7 +246,7 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
     let (fence, _lease) = leased();
     let memory = memory(&broker, &fence);
     let mut fed = assignments(&[assigned(LOCAL, 5)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     let held = fence.admit(&key(0), 5).expect("a write in flight");
     assert!(fence.answerable(&key(0), 5));
 
@@ -257,13 +257,13 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
         ..assigned(LOCAL, 6)
     };
     let mut fed = assignments(&[release]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     assert!(!fence.answerable(&key(0), 5));
     assert_eq!(memory.released(), vec![(key(0), 6)]);
     drop(held);
 
     let mut fed = assignments(&[assigned(LOCAL, 7)]);
-    memory.apply(&memory.take(&mut fed)).await;
+    memory.apply(&memory.take(&mut fed, true)).await;
     assert!(fence.answerable(&key(0), 7));
     assert!(memory.released().is_empty());
 }

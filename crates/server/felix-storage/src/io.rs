@@ -30,6 +30,8 @@
 //! (`log_thread`), and on Linux the flushes can be submitted to `io_uring`
 //! instead (`uring_fsync`).
 
+pub(crate) mod dir_syncs;
+pub(crate) use dir_syncs::TrackedDir;
 pub(crate) mod log_thread;
 #[cfg(all(
     target_os = "linux",
@@ -355,8 +357,34 @@ fn sync_data_unmarked(site: IoSite, file: &File) -> io::Result<()> {
 ///
 /// Failing to open the directory is not marked as a failed sync: no sync was
 /// issued, so no page can have been dropped.
+///
+/// For a directory a log tracks (see [`track_dir_syncs`]), a sync that passes
+/// waits for every sync of the same directory that started before it ended,
+/// and fails if any sync of it has failed (see [`track_dir_syncs`] for how
+/// long that lasts). Linux reports
+/// a writeback error to one fsync, so without this a sync could pass after
+/// another took the error, and its caller would vouch for an entry the
+/// kernel dropped before the other caller stopped the log.
 pub(crate) fn sync_dir(path: &std::path::Path) -> io::Result<()> {
-    sync_dir_unmarked(path)?.map_err(SyncFailure::mark)
+    let ticket = dir_syncs::started(path);
+    let synced = sync_dir_unmarked(path);
+    dir_syncs::finished(path, ticket, synced)?.map_err(SyncFailure::mark)
+}
+
+/// Track the syncs of `dir`, a log's directory, until the guard drops. Held
+/// by the log that opens it. With `keep_failure` a failed sync of `dir`
+/// earlier in this process still fails the next one; without it the log's
+/// open takes care of what that failure dropped.
+#[cfg(feature = "raft")]
+pub(crate) fn track_dir_syncs(dir: &std::path::Path, keep_failure: bool) -> TrackedDir {
+    dir_syncs::track(dir, keep_failure)
+}
+
+/// [`track_dir_syncs`] for a log whose open takes care of a failed sync of
+/// `dir` seen earlier: the failure is cleared for the open's own syncs, and
+/// for all syncs once [`dir_syncs::Opening::succeeded`] says it got through.
+pub(crate) fn track_dir_syncs_opening(dir: &std::path::Path) -> (TrackedDir, dir_syncs::Opening) {
+    dir_syncs::track_opening(dir)
 }
 
 /// The outer error is the open, the inner one the sync.

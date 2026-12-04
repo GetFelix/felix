@@ -57,7 +57,6 @@ The client refuses a commit before sending it, with
   stream is a different log.
 - the commit has no event, or more than one (`EventCount`). A commit is one
   record, and a record has one offset.
-- the broker did not advertise `FEATURE_ATOMIC_COMMIT` (`Unsupported`).
 
 The same API in every client:
 

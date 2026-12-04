@@ -406,6 +406,15 @@ impl DiskLog {
     }
 }
 
+/// A sync counted in `LogInner::seal_syncs`, uncounted on drop.
+pub(super) struct SealSync<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for SealSync<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|running| *running -= 1);
+    }
+}
+
 /// Holds the roll slot for [`LogInner::fence_rolls`] and gives it back on drop.
 pub(super) struct RollFence(Arc<LogInner>);
 
@@ -798,8 +807,20 @@ impl LogInner {
             // Flushed with no lock held. The segment is already listed as
             // sealed and readable — this only makes it durable.
             let mut retired = retired;
+            #[cfg(test)]
+            {
+                let hold = inner.hold_next_seal.lock().take();
+                if let Some(release) = hold {
+                    let _ = release.recv();
+                }
+            }
+            // Counted from before the seal's fsync, not from the roll: a
+            // flush that finished before the seal began syncing owes it no
+            // wait.
+            let counted = inner.seal_sync();
             match inner.seal_retired(&mut retired) {
                 Ok(()) => {
+                    drop(counted);
                     // Only now: these records are on the device, so a flush no
                     // longer has to cover them.
                     *inner.pending_seal.lock() = None;
@@ -816,7 +837,15 @@ impl LogInner {
                     // alongside a roll state that has not been marked failed
                     // yet, sync only the new segment, and acknowledge records
                     // that are still sitting in an unflushed retired one.
+                    #[cfg(test)]
+                    {
+                        let hold = inner.hold_seal_failure.lock().take();
+                        if let Some(release) = hold {
+                            let _ = release.recv();
+                        }
+                    }
                     inner.record_roll_failure(&err);
+                    drop(counted);
                     Err(err)
                 }
             }
@@ -1035,6 +1064,7 @@ impl LogInner {
         let Some(retired) = self.pending_seal.lock().clone() else {
             return Ok(());
         };
+        let _counted = self.seal_sync();
         crate::io::sync_data_at(crate::io::IoSite::Segment, &retired).map_err(|err| {
             let err = StorageError::SyncFailed(err.to_string());
             self.record_roll_failure(&err);
@@ -1042,15 +1072,15 @@ impl LogInner {
         })
     }
 
+    /// Count a sync of a retired segment outside the flush path until the
+    /// guard drops: see `LogInner::seal_syncs`.
+    pub(super) fn seal_sync(&self) -> SealSync<'_> {
+        self.seal_syncs.send_modify(|running| *running += 1);
+        SealSync(&self.seal_syncs)
+    }
+
     /// Seal the retired segment, with a hook tests use to force a failure.
     fn seal_retired(&self, retired: &mut SegmentWriter) -> Result<()> {
-        #[cfg(test)]
-        {
-            let hold = self.hold_next_seal.lock().take();
-            if let Some(release) = hold {
-                let _ = release.recv();
-            }
-        }
         #[cfg(test)]
         if self.fail_seal.load(Ordering::Acquire) {
             return Err(StorageError::SyncFailed(

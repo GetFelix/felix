@@ -1422,7 +1422,7 @@ only if the shard's next offset is the one you expect, and the trim is a record
 of its own that lands there.
 
 ```ts
-import { Client, OutcomeUnknownError, TrimError } from "felix-client";
+import { Client, OutcomeUnknownError } from "felix-client";
 
 /** Hide the shard's records below `floor`; resolves to the writer's next offset. */
 async function trimHistory(client: Client, floor: bigint, next: bigint): Promise<bigint> {
@@ -1437,10 +1437,6 @@ async function trimHistory(client: Client, floor: bigint, next: bigint): Promise
     // A trim that landed took an offset, so the next write expects the one after it.
     return result.offset === null ? next : result.offset + 1n;
   } catch (err) {
-    if (err instanceof TrimError) {
-      console.warn("this broker cannot trim; keeping the history");
-      return next;
-    }
     if (err instanceof OutcomeUnknownError) {
       // The broker stopped waiting. The trim may have landed.
       console.warn("trim outcome unknown; read the shard before trimming again");
@@ -1471,9 +1467,7 @@ Do not send a timed-out trim again as it is. If it landed, the same call is
 refused with a tail one past the trim, which looks like a lost race. Read the
 shard's earliest offset, or read below the floor you asked for, to tell the two
 apart. A read below the floor rejects with `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
-`stream.trim` permission, which `stream.manage` includes. Against a broker that
-did not advertise `FEATURE_HEAD_TRIM` it rejects with `TrimError`, sending
-nothing.
+`stream.trim` permission, which `stream.manage` includes.
 
 ## Multi-shard streams
 

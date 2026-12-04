@@ -163,33 +163,58 @@ pub async fn publish_direct(
     let mut held = fenced;
     let fences = fence::enter_or_keep(&mut held, ingress, shard.as_ref(), generation)
         .map_err(|refused| DirectPublishError::NotWritten(refused.into()))?;
-    if !handle.is_durable() {
-        engine
+    let turn = if handle.is_durable() {
+        None
+    } else {
+        let turn = engine
             .write_in_memory(shard.as_ref(), generation, payloads, None)
             .await
             .map_err(|err| match err {
                 CommitError::NotAppended { .. } => DirectPublishError::NotWritten(err.into()),
                 _ => DirectPublishError::OutcomeUnknown(err.into()),
             })?;
-    }
+        Some(turn)
+    };
     let claimed = broker
         .claim_publish(&handle, payloads, publisher, None)
         .await
         .map_err(|err| DirectPublishError::NotWritten(err.into()))?;
     let mut answer = None;
-    finish_claimed(
-        broker,
-        &handle,
-        shard.as_ref(),
-        claimed,
-        fences,
-        generation,
-        engine,
-        quorum_timeout,
-        |result| answer = Some(result),
-    )
-    .await;
-    let answer = answer.map(|result| fence::answer(ingress, shard.as_ref(), generation, result));
+    match &turn {
+        // On the engine the batch is answered once it is in the group's
+        // log, at either consistency level, and the group's turn is held
+        // through the fanout.
+        Some(turn) if turn.on_engine() => {
+            broker
+                .complete_publish_answering(claimed, |completed| {
+                    answer = Some(
+                        completed
+                            .map(|outcome| first_offset(&outcome))
+                            .map_err(Into::into),
+                    );
+                })
+                .await;
+        }
+        _ => {
+            finish_claimed(
+                broker,
+                &handle,
+                shard.as_ref(),
+                claimed,
+                fences,
+                generation,
+                engine,
+                quorum_timeout,
+                |result| answer = Some(result),
+            )
+            .await;
+        }
+    }
+    let answer = answer.map(|result| match &turn {
+        Some(turn) => turn.answer(ingress, shard.as_ref(), generation, result),
+        None => fence::answer(ingress, shard.as_ref(), generation, result),
+    });
+    drop(turn);
     match answer {
         Some(Ok(first)) => Ok(first),
         Some(Err(err)) => Err(DirectPublishError::OutcomeUnknown(err)),

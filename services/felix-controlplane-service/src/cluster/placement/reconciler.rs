@@ -197,6 +197,9 @@ pub struct PlacementMemory {
     /// Shards short of their replication factor at the last pass, so the
     /// change is logged once.
     under_replicated: usize,
+    /// A new cluster's features are finalized, or it is not new
+    /// ([`crate::cluster::fleet::settle_before_first_placement`]).
+    new_cluster_settled: bool,
 }
 
 /// One pass of the running loop ([`spawn_reconciler`]): [`reconcile_once`]
@@ -207,6 +210,15 @@ pub async fn reconcile_remembering(
     policy: MovePolicy,
     memory: &mut PlacementMemory,
 ) -> ReconcileOutcome {
+    if !memory.new_cluster_settled {
+        use crate::cluster::fleet::FirstPlacement;
+        match crate::cluster::fleet::settle_before_first_placement(store).await {
+            FirstPlacement::Settled => memory.new_cluster_settled = true,
+            FirstPlacement::Place => {}
+            // Placing now would reopen the race the finalize closes.
+            FirstPlacement::Hold => return ReconcileOutcome::default(),
+        }
+    }
     let Some(pass) = plan_pass(store, liveness, policy).await else {
         return ReconcileOutcome::default();
     };

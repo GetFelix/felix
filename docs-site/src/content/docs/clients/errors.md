@@ -68,8 +68,7 @@ These come from the client, before or after the broker is involved.
 | A start offset was trimmed or is past the tail | `SubscribeCursorError` | `CursorError` | `Cursor`, with `Cursor` details | `FELIX_STATUS_CURSOR` |
 | An idempotent producer was refused | `PublishRefused` | `PublishRefusedError` with `reason` | n/a | n/a |
 | A subscription fell behind and records were dropped | `SubscriptionLagged` | n/a, the client resubscribes | n/a | n/a |
-| A commit was refused before it was sent | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `Unsupported` or `InvalidArgument` | same |
-| A head trim was refused before it was sent | `TrimError` | `TrimError` | `Unsupported` | `FELIX_STATUS_UNSUPPORTED` |
+| A commit was refused before it was sent | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `InvalidArgument` | same |
 | A bad argument | an `anyhow` error | `ValueError` in Python, `InvalidArgumentError` in TypeScript | `InvalidArgument` | `FELIX_STATUS_INVALID_ARGUMENT` |
 | The call was cancelled | the future is dropped | n/a | `OperationCanceledException` | `FELIX_STATUS_CANCELLED` |
 

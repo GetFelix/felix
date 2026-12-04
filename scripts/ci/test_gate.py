@@ -155,6 +155,18 @@ class PairedRule(unittest.TestCase):
         self.assertEqual([v["metric"] for v in gate_perf.judge(data)], ["p50_us", "p99_us"])
         self.assertEqual([v["metric"] for v in gate_perf.judge(ratios(6, 1.0))], ["msg_s", "p99_us"])
 
+    def test_queue_cells_judge_acked_rate_and_poll_to_ack_p99_at_any_poll_batch(self):
+        for cell in ("queue-p1", "queue-p100", "queue-p1-b1"):
+            self.assertEqual([v["metric"] for v in gate_perf.judge({cell: {}})], ["msg_s", "p99_us"], cell)
+        self.assertEqual(one(ratios(6, 0.96, cell="queue-p1"))["status"], "fail")
+        self.assertEqual(one(ratios(6, 1.0, cell="queue-p1000"))["status"], "pass")
+        self.assertEqual(p99(ratios(6, 1.11, "p99_us", cell="queue-p100"))["status"], "fail")
+        # A/A: a steady baseline keeps the pass, an unsteady one voids it.
+        steady = ratios(6, 1.0, cell="queue-p100", aa=[100.0] * 6)
+        self.assertEqual(one(steady, require_aa=True)["status"], "pass")
+        noisy = ratios(6, 1.0, cell="queue-p100", aa=[90.0, 110.0] * 3)
+        self.assertEqual(one(noisy, require_aa=True)["status"], "void")
+
     def test_failover_uses_0_95_turned_over(self):
         data = ratios(6, 1.0, "outage_max_ms", cell="failover-x")
         self.assertEqual(one(data)["status"], "pass")
@@ -301,6 +313,21 @@ class Workflow(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out["head_env"], "")
         self.assertEqual(json.loads(out["matrix"]), [{"id": "all", "specs": out["specs"]}])
+
+    def test_the_default_runs_one_queue_cell_and_the_others_when_named(self):
+        code, out, _ = self.plan_step(CELLS="")
+        self.assertEqual(code, 0)
+        names = out["cells"].split(",")
+        self.assertIn("queue-p100", names)
+        self.assertEqual(len(names), 9)
+        self.assertFalse([n for n in names if n.startswith("mem-") or n in ("queue-p1", "queue-p1000")])
+        code, out, _ = self.plan_step(CELLS="queue-p1,queue-p1000")
+        self.assertEqual((code, out["specs"]), (0, "queue-p1:3:1024:1 queue-p1000:3:1024:1000"))
+
+    def test_queue_cells_size_the_drain_and_the_baseline_gets_the_scenario(self):
+        text = (pathlib.Path(__file__).parents[2] / ".github/workflows/gate-perf.yml").read_text()
+        self.assertIn("QUEUE_TOTAL=$queue_total BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh", text)
+        self.assertIn("scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline", text)
 
     def test_parallel_plans_one_job_per_cell(self):
         code, out, _ = self.plan_step(PARALLEL="true")
@@ -561,6 +588,69 @@ class Workflow(unittest.TestCase):
             self.assertEqual(done.returncode, 1)
             self.assertIn("forwarded 1 of 0 acked", done.stderr)
             self.assertFalse(pathlib.Path(tmp, "r").exists())
+
+    def fake_queue_side(self, tmp, acked=1100, in_flight=0, durable="true", foreign=0, dups=0):
+        """A bin dir whose harness reports a stream and whose loadgen drains a queue."""
+        b = pathlib.Path(tmp) / "bin"
+        b.mkdir()
+        (b / "felix-cluster").write_text(
+            '#!/bin/sh\necho "$@" > "%s/cluster-args"\n'
+            'echo "stream perf: 1 shard(s), replication factor 3, durable: %s"\necho "cluster up."\n'
+            'echo \'{"tenant_id":"t","namespace":"n","client_token":"x","nodes":[{"client_addr":"127.0.0.1:1"}]}\''
+            ' > "$TMPDIR/felix-cluster.json"\nexec sleep 60\n' % (tmp, durable))
+        row = {"published": 1100, "acked": acked, "group_in_flight": in_flight, "group_committed": [1100],
+               "group_tail": [1300], "ack_failures": 0, "foreign_records": foreign, "duplicate_records": dups, "acked_throughput_msg_s": 900.0,
+               "poll_ack_latency_us": {"p50": 40, "p99": 90}, "poll_batch": 100, "consumers": 1,
+               "shards": 1, "polls": 10, "redeliveries": 0, "drain_throughput_msg_s": 800.0}
+        (b / "felix-loadgen").write_text(
+            '#!/bin/sh\necho "$@" > "%s/args"\necho \'LOADGEN_JSON %s\'\n' % (tmp, json.dumps(row)))
+        for f in b.iterdir():
+            f.chmod(0o755)
+        return b
+
+    def test_a_queue_cell_drains_with_the_poll_batch_and_reports_acks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_queue_side(tmp), QUEUE_TOTAL="1000")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            args = pathlib.Path(tmp, "args").read_text()
+            for flag in ("--scenario queue", "--poll-batch 64", "--consumers 1", "--shards 1",
+                         "--warmup 100", "--total 1000", "--batch 64"):
+                self.assertIn(flag, args)
+            self.assertNotIn("--cluster", args)
+            self.assertIn("--shards 1", pathlib.Path(tmp, "cluster-args").read_text())
+            self.assertIn("group check: head c round 1: engine release default, durable stream, 1 shard(s), "
+                          "acked 1100 of 1100 records, 0 in flight, ack failures 0, 0 handed out that were not published, "
+                          "0 handed out twice, log tail 1300 for 1100 "
+                          "records (200 other entries)", done.stdout)
+            row = json.loads(pathlib.Path(tmp, "r").read_text())
+            self.assertEqual((row["msg_s"], row["p50_us"], row["p99_us"]), (900.0, 40, 90))
+            self.assertNotIn("cluster", row)
+            self.assertNotIn("::warning::", done.stderr)
+
+    def test_a_queue_cell_reports_the_harness_probe_and_warns_about_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_queue_side(tmp, foreign=1), QUEUE_TOTAL="1000")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("1 handed out that were not published", done.stdout)
+            self.assertNotIn("::warning::", done.stderr)
+            self.assertEqual(json.loads(pathlib.Path(tmp, "r").read_text())["foreign_records"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.cell_on(tmp, self.fake_queue_side(tmp, dups=2), QUEUE_TOTAL="1000")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("handed out 2 records a second time", done.stderr)
+
+    def test_a_queue_cell_that_did_not_finish_the_drain_fails(self):
+        for kw in ({"acked": 1099}, {"in_flight": 3}, {"durable": "false"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                done = self.cell_on(tmp, self.fake_queue_side(tmp, **kw), QUEUE_TOTAL="1000")
+                self.assertEqual(done.returncode, 1, kw)
+                self.assertIn("::error::", done.stderr, kw)
+                self.assertFalse(pathlib.Path(tmp, "r").exists(), kw)
+
+    def test_a_queue_cell_refuses_bad_settings_before_starting(self):
+        for env in ({"QUEUE_TOTAL": "x"}, {"QUEUE_TOTAL": "10", "QUEUE_SHARDS": "0"},
+                    {"QUEUE_TOTAL": "10", "QUEUE_CONSUMERS": "a"}, {"QUEUE_TOTAL": "10", "FANOUT_TOTAL": "10"}):
+            self.assertEqual(self.run_cell(**env).returncode, 2, env)
 
     def run_cell(self, **env):
         root = pathlib.Path(__file__).parents[2]

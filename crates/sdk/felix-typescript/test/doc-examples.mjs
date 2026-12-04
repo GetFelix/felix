@@ -23,7 +23,7 @@ const VALUES = [
   "AuthError", "CacheCondition", "Client", "CommitError", "CommitOp", "ConnectionError", "CursorError",
   "EventCountError", "FelixError", "InvalidArgumentError", "NotFoundError",
   "NotOnOwningShardError", "OutcomeUnknownError", "OverloadedError", "Producer", "PublishRefusedError",
-  "ShardUnavailableError", "SubscriptionHandle", "TrimError", "ShardedSubscriptionHandle",
+  "ShardUnavailableError", "SubscriptionHandle", "ShardedSubscriptionHandle",
   "CacheWatchHandle", "ShardedCacheWatchHandle", "ShardedGroupHandle", "Handed",
 ];
 const TYPES = [

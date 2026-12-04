@@ -218,9 +218,7 @@ if let Err(err) = refused {
 }
 ```
 
-`CommitError::EventCount` refuses a commit without exactly one event, and
-`CommitError::Unsupported` a broker that did not advertise
-`FEATURE_ATOMIC_COMMIT`.
+`CommitError::EventCount` refuses a commit without exactly one event.
 
 `commit_if` and `publish_if` write only at an expected offset, the shard's
 next, for a single writer that must not append after it has been replaced:
@@ -285,7 +283,7 @@ a record of its own that lands there.
 
 ```rust
 use anyhow::bail;
-use felix_client::{BrokerError, ConditionalTrim, RetryClass, TrimError};
+use felix_client::{BrokerError, ConditionalTrim, RetryClass};
 
 // `next` is the shard's next offset as this writer last saw it, and `floor`
 // the first offset it still needs. `floor` can be at most `next`.
@@ -304,7 +302,6 @@ match trimmed {
     Ok(ConditionalTrim::Refused { tail }) => {
         bail!("the shard moved on; its next offset is {tail}")
     }
-    Err(err) if err.is::<TrimError>() => bail!("this broker cannot trim: {err}"),
     Err(err) => match err.downcast_ref::<BrokerError>() {
         // The broker stopped waiting. The trim may have landed.
         Some(refusal) if matches!(refusal.retry, RetryClass::OutcomeUnknown) => {
@@ -340,6 +337,4 @@ back without a backoff; nothing was written, so it is safe to call again.
 A read below the floor fails with `SubscribeCursorError` (`TooOld`), whose
 `available` is the new floor and whose `trim_headers` are the bytes passed as
 `headers`, so a writer can see who trimmed past it. The call needs the
-`stream.trim` permission, which `stream.manage` includes, and fails with
-`TrimError::Unsupported`, sending nothing, against a broker that did not
-advertise `FEATURE_HEAD_TRIM`.
+`stream.trim` permission, which `stream.manage` includes.

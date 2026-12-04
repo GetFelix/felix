@@ -23,6 +23,7 @@ mod subscribe;
 mod watch;
 
 pub use ingest::IngestOptions;
+pub use queue::QueueOptions;
 pub use resume::ResumeOptions;
 pub use subscribe::SubscribeOptions;
 
@@ -101,8 +102,10 @@ pub enum Scenario {
     Watch {
         cache: String,
     },
+    /// A consumer group draining a stream it filled first.
     Queue {
         stream: String,
+        options: QueueOptions,
     },
     Retained {
         cache: String,
@@ -167,7 +170,7 @@ pub async fn run(common: &Common, scenario: &Scenario) -> Result<serde_json::Val
         Scenario::Cache { cache } => cache::cache(common, cache).await,
         Scenario::Counter { cache } => cache::counter(common, cache).await,
         Scenario::Watch { cache } => watch::watch(common, cache).await,
-        Scenario::Queue { stream } => queue::queue(common, stream).await,
+        Scenario::Queue { stream, options } => queue::queue(common, stream, options).await,
         Scenario::Retained { cache } => retained::retained(common, cache).await,
         Scenario::Ingest { stream, options } => ingest::ingest(common, stream, options).await,
         Scenario::Failover {

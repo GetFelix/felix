@@ -297,16 +297,19 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A failed sync of the snapshot or of its directory is safe to retry: each
-/// try writes a new file, and a snapshot a crash lost or left stale is only
-/// a full replay. Every flush of a snapshot write fails in turn, the next
-/// try installs one, and after a crash the cache reads every value right.
+/// A failed sync of the snapshot file is safe to retry: each try writes a
+/// new file, and a snapshot a crash lost or left stale is only a full
+/// replay. A failed sync of its directory poisons the log instead: it may
+/// have taken an error the log's own syncs of the directory needed. Every
+/// flush of a snapshot write fails in turn, and after a crash the cache
+/// reads every value right.
 #[cfg(feature = "sim")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
     use crate::sim_fs;
 
     let mut retried = 0;
+    let mut refused = 0;
     for skip in 0.. {
         let root = std::env::temp_dir().join(format!(
             "felix-simfs-snapshot-{}-{skip}",
@@ -330,7 +333,9 @@ async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
             break;
         }
         first.expect_err("a failed flush was reported as a snapshot");
-        if !log.is_poisoned() {
+        if log.is_poisoned() {
+            refused += 1;
+        } else {
             assert!(shard.write_snapshot().await.expect("retry"));
             retried += 1;
         }
@@ -346,8 +351,6 @@ async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
         drop(reopened);
         sim_fs::unregister_root(&root);
     }
-    assert!(
-        retried >= 2,
-        "the snapshot file and its directory each failed"
-    );
+    assert!(retried >= 1, "no failed file sync was retried");
+    assert!(refused >= 1, "no failed directory sync poisoned the log");
 }
