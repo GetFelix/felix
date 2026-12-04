@@ -457,6 +457,18 @@ impl GroupTracker {
         }
     }
 
+    /// Whether settling `offset` would clear a durable redrive record.
+    pub(crate) fn is_redriven(&self, offset: u64) -> bool {
+        self.redriven.contains(&offset)
+    }
+
+    /// Whether `offset` was handed out since its redrive, here or, as a
+    /// written claim, by an earlier leader. A dead letter and a redrive
+    /// clear the count, so any count came after them.
+    pub(crate) fn delivered_since_redrive(&self, offset: u64) -> bool {
+        self.in_flight.contains_key(&offset) || self.attempts(offset) > 0
+    }
+
     /// Mark `offset` as having a durable redrive record.
     pub(crate) fn mark_redriven(&mut self, offset: u64) {
         self.redriven.insert(offset);

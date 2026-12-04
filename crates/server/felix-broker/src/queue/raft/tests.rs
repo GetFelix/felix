@@ -1436,6 +1436,48 @@ async fn a_deposed_leaders_ack_after_a_seek_back_fails() {
     assert_eq!(fx.cursor(G), Some(0), "the seek back applied");
 }
 
+/// RefuseStaleRedrive (`FelixRaftGroupsStaleAckFinishesRedrive` fails
+/// `RedriveDelivered` without it): an ack from the consumer that held a
+/// record before it was dead-lettered is refused once the record is
+/// redriven, writes nothing, and the record is delivered again.
+#[tokio::test]
+async fn a_stale_ack_of_a_redriven_record_is_refused() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+
+    let before = fx.fake().state.lock().proposals.len();
+    let stale = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(stale, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{stale:?}"
+    );
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        before,
+        "the stale ack wrote"
+    );
+    assert_eq!(
+        fx.poll(G, 2).await.expect("poll"),
+        vec![0],
+        "the redriven record was not delivered again"
+    );
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+}
+
 /// #3620, AckedStaysSettled: a retried ack of a redriven record below the
 /// cursor proposes nothing, since the first ack already settled the
 /// tracker. It is answered only once the first ack's finish has applied,
