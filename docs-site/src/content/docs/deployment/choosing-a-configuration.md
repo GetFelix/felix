@@ -47,23 +47,13 @@ three copies in three zones, one zone can go down and the stream keeps
 taking writes. `on_commit` makes every acknowledged record reach the device
 before the answer, so a power loss loses nothing that was acknowledged.
 
-`Leader` cannot promise that. A `Leader` acknowledgement means one broker has
-the record. The leader reports to the control plane which followers hold its
-whole log, and when it dies only a follower named in its last report can be
-promoted. Anything the leader acknowledged after that report is lost. Under
-steady writes a follower is usually a few records behind, so the report
-often names none, and the shard then waits for the old leader to come back
-with its disk.
+`Leader` cannot promise that. A `Leader` acknowledgement means the leader has
+the record on its own log. If the leader dies before a majority of the copies
+holds it, the shard's Raft group elects another copy that never had it, and the
+record is gone, though the publisher was told it was stored.
 
-`Quorum` also keeps working through a control-plane outage. A `Quorum` stream
-goes on acknowledging writes its followers hold, while a `Leader` stream
-stops once its lease runs out, 5 to 11 seconds into the outage with the
-defaults.
-
-With the control plane up, a `Quorum` stream also fails over faster. Once a
-majority of its copies have not heard from the leader for about 5 seconds,
-the control plane promotes one of them, without waiting for the leader's
-lease to run out and the leader to be marked down.
+Both levels keep taking writes through a control-plane outage, since a shard's
+Raft group, not the control plane, decides which copy leads.
 
 **Settings.** On every broker, in addition to the cluster settings from
 [Kubernetes](/deployment/kubernetes/) or [Docker Compose](/deployment/docker-compose/):
@@ -216,8 +206,8 @@ batch. More shards spread the load over more brokers and cores.
 **Trade-off.** If a majority of a shard's brokers lose power at once, the
 last 250 ms they acknowledged can be lost. `Leader` consistency would also
 save the replication round trip, but as the production default explains, a
-`Leader` failover under steady writes usually waits for the old leader, so
-it is not recommended here either.
+`Leader` failover can lose records that were already acknowledged, so it is
+not recommended here either.
 
 Depth: [Performance](/features/performance/),
 [Benchmarks](/features/benchmarks/).
@@ -252,12 +242,13 @@ change `Quorum` streams and caches.
 
 **Trade-off.**
 
-- If the leader dies holding records no follower has, the control plane does
-  not promote a follower. The shard waits for the old leader and its disk. It
-  does not silently lose data. Under steady writes that is the usual case.
-- The single writer rests on the leader's lease. A control-plane outage longer
-  than the expiry window (5 to 11 seconds with the defaults) stops writes to
-  `Leader` shards.
+- If the leader dies before a majority of the copies holds its latest
+  records, the group elects another copy and those records are lost, though
+  each was acknowledged.
+- The early answer rests on the group's leader lease
+  ([`FELIX_SHARD_RAFT_LEASE_MS`](/reference/environment-variables/)). While
+  the lease does not hold, a write is answered at its commit, as on a
+  `Quorum` stream.
 - If the disk itself is lost, an operator has to act, for example with
   `felixctl placement abandon`, which gives up the newest records.
 
@@ -342,6 +333,5 @@ protection.
 
 Brokers keep serving streams and caches while the control plane is down. Every
 shard is a Raft group, so a leader that dies during the outage is replaced by
-its members without the control plane. Nothing needs turning on. The opt-in
-replica election that 0.7.0 offered was the hybrid's and is retired; see
-[Failover without the control plane](/deployment/failover-without-control-plane/).
+its members without the control plane. Nothing needs turning on. See
+[While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).

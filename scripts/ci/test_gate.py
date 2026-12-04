@@ -219,8 +219,8 @@ class PairedRule(unittest.TestCase):
         self.assertIsNone(gate_perf.failover_max_ms("failover heal: outage: 0 of 1 served, max None"))
 
     def test_a_skipped_failover_test_says_it_skipped(self):
-        name = "failover_heal::with_election_every_shard_of_a_killed_leader_serves_again"
-        line = f"{name}: skipped on Raft, retires with hybrid: replica_election is a hybrid switch"
+        name = "failover_heal::without_election_every_shard_of_a_killed_leader_serves_again"
+        line = f"{name}: skipped on Raft: not built yet"
         out = f"running 1 test\ntest {name} ... {line}\nok\n"
         self.assertEqual(gate_perf.failover_skip(out), line)
         self.assertIsNone(gate_perf.failover_skip("failover heal: outage: 1 of 1 served, max Some(1s);"))

@@ -64,24 +64,12 @@ pub struct ClusterConfig {
     /// Off by default: every flush then also reads what it made durable. Needs
     /// brokers built with debug assertions, on Linux.
     pub power_loss: bool,
-    /// Run with joint fences on: every broker offers `ELECTION` and reports
-    /// `joint_fence` along with what this build reports, and
-    /// [`Cluster::start`](crate::Cluster::start) finalizes it before it
-    /// returns. No release reports `joint_fence` yet, so this is the only way
-    /// to turn it on. Needs brokers built with debug assertions, which honour
-    /// `FELIX_TEST_FLEET_FEATURES`. Off by default.
-    pub joint_fence: bool,
     /// How long the control plane waits on a silent broker before it marks
     /// it down, plus the quarter it adds before re-placing its shards. One
     /// second by default, so failure tests see a stopped broker leave in
     /// seconds; a test that needs elections to run first sets a deployment's
     /// 15 seconds.
     pub node_expiry: Duration,
-    /// The shard engine the control plane runs as, its `FELIX_SHARD_ENGINE`,
-    /// for the in-memory store and the metadata group alike. `None` is Raft
-    /// when any broker runs Raft, else the hybrid. Brokers take theirs from
-    /// `broker_env`.
-    pub control_plane_engine: Option<String>,
     /// Let [`Cluster::start`](crate::Cluster::start) return while new Raft
     /// groups still have their first leadership to hand over. Off by default:
     /// a start then waits until every Raft shard is led by the broker
@@ -91,13 +79,9 @@ pub struct ClusterConfig {
     pub pending_raft_hand_overs: bool,
     /// Start as a fleet upgraded from a release before its features existed,
     /// so the control plane finalizes none of them at the first registration
-    /// and every one is the test's to finalize. `Some(false)` asks for a new
-    /// cluster, with the new-cluster features finalized (#1774).
-    ///
-    /// `None`, the default, decides by engine. A Raft cluster comes up new.
-    /// A hybrid one comes up as it did before that rule, upgraded whenever
-    /// streams or caches are seeded, because its tests predate the rule.
-    pub upgraded_fleet: Option<bool>,
+    /// and every one is the test's to finalize. Off by default: a new cluster
+    /// has the new-cluster features finalized (#1774).
+    pub upgraded_fleet: bool,
 }
 
 impl Default for ClusterConfig {
@@ -121,11 +105,9 @@ impl Default for ClusterConfig {
             proxy_links: false,
             metadata_group: false,
             power_loss: false,
-            joint_fence: false,
             node_expiry: Duration::from_secs(1),
-            control_plane_engine: None,
             pending_raft_hand_overs: false,
-            upgraded_fleet: None,
+            upgraded_fleet: false,
         }
     }
 }
@@ -147,35 +129,9 @@ pub struct KafkaListener {
 }
 
 impl ClusterConfig {
-    /// Whether any broker starts with `FELIX_SHARD_ENGINE=raft`.
-    pub(crate) fn raft_brokers(&self) -> bool {
-        match self.named_engine() {
-            Some(named) => named == "raft",
-            None => default_engine() == "raft",
-        }
-    }
-
     /// Whether a start waits for every Raft shard's placed leader to lead.
-    /// The hybrid has no hand-over: placement's owner serves from the start.
     pub(crate) fn awaits_placed_raft_leaders(&self) -> bool {
-        self.raft_brokers() && !self.pending_raft_hand_overs
-    }
-
-    /// Whether the start leaves the history of an upgraded fleet in the store
-    /// (see [`ClusterConfig::upgraded_fleet`]).
-    pub(crate) fn starts_upgraded(&self) -> bool {
-        self.upgraded_fleet.unwrap_or_else(|| {
-            !self.raft_brokers() && !(self.streams.is_empty() && self.caches.is_empty())
-        })
-    }
-
-    fn named_engine(&self) -> Option<&str> {
-        std::iter::once(&self.broker_env)
-            .chain(&self.node_env)
-            .flatten()
-            .filter(|(name, _)| name == "FELIX_SHARD_ENGINE")
-            .map(|(_, value)| value.as_str())
-            .next_back()
+        !self.pending_raft_hand_overs
     }
 }
 
@@ -197,46 +153,6 @@ fn engine_named(value: Option<&str>) -> &'static str {
 
 #[cfg(test)]
 mod tests;
-
-/// Say a test skipped itself on Raft, where a green result would otherwise
-/// pass for a run. Written to the real stderr, which libtest does not capture,
-/// and appended to the job summary when CI names one.
-fn report_skip(reason: &str) {
-    use std::io::Write;
-    let thread = std::thread::current();
-    let line = format!("{}: {reason}", thread.name().unwrap_or("unnamed test"));
-    let _ = writeln!(std::io::stderr(), "{line}");
-    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY")
-        && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(summary)
-    {
-        let _ = writeln!(file, "- {line}");
-    }
-}
-
-/// Whether brokers start on Raft unless a test names an engine.
-pub fn suite_runs_on_raft() -> bool {
-    default_engine() == "raft"
-}
-
-/// True when the suite runs on Raft, for a test that fails there on Raft
-/// work not built yet, tracked by `issue`. The test still runs on hybrid.
-pub fn skip_on_raft_until(issue: u32, reason: &str) -> bool {
-    let skip = default_engine() == "raft";
-    if skip {
-        report_skip(&format!("skipped on Raft: {reason} (#{issue})"));
-    }
-    skip
-}
-
-/// True when the suite runs on Raft, for a test that asserts a hybrid-only
-/// behaviour (a lease that lapses, for instance). It retires with hybrid.
-pub fn skip_on_raft_retire_with_hybrid(reason: &str) -> bool {
-    let skip = default_engine() == "raft";
-    if skip {
-        report_skip(&format!("skipped on Raft, retires with hybrid: {reason}"));
-    }
-    skip
-}
 
 /// A stream to create when the cluster starts.
 ///

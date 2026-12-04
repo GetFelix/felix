@@ -358,7 +358,7 @@ felixctl inspect shard orders --shard 3
 
 On the stopped copy's broker the role is `none` and the detail names the term
 and the error. On the leader, each other member shows as `shipping` or
-`stalled`. `GET /replication/halted` belongs to the retired hybrid engine and
+`stalled`. `GET /replication/halted` is left from the replication protocol 0.7 used, and
 reports nothing on Raft.
 
 The same listener answers `GET /backup/offsets`: the committed offset of every

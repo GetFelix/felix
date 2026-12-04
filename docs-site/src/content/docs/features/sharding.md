@@ -263,7 +263,7 @@ acknowledges once the leader alone has the record.) When a leader fails, only
 that shard's leadership changes, and its generation goes up. The other shards
 carry on. See
 [System design](/architecture/system-design/#clustered) and
-[Failover without the control plane](/deployment/failover-without-control-plane/).
+[While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 Shards also move. Placement moves them off a draining broker and from a broker
 leading more than its share to one leading less. A move stages the new broker

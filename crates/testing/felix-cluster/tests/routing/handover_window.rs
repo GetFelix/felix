@@ -61,9 +61,6 @@ fn config() -> ClusterConfig {
 #[serial]
 #[tokio::test]
 async fn a_planned_move_keeps_the_hand_over_window_bounded() {
-    if !felix_cluster::suite_runs_on_raft() {
-        return;
-    }
     let cluster = Cluster::start(config()).await.expect("start cluster");
     let owner = cluster.owner(STREAM).await.expect("owner");
     let assignment = cluster
@@ -199,9 +196,6 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
 #[serial]
 #[tokio::test]
 async fn a_graceful_shutdown_keeps_the_hand_over_window_bounded() {
-    if !felix_cluster::suite_runs_on_raft() {
-        return;
-    }
     let mut cluster = Cluster::start(config()).await.expect("start cluster");
     let owner = cluster.owner(STREAM).await.expect("owner");
     let others: Vec<String> = cluster

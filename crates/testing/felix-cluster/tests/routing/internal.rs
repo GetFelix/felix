@@ -133,10 +133,6 @@ fn full_and_voting(record: &ShardAssignment) -> bool {
 #[serial]
 #[tokio::test]
 async fn on_raft_an_internal_broker_never_holds_a_voter_seat() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: the seats checked here are a Raft group's");
-        return;
-    }
     let mut cluster = Cluster::start(config()).await.expect("start cluster");
 
     place_until(

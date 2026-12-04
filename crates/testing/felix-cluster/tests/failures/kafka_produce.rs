@@ -242,47 +242,6 @@ async fn a_kafka_epoch_bump_on_a_raft_shard_survives_failover() {
     cluster.shutdown().await;
 }
 
-/// The shard engine a Kafka test runs on.
-#[derive(Clone, Copy, PartialEq)]
-enum Engine {
-    Hybrid,
-    Raft,
-}
-
-impl Engine {
-    fn broker_env(self) -> Vec<(String, String)> {
-        match self {
-            Engine::Hybrid => Vec::new(),
-            Engine::Raft => vec![super::raft::engine()],
-        }
-    }
-
-    /// Whether the brokers run Raft groups: a hybrid test runs on Raft when
-    /// the suite does.
-    fn raft(self) -> bool {
-        self == Engine::Raft || felix_cluster::suite_runs_on_raft()
-    }
-
-    /// The broker leading the shard among `among`.
-    async fn leader(self, cluster: &Cluster, among: &[String]) -> String {
-        match self.raft() {
-            false => cluster
-                .serving_leader(STREAM, Duration::from_secs(30))
-                .await
-                .expect("serving leader"),
-            true => super::raft::leader_among(cluster, among).await,
-        }
-    }
-
-    /// The leader once none of `gone` is.
-    async fn next_leader(self, cluster: &Cluster, gone: &str, live: &[String]) -> String {
-        match self.raft() {
-            false => new_owner(cluster, &[gone]).await,
-            true => super::raft::leader_among(cluster, live).await,
-        }
-    }
-}
-
 /// **A Kafka consumer reads what was produced, at the offsets the producer
 /// was told, before and after the leader changes.** ListOffsets and Fetch are
 /// bounded by what the shard has committed, so a new leader that answered
@@ -291,24 +250,10 @@ impl Engine {
 #[serial]
 #[tokio::test]
 async fn kafka_fetch_and_list_offsets_hold_through_a_failover() {
-    reads_through_a_failover(Engine::Hybrid).await;
-}
-
-#[serial]
-#[tokio::test]
-async fn kafka_fetch_and_list_offsets_hold_through_a_failover_on_a_raft_shard() {
-    reads_through_a_failover(Engine::Raft).await;
-}
-
-async fn reads_through_a_failover(engine: Engine) {
-    if engine == Engine::Raft && !super::raft::opted_in() {
-        return;
-    }
     let mut cluster = Cluster::start(ClusterConfig {
         nodes: 3,
         streams: vec![StreamSpec::quorum(STREAM, 1, 3)],
         kafka: true,
-        broker_env: engine.broker_env(),
         ..Default::default()
     })
     .await
@@ -316,14 +261,11 @@ async fn reads_through_a_failover(engine: Engine) {
     let topic = format!("{}.{STREAM}", cluster.namespace);
     let nodes = cluster.node_ids();
 
-    let first = engine.leader(&cluster, &nodes).await;
+    let first = super::raft::leader_among(&cluster, &nodes).await;
     let mut producer = Producer::connect(&cluster, &first, &topic).await;
     let mut offsets = Vec::new();
     for sequence in 0..5 {
         offsets.push(producer.send_ok(sequence).await);
-    }
-    if engine == Engine::Hybrid {
-        wait_until_replicated(&cluster, &first).await;
     }
     let id = producer.id;
 
@@ -346,7 +288,7 @@ async fn reads_through_a_failover(engine: Engine) {
 
     cluster.stop_node(&first).await.expect("kill the leader");
     let live: Vec<String> = nodes.into_iter().filter(|node| *node != first).collect();
-    let second = engine.next_leader(&cluster, &first, &live).await;
+    let second = super::raft::leader_among(&cluster, &live).await;
     let producer = Producer::connect(&cluster, &second, &topic)
         .await
         .with_id(id);
@@ -712,23 +654,21 @@ async fn move_shard(cluster: &Cluster, destination: &str) {
     })
     .await
     .expect("move");
-    // On Raft the name changes at once and the group's leader hands over
-    // after it, so wait for the destination to lead.
-    if felix_cluster::suite_runs_on_raft() {
-        wait::until(
-            Duration::from_secs(60),
-            "the destination to lead",
-            || async {
-                cluster.place_shards().await;
-                cluster
-                    .serving_leader(STREAM, Duration::from_secs(5))
-                    .await
-                    .is_ok_and(|leader| leader == destination)
-            },
-        )
-        .await
-        .expect("hand-over");
-    }
+    // The name changes at once and the group's leader hands over after it,
+    // so wait for the destination to lead.
+    wait::until(
+        Duration::from_secs(60),
+        "the destination to lead",
+        || async {
+            cluster.place_shards().await;
+            cluster
+                .serving_leader(STREAM, Duration::from_secs(5))
+                .await
+                .is_ok_and(|leader| leader == destination)
+        },
+    )
+    .await
+    .expect("hand-over");
 }
 
 /// `(offset, payload)` of the producer's records, replayed over QUIC from
