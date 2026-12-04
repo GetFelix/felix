@@ -405,7 +405,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// leader proposed before it did too. A cut entry fails the wait.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
         let (fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
-        check_handed_out(&guard.as_ref().expect("current hydrates").tracker, offset)?;
+        let tracker = &guard.as_ref().expect("current hydrates").tracker;
+        check_handed_out(tracker, offset)?;
         // A dead letter is not settled by an ack: answering OK would let a
         // redrive hand out a record the consumer was told is settled. An ack
         // names only the offset, so it cannot drop the letter either, which
@@ -417,6 +418,14 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .group(&key.group)
             .is_some_and(|state| state.dead.contains(&offset))
         {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
+        // An ack of a redriven record nobody was given since the redrive is
+        // from a consumer that held it before it was dead-lettered. Taking it
+        // would finish the redrive with no delivery (RefuseStaleRedrive). If
+        // an earlier leader did redeliver it unrecorded, refusing costs one
+        // more delivery.
+        if tracker.is_redriven(offset) && !tracker.delivered_since_redrive(offset) {
             return Err(BrokerError::GroupClaimLapsed { offset });
         }
         let pending = self

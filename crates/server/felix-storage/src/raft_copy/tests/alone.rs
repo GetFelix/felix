@@ -106,6 +106,7 @@ async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u6
         )
         .await
         .expect("commit");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
     opened.copy
