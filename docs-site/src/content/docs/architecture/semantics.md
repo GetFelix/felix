@@ -33,7 +33,9 @@ record also survives losing the broker that accepted it.
 
 **A consumer group is at-least-once, and redelivers.** A record handed to a
 consumer that does not answer is handed to another once the visibility timeout
-lapses. See [Projections](/architecture/projections/).
+lapses. On a Raft shard a claim is held by the shard's leader, so a change of
+leader hands every claimed, unacknowledged record out again at once. See
+[Projections](/architecture/projections/).
 
 At-most-once is appropriate for:
 - Real-time signals where latest value matters most

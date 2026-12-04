@@ -5234,15 +5234,23 @@ it, or by openraft on a lapsed lease. Any other error, while proposing or
 while waiting for the apply, is outcome unknown (`quorum_timeout` when the
 wait ran out, otherwise `leadership_lost`), as a stream write is: the entry
 may commit under the next leader, and a retry there would redrive, delete
-or claim a second time (an ack is answered retryable). Claims are group entries
-too: a poll that hands records out, and an extension, writes a claim and
-answers once it applied. A poll waits for the read index first and then
+or claim a second time (an ack is answered retryable). A claim is held as
+the group's setting says (`docs/group-claims-design.md`). Under `leader`, the
+default, it is the leader's memory: a poll writes only an `Attempts` entry
+for records it hands out again, and an extension writes nothing. Under
+`durable`, a poll that hands records out, and an extension, writes a claim
+and answers once it applied. A poll waits for the read index first and then
 hands out only what this member has applied, so a poll sent after a
 publish's ack includes the record at every ack level (#3146). An ack sent on
 enqueue comes before the write and is the one exception.
 A leader that stops leading drops the shard's
-trackers, and the next one rebuilds them from the table, claims included,
-each held for its full visibility again from then. Group writes are log entries, so they
+trackers, and the next one rebuilds them from the table: the claims it
+holds, each for its full visibility again from then, and each record's
+attempt count, the larger of its claim's and its `Attempts` entry's. A
+`leader` group's claims are not in the table, so their records are owed
+again at once. Within a term a tracker holding claims is never dropped: a
+refused proposal keeps it, and a seek or delete answered unsettled keeps it
+until the entry applies, when the fold forgets it. Group writes are log entries, so they
 take stream offsets that readers skip. A poll passes over them, so they sit
 below the tracker's high water, yet nobody was handed one. A settle or an
 extension naming an offset the group holds no claim on is checked against
@@ -5251,17 +5259,15 @@ the log first, and one that names an entry is refused as never handed out
 log, stored as group records (`docs/storage-format.md`, "Group records").
 Every member folds them, in log order, into the same group table, so a
 new leader serves the group from exactly the state the old one committed.
-`docs/formal/FelixRaftGroups.tla` models the rules the fold follows; it
-leaves out discard, which only drops a dead letter, `if_new`, which the
-leader decides before it proposes the seek, and claims: the model has no
-claim entries, visibility timeouts or attempt counts. That a new leader
-holds every claim a consumer was told about is checked by tests only
-(`queue/raft/tests.rs`, `a_claim_survives_a_change_of_leader`).
+`docs/formal/FelixRaftGroups.tla` models the rules the fold follows,
+claims, leases and attempt counts in both settings included; it leaves out
+discard, which only drops a dead letter, and nacks, extensions and reclaim,
+which it treats as a lapse or a restarted lease.
 
 The group table is the shard's consumer groups as one member has applied
 them: per group, its creation token, its cursor (everything below it is
 settled, dead or redriven), its standing claims and attempt counts, its acks above the cursor, its dead letters, and the dead letters redriven but not yet settled. The shard also keeps the index of its
-latest delete and each group's claims setting by name, which a seek or a delete leaves; nothing reads it yet (`docs/group-claims-design.md`).
+latest delete and each group's claims setting by name, which a seek or a delete leaves (`docs/group-claims-design.md`).
 The state machine folds a group entry when it applies it, before the commit
 table moves, so a write that waits for its apply finds it folded. It is
 kept in memory, and every member gets there the same way:

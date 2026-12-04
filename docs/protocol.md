@@ -535,11 +535,17 @@ acknowledged to commit, with `wait_ms` 0 too. It hands out nothing above the
 commit. If that wait takes longer than an election timeout the poll is refused
 with a retryable error instead of answered without them.
 
-On a Raft stream shard a poll's claims (offsets, attempts, the member, the
-visibility) are a group entry in the shard's log, applied before the poll is
-answered, so the next leader holds them. It records them as held on a
-connection older than any of its own, so a member's first `reclaim` there takes
-them back.
+On a Raft stream shard a group's claims are held by the shard's leader, with
+the visibility as a lease, and a poll writes nothing to the log for a first
+delivery. A record handed out again is answered only once its attempt count
+is a group entry, so the next leader counts on from it. A change of leader
+hands every claimed, unacknowledged record out again, possibly while its old
+holder still works on it, and a first delivery's count can start again at 1.
+A group set to `durable` writes its claims (offsets, attempts, the member,
+the visibility) as a group entry, applied before the poll is answered, so the
+next leader holds them. It records them as held on a connection older than
+any of its own, so a member's first `reclaim` there takes them back. The
+setting has no request yet; every group is `leader`.
 
 Both fields are optional and left out when unused, so an older broker reads the
 request it always did. Only a broker that advertised `FEATURE_GROUP_CONSUMER`
@@ -751,8 +757,10 @@ that lost a record could extend the claim of whoever holds it now, and keep it
 from the group should that consumer die. A record nacked with a delay is not a
 claim and cannot be extended either.
 
-On a Raft stream shard an extension is a group entry like a poll's claims, and
-the next leader holds the record for the whole extension again from when it
+On a Raft stream shard an extension moves the leader's lease and writes
+nothing; the next leader answers an extension of an old claim
+`stale_claim`. On a `durable` group it is a group entry like a poll's claims, and the
+next leader holds the record for the whole extension again from when it
 takes over. A
 group's in-flight state is not evicted while a claim stands, however long.
 
