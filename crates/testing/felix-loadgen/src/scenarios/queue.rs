@@ -1,223 +1,471 @@
 //! A consumer group draining a stream.
+//!
+//! The perf gate copies this file into the v0.7.3 load generator
+//! (`scripts/ci/gate-baseline-queue.sh`), so it calls only client methods that
+//! release has.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use felix_wire::AckMode;
+use anyhow::{Context, Result, bail};
+use felix_client::Client;
+use felix_wire::{AckMode, StartPosition};
+use tokio::task::JoinSet;
 
-use super::connect::client;
+use super::connect::cluster;
 use super::framing::{payload, read_header};
 use super::{Common, is_retriable_transient};
 use crate::stats::{Samples, fmt_us, report};
 
+const GROUP: &str = "perf-cg";
+/// Acks one consumer keeps outstanding while it finishes a batch.
+const ACK_WINDOW: usize = 64;
+/// A consumer stops after this many empty polls in a row.
+const IDLE_POLLS: u32 = 5;
+const POLL_WAIT: Duration = Duration::from_secs(1);
+
+/// The queue scenario's settings.
+#[derive(Clone, Debug)]
+pub struct QueueOptions {
+    /// Most records one poll asks for.
+    pub poll_batch: u32,
+    /// Consumers on each shard, each with its own connection.
+    pub consumers: usize,
+    /// The stream's shard count. Records are spread over the shards in turn.
+    pub shards: u32,
+}
+
+impl Default for QueueOptions {
+    fn default() -> Self {
+        Self {
+            poll_batch: 512,
+            consumers: 1,
+            shards: 1,
+        }
+    }
+}
+
 /// Queue semantics: a consumer group draining a stream. Publish `warmup+total`
-/// records into `stream`, then poll them through one consumer group and ack —
-/// measuring enqueue-to-delivery latency (the record header's publish timestamp
-/// against poll time, one clock) and the drain throughput. Redeliveries
-/// (`attempts > 1`) are counted, not hidden. A cumulative ack of each batch's
-/// highest offset finishes it, which is how a real drain settles a run of work.
-pub(crate) async fn queue(common: &Common, stream: &str) -> Result<serde_json::Value> {
+/// records into `stream` (acked, so all of it is in the log before the drain),
+/// then drain them through one group: every consumer polls up to `poll_batch`
+/// records and acks each one, `ACK_WINDOW` acks at a time.
+///
+/// One poll and the acks of everything it returned make a cycle. Its time,
+/// from sending the poll to the last ack's answer, is the poll-to-ack latency.
+/// The first `warmup` acked records are discarded, so `acked_throughput_msg_s`
+/// counts the records acked after them over the time that took. Enqueue to
+/// delivery is also measured, from the record header's publish timestamp.
+/// Redeliveries (`attempts > 1`) are counted, not hidden.
+pub(crate) async fn queue(
+    common: &Common,
+    stream: &str,
+    options: &QueueOptions,
+) -> Result<serde_json::Value> {
+    if options.poll_batch == 0 || options.consumers == 0 || options.shards == 0 {
+        bail!("queue: --poll-batch, --consumers and --shards must be at least 1");
+    }
     let epoch = Instant::now();
-    let group = "perf-cg";
-    let shard = 0u32;
     let expected = (common.warmup + common.total) as u64;
-    let warmup = common.warmup as u64;
+    let client = Arc::new(cluster(common).await?);
 
-    // Enqueue the whole run first (acked, so every record is durably in the log
-    // before the drain we are measuring begins).
-    let publisher_client = client(common, common.brokers[0]).await?;
-    let publisher = publisher_client.publisher().await?;
-    for seq in 0..expected {
-        let body = payload(seq, epoch, common.payload_bytes);
-        loop {
-            match publisher
-                .publish(
-                    &common.tenant,
-                    &common.namespace,
-                    stream,
-                    body.clone(),
-                    AckMode::PerMessage,
-                )
-                .await
-            {
-                Ok(_) => break,
-                Err(err) if is_retriable_transient(&err) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(err) => return Err(err.context(format!("queue publish seq {seq}"))),
-            }
-        }
+    enqueue(common, &client, stream, options, expected, epoch).await?;
+    for shard in 0..options.shards {
+        create_group(common, &client, stream, shard).await?;
     }
 
-    let mut samples = Samples::with_capacity(common.total);
-    let mut seen = std::collections::HashSet::new();
-    let mut redeliveries = 0u64;
+    let drain = Arc::new(Drain {
+        expected,
+        warmup: common.warmup as u64,
+        epoch,
+        acked: AtomicU64::new(0),
+        seen: Mutex::new(HashSet::with_capacity(expected as usize)),
+    });
+    let mut consumers = JoinSet::new();
+    let mut clients = Vec::new();
+    for _ in 0..options.shards as usize * options.consumers {
+        // Its own connection, as a separate consumer process would have.
+        clients.push(Arc::new(cluster(common).await?));
+    }
     let started = Instant::now();
-
-    // Only the shard leader serves its group; find it, and account for the
-    // first batch it hands back — a poll leases records, so they must be acked.
-    let mut consumer = None;
-    for addr in &common.brokers {
-        let candidate = client(common, *addr).await?;
-        match candidate
-            .group_poll_wait(
-                &common.tenant,
-                &common.namespace,
-                stream,
-                shard,
-                group,
-                512,
-                Duration::from_secs(2),
-            )
-            .await
-        {
-            Ok(records) => {
-                let max_off = account_group(
-                    &records,
-                    warmup,
-                    epoch,
-                    &mut samples,
-                    &mut seen,
-                    &mut redeliveries,
-                );
-                if !records.is_empty() {
-                    candidate
-                        .group_ack(
-                            &common.tenant,
-                            &common.namespace,
-                            stream,
-                            shard,
-                            group,
-                            max_off,
-                        )
-                        .await
-                        .context("group ack")?;
-                }
-                consumer = Some(candidate);
-                break;
-            }
-            Err(err) if is_not_leader(&err) => continue,
-            Err(err) => return Err(err.context("group poll (owner probe)")),
-        }
+    for (i, consumer) in clients.into_iter().enumerate() {
+        let scope = Scope::new(common, stream, (i / options.consumers) as u32);
+        let drain = drain.clone();
+        let poll_batch = options.poll_batch;
+        consumers.spawn(async move { consume(consumer, scope, poll_batch, drain).await });
     }
-    let consumer = consumer.context("no broker served the group")?;
-
-    let mut idle = 0;
-    while (seen.len() as u64) < expected {
-        let records = consumer
-            .group_poll_wait(
-                &common.tenant,
-                &common.namespace,
-                stream,
-                shard,
-                group,
-                512,
-                Duration::from_secs(5),
-            )
-            .await
-            .context("group poll")?;
-        if records.is_empty() {
-            idle += 1;
-            if idle >= 3 {
-                break; // nothing left after several bounded waits: drained
-            }
-            continue;
-        }
-        idle = 0;
-        let max_off = account_group(
-            &records,
-            warmup,
-            epoch,
-            &mut samples,
-            &mut seen,
-            &mut redeliveries,
-        );
-        consumer
-            .group_ack(
-                &common.tenant,
-                &common.namespace,
-                stream,
-                shard,
-                group,
-                max_off,
-            )
-            .await
-            .context("group ack")?;
+    let mut cycles = Vec::new();
+    let mut delivery = Samples::with_capacity(common.total);
+    let (mut redeliveries, mut ack_failures) = (0u64, 0u64);
+    while let Some(joined) = consumers.join_next().await {
+        let report = joined.context("queue consumer panicked")??;
+        cycles.extend(report.cycles);
+        delivery.merge(report.delivery);
+        redeliveries += report.redeliveries;
+        ack_failures += report.ack_failures;
     }
-
-    let elapsed = started.elapsed();
-    let delivered = seen.len() as u64;
-    let throughput = if elapsed.as_secs_f64() > 0.0 {
-        delivered as f64 / elapsed.as_secs_f64()
+    let delivered = drain.seen.lock().expect("seen").len() as u64;
+    let acked = drain.acked.load(Ordering::Relaxed);
+    let drained_at = cycles.iter().map(|c| c.end).max().unwrap_or(started);
+    let drain_secs = drained_at.duration_since(started).as_secs_f64();
+    let drain_throughput = if drain_secs > 0.0 {
+        delivered as f64 / drain_secs
     } else {
         0.0
     };
-    let p = samples.percentiles();
+    let mut measured = measure(started, &mut cycles, drain.warmup);
+
+    let mut committed = Vec::new();
+    let mut tails = Vec::new();
+    let mut in_flight = 0u64;
+    for shard in 0..options.shards {
+        let info = client
+            .group_describe(&common.tenant, &common.namespace, stream, shard, GROUP)
+            .await
+            .with_context(|| format!("describe {GROUP} on shard {shard}"))?;
+        committed.push(info.committed);
+        tails.push(info.tail);
+        in_flight += info.in_flight;
+    }
+
+    let d = delivery.percentiles();
+    let a = measured.poll_ack.percentiles();
     report!(
         common,
-        "queue drain: delivered = {delivered}/{expected}, redeliveries = {redeliveries}, p50 = {}, p99 = {}, p999 = {}, throughput = {throughput:.1} msg/s",
-        fmt_us(p.p50_us),
-        fmt_us(p.p99_us),
-        fmt_us(p.p999_us),
+        "queue drain: delivered = {delivered}/{expected}, redeliveries = {redeliveries}, p50 = {}, p99 = {}, p999 = {}, throughput = {drain_throughput:.1} msg/s",
+        fmt_us(d.p50_us),
+        fmt_us(d.p99_us),
+        fmt_us(d.p999_us),
+    );
+    report!(
+        common,
+        "queue acks: acked = {acked}/{expected}, ack failures = {ack_failures}, poll batch = {}, consumers = {} x {} shard(s), poll to ack p50 = {}, p99 = {}, acked = {:.1} msg/s",
+        options.poll_batch,
+        options.consumers,
+        options.shards,
+        fmt_us(a.p50_us),
+        fmt_us(a.p99_us),
+        measured.throughput,
     );
     Ok(serde_json::json!({
         "scenario": "queue",
         "environment": common.environment,
         "stream": stream,
-        "group": group,
+        "group": GROUP,
         "payload_bytes": common.payload_bytes,
         "published": expected,
         "delivered": delivered,
         "redeliveries": redeliveries,
-        "drain_throughput_msg_s": throughput,
-        "delivery_latency_us": { "p50": p.p50_us, "p99": p.p99_us, "p999": p.p999_us, "max": p.max_us },
+        "drain_throughput_msg_s": drain_throughput,
+        "delivery_latency_us": { "p50": d.p50_us, "p99": d.p99_us, "p999": d.p999_us, "max": d.max_us },
+        "poll_batch": options.poll_batch,
+        "consumers": options.consumers,
+        "shards": options.shards,
+        "acked": acked,
+        "ack_failures": ack_failures,
+        "polls": measured.polls,
+        "acked_throughput_msg_s": measured.throughput,
+        "poll_ack_latency_us": { "p50": a.p50_us, "p99": a.p99_us, "p999": a.p999_us, "max": a.max_us },
+        "group_committed": committed,
+        "group_tail": tails,
+        "group_in_flight": in_flight,
     }))
 }
 
-/// True when a group poll was refused because this broker does not lead the
-/// shard — the redirect a consumer follows to find the owner.
-fn is_not_leader(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<felix_client::NotLeaderError>().is_some() {
-        return true;
-    }
-    let text = format!("{err:#}").to_lowercase();
-    // A broker that does not lead a shard refuses a group poll and names the
-    // owner: "group poll not served: shard 0 of <stream> is served by <node>".
-    text.contains("not leader")
-        || text.contains("not the leader")
-        || text.contains("does not lead")
-        || text.contains("not served")
-        || text.contains("served by")
-}
-
-/// Fold one batch of delivered records into the latency sample and the seen-set.
-/// Deduplicates by header sequence (a redelivery is counted, never re-measured)
-/// and returns the highest offset in the batch, which is what a cumulative ack
-/// finishes. A free function so the drain loop can borrow `samples`/`seen`
-/// mutably without closure gymnastics.
-fn account_group(
-    records: &[felix_wire::GroupRecord],
+/// What the consumers share: the records already delivered, so a redelivery
+/// is not counted twice, and how many were acked.
+struct Drain {
+    expected: u64,
     warmup: u64,
     epoch: Instant,
-    samples: &mut Samples,
-    seen: &mut std::collections::HashSet<u64>,
-    redeliveries: &mut u64,
-) -> u64 {
-    let mut max_off = 0u64;
-    for rec in records {
-        if rec.attempts > 1 {
-            *redeliveries += 1;
-        }
-        if let Some((seq, t0)) = read_header(&rec.payload)
-            && seen.insert(seq)
-            && seq >= warmup
-        {
-            let now = epoch.elapsed().as_nanos() as u64;
-            samples.record(Duration::from_nanos(now.saturating_sub(t0)));
-        }
-        if rec.offset > max_off {
-            max_off = rec.offset;
+    acked: AtomicU64,
+    /// (shard, offset) of every record delivered.
+    seen: Mutex<HashSet<(u32, u64)>>,
+}
+
+/// Where a consumer reads, owned so its ack tasks can hold it.
+#[derive(Clone)]
+struct Scope {
+    tenant: Arc<str>,
+    namespace: Arc<str>,
+    stream: Arc<str>,
+    shard: u32,
+}
+
+impl Scope {
+    fn new(common: &Common, stream: &str, shard: u32) -> Self {
+        Self {
+            tenant: common.tenant.as_str().into(),
+            namespace: common.namespace.as_str().into(),
+            stream: stream.into(),
+            shard,
         }
     }
-    max_off
 }
+
+/// One poll and the acks of what it returned.
+#[derive(Clone, Copy, Debug)]
+struct Cycle {
+    end: Instant,
+    took: Duration,
+    /// Records this cycle was the first to ack.
+    acked: u64,
+}
+
+#[derive(Default)]
+struct ConsumerReport {
+    cycles: Vec<Cycle>,
+    delivery: Samples,
+    redeliveries: u64,
+    ack_failures: u64,
+}
+
+async fn consume(
+    client: Arc<Client>,
+    scope: Scope,
+    poll_batch: u32,
+    drain: Arc<Drain>,
+) -> Result<ConsumerReport> {
+    let mut report = ConsumerReport::default();
+    let mut idle = 0;
+    while drain.acked.load(Ordering::Relaxed) < drain.expected {
+        let began = Instant::now();
+        let records = client
+            .group_poll_wait(
+                &scope.tenant,
+                &scope.namespace,
+                &scope.stream,
+                scope.shard,
+                GROUP,
+                poll_batch,
+                POLL_WAIT,
+            )
+            .await
+            .with_context(|| format!("group poll on shard {}", scope.shard))?;
+        if records.is_empty() {
+            idle += 1;
+            if idle >= IDLE_POLLS {
+                break;
+            }
+            continue;
+        }
+        idle = 0;
+        let mut fresh = HashSet::with_capacity(records.len());
+        {
+            let mut seen = drain.seen.lock().expect("seen");
+            for rec in &records {
+                if rec.attempts > 1 {
+                    report.redeliveries += 1;
+                }
+                if seen.insert((scope.shard, rec.offset)) {
+                    fresh.insert(rec.offset);
+                    if let Some((seq, t0)) = read_header(&rec.payload)
+                        && seq >= drain.warmup
+                    {
+                        let now = drain.epoch.elapsed().as_nanos() as u64;
+                        report
+                            .delivery
+                            .record(Duration::from_nanos(now.saturating_sub(t0)));
+                    }
+                }
+            }
+        }
+
+        let mut acks = JoinSet::new();
+        let mut acked = 0u64;
+        for rec in &records {
+            if acks.len() >= ACK_WINDOW {
+                settle(&mut acks, &mut fresh, &mut acked, &mut report).await?;
+            }
+            let (client, scope, offset) = (client.clone(), scope.clone(), rec.offset);
+            acks.spawn(async move {
+                let result = client
+                    .group_ack(
+                        &scope.tenant,
+                        &scope.namespace,
+                        &scope.stream,
+                        scope.shard,
+                        GROUP,
+                        offset,
+                    )
+                    .await;
+                (offset, result)
+            });
+        }
+        while !acks.is_empty() {
+            settle(&mut acks, &mut fresh, &mut acked, &mut report).await?;
+        }
+        let end = Instant::now();
+        drain.acked.fetch_add(acked, Ordering::Relaxed);
+        report.cycles.push(Cycle {
+            end,
+            took: end.duration_since(began),
+            acked,
+        });
+    }
+    Ok(report)
+}
+
+/// Wait for one ack. A refused ack is counted and its record left to come
+/// back: the drain ends only once every record was acked.
+async fn settle(
+    acks: &mut JoinSet<(u64, Result<()>)>,
+    fresh: &mut HashSet<u64>,
+    acked: &mut u64,
+    report: &mut ConsumerReport,
+) -> Result<()> {
+    let Some(joined) = acks.join_next().await else {
+        return Ok(());
+    };
+    let (offset, result) = joined.context("group ack task panicked")?;
+    match result {
+        Ok(()) => {
+            if fresh.remove(&offset) {
+                *acked += 1;
+            }
+        }
+        Err(err) => {
+            if report.ack_failures == 0 {
+                eprintln!("queue: group ack of offset {offset} failed: {err:#}");
+            }
+            report.ack_failures += 1;
+        }
+    }
+    Ok(())
+}
+
+/// The measured part of a drain.
+struct Measured {
+    /// Records acked after the warmup, per second.
+    throughput: f64,
+    /// Cycles that ended after the warmup.
+    polls: u64,
+    poll_ack: Samples,
+}
+
+/// Split the cycles at the one that took the acked count to `warmup`. The
+/// cycles after it are the measurement: their acks over the time from its end
+/// to the last one's.
+fn measure(started: Instant, cycles: &mut [Cycle], warmup: u64) -> Measured {
+    cycles.sort_by_key(|c| c.end);
+    let mut warm_at = started;
+    let mut rest: &[Cycle] = cycles;
+    if warmup > 0 {
+        rest = &[];
+        let mut acked = 0;
+        for (i, cycle) in cycles.iter().enumerate() {
+            acked += cycle.acked;
+            if acked >= warmup {
+                warm_at = cycle.end;
+                rest = &cycles[i + 1..];
+                break;
+            }
+        }
+    }
+    let mut poll_ack = Samples::with_capacity(rest.len());
+    let mut acked = 0;
+    for cycle in rest {
+        poll_ack.record(cycle.took);
+        acked += cycle.acked;
+    }
+    let secs = rest
+        .last()
+        .map_or(0.0, |last| last.end.duration_since(warm_at).as_secs_f64());
+    Measured {
+        throughput: if secs > 0.0 { acked as f64 / secs } else { 0.0 },
+        polls: rest.len() as u64,
+        poll_ack,
+    }
+}
+
+/// The sequence numbers `shard` gets when `expected` records are dealt out
+/// over `shards` in turn.
+fn shard_seqs(shard: u32, shards: u32, expected: u64) -> impl Iterator<Item = u64> {
+    (u64::from(shard)..expected).step_by(shards as usize)
+}
+
+/// Publish `expected` records over the shards, each shard's share in acked
+/// batches of `--batch`, the shards at once.
+async fn enqueue(
+    common: &Common,
+    client: &Arc<Client>,
+    stream: &str,
+    options: &QueueOptions,
+    expected: u64,
+    epoch: Instant,
+) -> Result<()> {
+    let batch = common.batch.max(1);
+    let mut publishers = JoinSet::new();
+    for shard in 0..options.shards {
+        let client = client.clone();
+        let scope = Scope::new(common, stream, shard);
+        let (shards, bytes) = (options.shards, common.payload_bytes);
+        publishers.spawn(async move {
+            let seqs: Vec<u64> = shard_seqs(shard, shards, expected).collect();
+            for chunk in seqs.chunks(batch) {
+                let bodies: Vec<Vec<u8>> = chunk
+                    .iter()
+                    .map(|&seq| payload(seq, epoch, bytes))
+                    .collect();
+                loop {
+                    match client
+                        .publish_batch_on_shard(
+                            &scope.tenant,
+                            &scope.namespace,
+                            &scope.stream,
+                            shard,
+                            bodies.clone(),
+                            AckMode::PerBatch,
+                        )
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(err) if is_retriable_transient(&err) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(err) => {
+                            return Err(err.context(format!(
+                                "queue publish on shard {shard} from seq {}",
+                                chunk[0]
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    while let Some(joined) = publishers.join_next().await {
+        joined.context("queue publisher panicked")??;
+    }
+    Ok(())
+}
+
+/// Create the group at the start of the shard, so the drain's first poll is
+/// an ordinary one. A leader that is not ready yet is waited for.
+async fn create_group(common: &Common, client: &Client, stream: &str, shard: u32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match client
+            .group_create(
+                &common.tenant,
+                &common.namespace,
+                stream,
+                shard,
+                GROUP,
+                StartPosition::Earliest,
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if is_retriable_transient(&err) && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => return Err(err.context(format!("create {GROUP} on shard {shard}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
