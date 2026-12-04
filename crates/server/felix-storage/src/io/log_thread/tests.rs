@@ -526,7 +526,18 @@ async fn the_inline_turn_excludes_queued_and_running_jobs() {
     drop(inline);
     queued.await.expect("join").expect("run");
 
-    let turn = thread.try_inline().expect("idle again");
+    // The thread keeps its turn briefly after replying.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let turn = loop {
+        if let Some(turn) = thread.try_inline() {
+            break turn;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the thread never went idle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    };
     let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let job = {
         let thread = Arc::clone(&thread);

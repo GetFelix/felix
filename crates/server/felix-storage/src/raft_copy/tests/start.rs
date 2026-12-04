@@ -982,6 +982,7 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
     // The first append's gap, and the crash before its record.
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     log.open_gap(8).await.expect("gap");
+    super::spare_built(&log).await;
     drop(log);
 
     let mut second = first.clone();
@@ -1037,6 +1038,7 @@ async fn a_read_crosses_a_wide_re_form_gap() {
         .expect("first start");
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     log.open_gap(500).await.expect("gap");
+    super::spare_built(&log).await;
     drop(log);
 
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
@@ -1078,6 +1080,7 @@ async fn a_read_crosses_an_earlier_gap_below_a_later_purged_id() {
         .expect("first start");
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     log.open_gap(8).await.expect("gap");
+    super::spare_built(&log).await;
     drop(log);
     let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
