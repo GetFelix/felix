@@ -176,7 +176,10 @@ A redrive resets the record's attempt count and makes it owed again. It does
 **not** move the group's cursor backwards, so finished records stay finished. The redrive is durable: it is written to the dead-letter log before
 the broker answers, so a leader lost before the record is finished leaves the
 next leader owing it. It stays owed until a consumer acknowledges it, or until
-it fails its attempts again and goes back on the list.
+it fails its attempts again and goes back on the list. On a Raft shard, an
+acknowledgement of a redriven record that nobody was handed since the redrive
+is refused with `stale_claim`: it comes from a consumer that held the record
+before it was dead-lettered, and the record is delivered again.
 
 Redrive and discard change what every consumer of the group sees, so they need
 `group.manage` (or `stream.manage`) on the stream. Polling, acknowledging,

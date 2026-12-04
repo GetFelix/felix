@@ -1973,6 +1973,56 @@ async fn a_restored_claim_at_its_bound_is_dead_lettered_when_it_lapses() {
     assert_eq!(fx.dead(G), vec![0]);
 }
 
+/// RefuseStaleRedrive (`FelixRaftGroupsStaleAckFinishesRedrive` fails
+/// `RedriveDelivered` without it): an ack from the consumer that held a
+/// record before it was dead-lettered is refused once the record is
+/// redriven, writes nothing, and the record is delivered again.
+#[tokio::test]
+async fn a_stale_ack_of_a_redriven_record_is_refused() {
+    stale_ack_of_a_redriven_record(ClaimsSetting::Leader).await;
+    stale_ack_of_a_redriven_record(ClaimsSetting::Durable).await;
+}
+
+async fn stale_ack_of_a_redriven_record(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+
+    let before = fx.fake().state.lock().proposals.len();
+    let stale = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(stale, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{claims:?}: {stale:?}"
+    );
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        before,
+        "{claims:?}: the stale ack wrote"
+    );
+    assert_eq!(
+        fx.poll(G, 2).await.expect("poll"),
+        vec![0],
+        "{claims:?}: the redriven record was not delivered again"
+    );
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+}
+
 /// #3620, AckedStaysSettled: a retried ack of a redriven record below the
 /// cursor proposes nothing, since the first ack already settled the
 /// tracker. It is answered only once the first ack's finish has applied,
