@@ -26,8 +26,10 @@ fn env(name: &str, default: u64) -> u64 {
 }
 
 // What a seed must exercise to count. Seeds 1-40 on 2 shards each had at
-// least 9 terms led, 2400 live deliveries, 2600 acknowledged writes, 530
-// reads and 6 faults; the floors sit well below that.
+// least 9 terms led, 2400 live deliveries, 2600 acknowledged writes and 6
+// faults. A read waits for the read barrier, and one the barrier refuses is
+// not recorded, so seeds 1-20 had at least 247 reads. The floors sit below
+// that.
 const MIN_DELIVERIES: usize = 500;
 const MIN_ACKNOWLEDGED: usize = 1000;
 const MIN_READS: usize = 200;

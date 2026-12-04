@@ -73,9 +73,12 @@ seed moves leadership.
 
 Clients publish through the engine on the member they believe leads (the one
 claiming leadership at the highest term), and sometimes on another member,
-which must refuse. Readers read a member's log directly up to its read bound,
-on any member. They do not go through the broker's read path. Every publish
-error is recorded as unknown.
+which must refuse. Readers pick any member, pass the read barrier the broker
+runs before a replay (a leader's lease or read-index round, or the leader's
+read index on a follower), then read the member's log up to its read bound.
+A read the barrier refuses is not recorded, so the history checker runs with
+`exact_tails` on and reports a read that missed an acknowledged record. Every
+publish error is recorded as unknown.
 Every member's broker also has a live subscriber on each shard. Publishers
 exist only on the member that leads, so a subscriber sees what its member
 fans out while it leads.
@@ -194,7 +197,7 @@ member, change its disk, and start it again a few seconds later:
 - `FELIX_SIM_WIPE=1` empties one shard directory, or the whole data root.
 - `FELIX_SIM_RESTORE=1` puts back a copy of one shard directory, or of the
   whole data root, saved while the member ran at least 8 seconds before
-  (`crates/testing/felix-sim/src/raft.rs:155` `RESTORE_AGE`). That is older
+  (`crates/testing/felix-sim/src/raft.rs:161` `RESTORE_AGE`). That is older
   than a log mark can trail its log, so the copy is outside the window
   `docs/per-shard-raft.md` names under "What this does not catch".
 
@@ -310,7 +313,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:939` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:947` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -379,7 +382,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:268` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:275` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 
