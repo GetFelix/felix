@@ -138,8 +138,7 @@ Connections").
     stream's publish window. When the broker also grants
     `FEATURE_PUBLISH_ANSWER_ON_COMPLETION`, it answers plain acked publishes
     as they complete and the writer keeps sending while one is outstanding,
-    so the stalled shard's answers do not hold back the others'. An older
-    broker that grants a window keeps request order, and there they do.
+    so the stalled shard's answers do not hold back the others'.
     To isolate every shard, raise it to the total number of shards published
     to on a broker.
   - Each publish goes on its shard's own stream, so a shard stalled on the

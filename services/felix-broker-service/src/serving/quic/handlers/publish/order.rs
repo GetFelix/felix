@@ -1,22 +1,17 @@
-//! In-order answers for a stream whose client pipelines its publishes.
+//! In-order answers for the idempotent publishes of a pipelining stream.
 //!
 //! Publishes finish in whatever order their shards commit them, and the ack
-//! waiter answers in completion order. A client that offered
-//! `FEATURE_PUBLISH_PIPELINE` is promised request order instead, so the control
-//! loop registers each acknowledged publish as it reads it, and the stream's
-//! writer holds an answer back until every publish read before it has been
-//! answered. Holding back is the only change: nothing is answered that would
-//! not have been, and nothing is answered differently.
+//! waiter answers in completion order. Idempotent publishes need request
+//! order: a producer must see batch n fail before a sequence gap for batch
+//! n+1. So the control loop registers each acknowledged publish as it reads
+//! it, and the stream's writer holds an idempotent answer back until every
+//! idempotent publish read before it has been answered. Every other answer is
+//! written as soon as it is ready, so a publish to a stalled shard does not
+//! hold back publishes to other shards on the same stream. Those still take a
+//! window slot and keep it until they are answered.
 //!
 //! That includes an in-memory publish's ack, which can wait behind an earlier
 //! durable publish's commit ack on the same stream.
-//!
-//! A client that also offered `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` gets
-//! request order only among its idempotent publishes, which need it: a
-//! producer must see batch n fail before a sequence gap for batch n+1. Every
-//! other answer is written as soon as it is ready, so a publish to a stalled
-//! shard does not hold back publishes to other shards on the same stream.
-//! Those still take a window slot and keep it until they are answered.
 //!
 //! Each registration can carry a permit from the stream's publish window.
 //! It is released when the answer is written, which is what bounds how many
@@ -35,8 +30,6 @@ use super::ack::Outgoing;
 #[derive(Default)]
 pub(crate) struct AckOrder {
     enabled: AtomicBool,
-    /// Only idempotent publishes wait for earlier answers.
-    on_completion: AtomicBool,
     slots: Mutex<VecDeque<Slot>>,
 }
 
@@ -59,12 +52,6 @@ impl AckOrder {
         self.enabled.store(true, Ordering::Release);
     }
 
-    /// From now on keep request order only among idempotent publishes, and
-    /// answer the rest as they complete.
-    pub(crate) fn answer_on_completion(&self) {
-        self.on_completion.store(true, Ordering::Release);
-    }
-
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
     }
@@ -80,10 +67,9 @@ impl AckOrder {
         idempotent: bool,
         window: Option<OwnedSemaphorePermit>,
     ) {
-        let ordered = idempotent || !self.on_completion.load(Ordering::Acquire);
         self.lock().push_back(Slot {
             request_id,
-            ordered,
+            ordered: idempotent,
             answer: None,
             registered: Instant::now(),
             _window: window,
@@ -129,9 +115,7 @@ impl AckOrder {
         }
     }
 
-    /// When the oldest unanswered ordered publish was read, if a later answer
-    /// is held behind it. Answering on completion, when the oldest unanswered
-    /// publish of any kind was read, held answers or not.
+    /// When the oldest unanswered publish of any kind was read.
     ///
     /// Every registered publish is answered within the ack timeout, so a head
     /// that outlives it lost its answer somewhere; the writer closes the
@@ -140,17 +124,9 @@ impl AckOrder {
     /// them would stop the stream's reads.
     pub(crate) fn blocked_since(&self) -> Option<Instant> {
         let slots = self.lock();
-        if self.on_completion.load(Ordering::Acquire) {
-            // Answered slots never stay at the front, so it is the oldest
-            // unanswered one.
-            return slots.front().map(|slot| slot.registered);
-        }
-        let head = slots.front()?;
-        slots
-            .iter()
-            .skip(1)
-            .any(|slot| slot.answer.is_some())
-            .then_some(head.registered)
+        // Answered slots never stay at the front, so it is the oldest
+        // unanswered one.
+        slots.front().map(|slot| slot.registered)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Slot>> {

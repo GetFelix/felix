@@ -938,7 +938,7 @@ except felix.NotFoundError:
 | `CursorError` | the start offset is not available: retention or a head trim discarded it, or it is past the tail | no; resume from `available` |
 | `FelixError` | the base, and anything else (`invalid_request`, `limit_exceeded`, a code this client does not know) | see `retry` |
 
-Every exception derives from `FelixError`, which derives from the built-in `Exception`, so one `except felix.FelixError` catches them all. Directly under it sit `ConnectionError`, `AuthError`, `NotFoundError`, `CursorError`, `ShardUnavailableError`, `OverloadedError`, `OutcomeUnknownError`, `PublishRefusedError`, `TrimError` and `CommitError`. `NotOnOwningShardError` and `EventCountError` are subclasses of `CommitError`. `felix.ConnectionError` is Felix's own class, not Python's built-in. [Errors Across Clients](/clients/errors/) maps every broker code and retry class to the type each client raises.
+Every exception derives from `FelixError`, which derives from the built-in `Exception`, so one `except felix.FelixError` catches them all. Directly under it sit `ConnectionError`, `AuthError`, `NotFoundError`, `CursorError`, `ShardUnavailableError`, `OverloadedError`, `OutcomeUnknownError`, `PublishRefusedError` and `CommitError`. `NotOnOwningShardError` and `EventCountError` are subclasses of `CommitError`. `felix.ConnectionError` is Felix's own class, not Python's built-in. [Errors Across Clients](/clients/errors/) maps every broker code and retry class to the type each client raises.
 
 Every exception carries three attributes from the broker:
 
@@ -1481,9 +1481,6 @@ def trim_history(client, floor, next_offset):
         result = client.trim_before(
             "acme", "games", "match-7", 0, floor, next_offset, headers=b"writer-7"
         )
-    except felix.TrimError:
-        log.warning("this broker cannot trim; keeping the history")
-        return next_offset
     except felix.OutcomeUnknownError:
         # The broker stopped waiting. The trim may have landed.
         log.warning("trim outcome unknown; read the shard before trimming again")
@@ -1515,8 +1512,7 @@ Do not send a timed-out trim again as it is. If it landed, the same call is
 refused with a tail one past the trim, which looks like a lost race. Read the
 shard's earliest offset, or read below the floor you asked for, to tell the two
 apart. A read below the floor raises `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
-`stream.trim` permission, which `stream.manage` includes. Against a broker that
-did not advertise `FEATURE_HEAD_TRIM` it raises `TrimError`, sending nothing.
+`stream.trim` permission, which `stream.manage` includes.
 `AsyncClient.trim_before` is the same call as a coroutine.
 
 ## Multi-shard streams
