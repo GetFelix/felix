@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796356702828,
+  "lastUpdate": 1796361204991,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79612,6 +79612,58 @@ window.BENCHMARK_DATA = {
             "range": "4320.88",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 841941.12\nmean: 843747.81\nstdev: 4320.88\ncv: 0.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4164990ee4d84da9d34b7f344c15d8d09d384b7c",
+          "message": "fix(groups): a retried ack of a redriven record waits for the first ack to apply (#3621)\n\n* fix(groups): a retried ack that writes nothing waits for the first ack's entry (#3620)\n\nA retry of an ack of a redriven record below the cursor found the\ntracker settled by the first attempt and proposed nothing, so it was\nanswered OK after a term check while the first ack's FinishRedrive was\nstill in flight. A leader change before that entry committed restored\nthe redrive and handed the record out again. An ack that writes nothing\nnow waits for this leader's own entries in flight and answers only if\nthe fold kept them.\n\nSpec-Unaffected: FelixRaftGroups' Ack already waits on the leader's pending entries; the code now matches it\n\n* fix(groups): stale_claim is fatal on every path; test the lapsed no-op ack\n\nA retried ack whose first entry the fold dropped answers GroupClaimLapsed,\nnever OK; the new test fails with the registry check removed.\n\nstale_claim's default class becomes fatal. An ack or nack for an offset\nthe group never handed out was sent as retry, although resending it cannot\nsucceed and, once the record goes out again, would settle the new\nholder's claim. GroupClaimLapsed already sent fatal and every client\nalready treated the code as fatal; the docs now say so.\n\nSpec-Unaffected: error class on the wire and a test; no modelled step changes",
+          "timestamp": "2026-12-04T04:50:26Z",
+          "tree_id": "59c5494686f1007b1fadc08907081d5f4ba8aeb9",
+          "url": "https://github.com/GetFelix/felix/commit/4164990ee4d84da9d34b7f344c15d8d09d384b7c"
+        },
+        "date": 1796361203743,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 720067.77,
+            "range": "100391.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 720067.77\nmean: 693640.87\nstdev: 100391.31\ncv: 14.47%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 720067.77,
+            "range": "100391.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 720067.77\nmean: 693640.87\nstdev: 100391.31\ncv: 14.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 161983.06,
+            "range": "6508.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 161983.06\nmean: 159272.48\nstdev: 6508.97\ncv: 4.09%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1619830.62,
+            "range": "65089.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1619830.62\nmean: 1592724.81\nstdev: 65089.73\ncv: 4.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
