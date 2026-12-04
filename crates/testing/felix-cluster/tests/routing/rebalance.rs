@@ -352,73 +352,6 @@ async fn a_broker_that_joins_takes_shards_from_an_overloaded_one() {
     cluster.shutdown().await;
 }
 
-/// **A destination that dies mid-transfer never takes the shard.** The move
-/// is staged onto it, it is killed before the cut-over, and the shard ends up
-/// on a broker that holds the log -- with every record still there.
-#[serial]
-#[tokio::test]
-async fn a_destination_that_dies_mid_transfer_does_not_take_the_shard() {
-    if felix_cluster::skip_on_raft_retire_with_hybrid(
-        "hybrid-only: stages a successor replica and kills it before the cut-over; a Raft add has no staged successor to lose, and a dead joiner leaves the grown set without a majority",
-    ) {
-        return;
-    }
-    let mut cluster = Cluster::start(ClusterConfig {
-        nodes: 3,
-        streams: vec![StreamSpec::new(STREAM, 1)],
-        ..Default::default()
-    })
-    .await
-    .expect("start cluster");
-    let owner = cluster.owner(STREAM).await.expect("owner");
-    let sent = publish_batch(&cluster, &owner, "held", 10).await;
-
-    cluster.drain_node(&owner).await.expect("drain");
-
-    // Step once: the successor is staged as a replica.
-    let key = format!(
-        "stream/{}/{}/{STREAM}/0",
-        cluster.tenant_id, cluster.namespace
-    );
-    let successor = felix_cluster::wait::until_some(
-        Duration::from_secs(30),
-        "a successor to be staged",
-        || async {
-            cluster.place_shards().await;
-            cluster
-                .shard_successors()
-                .await
-                .ok()
-                .and_then(|successors| successors.get(&key).cloned().flatten())
-        },
-    )
-    .await
-    .expect("staged");
-    assert_ne!(successor, owner);
-
-    // The destination dies before it leads.
-    cluster
-        .stop_node(&successor)
-        .await
-        .expect("stop the successor");
-
-    cluster
-        .drain_until_empty(&owner, Duration::from_secs(90))
-        .await
-        .expect("the shard should still leave the draining broker");
-    let new_owner = cluster.owner(STREAM).await.expect("owner");
-    assert_ne!(new_owner, owner);
-    assert_ne!(new_owner, successor, "a dead destination must not lead");
-
-    let got = replay_from(&cluster, &new_owner, Duration::from_secs(30)).await;
-    let lost = missing(&sent, &got);
-    assert!(
-        lost.is_empty(),
-        "records lost when the destination died: {lost:?}"
-    );
-    cluster.shutdown().await;
-}
-
 /// **Concurrent placement changes converge.** One broker drains while another
 /// joins, with several moves in flight at once; everything ends up on live
 /// brokers, nothing on the drained one, and every record is still readable.
@@ -484,157 +417,6 @@ async fn a_drain_and_a_join_at_the_same_time_converge() {
     cluster.shutdown().await;
 }
 
-/// **The switch-over is quick.** From the fence to the destination accepting a
-/// publish is well under a second, with every broker loop on the production
-/// 2 s interval and placement on a timer too slow to be what moves it. Only
-/// the wakes -- the long-polled assignment feed, the feed and replication
-/// woken on a change, placement woken by the reports -- can make it that fast.
-#[serial]
-#[tokio::test]
-async fn a_move_switches_over_in_well_under_a_second() {
-    if felix_cluster::skip_on_raft_retire_with_hybrid(
-        "hybrid-only: times the fence-to-serve switch-over, which a Raft move does not have; it hands over by election",
-    ) {
-        return;
-    }
-    use felix_controlplane_service::model::ShardState;
-
-    let cluster = Cluster::start(ClusterConfig {
-        nodes: 2,
-        streams: vec![StreamSpec::new(STREAM, 1)],
-        sync_interval_ms: 2_000,
-        ..Default::default()
-    })
-    .await
-    .expect("start cluster");
-    let owner = cluster.owner(STREAM).await.expect("owner");
-    let destination = cluster
-        .node_ids()
-        .into_iter()
-        .find(|id| id != &owner)
-        .expect("two brokers");
-    let sent = publish_batch(&cluster, &owner, "before", 20).await;
-
-    cluster.run_placement(Duration::from_secs(60));
-    cluster.drain_node(&owner).await.expect("drain");
-    // Stages the move. Everything after is driven by the reports.
-    cluster.place_shards().await;
-
-    // Read straight from the store: an HTTP round trip per check would blur
-    // the moment the fence lands.
-    let store = &cluster.control_plane.as_ref().expect("control plane").store;
-    let deadline = std::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(30));
-    let fenced_at = loop {
-        let draining = store
-            .list_shard_assignments()
-            .await
-            .expect("assignments")
-            .into_iter()
-            .any(|a| a.key.stream == STREAM && matches!(a.state, ShardState::Draining));
-        if draining {
-            break std::time::Instant::now();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the move never reached its fence"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    };
-
-    let mut attempt = 0usize;
-    let switch_over = loop {
-        attempt += 1;
-        let payload = format!("after-{attempt}").into_bytes();
-        if cluster
-            .publish_via(&destination, STREAM, payload)
-            .await
-            .is_ok()
-            && cluster
-                .owner(STREAM)
-                .await
-                .is_ok_and(|now| now == destination)
-        {
-            break fenced_at.elapsed();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{destination} never took the shard over"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
-    let measured = cluster
-        .metric(&destination, "felix_broker_shard_switchover_seconds_sum")
-        .await
-        .ok()
-        .flatten();
-    println!(
-        "switch-over: {} ms from the fence to a publish accepted by {destination}; \
-         the destination measured {measured:?} s",
-        switch_over.as_millis()
-    );
-    assert!(
-        switch_over < felix_cluster::wait::budget(Duration::from_millis(1_000)),
-        "the switch-over took {} ms",
-        switch_over.as_millis()
-    );
-    assert!(
-        measured.is_some(),
-        "{destination} did not record the switch-over it served"
-    );
-
-    let got = replay_from(&cluster, &destination, Duration::from_secs(30)).await;
-    let lost = missing(&sent, &got);
-    assert!(lost.is_empty(), "records lost across the move: {lost:?}");
-    cluster.shutdown().await;
-}
-
-/// Publish through `via` on one long-lived connection until `stop` is set, and
-/// say what was acknowledged and what was refused.
-///
-/// One connection rather than one per publish: the switch-over lasts tens of
-/// milliseconds, and a publisher that spends most of its time connecting would
-/// rarely have a publish in flight during it.
-async fn publish_until(
-    cluster: &Cluster,
-    via: &str,
-    prefix: &str,
-    stop: &std::sync::atomic::AtomicBool,
-) -> (Vec<Vec<u8>>, Vec<String>) {
-    let node = cluster.node(via).expect("node");
-    let client = felix_cluster::client::connect(
-        node.client_addr,
-        &cluster.tenant_id,
-        &cluster.client_token(),
-    )
-    .await
-    .expect("connect");
-    let publisher = client.publisher().await.expect("publisher");
-    let mut acknowledged = Vec::new();
-    let mut refused = Vec::new();
-    let mut i = 0usize;
-    while !stop.load(std::sync::atomic::Ordering::Acquire) {
-        let payload = format!("{prefix}-{i}").into_bytes();
-        i += 1;
-        match publisher
-            .publish(
-                &cluster.tenant_id,
-                &cluster.namespace,
-                STREAM,
-                payload.clone(),
-                felix_wire::AckMode::PerMessage,
-            )
-            .await
-        {
-            Ok(_) => acknowledged.push(payload),
-            Err(err) => refused.push(format!("{err:#}")),
-        }
-        // Paced, so eight publishers stay under what a debug broker's publish
-        // queue takes and every refusal left is about the move.
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    (acknowledged, refused)
-}
-
 /// Every record `node_id` holds for the stream, replayed from the start.
 ///
 /// The replay starts right after a move, while the new leader may still be
@@ -667,150 +449,25 @@ async fn read_whole_log(cluster: &Cluster, node_id: &str) -> Vec<Vec<u8>> {
     events.iter().map(|e| e.payload.to_vec()).collect()
 }
 
-/// Four publishers through `via` at once, so some are always in flight.
-async fn publish_through(
-    cluster: &Cluster,
-    via: &str,
-    stop: &std::sync::atomic::AtomicBool,
-) -> (Vec<Vec<u8>>, Vec<String>) {
-    let prefixes: Vec<String> = (0..4).map(|n| format!("via-{via}-{n}")).collect();
-    let (a, b, c, d) = tokio::join!(
-        publish_until(cluster, via, &prefixes[0], stop),
-        publish_until(cluster, via, &prefixes[1], stop),
-        publish_until(cluster, via, &prefixes[2], stop),
-        publish_until(cluster, via, &prefixes[3], stop),
-    );
-    let mut acknowledged = Vec::new();
-    let mut refused = Vec::new();
-    for (sent, failed) in [a, b, c, d] {
-        acknowledged.extend(sent);
-        refused.extend(failed);
-    }
-    (acknowledged, refused)
-}
-
-/// **No publish is refused during a move.** Publishers keep going through a
-/// whole move, through the old owner and through the destination.
-/// Between the fence and the cut-over nobody serves the shard, and a publish
-/// that lands then is held and sent on to the new owner rather than refused.
-/// Every acknowledged record is on the new owner exactly once.
-///
-/// On Raft a hand-over closes the shard until the next term opens, so a
-/// publish may be refused there, but only as retryable; the Raft contract is
-/// checked by [`publishing_through_raft_moves`].
+/// **No publish is refused for good during a move.** Publishers keep going
+/// through a whole move, through the old owner and through the destination. A
+/// hand-over closes the shard until the next term opens, so a publish may be
+/// refused there, but only as retryable; the contract is checked by
+/// [`publishing_through_raft_moves`].
 #[serial]
 #[tokio::test]
 async fn continuous_publishing_through_a_move_is_never_refused() {
-    let config = ClusterConfig {
+    publishing_through_raft_moves(ClusterConfig {
         nodes: 2,
         streams: vec![StreamSpec::new(STREAM, 1)],
         sync_interval_ms: 2_000,
+        broker_env: vec![(
+            "FELIX_DURABLE_FSYNC_MODE".to_string(),
+            "periodic".to_string(),
+        )],
         ..Default::default()
-    };
-    if felix_cluster::suite_runs_on_raft() {
-        publishing_through_raft_moves(ClusterConfig {
-            broker_env: vec![(
-                "FELIX_DURABLE_FSYNC_MODE".to_string(),
-                "periodic".to_string(),
-            )],
-            ..config
-        })
-        .await;
-        return;
-    }
-    let cluster = Cluster::start(config).await.expect("start cluster");
-    let owner = cluster.owner(STREAM).await.expect("owner");
-    let destination = cluster
-        .node_ids()
-        .into_iter()
-        .find(|id| id != &owner)
-        .expect("two brokers");
-    let stop = std::sync::atomic::AtomicBool::new(false);
-
-    let mover = async {
-        // Let both publishers get going before the move starts.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        cluster.run_placement(Duration::from_secs(60));
-        cluster.drain_node(&owner).await.expect("drain");
-        cluster.place_shards().await;
-        let deadline =
-            std::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(30));
-        while !cluster
-            .owner(STREAM)
-            .await
-            .is_ok_and(|now| now == destination)
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the shard never moved"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // Keep publishing past the cut-over, while the old owner's routes
-        // may still be catching up.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        stop.store(true, std::sync::atomic::Ordering::Release);
-    };
-    let (_, (through_owner, refused_owner), (through_destination, refused_destination)) = tokio::join!(
-        mover,
-        publish_through(&cluster, &owner, &stop),
-        publish_through(&cluster, &destination, &stop),
-    );
-    let refused: Vec<String> = refused_owner
-        .into_iter()
-        .chain(refused_destination)
-        .collect();
-
-    let held = cluster
-        .metric(&owner, "felix_broker_shard_move_held_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0)
-        + cluster
-            .metric(&destination, "felix_broker_shard_move_held_total")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0.0);
-    println!(
-        "{} acknowledged through {owner}, {} through {destination}; {held} held across the move",
-        through_owner.len(),
-        through_destination.len(),
-    );
-
-    let acknowledged: Vec<Vec<u8>> = through_owner
-        .into_iter()
-        .chain(through_destination)
-        .collect();
-    let got = read_whole_log(&cluster, &destination).await;
-    let lost = missing(&acknowledged, &got);
-    assert!(
-        lost.is_empty(),
-        "{} acknowledged records lost, first {:?}",
-        lost.len(),
-        lost.iter().take(5).collect::<Vec<_>>(),
-    );
-    let mut seen = std::collections::BTreeMap::<&[u8], usize>::new();
-    for payload in &got {
-        *seen.entry(payload.as_slice()).or_default() += 1;
-    }
-    let duplicated: Vec<String> = seen
-        .iter()
-        .filter(|(_, count)| **count > 1)
-        .map(|(payload, count)| format!("{} x{count}", String::from_utf8_lossy(payload)))
-        .collect();
-    assert!(
-        duplicated.is_empty(),
-        "records stored twice: {duplicated:?}"
-    );
-    assert!(
-        refused.is_empty(),
-        "{} publishes were refused during the move: {:?}",
-        refused.len(),
-        refused.iter().take(5).collect::<Vec<_>>(),
-    );
-    cluster.shutdown().await;
+    })
+    .await;
 }
 
 /// [`continuous_publishing_through_a_move_is_never_refused`] for a `Quorum`
@@ -821,9 +478,6 @@ async fn continuous_publishing_through_a_move_is_never_refused() {
 #[serial]
 #[tokio::test]
 async fn continuous_quorum_publishing_through_a_raft_move_is_never_refused() {
-    if !felix_cluster::suite_runs_on_raft() {
-        return;
-    }
     publishing_through_raft_moves(ClusterConfig {
         nodes: 4,
         streams: vec![StreamSpec::quorum(STREAM, 1, 3)],
@@ -1166,81 +820,6 @@ async fn publish_through_on_raft(
         publish_on_raft_until(cluster, via, &prefixes[3], stop),
     );
     a.merge(b).merge(c).merge(d)
-}
-
-/// **A `Quorum` publish is not held by the destination's copy.** A stream with
-/// one replica asked for is moving, and its destination has stopped answering
-/// mid-copy. The destination is not part of the replica set the stream asked
-/// for, so publishes keep being acknowledged by the leader, which is that
-/// whole set, rather than waiting on a copy that is not moving.
-#[serial]
-#[tokio::test]
-async fn a_quorum_publish_during_a_copy_is_not_held_by_it() {
-    if felix_cluster::skip_on_raft_retire_with_hybrid(
-        "hybrid-only: a staged copy that stalls while a Quorum publish is acknowledged by the leader alone; a Raft add votes in the group",
-    ) {
-        return;
-    }
-    let cluster = Cluster::start(ClusterConfig {
-        nodes: 2,
-        streams: vec![StreamSpec::quorum(STREAM, 1, 1)],
-        ..Default::default()
-    })
-    .await
-    .expect("start cluster");
-    let owner = cluster.owner(STREAM).await.expect("owner");
-    let destination = cluster
-        .node_ids()
-        .into_iter()
-        .find(|id| id != &owner)
-        .expect("two brokers");
-    let mut acknowledged = publish_batch(&cluster, &owner, "before", 5).await;
-
-    // The copy stalls: the destination is suspended before it is staged.
-    cluster.pause_node(&destination).expect("pause");
-    cluster.drain_node(&owner).await.expect("drain");
-    cluster.place_shards().await;
-    let store = &cluster.control_plane.as_ref().expect("control plane").store;
-    let staged = store
-        .list_shard_assignments()
-        .await
-        .expect("assignments")
-        .into_iter()
-        .any(|a| a.key.stream == STREAM && a.successor.as_deref() == Some(destination.as_str()));
-    assert!(staged, "the move was not staged toward {destination}");
-
-    // Under the peer pool's 2 s handshake timeout: a publish held by the
-    // dial to the suspended destination takes at least that.
-    let budget = felix_cluster::wait::budget(Duration::from_millis(1500));
-    let mut slowest = Duration::ZERO;
-    for i in 0..20 {
-        let payload = format!("during-{i}").into_bytes();
-        let started = std::time::Instant::now();
-        cluster
-            .publish_via(&owner, STREAM, payload.clone())
-            .await
-            .expect("a Quorum publish during the copy");
-        slowest = slowest.max(started.elapsed());
-        acknowledged.push(payload);
-    }
-    println!("slowest Quorum publish during the stalled copy: {slowest:?}");
-    // The quorum timeout is 5 s. A publish that waited for the copy would
-    // have run it out, and one that waited for the pass dialling the
-    // destination would have taken the dial's timeout.
-    assert!(
-        slowest < budget,
-        "a Quorum publish took {slowest:?} while the destination was copying",
-    );
-
-    // Suspended this long, the destination has dropped out of the control
-    // plane's view and the move is abandoned; finishing moves is what the
-    // tests above cover. What matters here is that every acknowledged record
-    // is on whoever leads the shard.
-    cluster.resume_node(&destination).expect("resume");
-    let got = replay_shard_from(&cluster, 0).await;
-    let lost = missing(&acknowledged, &got);
-    assert!(lost.is_empty(), "acknowledged records lost: {lost:?}");
-    cluster.shutdown().await;
 }
 
 /// **A move finishes under steady writes.** The destination of a busy shard

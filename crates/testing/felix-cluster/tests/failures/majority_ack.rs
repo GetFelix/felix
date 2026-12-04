@@ -1,8 +1,6 @@
-//! Once the fleet finalizes `majority_ack`, a `Quorum` stream acknowledges a
-//! write when a majority of its replicas has answered that it holds it at the
-//! leader's generation. The control plane's report and the leader's lease are
-//! off the write's path, so a leader cut off from the control plane goes on
-//! acknowledging what its followers hold, and nothing else.
+//! A `Quorum` stream acknowledges a write when a majority of its group holds
+//! it. The control plane is off the write's path, so a leader cut off from it
+//! goes on acknowledging what its followers hold, and nothing else.
 //!
 //! Run with `cargo test -p felix-cluster --test failures majority_ack::`.
 use std::time::Duration;
@@ -11,15 +9,13 @@ use felix_cluster::{Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
 use serial_test::serial;
 
 const STREAM: &str = "orders";
-const LEASE_HELD: &str = "felix_broker_lease_held";
 
-/// Three brokers, a `Quorum` stream on all three, and both features the
-/// follower acks need finalized.
+/// Three brokers and a `Quorum` stream on all three.
 async fn start(quorum_timeout: Duration) -> Cluster {
     start_nodes(3, quorum_timeout).await
 }
 
-/// `nodes` brokers and an RF 3 `Quorum` stream, both features finalized.
+/// `nodes` brokers and an RF 3 `Quorum` stream.
 async fn start_nodes(nodes: usize, quorum_timeout: Duration) -> Cluster {
     start_with(
         nodes,
@@ -45,7 +41,7 @@ async fn start_with_env(
         quorum_timeout.as_millis().to_string(),
     )];
     broker_env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    let cluster = Cluster::start(ClusterConfig {
+    Cluster::start(ClusterConfig {
         nodes,
         streams,
         proxy_links: true,
@@ -54,63 +50,19 @@ async fn start_with_env(
         ..Default::default()
     })
     .await
-    .expect("start cluster");
-    if felix_cluster::suite_runs_on_raft() {
-        // A Raft group acknowledges on a majority by construction: there is
-        // no fleet feature to turn on.
-        return cluster;
-    }
-    let store = &cluster
-        .control_plane
-        .as_ref()
-        .expect("control plane running")
-        .store;
-    for feature in ["generation_start", "majority_ack"] {
-        store
-            .finalize_fleet_feature(feature)
-            .await
-            .unwrap_or_else(|err| panic!("finalize {feature}: {err}"));
-    }
-    for id in cluster.node_ids() {
-        felix_cluster::wait::until(Duration::from_secs(20), "both features to turn on", || {
-            let id = id.clone();
-            let cluster = &cluster;
-            async move {
-                cluster
-                    .metric(&id, "felix_broker_fleet_feature_enabled")
-                    .await
-                    .ok()
-                    .flatten()
-                    == Some(2.0)
-            }
-        })
-        .await
-        .expect("every broker enables generation_start and majority_ack");
-    }
-    cluster
+    .expect("start cluster")
 }
 
-/// Cut every broker off from the control plane, and wait until `leader` no
-/// longer holds its lease.
-async fn partition_control_plane(cluster: &Cluster, leader: &str) {
+/// Cut every broker off from the control plane.
+async fn partition_control_plane(cluster: &Cluster) {
     for id in cluster.node_ids() {
         for fault in Fault::partition(Endpoint::node(&id), Endpoint::ControlPlane) {
             cluster.inject(&fault).await.expect("partition");
         }
     }
-    if felix_cluster::suite_runs_on_raft() {
-        // No lease on Raft: the group never asks the control plane to write.
-        return;
-    }
-    felix_cluster::wait::until(Duration::from_secs(20), "the lease to lapse", || async {
-        cluster.metric(leader, LEASE_HELD).await.ok().flatten() == Some(0.0)
-    })
-    .await
-    .expect("the leader's lease lapses with the control plane gone");
 }
 
-/// The broker serving the shard: placement's owner on hybrid, the elected
-/// member on Raft.
+/// The elected member serving the shard.
 async fn serving_leader(cluster: &Cluster) -> String {
     cluster
         .serving_leader(STREAM, Duration::from_secs(30))
@@ -118,8 +70,7 @@ async fn serving_leader(cluster: &Cluster) -> String {
         .expect("a serving leader")
 }
 
-/// Everything `node` replays. Reads still need the lease, so a replay is
-/// retried until the node has renewed it.
+/// Everything `node` replays, retried until it serves reads.
 async fn held_by(cluster: &Cluster, node: &str) -> Vec<String> {
     let held = cluster
         .whole_replay_on(
@@ -147,7 +98,7 @@ async fn acknowledgements_continue_while_the_control_plane_is_partitioned() {
         .await
         .expect("publish with the control plane reachable");
 
-    partition_control_plane(&cluster, &leader).await;
+    partition_control_plane(&cluster).await;
 
     let mut acknowledged = vec!["before".to_string()];
     for i in 0..5 {
@@ -162,13 +113,6 @@ async fn acknowledgements_continue_while_the_control_plane_is_partitioned() {
                 )
             });
         acknowledged.push(payload);
-    }
-    if !felix_cluster::suite_runs_on_raft() {
-        assert_eq!(
-            cluster.metric(&leader, LEASE_HELD).await.ok().flatten(),
-            Some(0.0),
-            "the lease has to be lapsed while the writes are acknowledged",
-        );
     }
 
     cluster.heal_all().await.expect("heal");
@@ -195,71 +139,19 @@ async fn acknowledgements_continue_while_the_control_plane_is_partitioned() {
     cluster.shutdown().await;
 }
 
-/// **A `Leader` stream stays on the lease after the finalize.** Its writes are
-/// acknowledged by the leader alone, so no follower answer can stand in for
-/// the lease: with the control plane gone, the `Quorum` stream beside it keeps
-/// acknowledging and the `Leader` stream refuses, for the lease. See
+const LEADER_STREAM: &str = "audit";
+
+/// **A `Leader` stream stays on the lease.** Its writes are acknowledged by
+/// the leader alone, so no follower answer can stand in for the lease. The
+/// lease rests on the followers' answers, not the control plane. With the
+/// control plane gone, both streams still acknowledge. Then the
+/// `Leader` stream's leader is cut off from its followers both ways and its
+/// lease runs out while it still leads its old term: the next write there is
+/// refused for the lease, not acknowledged on the leader alone. See
 /// "`Leader` mode rests on the lease" in `docs/semantics.md`.
 #[serial]
 #[tokio::test]
-async fn a_leader_stream_refuses_writes_on_a_lapsed_lease_after_the_finalize() {
-    if felix_cluster::suite_runs_on_raft() {
-        raft_leader_stream_refuses_on_a_lapsed_lease().await;
-        return;
-    }
-    let cluster = start_with(
-        3,
-        vec![
-            StreamSpec::quorum(STREAM, 1, 3),
-            StreamSpec::replicated(LEADER_STREAM, 1, 3),
-        ],
-        Duration::from_secs(10),
-    )
-    .await;
-    let quorum_leader = cluster.owner(STREAM).await.expect("owner");
-    let leader = cluster.owner(LEADER_STREAM).await.expect("owner");
-    cluster
-        .publish_via(&leader, LEADER_STREAM, b"before".to_vec())
-        .await
-        .expect("publish with the control plane reachable");
-
-    // Every broker is cut off, so both leaders' leases lapse.
-    partition_control_plane(&cluster, &leader).await;
-    felix_cluster::wait::until(Duration::from_secs(20), "the lease to lapse", || async {
-        cluster
-            .metric(&quorum_leader, LEASE_HELD)
-            .await
-            .ok()
-            .flatten()
-            == Some(0.0)
-    })
-    .await
-    .expect("the Quorum leader's lease lapses too");
-
-    cluster
-        .publish_via(&quorum_leader, STREAM, b"quorum".to_vec())
-        .await
-        .expect("the Quorum stream acknowledges on its followers without the lease");
-    let refused = cluster
-        .publish_via(&leader, LEADER_STREAM, b"leader".to_vec())
-        .await
-        .expect_err("a Leader stream acknowledged a write on a lapsed lease");
-    let why = format!("{refused:#}");
-    assert!(
-        why.contains("lease"),
-        "refused, but not for the lease: {why}"
-    );
-    cluster.shutdown().await;
-}
-
-const LEADER_STREAM: &str = "audit";
-
-/// On Raft the lease rests on the followers' answers, not the control plane.
-/// With the control plane gone, both streams still acknowledge. Then the
-/// `Leader` stream's leader is cut off from its followers both ways and its
-/// lease runs out while it still leads its old term: the next write there is
-/// refused for the lease, not acknowledged on the leader alone.
-async fn raft_leader_stream_refuses_on_a_lapsed_lease() {
+async fn a_leader_stream_refuses_writes_on_a_lapsed_lease() {
     let cluster = start_with(
         3,
         vec![
@@ -274,7 +166,7 @@ async fn raft_leader_stream_refuses_on_a_lapsed_lease() {
         .serving_leader(LEADER_STREAM, Duration::from_secs(30))
         .await
         .expect("a serving leader");
-    partition_control_plane(&cluster, &leader).await;
+    partition_control_plane(&cluster).await;
     cluster
         .publish_via(&quorum_leader, STREAM, b"quorum".to_vec())
         .await
@@ -349,7 +241,7 @@ async fn a_write_no_majority_holds_is_not_acknowledged() {
         .publish_via(&leader, STREAM, b"before".to_vec())
         .await
         .expect("publish while whole");
-    partition_control_plane(&cluster, &leader).await;
+    partition_control_plane(&cluster).await;
 
     let followers: Vec<String> = cluster
         .node_ids()
@@ -401,94 +293,7 @@ async fn a_write_no_majority_holds_is_not_acknowledged() {
 #[serial]
 #[tokio::test]
 async fn a_leader_cut_off_from_the_control_plane_loses_nothing_it_acknowledged() {
-    if felix_cluster::suite_runs_on_raft() {
-        raft_cut_off_leader_loses_nothing().await;
-        return;
-    }
-    let cluster = start(Duration::from_secs(2)).await;
-    let old = cluster.owner(STREAM).await.expect("owner");
-    cluster
-        .publish_via(&old, STREAM, b"before".to_vec())
-        .await
-        .expect("publish while whole");
-    for fault in Fault::partition(Endpoint::node(&old), Endpoint::ControlPlane) {
-        cluster.inject(&fault).await.expect("partition");
-    }
-
-    // The harness's control plane places only when asked, so nothing is
-    // promoted until the loop below starts: this write is acknowledged with
-    // the old leader's own lease lapsed and nobody else leading.
-    felix_cluster::wait::until(Duration::from_secs(10), "the lease to lapse", || async {
-        cluster.metric(&old, LEASE_HELD).await.ok().flatten() == Some(0.0)
-    })
-    .await
-    .expect("the old leader's lease lapses");
-    cluster
-        .publish_via(&old, STREAM, b"past-the-lease".to_vec())
-        .await
-        .expect("a majority holds it, so it is acknowledged without the lease");
-
-    // Then writing and promotion at once. The control plane promotes only
-    // from a report fresher than about two expiries, and the old leader can
-    // send none from here, so placement is stepped straight away.
-    let promoted = std::sync::atomic::AtomicBool::new(false);
-    let writes = async {
-        let mut acknowledged = vec!["before".to_string(), "past-the-lease".to_string()];
-        let mut after_promotion = 0;
-        for i in 0.. {
-            if after_promotion >= 10 {
-                break;
-            }
-            if promoted.load(std::sync::atomic::Ordering::SeqCst) {
-                after_promotion += 1;
-            }
-            let payload = format!("cut-off-{i}");
-            if cluster
-                .publish_via(&old, STREAM, payload.clone().into_bytes())
-                .await
-                .is_ok()
-            {
-                acknowledged.push(payload);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        acknowledged
-    };
-    let promotion = async {
-        let promoted_in =
-            felix_cluster::wait::until(Duration::from_secs(30), "a new leader", || async {
-                cluster.place_shards().await;
-                cluster.owner(STREAM).await.is_ok_and(|owner| owner != old)
-            })
-            .await;
-        promoted.store(true, std::sync::atomic::Ordering::SeqCst);
-        promoted_in
-    };
-    let (acknowledged, promoted_in) = tokio::join!(writes, promotion);
-    promoted_in.expect("the control plane promotes a follower");
-
-    cluster.heal_all().await.expect("heal");
-    let new = cluster.owner(STREAM).await.expect("owner");
-    felix_cluster::wait::until(
-        Duration::from_secs(30),
-        "the new leader to serve",
-        || async {
-            cluster
-                .publish_via(&new, STREAM, b"after".to_vec())
-                .await
-                .is_ok()
-        },
-    )
-    .await
-    .expect("the new leader serves");
-    let held = held_by(&cluster, &new).await;
-    for record in &acknowledged {
-        assert!(
-            held.contains(record),
-            "{new} lost {record}, which {old} acknowledged: it holds {held:?}"
-        );
-    }
-    cluster.shutdown().await;
+    raft_cut_off_leader_loses_nothing().await;
 }
 
 /// On Raft the control plane is not on the write path, so the cut that

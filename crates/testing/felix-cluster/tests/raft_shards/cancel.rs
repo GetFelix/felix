@@ -401,8 +401,7 @@ async fn publish_before(cluster: &Cluster, set: &Set) -> Sent {
 /// stream offset, as the offset is the Raft index, so the subscriber must
 /// be told of each (`skipped_before`) and must see no other gap. The final
 /// set holds every acknowledged record at its offset, and every record the
-/// subscriber saw is the one the log holds there. The Raft half of
-/// `routing/operator_moves.rs`'s `cancelling_a_fenced_move_loses_no_acknowledged_write`.
+/// subscriber saw is the one the log holds there.
 #[tokio::test]
 #[serial]
 async fn a_raft_move_cancelled_after_the_voters_changed_loses_no_acknowledged_write() {

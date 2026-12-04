@@ -291,8 +291,8 @@ question for config.
 **`Quorum` reads confirm leadership.** A `Quorum` read uses a round of
 confirmations from a majority, so it does not trust clocks. Each shard is a Raft group, so
 its members elect a new leader themselves and a dead leader is replaced
-with the control plane down. The replica election this page used to describe was the
-hybrid's and is retired; see [Failover without the control plane](/deployment/failover-without-control-plane/).
+with the control plane down; see
+[While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 **A cache keeps the latest value, not a history.** It discards superseded values
 when it compacts. Use a durable stream when you need every edit. An in-memory
