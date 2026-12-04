@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796368218475,
+  "lastUpdate": 1796368501170,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101310,6 +101310,72 @@ window.BENCHMARK_DATA = {
             "range": "220.76",
             "unit": "us",
             "extra": "trials: 5\nmedian: 269.00\nmean: 372.20\nstdev: 220.76\ncv: 59.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a87c82345242d35f5ff5d71a3b1624d96e1c1cc7",
+          "message": "sim(raft): check stale reads in the Raft simulation (#3617) (#3629)\n\n* sim(raft): record reads through the read barrier and check stale reads (#3617)\n\nThe Raft simulator built its history with exact_tails off, so the\nchecker's rw edges, the only stale-read check, had not run on any seed\nsince the hybrid simulator went. Its readers read any member's log up to\nthe read bound with no barrier, which a lagging follower or a deposed\nleader can serve short of an acknowledged record.\n\nEach read now passes the broker's read barrier first, as a replay does\n(a leader's lease or read-index round, the leader's read index on a\nfollower), and only then reads below the member's read bound. A read the\nbarrier refuses, or one whose member stops meanwhile, is not recorded.\nWhere the clocks are skewed past what the lease is sized for, a leader\nconfirms by a round. With that, the history sets exact_tails.\n\nRaftSimConfig::stale_read is the twin: the leader the early leader change\ncut off serves a read with no barrier, and\na_deposed_leaders_read_without_the_barrier_is_reported_stale expects the\nchecker to report it as G-single-realtime and nothing else. It fails with\nexact_tails off.\n\nSpec-Unaffected: simulator and docs only; no product or TLA-modelled behaviour changes.\n\n* sim(raft): lower the read floor now that a refused read is not recorded (#3617)\n\nSeed 36 of raft-majority-cut-relaxed recorded 196 reads and failed as\nchecking too little: its shards close after the cut, and the read barrier\nrefuses every read from then on. No check found anything wrong with it.\n\nSpec-Unaffected: a simulator coverage floor and its doc line only.\n\n* test(sim): keep the read floor at 200, lower only for relaxed majority cuts\n\nSpec-Unaffected: test threshold only",
+          "timestamp": "2026-12-03T23:05:24-08:00",
+          "tree_id": "d1ba23f1c2d0679f8802a63f022f1fea4f3dc7ef",
+          "url": "https://github.com/GetFelix/felix/commit/a87c82345242d35f5ff5d71a3b1624d96e1c1cc7"
+        },
+        "date": 1796368477693,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 59,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 59.00\nmean: 59.80\nstdev: 1.30\ncv: 2.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 83,
+            "range": "3.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 83.00\nmean: 84.20\nstdev: 3.03\ncv: 3.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 103,
+            "range": "378.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 103.00\nmean: 272.40\nstdev: 378.24\ncv: 138.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 74,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 74.00\nmean: 74.40\nstdev: 0.55\ncv: 0.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 176,
+            "range": "36.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 176.00\nmean: 188.00\nstdev: 36.67\ncv: 19.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 732,
+            "range": "511.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 732.00\nmean: 783.00\nstdev: 511.09\ncv: 65.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
