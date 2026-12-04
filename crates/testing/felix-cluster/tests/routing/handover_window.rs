@@ -21,14 +21,18 @@ use tokio::sync::Mutex;
 const STREAM: &str = "orders";
 const GROUP: &str = "workers";
 
-/// The longest a planned hand-over may go with no publish acknowledged, on
-/// a CI runner. Not scaled by `FELIX_TEST_TIMEOUT_SCALE`: the window is what
-/// is measured.
-const WINDOW_BOUND: Duration = Duration::from_secs(10);
+/// The longest a planned hand-over may go with no publish acknowledged.
+/// Not scaled by `FELIX_TEST_TIMEOUT_SCALE`: the window is what is measured.
+const WINDOW_BOUND: Duration = Duration::from_secs(2);
 
-/// The longest a group call on the new leader may take to land after the
-/// hand-over, counting its retries.
-const GROUP_CALL_BOUND: Duration = Duration::from_secs(10);
+/// The longest a group poll and ack on the new leader may take to land once
+/// it leads, counting retries. A `ProposalsStalled` refusal alone takes the
+/// read's 2 s bound, so a stall does not fit.
+const GROUP_CALL_BOUND: Duration = Duration::from_secs(2);
+
+/// The longest from placement naming the destination to its group leading.
+/// The transfer waits out the old leader's `led_min` (10 s) first.
+const LEAD_BOUND: Duration = Duration::from_secs(30);
 
 /// Four brokers and one `Quorum` shard at RF 3, fsynced on commit, so each
 /// hand-over meets a real majority.
@@ -48,10 +52,11 @@ fn config() -> ClusterConfig {
 /// **An operator move of the leader's seat keeps publishes unavailable for
 /// a bounded time.** Eight publishers write through the leader and the
 /// broker outside the set while the seat moves there. The longest stretch
-/// with no publish acknowledged is under [`WINDOW_BOUND`]. Right after the
-/// hand-over a consumer group on the new leader is polled and acknowledged,
-/// retrying only what the client marks retryable, and lands within
-/// [`GROUP_CALL_BOUND`].
+/// with no publish acknowledged is under [`WINDOW_BOUND`]. A consumer group
+/// is polled and acknowledged on the destination from the moment placement
+/// names it, retrying only what the client marks retryable. It leads within
+/// [`LEAD_BOUND`], and from then the ack lands within [`GROUP_CALL_BOUND`]
+/// with no `ProposalsStalled` refusal.
 #[serial]
 #[tokio::test]
 async fn a_planned_move_keeps_the_hand_over_window_bounded() {
@@ -104,7 +109,7 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
         assert_eq!(step, "raft_replace", "the move to {destination}");
         felix_cluster::wait::until(
             Duration::from_secs(60),
-            &format!("{destination} to lead"),
+            &format!("placement to name {destination}"),
             || async {
                 cluster.place_shards().await;
                 cluster
@@ -114,8 +119,8 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
             },
         )
         .await
-        .expect("the move to hand over");
-        let handed_over = started.elapsed();
+        .expect("placement to name the destination");
+        let named = started.elapsed();
         let group = group_call_after_hand_over(&cluster, &destination).await;
         felix_cluster::wait::until(
             Duration::from_secs(60),
@@ -143,9 +148,9 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
         // Keep publishing past the hand-over, while routes catch up.
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         stop.store(true, Ordering::Release);
-        (handed_over, group)
+        (named, group)
     };
-    let ((handed_over, group), (), ()) = tokio::join!(
+    let ((named, group), (), ()) = tokio::join!(
         mover,
         four_through(&cluster, &owner, &stop, &log),
         four_through(&cluster, &destination, &stop, &log),
@@ -154,9 +159,9 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
     let log = log.0.lock().await;
     let measured = log.measure();
     println!(
-        "handover window: move {measured}, handed over after {handed_over:?}, \
-         first group ack on the new leader after {:?} ({} retried, {} redirected, {} stalled)",
-        group.landed_after, group.retried, group.redirected, group.stalled
+        "handover window: move {measured}, named in placement after {named:?}, \
+         led after {:?}, first group ack {:?} after that ({} retried, {} redirected, {} stalled)",
+        group.led_after, group.landed_after, group.retried, group.redirected, group.stalled
     );
     let got = read_whole_log(&cluster, &destination).await;
     log.assert_contract(&got);
@@ -166,9 +171,14 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
         measured.window
     );
     assert!(
-        group.landed_after < GROUP_CALL_BOUND,
-        "the first group ack on the new leader took {:?}, over {GROUP_CALL_BOUND:?} \
-         ({} retried, {} stalled)",
+        group.led_after < LEAD_BOUND,
+        "the destination led {:?} after placement named it, over {LEAD_BOUND:?}",
+        group.led_after
+    );
+    assert!(
+        group.stalled == 0 && group.landed_after < GROUP_CALL_BOUND,
+        "the first group ack on the new leader took {:?} once it led, bound \
+         {GROUP_CALL_BOUND:?} ({} retried, {} stalled)",
         group.landed_after,
         group.retried,
         group.stalled
@@ -178,8 +188,8 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
 
 /// **A graceful shutdown hands the shard over within the same bound.** The
 /// leader of one `Quorum` shard at RF 3 gets SIGTERM while eight publishers
-/// write through the three brokers that stay up. Placement is stepped until the shard has a new leader and the
-/// broker has exited. The longest stretch with no publish acknowledged is
+/// write through the three brokers that stay up. Placement is stepped until
+/// the shard has a new leader and the broker has exited. The longest stretch with no publish acknowledged is
 /// under [`WINDOW_BOUND`], and the contract holds.
 #[serial]
 #[tokio::test]
@@ -272,17 +282,50 @@ async fn a_graceful_shutdown_keeps_the_hand_over_window_bounded() {
     cluster.shutdown().await;
 }
 
-/// A group call on the new leader right after the hand-over.
+/// A group call on the move's destination, from when placement names it.
 struct GroupCall {
-    /// From the hand-over seen to the first ack that landed.
+    /// From placement naming the destination to its first answer that is
+    /// not a redirect: the group's own hand-over, paced by the transfer
+    /// rules (a leader keeps its term for `led_min` first).
+    led_after: Duration,
+    /// From that answer to the first ack that landed.
     landed_after: Duration,
     retried: usize,
-    /// Retries told the shard is still led elsewhere: placement names the
-    /// destination before its group has handed leadership over.
+    /// Retries told the shard is still led elsewhere.
     redirected: usize,
     /// Retries that were `ProposalsStalled`: a read-index round that found
-    /// no majority for the whole read bound.
+    /// no majority within the read's bound.
     stalled: usize,
+}
+
+impl GroupCall {
+    /// Count a refusal, which must be one the client marks retryable.
+    fn refused(&mut self, err: &anyhow::Error, what: &str, started: Instant) {
+        assert!(
+            answer(err) == Answer::Retryable && started.elapsed() < Duration::from_secs(90),
+            "{what} on the new leader: {}",
+            describe(err)
+        );
+        self.retried += 1;
+        if err
+            .chain()
+            .any(|cause| cause.is::<felix_client::NotLeaderError>())
+        {
+            self.redirected += 1;
+        } else {
+            self.leads(started);
+        }
+        if format!("{err:#}").contains("has not settled a batch") {
+            self.stalled += 1;
+        }
+    }
+
+    /// The destination answered as the shard's leader.
+    fn leads(&mut self, started: Instant) {
+        if self.led_after.is_zero() {
+            self.led_after = started.elapsed();
+        }
+    }
 }
 
 /// Poll one record and ack it on `leader`, through a connection pinned to
@@ -294,32 +337,24 @@ async fn group_call_after_hand_over(cluster: &Cluster, leader: &str) -> GroupCal
     let client = felix_cluster::client::connect(addr, &cluster.tenant_id, &cluster.client_token())
         .await
         .expect("connect to the new leader");
-    let (mut retried, mut redirected, mut stalled) = (0, 0, 0);
-    let mut refused = |err: anyhow::Error, what: &str| {
-        assert!(
-            answer(&err) == Answer::Retryable && started.elapsed() < Duration::from_secs(60),
-            "{what} on the new leader: {}",
-            describe(&err)
-        );
-        retried += 1;
-        if err
-            .chain()
-            .any(|cause| cause.is::<felix_client::NotLeaderError>())
-        {
-            redirected += 1;
-        }
-        if format!("{err:#}").contains("has not settled a batch") {
-            stalled += 1;
-        }
+    let mut call = GroupCall {
+        led_after: Duration::ZERO,
+        landed_after: Duration::ZERO,
+        retried: 0,
+        redirected: 0,
+        stalled: 0,
     };
     loop {
         let polled = client
             .group_poll(&cluster.tenant_id, &cluster.namespace, STREAM, 0, GROUP, 1)
             .await;
         let record = match polled {
-            Ok(records) => records.into_iter().next(),
+            Ok(records) => {
+                call.leads(started);
+                records.into_iter().next()
+            }
             Err(err) => {
-                refused(err, "group poll");
+                call.refused(&err, "group poll", started);
                 None
             }
         };
@@ -336,17 +371,13 @@ async fn group_call_after_hand_over(cluster: &Cluster, leader: &str) -> GroupCal
                 .await
             {
                 Ok(()) => break,
-                Err(err) => refused(err, "group ack"),
+                Err(err) => call.refused(&err, "group ack", started),
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    GroupCall {
-        landed_after: started.elapsed(),
-        retried,
-        redirected,
-        stalled,
-    }
+    call.landed_after = started.elapsed() - call.led_after;
+    call
 }
 
 /// Every publish answer, in the order they came.
