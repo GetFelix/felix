@@ -781,6 +781,76 @@ Four properties:
    one used up the kernel's error.
    A roll started by `roll_now` runs in its own task, so a caller that gives
    up cannot leave the roll slot taken or a failed roll unrecorded.
+   A background roll seals the retired segment on its own thread, and until
+   that seal is done every flush syncs the segment too. The seal's sync can
+   take the error while the flush's sync passes. So once its own syncs are
+   done, a flush waits until no seal sync is running, by which point any
+   failure is recorded, before it reports a durable bound. The inline sync
+   of a pending seal is counted the same way.
+
+   A frame log (the Raft log of a stream or cache group) runs one sync at a
+   time. The sync's blocking task holds that turn until it returns, so a
+   caller that stops waiting cannot let a second sync start beside the
+   first. Otherwise the second sync could pass on a file whose error the
+   first took, and raise the durable bound before the first poisoned the
+   log. Under fsync on commit that bound is what lets Raft count the member
+   toward a commit.
+
+   A log's directory is synced by more than one path with no lock in
+   common: a seal's rename, a new or spare segment, the vote, the commit id
+   and the other state files. So once a sync of a log's directory fails,
+   every later sync of it fails too, and a sync that passes first waits
+   for every sync of the directory that started before it ended. A frame
+   log opened again at the same path in the same process keeps the
+   failure, since its open rewrites nothing the failure may have dropped.
+   A record log's open does (it cuts a poisoned log back to its durable
+   mark), so it starts clean once its recovery is through, even while a
+   clone of the closed log lives. An open that fails before then leaves
+   the failure standing. A
+   log opened while an older one's syncs of the directory still run waits
+   for them and fails with them: a closed log's clone can still sync a
+   cache snapshot. A frame log keeps its directory locked until a running
+   seal is done, so it does not get there. The old log's syncs keep waiting too, and a failure among
+   the syncs they waited for still fails them after a new log's open
+   cleared it, so a cache snapshot is never counted durable on a sync that
+   passed beside the failed one. A sync whose caller panicked before it was
+   counted as finished counts as failed. Removing the directory, moving it
+   aside as a rotation does, or restarting the process forgets the failure.
+   A directory whose syncs never failed is forgotten when the last handle
+   on its log is dropped. Without that, a vote whose sync passed after a
+   seal's took the error could be granted with its rename lost, and the
+   node could vote twice in one term. A frame log also poisons itself when
+   a sync fails while it makes a spare, saves the vote or saves the commit
+   id.
+
+   > `a_flush_waits_for_a_failed_seal_to_poison_the_log` (in
+   > `disk_log/tests/rollover.rs`) holds a failed background seal before it
+   > records the failure, and checks that no `OnCommit` append is
+   > acknowledged meanwhile.
+   > `a_dropped_flush_keeps_its_turn_until_its_sync_returns`,
+   > `a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing` and
+   > `a_vote_after_a_failed_directory_sync_is_refused` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`, and the last also in
+   > `disk_log/tests/flush_failures.rs`, built with the `sim` feature) fail
+   > one fsync on the simulator's filesystem before another sync of the
+   > same file or directory has finished.
+   > `a_reopened_log_waits_for_an_old_clones_failed_sync` (in
+   > `disk_log/tests/flush_failures.rs`) and
+   > `a_reopened_store_waits_for_an_old_seals_failed_sync` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`) open the log again while
+   > the old one's failed directory sync has not finished.
+   > `a_waiting_sync_fails_with_the_one_it_overlapped_after_a_reopen` and
+   > `a_cleared_failure_still_fails_a_sync_that_overlapped_it` (in
+   > `io/dir_syncs/tests.rs`) open the directory again while an old log's
+   > sync that passed waits on, or has yet to see, one that failed.
+   > `a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean` (in
+   > `disk_log/tests/flush_failures.rs`) reopens a poisoned record log while
+   > a clone of it lives, and `a_failed_reopen_leaves_the_old_failure_standing`
+   > (same file) checks that one that cannot recover leaves the failure. And
+   > `an_old_logs_syncs_are_tracked_after_a_newer_log_goes` and
+   > `a_sync_dropped_before_it_finished_counts_as_failed` (in
+   > `io/dir_syncs/tests.rs`) cover a closed log's syncs and a sync dropped
+   > before it finished.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.
@@ -821,9 +891,15 @@ Four properties:
      stop does not turn `/ready` false, because no acknowledged record
      depends on it: it shows as an error in the broker log and as
      `felix_storage_offload_failures_total` rising on each pass with a segment to copy.
-   - *The cache's key index snapshot.* It is tried again by the next
-     compaction. Each try writes a new file, and a snapshot that a crash lost
-     or left stale costs a full replay on the next open, never a wrong read.
+   - *The cache's key index snapshot.* A failed sync of the file is tried
+     again by the next compaction. Each try writes a new file, and a
+     snapshot that a crash lost or left stale costs a full replay on the
+     next open, never a wrong read. A failed sync of the directory poisons
+     the cache shard's log like any failed flush of it, since that sync may
+     have taken an error the log's own syncs of the directory needed. The
+     shard refuses writes, `/ready` answers 503 naming the log, and a
+     restart (after a host reboot) reopens it, replaying the log if the
+     snapshot did not survive.
 
    > `a_failed_flush_poisons_the_log_after_its_caller_gives_up` (in
    > `disk_log/tests/durability.rs`) drops a flush during a failing sync.

@@ -110,6 +110,7 @@ async fn a_root_behind_a_batched_log_mark_fails_the_gate() {
         .expect("flush");
     copies.mark_log().mark_batched().await.expect("batch");
     assert_eq!(copies.mark_log().sequence(), at_backup + 1);
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
     drop(copies);

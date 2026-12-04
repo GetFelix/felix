@@ -100,6 +100,7 @@ async fn a_copy_holding_a_vote_or_entries_is_refused() {
         .expect("append")
         .await
         .expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
     assert!(matches!(write(&dir, 1), FreshEpoch::Refused(_)));

@@ -550,3 +550,139 @@ async fn a_failed_incarnation_record_sync_is_not_retried() {
         assert!(retried.is_sync_failure(), "flush {skip}: {retried}");
     }
 }
+
+/// **A vote is not saved on a directory sync that passed after another
+/// failed.** Linux reports a writeback error to one fsync, so the ballot's
+/// own sync of the directory passes while the rename that saved it may not
+/// be on disk. Granting the vote could let the node vote twice in one term
+/// after a power cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vote_after_a_failed_directory_sync_is_refused() {
+    let sim = Sim::new("vote", 0);
+    let log = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    log.save_vote(1, "b1", false).await.expect("a first vote");
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    // Another sync of the directory, whose caller has not stopped the log
+    // yet: a state file's, or a background roll's.
+    crate::io::sync_dir(&sim.dir()).expect_err("the armed failure");
+    assert!(sim_fs::flush_failed(&sim.0).expect("disarm"));
+
+    let saved = log.save_vote(2, "b2", false).await;
+    assert!(
+        saved.is_err(),
+        "a vote was saved after a failed sync: {saved:?}"
+    );
+    assert!(log.is_poisoned(), "the log is not poisoned");
+}
+
+/// **A log opened again over a closed one waits for the old log's syncs.**
+/// Close lets the directory go while clones of the log are still alive, and
+/// one of them then syncs the directory and takes the one-time EIO. A vote in
+/// the new log must not pass on its own sync of the directory beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopened_log_waits_for_an_old_clones_failed_sync() {
+    use std::time::Duration;
+
+    let sim = Sim::new("reopen-clone", 0);
+    let old = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    old.save_vote(1, "b1", false).await.expect("a first vote");
+    old.close().await.expect("close");
+    // A clone's late sync of the directory, such as a cache snapshot's.
+    let (parked, release) = crate::io::dir_syncs::tests::park_next(&sim.dir());
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    let dir = sim.dir();
+    let syncing = std::thread::spawn(move || crate::io::sync_dir(&dir));
+    parked
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the old log's sync parked");
+
+    let dir = sim.dir();
+    let voting = tokio::spawn(async move {
+        let log = DiskLog::open(dir, KEY, config())?;
+        log.save_vote(2, "b2", false).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let early = voting.is_finished();
+    drop(release);
+
+    assert!(
+        syncing.join().expect("thread").is_err(),
+        "the armed failure"
+    );
+    assert!(
+        !early,
+        "the new log's vote returned beside the old log's sync"
+    );
+    let saved = voting.await.expect("task");
+    assert!(
+        saved.is_err(),
+        "a vote was saved after the old log's sync failed: {saved:?}"
+    );
+    assert!(sim_fs::flush_failed(&sim.0).expect("root"));
+    drop(old);
+}
+
+/// **A log opened over a closed, poisoned one starts clean while a clone
+/// of it lives.** The old log's directory sync failed and poisoned it, and
+/// the new log's open cuts back to the durable mark, so that open must not
+/// fail on the old failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean() {
+    let sim = Sim::new("reopen-poisoned", 0);
+    let old = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    old.save_vote(1, "b1", false).await.expect("a first vote");
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    crate::io::sync_dir(&sim.dir()).expect_err("the armed failure");
+    old.save_vote(2, "b2", false)
+        .await
+        .expect_err("a vote after the failure");
+    assert!(old.is_poisoned(), "the log is not poisoned");
+    let _ = old.close().await;
+
+    let reopened = DiskLog::open(sim.dir(), KEY, config());
+    let reopened = match reopened {
+        Ok(log) => log,
+        Err(error) => panic!("a clean reopen failed on the old log's failure: {error}"),
+    };
+    reopened
+        .save_vote(3, "b3", false)
+        .await
+        .expect("a vote in the reopened log");
+    assert!(sim_fs::flush_failed(&sim.0).expect("root"));
+    drop(old);
+}
+
+/// **A reopen that fails before its recovery is through leaves the failure
+/// standing.** A closed, poisoned log's clone lives on. Its sync of the
+/// directory after the failed open must still fail: nothing took care of
+/// what the failure dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reopen_leaves_the_old_failure_standing() {
+    let sim = Sim::new("reopen-fails", 0);
+    let old = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    old.save_vote(1, "b1", false).await.expect("a first vote");
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    crate::io::sync_dir(&sim.dir()).expect_err("the armed failure");
+    old.save_vote(2, "b2", false)
+        .await
+        .expect_err("a vote after the failure");
+    let _ = old.close().await;
+
+    let manifest = crate::disk_log::offload::manifest::path_in(&sim.dir());
+    crate::fs::write(&manifest, b"not a manifest").expect("write");
+    DiskLog::open(sim.dir(), KEY, config()).expect_err("an open that cannot recover");
+    let synced = crate::io::sync_dir(&sim.dir());
+    assert!(
+        synced.is_err(),
+        "a clone's sync passed after a failed reopen: {synced:?}"
+    );
+
+    crate::fs::remove_file(&manifest).expect("remove");
+    let reopened = DiskLog::open(sim.dir(), KEY, config()).expect("a reopen that recovers");
+    reopened
+        .save_vote(3, "b3", false)
+        .await
+        .expect("a vote in the reopened log");
+    assert!(sim_fs::flush_failed(&sim.0).expect("root"));
+    drop(old);
+}

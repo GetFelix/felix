@@ -21,16 +21,41 @@ mod routed;
 
 #[cfg(not(feature = "sim"))]
 pub(crate) use std::fs::{
-    File, OpenOptions, create_dir_all, metadata, read, read_dir, read_to_string, remove_dir_all,
-    remove_file, rename, write,
+    File, OpenOptions, create_dir_all, metadata, read, read_dir, read_to_string, remove_file, write,
 };
+
+/// [`std::fs::remove_dir_all`], forgetting the syncs of what it removed.
+#[cfg(not(feature = "sim"))]
+pub(crate) fn remove_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    std::fs::remove_dir_all(path)?;
+    crate::io::dir_syncs::forget_under(path);
+    Ok(())
+}
+
+/// [`std::fs::rename`], forgetting the syncs of a directory moved aside or
+/// moved over.
+#[cfg(not(feature = "sim"))]
+pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    std::fs::rename(from, to)?;
+    crate::io::dir_syncs::forget_under(from);
+    crate::io::dir_syncs::forget_under(to);
+    Ok(())
+}
+
+/// [`std::fs::rename`] of a file, which forgets no directory's syncs: no
+/// directory is moved.
+#[cfg(not(feature = "sim"))]
+pub(crate) use std::fs::rename as rename_file;
 
 #[cfg(feature = "sim")]
 pub(crate) use mem::{Tree, claim, register, root_of, tree_at, unobserved, unregister};
 #[cfg(feature = "sim")]
 pub(crate) use routed::{
     File, OpenOptions, create_dir_all, metadata, note_torn_tail, read, read_dir, read_to_string,
-    remove_dir_all, remove_file, rename, sync_simulated_dir, sync_simulated_filesystem, write,
+    remove_dir_all, remove_file, rename, rename_file, sync_simulated_dir,
+    sync_simulated_filesystem, write,
 };
 
 use std::path::Path;
