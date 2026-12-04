@@ -23,7 +23,26 @@ struct Dir {
     /// be. `None` once that log is gone and only the failure is kept.
     owner: Option<u64>,
     running: BTreeSet<u64>,
-    failed: bool,
+    /// Syncs that passed and wait for the syncs they overlapped.
+    waiting: usize,
+    /// When it was first tracked, so a sync started before the directory
+    /// was forgotten does not count toward a new one made there.
+    epoch: u64,
+    /// When a sync of it last failed, or `epoch`.
+    failed_at: u64,
+    /// Failures up to here do not fail the owner's syncs: its open took
+    /// care of them.
+    cleared: u64,
+}
+
+impl Dir {
+    fn failed(&self) -> bool {
+        self.failed_at > self.cleared
+    }
+
+    fn unused(&self) -> bool {
+        self.owner.is_none() && !self.failed() && self.running.is_empty() && self.waiting == 0
+    }
 }
 
 static SYNCS: LazyLock<(parking_lot::Mutex<Syncs>, parking_lot::Condvar)> =
@@ -45,12 +64,10 @@ impl Drop for TrackedDir {
             tracked.owner = None;
             // Kept while a sync it started runs, so a log opened there
             // next still waits for it.
-            if !tracked.failed && tracked.running.is_empty() {
+            if tracked.unused() {
                 syncs.dirs.remove(&self.dir);
             }
         }
-        // A sync waiting on this directory's others now returns as it is.
-        SYNCS.1.notify_all();
     }
 }
 
@@ -62,21 +79,27 @@ pub(super) fn track(dir: &Path, keep_failure: bool) -> TrackedDir {
     let mut syncs = SYNCS.0.lock();
     let owner = syncs.next;
     syncs.next += 1;
-    let (running, failed) = match syncs.dirs.remove(dir) {
+    match syncs.dirs.get_mut(dir) {
         Some(old) => {
-            let failed = old.failed && (keep_failure || old.owner.is_some());
-            (old.running, failed)
+            if !(keep_failure || old.owner.is_some()) {
+                old.cleared = old.failed_at;
+            }
+            old.owner = Some(owner);
         }
-        None => (BTreeSet::new(), false),
-    };
-    syncs.dirs.insert(
-        dir.to_path_buf(),
-        Dir {
-            owner: Some(owner),
-            running,
-            failed,
-        },
-    );
+        None => {
+            syncs.dirs.insert(
+                dir.to_path_buf(),
+                Dir {
+                    owner: Some(owner),
+                    running: BTreeSet::new(),
+                    waiting: 0,
+                    epoch: owner,
+                    failed_at: owner,
+                    cleared: owner,
+                },
+            );
+        }
+    }
     TrackedDir {
         dir: dir.to_path_buf(),
         owner,
@@ -103,62 +126,95 @@ pub(crate) fn forget_under(path: &Path) {
     SYNCS.1.notify_all();
 }
 
+/// A sync of a tracked directory, from its start until it is finished.
+pub(super) struct Ticket {
+    id: u64,
+    epoch: u64,
+    /// The directory's `cleared` when it started. A later open that clears
+    /// a failure does not clear it for this sync.
+    cleared: u64,
+}
+
 /// A ticket for a sync of `dir` about to start, if an open log tracks it.
-pub(super) fn started(dir: &Path) -> Option<(u64, u64)> {
+pub(super) fn started(dir: &Path) -> Option<Ticket> {
     let mut syncs = SYNCS.0.lock();
     let id = syncs.next;
     let tracked = syncs.dirs.get_mut(dir)?;
-    let owner = tracked.owner?;
+    tracked.owner?;
     tracked.running.insert(id);
+    let ticket = Ticket {
+        id,
+        epoch: tracked.epoch,
+        cleared: tracked.cleared,
+    };
     syncs.next += 1;
-    Some((owner, id))
+    Some(ticket)
 }
 
 /// `synced`, or a failure when another sync of `dir` failed. The outer
 /// error is the open, which issued no sync.
 pub(super) fn finished(
     dir: &Path,
-    ticket: Option<(u64, u64)>,
+    ticket: Option<Ticket>,
     synced: io::Result<io::Result<()>>,
 ) -> io::Result<io::Result<()>> {
     #[cfg(test)]
     tests::park(dir);
-    let Some((owner, id)) = ticket else {
+    let Some(ticket) = ticket else {
         return synced;
     };
     let (syncs, done) = &*SYNCS;
     let mut syncs = syncs.lock();
     let end = syncs.next;
-    let current = |syncs: &Syncs| syncs.dirs.get(dir).is_some_and(|d| d.owner == Some(owner));
-    // Still listed unless the directory was forgotten, even when a log
-    // opened there since: that log's syncs wait for this one.
-    if let Some(tracked) = syncs.dirs.get_mut(dir)
-        && tracked.running.remove(&id)
-    {
-        if matches!(synced, Ok(Err(_))) {
-            tracked.failed = true;
-        }
-        if tracked.owner.is_none() && !tracked.failed && tracked.running.is_empty() {
+    syncs.next += 1;
+    let passed = matches!(synced, Ok(Ok(())));
+    let Some(tracked) = ours(&mut syncs, dir, &ticket) else {
+        return synced;
+    };
+    tracked.running.remove(&ticket.id);
+    if matches!(synced, Ok(Err(_))) {
+        tracked.failed_at = end;
+    }
+    done.notify_all();
+    if !passed {
+        if tracked.unused() {
             syncs.dirs.remove(dir);
         }
-        done.notify_all();
-    }
-    // The directory is another log's now, or gone, and this sync does not
-    // wait for that log's.
-    if !current(&syncs) || !matches!(synced, Ok(Ok(()))) {
         return synced;
     }
-    // Only the syncs that started before this one ended.
-    while current(&syncs) && syncs.dirs[dir].running.range(..end).next().is_some() {
+    // Only the syncs that started before this one ended, whichever log
+    // owns the directory now: one of them may have taken the error for
+    // what this sync covered.
+    tracked.waiting += 1;
+    while ours(&mut syncs, dir, &ticket)
+        .is_some_and(|tracked| tracked.running.range(..end).next().is_some())
+    {
         done.wait(&mut syncs);
     }
-    if current(&syncs) && syncs.dirs[dir].failed {
+    let Some(tracked) = ours(&mut syncs, dir, &ticket) else {
+        return synced;
+    };
+    tracked.waiting -= 1;
+    let failed = tracked.failed_at > ticket.cleared;
+    if tracked.unused() {
+        syncs.dirs.remove(dir);
+    }
+    if failed {
         return Ok(Err(io::Error::other(format!(
             "a sync of {} failed, so this one may have passed on what it dropped",
             dir.display()
         ))));
     }
     synced
+}
+
+/// The entry `ticket`'s sync counts toward. `None` once the directory was
+/// forgotten: what the sync covered is gone.
+fn ours<'a>(syncs: &'a mut Syncs, dir: &Path, ticket: &Ticket) -> Option<&'a mut Dir> {
+    syncs
+        .dirs
+        .get_mut(dir)
+        .filter(|tracked| tracked.epoch == ticket.epoch)
 }
 
 /// Whether `dir` is tracked, for a test.

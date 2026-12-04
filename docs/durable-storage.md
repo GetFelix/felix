@@ -809,7 +809,10 @@ Four properties:
    log opened while an older one's syncs of the directory still run waits
    for them and fails with them: a closed log's clone can still sync a
    cache snapshot, and a frame log dropped without a close can still be
-   in a seal. Removing the directory, moving it aside as a
+   in a seal. The old log's syncs keep waiting too, and a failure among
+   the syncs they waited for still fails them after a new log's open
+   cleared it, so a cache snapshot is never counted durable on a sync that
+   passed beside the failed one. Removing the directory, moving it aside as a
    rotation does, or restarting the process forgets the failure. A
    directory whose syncs never failed is forgotten when its log is
    dropped. Without that, a vote whose sync passed after a
@@ -834,6 +837,10 @@ Four properties:
    > `a_reopened_store_waits_for_an_old_seals_failed_sync` (in
    > `raft_log/frame_store/tests/dropped_flush.rs`) open the log again while
    > the old one's failed directory sync has not finished.
+   > `a_waiting_sync_fails_with_the_one_it_overlapped_after_a_reopen` and
+   > `a_cleared_failure_still_fails_a_sync_that_overlapped_it` (in
+   > `io/dir_syncs/tests.rs`) open the directory again while an old log's
+   > sync that passed waits on, or has yet to see, one that failed.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.

@@ -115,6 +115,80 @@ fn a_passed_sync_fails_when_an_overlapping_one_fails() {
     assert!(crate::sim_fs::flush_failed(&root.0).expect("root"));
 }
 
+/// **A sync waiting on an overlapping one keeps waiting when a new log
+/// opens the directory.** A closed log's clone syncs the directory beside
+/// an earlier sync that takes the one-time EIO, and a log opens there
+/// again while the clone's sync waits. The earlier sync may have taken the
+/// error for what the clone's covered, so the clone's sync fails with it.
+#[cfg(feature = "sim")]
+#[test]
+fn a_waiting_sync_fails_with_the_one_it_overlapped_after_a_reopen() {
+    let root = Root::new("reopen-waits");
+    let old = track(&root.log(), false);
+    let (at, release) = park_next(&root.log());
+    crate::sim_fs::fail_flush(&root.0, 0).expect("arm");
+    let failing = sync_on_a_thread(&root.log());
+    at.recv_timeout(Duration::from_secs(10))
+        .expect("the first sync parked");
+    let waiting = sync_on_a_thread(&root.log());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!waiting.is_finished(), "the second sync did not wait");
+
+    let new = track(&root.log(), false);
+    std::thread::sleep(Duration::from_millis(200));
+    let early = waiting.is_finished();
+    drop(release);
+
+    assert!(!early, "the reopen let the waiting sync return");
+    assert!(
+        failing.join().expect("thread").is_err(),
+        "the armed failure"
+    );
+    let waited = waiting.join().expect("thread");
+    assert!(
+        waited.is_err(),
+        "a sync passed after the one it overlapped failed: {waited:?}"
+    );
+    crate::io::sync_dir(&root.log()).expect_err("the new log's sync");
+    drop(new);
+    drop(old);
+    assert!(crate::sim_fs::flush_failed(&root.0).expect("root"));
+}
+
+/// **A reopen that clears a failure does not clear it for a sync that
+/// overlapped it.** An old log's sync passes and has not finished; another
+/// takes the one-time EIO; the old log goes and a log that starts clean
+/// opens there. The first sync may have passed on what the second dropped.
+#[cfg(feature = "sim")]
+#[test]
+fn a_cleared_failure_still_fails_a_sync_that_overlapped_it() {
+    let root = Root::new("reopen-cleared");
+    let old = track(&root.log(), false);
+    let (at, release) = park_next(&root.log());
+    let passed = sync_on_a_thread(&root.log());
+    at.recv_timeout(Duration::from_secs(10))
+        .expect("the first sync parked");
+    crate::sim_fs::fail_flush(&root.0, 0).expect("arm");
+    crate::io::sync_dir(&root.log()).expect_err("the armed failure");
+
+    drop(old);
+    let new = track(&root.log(), false);
+    drop(release);
+
+    let passed = passed.join().expect("thread");
+    assert!(
+        passed.is_err(),
+        "a sync passed beside one that failed before a reopen: {passed:?}"
+    );
+    crate::io::sync_dir(&root.log()).expect("the clean log's sync");
+    drop(new);
+    assert!(
+        !tracked(&root.log()),
+        "a clean log left its directory tracked"
+    );
+    assert!(crate::sim_fs::flush_failed(&root.0).expect("root"));
+}
+
 /// **A failure outlives the log that saw it, until its directory goes.** A
 /// log opened there again in this process keeps the failure unless it asks
 /// not to, and removing the directory forgets it. An older log dropped
