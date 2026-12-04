@@ -4,8 +4,8 @@
 //! it was cut are no longer optional. A broker refuses an `Auth` that does not
 //! offer all of [`CLIENT_BASELINE_FLAGS`], [`CLIENT_BASELINE_FEATURES`] and
 //! [`CLIENT_BASELINE_FEATURES_HI`], and a client refuses an `AuthOk` that does
-//! not advertise the broker baseline. Neither side keeps a fallback for a peer
-//! without one of these bits.
+//! not advertise the broker baseline, [`BROKER_BASELINE_FLAGS_EXT`] included.
+//! Neither side keeps a fallback for a peer without one of these bits.
 //!
 //! The values are frozen literals rather than derived from `KNOWN_*`: a bit
 //! added after 0.8 is negotiated as before, and must never join the baseline,
@@ -78,6 +78,14 @@ pub const CLIENT_BASELINE_FEATURES_HI: u32 = FEATURE_INSPECT
 /// The flag bits every 0.8 broker advertises: every one defined at 0.8.
 pub const BROKER_BASELINE_FLAGS: u16 =
     CLIENT_BASELINE_FLAGS | FLAG_EVENT_BATCH_PUBLISHER | FLAG_EVENT_BATCH_TIMESTAMPS;
+
+/// The extension bits every 0.8 broker answers to a client that offers them,
+/// as every 0.8 client does.
+///
+/// Only `EXT_PUBLISH_SHARD`: `EXT_RECORD_HEADERS` depends on whether the
+/// broker reads headers. Not in the client baseline, because a broker keeps no
+/// fallback for a client that never names a shard.
+pub const BROKER_BASELINE_FLAGS_EXT: u32 = EXT_PUBLISH_SHARD;
 
 /// The first-word feature bits every 0.8 broker advertises, whatever it is
 /// configured with. Cluster, durable-storage, log-backed-cache and
@@ -153,20 +161,28 @@ pub fn client_missing_baseline(
 }
 
 /// What a broker lacks of the broker baselines, given the fields of its
-/// `AuthOk`.
+/// `AuthOk`, as `(flags, features, features_hi, flags_ext)`.
+///
+/// The extension word counts only behind [`FLAG_EXTENDED`]. Its bits are
+/// always required, so call this only for a client that offered
+/// [`BROKER_BASELINE_FLAGS_EXT`], as every 0.8 client does: a broker answers
+/// the word only to a client that offered it.
 pub fn broker_missing_baseline(
     flags: u16,
     features: Option<u32>,
     features_hi: Option<u32>,
-) -> (u16, u32, u32) {
-    missing_baseline(
+    flags_ext: Option<u32>,
+) -> (u16, u32, u32, u32) {
+    let (flags_missing, features, features_hi) = missing_baseline(
         (Some(flags), features, features_hi),
         (
             BROKER_BASELINE_FLAGS,
             BROKER_BASELINE_FEATURES,
             BROKER_BASELINE_FEATURES_HI,
         ),
-    )
+    );
+    let flags_ext = BROKER_BASELINE_FLAGS_EXT & !peer_flags_ext(flags, flags_ext);
+    (flags_missing, features, features_hi, flags_ext)
 }
 
 /// An `Auth` offering exactly the client baseline, for peers and tests that
@@ -185,14 +201,18 @@ pub fn baseline_auth(tenant_id: impl Into<String>, token: impl Into<String>) -> 
 }
 
 /// An `AuthOk` advertising exactly the broker baseline, for stand-in brokers.
+/// It answers [`BROKER_BASELINE_FLAGS_EXT`], so it suits a client that offered
+/// those extension bits, as every 0.8 client does.
 pub fn baseline_auth_ok() -> Message {
     let (server_features, server_features_hi) =
         offer_features(BROKER_BASELINE_FEATURES, BROKER_BASELINE_FEATURES_HI);
+    let (server_flags, server_flags_ext) =
+        offer_flags(BROKER_BASELINE_FLAGS, BROKER_BASELINE_FLAGS_EXT);
     Message::AuthOk {
-        server_flags: BROKER_BASELINE_FLAGS,
+        server_flags,
         server_features: Some(server_features),
         server_features_hi,
-        server_flags_ext: None,
+        server_flags_ext,
         listener_ports: None,
         publish_window: None,
     }

@@ -1096,9 +1096,8 @@ Sent only to a broker that advertised `FEATURE_EXPLICIT_SHARD`. An older broker
 ignores the unknown field and routes by the key, so the record lands on some
 other shard and nothing says so. Absent, every frame is byte-identical to the
 one sent before the field existed. A binary publish names its shard with
-`EXT_PUBLISH_SHARD`, which a broker always serves, so a client that offered it
-needs no feature bit; one that did not get it in `server_flags_ext` sends
-nothing.
+`EXT_PUBLISH_SHARD`, which is in the broker baseline, so it needs no feature
+bit.
 
 ### StateValue (server -> client)
 ```
@@ -1542,7 +1541,7 @@ owner that predates versions answers without one.
 ```
 { "type": "error", "message": "<string>",
   "code": "<error code>", "retry": "<retry class>",
-  "detail": { "reason": "<string>", "retry_after_ms": <u64> } }
+  "detail": { "reason": "<string>", "retry_after_ms": <u64>, "limit_bytes": <u64> } }
 ```
 
 A request failed. `message` is prose for people. `code`, `retry` and `detail`
@@ -2195,12 +2194,19 @@ features `INSPECT`, `STREAM_DELETED`, `PUBLISH_WIDTH`, `EXPLICIT_SHARD`,
 something a broker may not have (a cluster, durable storage, a publish window, a
 lease key) are not in it, and a client still checks each of those.
 
+The broker baseline also has one extension bit, `EXT_PUBLISH_SHARD`. A 0.8
+client offers it on every stream, and a 0.8 broker answers it in
+`server_flags_ext` to every client that offers it. It is not in the client
+baseline: a client that never names a shard costs the broker nothing.
+`EXT_RECORD_HEADERS` is in neither, since a client asks for it only when its
+application wants it and a broker answers it only when it reads headers.
+
 A broker that gets an `auth` missing any baseline bit, or carrying no
 `client_flags` at all, answers `error` with code `below_baseline` and closes the
 stream. It does this before it checks the credential, so a client that is both
 below the baseline and unauthorised hears about the baseline. The `message`
-names the missing bits. A client that gets an `auth_ok` missing a broker baseline bit, or a
-plain `ok`, refuses the connection the same way.
+names the missing bits. A client that gets an `auth_ok` missing a broker baseline bit,
+`EXT_PUBLISH_SHARD` included, or a plain `ok`, refuses the connection the same way.
 
 `ORIGINAL_V1_FLAGS` is `0x0001 | 0x0002 | 0x0004`, the bits that existed before
 negotiation. It stays frozen, and no longer stands for anything a peer can send: a
@@ -2216,6 +2222,8 @@ What the baseline removed:
 - The plain `ok` in answer to `auth`. A broker only sends `auth_ok`.
 - The JSON `publish` and `publish_batch` messages. Every publish goes out as its
   binary frame.
+- The client's check that a broker answered `EXT_PUBLISH_SHARD` before it
+  sends a named-shard publish. A broker that does not is refused at `auth_ok`.
 - Per-bit stripping on the broker: error codes, `detail`, retry classes, publish
   ack offsets and trim headers are always sent, and a binary ack always carries
   its code, detail and offset.
@@ -2424,7 +2432,7 @@ client MUST act on the class it received, not on this table.
 | `leadership_lost` | `outcome_unknown` | 8 | Leadership moved after the leader wrote the batch and before a majority held it. | A write to a `Quorum` stream or cache during a move, or a Raft consumer-group write whose leader stopped or was deposed after it queued the write. |
 | `unacknowledged` | `outcome_unknown` | 9 | The broker stopped waiting for the write's outcome. | A forwarded batch whose answer never came, including one in flight when the forwarding broker shut down; a cache write forwarded to its Raft leader that lost leadership before the write committed; a commit that outlasted the ack wait; a publish whose shard's log was reset (the broker became a follower, or the log was rebuilt) while it waited behind earlier publishes. That publish reached no reader or subscriber. A `trim_before` that waited 30 s for its commit (`detail.reason` = `trim_timed_out`); it may still land. |
 | `overloaded` | `retry_after` | 10 | The broker is shedding load. | A full ingress queue or ack path, or a full disk under durable storage, where nothing was written. Sent as `outcome_unknown` when the batch was already queued before the broker ran out of room to track its ack. With `detail.reason = "publish_queue_full"` when the broker's publish queue had no room for the publish's tenant (`FELIX_BROKER_PUB_QUEUE_DEPTH`); nothing was queued, the message still reads "publish queue full", and `detail.retry_after_ms` suggests a short wait. No new code or flag: a client that predates the reason retries it like any other `overloaded`. With `detail.reason = "tenant_quota"` when the publish's tenant is over its publish quota (`FELIX_TENANT_PUBLISH_*`); nothing was queued, and `detail.retry_after_ms` says when the tenant is back under. An older client sees the reason as text and backs off as for any other overload. |
-| `limit_exceeded` | `fatal` | 11 | The request exceeds a configured limit. | Too many subscriptions on one connection. With `detail.reason` = `cache_full`, a cache put or counter add on a Raft cache shard whose values and counters are at their bound; nothing was written, and the same write fails the same way until deletes or expiries of values free room. Counters are never freed: no command removes one yet ([#3243](https://github.com/GetFelix/felix/issues/3243)). Deletes and gets still work. No new code: a client that predates the reason sees `limit_exceeded` and does not retry. |
+| `limit_exceeded` | `fatal` | 11 | The request exceeds a configured limit. | Too many subscriptions on one connection. With `detail.reason` = `frame_too_large` and `detail.limit_bytes`, a frame on a control stream whose header declares more than the frame limit (`FELIX_MAX_FRAME_BYTES`), once the stream has authenticated. The frame is not read and nothing was applied; the broker sends an `error` and closes that stream, since it is no longer on a frame boundary. Other streams of the connection go on. No request id: the frame's body was never read. No new code: a client that predates the reason sees `limit_exceeded`. A stream that has not authenticated (`FELIX_PREAUTH_MAX_FRAME_BYTES`) and an ingress-only publish stream are closed without an answer. With `detail.reason` = `cache_full`, a cache put or counter add on a Raft cache shard whose values and counters are at their bound; nothing was written, and the same write fails the same way until deletes or expiries of values free room. Counters are never freed: no command removes one yet ([#3243](https://github.com/GetFelix/felix/issues/3243)). Deletes and gets still work. No new code: a client that predates the reason sees `limit_exceeded` and does not retry. |
 | `draining` | `retry` | 12 | The broker is shutting down and takes no new work. | In answer to `auth` on a control stream opened while the connection drains. Connect to another broker. |
 | `internal` | `outcome_unknown` | 13 | Something failed inside the broker. | Anything not covered above. Sent as `retry` for reads and failures before any write, `fatal` for configuration the request cannot change. |
 | `storage` | `outcome_unknown` | 14 | The storage layer failed. | A durable write, a group's state, or a cache log that could not be read. A cache write forwarded to its Raft leader that did not commit in time: it may still land, so it is not retried. `retry` for reads. |

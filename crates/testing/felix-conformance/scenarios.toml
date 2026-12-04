@@ -1071,13 +1071,14 @@ and is never sent a plain ok.
 
 [[scenario]]
 id = "explicit_shard.negotiated"
-required = false
-title = "A broker that honours a named shard says so"
+required = true
+title = "A client refuses a broker that does not take a named shard"
 detail = """
-The broker advertises FEATURE_EXPLICIT_SHARD in server_features_hi, and answers
-EXT_PUBLISH_SHARD in server_flags_ext to a client that offered it. A client
-names a shard only to a broker that did; any other would route by the key, or
-refuse the extended publish frame.
+FEATURE_EXPLICIT_SHARD and EXT_PUBLISH_SHARD are in the 0.8 broker baseline.
+The broker answers a client that offers EXT_PUBLISH_SHARD with the whole broker
+baseline: every BROKER_BASELINE flag and feature bit, and EXT_PUBLISH_SHARD in
+server_flags_ext. A client refuses a broker without them when it connects, and
+sends it no named-shard publish.
 """
 
 [[scenario]]

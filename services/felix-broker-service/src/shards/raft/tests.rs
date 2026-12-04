@@ -3829,6 +3829,12 @@ async fn a_leaderless_member_placement_moved_off_routes_by_placement() {
         .find(|&at| at != leader && at != follower)
         .expect("another follower");
     let removed = &members[follower];
+    // Elected is not heard: until its first heartbeat lands the member
+    // already reads as hearing no leader.
+    until("the follower hears the leader", || {
+        removed.shards.runtime.hears_leader(&orders) == Some(true)
+    })
+    .await;
 
     // Moved off while it still hears the leader: it serves readers from its
     // log until the group lets it go.

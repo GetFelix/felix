@@ -2,13 +2,13 @@
 
 Status: decided. `MemLog` (step 2 of the pull request sequence), the
 runtime's memory groups (step 3), their single-voter write path (step 4) and
-the broker side of step 5's switch are built. Once the fleet finalizes
-`raft_memory_shards`, as a new cluster does, the Raft engine serves every
-in-memory shard itself (`shards/raft/memory.rs`), with no fence; until then
-`shards::memory` serves it as a memory group behind the fence. The deletion of
-`shards::memory`, the fence and the lease gate, and the memory-only runtime
-for a broker without a disk, are not done yet. The release in "Moving a live
-owner's shard" runs on both paths
+the broker side of step 5 are built. The Raft engine serves every in-memory
+shard in a cluster itself (`shards/raft/memory.rs`), with no fence, whatever
+the fleet has finalized: `shards::memory` and the fleet switch between the
+two paths are deleted (see "Serving on the engine"). The deletion of the
+lifecycle, the fence's lease gate and the non-Raft serving branches, and the
+memory-only runtime for a broker without a disk, are not done yet. The
+release in "Moving a live owner's shard" runs on the engine
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
 is still only planned. Tracks
 [#3361](https://github.com/GetFelix/felix/issues/3361), one of the four core
@@ -56,32 +56,32 @@ and says how to build it. Three findings shape it:
 On a Raft broker every shard assignment passes through one feed. The Raft
 engine takes the durable stream shards and every cache shard first. For a
 stream, `durable_rf` reads the stream's registration and answers `Durable::No`
-for one that is not durable (`shards/raft.rs:1014` `durable_rf`,
-`shards/raft.rs:1033` `Durable`), and `take` skips it
-(`shards/raft.rs:1681` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1172` `in_memory`), and anything left after
+for one that is not durable (`shards/raft.rs:1008` `durable_rf`,
+`shards/raft.rs:1034` `Durable`), and `take` skips it
+(`shards/raft.rs:1676` `Durable`). The in-memory path then takes every stream
+shard left (`shards/routing.rs:1171` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
-`MemoryShards` (`shards/memory.rs:36` `MemoryShards`) serves a shard when the
-assignment names this broker as leader, the shard is not draining, and the
-stream is registered here in memory at the assignment's incarnation
-(`shards/memory.rs:159-161` `in_memory_at`). It opens the shard's write fence
-at the assigned generation (`shards/memory.rs:258` `open`). The next
-generation on the same owner carries on with what it holds
-(`shards/memory.rs:442` `continues_to`); any other change closes the shard,
-waits up to `QUIESCE_BOUND` for writes in flight, and ends every reader with
-the generation it moved at and the next owner if one is known
-(`shards/memory.rs:295` `finish_close`, `shards/memory.rs:457` `handoff`). A
-new owner starts empty.
+`MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
+`shards/raft/memory.rs`) served a shard when the assignment names this broker
+as leader, the shard is not draining, and the stream is registered here in
+memory at the assignment's incarnation
+(`shards/raft/memory.rs:209` `in_memory_at`). It opened the shard's write
+fence at the assigned generation. The next generation on the same owner
+carries on with what it holds (`shards/raft/memory.rs:312` `continues_to`);
+any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
+flight, and ends every reader with the generation it moved at and the next
+owner if one is known (`shards/raft/memory.rs:255` `close`,
+`shards/raft/memory.rs:327` `handoff`). A new owner starts empty.
 
 ### Writing
 
 A publish to an in-memory shard is dispatched by the routes and the servable
-set (`shards/routing.rs:523` `dispatch_write_by`), takes its place in the
-fence (`shards/lifecycle/fence.rs:159` `admit`), and is written by
-`publish_in_memory` (`publish/worker.rs:859` `publish_in_memory`). It enters
+set (`shards/routing.rs:507` `dispatch_write_by`), takes its place in the
+fence (`shards/lifecycle/fence.rs:144` `admit`), and is written by
+`publish_in_memory` (`publish/worker.rs:858` `publish_in_memory`). It enters
 the fence again at its claim, which is where the lease is read from the clock
-(`publish/worker.rs:879` `enter_or_keep`). It is answered once it is in
+(`publish/worker.rs:878` `enter_or_keep`). It is answered once it is in
 the stream's ring, before the fanout, and the lane is held until the fanout is
 done.
 
@@ -107,16 +107,16 @@ region. An owner that is draining is not live for this purpose
 a region change placed the shard on another broker in the same pass while the
 old owner was alive and held a valid lease, and the two owners acted on their
 own feeds with nothing ordering them, so both could admit writes while the old
-owner's feed trailed. Today's in-memory path now releases the shard first (see
+owner's feed trailed. The in-memory path now releases the shard first (see
 "Moving a live owner's shard"): `in_memory_step` writes the release, the old
-owner's `MemoryShards` closes it and lists it in the heartbeat's
+owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/lifecycle/fence.rs:169` `check_lease`). The lease is bound to the
+(`shards/lifecycle/fence.rs:170` `check_lease`). The lease is bound to the
 fence at startup (`felix-broker-service/src/node.rs:263` `bind_lease`). On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
-and every shard `MemoryShards` serves
+and every shard the engine serves in memory
 (`shards/lifecycle.rs:981` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
 (`publish/route.rs:142-144` `looks_valid`), or wait when it is about to run
@@ -135,15 +135,15 @@ one is seeded from the restore incarnation and the change sequence
 
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
-| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:529` `engine_dispatch`) | Deleted |
+| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:513` `engine_dispatch`) | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:697` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2357` `head`, `shards/raft.rs:2360` `placement`) | Kept, reduced (see "The fence") |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2361` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
-| `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine and `MemoryShards` take every stream and cache shard before it, as #3362's review suspected | Deleted |
+| `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
 The routing feed also keeps the servable set and the move hold for these
-shards (`shards/routing.rs:694` `store`).
+shards (`shards/routing.rs:679` `store`).
 
 ### What in-memory streams guarantee now
 
@@ -341,15 +341,15 @@ assignment's generation beside it: its dispatch answers
 `Dispatch::Local { generation }` with the generation, not the term, a handoff
 names the generation, and a forwarded write carrying a different nonzero
 generation is refused, as the fence refuses one today
-(`shards/lifecycle/fence.rs:166` `open_at`). The generation is the same
+(`shards/lifecycle/fence.rs:151` `open_at`). The generation is the same
 monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
-generation it reports and admits at, as `continues_to` keeps the shard today
-(`shards/memory.rs:174` `continues_to`, `shards/memory.rs:442` `continues_to`),
+generation it reports and admits at, as `continues_to` keeps the shard
+(`shards/raft/memory.rs:312` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does today (`shards/memory.rs:183-186` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:127` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -374,14 +374,14 @@ admission into `propose` (next to the term check) and the answer
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:199` `lease_valid`). A lapsed memory group would still
-answer `Leads` and so `Local` (`shards/raft.rs:2203` `Leads`) and report that
+answer `Leads` and so `Local` (`shards/raft.rs:2197` `Leads`) and report that
 it serves reads while it hears its own leader
-(`shards/raft.rs:2234-2235` `serves_reads`), so a new subscribe would be
+(`shards/raft.rs:2228-2229` `serves_reads`), so a new subscribe would be
 accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.
 Existing subscribers are ended the way the engine ends a leaderless member's
-(`shards/raft.rs:1649` `end_deposed_subscriptions`), naming no owner. As
+(`shards/raft.rs:1643` `end_deposed_subscriptions`), naming no owner. As
 built, the group serves again as soon as the lease holds. Checking that the
 assignment still names this broker at its generation, and closing the group
 if it does not, is the broker's job and is not built yet.
@@ -426,7 +426,7 @@ such a shard elsewhere in one write, and the old and new owners act on it
 independently (see "The lease and the generation"). The Raft engine would
 make that worse, not better: `RaftShards::take` keeps leading a group whose
 placement names another broker and only counts it
-(`shards/raft.rs:2187-2191` `LED_OFF_PLACEMENT`), so the old group would admit
+(`shards/raft.rs:2181-2185` `LED_OFF_PLACEMENT`), so the old group would admit
 beside the new one until something closed it. A memory group is therefore
 moved in two control-plane writes, with a report from the old owner between
 them.
@@ -437,7 +437,7 @@ them.
    same leader, the next generation, and `successor` naming the chosen
    broker. No broker opens a group from a release. Today a `successor` on an
    in-memory assignment is a hybrid leftover that `hybrid_leftovers` clears
-   (`placement/in_memory.rs:267` `hybrid_leftovers`); that rule changes with
+   (`placement/in_memory.rs:244` `hybrid_leftovers`); that rule changes with
    it.
 2. **Close.** The old owner's engine, on reading the release, stops
    admitting at once. It waits for writes already admitted, up to
@@ -490,60 +490,39 @@ shards:
   has applied that release and holds nothing open for it. The control plane
   needs no per-node state for it, and the write that names the successor is
   conditional on the release's generation and the placement token.
-- The close waits up to `QUIESCE_BOUND`, then marks every write admitted at
-  or below the closed generation as abandoned
-  (`ShardFence::abandon`), and the in-memory answer paths (`publish_in_memory`,
-  `publish_idempotent`, forwarded publishes, MQTT and the direct path) check
-  it right before answering. The release is listed only after that.
+- The close stops the group answering at once and waits up to
+  `QUIESCE_BOUND` for writes still fanning out. Every in-memory answer path
+  (`publish_in_memory`, `publish_idempotent`, forwarded publishes, MQTT and
+  the direct path) asks the group right before answering
+  (`MemoryWrite::answer`), so a write still unanswered when the close began
+  is refused. The release is listed only after the close.
 - A release whose successor is no longer live is released again to another
   broker, or handed back to its owner if the owner is live and no other can
   take it. Nobody else opened it, so either is safe.
 
-## The switch, as built
+## Serving on the engine
 
-The broker side of step 5 is gated by a fleet feature, `raft_memory_shards`.
-Until a fleet finalizes it, a broker serves in-memory shards through
-`shards::memory` as before, so a broker that predates the switch never serves
-beside one that made it.
+The broker side of step 5 first shipped behind a fleet feature,
+`raft_memory_shards`, with `shards::memory` serving the shards until a fleet
+finalized it. That switch is gone. In a cluster the routing feed hands every
+in-memory shard to the engine (`EngineShards::serve_memory`) on every pass,
+whatever the fleet has finalized, and there is no other path to serve one
+on. A broker still reports the feature, so a fleet that finalized it admits
+the broker.
 
-A new cluster finalizes it at its first registration and never switches. No
-broker serves one of its shards on the old path first, for two reasons:
+No fleet needs the old path. There is no upgrade from 0.7 to 0.8: a 0.8
+cluster is always new, and a new cluster finalizes every feature at its first
+registration, so a 0.7 broker, which reports none of the Raft features, is
+refused at registration. A cluster started on a 0.8 preview without the
+feature changes path only when a broker restarts onto this build, and a
+restart already starts its in-memory shards empty and ends their
+subscriptions. No broker switches a shard from one path to the other while
+it runs, so the generation bump the switch needed (`place_released` naming
+the same broker again) and the off flip of
+[#3648](https://github.com/GetFelix/felix/issues/3648) are gone with it.
 
-- **Placement finalizes before it places.** A registration wakes placement
-  before its own finalize finishes, so a broker registering in between
-  would be answered without the feature. The placement loop therefore
-  finalizes a new cluster's features itself before its first pass places
-  anything (`settle_before_first_placement` in `cluster/fleet.rs`). From
-  the first placement on, every registration's answer carries them.
-- **A broker waits for its registration's answer.** The assignment can
-  reach the feed before the answer does. Until the fleet gate has taken an
-  answer, `EngineMemory::decide` cannot tell, and neither path serves or
-  routes the in-memory shards (`FleetView::decides`).
-
-Once it is finalized, each routing feed pass hands the in-memory shards to
-the engine (`EngineShards::serve_memory`) after `shards::memory` has closed
-whatever it held, so the engine opens each group with nothing else holding
-the shard. Finalizing an upgraded fleet therefore ends each in-memory
-subscription once, as a move does, and the shard starts empty. In the pass that switches, a write the old path still serves is refused as
-retryable (`NotServing`) from the moment the engine takes over until the
-old path has closed the shard.
-
-The new group does not open at the generation the old path served. It
-starts empty, and a reader resuming at that generation would see the
-offsets start over under a generation it already read. The engine keeps
-the shard closed and reports it in the heartbeat's `released_shards`, at
-the generation the old path served. The control plane takes a report that
-matches a current assignment of that broker, not a release, as this case,
-and names the same broker owner again (`place_released`). The store writes
-that at the next generation, as it writes every placement, so no later
-placement can reuse it. The engine opens the group there. Writes are
-refused as not ready for the heartbeat or so this takes.
-
-Turning the feature off again, which only a control plane that lost its
-state can do, hands the shards back to `shards::memory` at the generation
-the engine served.
-
-The engine's `EngineMemory` follows `shards::memory`'s rules for ownership:
+The engine's `EngineMemory` follows the rules `shards::memory` followed for
+ownership:
 it serves the assigned leader at the assigned generation, keeps the group at
 the next generation on the same owner, closes it on any other change, and
 lists a release only once the group has closed. The differences are where the
@@ -811,7 +790,7 @@ Counted at ebbd6ae31, tests included:
 
 | Code | Lines | Goes in |
 | --- | --- | --- |
-| `shards/memory.rs` and its tests | 784 | PR 5 |
+| `shards/memory.rs` and its tests | 784 | Done (#3361) |
 | `shards/lifecycle/` (lifecycle, fence, metrics, tests) | 4,807 in 9 files, less `ShardReaders::begin_term` and `close`, which move to the engine | PR 6 |
 | `shards/routing/` servable set, move hold, `dispatch_in`, the lifecycle and memory feed arms | part of 3,540 in 5 files | PR 6 |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |

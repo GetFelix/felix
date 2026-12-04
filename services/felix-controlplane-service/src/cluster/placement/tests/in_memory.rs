@@ -520,12 +520,12 @@ async fn every_owner_change_takes_a_new_generation() {
     assert_eq!(current(&store).await.generation, third.generation);
 }
 
-/// **A shard its owner closed to move onto a memory group is named again at
-/// the next generation**, on the same owner, so its new group never starts
-/// empty under the generation the old path served. A report of an older
-/// generation, or from another broker, changes nothing.
+/// **Only a release is placed on a report.** A report at the generation of
+/// an assignment that is not a release, from its owner or another broker,
+/// changes nothing: no broker closes a shard it still owns and waits to be
+/// named again.
 #[tokio::test]
-async fn a_shard_closed_for_its_memory_group_is_named_again_at_a_new_generation() {
+async fn a_report_of_a_shard_that_is_not_released_moves_nothing() {
     let store = cluster(&["broker-a", "broker-b", "broker-c"]).await;
     store
         .create_stream(in_memory("ticks", 1, 1))
@@ -551,19 +551,9 @@ async fn a_shard_closed_for_its_memory_group_is_named_again_at_a_new_generation(
 
     let placed = place_released(&store, &served.leader, &[report(served.generation)])
         .await
-        .expect("placed");
-    assert_eq!(placed, 1);
-    let again = current(&store).await;
-    assert_eq!(again.leader, served.leader);
-    assert_ne!(again.state, ShardState::Draining);
-    assert!(again.generation > served.generation, "{served:?} {again:?}");
-
-    // The same report again is stale: one new generation, not one a beat.
-    let placed = place_released(&store, &served.leader, &[report(served.generation)])
-        .await
         .expect("checked");
-    assert_eq!(placed, 0);
-    assert_eq!(current(&store).await.generation, again.generation);
+    assert_eq!(placed, 0, "the owner's report named it again");
+    assert_eq!(current(&store).await.generation, served.generation);
 }
 
 async fn current(store: &crate::store::memory::InMemoryStore) -> ShardAssignment {

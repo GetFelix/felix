@@ -55,7 +55,6 @@ pub(super) fn fake_worker() -> PublishWorker {
         server_flags: felix_wire::KNOWN_FLAGS,
         publish_window: 0,
         takes_record_headers: false,
-        takes_named_shard: true,
     }
 }
 

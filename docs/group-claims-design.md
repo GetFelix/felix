@@ -427,7 +427,7 @@ gone. The snapshot-build fold at `raft/machine.rs:832` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 
-The comment at `shards/raft.rs:2726-2728` `step_down` ("a successor starts without them and
+The comment at `shards/raft.rs:2714-2716` `step_down` ("a successor starts without them and
 hands the records out again once they lapse") is stale for durable claims
 today and becomes true only for `leader` groups; it changes with PR 4.
 
