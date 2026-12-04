@@ -74,6 +74,12 @@ pub struct IdpIssuerConfig {
     /// Refuse a token whose `exp - iat` is larger than this many seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_token_lifetime_seconds: Option<u64>,
+    /// The longest refresh chain an exchange of this issuer's tokens starts,
+    /// in seconds. `0` issues no refresh token. Absent means
+    /// `FELIX_REFRESH_TOKEN_TTL_SECONDS`, which also caps any value set here.
+    /// A token's `felix_refresh_ttl` claim can shorten it further.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_ttl_seconds: Option<u64>,
     pub claim_mappings: ClaimMappings,
 }
 

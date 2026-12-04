@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::{TempDir, tempdir};
 
@@ -482,6 +482,64 @@ fn a_torn_tail_in_a_sealed_segment_fails_the_open() {
         let err = open(dir.path(), None).expect_err("sealed segments are synced whole");
         assert!(matches!(err, StorageError::Corruption(_)), "{err}");
     }
+}
+
+/// Entries wide enough that a hundred of them span several 4 KiB pages,
+/// written in term `term`.
+fn wide(from: u64, to: u64, term: u64) -> Vec<TestEntry> {
+    (from..=to)
+        .map(|index| normal(term, index, &format!("{index}:{}", "w".repeat(300))))
+        .collect()
+}
+
+fn open_wide(dir: &Path, segment_bytes: u64) -> Result<FrameLog> {
+    let config = FrameLogConfig {
+        segment_bytes,
+        ..config()
+    };
+    FrameLog::open(dir, LABEL, config, START, None, &[])
+}
+
+/// A log synced through entry 20 with entries to 40 written after, in one
+/// segment, and where its synced bytes end.
+fn synced_then_written(dir: &Path) -> (PathBuf, u64) {
+    let mut log = open_wide(dir, 1 << 20).expect("open");
+    append(&mut log, &wide(1, 20, 1)).expect("append");
+    log.sync().expect("sync");
+    let synced = log.active.size_bytes();
+    append(&mut log, &wide(21, 40, 1)).expect("unsynced");
+    drop(log);
+    (segment_path(dir, 1), synced)
+}
+
+#[test]
+fn a_lost_page_past_the_durable_mark_is_a_torn_tail_with_frames_after_it() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    // A page the device never got, with whole frames after it.
+    let lost = synced as usize + 100;
+    bytes[lost..lost + 4096].fill(0);
+    assert!(bytes[lost + 4096..].iter().any(|byte| *byte != 0));
+    std::fs::write(&path, &bytes).expect("lose a page");
+
+    let log = open_wide(dir.path(), 1 << 20).expect("a torn tail, not rot");
+    let held = log.next_index() - 1;
+    assert!((20..40).contains(&held), "{held}");
+    assert_eq!(entries(&log, 1, held + 1), wide(1, held, 1));
+}
+
+#[test]
+fn rot_before_the_durable_mark_fails_the_open() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    let at = synced as usize - 100;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+
+    let err = open_wide(dir.path(), 1 << 20).expect_err("synced bytes rotted");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 
 #[test]

@@ -674,6 +674,7 @@ pub(super) fn empty_log(dir: &Path) -> io::Result<()> {
             // A mark naming a segment that is gone would misread the next
             // log's segments as synced or as never synced.
             || name == durable_mark::mark_file_name()
+            || name == crate::raft_log::frame_log::MARK_FILE_NAME
             // Derived from the records, so it goes with them.
             || name == crate::disk_log::producers_file_name()
             || name.starts_with(crate::raft_log::purged::FILE_NAME)

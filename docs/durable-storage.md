@@ -1024,13 +1024,18 @@ Recovery treats a frame the way it treats a record above, so the unit it
 keeps or drops is a whole batch. A cut anywhere inside a frame drops that
 frame and everything after it, and the log ends at the previous whole frame.
 No recovery keeps part of a batch. A frame that is all there and fails its
-checksum, with anything after it, is interior corruption and stops the open.
+checksum, with anything after it, is interior corruption and stops the open,
+unless it sits past the log's durable mark (`frames.mark`, written after each
+sync). Past the mark nothing was ever synced, so a power cut that lost one
+page and kept a later one left an unfinished write, and the tail from the
+damaged frame on is cut.
 Recovery never renumbers: it only cuts the file at a frame boundary, and each
 kept frame carries its own Raft index and base offset.
 
 Under `OnCommit` a member counts an entry only after the fsync that covers
 its last byte, so an acknowledged frame is never a torn tail; damage to it is
-rot and is fatal. A copy that counts entries before their fsync (relaxed
+rot and is fatal. The exception is rot between a mark that a power cut left
+behind and the last sync: it reads as a torn tail, as it does for records. A copy that counts entries before their fsync (relaxed
 fsync) can lose its last frames to a power cut. The scan drops them whole,
 and the Raft layer's reservations keep their offsets from being given out
 again (`docs/raft-batch-entries-design.md`).
