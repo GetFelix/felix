@@ -505,8 +505,16 @@ fail on the disk.
 > `a_retry_after_a_failed_fsync_is_not_trusted` -- after one failed fsync the
 > log stays stopped, though the next fsync would succeed.
 
-> `a_quorum_leader_with_a_failed_fsync_does_not_ack` -- a `Quorum` leader whose
-> own flush fails does not acknowledge, whatever its followers hold.
+> `a_quorum_leader_whose_fsync_fails_first_does_not_ack` -- a `Quorum` leader
+> whose fsync fails before either follower has synced the record does not
+> acknowledge it, and its copy stops.
+
+> `a_quorum_ack_after_the_leaders_fsync_failed_is_held_by_the_followers` -- a
+> `Quorum` ack means a majority fsynced the record, and the two followers are
+> a majority without the leader. When they sync it before the leader's own
+> fsync fails, the publish is acknowledged and the leader's copy stops. With
+> the old leader stopped, the new leader holds the record at the acked offset,
+> and still does after both followers restart.
 
 > `a_full_disk_fails_the_publish_and_leaves_no_trace` -- a publish whose write
 > hits `ENOSPC` is refused as `storage`, `outcome_unknown`; after healing the
