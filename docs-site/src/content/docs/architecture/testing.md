@@ -132,15 +132,13 @@ two-and-a-half-minute campaign. A one-minute campaign on every pull request
 alternates the power loss and the control plane crash.
 
 After every heal the campaign also checks liveness. Within 60 s each shard
-must have a running leader that takes a write or answers a get, no move or
-follower replacement in flight, no replica its leader has stopped shipping
-to, and a replica reported caught up so it could fail over again. If one does not get there, the run fails with a line per
-stuck shard that names its leader, its generation and the transition it is
+must have a running leader that takes a write or answers a get: a member that
+leads by its own report, with a majority holding the log through its commit
+index (`crates/testing/felix-cluster/src/history/liveness.rs`). If one does not
+get there, the run fails with a line per stuck shard that names what it is
 stuck in.
 
-The campaign has one mode: the brokers run every shard on Raft. The hybrid
-engine's `lease` and `lease-free` modes, and the `FELIX_HISTORY_MODE` variable
-that chose between them, are gone.
+The campaign has one mode: the brokers run every shard on Raft.
 
 ```bash
 cargo build -p felix-broker-service --bin felix-broker
@@ -310,7 +308,7 @@ The clock and storage seams exist only in debug builds and builds with the
 `fault-injection` feature; a release broker ignores those files. A broker's
 lease clock never goes backwards, so the harness refuses a backward step on a
 broker. `crates/testing/felix-cluster/tests/failures/` has one module per
-fault family plus failover, fencing, promotion and quorum scenarios, and each
+fault family plus failover, fencing and quorum scenarios, and each
 fault test first checks that its fault took effect, so a fault that silently
 did nothing fails the test instead of passing it.
 
@@ -325,9 +323,7 @@ Detail: [`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/
 Some failures only show up at size. felixd, a workload runner built on Felix,
 keeps its leases in a Felix cache. In its scale test (1000 workloads, about 2000
 replicated streams) the lease renewals waited longer than the lease TTL while
-every broker stayed up and nothing was logged at ERROR. Each broker ships at
-most 16 shards at a time and kept picking the same busy ones, and lease reads
-waited behind other shards' work on the broker-to-broker connections.
+every broker stayed up and nothing was logged at ERROR.
 
 The `scale` suite rebuilds that load on three brokers. A canary renews four
 keys in a one-shard `Quorum` cache every 2 s with a 6 s TTL while the test
@@ -339,6 +335,17 @@ size runs on every pull request. `scale-nightly.yml` runs it at 1500 streams on 
 release build and opens an issue labelled `scale-nightly` when it fails.
 [`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/docs/cluster-harness.md#shard-starvation)
 says how to read a failure.
+
+### Failover at scale
+
+The same suite checks failover with many shards on one leader. It creates 300
+single-shard `Quorum` streams with three replicas while a client publishes to
+each every 200 ms, kills the broker that leads the most of them, and restarts
+it. It fails if any of that broker's shards takes no publish within 90 s of the
+kill, or any shard takes none within 45 s of the restart. `scale-nightly.yml`
+can run it on a release build with `variant=failover`.
+[`docs/cluster-harness.md`](https://github.com/GetFelix/felix/blob/main/docs/cluster-harness.md#failover-at-scale)
+says how to run it.
 
 ## TLA+ models
 
@@ -375,7 +382,7 @@ description saying why not. `task tla:pairing` runs that check locally, and
 `scripts/check_spec_evidence.py`, part of `task docs:evidence`, checks that
 every test the spec cites still exists.
 
-The exhaustive configurations stop at a move or two and a promotion or two.
+The exhaustive configurations stop at a move or two and an election or two.
 A nightly job (`tla-walk.yml`, `task tla:walk`) runs TLC in simulation mode
 over the configurations too big to check exhaustively, and samples behaviours a
 few hundred steps long. That is sampling, and it proves nothing. Each walk has a

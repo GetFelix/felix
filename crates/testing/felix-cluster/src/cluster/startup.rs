@@ -56,12 +56,9 @@ impl Cluster {
             expiry_timeout_ms: config.node_expiry.as_millis() as u64,
             ..crate::controlplane::LIVENESS
         };
-        // A broker refuses a control plane that names another engine, so
-        // Raft brokers get a Raft control plane unless the test picks one.
-        let engine = config
-            .control_plane_engine
-            .as_deref()
-            .or(config.raft_brokers().then_some("raft"));
+        // A broker refuses a control plane that names another engine. Reading
+        // it here also stops a stale `FELIX_TEST_SHARD_ENGINE=hybrid` early.
+        let engine = Some(crate::config::default_engine());
         let control_plane = if config.metadata_group {
             ControlPlane::start_group(&config.tenant_id, liveness, engine).await?
         } else {
@@ -120,15 +117,6 @@ impl Cluster {
             cluster.await_brokers_ready().await?;
             cluster.await_registered().await?;
             cluster.await_cluster_ready(&config).await?;
-            if config.joint_fence {
-                cluster
-                    .finalize_fleet_features(
-                        &["majority_ack", "joint_fence"],
-                        Duration::from_secs(20),
-                    )
-                    .await
-                    .context("enable joint_fence")?;
-            }
             // Last, so nothing above can start an election after it. The
             // broker that formed a Raft group still leads most of them here,
             // and each hand-over to placement's leader moves the owner a
@@ -510,7 +498,7 @@ async fn seed_metadata(
 
     // Before any broker registers: the first registration is where a new
     // cluster finalizes its features.
-    if config.starts_upgraded() {
+    if config.upgraded_fleet {
         control_plane
             .record_a_served_shard(&config.tenant_id)
             .await

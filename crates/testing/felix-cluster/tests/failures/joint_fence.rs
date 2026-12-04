@@ -1,12 +1,9 @@
-//! With joint fences on (`ClusterConfig::joint_fence`), a set change
-//! that swaps two members does not serve until a majority of the set it
-//! leaves has taken its fence. A leader that keeps its generation's set but
-//! not the one before is named again a generation up, and one that learns a
-//! new shard from a snapshot opens on the snapshot's first-assignment mark.
-//!
-//! On Raft the control plane refuses the swap in one step and it is made as
-//! two single-member steps, each a joint-consensus change that commits only
-//! with a majority of the voters it leaves.
+//! A set change that swaps two members does not serve until a majority of the
+//! set it leaves has agreed. The control plane refuses the swap in one step
+//! and it is made as two single-member steps, each a joint-consensus change
+//! that commits only with a majority of the voters it leaves. Shards also
+//! serve after a rolling restart and when a broker learns of one from a
+//! snapshot.
 //!
 //! Run with `cargo test -p felix-cluster --test failures joint_fence::`.
 use std::time::Duration;
@@ -26,11 +23,10 @@ async fn start() -> Cluster {
             "2000".to_string(),
         )],
         inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
-        joint_fence: true,
         ..Default::default()
     })
     .await
-    .expect("start cluster with joint_fence")
+    .expect("start cluster")
 }
 
 async fn assignment(cluster: &Cluster) -> felix_cluster::Assignment {
@@ -258,103 +254,6 @@ async fn a_two_member_swap_waits_for_the_old_majority() {
     raft_a_two_member_swap_waits_for_the_old_majority(cluster).await;
 }
 
-/// **A stream and a quorum cache created after `joint_fence` is finalized
-/// open and take their first write.** A new shard's first open is fenced, and
-/// under joint fences that needs to know nothing came before it, which a
-/// broker reads from an incarnation above 0 (#1862).
-#[serial]
-#[tokio::test]
-async fn a_stream_and_a_cache_created_under_joint_fence_open() {
-    let cluster = start().await;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("http client");
-    let base = format!(
-        "{}/v1/tenants/{}/namespaces/{}",
-        cluster.control_plane_url(),
-        cluster.tenant_id,
-        cluster.namespace
-    );
-    let created = [
-        (
-            "streams",
-            json!({
-                "tenant_id": cluster.tenant_id,
-                "namespace": cluster.namespace,
-                "stream": "created-later",
-                "kind": "Stream",
-                "shards": 1,
-                "replication_factor": 3,
-                "retention": { "max_age_seconds": null, "max_size_bytes": null },
-                "consistency": "Quorum",
-                "delivery": "AtLeastOnce",
-                "durable": true,
-            }),
-        ),
-        (
-            "caches",
-            json!({
-                "cache": "cached-later",
-                "display_name": "cached-later",
-                "shards": 1,
-                "replication_factor": 3,
-                "consistency": "Quorum",
-            }),
-        ),
-    ];
-    for (kind, body) in created {
-        let response = http
-            .post(format!("{base}/{kind}"))
-            .bearer_auth(cluster.admin_token())
-            .json(&body)
-            .send()
-            .await
-            .expect("create");
-        let status = response.status();
-        let answer: serde_json::Value = response.json().await.expect("create answer");
-        assert!(status.is_success(), "create {kind}: {status} {answer}");
-        assert!(
-            answer["incarnation"].as_u64().unwrap_or(0) > 0,
-            "{kind} created without an incarnation: {answer}"
-        );
-    }
-
-    felix_cluster::wait::until(
-        Duration::from_secs(60),
-        "the new stream takes its first publish",
-        || async {
-            cluster.place_shards().await;
-            cluster
-                .publish_via_any("created-later", b"first".to_vec())
-                .await
-                .is_ok()
-        },
-    )
-    .await
-    .expect("a stream created under joint_fence opens");
-    felix_cluster::wait::until(
-        Duration::from_secs(60),
-        "the new cache takes its first put",
-        || async {
-            cluster.place_shards().await;
-            let Ok(owners) = cluster.cache_shard_owners("cached-later").await else {
-                return false;
-            };
-            let Some(owner) = owners.get(&0) else {
-                return false;
-            };
-            cluster
-                .cache_put_via(owner, "cached-later", "k", b"v")
-                .await
-                .is_ok()
-        },
-    )
-    .await
-    .expect("a quorum cache created under joint_fence opens");
-    cluster.shutdown().await;
-}
-
 /// Publish to `stream` through any broker until one is acknowledged, placing
 /// shards on each try so a refusal the leader reported is answered.
 async fn serves(cluster: &Cluster, stream: &str, what: &str) {
@@ -369,45 +268,29 @@ async fn serves(cluster: &Cluster, stream: &str, what: &str) {
     .unwrap_or_else(|err| panic!("{what}: {err}"));
 }
 
-/// **After `joint_fence` is finalized, a rolling restart leaves every shard
-/// serving** (#1872). Each leader opened its generation before the feature
-/// was on, so its log keeps that set without the one it left, and after a
-/// restart its watch learns the shard from a snapshot, with nothing before
-/// it. Its fence cannot know the set being left, so it reports the
-/// generation refused, and placement names it again one up, whose set before
-/// it does know. The fence counter shows that path ran: a shard that served
-/// only because placement failed it over proves nothing.
+/// **A rolling restart leaves every shard serving** (#1872). A Raft group
+/// restarts from its own log, so serving after every restart is the check.
 #[serial]
 #[tokio::test]
-async fn a_rolling_restart_after_joint_fence_is_finalized_serves_every_shard() {
+async fn a_rolling_restart_serves_every_shard() {
     const STREAMS: [&str; 3] = ["restart-a", "restart-b", "restart-c"];
-    let mut broker_env = felix_cluster::joint_fence_broker_env();
-    broker_env.push((
-        "FELIX_PUBLISH_QUORUM_TIMEOUT_MS".to_string(),
-        "2000".to_string(),
-    ));
     let mut cluster = Cluster::start(ClusterConfig {
         nodes: 3,
         streams: STREAMS
             .iter()
             .map(|name| StreamSpec::quorum(*name, 1, 3))
             .collect(),
-        broker_env,
+        broker_env: vec![(
+            "FELIX_PUBLISH_QUORUM_TIMEOUT_MS".to_string(),
+            "2000".to_string(),
+        )],
         inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
         ..Default::default()
     })
     .await
-    .expect("start cluster reporting joint_fence");
-    // Every leader keeps its set while the feature is still off.
+    .expect("start cluster");
     for stream in STREAMS {
-        serves(&cluster, stream, "a publish before joint_fence").await;
-    }
-    cluster
-        .finalize_fleet_features(&["majority_ack", "joint_fence"], Duration::from_secs(20))
-        .await
-        .expect("finalize joint_fence");
-    for stream in STREAMS {
-        serves(&cluster, stream, "a publish under joint_fence").await;
+        serves(&cluster, stream, "a publish before the restarts").await;
     }
 
     for node in cluster.node_ids() {
@@ -422,34 +305,12 @@ async fn a_rolling_restart_after_joint_fence_is_finalized_serves_every_shard() {
             .await;
         }
     }
-    // Only a hybrid leader keeps a set it must report unknown; a Raft group
-    // restarts from its own log, so serving after every restart is the check.
-    if felix_cluster::suite_runs_on_raft() {
-        cluster.shutdown().await;
-        return;
-    }
-    // Each node restarted once, so each counter covers everything since its
-    // own restart.
-    let mut set_unknown = 0.0;
-    for node in cluster.node_ids() {
-        set_unknown += cluster
-            .metric(&node, "felix_broker_fence_set_unknown_total")
-            .await
-            .expect("scrape")
-            .unwrap_or(0.0);
-    }
-    assert!(
-        set_unknown > 0.0,
-        "no restarted leader reported its set before unknown"
-    );
     cluster.shutdown().await;
 }
 
 /// **A shard whose leader learns it only from a snapshot serves** (#1872).
 /// The leader is down when the shard is first assigned to it, so its watch
-/// takes the assignment from the snapshot it starts with. The snapshot marks
-/// the item as the shard's first assignment, so the leader knows nothing came
-/// before it and opens at that generation.
+/// takes the assignment from the snapshot it starts with.
 #[serial]
 #[tokio::test]
 async fn a_shard_learned_only_from_a_snapshot_serves() {
@@ -561,10 +422,5 @@ async fn a_shard_learned_only_from_a_snapshot_serves() {
         now.generation, first.generation,
         "opened by a rename, not on the snapshot's mark: {now:?} after {first:?}"
     );
-    let renamed = cluster
-        .metric(&leader, "felix_broker_fence_set_unknown_total")
-        .await
-        .expect("scrape");
-    assert_eq!(renamed, None, "the leader asked for a rename");
     cluster.shutdown().await;
 }

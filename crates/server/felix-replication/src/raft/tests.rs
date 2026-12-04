@@ -381,6 +381,12 @@ impl RaftTransport for Net {
         if cut {
             self.cut_calls.fetch_add(1, Relaxed);
         }
+        // Read again after `cut`: a test mutes a broker before it heals the
+        // others' cut, and a send that passed the first check before the
+        // mute would otherwise get through to a broker the heal just opened.
+        if !cut && sender(&request.body).is_some_and(|from| self.muted.lock().contains(from)) {
+            return Err(Refused::Unreachable("lost".into()));
+        }
         if cut && matches!(&request.body, Request::Append(rpc) if !rpc.entries.is_empty()) {
             self.refused_entries(broker);
         }

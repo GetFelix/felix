@@ -44,19 +44,13 @@ pub(super) fn refuse_unservable_root(
 /// refused. There is no hybrid-to-Raft upgrade in 0.8.
 #[cfg(feature = "raft")]
 pub(super) fn refuse_hybrid_data(root: &std::path::Path) -> Result<()> {
-    // Stream shards sit in the root itself; the hybrid's other stores each
-    // have a root of their own (`node/storage.rs`).
-    let stores = ["caches", "counters", "groups", "dead-letters"];
-    let dirs = std::iter::once(root.to_path_buf()).chain(stores.map(|store| root.join(store)));
-    for dir in dirs {
-        if let Some(found) = felix_storage::raft_copy::hybrid_log_under(&dir)? {
-            anyhow::bail!(
-                "{} holds data the hybrid engine wrote, and this broker runs its shards on \
-                 Raft, which cannot open it and 0.8 does not migrate it. Point \
-                 FELIX_DURABLE_STORAGE_DIR at an empty directory",
-                found.display()
-            );
-        }
+    if let Some(found) = felix_storage::raft_copy::hybrid_data_under(root)? {
+        anyhow::bail!(
+            "{} holds data the hybrid engine wrote, and this broker runs its shards on \
+             Raft, which cannot open it and 0.8 does not migrate it. Point \
+             FELIX_DURABLE_STORAGE_DIR at an empty directory",
+            found.display()
+        );
     }
     Ok(())
 }
