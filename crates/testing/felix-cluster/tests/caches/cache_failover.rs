@@ -417,18 +417,13 @@ async fn a_quorum_acknowledged_cache_write_survives_its_leader() {
     cluster.shutdown().await;
 }
 
-/// On Raft, whether every listed shard has a formed group holding `want`
-/// voters in the control plane's stored target. Always true on the hybrid,
-/// which has no such group: the replica counts the callers also check stand
-/// for it there.
+/// Whether every listed shard has a formed group holding `want` voters in the
+/// control plane's stored target.
 async fn raft_groups_formed_with(
     cluster: &Cluster,
     shards: &[(&str, ShardKind, u32)],
     want: usize,
 ) -> bool {
-    if !cluster.raft() {
-        return true;
-    }
     for (name, kind, count) in shards {
         for shard in 0..*count {
             let Ok(Some(target)) = cluster.raft_target_of(*kind, name, shard).await else {
@@ -656,40 +651,28 @@ async fn shards_placed_on_one_broker_reach_their_factor_once_more_join() {
     // A Raft shard grows in place, so the broker it started on still holds
     // every one of them. A shard that moved there was rebuilt, not topped up.
     let mut targets = Vec::new();
-    if cluster.raft() {
-        for (stream, kind, shards) in [(OPS, ShardKind::Stream, 3), (CACHE, ShardKind::Cache, 1)] {
-            for shard in 0..shards {
-                let target = cluster
-                    .raft_target_of(kind, stream, shard)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                targets.push((format!("{stream}/{shard}"), target));
-            }
+    for (stream, kind, shards) in [(OPS, ShardKind::Stream, 3), (CACHE, ShardKind::Cache, 1)] {
+        for shard in 0..shards {
+            let target = cluster
+                .raft_target_of(kind, stream, shard)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            targets.push((format!("{stream}/{shard}"), target));
         }
     }
-    let raft = cluster.raft();
     cluster.shutdown().await;
     assert!(
         full.is_ok(),
         "shards stayed short: {assignments:?}; in flight: {moving:?}",
     );
-    if raft {
-        for (shard, target) in &targets {
-            assert!(
-                target.contains_key(&first),
-                "{shard} left {first} instead of growing: {target:?}",
-            );
-        }
-        return;
+    for (shard, target) in &targets {
+        assert!(
+            target.contains_key(&first),
+            "{shard} left {first} instead of growing: {target:?}",
+        );
     }
-    // A shard rebalancing moves gets its copies through the move; the ones
-    // still on the first broker are the ones a restore had to top up.
-    assert!(
-        assignments.values().any(|a| a.leader == first),
-        "every shard moved, so no restore was exercised: {assignments:?}",
-    );
 }
 
 /// **A deposed cache leader rejoins and keeps what was committed (#863).**

@@ -18,30 +18,14 @@ const STREAM: &str = "plant";
 /// followers are cut off, so a publish is written on the leader and not
 /// committed, and the publisher is refused. The subscriber on the leader gets
 /// nothing for it while the cut lasts, since a failover could take it back.
-/// Once the followers are back and the mark covers it, it arrives.
+/// The cut leader is deposed once the followers elect among themselves, and an
+/// entry only it held can then be truncated, so the record may never arrive.
+/// What holds is that it is not sent while the cut lasts and that a new
+/// subscriber is served after the heal.
 #[serial]
 #[tokio::test]
 async fn a_subscriber_is_not_sent_a_record_the_shard_has_not_committed() {
-    withheld_until_committed(false).await;
-}
-
-/// The same on a Raft shard. The cut leader is deposed once the followers
-/// elect among themselves, and an entry only it held can then be truncated,
-/// so the record may never arrive. What holds is that it is not sent while
-/// the cut lasts and that a new subscriber is served after the heal.
-#[serial]
-#[tokio::test]
-async fn a_subscriber_on_a_raft_shard_is_not_sent_a_record_the_shard_has_not_committed() {
-    withheld_until_committed(true).await;
-}
-
-async fn withheld_until_committed(raft: bool) {
-    if raft && !super::raft::opted_in() {
-        return;
-    }
-    // The hybrid form is the Raft one when the suite runs on Raft.
-    let raft = raft || felix_cluster::suite_runs_on_raft();
-    let mut broker_env = vec![
+    let broker_env = vec![
         ("FELIX_MQTT_TLS".to_string(), "false".to_string()),
         // A refused publish comes back quickly; the record stays on the
         // leader.
@@ -50,9 +34,6 @@ async fn withheld_until_committed(raft: bool) {
             "3000".to_string(),
         ),
     ];
-    if raft {
-        broker_env.push(super::raft::engine());
-    }
     let cluster = Cluster::start(ClusterConfig {
         nodes: 3,
         streams: vec![StreamSpec::quorum(STREAM, 1, 3).mounted_at("plant/")],
@@ -69,20 +50,12 @@ async fn withheld_until_committed(raft: bool) {
     .expect("start cluster");
     cluster
         .finalize_fleet_features(
-            if raft {
-                &["record_headers", "raft_record_headers"][..]
-            } else {
-                &["record_headers"][..]
-            },
+            &["record_headers", "raft_record_headers"],
             Duration::from_secs(30),
         )
         .await
         .expect("finalize the headers features");
-    let leader = if raft {
-        super::raft::leader_among(&cluster, &cluster.node_ids()).await
-    } else {
-        cluster.owner(STREAM).await.expect("owner")
-    };
+    let leader = super::raft::leader_among(&cluster, &cluster.node_ids()).await;
     let port = cluster
         .node(&leader)
         .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
@@ -133,52 +106,42 @@ async fn withheld_until_committed(raft: bool) {
     );
 
     cluster.heal(&refuse).await.expect("heal the peers");
-    if raft {
-        let _ = client.disconnect().await;
-        let nodes = cluster.node_ids();
-        let leader = super::raft::leader_among(&cluster, &nodes).await;
-        let port = cluster
-            .node(&leader)
-            .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
-            .expect("an MQTT port");
-        let mut options = MqttOptions::new("watcher-after", "127.0.0.1", port);
-        options.set_credentials(cluster.tenant_id.clone(), cluster.client_token());
-        let (client, mut events) = AsyncClient::new(options, 10);
-        client
-            .subscribe("plant/#", QoS::AtLeastOnce)
-            .await
-            .expect("subscribe");
-        wait_for_suback(&mut events).await;
-        let mut sent = Err("never tried".to_string());
-        for _ in 0..30 {
-            sent = publish_qos1(&tenant, &token, port, "plant/line/3", "after").await;
-            if sent.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = client.disconnect().await;
+    let nodes = cluster.node_ids();
+    let leader = super::raft::leader_among(&cluster, &nodes).await;
+    let port = cluster
+        .node(&leader)
+        .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
+        .expect("an MQTT port");
+    let mut options = MqttOptions::new("watcher-after", "127.0.0.1", port);
+    options.set_credentials(cluster.tenant_id.clone(), cluster.client_token());
+    let (client, mut events) = AsyncClient::new(options, 10);
+    client
+        .subscribe("plant/#", QoS::AtLeastOnce)
+        .await
+        .expect("subscribe");
+    wait_for_suback(&mut events).await;
+    let mut sent = Err("never tried".to_string());
+    for _ in 0..30 {
+        sent = publish_qos1(&tenant, &token, port, "plant/line/3", "after").await;
+        if sent.is_ok() {
+            break;
         }
-        sent.expect("a publish after the heal");
-        // The cut record may arrive first, if the leader kept it.
-        let mut seen = Vec::new();
-        while let Some(payload) = next_payload(&mut events, Duration::from_secs(30)).await {
-            let done = payload == "after";
-            seen.push(payload);
-            if done {
-                break;
-            }
-        }
-        assert!(
-            seen.iter().any(|payload| payload == "after"),
-            "the new subscriber never got the record published after the heal: {seen:?}"
-        );
-        let _ = client.disconnect().await;
-        cluster.shutdown().await;
-        return;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    assert_eq!(
-        next_payload(&mut events, Duration::from_secs(60)).await,
-        Some("uncommitted".to_string()),
-        "the record arrives once the shard commits it"
+    sent.expect("a publish after the heal");
+    // The cut record may arrive first, if the leader kept it.
+    let mut seen = Vec::new();
+    while let Some(payload) = next_payload(&mut events, Duration::from_secs(30)).await {
+        let done = payload == "after";
+        seen.push(payload);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        seen.iter().any(|payload| payload == "after"),
+        "the new subscriber never got the record published after the heal: {seen:?}"
     );
     let _ = client.disconnect().await;
     cluster.shutdown().await;

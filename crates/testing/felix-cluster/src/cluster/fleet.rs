@@ -14,9 +14,7 @@ impl Cluster {
     /// here, before anything relies on it.
     ///
     /// The store's finalize skips the operator's prerequisite check, so each
-    /// feature's prerequisites are finalized first, as an operator must:
-    /// `joint_fence` without `stream_incarnations` leaves every stream
-    /// created afterwards unable to open (#1862).
+    /// feature's prerequisites are finalized first, as an operator must.
     pub async fn finalize_fleet_features(
         &self,
         features: &[&str],

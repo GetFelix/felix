@@ -35,10 +35,6 @@ fn config() -> ClusterConfig {
 #[tokio::test]
 #[serial]
 async fn a_crashed_one_replica_shard_re_forms_itself() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: a one-replica Raft shard needs the Raft engine");
-        return;
-    }
     let mut cluster = Cluster::start(config()).await.expect("start");
     let owner = cluster.owner(STREAM).await.expect("owner");
     for i in 0..RECORDS {

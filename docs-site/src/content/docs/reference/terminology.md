@@ -247,12 +247,13 @@ How many brokers hold each shard, the leader included. The default is 1, which
 means no followers. A `Quorum` stream needs at least 3 for a majority to survive
 losing a broker.
 
-### Log shipping
+### Raft group
 
-How records reach followers. The leader sends records at their offsets, and a
-follower checks that each batch starts at its own tail. A gap or a mismatch is
-answered explicitly, never papered over. Felix uses this instead of running Raft
-per shard.
+How a durable shard's copies agree. Each durable stream or cache shard is one
+Raft group of its copies (openraft). The group elects its own leader, the leader
+appends every write to its log and sends it to the other members, and an entry
+is committed once a majority holds it. An in-memory stream shard is not a
+group: it has one owner that the control plane places.
 
 ### Consistency level
 
@@ -272,47 +273,33 @@ high-water mark.
 
 ### Generation
 
-A per-shard number the control plane raises every time the shard's leadership
-changes. Replication and fence messages carry the generation they were sent
-under, so anything from an older leader can be refused. The peer protocol and
-storage code also call it an epoch.
+A per-shard number that rises every time the shard's leadership changes. On a
+durable shard it follows the Raft group's term, which a redirect carries in its
+`generation` field. On an in-memory shard the control plane raises it every
+time it names a new owner.
 
 ### Generation-start record
 
-A record a new leader writes before it serves. It takes an offset but is never
-delivered, which is why subscribers can see a gap of one offset after a
-failover. See [skipped_before](#skipped_before).
+The blank entry a new Raft leader writes at the start of its term, before it
+serves. It takes an offset but is never delivered, which is why subscribers can
+see a gap of one offset after a failover. See [skipped_before](#skipped_before).
 
 ### Leader lease
 
-A broker's time-limited right to act as a shard's leader at one generation,
-renewed by its heartbeats to the control plane. When the lease lapses, the
-broker stops serving the shard and refuses with `shard_unavailable` (reason
-`fenced`) until it hears from the control plane again.
-
-### Promotion
-
-Making a follower the new leader at a higher generation, after the leader is
-lost or during a planned move. Only a follower that can be shown to hold every
-acknowledged record may be promoted. If none can, the shard stays unavailable
-instead of opening empty.
+A time-limited right to act as a shard's leader. On a durable shard it is the
+Raft group's leader lease: while a majority answered the leader lately, it
+acknowledges a `Leader` stream's publish from its own log
+(`FELIX_SHARD_RAFT_LEASE_MS`). On an in-memory shard it is the owner's lease
+from the control plane, renewed by its heartbeats. When it lapses, the owner
+stops serving the shard and refuses with `shard_unavailable` (reason `fenced`)
+until it hears from the control plane again.
 
 ### Failover
 
-A promotion caused by losing the leader, as opposed to a planned move.
-
-### Promotion fence
-
-The step a newly promoted leader takes before serving: it sends its generation
-to the replicas, and a majority must accept it. A replica that has accepted a
-generation refuses anything from an older leader, so the deposed leader can no
-longer get writes acknowledged.
-
-### Ballot
-
-The (generation, leader) pair a replica has promised to. It answers replication
-and fence messages only from that leader, and refuses older ones as
-`FencedEpoch`.
+A new leader taking over a shard whose leader was lost. On a durable shard the
+Raft group elects one of its other members, which needs a majority of the
+group's voters. An in-memory shard is placed again on another broker by the
+control plane, and starts empty there.
 
 ### Linearizable read
 
@@ -321,34 +308,18 @@ holds the value and the leader has confirmed it is still the leader. The
 confirmation is a read-index round answered by a majority, which needs no
 clocks.
 
-### Replica report
-
-The leader's report to the control plane of which followers hold what. Failover
-reads it to decide which follower can safely take over.
-
-### Halted replica
-
-A follower the leader has stopped shipping to, because its log diverged or it
-needs a fresh copy. It counts toward no quorum and placement avoids it until it
-is rebuilt.
-
-### Divergence
-
-Two copies of a shard holding different records at the same offset, which can
-follow a failed `Quorum` write. Followers detect it by comparing bytes, and the
-diverged copy is truncated back to the last agreed point or rebuilt.
-
 ### Rebalancing
 
 Moving shards so brokers carry a fair share: onto new brokers, off overloaded
-ones, and off brokers that are draining. Every move is a staged
+ones, and off brokers that are draining. Every move is a
 [shard move](#shard-move).
 
 ### Shard move
 
-A planned handoff of a live shard in three steps. The destination joins as a
-follower and catches up, the old leader is fenced once the destination is close
-enough, and the destination is promoted at a new generation. See
+A planned change to a live shard. On a durable shard either another member
+takes over as leader, or a new copy joins as a learner, catches up, and then
+replaces one member through a Raft membership change. An in-memory shard is
+released by its owner and then named to its successor. See
 [Moving Shards by Hand](/deployment/moving-shards/).
 
 ### Drain
@@ -848,9 +819,8 @@ run measures throughput and says nothing about the latency of a single request.
 
 ## Words with more than one meaning
 
-**Fence** names four things. A [promotion fence](#promotion-fence) is a new
-leader's generation accepted by a majority. The fence step of a
-[shard move](#shard-move) stops the old leader. A single-writer fence is a
+**Fence** names three things. A broker's write fence stops it taking writes
+for a shard it may no longer lead. A single-writer fence is a
 [conditional publish](#conditional-publish). A [fencing token](#fencing-token)
 is the version from a lease claim.
 

@@ -125,15 +125,11 @@ async fn a_cache_watch_survives_losing_its_broker() {
             Err(_) => panic!("the watch never delivered the change written after the failover"),
         }
     }
-    if cluster.raft() {
-        assert_eq!(
-            watch.reconnects(),
-            0,
-            "the follower serving the watch survived, so its connection should have"
-        );
-    } else {
-        assert_eq!(watch.reconnects(), 1, "reopened once, after the kill");
-    }
+    assert_eq!(
+        watch.reconnects(),
+        0,
+        "the follower serving the watch survived, so its connection should have"
+    );
 
     cluster.shutdown().await;
 }
@@ -336,33 +332,22 @@ async fn a_sharded_retained_watch_restarts_a_state_phase_cut_by_a_kill() {
         }
     }
 
-    let serving = if cluster.raft() {
-        // Every watch was opened through the seed, and a following member
-        // serves it there instead of redirecting.
-        let seed_addr = cluster.node(&seed).expect("seed").client_addr;
-        let elsewhere: Vec<_> = watcher
-            .connections_per_node()
-            .await
-            .into_iter()
-            .filter(|(addr, live)| *addr != seed_addr && *live > 0)
-            .collect();
-        assert!(
-            elsewhere.is_empty(),
-            "the watcher reached past the seed, so the seed may not serve shard 0: {elsewhere:?}"
-        );
-        seed.clone()
-    } else {
-        leader.clone()
-    };
+    // Every watch was opened through the seed, and a following member serves
+    // it there instead of redirecting.
+    let seed_addr = cluster.node(&seed).expect("seed").client_addr;
+    let elsewhere: Vec<_> = watcher
+        .connections_per_node()
+        .await
+        .into_iter()
+        .filter(|(addr, live)| *addr != seed_addr && *live > 0)
+        .collect();
+    assert!(
+        elsewhere.is_empty(),
+        "the watcher reached past the seed, so the seed may not serve shard 0: {elsewhere:?}"
+    );
     cluster
-        .kill_node(&serving)
+        .kill_node(&seed)
         .expect("kill shard 0's serving broker");
-    if !cluster.raft() {
-        assert!(
-            failover_from(&cluster, &leader, Duration::from_secs(30)).await,
-            "no replica was promoted"
-        );
-    }
 
     let deadline =
         tokio::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(90));

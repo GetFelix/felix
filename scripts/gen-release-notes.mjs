@@ -136,7 +136,7 @@ function main() {
     .join('\n');
   const index = `Every released version, newest first. Each page is generated from [CHANGELOG.md](${repo}/blob/main/CHANGELOG.md) when the site is built, so it matches the changelog exactly.
 
-If you are moving a running cluster to a new release, read [Upgrades and compatibility](/deployment/upgrades/) first. It covers upgrade order, fleet features and rollback. For the release in development, see [Upgrading to 0.7](/release-notes/upgrading-to-0-7/).
+If you are moving a running cluster to a new release, read [Upgrades and compatibility](/deployment/upgrades/) first. It covers upgrade order, fleet features and rollback. Moving from 0.7 to 0.8 starts a new cluster: see [Upgrading to 0.8](/release-notes/upgrading-to-0-8/). For 0.6.2 to 0.7, see [Upgrading to 0.7](/release-notes/upgrading-to-0-7/).
 
 | Version | Date | Summary |
 |---|---|---|
