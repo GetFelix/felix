@@ -67,6 +67,10 @@ struct FlushFault {
     failed: bool,
     /// Segment flushes succeed and keep nothing. See [`Tree::ignore_segment_flushes`].
     ignored: bool,
+    /// How long each file flush and each directory flush takes. See
+    /// [`Tree::slow_flushes`].
+    slow_files: Option<std::time::Duration>,
+    slow_dirs: Option<std::time::Duration>,
 }
 
 thread_local! {
@@ -238,13 +242,15 @@ impl Tree {
             }
             None => return Err(not_found()),
         };
-        // Frame segments too, so an armed cut tears a Raft frame log's
-        // appends as it does a record log's.
+        // Frame segments too, provisional ones included, so an armed cut
+        // tears a Raft frame log's appends as it does a record log's.
         let segment = name
             .to_str()
             .filter(|name| {
                 crate::segment::parse_segment_file_name(name).is_some()
                     || crate::segment::frame::parse_frame_segment_file_name(name).is_some()
+                    || crate::segment::frame::parse_provisional_file_name(name)
+                        .is_some_and(|(_, segment)| segment)
             })
             .map(|_| Arc::from(path));
         if segment.is_some() && !UNOBSERVED.get() {
@@ -447,6 +453,24 @@ impl Tree {
         self.flush_fault.lock().ignored
     }
 
+    /// From now on each flush of a file takes `files` and each flush of a
+    /// directory `dirs`, as on a slow disk. The calling thread sleeps.
+    pub(crate) fn slow_flushes(
+        &self,
+        files: Option<std::time::Duration>,
+        dirs: Option<std::time::Duration>,
+    ) {
+        let mut fault = self.flush_fault.lock();
+        (fault.slow_files, fault.slow_dirs) = (files, dirs);
+    }
+
+    pub(super) fn wait_file_flush(&self) {
+        let slow = self.flush_fault.lock().slow_files;
+        if let Some(slow) = slow {
+            std::thread::sleep(slow);
+        }
+    }
+
     /// The armed failure, if this flush is the one it was waiting for.
     pub(super) fn before_flush(&self) -> io::Result<()> {
         let mut fault = self.flush_fault.lock();
@@ -468,6 +492,10 @@ impl Tree {
     /// directory does.
     pub(super) fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.before_flush()?;
+        let slow = self.flush_fault.lock().slow_dirs;
+        if let Some(slow) = slow {
+            std::thread::sleep(slow);
+        }
         let mut state = self.structure.lock();
         let Node::Dir(dir) = walk(&state.root, &names(path)?)? else {
             return Err(kind(io::ErrorKind::NotADirectory, "not a directory"));

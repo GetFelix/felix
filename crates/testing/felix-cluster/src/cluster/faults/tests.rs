@@ -81,3 +81,25 @@ fn the_built_broker_carries_partition_injection() {
     };
     require_partition_injection(&binary).expect("the harness broker can be partitioned");
 }
+
+/// **A broker without the withholding code is refused a withheld voter
+/// change**, and the harness broker carries it: the marker is the error the
+/// broker's withheld append returns.
+#[test]
+fn a_withheld_voter_change_needs_a_broker_that_can_withhold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let without = dir.path().join("without");
+    std::fs::write(&without, b"\x7fELF no withholding here").expect("write");
+    let err = require_withhold_injection(&without).expect_err("refused");
+    assert!(err.to_string().contains("fault-injection"), "{err}");
+
+    let with = dir.path().join("with");
+    let mut body = b"\x7fELF ".to_vec();
+    body.extend_from_slice(WITHHOLD_MARKER);
+    std::fs::write(&with, body).expect("write");
+    require_withhold_injection(&with).expect("has the withholding code");
+
+    if let Ok(binary) = crate::node::broker_binary() {
+        require_withhold_injection(&binary).expect("the harness broker can withhold");
+    }
+}

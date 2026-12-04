@@ -234,13 +234,49 @@ pub fn mint_token_may_act(
     may_act: Option<&str>,
 ) -> Result<String, TokenError> {
     let now = now_epoch_seconds();
+    let validity = Validity {
+        iat: now,
+        exp: now + ttl.as_secs() as i64,
+    };
+    mint_token_valid(
+        keys,
+        tenant_id,
+        principal_id,
+        perms,
+        validity,
+        audience,
+        may_act,
+    )
+}
+
+/// When a minted token is valid, in seconds since the epoch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Validity {
+    pub(crate) iat: i64,
+    pub(crate) exp: i64,
+}
+
+/// [`mint_token_may_act`] with the caller's `iat` and `exp`, for a token that
+/// must not outlive something else, such as the IdP token it came from.
+///
+/// # Errors
+/// As [`mint_token_for`].
+pub(crate) fn mint_token_valid(
+    keys: &TenantSigningKeys,
+    tenant_id: &str,
+    principal_id: &str,
+    perms: Vec<String>,
+    validity: Validity,
+    audience: &str,
+    may_act: Option<&str>,
+) -> Result<String, TokenError> {
     let claims = FelixClaims {
         iss: ISSUER.to_string(),
         aud: audience.to_string(),
         sub: principal_id.to_string(),
         tid: tenant_id.to_string(),
-        exp: now + ttl.as_secs() as i64,
-        iat: now,
+        exp: validity.exp,
+        iat: validity.iat,
         jti: None,
         perms,
         act: None,

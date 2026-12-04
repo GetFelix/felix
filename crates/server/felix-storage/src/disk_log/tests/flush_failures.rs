@@ -15,7 +15,6 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use super::*;
-use crate::disk_log::{Member, Membership, ReplicaSet};
 use crate::sim_fs;
 
 const KEY: &str = "t/ns/s/0";
@@ -196,25 +195,6 @@ fn state_write(outcome: Result<()>) -> Result<()> {
     outcome
 }
 
-fn set(generation: u64) -> ReplicaSet {
-    ReplicaSet {
-        current: Membership {
-            generation,
-            members: ["a", "b", "c"]
-                .into_iter()
-                .map(|node| Member {
-                    node: node.to_string(),
-                    storage: None,
-                    learner: false,
-                    wiped: false,
-                })
-                .collect(),
-        },
-        leaving: None,
-        earlier: Vec::new(),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_flush_of_an_append_poisons_the_log() {
     let sites = every_flush_site(
@@ -244,21 +224,6 @@ async fn a_failed_flush_during_a_rollover_poisons_the_log() {
     // The appends' own flushes, and for each roll the seal, the index, the
     // new segment and the directory.
     assert!(sites > 14, "only {sites} flushes in two rollovers");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_flush_of_the_replica_set_poisons_the_log() {
-    let sites = every_flush_site(
-        "set",
-        |log| async move {
-            let outcome = log.accept_set(set(3)).await.map(|_| ());
-            (log, BEFORE, state_write(outcome))
-        },
-        // The set file is the old one or the new one.
-        |log| assert!(matches!(log.set_generation(), 0 | 3)),
-    )
-    .await;
-    assert_eq!(sites, 2, "the temporary and the directory");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -414,10 +379,6 @@ async fn a_poisoned_log_refuses_state_writes() {
 
     // The flush works again, and nothing may trust it.
     assert!(matches!(
-        log.accept_set(set(3)).await,
-        Err(StorageError::Poisoned { .. })
-    ));
-    assert!(matches!(
         log.accept_generation(4, Some("a")).await,
         Err(StorageError::Poisoned { .. })
     ));
@@ -425,7 +386,6 @@ async fn a_poisoned_log_refuses_state_writes() {
         log.record_generation(2, 0),
         Err(StorageError::Poisoned { .. })
     ));
-    assert_eq!(log.set_generation(), 0);
     assert_eq!(log.accepted_generation(), 0);
 }
 
@@ -479,11 +439,11 @@ async fn a_poisoned_log_is_listed_with_its_cause() {
 /// retried directory sync could succeed without making the rename durable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_node_record_sync_is_not_retried() {
-    use crate::run_state::{self, copy_trust::CopyTrust};
+    use crate::run_state;
     use crate::storage_identity::StorageId;
 
     type Write = fn(&std::path::Path) -> Result<()>;
-    let records: [(&str, Write); 14] = [
+    let records: [(&str, Write); 13] = [
         ("registration", |root| {
             run_state::record_registration(root, 7)
         }),
@@ -530,12 +490,6 @@ async fn a_failed_node_record_sync_is_not_retried() {
         ("view-forgotten", crate::controlplane_view::forget),
         ("storage-id", |root| {
             crate::storage_identity::replace(root, [4; 16]).map(|_| ())
-        }),
-        // A new key each time: one already doubted on disk is not written.
-        ("copy-trust", |root| {
-            static KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-            let key = KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            CopyTrust::open(root)?.doubt(&[key])
         }),
         ("run-token", |root| {
             run_state::witness::witness(root, None, None, [3; 16]).map(|_| ())

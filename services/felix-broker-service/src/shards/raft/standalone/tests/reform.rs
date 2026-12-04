@@ -70,8 +70,16 @@ pub(in crate::shards::raft) async fn write(root: &Path, fsync: FsyncMode) -> Wri
         engine.committed_bound(&orders) == felix_broker::ReadBound::Committed(first + 3)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let saved = std::fs::read(dir.join("replica")).ok();
+    // The commit is saved behind the group, up to a second after the last
+    // save, so a slow fsync can leave the file short of the batch. Copy it
+    // only once it holds the batch, or the commit restored below keeps none.
+    let log = shards.log_of(&orders).await.expect("the shard's log");
+    let committed = log.commit_offset();
+    until("the batch's commit is saved", || {
+        log.saved_commit_offset() >= committed
+    })
+    .await;
+    let saved = std::fs::read(dir.join("replica")).expect("the saved commit");
     let second = publish(&broker, &engine, &[b"four", b"five"]).await;
     until("the second batch commits", || {
         engine.committed_bound(&orders) == felix_broker::ReadBound::Committed(second + 2)
@@ -79,9 +87,7 @@ pub(in crate::shards::raft) async fn write(root: &Path, fsync: FsyncMode) -> Wri
     .await;
     stop.cancel();
     assert!(EngineShards::shutdown(&*shards).await);
-    if let Some(saved) = saved {
-        std::fs::write(dir.join("replica"), saved).expect("restore the older commit");
-    }
+    std::fs::write(dir.join("replica"), saved).expect("restore the older commit");
     Written {
         reserved: highest_reserved(&dir).expect("reserved"),
         dir,
@@ -207,7 +213,7 @@ async fn an_operator_rotation_does_not_re_form() {
     begin(root.path(), true, 1);
     let w = write(root.path(), PERIODIC).await;
     assert!(begin(root.path(), true, 2));
-    run_state::copy_trust::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
+    run_state::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
 
     let broker = broker_in(root.path(), PERIODIC).await;
     let (shards, _engine, stop) = standalone(&broker);
@@ -227,7 +233,7 @@ async fn a_crash_after_an_operator_rotation_does_not_re_form() {
     let root = tempfile::tempdir().expect("tempdir");
     begin(root.path(), true, 1);
     let w = write(root.path(), PERIODIC).await;
-    run_state::copy_trust::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
+    run_state::rotate_storage_id(root.path(), [0x77; 16]).expect("rotate");
     assert!(begin(root.path(), true, 2), "a relaxed crash rotates");
     assert!(
         !run_state::reform_evidence(root.path())

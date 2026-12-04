@@ -4,6 +4,7 @@
 mod ack;
 mod ack_on_enqueue;
 mod admission;
+mod answer_lease;
 mod commit_ack;
 mod control_batch;
 mod control_binary;

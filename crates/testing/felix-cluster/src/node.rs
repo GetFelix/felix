@@ -116,6 +116,12 @@ pub(crate) fn clock_fault_file(data_dir: impl AsRef<Path>) -> PathBuf {
     data_dir.as_ref().join("clock-fault")
 }
 
+/// Where a broker's test-only list of withheld voter changes lives. See
+/// felix-replication's `raft/withhold.rs`.
+pub(crate) fn withhold_file(data_dir: impl AsRef<Path>) -> PathBuf {
+    data_dir.as_ref().join("raft-withhold")
+}
+
 /// Where a broker's test-only disk faults live. See `felix_storage::fault`.
 pub(crate) fn storage_fault_file(data_dir: impl AsRef<Path>) -> PathBuf {
     data_dir.as_ref().join("storage-fault")

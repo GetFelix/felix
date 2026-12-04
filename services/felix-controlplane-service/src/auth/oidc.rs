@@ -260,11 +260,21 @@ impl UpstreamOidcValidator {
             None
         };
 
+        let refresh_ttl_cap = match (
+            issuer_cfg.refresh_ttl_seconds,
+            refresh_ttl_claim(&token.claims)?,
+        ) {
+            (Some(setting), Some(claim)) => Some(setting.min(claim)),
+            (setting, claim) => setting.or(claim),
+        };
+
         Ok(ValidatedToken {
             issuer,
             subject,
             groups,
             issued_at: iat,
+            expires_at: exp,
+            refresh_ttl_cap,
             single_use,
         })
     }
@@ -290,6 +300,13 @@ pub struct ValidatedToken {
     /// The token's `iat`, seconds since the epoch. A token without one does
     /// not validate.
     pub issued_at: i64,
+    /// The token's `exp`, seconds since the epoch. Nothing minted from the
+    /// token outlives it.
+    pub expires_at: i64,
+    /// The shorter of the issuer's `refresh_ttl_seconds` and the token's
+    /// [`REFRESH_TTL_CLAIM`], in seconds, when either is set. The global
+    /// refresh TTL still caps it.
+    pub refresh_ttl_cap: Option<u64>,
     /// Set when the issuer asks for single use: the `jti` the exchange must
     /// record before it answers.
     pub single_use: Option<SingleUse>,
@@ -371,6 +388,23 @@ fn extract_string_claim(claims: &Value, name: &str) -> Option<String> {
         .get(name)
         .and_then(|value| value.as_str())
         .map(|value| value.to_string())
+}
+
+/// The claim an issuer sets to shorten the refresh chain one token starts,
+/// in seconds. `0` means no refresh token.
+pub const REFRESH_TTL_CLAIM: &str = "felix_refresh_ttl";
+
+/// The token's [`REFRESH_TTL_CLAIM`]. Anything but a non-negative integer is
+/// refused: ignoring it would hand out the longer default the issuer was
+/// trying to shorten.
+fn refresh_ttl_claim(claims: &Value) -> Result<Option<u64>, OidcError> {
+    match claims.get(REFRESH_TTL_CLAIM) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| OidcError::InvalidClaim(REFRESH_TTL_CLAIM.to_string())),
+    }
 }
 
 fn validate_iat(claims: &Value, leeway_seconds: u64) -> Result<i64, OidcError> {

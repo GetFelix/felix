@@ -313,6 +313,7 @@ cluster.heal_all().await?;
 | `Clock { process, fault }` | Time stepped (`StepMillis`, forward only on a broker) or running at a `Rate` | Clock fault file |
 | `Fsync { node, fault }` | Flushes slow (`Delay`), failing with `EIO` (`Fail`), or failing once: the next flush of any file (`FailOnce`), the next segment flush (`SegmentFailOnce`) or the next mark flush (`MarkFailOnce`) | Storage fault file |
 | `Write { node, fault }` | Segment and Raft mark writes failing with `ENOSPC` (`NoSpace`) or `EIO` (`Io`), or failing once with `EIO`: the next write of either kind (`IoOnce`), the next segment append (`SegmentIoOnce`) or the next mark write (`MarkIoOnce`) | Storage fault file |
+| `WithholdVoter { to, voter }` | A Raft leader sends `to` no membership entry with `voter` among its voters, and no entry after one | Withhold file |
 
 An endpoint is a broker (`Endpoint::node(id)`) or the control plane. A fault
 naming a broker the cluster does not have, or a link fault on a cluster
@@ -504,8 +505,16 @@ fail on the disk.
 > `a_retry_after_a_failed_fsync_is_not_trusted` -- after one failed fsync the
 > log stays stopped, though the next fsync would succeed.
 
-> `a_quorum_leader_with_a_failed_fsync_does_not_ack` -- a `Quorum` leader whose
-> own flush fails does not acknowledge, whatever its followers hold.
+> `a_quorum_leader_whose_fsync_fails_first_does_not_ack` -- a `Quorum` leader
+> whose fsync fails before either follower has synced the record does not
+> acknowledge it, and its copy stops.
+
+> `a_quorum_ack_after_the_leaders_fsync_failed_is_held_by_the_followers` -- a
+> `Quorum` ack means a majority fsynced the record, and the two followers are
+> a majority without the leader. When they sync it before the leader's own
+> fsync fails, the publish is acknowledged and the leader's copy stops. With
+> the old leader stopped, the new leader holds the record at the acked offset,
+> and still does after both followers restart.
 
 > `a_full_disk_fails_the_publish_and_leaves_no_trace` -- a publish whose write
 > hits `ENOSPC` is refused as `storage`, `outcome_unknown`; after healing the
@@ -525,9 +534,30 @@ fail on the disk.
 
 All three files are read only when their variable is set. The harness sets
 them for every broker it starts and writes them only to inject a fault. A
-release build compiles the clock and storage seams out and ignores their
-files; the partition file is honoured in any build, and a deployment that does
-not set it pays nothing for it.
+release build without `fault-injection` compiles all three seams out and
+ignores their files.
+
+#### Voter changes
+
+`WithholdVoter { to, voter }` holds a Raft voter change open. Every broker
+gets the same line in its withhold file (`FELIX_RAFT_WITHHOLD_FILE`), so
+whichever broker leads the group sends `to` no membership entry that has
+`voter` among its voters. Entries after that one are held back too, since a
+member takes entries in order. An append cut down to nothing fails as
+unreachable, and openraft retries it until the fault is healed.
+
+A seat move changes one voter at a time, so with the grown voter set kept
+from enough members it is written on the leader and never committed. That is
+the window `raft_shards/window.rs` kills the old leader and the destination
+in. Slowing a member's fsync cannot hold it open: the group storms on its
+vote saves and elects no one.
+
+The leader counts what the fault did, by member:
+`felix_broker_raft_fault_withheld_total{to}` for each append it cut, and
+`felix_broker_raft_fault_change_delivered_total{to}` for each append that
+carried such a voter change whole and was acknowledged past it. A test waits
+on both to know the window is open. Like the partition, the harness checks
+that the broker binary carries the code before it writes the file.
 
 #### Older and newer brokers
 
@@ -714,7 +744,7 @@ hundreds of shards still serves a small, latency-critical one on time. It
 guards against the failure behind #1760: at felixd's scale, a lease cache's
 renewals waited longer than the lease TTL while every broker stayed up, no
 leader changed and nothing was logged at ERROR. (felixd is a workload runner
-built on Felix that keeps its leases in a Felix cache.) Four causes were found:
+built on Felix that keeps its leases in a Felix cache.) Five causes were found:
 
 - Each broker's replication driver ships at most 16 shards at a time (its
   pass slots), and it kept giving those slots to the same busy shards (#1794).
@@ -726,6 +756,11 @@ built on Felix that keeps its leases in a Felix cache.) Four causes were found:
   log on a runtime worker, one shard after another. Every task queued on that
   worker, the peer transport's included, waited out the fsyncs, and the
   canary's reads, a heartbeat round each, took 2 to 2.8 s (#3032).
+- On Raft, a cache group's core shared a thread with stream groups being
+  opened, and answered the read's heartbeats late (#3470). Cache groups got
+  threads of their own, but only where stream groups had them, and those
+  start at eight cores. On the 4-core CI runner the lease cache was back on
+  the broker runtime, and reads took up to 2.7 s (#3577).
 
 The test starts three brokers with the fleet features felixd finalizes and a
 one-shard `Quorum` cache with three replicas, `leases`. A canary renews four

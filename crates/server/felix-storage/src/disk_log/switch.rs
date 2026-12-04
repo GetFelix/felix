@@ -14,7 +14,6 @@
 //! engine marker last, so a marked directory has all of it on disk and an
 //! unmarked one is started again from the beginning.
 
-pub mod seal;
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +26,6 @@ use super::ballot::{self, Ballot};
 use super::dir_lock::DirLock;
 use super::engine_marker;
 use super::replica_state::{self, ReplicaState};
-use super::set;
 use crate::log::{AppendOnlyLog, LogConfig, LogRecord, Offset, ReadRange, RecordMark};
 use crate::raft_log::{
     SnapshotId, SnapshotStore, StoredSnapshot, store_purged, term_of_generation,
@@ -363,7 +361,7 @@ fn hash_bytes(hash: &mut Sha256, bytes: Option<&[u8]>) {
 /// 3. Write the snapshot, then the purged id at the base.
 /// 4. Write the vote at the base's term for this member, and the commit at
 ///    the base.
-/// 5. Remove the hybrid's replica-set file.
+/// 5. Remove the files the hybrid kept that Raft does not (`retired`).
 /// 6. Write the engine marker with the base.
 ///
 /// No log may have the directory open: the caller closes the hybrid's
@@ -601,7 +599,7 @@ async fn write_member_state(
         },
     )?;
     crash_point(5)?;
-    set::remove(dir)?;
+    super::retired::remove(dir)?;
     crash_point(6)?;
     Ok(())
 }

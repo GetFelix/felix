@@ -312,7 +312,8 @@ pub(crate) async fn apply_cache_local(
     let write = |fenced: &mut Option<FenceGuard>| {
         fence::enter_or_keep(fenced, ingress, Some(&written), generation).map_err(ClientError::from)
     };
-    Ok(match request {
+    let writes = !matches!(request, CacheRequest::Get | CacheRequest::GetVersioned);
+    let answer = match request {
         CacheRequest::Put { value, ttl_ms } => {
             let ttl = (ttl_ms > 0).then(|| std::time::Duration::from_millis(ttl_ms));
             let fenced = fence::enter_or_keep(&mut fenced, ingress, Some(&written), generation)
@@ -420,7 +421,13 @@ pub(crate) async fn apply_cache_local(
                 ClientError::internal("not a cache operation: counters route separately").into(),
             );
         }
-    })
+    };
+    // The write is in the store, but a broker whose lease lapsed since the
+    // fence may already have been replaced by an owner that lacks it.
+    if writes {
+        fence::answer_lease(ingress)?;
+    }
+    Ok(answer)
 }
 
 /// Apply a counter operation wherever the key belongs.
@@ -494,6 +501,8 @@ pub(crate) async fn apply_counter_op(
                         .await
                         .map_err(storage)?;
                     drop(fenced);
+                    // As for a cache write: see `apply_cache_local`.
+                    fence::answer_lease(ingress)?;
                     Ok(Some(sum))
                 }
                 CacheRequest::CounterGet => {

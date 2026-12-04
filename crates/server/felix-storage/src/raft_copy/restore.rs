@@ -44,6 +44,7 @@ pub async fn restore_copy(
     // Before the checks, so the copy cut is the one checked.
     crate::io::create_dir_all_durable(dir)?;
     let lock = DirLock::take(dir)?;
+    super::start::refuse_frames(dir)?;
     if let Some(why) = past_the_point(dir, point)? {
         return Err(StorageError::Io(io::Error::other(format!(
             "{label}: cannot cut the Raft copy in {} back to {point}: {why}",

@@ -253,20 +253,6 @@ pub(super) async fn keep_view_if_opened_under(
     Ok((None, replaced))
 }
 
-/// Whether this start's Raft members open, and vote, before its restore
-/// check has answered: only a start from the control-plane view, whose run
-/// witness showed the directory is the one its last run left, and only
-/// without the unified fence. The fence is always on for a broker with a
-/// durable directory (`FELIX_UNIFIED_FENCE` is retired), so a restarted
-/// broker counts for nothing until the control plane has checked it.
-pub(super) fn votes_unchecked(config: &BrokerConfig, from_view: bool) -> bool {
-    from_view
-        && config
-            .peer_transport
-            .as_ref()
-            .is_some_and(|peer| !(peer.fence && peer.unified_fence))
-}
-
 /// What client service and the control-plane sync wait on.
 pub(super) struct Gates {
     /// Client listeners and forwarded client requests. `seeded` itself
