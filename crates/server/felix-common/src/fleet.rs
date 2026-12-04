@@ -215,12 +215,10 @@ pub const RAFT_CONSUMER_GROUPS: FleetFeature = FleetFeature::new("raft_consumer_
 pub const RAFT_CONDITIONAL_BATCHES: FleetFeature = FleetFeature::new("raft_conditional_batches");
 
 /// The Raft engine serves in-memory stream shards: each runs as a memory
-/// group the engine opens, admits through and fans out from, in place of
-/// `shards::memory` and the write fence. The group's ordering and refusals
-/// differ from the old path's, so a fleet switches only once no broker can
-/// be rolled back to a build that serves them the old way. Until it is
-/// finalized the old path serves them, as before. See
-/// `docs/memory-groups-design.md`.
+/// group the engine opens, admits through and fans out from. A broker does
+/// this whether or not the fleet finalized the feature, since it has no other
+/// path to serve them on. It still reports the name, so a fleet that
+/// finalized it admits the broker. See `docs/memory-groups-design.md`.
 pub const RAFT_MEMORY_SHARDS: FleetFeature = FleetFeature::new("raft_memory_shards");
 
 /// A broker holding the only copy of a replication factor 1 Raft group

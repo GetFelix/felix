@@ -211,8 +211,8 @@ pub async fn publish_direct(
         }
     }
     let answer = answer.map(|result| match &turn {
-        Some(turn) => turn.answer(ingress, shard.as_ref(), generation, result),
-        None => fence::answer(ingress, shard.as_ref(), generation, result),
+        Some(turn) => turn.answer(ingress, shard.as_ref(), result),
+        None => fence::answer(ingress, shard.as_ref(), result),
     });
     drop(turn);
     match answer {

@@ -746,8 +746,8 @@ pub(super) struct ShardTaskDeps<'a, L> {
 }
 
 /// Shard ownership: follow the control plane's assignments, and keep local
-/// state and the routing table in step with them. The Raft engine takes the
-/// durable shards and `shards::memory` the in-memory ones.
+/// state and the routing table in step with them. The Raft engine takes every
+/// stream shard, the in-memory ones as memory groups.
 pub(super) fn spawn_shard_tasks<L>(deps: ShardTaskDeps<'_, L>) -> Option<ShardTasks>
 where
     L: ControlPlaneLink + Clone,
@@ -771,37 +771,15 @@ where
         (Some((_, ingress, lifecycle, ownership)), Some(link), storage) => {
             let readers = shard_lifecycle::ShardReaders::new(Arc::clone(broker))
                 .with_endpoints(Arc::clone(client_endpoints));
-            let memory = crate::shards::memory::MemoryShards::new(
-                ingress.local_node_id(),
-                Arc::clone(broker),
-                Arc::clone(ingress.fence()),
-                readers.clone(),
-            );
             #[cfg(feature = "raft")]
-            let memory = match (&raft_members, ingress.fence().lease()) {
-                (Some(members), Some(lease)) => {
-                    members.memory().set_readers(readers.clone());
-                    memory.with_groups(crate::shards::memory::MemoryGroups {
-                        runtime: members.runtime().clone(),
-                        lease: Arc::clone(lease) as Arc<dyn replication::raft::BrokerLease>,
-                    })
-                }
-                (Some(_), None) => {
-                    tracing::warn!(
-                        "Raft shards without a control-plane lease: in-memory shards run without memory groups"
-                    );
-                    memory
-                }
-                (None, _) => memory,
-            };
-            let memory = Arc::new(memory);
-            ingress.set_memory(Arc::clone(&memory));
+            if let Some(members) = &raft_members {
+                members.memory().set_readers(readers.clone());
+            }
             // Ends readers on a lapsed lease, or once this broker learns it
             // was deposed.
             tokio::spawn(readers.clone().watch_leadership(
                 Arc::clone(ingress.fence()),
                 Arc::clone(lifecycle),
-                Some(Arc::clone(&memory)),
                 engine_shards.clone(),
                 sync_shutdown.clone(),
             ));
@@ -851,7 +829,6 @@ where
                     joint_fence: Some(Arc::clone(fleet)),
                     nodes,
                     engine_shards,
-                    memory: Some(memory),
                 },
                 Some(shard_routing::CatalogSource {
                     link: link.clone(),

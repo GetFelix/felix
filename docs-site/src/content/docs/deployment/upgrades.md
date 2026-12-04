@@ -727,13 +727,12 @@ If it changes `FORMAT_VERSION`, back up first and do not plan to roll back.
 If it adds a fleet feature, the feature stays off after step 2 until you
 finalize it. See the runbook above.
 
-`raft_memory_shards` also needs every control-plane member on the new build,
-so finish step 1 everywhere first. A finalize is refused while a Raft member
-is older. A broker that moves an in-memory shard onto a memory group keeps it
-closed until the control plane names it owner at a new generation, and an
-older member ignores the broker's report of it. With the Postgres backend the
-control plane cannot see its other instances' builds, so upgrade all of them
-before you finalize.
+`raft_memory_shards` turns nothing on. A broker serves in-memory stream
+shards on the Raft engine whether or not the fleet finalized it, because it
+has no other way to serve them, and reports it only so that a fleet that
+finalized it still admits the broker. A broker restarted onto a new build
+starts its in-memory shards empty and ends their subscriptions, as every
+restart does.
 
 ## Control plane metadata in 0.8
 
