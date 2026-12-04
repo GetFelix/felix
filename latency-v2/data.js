@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796389286606,
+  "lastUpdate": 1796389666213,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101706,6 +101706,72 @@ window.BENCHMARK_DATA = {
             "range": "499.41",
             "unit": "us",
             "extra": "trials: 5\nmedian: 424.00\nmean: 699.80\nstdev: 499.41\ncv: 71.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8c312580fc300dcd58ba21dcd507c16401ea992e",
+          "message": "perf: a consumer-group cell in the perf gate (#2756) (#3642)\n\n* perf: a consumer-group cell in the perf gate (#2756)\n\nfelix-loadgen's queue scenario takes --poll-batch, --consumers and --shards,\nacks every record it is handed, and reports records acked per second and\npoll-to-ack latency. The perf gate gets queue-p1, queue-p100 (default) and\nqueue-p1000 on an RF 3 stream, judged against v0.7.3 at 0.97 and p99 1.10.\nThe baseline gets the same scenario from gate-baseline-queue.sh.\n\nSpec-Unaffected: perf tooling only\n\n* perf: let the queue drain's first poll create the group\n\nThe harness's client token has group.consume but not group.manage, so an\nexplicit group_create was refused as forbidden on both sides. The first poll\ncreates the group at offset 0, and a poll refused while a new leader has no\ncommitted mark is retried instead of failing the run.\n\nSpec-Unaffected: perf tooling only\n\n* perf: count only published records toward a queue drain\n\nOn Raft a drain at poll batch 100 or 1000 acked one offset more than it\npublished, every round. Acked now counts only records this run published,\nseen once. Offsets holding none and records handed out twice are counted\napart, the first of each printed, and the gate cell warns about them.\n\nSpec-Unaffected: perf tooling only\n\n* perf: report the harness probe in a queue drain without a warning\n\nThe one offset a drain was handed that it never published is the harness's\nown probe record, on both sides. It stays in the group check line; only a\nrecord handed out twice warns.\n\nSpec-Unaffected: perf tooling only",
+          "timestamp": "2026-12-04T12:57:16Z",
+          "tree_id": "58d9ff9d68513c77ac6464021ddcf2c6f7841b2c",
+          "url": "https://github.com/GetFelix/felix/commit/8c312580fc300dcd58ba21dcd507c16401ea992e"
+        },
+        "date": 1796389645923,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 143,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 143.20\nstdev: 1.64\ncv: 1.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 211,
+            "range": "247.50",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 211.00\nmean: 313.80\nstdev: 247.50\ncv: 78.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 266,
+            "range": "843.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 266.00\nmean: 832.20\nstdev: 843.95\ncv: 101.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "12.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 189.80\nstdev: 12.99\ncv: 6.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 368,
+            "range": "248.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 368.00\nmean: 476.80\nstdev: 248.90\ncv: 52.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 492,
+            "range": "884.01",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 492.00\nmean: 940.60\nstdev: 884.01\ncv: 93.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
