@@ -7,6 +7,7 @@ use napi_derive::napi;
 
 use crate::args::{parse_positions, parse_start, u64_of};
 use crate::errors::classify;
+use crate::feed::Feed;
 use crate::sharded_subscription::ShardedSubscriptionHandle;
 use crate::stream_read::StreamPage;
 use crate::subscription::SubscriptionHandle;
@@ -23,6 +24,12 @@ impl Client {
     ///
     /// A subscription reads **one shard**. For a multi-shard stream this is
     /// shard 0; `subscribeSharded` is what reads the whole stream.
+    ///
+    /// `end` bounds it: the subscription delivers every record below `end`
+    /// (the offset after the last one wanted) and then ends with `reachedEnd`
+    /// true. It needs a durable stream. A bounded subscription is not
+    /// followed to a new owner: if it ends with `reachedEnd` false, subscribe
+    /// again from the offset after the last event.
     #[napi]
     pub async fn subscribe(
         &self,
@@ -31,19 +38,22 @@ impl Client {
         stream: String,
         start: Option<Either<String, BigInt>>,
         shard: Option<u32>,
+        end: Option<BigInt>,
     ) -> Result<SubscriptionHandle> {
         let start = parse_start(start)?;
+        let end = end.map(u64_of).transpose()?;
         let inner = self.cluster()?;
-        let subscription = inner
-            .subscribe_shard(
-                &tenant_id,
-                &namespace,
-                &stream,
-                shard.unwrap_or(0),
-                Some(start),
-            )
-            .await
-            .map_err(classify)?;
+        let subscription = Feed::open(
+            &inner,
+            &tenant_id,
+            &namespace,
+            &stream,
+            shard.unwrap_or(0),
+            Some(start),
+            end,
+        )
+        .await
+        .map_err(classify)?;
         Ok(SubscriptionHandle::new(subscription))
     }
 
