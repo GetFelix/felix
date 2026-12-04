@@ -237,6 +237,7 @@ async fn describe_reports_the_cursor_and_what_is_outstanding() {
             in_flight: 0,
             owed: 0,
             dead_letters: 0,
+            claims: ClaimsSetting::Leader,
         }
     );
     publish(&fx.log, &["a", "b", "c", "d"]).await;
@@ -252,6 +253,7 @@ async fn describe_reports_the_cursor_and_what_is_outstanding() {
             in_flight: 2,
             owed: 1,
             dead_letters: 0,
+            claims: ClaimsSetting::Leader,
         }
     );
 }

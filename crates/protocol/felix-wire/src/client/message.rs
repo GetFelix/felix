@@ -9,8 +9,9 @@ mod fields;
 mod inspect;
 
 pub use fields::{
-    AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupRecord, LeaseToken,
-    PublishRefusalReason, ShardKind, ShardOwner, StartPosition, StateChange, StreamRecord,
+    AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupClaims, GroupRecord,
+    LeaseToken, PublishRefusalReason, ShardKind, ShardOwner, StartPosition, StateChange,
+    StreamRecord,
 };
 pub use inspect::{
     InspectedAssignment, InspectedFence, InspectedLease, InspectedRaft, InspectedReplica,
@@ -1170,6 +1171,8 @@ pub enum Message {
         owed: u64,
         /// Records the group gave up on.
         dead_letters: u64,
+        /// How the group holds its claims on the shard.
+        claims: GroupClaims,
         request_id: u64,
     },
     /// Delete a group on one shard: its cursor, its dead letters, and its
@@ -1187,6 +1190,26 @@ pub enum Message {
     /// A `group_delete` landed. `existed` is false when there was nothing
     /// to delete.
     GroupDeleted { existed: bool, request_id: u64 },
+    /// Set how a group holds its claims on one shard. Answered with
+    /// `group_configured` once the setting is in force. The setting is kept
+    /// by name, so a seek or a delete leaves it; only another
+    /// `group_configure` changes it.
+    ///
+    /// Sent only to a broker that advertised `FEATURE_GROUP_ADMIN`.
+    GroupConfigure {
+        tenant_id: String,
+        namespace: String,
+        stream: String,
+        shard: u32,
+        group: String,
+        claims: GroupClaims,
+        request_id: u64,
+    },
+    /// A `group_configure` landed: the setting now in force.
+    GroupConfigured {
+        claims: GroupClaims,
+        request_id: u64,
+    },
 
     // Record times.
     /// The first offset on one shard whose record was appended at or after

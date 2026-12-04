@@ -770,14 +770,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
     }
 
     /// Set how the group holds its claims on this shard. Answered with the
-    /// setting in force once its `Configure` has applied.
+    /// setting in force once its `Configure` has applied. Kept by name, so a
+    /// seek or a delete leaves it.
     ///
     /// A switch from `leader` to `durable` first writes the tracker's
     /// standing claims, one entry per holder, and the counts of records it
     /// delivered and no longer holds, in the same proposal: from the answer
-    /// on, a new leader finds all of them in the table. The slot stays
-    /// locked until the `Configure` applies, so no poll runs under a setting
-    /// that is not yet the table's.
+    /// on, a new leader finds all of them in the table, and none is handed
+    /// out twice. The slot stays locked until the `Configure` applies, so no
+    /// poll runs under a setting that is not yet the table's.
     pub async fn configure(
         &self,
         key: &GroupKey,
@@ -785,36 +786,40 @@ impl<C: GroupConsensus> RaftGroups<C> {
         deadline: Instant,
     ) -> Result<ClaimsSetting> {
         let (fresh, mut guard) = self.locked(key, deadline).await?;
-        let current = fresh.groups.read().table().setting(&key.group);
-        if current == Some(claims) {
-            return Ok(claims);
-        }
-        let configure = GroupOp::Configure { claims };
-        let flush = match guard.as_mut() {
-            Some(held)
-                if claims == ClaimsSetting::Durable
-                    && current.unwrap_or(DEFAULT_CLAIMS) == ClaimsSetting::Leader =>
-            {
-                flush_ops(held, Instant::now())
+        let written = async {
+            let current = fresh.groups.read().table().setting(&key.group);
+            if current == Some(claims) {
+                return Ok(());
             }
-            _ => Vec::new(),
-        };
-        if flush.is_empty() {
-            let entry = GroupEntry {
-                group: key.group.clone(),
-                op: configure,
+            let configure = GroupOp::Configure { claims };
+            let flush = match guard.as_mut() {
+                Some(held)
+                    if claims == ClaimsSetting::Durable
+                        && current.unwrap_or(DEFAULT_CLAIMS) == ClaimsSetting::Leader =>
+                {
+                    flush_ops(held, Instant::now())
+                }
+                _ => Vec::new(),
             };
-            self.write(key, fresh.term, &entry, deadline).await?;
-            return Ok(claims);
+            if flush.is_empty() {
+                let entry = GroupEntry {
+                    group: key.group.clone(),
+                    op: configure,
+                };
+                return self.write(key, fresh.term, &entry, deadline).await;
+            }
+            let ops: Vec<GroupOp> = flush.into_iter().chain([configure]).collect();
+            let pending = self.propose_held(key, &mut guard, ops).await?;
+            // The configure always applies. Claims the fold dropped belonged
+            // to an incarnation a seek or delete already voided.
+            if !self.applied_kept(key, &pending, deadline).await? {
+                guard.take();
+            }
+            Ok(())
         }
-        let ops: Vec<GroupOp> = flush.into_iter().chain([configure]).collect();
-        let pending = self.propose_held(key, &mut guard, ops).await?;
-        // The configure always applies. Claims the fold dropped belonged to
-        // an incarnation a seek or delete already voided.
-        if !self.applied_kept(key, &pending, deadline).await? {
-            guard.take();
-        }
-        Ok(claims)
+        .await;
+        self.release(key, guard);
+        written.map(|()| claims)
     }
 
     /// Once this returns, this member has applied every entry of the shard
@@ -827,10 +832,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// in flight and owed are this leader's memory.
     pub async fn describe(&self, key: &GroupKey, deadline: Instant) -> Result<GroupSnapshot> {
         let (fresh, mut guard) = self.locked(key, deadline).await?;
-        let (committed, dead_letters) = {
+        let (committed, dead_letters, claims) = {
             let groups = fresh.groups.read();
-            let state = groups.table().group(&key.group);
-            (state.map(|s| s.cursor), state.map_or(0, |s| s.dead.len()))
+            let table = groups.table();
+            let state = table.group(&key.group);
+            (
+                state.map(|s| s.cursor),
+                state.map_or(0, |s| s.dead.len()),
+                table.setting(&key.group).unwrap_or(DEFAULT_CLAIMS),
+            )
         };
         let (in_flight, owed) = match guard.as_mut() {
             Some(held) => {
@@ -844,6 +854,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             in_flight: in_flight as u64,
             owed: owed as u64,
             dead_letters: dead_letters as u64,
+            claims,
         })
     }
 

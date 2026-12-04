@@ -482,6 +482,14 @@ const RUST_MD_EXAMPLES: &[Example] = &[
         },
     ),
     example(
+        "How a group holds its claims",
+        1,
+        Body {
+            params: CLUSTER,
+            context: "",
+        },
+    ),
+    example(
         "Atomic commits",
         1,
         Body {

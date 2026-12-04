@@ -149,9 +149,10 @@ Consumer-group operations are split in two, over the stream's object:
 - **`group.consume`**: poll, acknowledge, hand back, and list dead letters.
   `stream.subscribe` also grants it, so a reader works a group without a new
   grant.
-- **`group.manage`**: redrive or discard a dead letter. `stream.manage` also
-  grants it; `stream.subscribe` does not. Both change what every consumer of the
-  group sees, so a principal that may only read cannot do them.
+- **`group.manage`**: redrive or discard a dead letter, seek or delete a group,
+  and set how it holds claims (`group_configure`). `stream.manage` also grants
+  it; `stream.subscribe` does not. Each changes what every consumer of the group
+  sees, so a principal that may only read cannot do them.
 
 A broker that predates these actions refuses a token carrying either one, so
 upgrade brokers before writing policies that use them.

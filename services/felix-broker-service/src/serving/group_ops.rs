@@ -472,6 +472,46 @@ pub(crate) async fn delete(
     Ok(existed)
 }
 
+/// Set how a group holds its claims on one shard. Returns the setting now
+/// in force.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "raft"), allow(unused_variables))]
+pub(crate) async fn configure(
+    broker: &Broker,
+    publish_ctx: &PublishContext,
+    admitted: Option<FenceGuard>,
+    tenant_id: &str,
+    namespace: &str,
+    stream: &str,
+    shard: u32,
+    group: &str,
+    claims: felix_broker::ClaimsSetting,
+) -> Result<felix_broker::ClaimsSetting, ClientError> {
+    #[cfg(feature = "raft")]
+    if let Some(on_raft) = raft::on_raft(
+        broker,
+        publish_ctx,
+        tenant_id,
+        namespace,
+        stream,
+        shard,
+        group,
+        true,
+    )
+    .await?
+    {
+        return on_raft.configure(claims).await;
+    }
+    // The setting lives in a Raft shard's group table. Without one, claims
+    // are this broker's memory and there is nowhere to keep the setting.
+    drop(admitted);
+    reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
+    Err(ClientError::invalid(format!(
+        "shard {shard} of {stream} does not run Raft, so its groups hold claims in memory and take no claims setting"
+    ))
+    .with_retry(felix_wire::RetryClass::Fatal))
+}
+
 /// The end of what a group may be handed on this shard: the tail, held to
 /// the quorum mark on a shard that has one, as a poll is.
 async fn read_end(

@@ -1808,6 +1808,14 @@ async fn a_switch_to_durable_writes_the_leader_held_claims() {
     fx.groups.nack(&key(G), 1, later()).await.expect("nack");
     fx.durable(G).await;
     let last = fx.fake().state.lock().proposals.last().cloned();
+    fx.fake().new_term();
+    let other = GroupConsumer::new("svc", "other", 2, false);
+    let next = fx.poll_as(2, Instant::now(), &other).await.expect("poll");
+    assert!(
+        next.iter().all(|(offset, _)| *offset != 0),
+        "the next leader handed a claim out twice: {next:?}"
+    );
+    assert_eq!(next, [(1, 2)], "the switch lost a count");
     assert!(
         matches!(
             last.as_deref(),
@@ -1820,12 +1828,6 @@ async fn a_switch_to_durable_writes_the_leader_held_claims() {
                 && records == &[(1, 1)]
         ),
         "{last:?}"
-    );
-    fx.fake().new_term();
-    assert_eq!(
-        fx.poll_at(2, Instant::now()).await.expect("poll"),
-        [(1, 2)],
-        "the switch lost a claim or a count"
     );
 }
 
@@ -1999,4 +2001,60 @@ async fn retried_ack_whose_entry_was_dropped(claims: ClaimsSetting) {
         matches!(retried, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
         "{retried:?}"
     );
+}
+
+/// A group's claims setting is the table's: answered once its `Configure`
+/// applied, kept across a seek and a delete, and reported by describe. A
+/// group never configured reports the default.
+#[tokio::test]
+async fn a_claims_setting_survives_seek_and_delete() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    let describe = |group: &'static str| {
+        let groups = &fx.groups;
+        async move {
+            groups
+                .describe(&key(group), later())
+                .await
+                .expect("describe")
+                .claims
+        }
+    };
+    assert_eq!(describe(G).await, DEFAULT_CLAIMS);
+    let set = fx
+        .groups
+        .configure(&key(G), ClaimsSetting::Durable, later())
+        .await
+        .expect("configure");
+    assert_eq!(set, ClaimsSetting::Durable);
+    assert_eq!(
+        fx.fake().groups.read().table().setting(G),
+        Some(ClaimsSetting::Durable),
+        "answered before the configure applied"
+    );
+    assert_eq!(describe(G).await, ClaimsSetting::Durable);
+    assert_eq!(describe(OTHER).await, DEFAULT_CLAIMS);
+
+    // The same setting again writes nothing.
+    let before = fx.fake().written().len();
+    fx.groups
+        .configure(&key(G), ClaimsSetting::Durable, later())
+        .await
+        .expect("configure again");
+    assert_eq!(fx.fake().written().len(), before);
+
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.groups
+        .seek(&key(G), 2, false, later())
+        .await
+        .expect("seek");
+    assert_eq!(describe(G).await, ClaimsSetting::Durable);
+    assert!(fx.groups.delete(&key(G), later()).await.expect("delete"));
+    assert_eq!(describe(G).await, ClaimsSetting::Durable);
+
+    fx.groups
+        .configure(&key(G), ClaimsSetting::Leader, later())
+        .await
+        .expect("configure leader");
+    assert_eq!(describe(G).await, ClaimsSetting::Leader);
 }

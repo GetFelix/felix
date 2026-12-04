@@ -126,7 +126,10 @@ a read index and no commit. When the leader changes, every record claimed and no
 acknowledged is handed out again at once, possibly while its old holder is
 still working on it, so a consumer has to be idempotent. The old holder can
 no longer extend its claim, and `reclaim` gets nothing back. Within one
-leader's term a record still has one holder while its claim stands.
+leader's term a record still has one holder while its claim stands. A group
+set to `durable` (`group_configure`, or `felixctl group configure --claims
+durable`) writes every claim to the log instead, so the next leader keeps them;
+each poll then waits for a commit.
 
 Attempt counts mostly survive. A record handed out again is answered only
 once its count is in the shard's log, so the next leader counts on from it

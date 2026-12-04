@@ -112,6 +112,19 @@ pub enum PublishRefusalReason {
     },
 }
 
+/// How a consumer group holds its claims on a shard, set by
+/// `group_configure` and reported by `group_info`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupClaims {
+    /// Held in the shard leader's memory. A new leader hands out again what
+    /// the old one had handed out.
+    Leader,
+    /// Written to the shard's log before a poll or extension is answered, so
+    /// a new leader keeps them.
+    Durable,
+}
+
 /// Where a subscription should begin.
 ///
 /// Serde's default tagging spells these `"latest"`, `"earliest"` and
