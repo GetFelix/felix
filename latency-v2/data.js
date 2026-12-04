@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796395289864,
+  "lastUpdate": 1796395657196,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101970,6 +101970,72 @@ window.BENCHMARK_DATA = {
             "range": "58.39",
             "unit": "us",
             "extra": "trials: 5\nmedian: 407.00\nmean: 418.40\nstdev: 58.39\ncv: 13.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ae55573b4d4446ad7241f1da2ed3b244425677d9",
+          "message": "test(storage): wait for background work before the inline-append and crash-reopen checks (#3646)\n\n* test(storage): wait for background work before the inline-append and crash-reopen checks\n\nSpec-Unaffected: tests only\n\n* test(storage): wait for the log thread to go idle before asking for its inline turn\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-04T14:32:49Z",
+          "tree_id": "0407a6ced13fb83284ef9dc88be9da573be7c521",
+          "url": "https://github.com/GetFelix/felix/commit/ae55573b4d4446ad7241f1da2ed3b244425677d9"
+        },
+        "date": 1796395642376,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 73,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 73.00\nmean: 73.00\nstdev: 1.00\ncv: 1.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 104,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 104.00\nmean: 103.40\nstdev: 1.82\ncv: 1.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 137,
+            "range": "117.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 137.00\nmean: 188.60\nstdev: 117.12\ncv: 62.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.20\nstdev: 0.84\ncv: 0.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 203,
+            "range": "15.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 203.00\nmean: 207.00\nstdev: 15.76\ncv: 7.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 315,
+            "range": "295.41",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 315.00\nmean: 461.20\nstdev: 295.41\ncv: 64.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
