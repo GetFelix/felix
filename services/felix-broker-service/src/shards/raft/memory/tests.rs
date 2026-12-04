@@ -269,3 +269,42 @@ async fn the_feed_hands_in_memory_shards_over_both_ways() {
     );
     shutdown.cancel();
 }
+
+/// **While the feature turns off, a write to a shard the engine has just
+/// unserved is still refused**: the old path's plain write is allowed only
+/// once the pass has closed every group the engine served.
+#[tokio::test]
+async fn a_write_during_the_off_transition_close_is_refused() {
+    let served = engine_served(true).await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    served.fleet.restart(std::iter::empty::<&str>());
+    assert!(!served.shards.runs_memory(), "the feature is off now");
+    // The off pass has unserved the shard and not yet stopped its group.
+    served.shards.memory().unserve_for_test(&ticks());
+    let written = served
+        .engine
+        .write_in_memory(
+            Some(&ticks()),
+            5,
+            &[bytes::Bytes::from_static(b"tick")],
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            written,
+            Err(felix_replication::engine::CommitError::NotAppended { .. })
+        ),
+        "a write went into a closing group outside its order: {:?}",
+        written.map(|turn| turn.on_engine()),
+    );
+    served.runtime.close(&ticks()).await;
+    served
+        .shards
+        .serve_memory(&felix_common::random::HashMap::default())
+        .await;
+    assert!(
+        !served.shards.memory().runs(),
+        "the old path stayed refused after every group closed",
+    );
+}

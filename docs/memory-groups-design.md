@@ -512,7 +512,9 @@ Once it is finalized, each routing feed pass hands the in-memory shards to
 the engine (`EngineShards::serve_memory`) after `shards::memory` has closed
 whatever it held, so the engine opens each group with nothing else holding
 the shard. Finalizing an upgraded fleet therefore ends each in-memory
-subscription once, as a move does, and the shard starts empty.
+subscription once, as a move does, and the shard starts empty. In the pass that switches, a write the old path still serves is refused as
+retryable (`NotServing`) from the moment the engine takes over until the
+old path has closed the shard.
 
 The engine's `EngineMemory` follows `shards::memory`'s rules for ownership:
 it serves the assigned leader at the assigned generation, keeps the group at

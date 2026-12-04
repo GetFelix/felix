@@ -40,9 +40,12 @@ pub(crate) struct EngineMemory {
     /// that was cut off.
     lease: std::sync::OnceLock<Arc<dyn BrokerLease>>,
     readers: std::sync::OnceLock<ShardReaders>,
-    /// The feed's last decision, from [`Self::decide`]. While it holds, a
-    /// write to a shard this engine does not serve is refused, even if a
-    /// group for it is still open here: that group is closing.
+    /// The feed's last decision, from [`Self::decide`].
+    wanted: AtomicBool,
+    /// Whether this engine serves in-memory shards or still has groups to
+    /// close from when it did. While it holds, a write to a shard this
+    /// engine does not serve is refused, even if a group for it is still
+    /// open here: that group is closing.
     runs: AtomicBool,
     served: parking_lot::Mutex<HashMap<ShardKey, Served>>,
     /// Shards released from this broker and closed here, by the release's
@@ -64,6 +67,7 @@ impl EngineMemory {
             fleet,
             lease: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
+            wanted: AtomicBool::new(false),
             runs: AtomicBool::new(false),
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
@@ -87,7 +91,13 @@ impl EngineMemory {
     /// made it.
     pub(super) fn decide(&self) -> bool {
         let runs = self.lease.get().is_some() && self.fleet.supports(fleet::RAFT_MEMORY_SHARDS);
-        self.runs.store(runs, Ordering::Release);
+        // Set at once, cleared only by the pass that has closed every group
+        // ([`Self::apply`]): until then a write to a shard just unserved
+        // would still find its group open.
+        self.wanted.store(runs, Ordering::Release);
+        if runs {
+            self.runs.store(true, Ordering::Release);
+        }
         runs
     }
 
@@ -217,6 +227,11 @@ impl EngineMemory {
                 .map(|(key, served, to)| self.close(key, *served, to.clone(), deadline)),
         )
         .await;
+        // Turned off: every group this engine served is closed now, so a
+        // write may take the old path again.
+        if !self.wanted.load(Ordering::Acquire) && self.served.lock().is_empty() {
+            self.runs.store(false, Ordering::Release);
+        }
         // After the closes, so a reopened key's old group is gone first.
         for (key, wanted) in opens {
             self.open(&key, wanted).await;
