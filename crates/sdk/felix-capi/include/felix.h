@@ -1705,9 +1705,7 @@ FelixStatus felix_client_endpoints(const struct FelixClient *client,
 // `ops` must hold exactly one event (`FELIX_COMMIT_PUBLISH` or
 // `FELIX_COMMIT_ENQUEUE`) and every operation must name that event's stream;
 // anything else is `FELIX_STATUS_INVALID_ARGUMENT` at the call, and the
-// callback never runs. Everything is copied before this returns. A broker
-// that does not serve commits completes the call with
-// `FELIX_STATUS_UNSUPPORTED`.
+// callback never runs. Everything is copied before this returns.
 //
 // A write: cancelled after it may have been sent, it completes with
 // `FELIX_STATUS_OUTCOME_UNKNOWN`. A commit that may have been applied is not

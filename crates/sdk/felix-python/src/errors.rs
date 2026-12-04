@@ -111,7 +111,6 @@ pub(crate) enum Kind {
     ShardUnavailable,
     Overloaded,
     OutcomeUnknown,
-    Commit,
     NotOnOwningShard,
     EventCount,
     PublishRefused,
@@ -157,7 +156,6 @@ pub(crate) fn classify(err: &anyhow::Error) -> Classified {
         out.kind = match commit {
             ClientCommitError::NotOnOwningShard { .. } => Kind::NotOnOwningShard,
             ClientCommitError::EventCount(_) => Kind::EventCount,
-            _ => Kind::Commit,
         };
         return out;
     }
@@ -258,7 +256,6 @@ pub(crate) fn to_py_err(err: anyhow::Error) -> PyErr {
         Kind::ShardUnavailable => ShardUnavailableError::new_err(text),
         Kind::Overloaded => OverloadedError::new_err(text),
         Kind::OutcomeUnknown => OutcomeUnknownError::new_err(text),
-        Kind::Commit => CommitError::new_err(text),
         Kind::NotOnOwningShard => NotOnOwningShardError::new_err(text),
         Kind::EventCount => EventCountError::new_err(text),
         Kind::PublishRefused => PublishRefusedError::new_err(text),
@@ -395,7 +392,6 @@ fn annotate_commit(py: Python<'_>, err: &PyErr, commit: &ClientCommitError) -> P
             value.setattr("owner", owner)?;
         }
         ClientCommitError::EventCount(count) => value.setattr("count", *count)?,
-        _ => {}
     }
     Ok(())
 }
