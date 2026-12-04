@@ -427,8 +427,6 @@ pub unsafe extern "C" fn felix_client_publish_batch(
 ///
 /// Laid out, sent and reported as for `felix_client_publish_batch`. A shard
 /// the stream does not have is refused by the broker and nothing is written.
-/// Fails without sending anything against a broker too old to take a shard
-/// number, which would otherwise write to shard 0.
 ///
 /// # Safety
 ///

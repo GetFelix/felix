@@ -567,10 +567,8 @@ offset = client.publish_on_shard("t1", "default", "orders", 2, [b"a", b"b"])
 
 The batch is one frame and the call returns the first record's offset, or `None`
 as `publish` does. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that answered the
-`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
-not, it raises without sending anything. Like `publish`, it is not idempotent: a failure that may have
-applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
+`invalid_request` and nothing is written. Like `publish`, it is not idempotent:
+a failure that may have applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
 
 ### Batches
 

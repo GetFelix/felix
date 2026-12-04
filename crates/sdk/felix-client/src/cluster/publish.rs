@@ -178,9 +178,7 @@ impl Client {
     /// The named shard picks the owner the way a key's shard does for
     /// [`Self::publish_keyed`], so the batch goes straight to the broker that
     /// owns it, with the same retries. A shard the stream does not have is
-    /// refused with `invalid_request`. Fails without sending anything against
-    /// a broker that did not answer [`felix_wire::EXT_PUBLISH_SHARD`] in
-    /// `server_flags_ext`.
+    /// refused with `invalid_request`.
     /// See [`crate::Publisher::publish_batch_on_shard`].
     pub async fn publish_batch_on_shard(
         &self,

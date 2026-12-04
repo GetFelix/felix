@@ -97,14 +97,14 @@ async fn answer(
     while let Some(message) = read_message_with_limit(&mut recv, &mut scratch, MAX_FRAME).await? {
         let reply = match message {
             Message::Auth { .. } => Message::AuthOk {
-                server_flags: felix_wire::BROKER_BASELINE_FLAGS,
+                server_flags: felix_wire::BROKER_BASELINE_FLAGS | felix_wire::FLAG_EXTENDED,
                 server_features: Some(
                     server_features
                         | felix_wire::BROKER_BASELINE_FEATURES
                         | felix_wire::FEATURE_EXTENDED,
                 ),
                 server_features_hi: Some(felix_wire::BROKER_BASELINE_FEATURES_HI),
-                server_flags_ext: None,
+                server_flags_ext: Some(felix_wire::BROKER_BASELINE_FLAGS_EXT),
                 listener_ports: None,
                 publish_window,
             },
