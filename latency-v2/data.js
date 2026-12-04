@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796395657196,
+  "lastUpdate": 1796401780340,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102036,6 +102036,72 @@ window.BENCHMARK_DATA = {
             "range": "295.41",
             "unit": "us",
             "extra": "trials: 5\nmedian: 315.00\nmean: 461.20\nstdev: 295.41\ncv: 64.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b39c6b429c2c5f6ff3ec4741cfc149159a5f1559",
+          "message": "groups: refuse a stale ack of a redriven record (#3652)\n\n* fix(groups): refuse a stale ack of a redriven record (#3360)\n\nAn ack of a redriven record that nobody was handed since the redrive came\nfrom a consumer that held it before it was dead-lettered. RaftGroups::ack\ntook it, since the offset is below what was handed out, and wrote\nFinishRedrive, so the redrive ended with no delivery. It is now refused\nwith GroupClaimLapsed (stale_claim) and writes nothing; the record is\ndelivered again. \"Delivered since the redrive\" is a claim in flight or a\ncount, which a dead letter and a redrive both clear.\n\nThis is the spec's RefuseStaleRedrive: FelixRaftGroups.cfg runs with it\nTRUE, and FelixRaftGroupsStaleAckFinishesRedrive (FALSE) fails\nRedriveDelivered. a_stale_ack_of_a_redriven_record_is_refused fails with\nthe check removed (the stale ack is answered OK).\n\nSpec-Unaffected: the code now matches FelixRaftGroups' RefuseStaleRedrive\n\n* docs(protocol): a stale ack of a redriven record is refused with stale_claim (#3360)",
+          "timestamp": "2026-12-04T16:10:30Z",
+          "tree_id": "e092c6279048cf6270ec82304c9ed3a5284cf2cc",
+          "url": "https://github.com/GetFelix/felix/commit/b39c6b429c2c5f6ff3ec4741cfc149159a5f1559"
+        },
+        "date": 1796401740459,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 143,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 143.40\nstdev: 1.14\ncv: 0.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 199,
+            "range": "11.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 204.20\nstdev: 11.12\ncv: 5.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 267,
+            "range": "170.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 267.00\nmean: 362.80\nstdev: 170.10\ncv: 46.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 186,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 186.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 378,
+            "range": "21.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 378.00\nmean: 387.20\nstdev: 21.60\ncv: 5.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 547,
+            "range": "152.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 547.00\nmean: 628.60\nstdev: 152.38\ncv: 24.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
