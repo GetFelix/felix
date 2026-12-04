@@ -469,10 +469,12 @@ mod feed {
         let _ = feed.await;
     }
 
-    /// Takes shard 1 and records that it did.
+    /// Takes shard 1 and records that it did, and what the feed handed it
+    /// to serve in memory.
     #[derive(Default)]
     struct TakesShardOne {
         taken: std::sync::Mutex<Vec<ShardAssignment>>,
+        in_memory: std::sync::Mutex<Vec<ShardKey>>,
     }
 
     impl EngineShards for TakesShardOne {
@@ -531,14 +533,35 @@ mod feed {
         fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
             None
         }
+
+        fn serve_memory<'a>(
+            &'a self,
+            assignments: &'a HashMap<ShardKey, ShardAssignment>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            let mut keys: Vec<ShardKey> = assignments.keys().cloned().collect();
+            keys.sort();
+            *self.in_memory.lock().expect("lock") = keys;
+            Box::pin(std::future::ready(()))
+        }
     }
 
     /// **A shard another engine took is never opened or routed by the
-    /// hybrid**, or one shard would have two engines writing it.
+    /// lifecycle, nor served as a memory group**, or one shard would have two
+    /// engines writing it. The lifecycle opens only what the engine and the
+    /// memory groups leave, a cache shard here.
     #[tokio::test]
     async fn a_shard_another_engine_took_is_left_alone() {
-        let (mut state, _router) =
-            state(&[assignment(0, "broker-a", 1), assignment(1, "broker-a", 1)]);
+        let cache = ShardKey {
+            kind: crate::shards::ShardKind::Cache,
+            ..key(0)
+        };
+        let (mut state, _router) = state(&[
+            ShardAssignment {
+                key: cache.clone(),
+                ..assignment(0, "broker-a", 1)
+            },
+            assignment(1, "broker-a", 1),
+        ]);
         let engine = Arc::new(TakesShardOne::default());
         state.engine_shards = Some(Arc::clone(&engine) as Arc<dyn EngineShards>);
         let ingress = Arc::clone(&state.ingress);
@@ -551,15 +574,16 @@ mod feed {
             Duration::from_millis(20),
             shutdown.clone(),
         );
-        // Shard 0 is opened in the same pass, after the take.
-        until("the hybrid's shard to be served locally", || {
-            matches!(ingress.dispatch(&key(0)), Dispatch::Local { .. })
+        // The cache shard is opened in the same pass, after the take.
+        until("the lifecycle's shard to be served locally", || {
+            matches!(ingress.dispatch(&cache), Dispatch::Local { .. })
         })
         .await;
         assert_eq!(engine.taken.lock().expect("lock").len(), 1);
         assert!(!matches!(ingress.dispatch(&key(1)), Dispatch::Local { .. }));
+        assert!(engine.in_memory.lock().expect("lock").is_empty());
         let lifecycle = lifecycle.lock().await;
-        assert!(lifecycle.generation(&key(0)).is_some());
+        assert!(lifecycle.generation(&cache).is_some());
         assert!(lifecycle.generation(&key(1)).is_none());
         drop(lifecycle);
 
@@ -570,7 +594,8 @@ mod feed {
     /// **A stream another engine runs keeps its width and key mapping in
     /// the routes, and gets no route.** Every broker answers a client's
     /// width question and maps keys from the table, so a stream missing
-    /// from it has width 0 to clients and all its keys on shard 0.
+    /// from it has width 0 to clients and all its keys on shard 0. Shard 0
+    /// is left to the memory groups, and routed like any shard.
     #[tokio::test]
     async fn a_stream_another_engine_runs_keeps_its_width_and_key_mapping() {
         let (mut state, _router) =
@@ -586,10 +611,11 @@ mod feed {
             Duration::from_millis(20),
             shutdown.clone(),
         );
-        until("the hybrid's shard to be served locally", || {
-            matches!(ingress.dispatch(&key(0)), Dispatch::Local { .. })
+        until("the in-memory shard to be routed", || {
+            ingress.route(&key(0)).is_some()
         })
         .await;
+        assert_eq!(*engine.in_memory.lock().expect("lock"), vec![key(0)]);
 
         let stream = crate::shards::ShardKind::Stream;
         let placement = ingress.placement_for(stream, "t1", "ns", "orders");
