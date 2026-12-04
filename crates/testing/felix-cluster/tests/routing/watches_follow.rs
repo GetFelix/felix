@@ -549,12 +549,8 @@ async fn put(cluster: &Cluster, via: &str, key: &str, value: &[u8]) {
     .expect("cache put");
 }
 
-/// Waits until `node` leads each of `shards`. On the hybrid placement naming
-/// it, which the caller already waited for, is what leading means.
+/// Waits until `node` leads each of `shards`.
 async fn wait_until_leading(cluster: &Cluster, node: &str, shards: &[u32]) {
-    if !cluster.raft() {
-        return;
-    }
     felix_cluster::wait::until(
         Duration::from_secs(60),
         "the new owner to lead the cache's shards",
@@ -573,11 +569,8 @@ async fn wait_until_leading(cluster: &Cluster, node: &str, shards: &[u32]) {
 }
 
 /// Whether `old` is out of `shard`'s group, by the report of `leader`'s
-/// member. Always true on the hybrid, where a move closes the old owner.
+/// member.
 async fn left_group(cluster: &Cluster, leader: &str, old: &str, shard: u32) -> bool {
-    if !cluster.raft() {
-        return true;
-    }
     cluster
         .raft_cache_member_of(leader, CACHE, shard)
         .await

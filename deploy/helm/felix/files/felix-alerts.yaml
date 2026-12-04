@@ -187,7 +187,7 @@ groups:
         annotations:
           summary: "{{ $value }} shards have no eligible leader"
           description: "Capacity or liveness needs attention: too few live brokers, max_shards reached, or a region with none."
-          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-shard-lost-its-leader-and-waits-for-a-replica"
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-shard-cannot-be-placed"
       - alert: FelixShardsZoneUnspread
         expr: felix_shards_zone_unspread > 0
         for: 1h

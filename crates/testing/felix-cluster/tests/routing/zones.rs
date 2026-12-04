@@ -148,10 +148,6 @@ fn voters_of(record: &felix_controlplane_service::model::ShardAssignment) -> BTr
 #[serial]
 #[tokio::test]
 async fn on_raft_a_lost_voter_is_replaced_in_its_own_zone() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: the replacement checked here is a Raft membership change");
-        return;
-    }
     let mut cluster = Cluster::start(paired()).await.expect("start cluster");
     let before = raft_sets(&cluster).await;
     assert_eq!(before.len(), 2, "{before:?}");

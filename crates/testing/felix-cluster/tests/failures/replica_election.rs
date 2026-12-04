@@ -1,12 +1,10 @@
-//! With `replica_election` finalized (brokers offering `ELECTION` through
-//! `FELIX_INTERNAL_ELECTION`, and the features reported through
-//! `FELIX_TEST_FLEET_FEATURES`), a shard whose leader dies while the control
-//! plane is down elects a new leader among its followers, and the control
-//! plane adopts it when it returns. See "Electing without the control plane"
-//! in `docs/replication-design.md`.
+//! A shard whose leader dies while the control plane is down elects a new
+//! leader among its followers, and the control plane adopts it when it
+//! returns. See "Electing without the control plane" in
+//! `docs/replication-design.md`.
 //!
-//! Every test checks the model's `OneLeaderPerGeneration` from the brokers'
-//! logs: no two brokers open the shard for writes at one generation.
+//! Every test checks from the brokers' logs that no two brokers open the
+//! shard for writes at one term.
 //!
 //! Run with `cargo test -p felix-cluster --test failures replica_election::`.
 use std::collections::{BTreeMap, BTreeSet};
@@ -161,9 +159,8 @@ async fn missing_on(cluster: &Cluster, node: &str, wanted: &[String]) -> Vec<Str
     }
 }
 
-/// On Raft: three brokers and an RF 3 `Quorum` stream. None of the hybrid
-/// election features apply, and the control plane is not on the path of an
-/// election.
+/// Three brokers and an RF 3 `Quorum` stream. The control plane is not on the
+/// path of an election.
 async fn raft_start() -> Cluster {
     raft_start_with(3, 3, false, Vec::new()).await
 }
@@ -195,8 +192,7 @@ async fn raft_start_with(
 }
 
 /// Broker environment for a start from the control-plane view: the switch
-/// and a short startup wait. Brokers report what the build reports, so the
-/// view's fleet is a release fleet's (#3420).
+/// and a short startup wait.
 fn start_from_view_env() -> Vec<(String, String)> {
     vec![
         (

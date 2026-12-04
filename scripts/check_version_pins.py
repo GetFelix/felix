@@ -24,7 +24,7 @@ REPO = Path(__file__).resolve().parent.parent
 DOCS = REPO / "docs-site" / "src" / "content" / "docs"
 EXTRA = [REPO / "README.md"]
 # Generated from the changelog, except the hand-written upgrade page.
-HAND_WRITTEN = "upgrading-to-0-7.md"
+HAND_WRITTEN = {"upgrading-to-0-7.md", "upgrading-to-0-8.md"}
 SUFFIXES = {".md", ".mdx"}
 ALLOW = "version-pin: allow"
 PREVIEW = re.compile(r"(?<![\d.])(\d+\.\d+\.\d+)(?:-preview\.|rc)(\d+)\b")
@@ -64,7 +64,7 @@ def pages() -> list[Path]:
     out = [
         p
         for p in sorted(DOCS.rglob("*"))
-        if p.suffix in SUFFIXES and (p.relative_to(DOCS).parts[0] != "release-notes" or p.name == HAND_WRITTEN)
+        if p.suffix in SUFFIXES and (p.relative_to(DOCS).parts[0] != "release-notes" or p.name in HAND_WRITTEN)
     ]
     return out + [p for p in EXTRA if p.exists()]
 

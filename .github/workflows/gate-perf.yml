@@ -20,16 +20,11 @@ name: Gate - performance A/B
 # parallel gives each cell its own job. Pairing never crosses jobs: every cell's
 # rounds, ratios and A/A come from the one runner that measured it.
 #
-# The hybrid was removed, so `raft` is the only engine and it always runs.
+# The head runs on Raft, the only shard engine.
 
 on:
   workflow_dispatch:
     inputs:
-      engine:
-        description: "Replication engine under test"
-        type: choice
-        options: [raft]
-        default: raft
       baseline_ref:
         description: "Baseline tag or commit (the last v0.7.x release)"
         type: string
@@ -69,7 +64,6 @@ on:
         default: "on"
   workflow_call:
     inputs:
-      engine: { type: string, default: raft }
       baseline_ref: { type: string, default: "v0.7.3" }
       seconds: { type: string, default: "30" }
       cells: { type: string, default: "" }
@@ -103,7 +97,6 @@ jobs:
       - name: Plan
         id: plan
         env:
-          ENGINE: ${{ inputs.engine }}
           BASELINE: ${{ inputs.baseline_ref }}
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
           CELLS: ${{ inputs.cells }}
@@ -120,10 +113,7 @@ jobs:
             ""|raft) ;;
             *) echo "baseline_engine must be empty or raft"; exit 1 ;;
           esac
-          case "$ENGINE" in
-            raft) echo "run=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "engine must be raft: the hybrid engine was removed"; exit 1 ;;
-          esac
+          echo "run=true" >> "$GITHUB_OUTPUT"
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
           [[ "$SECONDS_PER_TRIAL" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "seconds must be a number"; exit 1; }
           # The one cell table. name:replication factor:payload bytes:batch.
@@ -415,7 +405,7 @@ jobs:
 
       - name: Write the result
         env:
-          ENGINE: ${{ inputs.engine }}
+          ENGINE: raft
           RUN: ${{ needs.plan.outputs.run }}
           CELLS: ${{ needs.plan.outputs.cells }}
           ROUNDS: ${{ inputs.rounds }}
@@ -456,6 +446,6 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: gate-result-perf-${{ inputs.engine }}
+          name: gate-result-perf-raft
           path: gate-perf
           retention-days: 30

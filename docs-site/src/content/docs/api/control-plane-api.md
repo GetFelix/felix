@@ -373,8 +373,8 @@ A broker reports twenty-two features: `generation_start`, `majority_ack`,
 `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
 `raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform` and `raft_abandon`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
 `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them, so a broker that predates them is still refused once they are enabled. `lease_free_reads` is reported unless the broker runs with `FELIX_QUORUM_READS=lease`.
-Two more, `joint_fence` and `replica_election`, belong to the retired 0.7.0 replica election. No broker reports the capability they need, so the finalize is refused (see
-[Failover without the control plane](/deployment/failover-without-control-plane/#fleet-features)).
+Two more, `joint_fence` and `replica_election`, belonged to the 0.7 replica election, which is gone with the 0.7 replication protocol. No broker reports the capability they need, so the finalize is refused (see
+[Retired variables](/reference/environment-variables/#retired-variables)).
 
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
 (`node.manage:cluster:*`) enables a feature, and answers 409 unless every

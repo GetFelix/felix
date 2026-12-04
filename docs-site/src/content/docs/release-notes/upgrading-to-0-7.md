@@ -206,8 +206,9 @@ levels 20 to 30. Upgrade every control-plane member before the brokers.
 In 0.7.0 a shard's replicas can elect a new leader themselves when the old one
 dies while the control plane is down. It stays off after the upgrade. What it
 does and its limits are in [Failover without the control
-plane](/deployment/failover-without-control-plane/). To turn it on, after the
-upgrade above:
+plane](https://github.com/GetFelix/felix/blob/v0.7.0/docs-site/src/content/docs/deployment/failover-without-control-plane.md)
+in the 0.7.0 docs. (0.8 has no such switch: every shard there is a Raft group
+that elects its own leader.) To turn it on, after the upgrade above:
 
 1. Finish upgrading every control-plane member. Under Raft the finalizes below
    check it (level 25 for `joint_fence`, 26 for `replica_election`). Under

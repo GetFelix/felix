@@ -59,7 +59,7 @@ the same offsets after the leader changes. It runs against Raft shards, with `FE
 > `kcat_transactional_producer_is_refused_readably`,
 > `an_idempotent_kafka_producer_lands_each_record_once_through_failover_and_a_move`,
 > `kafka_fetch_and_list_offsets_hold_through_a_failover`,
-> `kafka_fetch_and_list_offsets_hold_through_a_failover_on_a_raft_shard`.
+> `kafka_fetch_and_list_offsets_hold_through_a_failover`.
 
 ## What does not work
 
