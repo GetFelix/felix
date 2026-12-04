@@ -638,7 +638,7 @@ async fn a_quorum_write_is_acknowledged_once_a_majority_has_written_it() {
     let before = led.prime().await;
     led.cluster.committed_everywhere(0, before.end - 1).await;
 
-    let logs: Vec<DiskLog> = others
+    let logs: Vec<FrameStore> = others
         .iter()
         .map(|broker| led.cluster.logs[&(broker.to_string(), 0)].clone())
         .collect();
@@ -952,7 +952,7 @@ async fn a_relaxed_leader_acknowledges_on_strict_followers_reports() {
     let before = led.prime().await;
     led.cluster.committed_everywhere(0, before.end - 1).await;
 
-    let logs: Vec<DiskLog> = others
+    let logs: Vec<FrameStore> = others
         .iter()
         .map(|broker| led.cluster.logs[&(broker.to_string(), 0)].clone())
         .collect();

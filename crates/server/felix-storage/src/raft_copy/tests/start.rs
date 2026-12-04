@@ -7,8 +7,8 @@ use bytes::Bytes;
 use openraft::storage::RaftLogStorage;
 
 use super::*;
-use crate::DiskLog;
 use crate::disk_log::crash_point;
+use crate::log::ReadRange;
 use crate::raft_log::tests::writes::append_flushed;
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
 use crate::raft_log::{LogPoint, RaftLog, held, reserved};
@@ -22,14 +22,19 @@ async fn log_of(dir: &Path, len: u64) {
 
 /// A log whose entry at index `i` is in term `terms[i]`, closed.
 async fn log_in_terms(dir: &Path, terms: &[u64]) {
-    let log = DiskLog::open(dir, "t/ns/raft/0", config()).expect("open");
-    let mut raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let entries: Vec<_> = (0..)
         .zip(terms)
         .map(|(index, term)| normal(*term, index, "base"))
         .collect();
     append_flushed(&mut raft, &entries).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 }
 
 /// Epoch 1 from a base ending at (1, 4), first index 8.
@@ -68,18 +73,23 @@ async fn a_started_voter_keeps_its_base_and_appends_at_the_first_index() {
 
     assert!(!building(dir.path()).expect("marker"));
     assert!(reserved::load(dir.path()).expect("reserved") >= Some(7));
-    let (commit, _) = crate::disk_log::saved_commit(dir.path()).expect("commit");
+    let (commit, _) = crate::raft_log::frame_store::saved_committed(dir.path()).expect("commit");
     assert_eq!(commit, 8);
     let read = read_copy(dir.path(), SPACING, &BTreeSet::from([4])).expect("read");
     assert_eq!(read.last, Some(LogPoint { term: 1, index: 4 }));
     assert_eq!(read.committed, Some(7));
 
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
-    let mut raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let state = raft.get_log_state().await.expect("state");
     assert_eq!(state.last_purged_log_id, Some(log_id(1, 7)));
     assert_eq!(state.last_log_id, Some(log_id(1, 7)));
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 }
 
 /// A voter holding uncommitted records past the base cuts them and starts.
@@ -107,7 +117,7 @@ async fn a_voter_past_its_base_is_cut_back_to_it() {
 async fn a_voter_cuts_committed_records_past_its_base_only_on_accepted_loss() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    crate::disk_log::store_saved_commit(dir.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 7, 2).expect("commit");
     start_copy(dir.path(), &start(Role::Voter), &config())
         .await
         .expect_err("would cut acked records");
@@ -198,7 +208,7 @@ fn no_temporaries(dir: &Path) -> bool {
 /// Save cuts naming `producer`'s batch `sequence` in the log in `dir`, as
 /// an install or a purge leaves them: in no record.
 async fn forget(dir: &Path, producer: u64, sequence: u64) {
-    let log = DiskLog::open(dir, "t/ns/raft/0", config()).expect("open");
+    let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
     let base = log.base_offset();
     log.remember_forgotten_cuts(
         base,
@@ -246,7 +256,7 @@ async fn a_voter_from_a_kept_copy_carries_its_forgotten_batches_and_floor() {
         .expect("start");
 
     assert_eq!(carried_floor::load(dir.path()).expect("load"), Some(floor));
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     let cuts = log.forgotten_cuts_from(8).await.expect("cuts");
     assert_eq!(
         cuts.sequence(9),
@@ -296,7 +306,7 @@ async fn a_voter_from_a_kept_copy_drops_its_own_forgotten_batches_and_floor() {
         .expect("start");
 
     assert_eq!(carried_floor::load(dir.path()).expect("load"), None);
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     let cuts = log.forgotten_cuts_from(8).await.expect("cuts");
     assert!(
         cuts.is_empty(),
@@ -349,7 +359,7 @@ async fn an_emptied_learner_drops_its_forgotten_batches_and_floor() {
             None,
             "the {name} kept its own floor"
         );
-        let log = DiskLog::open(dir, "t/ns/raft/0", config()).expect("open");
+        let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
         assert_eq!(
             log.producer_sequence(7, 5),
             ProducerSequence::Unknown,
@@ -385,7 +395,7 @@ async fn a_voter_whose_log_ends_in_another_term_is_refused() {
 async fn a_kept_copy_committed_past_the_base_is_refused_without_accepted_loss() {
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
-    crate::disk_log::store_saved_commit(kept.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(kept.path(), 7, 2).expect("commit");
     let dir = tempfile::tempdir().expect("dir");
     let mut from_kept = start(Role::Voter);
     from_kept.kept = Some(kept.path().to_path_buf());
@@ -404,10 +414,10 @@ async fn a_kept_copy_committed_past_the_base_is_refused_without_accepted_loss() 
 async fn a_kept_copy_refusal_names_the_kept_commit() {
     let kept = tempfile::tempdir().expect("kept");
     log_of(kept.path(), 7).await;
-    crate::disk_log::store_saved_commit(kept.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(kept.path(), 7, 2).expect("commit");
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 5).await;
-    crate::disk_log::store_saved_commit(dir.path(), 8, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 8, 2).expect("commit");
     let mut from_kept = start(Role::Voter);
     from_kept.kept = Some(kept.path().to_path_buf());
     let err = start_copy(dir.path(), &from_kept, &config())
@@ -469,10 +479,13 @@ async fn a_half_built_copy_is_not_read_by_a_plan() {
 async fn a_learner_past_the_base_empties_its_log() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    let mark = dir
-        .path()
-        .join(crate::disk_log::durable_mark::mark_file_name());
-    assert!(mark.exists());
+    let segment = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "frames"))
+    };
+    let first_segment = segment(dir.path()).expect("a segment");
     // Left by a copy from a kept directory that a cut stopped.
     std::fs::write(dir.path().join("9.copying"), b"partial").expect("stray");
     start_copy(dir.path(), &start(Role::Learner), &config())
@@ -481,12 +494,11 @@ async fn a_learner_past_the_base_empties_its_log() {
 
     let read = read_copy(dir.path(), SPACING, &BTreeSet::new()).expect("read");
     assert_eq!((read.last, read.purged), (None, None));
-    // It named a segment that is gone.
-    assert!(!mark.exists());
+    assert!(!first_segment.exists(), "the old segment is gone");
     assert!(no_temporaries(dir.path()));
     assert_eq!(read.epoch, Some(start(Role::Learner).epoch));
     assert!(reserved::load(dir.path()).expect("reserved") >= Some(7));
-    DiskLog::open(dir.path(), "t/ns/raft/0", config())
+    super::frame_open(dir.path(), "t/ns/raft/0")
         .expect("an emptied learner opens")
         .close()
         .await
@@ -515,7 +527,7 @@ async fn the_start_check_refuses_a_missing_reservation_or_a_low_commit() {
     crate::raft_copy::start::check_started(dir.path(), &voter).expect_err("no reservation");
     reserved::store(dir.path(), 7).expect("reserve");
     crate::raft_copy::start::check_started(dir.path(), &voter).expect_err("no commit");
-    crate::disk_log::store_saved_commit(dir.path(), 5, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 5, 2).expect("commit");
     crate::raft_copy::start::check_started(dir.path(), &voter).expect("both kept");
 }
 
@@ -673,24 +685,29 @@ async fn a_learner_whose_terms_differ_from_the_base_is_emptied() {
 async fn an_emptied_learner_claims_no_commit() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    crate::disk_log::store_saved_commit(dir.path(), 6, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 6, 2).expect("commit");
     start_copy(dir.path(), &start(Role::Learner), &config())
         .await
         .expect("start");
     assert_eq!(
-        crate::disk_log::saved_commit(dir.path()).expect("commit").0,
+        crate::raft_log::frame_store::saved_committed(dir.path())
+            .expect("commit")
+            .0,
         0
     );
 
     let dir = tempfile::tempdir().expect("dir");
-    crate::disk_log::store_saved_commit(dir.path(), 6, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 6, 2).expect("commit");
     start_copy(dir.path(), &start(Role::Learner), &config())
         .await
         .expect("start");
     assert_eq!(
-        crate::disk_log::saved_commit(dir.path()).expect("commit").0,
+        crate::raft_log::frame_store::saved_committed(dir.path())
+            .expect("commit")
+            .0,
         0
     );
+    assert!(!dir.path().join("replica").exists(), "record state written");
 }
 
 /// A voter's saved commit past the first index is lowered only by a re-form
@@ -700,12 +717,14 @@ async fn an_emptied_learner_claims_no_commit() {
 async fn a_voter_commit_past_the_first_index_is_lowered_only_on_accepted_loss() {
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 5).await;
-    crate::disk_log::store_saved_commit(dir.path(), 9, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 9, 2).expect("commit");
     start_copy(dir.path(), &start(Role::Voter), &config())
         .await
         .expect_err("would lower the commit");
     assert_eq!(
-        crate::disk_log::saved_commit(dir.path()).expect("commit").0,
+        crate::raft_log::frame_store::saved_committed(dir.path())
+            .expect("commit")
+            .0,
         9
     );
     assert!(building(dir.path()).expect("marker"));
@@ -716,7 +735,9 @@ async fn a_voter_commit_past_the_first_index_is_lowered_only_on_accepted_loss() 
         .await
         .expect("start");
     assert_eq!(
-        crate::disk_log::saved_commit(dir.path()).expect("commit").0,
+        crate::raft_log::frame_store::saved_committed(dir.path())
+            .expect("commit")
+            .0,
         8
     );
 }
@@ -779,7 +800,7 @@ async fn a_voters_own_commit_past_the_base_counts_when_rebuilt_from_a_kept_copy(
     log_of(kept.path(), 5).await;
     let dir = tempfile::tempdir().expect("dir");
     log_of(dir.path(), 7).await;
-    crate::disk_log::store_saved_commit(dir.path(), 7, 2).expect("commit");
+    crate::raft_log::frame_store::store_committed(dir.path(), 7, 2).expect("commit");
     let mut from_kept = start(Role::Voter);
     from_kept.kept = Some(kept.path().to_path_buf());
     start_copy(dir.path(), &from_kept, &config())
@@ -824,7 +845,7 @@ async fn a_started_copy_keeps_the_highest_floor_read() {
         carried_floor::load(dir.path()).expect("load"),
         Some(highest)
     );
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     for below in [0, 3, 4] {
         match log
             .read_range(ReadRange {
@@ -891,7 +912,7 @@ impl crate::raft_copy::GapFold for Seen {
     fn fold<'a>(
         &'a self,
         dir: &'a Path,
-        _log: &'a crate::DiskLog,
+        _log: &'a crate::raft_log::FrameStore,
         _base: Option<LogPoint>,
         gap_end: LogPoint,
     ) -> std::pin::Pin<
@@ -959,7 +980,7 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
         .await
         .expect("first start");
     // The first append's gap, and the crash before its record.
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     log.open_gap(8).await.expect("gap");
     drop(log);
 
@@ -977,11 +998,16 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
         .await
         .expect("second start");
 
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
-    let mut raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     append_flushed(&mut raft, &[normal(2, 16, "next")]).await;
     let offsets: Vec<u64> = raft
-        .disk_log()
+        .frame_store()
         .read_range(ReadRange {
             start: 0,
             max_bytes: usize::MAX,
@@ -993,7 +1019,104 @@ async fn a_second_re_form_after_a_crash_in_the_first_append_keeps_the_base() {
         .map(|record| record.offset)
         .collect();
     assert_eq!(offsets, [0, 1, 2, 3, 4, 16]);
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
+}
+
+/// A read crosses a re-form's gap, however wide, and a read that starts
+/// past it finds the entry by its offset.
+#[tokio::test]
+async fn a_read_crosses_a_wide_re_form_gap() {
+    use crate::log::{AppendOnlyLog, ReadRange};
+
+    let dir = tempfile::tempdir().expect("dir");
+    log_of(dir.path(), 5).await;
+    let mut first = start(Role::Voter);
+    first.epoch.bases[0].first_index = 500;
+    start_copy(dir.path(), &first, &config())
+        .await
+        .expect("first start");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.open_gap(500).await.expect("gap");
+    drop(log);
+
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    append_flushed(&mut raft, &[normal(2, 500, "next")]).await;
+    let read = |start| {
+        raft.frame_store().read_range(ReadRange {
+            start,
+            max_bytes: usize::MAX,
+        })
+    };
+    let offsets = |page: crate::log::ReadPage| -> Vec<u64> {
+        page.records.iter().map(|record| record.offset).collect()
+    };
+    assert_eq!(offsets(read(0).await.expect("read")), [0, 1, 2, 3, 4, 500]);
+    assert_eq!(offsets(read(500).await.expect("read")), [500]);
+    assert_eq!(offsets(read(3).await.expect("read")), [3, 4, 500]);
+    raft.frame_store().close().await.expect("close");
+}
+
+/// After a second re-form, whose purged id sits past the first epoch's
+/// entries, a read still crosses the first gap to them: they are the
+/// stream's records, held below the purged id.
+#[tokio::test]
+async fn a_read_crosses_an_earlier_gap_below_a_later_purged_id() {
+    use crate::log::{AppendOnlyLog, ReadRange};
+    use crate::raft_copy::epoch_file::EpochLogId;
+
+    let dir = tempfile::tempdir().expect("dir");
+    log_of(dir.path(), 5).await;
+    let first = start(Role::Voter);
+    start_copy(dir.path(), &first, &config())
+        .await
+        .expect("first start");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.open_gap(8).await.expect("gap");
+    drop(log);
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    append_flushed(&mut raft, &[normal(2, 8, "six"), normal(2, 9, "seven")]).await;
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    let mut second = first.clone();
+    second.epoch.incarnation = 2;
+    second.epoch.bases.push(EpochBase {
+        base_last: Some(EpochLogId {
+            index: 9,
+            epoch: 1,
+            term: 2,
+        }),
+        first_index: 16,
+    });
+    start_copy(dir.path(), &second, &config())
+        .await
+        .expect("second start");
+
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let read = |start| {
+        log.read_range(ReadRange {
+            start,
+            max_bytes: usize::MAX,
+        })
+    };
+    let offsets = |page: crate::log::ReadPage| -> Vec<u64> {
+        page.records.iter().map(|record| record.offset).collect()
+    };
+    assert_eq!(offsets(read(0).await.expect("read")), [0, 1, 2, 3, 4, 8, 9]);
+    assert_eq!(offsets(read(6).await.expect("read")), [8, 9]);
+    log.close().await.expect("close");
 }
 
 /// A learner's pulled base goes in when its copy opens: a finished staging
@@ -1032,9 +1155,13 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
         )
         .expect("epoch");
 
-        let mut staging = Staging::<crate::DiskLog>::begin(&dir, 0, &config())
-            .await
-            .expect("begin");
+        let mut staging = Staging::<crate::raft_log::FrameStore>::begin(
+            &dir,
+            0,
+            &crate::raft_log::FrameStoreConfig::from(&config()),
+        )
+        .await
+        .expect("begin");
         staging
             .append::<Types, Codec>(&Codec, &entries, 5)
             .await
@@ -1072,6 +1199,11 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
         opened.log.close().await.expect("close");
         assert!(!dir.join(ADOPTING).exists(), "{case}");
         assert!(!dir.join(STAGING_DIR).exists(), "{case}");
+        // The emptied directory's commit is the frame store's alone.
+        assert!(
+            !dir.join("replica").exists(),
+            "{case}: record state written"
+        );
         // Hidden from openraft until the gap snapshot installs.
         assert_eq!(
             crate::raft_log::adopted::held(&dir).expect("mark"),
@@ -1117,9 +1249,13 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
     )
     .expect("epoch");
     let entries: Vec<_> = (0..=4).map(|index| normal(1, index, "base")).collect();
-    let mut staging = Staging::<crate::DiskLog>::begin(&dir, 0, &config())
-        .await
-        .expect("begin");
+    let mut staging = Staging::<crate::raft_log::FrameStore>::begin(
+        &dir,
+        0,
+        &crate::raft_log::FrameStoreConfig::from(&config()),
+    )
+    .await
+    .expect("begin");
     staging
         .append::<Types, Codec>(&Codec, &entries, 5)
         .await
@@ -1140,8 +1276,13 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
         3
     );
     opened.log.close().await.expect("close");
-    let log = DiskLog::open(&dir, "t/ns/orders/0", config()).expect("open");
-    let raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(&dir, "t/ns/orders/0").expect("open");
+    let raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let mut reader = raft.reader();
     let held = openraft::storage::RaftLogReader::try_get_log_entries(&mut reader, 0..3)
         .await
@@ -1151,7 +1292,7 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
         .map(|entry| entry.log_id.leader_id.term)
         .collect();
     assert_eq!(terms, [2, 2, 2], "the copy's own records were replaced");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 }
 
 /// A closed frame log of `entries`, with a commit id on the last.
@@ -1176,76 +1317,104 @@ async fn frame_log_of(dir: &Path, entries: &[crate::raft_log::tests::TestEntry])
     raft.frame_store().close().await.expect("close");
 }
 
-/// Each file of `dir` whose name `keep` takes, with its bytes.
-fn files_of(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .expect("dir")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .into_string()
-                .expect("name")
-        })
-        .filter(|name| keep(name))
-        .map(|name| {
-            let bytes = std::fs::read(dir.join(&name)).expect("read");
-            (name, bytes)
-        })
-        .collect();
-    files.sort();
-    files
+/// Entries `0..len` of a frame log in `dir`, read back through a fresh open.
+async fn frame_entries(dir: &Path) -> Vec<u64> {
+    let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
+    let tail = RaftStore::tail_offset(&log).await.expect("tail");
+    let records = RaftStore::read_range_with_trims(
+        &log,
+        ReadRange {
+            start: 0,
+            max_bytes: usize::MAX,
+        },
+    )
+    .await
+    .expect("read");
+    log.close().await.expect("close");
+    assert_eq!(records.len() as u64, tail, "one record per entry");
+    records.iter().map(|record| record.offset).collect()
 }
 
-/// A start or restore on a frame log is refused before anything is
-/// written: they read the commit from the record log's replica state, which
-/// a frame log does not keep, so they would see 0 and could cut committed
-/// entries. A kept frame log is refused the same way.
+/// A kept frame log's segments are copied in, and the copy opens with the
+/// kept entries.
 #[tokio::test]
-async fn a_start_or_restore_on_a_frame_log_is_refused_untouched() {
-    use crate::segment::frame::parse_frame_segment_file_name;
-    let everything = |_: &str| true;
+async fn copy_kept_copies_a_frame_log_that_then_opens() {
     let frames: Vec<_> = (0..10).map(|index| normal(1, index, "frames")).collect();
-
     let kept = tempfile::tempdir().expect("kept");
     frame_log_of(kept.path(), &frames).await;
     let dir = tempfile::tempdir().expect("copy");
     log_of(dir.path(), 4).await;
-    let before = files_of(dir.path(), everything);
-    let refused = crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(()))
-        .expect_err("a kept frame log");
-    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
-    assert!(
-        files_of(dir.path(), everything) == before,
-        "the copy was touched"
-    );
 
+    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(())).expect("copy");
+
+    assert_eq!(frame_entries(dir.path()).await, (0..10).collect::<Vec<_>>());
+    assert!(
+        no_temporaries(dir.path()),
+        "every temporary was renamed into place"
+    );
+    assert_eq!(
+        crate::raft_copy::commit_id::load(dir.path())
+            .expect("commit")
+            .0,
+        0,
+        "the saved commit belongs to the log that was replaced"
+    );
+}
+
+/// A copy rebuilt into an emptied directory saves its commit only as the
+/// frame store's: no record log's replica state is left beside the frames.
+#[tokio::test]
+async fn copy_kept_into_an_emptied_directory_writes_no_record_state() {
+    let frames: Vec<_> = (0..4).map(|index| normal(1, index, "frames")).collect();
+    let kept = tempfile::tempdir().expect("kept");
+    frame_log_of(kept.path(), &frames).await;
+    let dir = tempfile::tempdir().expect("copy");
+
+    crate::raft_copy::start::copy_kept(kept.path(), dir.path(), &|| Ok(())).expect("copy");
+
+    assert_eq!(frame_entries(dir.path()).await, (0..4).collect::<Vec<_>>());
+    assert!(
+        !dir.path().join("replica").exists(),
+        "an emptied directory got a record log's replica state"
+    );
+}
+
+/// A voter started from a kept frame log is cut to the base.
+#[tokio::test]
+async fn a_start_cuts_a_frame_log_to_the_base() {
+    let frames: Vec<_> = (0..10).map(|index| normal(1, index, "frames")).collect();
+    let kept = tempfile::tempdir().expect("kept");
+    frame_log_of(kept.path(), &frames).await;
+    let dir = tempfile::tempdir().expect("copy");
     let mut voter = start(Role::Voter);
+    voter.accept_loss = AcceptLoss::assumed(true);
     voter.kept = Some(kept.path().to_path_buf());
-    let refused = start_copy(dir.path(), &voter, &config())
-        .await
-        .expect_err("a kept frame log");
-    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
-    assert!(
-        files_of(dir.path(), everything) == before,
-        "the copy was touched"
-    );
 
-    let before = files_of(kept.path(), everything);
-    assert!(
-        before
-            .iter()
-            .any(|(name, _)| parse_frame_segment_file_name(name).is_some())
-    );
-    let refused = start_copy(kept.path(), &start(Role::Voter), &config())
+    start_copy(dir.path(), &voter, &config())
         .await
-        .expect_err("a frame log");
-    assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
-    crate::raft_copy::restore_copy(kept.path(), "t/ns/raft/0", 3, Some(1), config())
-        .await
-        .expect_err("a frame log");
-    assert!(
-        files_of(kept.path(), everything) == before,
-        "the frame log was touched"
+        .expect("start");
+
+    // The base ends at index 4, so the log ends with it.
+    assert_eq!(frame_entries(dir.path()).await, (0..5).collect::<Vec<_>>());
+    // The kept directory is only read.
+    assert_eq!(
+        frame_entries(kept.path()).await,
+        (0..10).collect::<Vec<_>>()
     );
+}
+
+/// Another open of a frame copy's directory is refused while one is open,
+/// and a close hands the directory back.
+#[tokio::test]
+async fn a_frame_log_holds_its_directory_while_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let busy = super::frame_open(dir.path(), "t/ns/raft/0").expect_err("a second open");
+    assert!(busy.to_string().contains("locked"), "{busy}");
+    log.close().await.expect("close");
+    super::frame_open(dir.path(), "t/ns/raft/0")
+        .expect("open after the close")
+        .close()
+        .await
+        .expect("close");
 }

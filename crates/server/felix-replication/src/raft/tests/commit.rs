@@ -1522,8 +1522,9 @@ async fn a_member_resuming_inside_a_batch_reads_it_back_from_its_log() {
         headers: None,
     };
     let cond = |position| RecordMark::CondPiece(CondPiece { position, len: 3 });
-    log.append_at_generation_for_tests(
-        &[
+    log.append_for_tests(
+        0,
+        vec![
             mark(RecordMark::GenerationStart),
             mark(RecordMark::None),
             mark(cond(0)),
@@ -1533,7 +1534,9 @@ async fn a_member_resuming_inside_a_batch_reads_it_back_from_its_log() {
     )
     .await
     .expect("append");
-    drop(log);
+    // Closed, not dropped: a spare segment still being built holds the
+    // store, and with it the directory's lock.
+    log.close().await.expect("close");
     let opened = stream_machine(dir.path()).await;
     let mut receiver = opened.machine;
     receiver

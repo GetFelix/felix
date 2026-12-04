@@ -310,15 +310,166 @@ pub struct FrameRecord {
 }
 
 impl FrameRecord {
-    fn body_len(&self) -> usize {
-        self.headers.as_ref().map_or(0, Bytes::len)
-            + self.payload.len()
-            + self.publisher.as_ref().map_or(0, |p| p.len() + 1)
-    }
-
     /// Bytes this record takes inside a frame.
     pub fn encoded_len(&self) -> u64 {
+        self.borrowed().encoded_len()
+    }
+
+    fn borrowed(&self) -> RecordRef<'_> {
+        RecordRef {
+            timestamp_micros: self.timestamp_micros,
+            payload: &self.payload,
+            headers: self.headers.as_deref(),
+            publisher: self.publisher.as_deref(),
+        }
+    }
+}
+
+/// A record of a frame to write, borrowed from wherever it is kept.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecordRef<'a> {
+    pub(crate) timestamp_micros: u64,
+    pub(crate) payload: &'a [u8],
+    pub(crate) headers: Option<&'a [u8]>,
+    pub(crate) publisher: Option<&'a [u8]>,
+}
+
+impl RecordRef<'_> {
+    fn body_len(&self) -> usize {
+        self.headers.map_or(0, <[u8]>::len)
+            + self.payload.len()
+            + self.publisher.map_or(0, |p| p.len() + 1)
+    }
+
+    fn encoded_len(&self) -> u64 {
         FRAME_RECORD_HEADER_LEN + self.body_len() as u64
+    }
+}
+
+/// A frame to write whose one record or body is borrowed, so an append
+/// writes straight from what it was handed instead of building a [`Frame`]
+/// for each entry.
+#[cfg(feature = "raft")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameRef<'a> {
+    pub(crate) kind: FrameKind,
+    pub(crate) index: u64,
+    pub(crate) generation: u64,
+    pub(crate) base_offset: Offset,
+    pub(crate) body: BodyRef<'a>,
+}
+
+/// The body of a [`FrameRef`].
+#[cfg(feature = "raft")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BodyRef<'a> {
+    Record(RecordRef<'a>),
+    Opaque(&'a [u8]),
+}
+
+/// What writing a frame needs of it: a [`Frame`], or a frame this crate
+/// borrows from the records it was handed.
+pub trait WriteFrame {
+    fn index(&self) -> u64;
+    fn generation(&self) -> u64;
+    fn base_offset(&self) -> Offset;
+    /// Records in the frame: the offsets it holds.
+    fn count(&self) -> u32;
+    /// Bytes the frame takes on disk.
+    fn encoded_len(&self) -> u64;
+    /// See [`Frame::check`].
+    fn check(&self) -> Result<(), &'static str>;
+    /// Append the frame to `out`, returning the bytes written. The caller
+    /// has checked it.
+    fn encode(&self, out: &mut Vec<u8>) -> u64;
+
+    /// One past the frame's last offset, or `None` past `u64::MAX`.
+    fn end_offset(&self) -> Option<Offset> {
+        self.base_offset().checked_add(u64::from(self.count()))
+    }
+}
+
+impl WriteFrame for Frame {
+    fn index(&self) -> u64 {
+        self.index
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn base_offset(&self) -> Offset {
+        self.base_offset
+    }
+
+    fn count(&self) -> u32 {
+        Frame::count(self)
+    }
+
+    fn encoded_len(&self) -> u64 {
+        Frame::encoded_len(self)
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        Frame::check(self)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> u64 {
+        encode_frame(out, self)
+    }
+}
+
+#[cfg(feature = "raft")]
+impl WriteFrame for FrameRef<'_> {
+    fn index(&self) -> u64 {
+        self.index
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn base_offset(&self) -> Offset {
+        self.base_offset
+    }
+
+    fn count(&self) -> u32 {
+        match self.body {
+            BodyRef::Record(_) => 1,
+            BodyRef::Opaque(_) => 0,
+        }
+    }
+
+    fn encoded_len(&self) -> u64 {
+        FRAME_HEADER_LEN
+            + self.kind.tag_len()
+            + match self.body {
+                BodyRef::Record(record) => record.encoded_len(),
+                BodyRef::Opaque(body) => body.len() as u64,
+            }
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        let records = match self.body {
+            BodyRef::Record(record) => Some(std::iter::once(record)),
+            BodyRef::Opaque(_) => None,
+        };
+        check_frame(self.kind, records, self.end_offset(), self.encoded_len())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> u64 {
+        debug_assert_eq!(self.check(), Ok(()));
+        let head = (self.kind, self.index, self.generation, self.base_offset);
+        encode_parts(
+            out,
+            head,
+            self.count(),
+            self.encoded_len(),
+            |out| match self.body {
+                BodyRef::Record(record) => encode_record(out, 0, record),
+                BodyRef::Opaque(body) => out.extend_from_slice(body),
+            },
+        )
     }
 }
 
@@ -391,43 +542,57 @@ impl Frame {
     /// Why this frame cannot be written, if it cannot: a body its kind does
     /// not hold, a record that does not fit, or a frame over the limit.
     pub fn check(&self) -> Result<(), &'static str> {
-        match (&self.body, self.kind) {
-            (FrameBody::Records(records), kind) if kind.holds_records() => {
-                if records.is_empty() {
-                    return Err("a frame of records holds at least one");
+        let records = match &self.body {
+            FrameBody::Records(records) => Some(records.iter().map(FrameRecord::borrowed)),
+            FrameBody::Opaque(_) => None,
+        };
+        check_frame(self.kind, records, self.end_offset(), self.encoded_len())
+    }
+}
+
+/// [`Frame::check`] over a frame's parts: `records` is `None` for an
+/// opaque body.
+fn check_frame<'a>(
+    kind: FrameKind,
+    records: Option<impl ExactSizeIterator<Item = RecordRef<'a>>>,
+    end_offset: Option<Offset>,
+    encoded_len: u64,
+) -> Result<(), &'static str> {
+    match (records, kind) {
+        (Some(records), kind) if kind.holds_records() => {
+            if records.len() == 0 {
+                return Err("a frame of records holds at least one");
+            }
+            if let FrameKind::Piece(piece) = kind
+                && !piece.well_formed()
+            {
+                return Err("a piece frame's tag is not a place in a batch");
+            }
+            if matches!(kind, FrameKind::Commit | FrameKind::Piece(_)) && records.len() != 1 {
+                return Err("a commit or piece frame holds exactly one record");
+            }
+            for record in records {
+                if record.body_len() > MAX_PAYLOAD_BYTES as usize {
+                    return Err("record exceeds the maximum supported size");
                 }
-                if let FrameKind::Piece(piece) = kind
-                    && !piece.well_formed()
+                if record
+                    .publisher
+                    .is_some_and(|p| p.len() > MAX_PUBLISHER_BYTES)
                 {
-                    return Err("a piece frame's tag is not a place in a batch");
-                }
-                if matches!(kind, FrameKind::Commit | FrameKind::Piece(_)) && records.len() != 1 {
-                    return Err("a commit or piece frame holds exactly one record");
-                }
-                for record in records {
-                    if record.body_len() > MAX_PAYLOAD_BYTES as usize {
-                        return Err("record exceeds the maximum supported size");
-                    }
-                    if record
-                        .publisher
-                        .as_ref()
-                        .is_some_and(|p| p.len() > MAX_PUBLISHER_BYTES)
-                    {
-                        return Err("record publisher exceeds the maximum supported size");
-                    }
+                    return Err("record publisher exceeds the maximum supported size");
                 }
             }
-            (FrameBody::Opaque(_), kind) if !kind.holds_records() => {}
-            _ => return Err("frame body does not match its kind"),
         }
-        if self.end_offset().is_none() {
-            return Err("frame offsets run past the largest offset");
-        }
-        if self.encoded_len() - 4 > u64::from(MAX_FRAME_BYTES) {
-            return Err("frame exceeds the maximum supported size");
-        }
-        Ok(())
+        (None, kind) if !kind.holds_records() => {}
+        _ => return Err("frame body does not match its kind"),
     }
+    if end_offset.is_none() {
+        return Err("frame offsets run past the largest offset");
+    }
+    if encoded_len - 4 > u64::from(MAX_FRAME_BYTES) {
+        return Err("frame exceeds the maximum supported size");
+    }
+    Ok(())
 }
 
 /// The fixed part of a frame, decoded and checked against its header
@@ -484,53 +649,77 @@ impl FrameHeader {
 /// ```
 pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> u64 {
     debug_assert_eq!(frame.check(), Ok(()));
+    let head = (frame.kind, frame.index, frame.generation, frame.base_offset);
+    encode_parts(
+        out,
+        head,
+        frame.count(),
+        frame.encoded_len(),
+        |out| match &frame.body {
+            FrameBody::Records(records) => {
+                for (position, record) in records.iter().enumerate() {
+                    encode_record(out, position as u32, record.borrowed());
+                }
+            }
+            FrameBody::Opaque(body) => out.extend_from_slice(body),
+        },
+    )
+}
+
+/// A frame's kind, index, generation and base offset.
+type HeadParts = (FrameKind, u64, u64, Offset);
+
+/// [`encode_frame`] from a frame's parts: `body` appends its body.
+fn encode_parts(
+    out: &mut Vec<u8>,
+    (kind, index, generation, base_offset): HeadParts,
+    count: u32,
+    total: u64,
+    body: impl FnOnce(&mut Vec<u8>),
+) -> u64 {
     let start = out.len();
-    let total = frame.encoded_len();
-    let producer = matches!(frame.kind, FrameKind::Data { producer: Some(_) });
-    let word = (frame.kind.code() << KIND_SHIFT)
-        | if producer { FLAG_PRODUCER } else { 0 }
-        | (total - 4) as u32;
+    let producer = matches!(kind, FrameKind::Data { producer: Some(_) });
+    let word =
+        (kind.code() << KIND_SHIFT) | if producer { FLAG_PRODUCER } else { 0 } | (total - 4) as u32;
     out.reserve(total as usize);
     out.extend_from_slice(&word.to_be_bytes());
-    out.extend_from_slice(&frame.index.to_be_bytes());
-    out.extend_from_slice(&frame.generation.to_be_bytes());
-    out.extend_from_slice(&frame.base_offset.to_be_bytes());
-    out.extend_from_slice(&frame.count().to_be_bytes());
+    out.extend_from_slice(&index.to_be_bytes());
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(&base_offset.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
-    frame.kind.write_tag(out);
-    let header_crc = crc32(&[&out[start..]]);
-    out.extend_from_slice(&header_crc.to_be_bytes());
+    kind.write_tag(out);
+    // The checksum covers the header and its crc first, so it goes on from
+    // the header's hash instead of reading the header twice.
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&out[start..]);
+    let header_crc = hasher.clone().finalize().to_be_bytes();
+    hasher.update(&header_crc);
+    out.extend_from_slice(&header_crc);
     let checksum_at = out.len();
     out.extend_from_slice(&[0; 4]);
-    match &frame.body {
-        FrameBody::Records(records) => {
-            for (position, record) in records.iter().enumerate() {
-                encode_record(out, position as u32, record);
-            }
-        }
-        FrameBody::Opaque(body) => out.extend_from_slice(body),
-    }
-    let checksum = crc32(&[&out[start..checksum_at], &out[checksum_at + 4..]]);
-    out[checksum_at..checksum_at + 4].copy_from_slice(&checksum.to_be_bytes());
+    body(out);
+    hasher.update(&out[checksum_at + 4..]);
+    out[checksum_at..checksum_at + 4].copy_from_slice(&hasher.finalize().to_be_bytes());
     debug_assert_eq!((out.len() - start) as u64, total);
     total
 }
 
-fn encode_record(out: &mut Vec<u8>, position: u32, record: &FrameRecord) {
+fn encode_record(out: &mut Vec<u8>, position: u32, record: RecordRef<'_>) {
     let flag = |set: bool, bit: u32| if set { bit } else { 0 };
     let word = record.body_len() as u32
         | flag(record.publisher.is_some(), RECORD_PUBLISHER)
         | flag(record.headers.is_some(), RECORD_HEADERS);
-    let headers_len = record.headers.as_ref().map_or(0, Bytes::len) as u32;
+    let headers_len = record.headers.map_or(0, <[u8]>::len) as u32;
     out.extend_from_slice(&word.to_be_bytes());
     out.extend_from_slice(&headers_len.to_be_bytes());
     out.extend_from_slice(&position.to_be_bytes());
     out.extend_from_slice(&record.timestamp_micros.to_be_bytes());
-    if let Some(headers) = &record.headers {
+    if let Some(headers) = record.headers {
         out.extend_from_slice(headers);
     }
-    out.extend_from_slice(&record.payload);
-    if let Some(publisher) = &record.publisher {
+    out.extend_from_slice(record.payload);
+    if let Some(publisher) = record.publisher {
         out.extend_from_slice(publisher);
         out.push(publisher.len() as u8);
     }

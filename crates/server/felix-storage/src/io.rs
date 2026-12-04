@@ -210,6 +210,8 @@ pub(crate) fn preallocate(file: &File, offset: u64, len: u64) -> io::Result<()> 
     if len == 0 {
         return Ok(());
     }
+    #[cfg(test)]
+    PREALLOCATIONS.with(|count| count.set(count.get() + 1));
     #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
     {
         crate::fault::refresh();
@@ -718,6 +720,13 @@ fn injected_fault(site: IoSite) -> io::Result<()> {
     #[cfg(not(any(debug_assertions, test, feature = "fault-injection")))]
     let _ = site;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Reservations made on this thread, so a test can tell an append's own
+    /// thread never reserves.
+    pub(crate) static PREALLOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

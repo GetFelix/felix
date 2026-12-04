@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use felix_storage::log::LogConfig;
 use felix_storage::raft_copy::{BaseCheck, EpochBase, EpochLogId, Staging, discard_staged};
+use felix_storage::raft_log::FrameStoreConfig;
 use felix_storage::raft_log::LogReader;
 use openraft::type_config::alias::EntryOf;
 
@@ -49,7 +49,7 @@ pub(crate) struct BaseChunk {
 /// again after the read, so a purge that moves it under the read answers
 /// an empty chunk at the new floor instead of entries it may have cut.
 pub(crate) async fn serve(
-    reader: &mut LogReader<ShardTypes, ShardCodec>,
+    reader: &mut LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>,
     floor: impl Fn(u64) -> u64,
     base: Option<EpochBase>,
     start: u64,
@@ -179,7 +179,7 @@ pub(crate) async fn pull(
     base: &EpochBase,
     floor: u64,
     copy: &Path,
-    config: &LogConfig,
+    config: &FrameStoreConfig,
     pace: PullPace,
 ) -> io::Result<Pulled> {
     let Some(last) = base.base_last else {
@@ -217,7 +217,7 @@ async fn pull_from(
     base: &EpochBase,
     floor: u64,
     copy: &Path,
-    config: &LogConfig,
+    config: &FrameStoreConfig,
 ) -> Result<Pulled, String> {
     let (Some(last), Some(mut check)) = (base.base_last, BaseCheck::new(base, floor)) else {
         return Ok(Pulled::BelowFloor { floor });
@@ -407,7 +407,7 @@ pub(crate) fn spawn(
     source: impl ChunkSource + 'static,
     voters: Vec<MemberId>,
     copy: PathBuf,
-    config: LogConfig,
+    config: FrameStoreConfig,
     floor: u64,
     stop: CancellationToken,
     label: String,

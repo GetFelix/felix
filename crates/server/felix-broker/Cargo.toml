@@ -31,6 +31,9 @@ parking_lot = { workspace = true }
 default = []
 telemetry = []
 perf_debug = []
+# `StreamLog::from_frames`: a stream's log over a Raft group's frame log.
+# Off by default so the broker library builds without openraft.
+raft = ["felix-storage/raft"]
 # Exposes `StreamLog::append_at_generation_for_tests` to other crates' tests in release.
 fault-injection = ["felix-storage/fault-injection"]
 # Exposes `RaftGroups::tracked` and `timer_probe` to other crates' tests.

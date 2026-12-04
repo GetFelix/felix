@@ -78,16 +78,20 @@ pub mod switch;
 mod sync;
 
 #[cfg(feature = "raft")]
-pub(crate) use append::WriteClock;
+pub(crate) use append::{InlineWrites, WriteClock};
 pub use carried_floor::CarriedFloor;
 pub use dir_lock::RootLock;
+#[cfg(feature = "raft")]
+pub(crate) use head::frames::FrameHead;
+#[cfg(feature = "raft")]
+pub(crate) use producers::frames::FrameProducers;
 pub use producers::{ForgottenCuts, ProducerSequence, UnfinishedBatch};
 #[cfg(feature = "raft")]
 pub(crate) use producers::{forgotten_file_name, snapshot_file_name as producers_file_name};
 pub use provider::DiskLogProvider;
 pub use segments::RetentionOutcome;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -136,8 +140,31 @@ pub fn any_log_poisoned() -> bool {
 
 /// Count a failed sync of a node record as a poisoned log: the broker may
 /// have lost what it vouched for.
-pub(crate) fn note_lost_durability() {
+pub(crate) fn note_lost_durability(dir: &Path) {
+    note_poisoned_path(dir);
     ANY_POISONED.store(true, Ordering::Release);
+}
+
+/// The directories whose poison or failed sync set [`ANY_POISONED`], never
+/// cleared. A run record is only forgotten for the watched roots they lie
+/// under: a broker's logs live under its root, and one process holds one
+/// broker, so this is the same set in production. A test binary holds many.
+static POISONED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Remember that a log at `path` was poisoned. Before [`ANY_POISONED`] is
+/// set, so a reader that sees the flag also sees the path.
+pub(crate) fn note_poisoned_path(path: &Path) {
+    let path = durable_mark::canonical_dir(path);
+    let mut paths = POISONED_PATHS.lock();
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// The paths [`note_poisoned_path`] was given.
+#[cfg(not(feature = "sim"))]
+pub(crate) fn poisoned_paths() -> Vec<PathBuf> {
+    POISONED_PATHS.lock().clone()
 }
 
 /// A log a failure stopped, for a readiness probe to report.
@@ -171,6 +198,14 @@ fn note_poisoned(shard: &str, reason: &str, raft: bool) {
             raft,
         });
     }
+}
+
+/// Record that a Raft frame log was poisoned, as a record log's poison does.
+#[cfg(feature = "raft")]
+pub(crate) fn note_poisoned_frames(shard: &str, reason: &str, dir: &Path) {
+    note_poisoned(shard, reason, true);
+    note_poisoned_path(dir);
+    ANY_POISONED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// What [`DiskLog::accept_generation`] found.
@@ -880,44 +915,6 @@ impl DiskLog {
         .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
     }
 
-    /// Keep every record and go on at `first`, past the tail: the offsets
-    /// between are a gap no record takes. Reads step over it as over any
-    /// offset that holds no record.
-    ///
-    /// For a re-formed voter, whose epoch starts at `first` above the base it
-    /// keeps. The old segment is sealed and a new one starts at `first`, with
-    /// a header that tells recovery where the gap begins; see
-    /// `docs/storage-format.md`, "Gap segments". Refused with
-    /// [`StorageError::OutsideLog`] when `first` is not past the tail.
-    #[cfg(feature = "raft")]
-    pub(crate) async fn open_gap(&self, first: Offset) -> Result<()> {
-        let inner = Arc::clone(&self.inner);
-        let fence = inner.fence_rolls().await?;
-        let _flush_guard = inner.durability.lock_flushes().await;
-        let operation = Arc::clone(&inner);
-        felix_common::blocking::spawn(move || {
-            let _fence = fence;
-            let _appends = operation.append_lock.lock();
-            let mut segments = operation.segments.write();
-            segments.check_open()?;
-            operation.sync_pending_seal()?;
-            if let Err(err) = segments.roll_past_gap(first) {
-                operation.poison_after_writer_failure(&segments);
-                return operation.poison_on_sync_failure("a segment rollover", Err(err));
-            }
-            operation.note_sealed_before(segments.active().id());
-            // Everything below `first` is synced: the seal took the records
-            // and the gap holds none.
-            operation.durability.note_durable(first);
-            let snapshot = operation.snapshot(&segments);
-            drop(segments);
-            operation.store_snapshot(snapshot);
-            Ok(())
-        })
-        .await
-        .map_err(|err| StorageError::Io(std::io::Error::other(err)))?
-    }
-
     /// Cut the log back to `offset` to put a copy of it back as it stood at
     /// a backup point. Offline only: run against a copy, with no broker
     /// serving it.
@@ -934,34 +931,10 @@ impl DiskLog {
     /// the point is past every entry the leader acknowledged, which can be
     /// past what this copy saved as committed.
     pub async fn restore_to(&self, offset: Offset) -> Result<()> {
-        self.restore_at(offset, None, None).await
+        self.restore_at(offset).await
     }
 
-    /// [`Self::restore_to`] on a Raft log, refused with nothing written
-    /// unless the entry below `offset` was written by `generation`. A copy
-    /// whose entry there differs holds another leader's entries at the
-    /// point's offsets, not the acknowledged ones.
-    ///
-    /// `purged` is the generation of the purged or snapshotted id at
-    /// `offset - 1`, if one is stored: the log may start exactly at `offset`,
-    /// leaving no record of that entry to read. With neither, the term
-    /// cannot be shown and the restore is refused.
-    #[cfg(feature = "raft")]
-    pub(crate) async fn restore_raft_to(
-        &self,
-        offset: Offset,
-        generation: u64,
-        purged: Option<u64>,
-    ) -> Result<()> {
-        self.restore_at(offset, Some(generation), purged).await
-    }
-
-    async fn restore_at(
-        &self,
-        offset: Offset,
-        expect: Option<u64>,
-        purged: Option<u64>,
-    ) -> Result<()> {
+    async fn restore_at(&self, offset: Offset) -> Result<()> {
         let inner = Arc::clone(&self.inner);
         let fence = inner.fence_rolls().await?;
         let _flush_guard = inner.durability.lock_flushes().await;
@@ -987,29 +960,10 @@ impl DiskLog {
                     .read_plan(last)
                     .generation_at(last, &operation.label)?
                     .unwrap_or(0),
-                // The log starts at the point: only the purged or snapshot
-                // id remembers the entry below it.
-                Some(_) if operation.config.raft_log => purged.unwrap_or(0),
                 _ => 0,
             };
             #[cfg(not(feature = "raft"))]
-            let below = {
-                let _ = purged;
-                0
-            };
-            if let Some(expect) = expect
-                && below != expect
-            {
-                let why = if below == 0 {
-                    "no record of its term, so this copy cannot show it holds the point".to_string()
-                } else {
-                    format!("the entry below {offset} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there")
-                };
-                return Err(StorageError::Io(std::io::Error::other(format!(
-                    "{}: {why}",
-                    operation.label
-                ))));
-            }
+            let below = 0;
             // Set on disk before anything is cut, so a restore interrupted
             // between the two can simply be run again.
             let commit = operation.commit_offset.load(Ordering::Acquire);
@@ -2029,25 +1983,10 @@ pub(crate) enum OtherCommit {
 
 /// The commit offset and its generation as `dir` saved them, read without
 /// opening the log. Zeros for a directory that saved none.
-#[cfg(feature = "raft")]
+#[cfg(all(test, feature = "raft"))]
 pub(crate) fn saved_commit(dir: &std::path::Path) -> Result<(Offset, u64)> {
     let replica = replica_state::load(dir)?;
     Ok((replica.commit_offset, replica.committed_generation))
-}
-
-/// Save `offset` and its generation as `dir`'s commit, read back by
-/// [`saved_commit`]. For a directory no log has open; it may lower the
-/// commit, as a re-form start does.
-#[cfg(feature = "raft")]
-pub(crate) fn store_saved_commit(
-    dir: &std::path::Path,
-    offset: Offset,
-    generation: u64,
-) -> Result<()> {
-    let mut replica = replica_state::load(dir)?;
-    replica.commit_offset = offset;
-    replica.committed_generation = generation;
-    replica_state::store(dir, &replica)
 }
 
 /// Raise the vote `dir` saved to `generation`, for `leader`, when it is
