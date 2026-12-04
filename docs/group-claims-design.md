@@ -314,7 +314,7 @@ engine closes the term before it returns, so the tracker ends with the term.
 
 **A stale ack does not finish a redrive.** An ack of a redriven record
 that has not been handed out since the redrive is refused as
-`group_claim_lapsed` and writes nothing (`queue/raft.rs:476` `delivered_since_redrive`). It comes from a consumer
+`group_claim_lapsed` and writes nothing (`queue/raft.rs:499` `delivered_since_redrive`). It comes from a consumer
 that held the record before it was dead-lettered, and taking it would write
 `FinishRedrive` and end the redrive with no delivery. "Handed out since"
 means a claim in flight or a count; a dead letter and a redrive both clear
