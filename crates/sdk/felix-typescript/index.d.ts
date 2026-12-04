@@ -288,7 +288,6 @@ export declare class EventCountError extends CommitError {
   readonly count: number;
 }
 
-
 /**
  * The broker would not append an idempotent publish, and said why. Nothing was
  * written, and the producer is finished on that stream.

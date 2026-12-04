@@ -785,10 +785,6 @@ try
     next = trim.Offset is { } landed ? landed + 1 : next;
     Console.WriteLine($"the next write expects offset {next}");
 }
-catch (FelixException e) when (e.Status == FelixStatus.Unsupported)
-{
-    Console.WriteLine("this broker cannot trim; keeping the history");
-}
 catch (FelixException e) when (e.OutcomeUnknown)
 {
     // The broker stopped waiting. The trim may have landed.
