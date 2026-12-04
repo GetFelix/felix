@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796408455780,
+  "lastUpdate": 1796412416384,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80600,6 +80600,58 @@ window.BENCHMARK_DATA = {
             "range": "11686.34",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1267318.85\nmean: 1270086.74\nstdev: 11686.34\ncv: 0.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "42c9874be39e79415ec0e078c2cd57082e6d1422",
+          "message": "perf(groups): a poll on a current tracker takes no read-index round (#2756) (#3661)\n\n* perf(groups): a poll on a current tracker takes no read-index round (#2756)\n\nA consumer-group poll on a Raft shard paid a read-index round before it\ndecided anything, then a commit for its claim entry. The claim entry is\nproposed bound to the tracker's term and answered once applied, so it\nalready proves the term, as an ack's entries do since #3455. A poll on a\ntracker current in the term this member serves now skips the round. In\nits place it waits, with no network round, until this member has applied\nevery write it committed or acknowledged in the term\n(`RaftEngine::applied_own_term`), so a poll still hands out every record\nacknowledged before it (#3146). A poll that would hand nothing out\nwrites nothing to prove the term, so it is taken again with the read\nindex before it answers empty. A hydrate still takes the round.\n\nSuch a poll now meets a deposed leader at its claim write rather than at\nthe read index. A claim that may still commit is answered with the\nretryable codes the read index gave, as an ack is: the consumer was told\nnothing, so the claim only holds its records until it lapses.\n\nSpec-Unaffected: FelixRaftGroups.tla has no read index and no client error classes; the poll's entries and its answer after their apply are unchanged\n\n* fix(groups): a poll skips the read index only when it wrote an entry bound to the term (#2756)\n\nA poll that returns records without writing an entry has nothing proving\nthe term, so it takes the read index like an empty poll.\n\nSpec-Unaffected: read-index placement on the poll path, no change to the TLA model's actions or invariants",
+          "timestamp": "2026-12-04T11:20:05-08:00",
+          "tree_id": "5c6d783af77468dc19c5dce8055a310af8022514",
+          "url": "https://github.com/GetFelix/felix/commit/42c9874be39e79415ec0e078c2cd57082e6d1422"
+        },
+        "date": 1796412415766,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 613730.22,
+            "range": "58920.30",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 613730.22\nmean: 605205.23\nstdev: 58920.30\ncv: 9.74%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 613730.22,
+            "range": "58920.30",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 613730.22\nmean: 605205.23\nstdev: 58920.30\ncv: 9.74%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 154544.25,
+            "range": "6116.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 154544.25\nmean: 153760.78\nstdev: 6116.83\ncv: 3.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1545442.51,
+            "range": "61168.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1545442.51\nmean: 1537607.77\nstdev: 61168.31\ncv: 3.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
