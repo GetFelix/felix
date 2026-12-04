@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796378032207,
+  "lastUpdate": 1796380304499,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79924,6 +79924,58 @@ window.BENCHMARK_DATA = {
             "range": "14371.32",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1179814.78\nmean: 1184734.15\nstdev: 14371.32\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "361b4e3d6d444fcc2c637ba8ed8de314a40a084e",
+          "message": "wire: remove what only a pre-0.8 peer could reach (#3362) (#3641)\n\n* wire: remove what only a pre-0.8 peer could reach (#3362)\n\nCommitError::Unsupported is never raised by a 0.8 client, and the client's\nper-stream takes_width check is always true now that the baseline requires\nFEATURE_PUBLISH_WIDTH.\n\nSpec-Unaffected: client-side dead code only; no broker or replication behaviour changes\n\n* docs: drop the commit Unsupported refusal from the guides (#3362)\n\nSpec-Unaffected: documentation only",
+          "timestamp": "2026-12-04T10:11:00Z",
+          "tree_id": "cb21cec602f2cddf3cafcb7fc9af440cec9c3ca7",
+          "url": "https://github.com/GetFelix/felix/commit/361b4e3d6d444fcc2c637ba8ed8de314a40a084e"
+        },
+        "date": 1796380303752,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 529095.08,
+            "range": "23577.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529095.08\nmean: 524028.21\nstdev: 23577.47\ncv: 4.50%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 529095.08,
+            "range": "23577.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529095.08\nmean: 524028.21\nstdev: 23577.47\ncv: 4.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 122361.24,
+            "range": "1315.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 122361.24\nmean: 122659.33\nstdev: 1315.95\ncv: 1.07%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1223612.42,
+            "range": "13159.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1223612.42\nmean: 1226593.32\nstdev: 13159.53\ncv: 1.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
