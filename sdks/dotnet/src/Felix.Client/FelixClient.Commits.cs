@@ -13,7 +13,7 @@ public sealed partial class FelixClient
     /// <param name="shard">Commits to this shard rather than the one <paramref name="entityKey"/> routes to.</param>
     /// <remarks>
     /// The library refuses a commit with no event, two events or two streams as <see cref="FelixStatus.InvalidArgument"/>
-    /// before anything is sent. A broker that does not serve commits fails with <see cref="FelixStatus.Unsupported"/>.
+    /// before anything is sent.
     /// Cancelled after it may have been sent, the call fails with <see cref="FelixStatus.OutcomeUnknown"/>.
     /// </remarks>
     public unsafe Task<long> CommitAsync(
