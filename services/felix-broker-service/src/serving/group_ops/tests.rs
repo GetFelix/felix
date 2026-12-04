@@ -1513,7 +1513,7 @@ fn an_unsettled_ack_is_retryable() {
         };
         let raw = ClientError::from_broker(&unsettled, "raw");
         assert_eq!(raw.retry(), RetryClass::OutcomeUnknown);
-        let acked = ClientError::from_broker(&super::raft::retryable_ack(unsettled), "m");
+        let acked = ClientError::from_broker(&super::raft::retryable_unsettled(unsettled), "m");
         assert_eq!(acked.code(), &ErrorCode::ShardUnavailable);
         assert_eq!(acked.retry(), RetryClass::Retry, "timed out: {timed_out}");
         assert_eq!(acked, ClientError::from_broker(&stalled, "m"));
