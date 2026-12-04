@@ -590,7 +590,8 @@ find <path> -name '*.rs' -print0 | xargs -0 wc -l | grep -v ' total$' |
 
 Spec and config counts are `ls docs/formal/<pattern> | wc -l`, spec lines
 `cat docs/formal/FelixRaft*.tla | wc -l`, and the cluster test lines are
-`git diff --shortstat` against `origin/main` before PR 9.
+`git diff --shortstat origin/main...HEAD -- crates/testing/felix-cluster/tests`
+(and `-- crates/testing/felix-cluster/src` for the harness) on the PR 9 branch.
 
 | Measure | Today | Removed by track 6 | Left for the Raft engine | After track 6 |
 | --- | --- | --- | --- | --- |
@@ -601,7 +602,7 @@ Spec and config counts are `ls docs/formal/<pattern> | wc -l`, spec lines
 | Broker service: control-plane lease | 470 in 1 file | none | 470, for in-memory shards | 470 (`cluster/lease.rs`) |
 | Broker service: lifecycle and fence | 3,281 | reported | Under half, including the lease gate and reader watch in-memory shards keep | `shards/lifecycle.rs` is 2,288 lines (PR 5 cut the lifecycle and fence from 3,090 to 2,631). The whole service `src` is 62,386 non-test and 76,781 test lines, from 65,744 and 82,021 before PR 4 |
 | Shard protocol specs | 7,994 lines, 8 specs, 426 configs | all | `FelixRaft` and its configs, reported | No `FelixShard` spec or config is left. The `FelixRaft` family is 24 specs, 14,582 lines and 723 configs, of 29 specs and 761 configs in `docs/formal` |
-| Hybrid cluster tests | about 7,800 lines, 16 files | all, some ported | Reported | None left: no test skips on Raft, and the skip helpers are gone. PR 9 removed 3,337 lines and added 358 under `felix-cluster/tests` (3 files deleted), and removed 978 lines and added 66 in the harness `src`. The suite's tests are 31,177 lines, from 34,156 |
+| Hybrid cluster tests | about 7,800 lines, 16 files | all, some ported | Reported | None left: no test skips on Raft, and the skip helpers are gone. PR 9 removed 3,294 lines and added 355 under `felix-cluster/tests` (2 files deleted), and removed 978 lines and added 66 in the harness `src`. The suite's tests are 31,217 lines, from 34,156 |
 | Environment variables | 11 hybrid | 11 | 0 | 0. PR 3 retired them; `FELIX_REPLICATION_REBUILD_*` and `FELIX_SHARD_MOVE_BYTES_PER_SEC` followed in PR 4. All are listed in `RETIRED_VARS` |
 | Fleet features an operator must finalize for replication | 6 | 6 | 0 | 0 to finalize: a new cluster finalizes its features at the first registration (#1774). Still defined in `felix-common/src/fleet.rs`: `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` in `IMPLEMENTED`, and `joint_fence`, `replica_election`, `peer_election`, `start_holders`, `fences_every_change` and `non_voting` outside it |
 | Internal message kinds | 56 | 34 | 20 to 22, plus Raft's own behind one capability | 28 live of 66 numbered, 38 retired, and 15 capability bits retired (PR 7) |
