@@ -1,9 +1,13 @@
 //! What a Raft member adds to a shard's memory, measured against the
 //! design's estimate (`docs/per-shard-raft.md`, "The groups-per-broker
-//! gate"). Its own test binary: it counts every allocation in the process.
+//! gate"), and what an idle memory group costs
+//! (`docs/memory-groups-design.md`, "Memory and tasks"). Its own test
+//! binary: it counts every allocation in the process, so its tests take
+//! turns ([`ONE_AT_A_TIME`]).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -11,8 +15,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use felix_replication::raft::{
-    GroupId, GroupRuntime, MemberId, RaftReply, RaftRequest, RaftTransport, Refused, Role,
-    RuntimeConfig,
+    BrokerLease, GroupId, GroupRuntime, MemberId, RaftReply, RaftRequest, RaftTransport, Refused,
+    Role, RuntimeConfig,
 };
 use felix_replication::{ShardKey, ShardKind};
 use felix_storage::DiskLog;
@@ -154,6 +158,19 @@ const MEMBER_BUDGET: usize = 96 * 1024;
 /// queue once did (openraft#2323).
 const PROCESS_RESERVE: usize = 8 * 1024 * 1024;
 
+/// What an idle memory group may cost, the group and its empty log
+/// together. The design asked for 32 KiB. This measures about 72 KB at the
+/// pinned openraft, nearly all of it openraft's own: its four channels'
+/// first blocks and the six tasks every node spawns, none of which its
+/// config turns off. That cost is accepted ("Decisions" in the design), and
+/// the bound keeps it from growing.
+const MEMORY_GROUP_BUDGET: usize = 80 * 1024;
+/// How many memory groups the budget test opens.
+const MEMORY_GROUPS: usize = 200;
+
+/// The tests read the process's allocation counters, so they cannot overlap.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct Net {
     brokers: parking_lot::Mutex<HashMap<String, GroupRuntime>>,
@@ -182,6 +199,7 @@ fn shard(n: u32) -> ShardKey {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_idle_member_stays_within_the_designs_memory() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let root = tempfile::tempdir().expect("dir");
     let net = Arc::new(Net::default());
     for broker in BROKERS {
@@ -342,4 +360,64 @@ async fn an_idle_member_stays_within_the_designs_memory() {
     for broker in BROKERS {
         runtime(broker).shutdown().await;
     }
+}
+
+struct Holding;
+
+impl BrokerLease for Holding {
+    fn holds(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_memory_group_stays_within_its_budget() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let runtime = GroupRuntime::start("a", RuntimeConfig::default(), Arc::new(Net::default()))
+        .expect("timers");
+    let lease: Arc<dyn BrokerLease> = Arc::new(Holding);
+    let keep = NonZeroUsize::new(1024).expect("nonzero");
+    // One first, so what openraft builds once a process is not counted.
+    runtime
+        .open_memory(GroupId::new(shard(0), 0), 1, keep, Arc::clone(&lease))
+        .await
+        .expect("open");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    if let Some(min) = std::env::var("RAFT_MEMORY_TRACE")
+        .ok()
+        .and_then(|min| min.parse().ok())
+    {
+        *TRACED.lock() = Some(HashMap::new());
+        TRACE_MIN.store(min, Ordering::Relaxed);
+    }
+    let before = LIVE.load(Ordering::Relaxed);
+    let reserved_before = RESERVED.load(Ordering::Relaxed);
+    for n in 1..=MEMORY_GROUPS as u32 {
+        runtime
+            .open_memory(GroupId::new(shard(n), 0), 1, keep, Arc::clone(&lease))
+            .await
+            .expect("open");
+    }
+    // Idle for a while: nothing should tick, beat or snapshot.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = LIVE.load(Ordering::Relaxed);
+    let reserved = RESERVED
+        .load(Ordering::Relaxed)
+        .saturating_sub(reserved_before);
+    let each = after.saturating_sub(before) / MEMORY_GROUPS;
+    println!(
+        "{MEMORY_GROUPS} idle memory groups: {each} bytes each, and {reserved} bytes in large \
+         allocations that are not counted"
+    );
+    print_trace(MEMORY_GROUPS);
+    assert!(
+        each <= MEMORY_GROUP_BUDGET,
+        "an idle memory group costs {each} bytes, over the {MEMORY_GROUP_BUDGET} budget"
+    );
+    assert!(
+        reserved <= PROCESS_RESERVE,
+        "{reserved} bytes in large allocations: a memory group reserves a large buffer"
+    );
+    runtime.shutdown().await;
 }

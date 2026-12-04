@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use felix_broker::{Broker, ClaimedPublish, ConsistencyLevel, PublishOutcome, StreamHandle};
-use felix_replication::engine::Engine;
+use felix_replication::engine::{CommitError, Engine};
 
 use super::route::{Authority, PublishRoute, publish_shard_at, resolve_route, shard_key_at};
 use super::{PublishResult, StreamHandleCache};
@@ -163,6 +163,15 @@ pub async fn publish_direct(
     let mut held = fenced;
     let fences = fence::enter_or_keep(&mut held, ingress, shard.as_ref(), generation)
         .map_err(|refused| DirectPublishError::NotWritten(refused.into()))?;
+    if !handle.is_durable() {
+        engine
+            .write_in_memory(shard.as_ref(), generation, payloads, None)
+            .await
+            .map_err(|err| match err {
+                CommitError::NotAppended { .. } => DirectPublishError::NotWritten(err.into()),
+                _ => DirectPublishError::OutcomeUnknown(err.into()),
+            })?;
+    }
     let claimed = broker
         .claim_publish(&handle, payloads, publisher, None)
         .await

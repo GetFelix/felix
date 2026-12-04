@@ -1,0 +1,129 @@
+//! The runtime's side of memory groups: opening and closing them, and the
+//! calls a broker serves an in-memory shard through. See
+//! `super::super::memory_group` and `docs/memory-groups-design.md`.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use felix_storage::raft_log::LogPoint;
+
+use super::{GroupRuntime, OpenError, Slot};
+use crate::ShardKey;
+use crate::engine::CommitError;
+use crate::raft::memory_group::{BrokerLease, MemoryGroup, MemoryRefusal};
+use crate::raft::propose::Record;
+use crate::raft::types::{GroupId, MemberId};
+
+impl GroupRuntime {
+    /// Open a memory group for `group`'s shard at the assignment's
+    /// `generation`, and return once its one member leads. The member id
+    /// takes a new random copy id, so a group opened after a restart never
+    /// shares a voter with the one before it. `keep` bounds the applied
+    /// entries its log holds; `lease` is the broker's control-plane lease,
+    /// read before every write is admitted and answered and every new
+    /// reader is served.
+    pub async fn open_memory(
+        &self,
+        group: GroupId,
+        generation: u64,
+        keep: NonZeroUsize,
+        lease: Arc<dyn BrokerLease>,
+    ) -> Result<MemberId, OpenError> {
+        let mut reserved = self.reserve(&group)?;
+        let member = MemberId::new(
+            self.inner.broker.clone(),
+            felix_storage::raft_copy::random_copy_id(),
+        );
+        let opened = MemoryGroup::open(group, member.clone(), generation, keep, lease).await?;
+        let opened = Arc::new(opened);
+        let registry = &self.inner.registry;
+        let placed = {
+            let mut slots = registry.slots.write();
+            let placed = !slots.closed;
+            if placed && let Some(shard) = reserved.shard.take() {
+                slots
+                    .by_shard
+                    .insert(shard, Slot::Memory(Arc::clone(&opened)));
+            }
+            placed
+        };
+        if !placed {
+            opened.shutdown().await;
+            return Err(OpenError::Closed);
+        }
+        Ok(member)
+    }
+
+    /// Write `records` to `shard`'s memory group, routed at `generation`
+    /// (zero takes any). Answered once they are in the group's log, and
+    /// only if the broker's lease held both when the write was admitted and
+    /// when it was answered.
+    pub async fn write_memory(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        records: Vec<Record>,
+    ) -> Result<LogPoint, CommitError> {
+        let Some(group) = self.inner.registry.memory(shard) else {
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "this broker holds no memory group for the shard",
+            });
+        };
+        group.write(generation, records).await
+    }
+
+    /// The generation a new reader of `shard` is served at, or why it is
+    /// not served. Reads the lease.
+    pub fn memory_reads(&self, shard: &ShardKey) -> Result<u64, MemoryRefusal> {
+        self.inner
+            .registry
+            .memory(shard)
+            .ok_or(MemoryRefusal::NoGroup)?
+            .serves_reads()
+    }
+
+    /// The generation `shard`'s memory group reports, if one is open here.
+    /// It is the assignment's, never the group's Raft term.
+    pub fn memory_generation(&self, shard: &ShardKey) -> Option<u64> {
+        Some(self.inner.registry.memory(shard)?.generation())
+    }
+
+    /// The control plane assigned `shard` to this broker again at
+    /// `generation`: its memory group carries on at it. False if no group
+    /// is open or `generation` is not above the one it serves.
+    pub fn continue_memory(&self, shard: &ShardKey, generation: u64) -> bool {
+        self.inner
+            .registry
+            .memory(shard)
+            .is_some_and(|group| group.continue_to(generation))
+    }
+
+    /// Whether `shard` runs as a memory group here.
+    pub(crate) fn holds_memory(&self, shard: &ShardKey) -> bool {
+        self.inner.registry.memory(shard).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_group(&self, shard: &ShardKey) -> Option<Arc<MemoryGroup>> {
+        self.inner.registry.memory(shard)
+    }
+
+    /// Stop `group` and free its slot. The group stops admitting first, so
+    /// nothing is answered once the close has begun.
+    pub(super) async fn close_memory(&self, group: Arc<MemoryGroup>) {
+        group.stop();
+        let registry = Arc::clone(&self.inner.registry);
+        // In its own task, so the slot is freed even if the caller stops
+        // waiting.
+        let stopped = tokio::spawn(async move {
+            group.shutdown().await;
+            let mut slots = registry.slots.write();
+            if matches!(slots.by_shard.get(&*group.id.shard), Some(Slot::Memory(held)) if Arc::ptr_eq(held, &group))
+            {
+                slots.by_shard.remove(&*group.id.shard);
+            }
+        });
+        let _ = stopped.await;
+    }
+}
