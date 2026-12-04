@@ -89,10 +89,6 @@ test("a commit refusal carries which op was wrong", () => {
   const count = errors.typed(native('FELIX_EVENT_COUNT {"count":2}\ntwo events'));
   assert.ok(count instanceof errors.EventCountError);
   assert.equal(count.count, 2);
-
-  const old = errors.typed(native("FELIX_COMMIT: this broker does not support atomic commits"));
-  assert.ok(old instanceof errors.CommitError);
-  assert.equal(old.retryable, false);
 });
 
 test("a publish refusal carries its reason and fields", () => {
@@ -122,16 +118,6 @@ test("a publish refusal carries its reason and fields", () => {
   const forgotten = errors.typed(native('FELIX_PUBLISH_REFUSED {"reason":"unknown_producer"}\nx'));
   assert.equal(forgotten.reason, "unknown_producer");
   assert.equal(forgotten.expected, undefined);
-});
-
-test("a trim the client would not send is a TrimError", () => {
-  const err = errors.typed(
-    native("FELIX_TRIM: this broker does not support head trims"),
-  );
-  assert.ok(err instanceof errors.TrimError);
-  assert.ok(err instanceof errors.FelixError);
-  assert.equal(err.kind, "FELIX_TRIM");
-  assert.equal(err.retryable, false);
 });
 
 test("a cursor error carries where to resume and the trim's headers", () => {

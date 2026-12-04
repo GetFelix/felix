@@ -10,7 +10,7 @@ use felix_storage::raft_log::LogPoint;
 use super::{GroupRuntime, OpenError, Slot};
 use crate::ShardKey;
 use crate::engine::CommitError;
-use crate::raft::memory_group::{BrokerLease, MemoryGroup, MemoryRefusal};
+use crate::raft::memory_group::{BrokerLease, MemoryGroup, MemoryRefusal, MemoryWrite};
 use crate::raft::propose::Record;
 use crate::raft::types::{GroupId, MemberId};
 
@@ -73,6 +73,25 @@ impl GroupRuntime {
         group.write(generation, records).await
     }
 
+    /// [`Self::write_memory`], for a caller that fans the write out itself:
+    /// the returned [`MemoryWrite`] holds the group's write order until it
+    /// drops, so writes reach subscribers in log order, and it is asked
+    /// [`MemoryWrite::answer`] before the write is acknowledged.
+    pub async fn write_memory_in_order(
+        &self,
+        shard: &ShardKey,
+        generation: u64,
+        records: Vec<Record>,
+    ) -> Result<MemoryWrite, CommitError> {
+        let Some(group) = self.inner.registry.memory(shard) else {
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "this broker holds no memory group for the shard",
+            });
+        };
+        group.write_in_order(generation, records).await
+    }
+
     /// The generation a new reader of `shard` is served at, or why it is
     /// not served. Reads the lease.
     pub fn memory_reads(&self, shard: &ShardKey) -> Result<u64, MemoryRefusal> {
@@ -110,13 +129,15 @@ impl GroupRuntime {
     }
 
     /// Stop `group` and free its slot. The group stops admitting first, so
-    /// nothing is answered once the close has begun.
+    /// nothing is answered once the close has begun, then waits for the
+    /// ordered writes already appended to finish their fanout.
     pub(super) async fn close_memory(&self, group: Arc<MemoryGroup>) {
         group.stop();
         let registry = Arc::clone(&self.inner.registry);
         // In its own task, so the slot is freed even if the caller stops
         // waiting.
         let stopped = tokio::spawn(async move {
+            group.quiesce().await;
             group.shutdown().await;
             let mut slots = registry.slots.write();
             if matches!(slots.by_shard.get(&*group.id.shard), Some(Slot::Memory(held)) if Arc::ptr_eq(held, &group))

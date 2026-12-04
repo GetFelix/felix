@@ -44,7 +44,7 @@ use felix_wire::internal::{
 use super::CacheRequest;
 use crate::serving::auth::{AuthContext, BrokerAuth};
 use crate::serving::lease::LeaseMint;
-use crate::shards::lifecycle::fence::Fenced;
+use crate::shards::lifecycle::fence::{self, Fenced};
 use crate::shards::routing::{Dispatch, IngressRouter, RaftRefusal, StreamEngine};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::peer::metrics;
@@ -216,7 +216,9 @@ impl ForwardingHandler {
                 detail.to_string(),
             );
         }
-        let fenced = match self.ingress.fence().admit(&key, publish.shard.generation) {
+        // `None` when the Raft engine serves the shard in memory: its group
+        // is the gate then.
+        let fenced = match fence::enter(Some(&self.ingress), Some(&key), publish.shard.generation) {
             Ok(fenced) => fenced,
             Err(refused) => {
                 return self
@@ -225,8 +227,11 @@ impl ForwardingHandler {
                     .into_publish_answer(correlation_id);
             }
         };
-        if !handle.is_durable()
-            && let Err(err) = self
+        // Held through the fanout and asked before the answer, when the Raft
+        // engine serves the shard in memory.
+        let mut turn = None;
+        if !handle.is_durable() {
+            match self
                 .engine
                 .write_in_memory(
                     Some(&key),
@@ -235,17 +240,21 @@ impl ForwardingHandler {
                     publish.headers.as_deref(),
                 )
                 .await
-        {
-            drop(fenced);
-            metrics::record_served(metrics::OUTCOME_REFUSED);
-            return match err {
-                // Nothing written: refused as the fence refuses.
-                CommitError::NotAppended { .. } => self
-                    .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
-                    .await
-                    .into_publish_answer(correlation_id),
-                _ => error(correlation_id, ErrorCode::LeadershipLost, err.to_string()),
-            };
+            {
+                Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
+                Err(err) => {
+                    drop(fenced);
+                    metrics::record_served(metrics::OUTCOME_REFUSED);
+                    return match err {
+                        // Nothing written: refused as the fence refuses.
+                        CommitError::NotAppended { .. } => self
+                            .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
+                            .await
+                            .into_publish_answer(correlation_id),
+                        _ => error(correlation_id, ErrorCode::LeadershipLost, err.to_string()),
+                    };
+                }
+            }
         }
         let published = match publish.producer {
             // A re-send of a batch this log already holds is answered with the
@@ -303,11 +312,13 @@ impl ForwardingHandler {
                     return error(correlation_id, code, err.to_string());
                 }
                 // Closed and reported since this write came in: a successor
-                // may be answering for the shard now.
-                if !self
-                    .ingress
-                    .fence()
-                    .answerable(&key, publish.shard.generation)
+                // may be answering for the shard now. The engine's group
+                // says so at its answer check below instead.
+                if turn.is_none()
+                    && !self
+                        .ingress
+                        .fence()
+                        .answerable(&key, publish.shard.generation)
                 {
                     return self
                         .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
@@ -316,7 +327,12 @@ impl ForwardingHandler {
                 }
                 // The lease lapsed after the claim: a successor may own the
                 // shard without this write, so its outcome is unknown.
-                if let Err(err) = self.ingress.fence().answer_lease() {
+                let answerable = match &turn {
+                    Some(turn) => turn.answer_lease(Some(&self.ingress)),
+                    None => self.ingress.fence().answer_lease(),
+                };
+                drop(turn);
+                if let Err(err) = answerable {
                     metrics::record_served(metrics::OUTCOME_ERROR);
                     let code = if publish.producer.is_some() {
                         ErrorCode::LeadershipLost

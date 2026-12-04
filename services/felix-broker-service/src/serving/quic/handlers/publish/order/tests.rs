@@ -40,7 +40,7 @@ fn a_later_answer_waits_for_the_one_read_before_it() {
     let order = AckOrder::new();
     order.enable();
     for id in [1, 2, 3] {
-        order.register(id, false, None);
+        order.register(id, true, None);
     }
     let mut ready = Vec::new();
     order.release(binary_ok(3), &mut ready);
@@ -77,9 +77,9 @@ fn anything_but_a_registered_publish_answer_goes_straight_through() {
 fn a_reused_request_id_is_matched_to_its_oldest_open_registration() {
     let order = AckOrder::new();
     order.enable();
-    order.register(5, false, None);
-    order.register(6, false, None);
-    order.register(5, false, None);
+    order.register(5, true, None);
+    order.register(6, true, None);
+    order.register(5, true, None);
     let mut ready = Vec::new();
     order.release(ok(5), &mut ready);
     assert_eq!(ids(&ready), vec![5]);
@@ -96,12 +96,12 @@ fn a_window_permit_is_held_until_the_answer_is_released() {
     order.enable();
     order.register(
         1,
-        false,
+        true,
         Some(Arc::clone(&window).try_acquire_owned().unwrap()),
     );
     order.register(
         2,
-        false,
+        true,
         Some(Arc::clone(&window).try_acquire_owned().unwrap()),
     );
     assert_eq!(window.available_permits(), 0);
@@ -115,7 +115,6 @@ fn a_window_permit_is_held_until_the_answer_is_released() {
 fn on_completion() -> AckOrder {
     let order = AckOrder::new();
     order.enable();
-    order.answer_on_completion();
     order
 }
 

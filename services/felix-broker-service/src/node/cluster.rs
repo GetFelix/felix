@@ -780,6 +780,7 @@ where
             #[cfg(feature = "raft")]
             let memory = match (&raft_members, ingress.fence().lease()) {
                 (Some(members), Some(lease)) => {
+                    members.memory().set_readers(readers.clone());
                     memory.with_groups(crate::shards::memory::MemoryGroups {
                         runtime: members.runtime().clone(),
                         lease: Arc::clone(lease) as Arc<dyn replication::raft::BrokerLease>,
@@ -801,6 +802,7 @@ where
                 Arc::clone(ingress.fence()),
                 Arc::clone(lifecycle),
                 Some(Arc::clone(&memory)),
+                engine_shards.clone(),
                 sync_shutdown.clone(),
             ));
             let store: Arc<dyn shard_lifecycle::ShardStore> = match storage {

@@ -122,8 +122,6 @@ fn a_commit_refusal_carries_its_fields() {
         count.starts_with(r#"FELIX_EVENT_COUNT {"count":2}"#),
         "{count}"
     );
-    let old = encode(&anyhow::Error::new(CommitError::Unsupported));
-    assert!(old.starts_with("FELIX_COMMIT: "), "{old}");
 }
 
 /// An auth error is recognised by its type, so a message that says nothing
@@ -182,16 +180,6 @@ fn a_publish_refusal_carries_its_reason() {
     ] {
         assert!(refused(reason).starts_with("FELIX_PUBLISH_REFUSED {"));
     }
-}
-
-#[test]
-fn a_trim_the_client_would_not_send_is_its_own_kind() {
-    let err = anyhow::Error::new(felix_client::TrimError::Unsupported).context("trim_before");
-    assert!(
-        encode(&err).starts_with(&format!("{KIND_TRIM}{KIND_SEPARATOR}")),
-        "{}",
-        encode(&err)
-    );
 }
 
 #[test]

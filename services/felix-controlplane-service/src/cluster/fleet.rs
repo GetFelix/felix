@@ -256,6 +256,24 @@ where
     Ok(())
 }
 
+/// Refuse to enable `raft_memory_shards` while a control-plane member is
+/// below this build. Once it is enabled, a broker that switches a shard
+/// reports it in `released_shards` and keeps it closed until the control
+/// plane names it again at a new generation. An older member ignores that
+/// report, so the shard would stay closed for as long as the broker's beats
+/// land on that member. Any other feature passes.
+///
+/// Checked when the operator asks, like [`check_prerequisites`].
+pub(crate) fn check_members(feature: &str, every_member_current: bool) -> Result<(), StoreError> {
+    if feature != felix_common::fleet::RAFT_MEMORY_SHARDS.name() || every_member_current {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(format!(
+        "cannot finalize {feature}: a control-plane member runs an older build; \
+         upgrade every control-plane member first"
+    )))
+}
+
 /// Whether `replica_election` may be finalized: the control plane keeps the
 /// pending replica set and adopts elected leaders, and brokers that report
 /// the feature stand for election. `joint_fence` must be finalized first.
@@ -270,7 +288,7 @@ pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 /// operator's: it grows every record by its publisher's id and keeps
 /// principal ids in the log, an opt-in a lone broker also leaves off unless
 /// `FELIX_RECORD_PUBLISHERS` asks for it.
-pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 21] = [
+pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 22] = [
     felix_common::fleet::GENERATION_START,
     felix_common::fleet::MAJORITY_ACK,
     felix_common::fleet::LEASE_FREE_READS,
@@ -292,6 +310,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 21] = [
     felix_common::fleet::RAFT_CONDITIONAL_BATCHES,
     felix_common::fleet::RAFT_ALONE_REFORM,
     felix_common::fleet::RAFT_ABANDON,
+    felix_common::fleet::RAFT_MEMORY_SHARDS,
 ];
 
 /// Whether no broker has served `store` yet: no stream or cache shard was
@@ -304,7 +323,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 21] = [
 /// registration wakes, which may place a shard on the registering broker at
 /// once, cannot make the cluster's first registration read as not new.
 pub(crate) async fn never_placed(
-    store: &(dyn crate::store::ControlPlaneStore + Send + Sync),
+    store: &dyn crate::store::ControlPlaneStore,
 ) -> Result<bool, StoreError> {
     // On Raft these read this member's applied state, which may lag the
     // leader. That is safe because the finalize checks every node record
@@ -338,7 +357,7 @@ pub(crate) async fn never_placed(
 /// next node incarnation, so a store whose brokers ran before, as every
 /// upgraded one's did, never reads as new.
 pub(crate) async fn is_new_cluster(
-    store: &(dyn crate::store::ControlPlaneStore + Send + Sync),
+    store: &dyn crate::store::ControlPlaneStore,
     never_placed: bool,
 ) -> Result<bool, StoreError> {
     Ok(never_placed
@@ -438,6 +457,64 @@ pub(crate) async fn finalize_new_cluster(
     enabled
 }
 
+/// What placement does about a new cluster's features before a pass
+/// ([`settle_before_first_placement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstPlacement {
+    /// Finalized, or the cluster is not new: placement need not ask again.
+    Settled,
+    /// Not finalized yet, and the pass may place anyway: no broker serves,
+    /// so nothing can be placed, or a control-plane member is older, which
+    /// could hold every shard for as long as the upgrade takes.
+    Place,
+    /// A store error held the finalize back: skip the pass and ask again.
+    Hold,
+}
+
+/// Finalize [`NEW_CLUSTER`] before a new cluster's first placement, as its
+/// registrations would.
+///
+/// A registration wakes placement before its own finalize finishes, so
+/// without this a shard could be placed while the features are still
+/// being finalized, and a broker registering in between would be answered
+/// without them. It would serve under the old rules and switch a moment
+/// later: an in-memory shard would lose what it had acknowledged.
+pub(crate) async fn settle_before_first_placement(
+    store: &dyn crate::store::ControlPlaneStore,
+) -> FirstPlacement {
+    let Ok(enabled) = store.enabled_fleet_features().await else {
+        return FirstPlacement::Hold;
+    };
+    if all_enabled(&enabled) {
+        return FirstPlacement::Settled;
+    }
+    match never_placed(store).await {
+        Ok(true) => {}
+        Ok(false) => return FirstPlacement::Settled,
+        Err(_) => return FirstPlacement::Hold,
+    }
+    let Ok(nodes) = store.list_nodes().await else {
+        return FirstPlacement::Hold;
+    };
+    if !nodes.iter().any(|node| node.status.lifecycle.is_serving()) {
+        return FirstPlacement::Place;
+    }
+    match is_new_cluster(store, true).await {
+        Ok(true) => {}
+        Ok(false) => return FirstPlacement::Settled,
+        Err(_) => return FirstPlacement::Hold,
+    }
+    if !store.every_member_current().await {
+        return FirstPlacement::Place;
+    }
+    // With every member current, only a store error asks to try again.
+    if finalize_in_order(store, enabled).await.1 {
+        FirstPlacement::Hold
+    } else {
+        FirstPlacement::Settled
+    }
+}
+
 fn all_enabled(enabled: &BTreeSet<String>) -> bool {
     NEW_CLUSTER
         .iter()
@@ -497,7 +574,7 @@ fn retry(store: &Store, pending: &Arc<NewClusterFinalize>) {
 /// from then on. A feature whose prerequisites did not finalize is skipped.
 /// Answers with the enabled set after, and whether to try again.
 async fn finalize_in_order(
-    store: &(dyn crate::store::ControlPlaneStore + Send + Sync),
+    store: &dyn crate::store::ControlPlaneStore,
     mut enabled: BTreeSet<String>,
 ) -> (BTreeSet<String>, bool) {
     // `majority_ack` and the features after it are safe only once every

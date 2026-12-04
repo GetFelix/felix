@@ -287,6 +287,74 @@ async fn queue_drains_everything_it_enqueued() {
         "redeliveries must be reported even when zero, or a run that retried \
          its way to the finish looks identical to one that did not: {row}",
     );
+    assert_eq!(
+        row["acked"], row["published"],
+        "not every record was acked: {row}"
+    );
+    assert_eq!(row["group_in_flight"], 0, "the group kept claims: {row}");
+}
+
+/// Several consumers on each of several shards: every record is acked once,
+/// each shard's group has a cursor, and the perf gate's figures are there.
+#[tokio::test]
+#[serial]
+async fn queue_drains_every_shard_with_several_consumers() {
+    let cluster = Cluster::start(ClusterConfig {
+        streams: vec![StreamSpec::new("perf", 2)],
+        ..config()
+    })
+    .await
+    .expect("start cluster");
+    let (stdout, _) = run_loadgen(
+        &cluster,
+        &[
+            "--scenario",
+            "queue",
+            "--stream",
+            "perf",
+            "--shards",
+            "2",
+            "--consumers",
+            "2",
+            "--poll-batch",
+            "7",
+            "--batch",
+            "16",
+            "--warmup",
+            "20",
+            "--total",
+            "300",
+            "--payload-bytes",
+            "64",
+        ],
+    )
+    .await
+    .expect("queue run");
+
+    let row = result_json(&stdout).expect("json row");
+    assert_eq!(row["published"], 320, "{row}");
+    assert_eq!(
+        row["acked"], row["published"],
+        "not every record was acked: {row}"
+    );
+    assert_eq!(row["group_in_flight"], 0, "the group kept claims: {row}");
+    let committed = row["group_committed"]
+        .as_array()
+        .expect("committed per shard");
+    assert_eq!(committed.len(), 2, "{row}");
+    assert!(
+        committed.iter().all(|c| c.as_u64().unwrap_or(0) > 0),
+        "{row}"
+    );
+    assert!(row["polls"].as_u64().unwrap_or(0) > 0, "{row}");
+    assert!(
+        row["acked_throughput_msg_s"].as_f64().unwrap_or(0.0) > 0.0,
+        "{row}"
+    );
+    assert!(
+        row["poll_ack_latency_us"]["p99"].as_u64().unwrap_or(0) > 0,
+        "{row}"
+    );
 }
 
 /// A retained join receives the whole roster before it goes live.
