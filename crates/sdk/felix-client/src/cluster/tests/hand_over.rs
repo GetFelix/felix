@@ -227,6 +227,7 @@ async fn a_quota_wait_longer_than_max_backoff_is_returned_not_slept() -> Result<
         detail: Some(ErrorDetail {
             reason: Some("tenant_quota".to_string()),
             retry_after_ms: Some(ASKED_MS),
+            limit_bytes: None,
         }),
     })?;
     let config: ClientConfig = build_client_config_with_overrides(cert, 0)?;

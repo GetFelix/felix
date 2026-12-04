@@ -80,6 +80,9 @@ struct PendingAck {
     _permit: OwnedSemaphorePermit,
     /// This publish's slot in the publish window, freed with the answer.
     _window: Option<OwnedSemaphorePermit>,
+    /// The frame's payload length, which is what a broker's frame limit
+    /// counts.
+    payload_len: usize,
     // Read only by the telemetry counters in the ack reader.
     #[cfg_attr(not(feature = "telemetry"), allow(dead_code))]
     batch_count: u64,
@@ -206,7 +209,16 @@ pub(crate) async fn run_publisher_writer_with_limit(
                     // answers.
                     let _ = entry.response.send(answer);
                 }
-                Err(err) => fail_worker!(err.to_string()),
+                Err(err) => {
+                    // The stream ended over one frame's size. That frame was
+                    // not read, so its request is refused, not lost.
+                    if let Some((index, refusal)) = oversized(&pending, &err)
+                        && let Some(entry) = pending.remove(index)
+                    {
+                        let _ = entry.response.send(Err(refusal.into()));
+                    }
+                    fail_worker!(err.to_string())
+                }
             }
         }};
     }
@@ -372,6 +384,7 @@ pub(crate) async fn run_publisher_writer_with_limit(
                                 response,
                                 _permit,
                                 _window: window_permit.take(),
+                                payload_len: payload_len(&bytes),
                                 batch_count: 1,
                                 item_count: item_count as u64,
                             });
@@ -392,7 +405,52 @@ pub(crate) async fn run_publisher_writer_with_limit(
                                 .fetch_add(item_count as u64, Ordering::Relaxed);
                         }
                         let message = err.to_string();
-                        let _ = response.send(Err(err));
+                        // A broker that refuses a frame for its size stops
+                        // reading it, which fails the write. Its refusal is
+                        // on the stream, behind any earlier answers.
+                        start_read!();
+                        let ended = loop {
+                            let read = std::future::poll_fn(|cx| poll_read(reading.as_mut(), cx));
+                            let Ok((recv, scratch, answer)) =
+                                tokio::time::timeout(REFUSAL_WAIT, read).await
+                            else {
+                                break None;
+                            };
+                            reading.set(None);
+                            idle = Some((recv, scratch));
+                            match answer {
+                                Ok((answered, answer)) => {
+                                    if let Some(entry) = pending
+                                        .iter()
+                                        .position(|entry| entry.request_id == answered)
+                                        .and_then(|index| pending.remove(index))
+                                    {
+                                        let _ = entry.response.send(answer);
+                                    }
+                                    start_read!();
+                                }
+                                Err(ended) => break Some(ended),
+                            }
+                        };
+                        let mut refused = None;
+                        if let Some(ended) = ended.as_ref() {
+                            match oversized(&pending, ended) {
+                                Some((index, refusal)) => {
+                                    if let Some(entry) = pending.remove(index) {
+                                        let _ = entry.response.send(Err(refusal.into()));
+                                    }
+                                }
+                                None => {
+                                    refused = frame_refusal(ended)
+                                        .filter(|(_, limit)| payload_len(&bytes) as u64 > *limit)
+                                        .map(|(refusal, _)| refusal.clone());
+                                }
+                            }
+                        }
+                        let _ = response.send(Err(match refused {
+                            Some(refusal) => refusal.into(),
+                            None => err,
+                        }));
                         fail_worker!(message);
                     }
                 }
@@ -435,6 +493,33 @@ pub(crate) async fn run_publisher_writer_with_limit(
         });
     }
     result
+}
+
+/// How long a failed write waits for the refusal that explains it.
+const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn payload_len(frame: &[u8]) -> usize {
+    frame.len().saturating_sub(felix_wire::FrameHeader::LEN)
+}
+
+/// The refusal and the frame limit it names, when the broker ended the
+/// stream over a frame's size.
+fn frame_refusal(ended: &anyhow::Error) -> Option<(&crate::BrokerError, u64)> {
+    let refusal = ended.downcast_ref::<crate::BrokerError>()?;
+    Some((refusal, refusal.limit_bytes()?))
+}
+
+/// The first outstanding publish over the limit `ended` names: the one the
+/// broker refused. Those written before it may have been applied.
+fn oversized(
+    pending: &VecDeque<PendingAck>,
+    ended: &anyhow::Error,
+) -> Option<(usize, crate::BrokerError)> {
+    let (refusal, limit) = frame_refusal(ended)?;
+    let index = pending
+        .iter()
+        .position(|entry| entry.payload_len as u64 > limit)?;
+    Some((index, refusal.clone()))
 }
 
 /// Read one answer, owning the stream for the length of the read so it can
