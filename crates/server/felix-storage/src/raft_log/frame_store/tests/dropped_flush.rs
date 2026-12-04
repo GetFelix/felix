@@ -223,3 +223,57 @@ async fn a_failed_directory_outlives_its_store_until_it_is_removed() {
         "a closed store left its directory tracked"
     );
 }
+
+/// **A store opened again while an old one's seal syncs the directory waits
+/// for that sync.** The old store's seal renamed its segment and its
+/// directory sync took the one-time EIO. The store was never closed, so
+/// nothing waited for the seal. A vote in the new store must not
+/// pass on its own sync of the directory beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopened_store_waits_for_an_old_seals_failed_sync() {
+    let root = Root::new("reopen-seal");
+    let store = open_store(&root.shard(), FsyncMode::OnCommit);
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
+    let _release = Releasing(store.clone());
+    spare_ready(&store).await;
+    roll_to(&mut raft, &super::seal::history(0..40), Stop::Renamed).await;
+
+    let (parked, release) = crate::io::dir_syncs::tests::park_next(&root.shard());
+    sim_fs::fail_flush(&root.0, 0).expect("arm the failure");
+    store.release_seal(SealStep::Renamed);
+    let at = tokio::task::spawn_blocking(move || parked.recv_timeout(BOUND))
+        .await
+        .expect("task");
+    at.expect("the seal's directory sync parked");
+
+    let shard = root.shard();
+    let voting = tokio::spawn(async move {
+        let store = tokio::task::spawn_blocking(move || {
+            FrameStore::open(&shard, "t/ns/raft/0", frame_config(FsyncMode::OnCommit))
+        })
+        .await
+        .expect("task")?;
+        let saved = store.save_vote(3, "b3", false).await;
+        let _ = store.close().await;
+        saved
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let early = voting.is_finished();
+    drop(release);
+
+    assert!(
+        !early,
+        "the new store's vote returned beside the old seal's sync"
+    );
+    let saved = tokio::time::timeout(BOUND, voting)
+        .await
+        .expect("the vote finished")
+        .expect("task");
+    assert!(
+        saved.is_err(),
+        "a vote was saved after the old seal's sync failed: {saved:?}"
+    );
+    assert_eq!(store.seal_reached(SealStep::DirSynced), 0);
+    assert!(sim_fs::flush_failed(&root.0).expect("root"));
+}

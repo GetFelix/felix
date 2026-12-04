@@ -17,7 +17,7 @@ static PARK: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Park>>> = LazyLock::ne
 /// counted as finished: it says so on the first channel, then waits for the
 /// second.
 #[cfg(feature = "sim")]
-fn park_next(dir: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+pub(crate) fn park_next(dir: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (parked, at) = mpsc::channel();
     let (release, held) = mpsc::channel();
     PARK.lock().insert(dir.to_path_buf(), (parked, held));

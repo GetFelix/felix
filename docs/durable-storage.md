@@ -805,7 +805,11 @@ Four properties:
    log opened again at the same path in the same process keeps the
    failure, since its open rewrites nothing the failure may have dropped.
    A record log's open does (it cuts a poisoned log back to its durable
-   mark), so it starts clean. Removing the directory, moving it aside as a
+   mark), so it starts clean once the log that saw the failure is gone. A
+   log opened while an older one's syncs of the directory still run waits
+   for them and fails with them: a closed log's clone can still sync a
+   cache snapshot, and a frame log dropped without a close can still be
+   in a seal. Removing the directory, moving it aside as a
    rotation does, or restarting the process forgets the failure. A
    directory whose syncs never failed is forgotten when its log is
    dropped. Without that, a vote whose sync passed after a
@@ -825,6 +829,11 @@ Four properties:
    > `disk_log/tests/flush_failures.rs`, built with the `sim` feature) fail
    > one fsync on the simulator's filesystem before another sync of the
    > same file or directory has finished.
+   > `a_reopened_log_waits_for_an_old_clones_failed_sync` (in
+   > `disk_log/tests/flush_failures.rs`) and
+   > `a_reopened_store_waits_for_an_old_seals_failed_sync` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`) open the log again while
+   > the old one's failed directory sync has not finished.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.

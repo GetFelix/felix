@@ -1,6 +1,7 @@
 //! The syncs of each open log's directory: those running and whether one
 //! failed. See [`super::sync_dir`]. A directory is tracked from its log's
-//! open until that log is dropped. A directory whose sync failed stays
+//! open until that log is dropped and its syncs have finished. A directory
+//! whose sync failed stays
 //! failed after that, so a log opened there again in this process cannot
 //! trust what the failure dropped, until the directory is removed or moved
 //! aside ([`forget_under`]). So the map holds the open logs and the few
@@ -41,10 +42,10 @@ impl Drop for TrackedDir {
         if let Some(tracked) = syncs.dirs.get_mut(&self.dir)
             && tracked.owner == Some(self.owner)
         {
-            if tracked.failed {
-                tracked.owner = None;
-                tracked.running.clear();
-            } else {
+            tracked.owner = None;
+            // Kept while a sync it started runs, so a log opened there
+            // next still waits for it.
+            if !tracked.failed && tracked.running.is_empty() {
                 syncs.dirs.remove(&self.dir);
             }
         }
@@ -54,17 +55,25 @@ impl Drop for TrackedDir {
 }
 
 /// Track `dir` for a log that opens it. With `keep_failure` a failure seen
-/// there earlier in this process still stands.
+/// there earlier in this process still stands. Syncs an older log started
+/// there and has not finished count as this log's, and so does a failure
+/// while that log is still alive: a closed log's clones can still sync.
 pub(super) fn track(dir: &Path, keep_failure: bool) -> TrackedDir {
     let mut syncs = SYNCS.0.lock();
     let owner = syncs.next;
     syncs.next += 1;
-    let failed = keep_failure && syncs.dirs.get(dir).is_some_and(|d| d.failed);
+    let (running, failed) = match syncs.dirs.remove(dir) {
+        Some(old) => {
+            let failed = old.failed && (keep_failure || old.owner.is_some());
+            (old.running, failed)
+        }
+        None => (BTreeSet::new(), false),
+    };
     syncs.dirs.insert(
         dir.to_path_buf(),
         Dir {
             owner: Some(owner),
-            running: BTreeSet::new(),
+            running,
             failed,
         },
     );
@@ -121,17 +130,22 @@ pub(super) fn finished(
     let mut syncs = syncs.lock();
     let end = syncs.next;
     let current = |syncs: &Syncs| syncs.dirs.get(dir).is_some_and(|d| d.owner == Some(owner));
-    // Gone, or another log's, when the log that tracked it was dropped.
-    if !current(&syncs) {
-        return synced;
+    // Still listed unless the directory was forgotten, even when a log
+    // opened there since: that log's syncs wait for this one.
+    if let Some(tracked) = syncs.dirs.get_mut(dir)
+        && tracked.running.remove(&id)
+    {
+        if matches!(synced, Ok(Err(_))) {
+            tracked.failed = true;
+        }
+        if tracked.owner.is_none() && !tracked.failed && tracked.running.is_empty() {
+            syncs.dirs.remove(dir);
+        }
+        done.notify_all();
     }
-    let tracked = syncs.dirs.get_mut(dir).expect("current");
-    tracked.running.remove(&id);
-    if matches!(synced, Ok(Err(_))) {
-        tracked.failed = true;
-    }
-    done.notify_all();
-    if !matches!(synced, Ok(Ok(()))) {
+    // The directory is another log's now, or gone, and this sync does not
+    // wait for that log's.
+    if !current(&syncs) || !matches!(synced, Ok(Ok(()))) {
         return synced;
     }
     // Only the syncs that started before this one ended.
