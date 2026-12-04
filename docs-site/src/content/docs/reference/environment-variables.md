@@ -2062,11 +2062,8 @@ export FELIX_DURABLE_FSYNC_MODE="on_commit"
 NVMe), amortised across concurrent publishers by group commit. `periodic` adds
 no measurable append latency at all. Under `periodic` and `none` a broker that
 crashes (anything but a clean SIGTERM stop) starts again under a new storage
-id, and its leaders copy each shard it follows again; under `on_commit` it
-keeps its id. A leader that crashes that way does not lead its replicated
-shards from the shorter log: it gives them up, and the control plane promotes
-a follower that holds at least what it kept or, when every follower holds
-less, names it again ([#1295](https://github.com/GetFelix/felix/issues/1295)).
+id, and each of its shard copies rejoins its Raft group as a new member that
+the leader catches up; under `on_commit` it keeps its id.
 
 ### `FELIX_DURABLE_FSYNC_INTERVAL_MS`
 
@@ -2330,8 +2327,9 @@ caught, just when it is read rather than at boot.
 These were read by the hybrid shard engine and were retired with it. A broker
 or control plane that finds one set logs at start that it is retired and has
 no effect, and otherwise ignores it, so an old manifest still starts. The one
-exception is `FELIX_SHARD_ENGINE=hybrid`, which stops startup: nobody should
-believe they still run the hybrid.
+exception is `FELIX_SHARD_ENGINE` set to anything but `raft`, which stops
+startup: nobody should believe they still run the hybrid. Moving from 0.7 is
+on [Upgrading to 0.8](/release-notes/upgrading-to-0-8/).
 
 | Variable | What it did |
 | --- | --- |
@@ -2465,7 +2463,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE` | unset | Access credential this broker presents to the control plane, on every call including the metadata feeds it seeds from (which require `node.view:cluster:*`). Required with `FELIX_NODE_ID`. A standalone broker may omit it, but then its sync is refused and it says so at startup. The file form is re-read every 30s, on a standalone broker as on a cluster member, so whatever mints the credential (a Vault agent, SPIRE, a sidecar) can rotate it without a restart. A replacement that is already expired is declined rather than adopted. A broker joining a cluster refuses to start with an expiring token supplied by value and no refresh file, because nothing could then renew it. |
 | `FELIX_NODE_REFRESH_TOKEN_FILE` | unset | Path to this broker's refresh token. With it the broker re-mints its access token before expiry, so it stays registered, and its catalog sync keeps working, indefinitely. Standalone brokers use it too. It is a path, not a value: refreshing spends the token and mints a replacement, so the broker writes the replacement back here. A restart that presented a spent one would be read as a replay and revoke the whole chain. The path must be writable. Setting `FELIX_NODE_REFRESH_TOKEN` instead fails startup, rather than locking the broker out at its first restart. Either this or `FELIX_NODE_TOKEN_FILE` is required when the credential carries an `exp` and `FELIX_NODE_ID` is set. |
 | `FELIX_NODE_HEARTBEAT_INTERVAL_MS` | `5000` | How often a broker reports itself alive. |
-| `FELIX_NODE_EXPIRY_TIMEOUT_MS` | `15000` | Silence after which a node is considered gone, plus `FELIX_NODE_REGRANT_MARGIN_MS`. The sweep also waits this long after the control plane starts, becomes Raft leader, or regains its store, so an outage does not expire the fleet. Brokers take 0.75 × this as their lease. Placement will not promote a replica whose last report is older than roughly twice this. |
+| `FELIX_NODE_EXPIRY_TIMEOUT_MS` | `15000` | Silence after which a node is considered gone, plus `FELIX_NODE_REGRANT_MARGIN_MS`. The sweep also waits this long after the control plane starts, becomes Raft leader, or regains its store, so an outage does not expire the fleet. Brokers take 0.75 × this as their lease. |
 | `FELIX_NODE_EXPIRY_SWEEP_INTERVAL_MS` | `2000` | How often expiry is evaluated. |
 | `FELIX_NODE_REGRANT_MARGIN_MS` | a quarter of `FELIX_NODE_EXPIRY_TIMEOUT_MS` | How much longer than the expiry timeout a silent node stays live before it is marked down and its shards are handed on. Covers clock drift between a broker and the control plane. Startup fails below a quarter of the timeout. The silence has to be seen on the sweeping instance's own monotonic clock too, so a wall-clock step cannot shorten it. |
 | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | `5000` | How often placement re-plans. Bounds how quickly a failover happens, and how quickly a shard move advances a step. A pass fails over at most 64 shards to nodes that hold no copy of them. The rest wait for the next pass. |

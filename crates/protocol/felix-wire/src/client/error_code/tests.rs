@@ -136,5 +136,6 @@ fn every_code_has_a_default_retry_class() {
     );
     assert_eq!(ErrorCode::Forbidden.default_retry(), RetryClass::Fatal);
     assert_eq!(ErrorCode::Draining.default_retry(), RetryClass::Retry);
+    assert_eq!(ErrorCode::StaleClaim.default_retry(), RetryClass::Fatal);
     assert_eq!(ErrorCode::NotLeader.default_retry(), RetryClass::Redirect);
 }

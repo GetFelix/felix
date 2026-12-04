@@ -8,6 +8,9 @@ works. This page is the evidence: what each layer checks, how much of it runs an
 how often, which real defects it found, and how to rerun it yourself. The
 counts come from the repository at the commit this page was written. The
 command that produces each one is in the section it belongs to.
+[`docs/invariants.md`](https://github.com/GetFelix/felix/blob/main/docs/invariants.md)
+lists each promise with the model property, simulator check, history rule and
+test that hold it.
 
 Four layers cover replication, failover and placement, and the release gate
 requires all four to be clean on the exact commit that gets tagged.
@@ -38,7 +41,7 @@ TLC checks every interleaving within the configured bounds. The invariants inclu
 re-sent write is never in a log twice), `NoPartialCommit` and `CopiesWithinLimit`.
 The faults are in the model's actions: lease expiry and clock drift, crashes
 with and without storage surviving, message loss, a stale control-plane
-instance, a cancelled move, and a promotion racing a fence.
+instance and a cancelled move.
 
 **Deterministic simulator.** `felix-sim` runs three to five real brokers and a
 control plane in one process on a virtual clock. All the randomness (the faults,
@@ -210,7 +213,7 @@ tracks checking Felix histories with Elle and then a Jepsen test, and
 independent analysis by an outside team.
 
 The TLA+ models abstract the code. The configurations explore small bounds: a
-move or two and a promotion or two. The random walks sample longer behaviours
+move or two and an election or two. The random walks sample longer behaviours
 but do not prove them. Some cases are not checked yet, such as failover from a
 replica set of four
 ([issue #2136](https://github.com/GetFelix/felix/issues/2136)), and a model that

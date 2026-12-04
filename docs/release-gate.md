@@ -427,7 +427,7 @@ upgrade test (#2257) and the groups-per-broker run (#2243).
 | `perf-raft-pr.yml` | Not a gate and not required. Part of cell 3 on Raft: a branch against main on three brokers, RF 3 Quorum, run by hand. The hybrid side-by-side went with the hybrid | The one-runner noise: use the box matrix (`docs/perf-raft-parity.md`) for the verdict |
 | `gate-failover.yml` | Cell 7 under the paired rule at 0.95, six rounds. Control plane down as pass or fail | The A/A check. Adding rounds when undecided. Cell 8 as a time. Cell 9 |
 | `gate-groups.yml` | A stub | Cell 10 |
-| `gate.yml` | The report. It calls the four parts with `engine: raft`, the only engine, and each part runs | Matrix 16 to 18 and 21. The stall comparison between engines |
+| `gate.yml` | The report. It calls the four parts, each on Raft | Matrix 16 to 18 and 21. The stall comparison between engines |
 
 `gate-perf.yml` and `gate-failover.yml` measure the head commit, which runs
 Raft, against the baseline tag (`v0.7.3` by default, the latest release of

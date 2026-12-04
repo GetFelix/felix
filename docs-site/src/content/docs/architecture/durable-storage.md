@@ -191,7 +191,7 @@ naming the copy's current storage id shows it never held the shard before
 
 On Raft, a wiped copy has a new copy id and joins its group as a non-voting
 learner, so it counts in no majority and casts no vote while it holds nothing.
-See [Failover without the control plane](/deployment/failover-without-control-plane/).
+See [While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 A **follower** that crashed under `periodic` or `none`, or lost its disk, may
 have answered for records it no longer holds. A failover's assignment names

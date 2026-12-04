@@ -168,9 +168,8 @@ are listed under "Retired numbers".
 
 Every broker has a storage identity: 16 random bytes in `<data dir>/storage-id`,
 which a clean restart keeps and a wiped or replaced data directory changes, as
-does a start after a crash under `Periodic` or `None` fsync. A leader uses it
-to tell a follower that restarted from one that lost its disk or an unsynced
-tail (see "Storage identities" in `docs/replication-design.md`).
+does a start after a crash under `Periodic` or `None` fsync (see "Group and
+member identity" in `docs/per-shard-raft.md`).
 
 It travels on `HelloCapableOk`, as 16 bytes after the capability bits, and only
 when those bits include `STORAGE_IDENTITY`:
@@ -183,16 +182,13 @@ A responder sets the bit and appends the bytes only when the caller offered the
 bit, so a caller that predates it gets the same bytes it always did. A decoder
 reads the 16 bytes only when the bit is set, and refuses a body with the bit set
 and the bytes missing, or with bytes and no bit. Every current broker offers the
-bit when it dials; a peer that gives no identity is read as having none, and the
-leader treats it as it did before identities existed.
+bit when it dials; a peer that gives no identity is read as having none.
 
 #### Node incarnation
 
 A broker's node incarnation is the number the control plane gives it at each
 registration. Every restart registers again, so it names one process, where the
-storage identity names one data directory. A leader holds a follower's
-positions to both (see "Who may be promoted" in
-`docs/replication-design.md`).
+storage identity names one data directory.
 
 It travels on `HelloCapableOk` after the identity, and only when the bits
 include `NODE_INCARNATION`: a byte, 1 followed by the incarnation, or 0 alone
@@ -522,8 +518,8 @@ the MQTT listener on a member of a Raft group sends.
 
 This is what lets the ingress broker send a batch again after its answer was
 lost (see "Retrying a forwarded publish"). The sequences live in the log and
-are replicated with it, so a promoted replica answers a re-send exactly as the
-old leader would have. Kind 52 goes only to an owner that offered
+are replicated with it, so whichever member leads next answers a re-send
+exactly as the old leader would have. Kind 52 goes only to an owner that offered
 `SEQUENCED_FORWARDS` and `RECORD_HEADERS`; kind 64 needs `SEQUENCED_FORWARDS`
 and `PLAIN_SEQUENCED_FORWARDS`, not `RECORD_HEADERS`. To any other the pool refuses to
 send it, and the MQTT listener refuses the message as `not_owner`, which is
@@ -740,11 +736,6 @@ from the broker's serving runtime rather than the transport task, so a broker
 whose runtime is stuck reads as unreachable. Sent only to a peer that offered
 `PING`; one that did not is not watched at all, so a rolling upgrade never
 reads as a dead leader.
-
-A leader that has not answered for `FELIX_LEADER_SUSPECT_AFTER_MS` is named
-in the follower's heartbeat, and the control plane promotes once a majority of
-the set names it. See `docs/replication-design.md`, "Failover on the
-followers' word".
 
 ### Raft messages
 
@@ -996,9 +987,9 @@ Typed, because they need different responses:
 | `ProtocolVersion` | version not understood | do not retry; close |
 | `Malformed` | the body did not decode | do not retry; close |
 | `StorageFailed` | the responder tried and its own disk failed, or a write it handed to a Raft group's log did not commit in time | do not retry; nothing is wrong with the request, and the write may have landed: report a write indeterminate |
-| `LogGap` | a replication batch starts past the follower's tail, or past its uncompared older-generation records | resume from `expected_offset` |
-| `LogConflict` | a replication batch disagrees with stored bytes | do not retry; the logs have diverged |
-| `FencedEpoch` | the sender named an epoch older than the responder's | do not retry; it is no longer the leader |
+| `LogGap` | a replication batch starts past the follower's tail, or past its uncompared older-generation records. Only the retired replication kinds carried it, so no current broker sends it | resume from `expected_offset` |
+| `LogConflict` | a replication batch disagrees with stored bytes. Only the retired replication kinds carried it, so no current broker sends it | do not retry; the logs have diverged |
+| `FencedEpoch` | the sender named an epoch older than the responder's. Only the retired replication kinds carried it, so no current broker sends it | do not retry; it is no longer the leader |
 | `StaleSet` | the responder counts a newer replica set than the sender named. Only the retired election kinds carried it, so no current broker sends it | do not retry |
 | `UnsupportedKind` | the responder predates the kind that was sent | do not retry with that kind; a forwarder falls back to the legacy forward kind once |
 | `LeadershipLost` (13) | the owner wrote a `SequencedForwardPublish`, or a cache write on a Raft shard, and stopped leading the shard before a majority held it. Sent only in answer to a sequenced forward (kind 52 or 64) or a forwarded cache op | the batch may be in the log: report it indeterminate; the MQTT listener sends it again under the same sequence to whoever leads now |

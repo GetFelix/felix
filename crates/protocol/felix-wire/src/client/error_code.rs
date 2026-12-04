@@ -192,13 +192,15 @@ impl ErrorCode {
             | ErrorCode::FeatureNotEnabled
             | ErrorCode::StreamHasCommits
             | ErrorCode::BelowBaseline => RetryClass::Fatal,
+            // The group has no claim to settle, and once the record goes out
+            // again a resent ack would settle the new holder's.
+            ErrorCode::StaleClaim => RetryClass::Fatal,
             // A broker learns streams from the control plane, so a promoted
             // broker says "not found" for a stream it is about to serve.
             ErrorCode::NotFound | ErrorCode::Overloaded => RetryClass::RetryAfter,
-            ErrorCode::ShardUnavailable
-            | ErrorCode::Draining
-            | ErrorCode::StaleClaim
-            | ErrorCode::StaleWidth => RetryClass::Retry,
+            ErrorCode::ShardUnavailable | ErrorCode::Draining | ErrorCode::StaleWidth => {
+                RetryClass::Retry
+            }
             ErrorCode::NotLeader => RetryClass::Redirect,
             ErrorCode::QuorumTimeout
             | ErrorCode::LeadershipLost

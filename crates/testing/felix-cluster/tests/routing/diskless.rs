@@ -36,10 +36,6 @@ fn config() -> ClusterConfig {
 #[serial]
 #[tokio::test]
 async fn a_diskless_broker_serves_in_memory_shards_only() {
-    if !felix_cluster::suite_runs_on_raft() {
-        eprintln!("skipped: a broker without durable storage joins only a Raft cluster");
-        return;
-    }
     let cluster = Cluster::start(config()).await.expect("start cluster");
     let nodes = cluster.node_ids();
     let (diskless, disked) = (nodes[3].clone(), nodes[0].clone());

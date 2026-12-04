@@ -200,21 +200,7 @@ async fn fence(State(control): State<Arc<Control>>) -> Answer {
         let _pass = control.placement.lock().await;
         control.hold.store(true, Ordering::SeqCst);
     }
-    if felix_cluster::suite_runs_on_raft() {
-        return fence_raft(&control).await;
-    }
-    let owner = control
-        .cluster
-        .fence_shard(&control.movable_stream)
-        .await
-        .map_err(failed)?;
-    *control.drained.lock().await = Some(owner.clone());
-    // The owner learns of the fence from its assignment feed, a moment after
-    // the control plane wrote it.
-    until_refused(&control.cluster, &owner, &control.movable_stream)
-        .await
-        .map_err(failed)?;
-    Ok(Json(control.target(&owner)))
+    fence_raft(&control).await
 }
 
 /// A Raft shard has no fenced state to hold open: its leader moves by an
@@ -405,23 +391,6 @@ async fn settle_moves(cluster: &Cluster) -> Result<()> {
                 "shard moves did not settle, still moving: {}",
                 moving.join(", ")
             );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn until_refused(cluster: &Cluster, node_id: &str, stream: &str) -> Result<()> {
-    let deadline = Instant::now() + TAKES_EFFECT_WITHIN;
-    loop {
-        if cluster
-            .publish_via(node_id, stream, b"fixture-probe".to_vec())
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("{node_id} kept accepting publishes to {stream}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
