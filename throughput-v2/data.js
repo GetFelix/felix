@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796380304499,
+  "lastUpdate": 1796387253831,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79976,6 +79976,58 @@ window.BENCHMARK_DATA = {
             "range": "13159.53",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1223612.42\nmean: 1226593.32\nstdev: 13159.53\ncv: 1.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c98bc43d632ded00c6968531281cf670957dc554",
+          "message": "test(sim): count a rotation below the log mark as catching ignored flushes (#3643)\n\nThe ignored-flushes twin of raft-power-loss failed on main at a87c82345: seed 1 came back below its log mark and rotated its copy, which the simulator reports as a finding, but the test only accepted lost flushed records or a refused start. A rotation after a power cut of a run that answered only synced writes is the same catch through the durable mark, so the test accepts it too.\n\nSpec-Unaffected: simulator test only",
+          "timestamp": "2026-12-04T12:17:20Z",
+          "tree_id": "30f71502aeae2e89d5583411974cbddee0ef6c64",
+          "url": "https://github.com/GetFelix/felix/commit/c98bc43d632ded00c6968531281cf670957dc554"
+        },
+        "date": 1796387253120,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 352758.51,
+            "range": "8638.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 352758.51\nmean: 354144.14\nstdev: 8638.68\ncv: 2.44%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 352758.51,
+            "range": "8638.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 352758.51\nmean: 354144.14\nstdev: 8638.68\ncv: 2.44%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82517.98,
+            "range": "1035.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82517.98\nmean: 82193.22\nstdev: 1035.48\ncv: 1.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 825179.83,
+            "range": "10354.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 825179.83\nmean: 821932.25\nstdev: 10354.82\ncv: 1.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
