@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796407854074,
+  "lastUpdate": 1796408450554,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102300,6 +102300,72 @@ window.BENCHMARK_DATA = {
             "range": "447.94",
             "unit": "us",
             "extra": "trials: 5\nmedian: 289.00\nmean: 539.80\nstdev: 447.94\ncv: 82.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0837b3c1e8a455c650a894a5701a5639ffacc002",
+          "message": "fix(broker,client): an oversized frame is refused with a typed error naming the limit (#1624) (#3628)\n\n* feat(wire): ErrorDetail carries limit_bytes, with the frame_too_large reason (#1624)\n\n* fix(broker): refuse an oversized frame on an authenticated control stream with a typed error (#1624)\n\n* fix(client): an oversized publish or request is a typed BrokerError naming the limit (#1624)\n\n* docs(errors): frame_too_large and limit_bytes; Python and Node.js show the limit (#1624)\n\n* chore: record that the frame size refusal leaves the model alone\n\nSpec-Unaffected: refusing an oversized frame with a typed error changes only codec limits and error reporting on the control stream; the lease, quorum mark, reports, promotion and handoff are untouched.",
+          "timestamp": "2026-12-04T18:12:08Z",
+          "tree_id": "4eb83d44adfb3c0e6d35dea478f6f258c02eb809",
+          "url": "https://github.com/GetFelix/felix/commit/0837b3c1e8a455c650a894a5701a5639ffacc002"
+        },
+        "date": 1796408416767,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.20\nstdev: 0.84\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 121,
+            "range": "2.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 120.80\nstdev: 2.77\ncv: 2.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 324,
+            "range": "204.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 324.00\nmean: 354.00\nstdev: 204.57\ncv: 57.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 121,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 121.20\nstdev: 0.45\ncv: 0.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 247,
+            "range": "14.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 247.00\nmean: 250.40\nstdev: 14.17\ncv: 5.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 358,
+            "range": "223.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 358.00\nmean: 458.00\nstdev: 223.79\ncv: 48.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
