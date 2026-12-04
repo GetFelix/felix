@@ -191,4 +191,4 @@ The C ABI reports a status per call, not the broker's code, so several codes sha
 | `FELIX_STATUS_SHARD_UNAVAILABLE` | 25 | `shard_unavailable` and `not_leader`. |
 | `FELIX_STATUS_OVERLOADED` | 26 | `overloaded`. |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | 27 | Any code sent with the `outcome_unknown` class. |
-| `FELIX_STATUS_UNSUPPORTED` | 28 | The broker does not advertise atomic commits. |
+| `FELIX_STATUS_UNSUPPORTED` | 28 | The broker did not advertise a feature the call needs, such as head trims or record headers. |
