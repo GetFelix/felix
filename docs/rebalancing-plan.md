@@ -6,9 +6,17 @@ work landed in. Each phase was one pull request and useful on its own. All of
 it has landed; the status row now reads done, with the edges listed under
 [What is left](#what-is-left).
 
-## How a move works
+The plan was built on the replication protocol 0.7 used, and its staged move
+(stage, fence, drain, cut over) went with that protocol. In 0.8 a durable
+shard is a Raft group: placement moves its leader by naming another member,
+which the group's leader hands over to, and moves a copy by swapping one
+member through a Raft membership change ([control-plane.md](control-plane.md),
+"Raft shards"). The sections below describe the plan as it was carried out
+on 0.7.
 
-The control plane moves a shard in steps (`cluster/placement/moves.rs`):
+## How a move worked in 0.7
+
+The control plane moved a shard in steps:
 
 1. **Stage.** The destination is added to the shard's replicas and the leader
    starts shipping it the log.
@@ -19,13 +27,9 @@ The control plane moves a shard in steps (`cluster/placement/moves.rs`):
 4. **Cut over.** The control plane names the destination leader at a new
    generation.
 
-Moves start when a broker is drained (`POST /v1/nodes/{id}/drain`) or when a
-broker leads more than its share of shards.
-
-Every assignment write bumps the shard's generation, including the fence. So the
-old leader sees a fence as a new, draining generation of a shard it already
-holds, not as a release of the current one. Anything that has to happen when a
-broker stops serving a shard must handle both paths.
+Moves started when a broker was drained (`POST /v1/nodes/{id}/drain`) or when
+a broker led more than its share of shards. Every assignment write bumped the
+shard's generation, including the fence.
 
 ## What was wrong beyond the known gaps
 
