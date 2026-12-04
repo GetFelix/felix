@@ -201,3 +201,73 @@ async fn an_initial_addressed_to_the_server_connection_id_does_not_revive_a_kill
         .expect("reply")
         .expect("recv");
 }
+
+/// An upstream that answers every datagram with the port it came from, which
+/// is the flow's upstream socket.
+async fn port_reporter() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = socket.local_addr().expect("upstream addr");
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_DATAGRAM];
+        while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&from.port().to_be_bytes(), from).await;
+        }
+    });
+    addr
+}
+
+/// The upstream port of the flow `socket` is on.
+async fn flow_port(socket: &UdpSocket, to: SocketAddr) -> u16 {
+    socket.send_to(b"which", to).await.expect("send");
+    let mut buf = [0u8; 2];
+    tokio::time::timeout(QUICK, socket.recv_from(&mut buf))
+        .await
+        .expect("an answer")
+        .expect("recv");
+    u16::from_be_bytes(buf)
+}
+
+#[tokio::test]
+async fn a_flow_the_client_went_quiet_on_is_closed() {
+    let idle = Duration::from_millis(200);
+    let link = Interposer::start_with_idle(port_reporter().await, idle)
+        .await
+        .expect("start");
+    let socket = client().await;
+    let first = flow_port(&socket, link.addr()).await;
+
+    tokio::time::sleep(idle * 3).await;
+    // The old socket is closed, so its port can be bound again.
+    std::net::UdpSocket::bind(("127.0.0.1", first)).expect("the idle flow's port is free");
+    // The same client is served again, on a new flow.
+    assert_ne!(flow_port(&socket, link.addr()).await, first);
+}
+
+#[tokio::test]
+async fn a_flow_in_use_outlives_the_idle_window() {
+    let idle = Duration::from_millis(300);
+    let link = Interposer::start_with_idle(port_reporter().await, idle)
+        .await
+        .expect("start");
+    let socket = client().await;
+    let first = flow_port(&socket, link.addr()).await;
+    for _ in 0..8 {
+        tokio::time::sleep(idle / 3).await;
+        assert_eq!(flow_port(&socket, link.addr()).await, first);
+    }
+}
+
+#[tokio::test]
+async fn a_reset_flow_stays_dead_while_its_client_keeps_sending() {
+    let idle = Duration::from_millis(300);
+    let link = Interposer::start_with_idle(echo().await, idle)
+        .await
+        .expect("start");
+    let socket = client().await;
+    assert!(round_trip(&socket, link.addr(), b"before", QUICK).await);
+
+    link.inject(LinkFault::Reset, Duration::ZERO);
+    for _ in 0..8 {
+        assert!(!round_trip(&socket, link.addr(), b"after", idle / 3).await);
+    }
+}
