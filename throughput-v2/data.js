@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796390562085,
+  "lastUpdate": 1796395293910,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80236,6 +80236,58 @@ window.BENCHMARK_DATA = {
             "range": "18381.47",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1231968.05\nmean: 1230868.62\nstdev: 18381.47\ncv: 1.49%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "deeeb06ab74e1cb8f1b91b2883368231810174e7",
+          "message": "storage: an fsync error another sync took is never reported as Ok (#3578) (#3631)\n\n* storage: no durable bound on a sync whose error another sync took (#3578)\n\nLinux reports a writeback error to one fsync of a file. Three paths let\na second sync of the same file pass and report a durable bound before\nthe sync that took the error had poisoned the log:\n\n- FrameStore: `sync_through` and `close` held `sync_turn` in the\n  future, so a caller that stopped waiting let a second flush start\n  beside a blocking `sync_now` still running. The blocking task now owns\n  the turn until the sync returns.\n- FrameStore: building a spare syncs the directory with no turn held,\n  and a failure there only logged a warning. It now poisons the log\n  under `syncing` held shared, and a flush that finished a seal takes\n  `syncing` exclusively before it raises the bound.\n- DiskLog: a background seal syncs the retired segment beside a flush's\n  sync of it. Seal syncs (background and inline) are counted until\n  their failure is recorded, and a flush waits for none to be running\n  before it reports.\n\nRegression tests fail with each fix reverted. A seal test hook that\nblocked on a recv while holding its mutex is moved to take first.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft and storage models do not model fsync error reporting\n\n* storage: a log directory's sync fails once any sync of it has failed (#3578)\n\nA log's directory is synced by a seal's rename, new and spare segments,\nthe vote, the commit id and other state files, with no lock in common.\nLinux reports a writeback error to one fsync, so a vote's sync could pass\nafter a seal's or spare's took the error, before that path poisoned the\nlog: the vote is granted, a power cut drops its rename, and the node can\nvote twice in one term. DiskLog's ballot has the same shape beside a\nbackground roll's or a snapshot's directory sync.\n\n`io::sync_dir` now tracks each log directory (from `DiskLog::open` and\n`FrameStore::open`): a sync that passes waits for every sync of the\ndirectory that started before it ended, and fails if any sync of it has\nfailed since the open. This replaces the `syncing` hold the spare build\nand the seal's raise took. FrameStore also poisons on a failed sync while\nsaving the vote or the commit id.\n\nA failed directory sync of a cache snapshot is no longer retried; the\ntest and docs say so.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting\n\n* storage: keep a frame log's failed directory sync across reopen (#3578)\n\nThe tracker now holds each open log's directory and, after its log is\ndropped, only a directory whose sync failed. A frame log opened again at\nthe same path keeps that failure, since its open rewrites nothing the\nfailure may have dropped; a record log's open starts clean, as it cuts a\npoisoned log back to its durable mark. Removing a directory or moving it\naside (as a rotation does) forgets it, and so does a simulated reboot.\n\nA cache snapshot whose directory sync fails now poisons the shard's log,\nas any failed flush of it does.\n\nTests: overlapping syncs of one directory in both orders, the tracker's\nlifecycle, and a frame log reopened after a failed directory sync, then\nafter the directory was removed.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting\n\n* storage: a log opened again waits for the old log's directory syncs (#3578)\n\nA closed DiskLog's clones, or a frame log dropped mid-seal, can still sync\nthe directory after a new log opens there. The tracker now carries those\nin-flight syncs and records their failures for the new owner.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting\n\n* storage: an old log's sync keeps waiting for the syncs it overlapped (#3578)\n\nA sync that passed and waits on an earlier sync of the directory no longer\nreturns Ok when a new log opens there. It waits on those syncs by ticket and\nfails if one failed, even when the new log's open cleared the failure, so a\ncache snapshot synced by a closed log's clone is not counted durable on a\nsync that passed beside the one-time EIO.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting\n\n* storage: track a closed log's directory syncs and a sync dropped mid-way (#3578)\n\nA record log opened over a closed, poisoned one now starts clean while a\nclone of the old log lives: its open cut back to the durable mark, and an\nold sync that overlapped the failure still fails on its own ticket. The\ntracker counts live handles instead of one owner, so a closed log's syncs\nstay tracked after a newer log there is dropped. A sync dropped before it\nfinished, as when its caller panics, counts as failed instead of leaving\nlater syncs waiting forever.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting\n\n* storage: a record log's reopen clears an old failure only once it recovers (#3578)\n\nThe open's own syncs are trusted while it recovers, on its thread. Every\nother sync, such as a closed log's clone syncing a cache snapshot, still\nsees the failure until recovery is through, so an open that fails leaves\nit standing.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting\n\n* perf(storage): keep the directory sync tracker off the commit write's cost (#3578)\n\nThe tracker's map was keyed by Path, which compares component by\ncomponent, so each tracked directory sync and each rename cost tens of\nthousands of instructions; a Raft shard writes its commit file about once\nper publish at the gate's pace. Keys are now the path's bytes, normalized\nonly when spelled oddly, and shared with tickets by Arc. Running syncs sit\nin a Vec, ids only grow, and a sync with nothing earlier running looks its\ndirectory up once. A state file's rename renames a file, so it forgets no\ndirectory's syncs.\n\nSpec-Unaffected: storage-local fsync error handling; the Raft models do not model fsync error reporting",
+          "timestamp": "2026-12-04T14:29:40Z",
+          "tree_id": "b88f5d9be12dee5bef4d62d434714e2913cb2077",
+          "url": "https://github.com/GetFelix/felix/commit/deeeb06ab74e1cb8f1b91b2883368231810174e7"
+        },
+        "date": 1796395293172,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 419842.83,
+            "range": "24697.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419842.83\nmean: 428775.68\nstdev: 24697.46\ncv: 5.76%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 419842.83,
+            "range": "24697.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419842.83\nmean: 428775.68\nstdev: 24697.46\ncv: 5.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 101240.5,
+            "range": "343.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 101240.50\nmean: 101425.66\nstdev: 343.70\ncv: 0.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1012405.04,
+            "range": "3437.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1012405.04\nmean: 1014256.59\nstdev: 3437.05\ncv: 0.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
