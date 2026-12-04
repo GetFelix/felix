@@ -1355,9 +1355,7 @@ A commit is an array of `FelixCommitOp` (`FELIX_COMMIT_PUBLISH`,
 record on the shard that owns an entity. Every reader sees the event at the
 commit's offset and the state it wrote at the same version. It must hold exactly
 one event, and every operation must name that event's stream. Anything else is
-`FELIX_STATUS_INVALID_ARGUMENT` at the call, and the callback never runs. A
-broker that does not serve commits completes the call with
-`FELIX_STATUS_UNSUPPORTED`.
+`FELIX_STATUS_INVALID_ARGUMENT` at the call, and the callback never runs.
 
 ```c
 static void on_commit(void *user_data, FelixStatus status, const char *message,
@@ -1406,8 +1404,7 @@ publish, enqueue or put. Everything is copied before the call returns.
   commits were routed by.
 
 Commits are writes, so a late cancel is `FELIX_STATUS_OUTCOME_UNKNOWN` and the
-commit is not sent again. `FELIX_STATUS_UNSUPPORTED` means the broker does not
-advertise commits and nothing was sent. The semantics are in
+commit is not sent again. The semantics are in
 [Atomic Commits](/features/atomic-commits/).
 
 ### Trimming a shard's head
@@ -1466,7 +1463,6 @@ already stood at or past `before`.
 
 | Status | Meaning | Retry |
 | --- | --- | --- |
-| `FELIX_STATUS_UNSUPPORTED` | the broker did not advertise head trims; nothing was sent | never |
 | `FELIX_STATUS_AUTH` | the token lacks `stream.trim` | never |
 | `FELIX_STATUS_ERROR` | the fleet has not finalized head trims, the stream holds atomic commits, `before` is past `expected_offset`, or the stream is not durable; the message names which | not until fixed |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |
@@ -1883,7 +1879,7 @@ is not one is `FELIX_STATUS_INVALID_ARGUMENT`. `FelixSubscriptionFilter.size` is
 | `FELIX_STATUS_SHARD_UNAVAILABLE` | 25 | no broker can serve the shard, usually while it moves; nothing applied | yes |
 | `FELIX_STATUS_OVERLOADED` | 26 | the broker is shedding load; nothing applied | yes, after a pause |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | 27 | the write may or may not have been applied | only if idempotent |
-| `FELIX_STATUS_UNSUPPORTED` | 28 | the broker does not advertise atomic commits; nothing sent | no |
+| `FELIX_STATUS_UNSUPPORTED` | 28 | the broker did not advertise record headers; nothing sent | no |
 
 These are the same classes as the
 [other clients' errors](/clients/python/#errors-you-can-act-on).

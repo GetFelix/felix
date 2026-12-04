@@ -121,8 +121,6 @@ fn a_commit_refusal_is_its_own_class() {
     assert_eq!(classify(&split).kind, Kind::NotOnOwningShard);
     let count = anyhow::Error::new(felix_client::CommitError::EventCount(2));
     assert_eq!(classify(&count).kind, Kind::EventCount);
-    let old = anyhow::Error::new(felix_client::CommitError::Unsupported);
-    assert_eq!(classify(&old).kind, Kind::Commit);
 }
 
 /// An auth error is recognised by its type, so a message that says nothing
@@ -170,12 +168,6 @@ fn a_publish_refusal_is_its_own_class_and_keeps_its_reason() {
         assert_eq!(classified.kind, Kind::PublishRefused);
         assert_eq!(classified.refusal.map(|r| r.reason), Some(reason));
     }
-}
-
-#[test]
-fn a_trim_the_client_would_not_send_is_its_own_class() {
-    let err = anyhow::Error::from(felix_client::TrimError::Unsupported).context("trim_before");
-    assert_eq!(classify(&err).kind, Kind::Trim);
 }
 
 #[test]

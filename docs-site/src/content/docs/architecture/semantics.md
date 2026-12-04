@@ -652,10 +652,14 @@ quotas:
 Within a single broker:
 
 - On a durable stream, fanout happens after the commit settles the order, so
-  messages fan out in that order. On an in-memory stream fanout is not ordered
-  against concurrent publishes: two publishers racing can append in one order
-  and fan out in the other, so two subscribers of the same in-memory stream can
-  see that pair differently
+  messages fan out in that order. On a cluster that has finalized
+  `raft_memory_shards`, as a new cluster does, an in-memory stream fans out in
+  its memory group's log order too: a publish holds the group's write order
+  from its append until its fanout is done. Anywhere else, a standalone broker
+  included, an in-memory stream's fanout is not ordered against concurrent
+  publishes: two publishers racing can append in one order and fan out in the
+  other, so two subscribers of the same in-memory stream can see that pair
+  differently
 - A cache key has a single writer, so there are no torn writes
 - Subscriptions have independent queues, so they do not affect each other
 

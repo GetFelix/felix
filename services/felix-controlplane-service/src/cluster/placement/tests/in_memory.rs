@@ -520,6 +520,52 @@ async fn every_owner_change_takes_a_new_generation() {
     assert_eq!(current(&store).await.generation, third.generation);
 }
 
+/// **A shard its owner closed to move onto a memory group is named again at
+/// the next generation**, on the same owner, so its new group never starts
+/// empty under the generation the old path served. A report of an older
+/// generation, or from another broker, changes nothing.
+#[tokio::test]
+async fn a_shard_closed_for_its_memory_group_is_named_again_at_a_new_generation() {
+    let store = cluster(&["broker-a", "broker-b", "broker-c"]).await;
+    store
+        .create_stream(in_memory("ticks", 1, 1))
+        .await
+        .expect("stream");
+    reconcile_once(&store, &Default::default(), MovePolicy::default()).await;
+    let served = current(&store).await;
+    let report = |generation| crate::api::types::ReleasedShard {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "ticks".to_string(),
+        shard: 0,
+        generation,
+    };
+    let other = ["broker-a", "broker-b", "broker-c"]
+        .into_iter()
+        .find(|node| *node != served.leader)
+        .expect("another broker");
+    let placed = place_released(&store, other, &[report(served.generation)])
+        .await
+        .expect("checked");
+    assert_eq!(placed, 0, "another broker's report moved the shard");
+
+    let placed = place_released(&store, &served.leader, &[report(served.generation)])
+        .await
+        .expect("placed");
+    assert_eq!(placed, 1);
+    let again = current(&store).await;
+    assert_eq!(again.leader, served.leader);
+    assert_ne!(again.state, ShardState::Draining);
+    assert!(again.generation > served.generation, "{served:?} {again:?}");
+
+    // The same report again is stale: one new generation, not one a beat.
+    let placed = place_released(&store, &served.leader, &[report(served.generation)])
+        .await
+        .expect("checked");
+    assert_eq!(placed, 0);
+    assert_eq!(current(&store).await.generation, again.generation);
+}
+
 async fn current(store: &crate::store::memory::InMemoryStore) -> ShardAssignment {
     store
         .list_shard_assignments()

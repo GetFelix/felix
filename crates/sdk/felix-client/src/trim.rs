@@ -22,12 +22,3 @@ pub enum ConditionalTrim {
     /// written. After a trim that timed out, this can mean the trim landed.
     Refused { tail: u64 },
 }
-
-/// Why a trim was refused before it was sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum TrimError {
-    /// The broker did not advertise `FEATURE_HEAD_TRIM`, so it has no
-    /// `trim_before`.
-    #[error("this broker does not support head trims")]
-    Unsupported,
-}

@@ -320,6 +320,47 @@ impl<R: PeerRequester + Send + Sync + 'static> EngineShards for EngineMatch<R> {
         }
     }
 
+    fn runs_memory(&self) -> Option<bool> {
+        self.inner
+            .as_ref()
+            .map_or(Some(false), |inner| inner.runs_memory())
+    }
+
+    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
+        if let Some(inner) = &self.inner {
+            inner.memory_superseded(served);
+        }
+    }
+
+    fn serve_memory<'a>(
+        &'a self,
+        assignments: &'a HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        match &self.inner {
+            Some(inner) => inner.serve_memory(assignments),
+            None => Box::pin(std::future::ready(())),
+        }
+    }
+
+    fn memory_reads(
+        &self,
+        key: &ShardKey,
+    ) -> Option<Result<u64, felix_replication::raft::MemoryRefusal>> {
+        self.inner.as_ref()?.memory_reads(key)
+    }
+
+    fn memory_servable(&self) -> Vec<(ShardKey, u64)> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |inner| inner.memory_servable())
+    }
+
+    fn released_memory(&self) -> Vec<(ShardKey, u64)> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |inner| inner.released_memory())
+    }
+
     fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>) {
         if let Some(inner) = &self.inner {
             inner.answered(as_of, checkpoint);

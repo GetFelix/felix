@@ -222,10 +222,25 @@ impl IngressRouter {
     /// The in-memory shards released from this broker and closed here, for
     /// the heartbeat. Empty until the feed runs.
     pub(crate) fn released_memory_shards(&self) -> Vec<(ShardKey, u64)> {
-        self.memory
+        let mut released = self
+            .memory
             .get()
             .map(|memory| memory.released())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(engine) = self.engine_shards.get() {
+            released.extend(engine.released_memory());
+            released.sort();
+        }
+        released
+    }
+
+    /// [`EngineShards::memory_reads`] of the engine that serves `key` in
+    /// memory here: `None` when none does.
+    pub(crate) fn engine_memory_reads(
+        &self,
+        key: &ShardKey,
+    ) -> Option<Result<u64, felix_replication::raft::MemoryRefusal>> {
+        self.engine_shards.get()?.memory_reads(key)
     }
 
     /// Where another engine sends `key`, when one runs it here. A local
@@ -935,6 +950,55 @@ pub trait EngineShards: Send + Sync {
     /// assignment feed's head.
     fn follow_lease(&self, lease: Arc<crate::cluster::lease::LeaseState>);
 
+    /// Decide, for this feed pass, whether this engine serves the in-memory
+    /// stream shards, or `None` when neither it nor `shards::memory` may
+    /// serve them yet. Read once a pass, before [`Self::serve_memory`].
+    fn runs_memory(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    /// The generations `shards::memory` served each shard at, as it hands
+    /// them over in the pass that switches. The engine opens none of them
+    /// at those generations, since its groups start empty.
+    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
+        let _ = served;
+    }
+
+    /// Serve the in-memory stream shards in `assignments`, every one of
+    /// this pass's feed, and close any other it serves. Called each pass
+    /// [`Self::runs_memory`] said yes, after `shards::memory` has closed
+    /// what it held.
+    fn serve_memory<'a>(
+        &'a self,
+        assignments: &'a HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let _ = assignments;
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Whether a new reader of `key` is served, when this engine serves it
+    /// in memory here: the generation, or why not. `None` otherwise.
+    fn memory_reads(
+        &self,
+        key: &ShardKey,
+    ) -> Option<Result<u64, felix_replication::raft::MemoryRefusal>> {
+        let _ = key;
+        None
+    }
+
+    /// The in-memory shards this engine serves here, with their generations.
+    fn memory_servable(&self) -> Vec<(ShardKey, u64)> {
+        Vec::new()
+    }
+
+    /// The in-memory shards released from this broker whose groups have
+    /// closed here, by the release's generation, and the ones held back
+    /// for a new generation ([`Self::memory_superseded`]), by the one
+    /// they were served at.
+    fn released_memory(&self) -> Vec<(ShardKey, u64)> {
+        Vec::new()
+    }
+
     /// Called after each [`Self::take`] with the view it was given: the
     /// instant the request that fetched it started, and the feed sequence
     /// it reached.
@@ -1094,11 +1158,19 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 }
                 None => Taken::new(),
             };
+            // Once the fleet has finalized `raft_memory_shards`, the engine
+            // serves the in-memory shards and `shards::memory` closes what
+            // it held. Decided once, so both agree for the whole pass.
+            let memory_path = match (&engine_shards, &memory) {
+                (Some(engine), Some(_)) => engine.runs_memory(),
+                _ => Some(false),
+            };
+            let engine_memory = engine_shards.as_ref().filter(|_| memory_path == Some(true));
             // After the Raft engine took the durable ones, so only in-memory
             // shards are left to take. None of them reaches the lifecycle
             // below.
             let in_memory = match &memory {
-                Some(memory) => memory.take(&mut assignments),
+                Some(memory) => memory.take(&mut assignments, memory_path == Some(false)),
                 None => HashMap::default(),
             };
 
@@ -1128,10 +1200,31 @@ pub fn spawn_feed<L: ControlPlaneLink>(
             )
             .await;
             if let Some(memory) = &memory {
-                memory.apply(&in_memory).await;
+                match (engine_memory, memory_path) {
+                    // Closed by `shards::memory` first, so the engine opens
+                    // each group with nothing else holding the shard.
+                    (Some(engine), _) => {
+                        engine.memory_superseded(&memory.servable());
+                        memory.apply(&HashMap::default()).await;
+                        engine.serve_memory(&in_memory).await;
+                    }
+                    // The engine closes whatever it still serves first, in
+                    // case the fleet turned the feature off again.
+                    (None, Some(false)) => {
+                        if let Some(engine) = &engine_shards {
+                            engine.serve_memory(&HashMap::default()).await;
+                        }
+                        memory.apply(&in_memory).await;
+                    }
+                    // Undecided: neither path has served anything yet.
+                    (None, _) => {}
+                }
                 // Routed like any other shard, so every broker forwards to
-                // the owner.
-                assignments.extend(in_memory);
+                // the owner. Not while undecided, as nothing here serves
+                // them.
+                if memory_path.is_some() {
+                    assignments.extend(in_memory);
+                }
             }
             let newest = Arc::clone(&fetched.borrow_and_update());
             if !Arc::ptr_eq(&newest, &catalog) {
