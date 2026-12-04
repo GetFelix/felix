@@ -11,6 +11,7 @@ mod diskless;
 mod explicit_shard;
 mod forwarded_quorum;
 mod generation_start;
+mod handover_window;
 mod in_memory;
 mod internal;
 mod jump_hash;

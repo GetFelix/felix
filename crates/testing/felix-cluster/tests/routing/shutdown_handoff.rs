@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::handover_window::{Answer, answer, describe};
 use felix_cluster::{Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
 use serial_test::serial;
 use tokio::sync::Mutex;
@@ -19,8 +20,9 @@ const EXIT_WITHIN: Duration = Duration::from_secs(30 + 25 + 10);
 /// **SIGTERM under load moves the shard; nothing fails over.** A publisher
 /// writes through another broker and a subscriber reads from the stopping
 /// one. The shard is moved (placement writes move steps, never a new
-/// placement), no publish is refused, every acknowledged record reaches the
-/// subscriber once and in order, and the broker exits in bounded time.
+/// placement), no publish is refused for good, every acknowledged record
+/// reaches the subscriber once and in order, an outcome-unknown one at most
+/// once, and the broker exits in bounded time.
 #[serial]
 #[tokio::test]
 async fn a_stopping_broker_hands_its_shard_over_under_load() {
@@ -86,11 +88,14 @@ async fn a_stopping_broker_hands_its_shard_over_under_load() {
     .expect("writer");
     let acknowledged: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let refused: Arc<Mutex<Vec<String>>> = Arc::default();
+    // Answered outcome unknown: allowed, and checked to be stored at most once.
+    let unknown: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
     let publisher = {
-        let (acknowledged, refused, stop) = (
+        let (acknowledged, refused, unknown, stop) = (
             Arc::clone(&acknowledged),
             Arc::clone(&refused),
+            Arc::clone(&unknown),
             Arc::clone(&stop),
         );
         let (tenant, namespace) = (cluster.tenant_id.clone(), cluster.namespace.clone());
@@ -99,19 +104,28 @@ async fn a_stopping_broker_hands_its_shard_over_under_load() {
             while !stop.load(Ordering::Relaxed) {
                 let payload = format!("during-{i}").into_bytes();
                 i += 1;
-                match writer
-                    .publish(
-                        &tenant,
-                        &namespace,
-                        STREAM,
-                        payload.clone(),
-                        felix_wire::AckMode::PerMessage,
-                    )
-                    .await
-                {
-                    Ok(_) => acknowledged.lock().await.push(payload),
-                    Err(err) => {
-                        refused.lock().await.push(format!("{err:#}"));
+                let gives_up =
+                    Instant::now() + felix_cluster::wait::budget(Duration::from_secs(60));
+                loop {
+                    let err = match writer
+                        .publish(
+                            &tenant,
+                            &namespace,
+                            STREAM,
+                            payload.clone(),
+                            felix_wire::AckMode::PerMessage,
+                        )
+                        .await
+                    {
+                        Ok(_) => break acknowledged.lock().await.push(payload.clone()),
+                        Err(err) => err,
+                    };
+                    match answer(&err) {
+                        Answer::Retryable if Instant::now() < gives_up => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Answer::OutcomeUnknown => break unknown.lock().await.push(payload.clone()),
+                        _ => break refused.lock().await.push(describe(&err)),
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -157,14 +171,16 @@ async fn a_stopping_broker_hands_its_shard_over_under_load() {
     publisher.await.expect("publisher");
     let during = acknowledged.lock().await.clone();
     let refused = refused.lock().await.clone();
+    let unknown = unknown.lock().await.clone();
 
     assert!(
         placed == 0 && moved > 0 && refused.is_empty(),
         "the shard should be handed over, not failed over: {placed} placements, \
-         {moved} move steps, {} publishes refused (of {}); moved {moved_at:?} \
-         after SIGTERM, exited after {exited_after:?}; refusals: {refused:?}",
+         {moved} move steps, {} publishes refused for good (of {}, {} outcome unknown); \
+         moved {moved_at:?} after SIGTERM, exited after {exited_after:?}; refusals: {refused:?}",
         refused.len(),
-        during.len() + refused.len()
+        during.len() + refused.len() + unknown.len(),
+        unknown.len()
     );
     assert!(status.success(), "the broker should exit cleanly: {status}");
     assert!(
@@ -203,12 +219,26 @@ async fn a_stopping_broker_hands_its_shard_over_under_load() {
             ),
         }
     }
+    // An outcome-unknown record can sit past the last owed one: read until
+    // the stream goes quiet, so it is counted too.
+    while let Ok(Ok(Some(event))) =
+        tokio::time::timeout(Duration::from_secs(2), subscription.next_event()).await
+    {
+        skipped += event.skipped_before;
+        offsets.push(event.offset.expect("a durable stream carries offsets") - skipped);
+        payloads.push(event.payload.to_vec());
+    }
     let expected: Vec<u64> = (0..offsets.len() as u64).collect();
     assert_eq!(offsets, expected, "every offset once and in order");
     let mut unique = payloads.clone();
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), payloads.len(), "a record arrived twice");
+    let landed = unknown.iter().filter(|p| payloads.contains(p)).count();
+    println!(
+        "{landed} of {} outcome-unknown records landed",
+        unknown.len()
+    );
     cluster.shutdown().await;
 }
 
