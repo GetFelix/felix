@@ -7,6 +7,10 @@
 //! [`Interposer::inject`] then breaks those flows in one of three ways (see
 //! [`LinkFault`]).
 //!
+//! A flow the client has not sent on for [`FLOW_IDLE`] is closed and its
+//! socket released, so a long suite does not hold one descriptor per
+//! connection it ever opened.
+//!
 //! QUIC runs over UDP and encrypts everything a middlebox could forge, so there
 //! is no RST to send: a client learns that a flow is gone from its idle
 //! timeout, or from the broker answering on a new one. What differs between
@@ -28,6 +32,11 @@ use tokio::time::Instant;
 
 /// Large enough for any UDP datagram, so nothing is truncated on the way.
 const MAX_DATAGRAM: usize = 65_536;
+
+/// How long a flow outlives the client's last datagram. Well past the
+/// transport's 6-second idle timeout, so the connection on it is already
+/// gone: a live one sends keep-alives every 2 seconds.
+const FLOW_IDLE: Duration = Duration::from_secs(30);
 
 /// What a fault step does to the link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +76,10 @@ pub struct Interposer {
 impl Interposer {
     /// Listen on a fresh loopback port and forward to `upstream`.
     pub async fn start(upstream: SocketAddr) -> Result<Self> {
+        Self::start_with_idle(upstream, FLOW_IDLE).await
+    }
+
+    async fn start_with_idle(upstream: SocketAddr, idle: Duration) -> Result<Self> {
         let listener = UdpSocket::bind("127.0.0.1:0")
             .await
             .context("bind the interposer")?;
@@ -79,7 +92,12 @@ impl Interposer {
             discards: Mutex::new(HashMap::new()),
         });
         let (stop, stopped) = watch::channel(false);
-        tokio::spawn(serve(Arc::new(listener), Arc::clone(&shared), stopped));
+        tokio::spawn(serve(
+            Arc::new(listener),
+            Arc::clone(&shared),
+            stopped,
+            idle,
+        ));
         Ok(Self { addr, shared, stop })
     }
 
@@ -192,14 +210,28 @@ struct Flow {
     /// Initials are addressed to one of these, so they are not a new connection.
     server_scids: Arc<Mutex<HashSet<Vec<u8>>>>,
     to_upstream: mpsc::UnboundedSender<Queued>,
+    /// When the client last sent on the flow, whether or not it was forwarded.
+    last_seen: Instant,
+    /// Dropping it ends the flow's tasks, which closes its upstream socket.
+    _open: watch::Sender<()>,
 }
 
-async fn serve(listener: Arc<UdpSocket>, shared: Arc<Shared>, mut stopped: watch::Receiver<bool>) {
+async fn serve(
+    listener: Arc<UdpSocket>,
+    shared: Arc<Shared>,
+    mut stopped: watch::Receiver<bool>,
+    idle: Duration,
+) {
     let mut flows: HashMap<SocketAddr, Flow> = HashMap::new();
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut sweep = tokio::time::interval(idle / 2);
     loop {
         let (len, source) = tokio::select! {
             _ = stopped.changed() => return,
+            _ = sweep.tick() => {
+                close_idle(&mut flows, &shared, idle);
+                continue;
+            }
             received = listener.recv_from(&mut buf) => match received {
                 Ok(received) => received,
                 // A reset from an earlier send, on platforms that report one.
@@ -219,9 +251,9 @@ async fn serve(listener: Arc<UdpSocket>, shared: Arc<Shared>, mut stopped: watch
             shared.flush_discards(|flow| flow == label || flow == format!("replies to {source}"));
             flows.remove(&source);
         }
-        let flow = match flows.get(&source) {
+        let flow = match flows.get_mut(&source) {
             Some(flow) => flow,
-            None => match open(source, &listener, &shared, stopped.clone()).await {
+            None => match open(source, &listener, &shared).await {
                 Ok(mut flow) => {
                     flow.initial_dcid = initial_dcid(datagram).map(<[u8]>::to_vec);
                     flows.entry(source).or_insert(flow)
@@ -231,10 +263,26 @@ async fn serve(listener: Arc<UdpSocket>, shared: Arc<Shared>, mut stopped: watch
                 Err(_) => continue,
             },
         };
+        flow.last_seen = Instant::now();
         if let Some(due) = shared.verdict(&source.to_string(), flow.generation) {
             let _ = flow.to_upstream.send((due, buf[..len].to_vec()));
         }
     }
+}
+
+/// Close every flow the client has been silent on for `idle`. Datagrams a
+/// fault discards still count, so a flow killed by a reset stays dead for as
+/// long as its client keeps trying.
+fn close_idle(flows: &mut HashMap<SocketAddr, Flow>, shared: &Shared, idle: Duration) {
+    let now = Instant::now();
+    flows.retain(|source, flow| {
+        if now.duration_since(flow.last_seen) < idle {
+            return true;
+        }
+        let label = source.to_string();
+        shared.flush_discards(|flow| flow == label || flow == format!("replies to {source}"));
+        false
+    });
 }
 
 /// The destination connection ID of a QUIC v1 Initial, or `None` for any other
@@ -264,12 +312,7 @@ fn long_header_scid(datagram: &[u8]) -> Option<&[u8]> {
 
 /// Start a flow for `source`: its own upstream socket, a queue each way, and a
 /// reader for replies.
-async fn open(
-    source: SocketAddr,
-    listener: &Arc<UdpSocket>,
-    shared: &Arc<Shared>,
-    stopped: watch::Receiver<bool>,
-) -> Result<Flow> {
+async fn open(source: SocketAddr, listener: &Arc<UdpSocket>, shared: &Arc<Shared>) -> Result<Flow> {
     let upstream = Arc::new(
         UdpSocket::bind("127.0.0.1:0")
             .await
@@ -277,6 +320,8 @@ async fn open(
     );
     let generation = shared.generation();
     let server_scids = Arc::new(Mutex::new(HashSet::new()));
+    // Closes when the flow is dropped, or the whole interposer with it.
+    let (open, stopped) = watch::channel(());
 
     let (to_upstream, queue) = mpsc::unbounded_channel();
     tokio::spawn(deliver(queue, stopped.clone(), {
@@ -315,6 +360,8 @@ async fn open(
         initial_dcid: None,
         server_scids,
         to_upstream,
+        last_seen: Instant::now(),
+        _open: open,
     })
 }
 
@@ -326,7 +373,7 @@ async fn replies(
     server_scids: Arc<Mutex<HashSet<Vec<u8>>>>,
     to_source: mpsc::UnboundedSender<Queued>,
     shared: Arc<Shared>,
-    mut stopped: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<()>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     loop {
@@ -354,7 +401,7 @@ async fn replies(
 /// Send each queued datagram once its time comes, in order.
 async fn deliver<F, Fut>(
     mut queue: mpsc::UnboundedReceiver<Queued>,
-    mut stopped: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<()>,
     mut send: F,
 ) where
     F: FnMut(Vec<u8>) -> Fut,

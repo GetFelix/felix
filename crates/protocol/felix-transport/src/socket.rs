@@ -1,6 +1,7 @@
 //! The UDP socket under an endpoint, and what the OS actually granted it.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -56,15 +57,15 @@ pub(crate) fn effective_udp_buffer_bytes(socket: &std::net::UdpSocket) -> usize 
 /// to raise these to 26 MiB before any other number meant anything.
 ///
 /// Nothing here can fix it -- the limit belongs to the host -- so the only
-/// useful thing is to stop it being silent. Once per endpoint, at `warn`,
+/// useful thing is to stop it being silent. Once per process, at `warn`,
 /// naming the sysctls: a broker that is quietly at a fortieth of its capacity
-/// should not look identical to one that is not.
+/// should not look identical to one that is not. The limit is the host's, so
+/// every later endpoint would only repeat it, and a process that opens many
+/// (a test fixture, a client per connection) would bury its other output.
 pub(crate) fn warn_if_udp_buffers_were_clamped(socket: &std::net::UdpSocket, requested: usize) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
     let granted = effective_udp_buffer_bytes(socket);
-    // Half is the threshold rather than any shortfall: the bind loop above
-    // halves on rejection, so landing one step down is the mechanism working,
-    // not the host being untuned.
-    if granted == 0 || granted >= requested / 2 {
+    if !first_clamped(granted, requested, &WARNED) {
         return;
     }
     tracing::warn!(
@@ -75,3 +76,16 @@ pub(crate) fn warn_if_udp_buffers_were_clamped(socket: &std::net::UdpSocket, req
          net.core.rmem_max and net.core.wmem_max (perf sessions use 26 MiB)",
     );
 }
+
+/// Whether `granted` is a clamp worth reporting and `warned` has not seen one
+/// yet. An endpoint that got what it asked for does not use up the warning.
+fn first_clamped(granted: usize, requested: usize, warned: &AtomicBool) -> bool {
+    // Half is the threshold rather than any shortfall: the bind loop above
+    // halves on rejection, so landing one step down is the mechanism working,
+    // not the host being untuned.
+    let clamped = granted != 0 && granted < requested / 2;
+    clamped && !warned.swap(true, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests;
