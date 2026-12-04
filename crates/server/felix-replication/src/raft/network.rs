@@ -353,6 +353,11 @@ pub(crate) struct Router {
 #[error("the answer was to another kind of message")]
 struct WrongReply;
 
+#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+#[derive(Debug, thiserror::Error)]
+#[error("a voter change withheld from this member (fault injection)")]
+struct Withheld;
+
 impl Router {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -590,13 +595,36 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
         rpc: AppendEntriesRequest<ShardTypes>,
         option: RPCOption,
     ) -> Result<AppendResult<ShardTypes>, RPCError<ShardTypes>> {
-        match self
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        let mut rpc = rpc;
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        let carries = match super::withhold::cut(&target, &mut rpc.entries) {
+            super::withhold::Cut::Untouched => None,
+            super::withhold::Cut::Carries(at) => Some((at, Arc::clone(&target.broker))),
+            super::withhold::Cut::Withheld => {
+                metrics::counter!(super::withhold::WITHHELD_TOTAL, "to" => target.broker.to_string())
+                    .increment(1);
+                if rpc.entries.is_empty() {
+                    return Err(Unreachable::new(&Withheld).into());
+                }
+                None
+            }
+        };
+        let answer = match self
             .call(target, group_id, Request::Append(rpc), &option)
             .await?
         {
             Reply::Append(result) => Ok(result),
             _ => Err(wrong_reply()),
+        };
+        #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+        if let (Some((at, to)), Ok(Ok(Some(acked)))) = (carries, &answer)
+            && *acked >= at
+        {
+            metrics::counter!(super::withhold::DELIVERED_TOTAL, "to" => to.to_string())
+                .increment(1);
         }
+        answer
     }
 
     async fn vote(

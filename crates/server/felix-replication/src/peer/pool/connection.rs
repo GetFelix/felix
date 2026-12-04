@@ -512,33 +512,23 @@ impl Drop for PeerConnection {
 ///
 /// Forwards wait on a quorum, and a quorum waits on replication, so the two
 /// never share a stream. Nothing relies on a stream's order for anything but
-/// framing: the replication driver keeps at most one exchange outstanding per
-/// follower and log, so round-robin within a class cannot reorder a shard.
+/// framing: a Raft append that carries entries keeps to its group's lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneClass {
-    /// The handshake, fences, tail fetches, pre-votes, pings, and Raft
-    /// messages that carry no entries: one stream
-    /// no forward shares, since a ping queued behind one would read as a dead
-    /// leader. The listener answers these as they finish, so a slow fence does
-    /// not hold up the rest either.
+    /// The handshake, pings, and Raft messages that carry no entries: one
+    /// stream no forward shares, since a ping queued behind one would read as
+    /// a dead leader. The listener answers these as they finish.
     Control,
     /// Forwarded publishes and cache operations.
     Forward,
-    /// Everything else: records, bootstraps and rebuilds for every log, and
-    /// Raft appends that carry entries.
+    /// Everything else: Raft appends that carry entries.
     Replication,
 }
 
 impl LaneClass {
     pub(crate) fn of(message: &InternalMessage) -> Self {
         match message {
-            InternalMessage::Hello(_)
-            | InternalMessage::Fence(_)
-            | InternalMessage::SealFence(_)
-            | InternalMessage::SealAck(_)
-            | InternalMessage::PreVote(_)
-            | InternalMessage::ReplicateFetch(_)
-            | InternalMessage::Ping(_) => Self::Control,
+            InternalMessage::Hello(_) | InternalMessage::Ping(_) => Self::Control,
             InternalMessage::Raft(call)
                 if call.body.get(1) == Some(&super::super::RAFT_APPEND_ENTRIES) =>
             {
@@ -572,28 +562,6 @@ fn raft_lane(message: &InternalMessage) -> Option<usize> {
 pub(super) fn with_correlation(message: InternalMessage, correlation_id: u64) -> InternalMessage {
     use felix_wire::internal::*;
     match message {
-        InternalMessage::SealFence(mut m) => {
-            m.fence.correlation_id = correlation_id;
-            InternalMessage::SealFence(m)
-        }
-        InternalMessage::SealFenceOk(mut m) => {
-            m.ok.correlation_id = correlation_id;
-            InternalMessage::SealFenceOk(m)
-        }
-        InternalMessage::SealAck(m) => InternalMessage::SealAck(SealAck {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::SealAckOk(m) => InternalMessage::SealAckOk(SealAckOk {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::FromCopy(FromCopy { copy, message }) => {
-            InternalMessage::FromCopy(FromCopy {
-                copy,
-                message: Box::new(with_correlation(*message, correlation_id)),
-            })
-        }
         InternalMessage::ClientCertified(ClientCertified {
             client_chain,
             message,
@@ -643,108 +611,12 @@ pub(super) fn with_correlation(message: InternalMessage, correlation_id: u64) ->
             correlation_id,
             ..m
         }),
-        InternalMessage::ReplicateGroupRecords(m) => {
-            InternalMessage::ReplicateGroupRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateRebuild(m) => {
-            InternalMessage::ReplicateRebuild(ReplicateRebuild {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateGroupBootstrap(m) => {
-            InternalMessage::ReplicateGroupBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateDeadLetterRecords(m) => {
-            InternalMessage::ReplicateDeadLetterRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateDeadLetterBootstrap(m) => {
-            InternalMessage::ReplicateDeadLetterBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCounterRecords(m) => {
-            InternalMessage::ReplicateCounterRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCounterBootstrap(m) => {
-            InternalMessage::ReplicateCounterBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCacheRecords(m) => {
-            InternalMessage::ReplicateCacheRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateCacheBootstrap(m) => {
-            InternalMessage::ReplicateCacheBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateRecords(m) => {
-            InternalMessage::ReplicateRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateMarkedRecords(m) => {
-            InternalMessage::ReplicateMarkedRecords(ReplicateRecords {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::ReplicateOk(m) => InternalMessage::ReplicateOk(ReplicateOk {
-            correlation_id,
-            ..m
-        }),
         InternalMessage::ReplicateError(m) => InternalMessage::ReplicateError(ReplicateError {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::ReplicateBootstrap(m) => {
-            InternalMessage::ReplicateBootstrap(ReplicateBootstrap {
-                correlation_id,
-                ..m
-            })
-        }
-        InternalMessage::Fence(m) => InternalMessage::Fence(Fence {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::FenceOk(m) => InternalMessage::FenceOk(FenceOk {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::ReplicateFetch(m) => InternalMessage::ReplicateFetch(ReplicateFetch {
             correlation_id,
             ..m
         }),
         InternalMessage::Ping(_) => InternalMessage::Ping(Ping { correlation_id }),
         InternalMessage::Pong(_) => InternalMessage::Pong(Pong { correlation_id }),
-        InternalMessage::PreVote(m) => InternalMessage::PreVote(PreVote {
-            correlation_id,
-            ..m
-        }),
-        InternalMessage::PreVoteAnswer(m) => InternalMessage::PreVoteAnswer(PreVoteAnswer {
-            correlation_id,
-            ..m
-        }),
         InternalMessage::LeaseForwardCacheOp(m) => {
             InternalMessage::LeaseForwardCacheOp(ForwardCacheOp {
                 correlation_id,

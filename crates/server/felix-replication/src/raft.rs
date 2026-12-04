@@ -58,6 +58,10 @@ mod tests;
 mod ticker;
 mod types;
 mod wire;
+// Test-only, like the peer partition: a release broker without the feature
+// has no way to be told to withhold a voter change.
+#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+mod withhold;
 mod written;
 
 pub use deliver::{IdempotentPublish, RaftReads, RaftShard};

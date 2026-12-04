@@ -212,17 +212,13 @@ fn peer_switches_refuse_values_that_are_not_booleans() {
     assert!(message.contains("sometimes"), "{key}: {message}");
 }
 
-/// **Unset, the fence and unified fence are on and unauthenticated peers and
-/// elections are off**, and unauthenticated peers can be allowed.
+/// **Unset, unauthenticated peers are refused**, and they can be allowed.
 #[serial]
 #[test]
 fn peer_switches_default_safe_and_can_be_flipped() {
     cluster_member_env();
     let peer = peer_from_env().expect("defaults");
-    assert!(peer.fence);
-    assert!(peer.unified_fence);
     assert!(!peer.allow_unauthenticated);
-    assert!(!peer.election);
 
     unsafe {
         env::set_var("FELIX_INTERNAL_ALLOW_UNAUTHENTICATED", " YES ");
@@ -243,9 +239,16 @@ fn retired_hybrid_switches_change_nothing() {
         env::set_var("FELIX_UNIFIED_FENCE", "0");
     }
     let peer = peer_from_env().expect("retired switches are not parsed");
-    assert!(peer.fence);
-    assert!(!peer.election);
-    assert!(peer.unified_fence);
+    let unset = {
+        unsafe {
+            env::remove_var("FELIX_INTERNAL_FENCE");
+            env::remove_var("FELIX_INTERNAL_ELECTION");
+            env::remove_var("FELIX_UNIFIED_FENCE");
+        }
+        peer_from_env().expect("unset")
+    };
+    assert_eq!(peer.capabilities(), unset.capabilities());
+    assert_eq!(peer.outgoing_capabilities(), unset.outgoing_capabilities());
 }
 
 /// **The pool, admission and timing knobs are read from their variables; a

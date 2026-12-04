@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{Cluster, READY_TIMEOUT};
 use crate::fault::{ClockFault, Endpoint, Fault, FsyncFault, WriteFault};
-use crate::node::{clock_fault_file, partition_file, storage_fault_file};
+use crate::node::{clock_fault_file, partition_file, storage_fault_file, withhold_file};
 use crate::proxy::Links;
 use crate::wait;
 
@@ -124,6 +124,17 @@ impl Cluster {
                 }
                 tokio::time::sleep(STORAGE_SETTLE).await;
             }
+            Fault::WithholdVoter { to, voter } => {
+                self.require_node(to)?;
+                self.require_node(voter)?;
+                require_withhold_injection(&self.binary)?;
+                {
+                    let mut injected = self.injected();
+                    injected.withheld.insert((to.clone(), voter.clone()));
+                    self.write_withheld(&injected.withheld)?;
+                }
+                tokio::time::sleep(PARTITION_REREAD).await;
+            }
         }
         self.injected().active.push(fault.clone());
         Ok(())
@@ -213,6 +224,14 @@ impl Cluster {
                     self.write_disk(node, disk)?;
                 }
                 tokio::time::sleep(STORAGE_SETTLE).await;
+            }
+            Fault::WithholdVoter { to, voter } => {
+                {
+                    let mut injected = self.injected();
+                    injected.withheld.remove(&(to.clone(), voter.clone()));
+                    self.write_withheld(&injected.withheld)?;
+                }
+                tokio::time::sleep(PARTITION_REREAD).await;
             }
         }
         let mut injected = self.injected();
@@ -640,6 +659,25 @@ impl Cluster {
         Ok(())
     }
 
+    /// Write every broker's withhold file from `withheld`, `(to, voter)`
+    /// pairs. Every broker gets the same lines, since any of them may lead.
+    fn write_withheld(&self, withheld: &BTreeSet<(String, String)>) -> Result<()> {
+        let body: Vec<String> = withheld
+            .iter()
+            .map(|(to, voter)| format!("{to} {voter}"))
+            .collect();
+        for node in &self.nodes {
+            let path = withhold_file(&node.data_dir);
+            if body.is_empty() {
+                remove_if_present(&path)?;
+            } else {
+                replace_file(&path, &body.join("\n"))
+                    .with_context(|| format!("write the withhold file for {}", node.node_id))?;
+            }
+        }
+        Ok(())
+    }
+
     fn write_disk(&self, node_id: &str, disk: &DiskFault) -> Result<()> {
         let node = self
             .node(node_id)
@@ -683,6 +721,8 @@ pub(super) struct Injected {
     refused: HashMap<String, BTreeSet<String>>,
     clocks: HashMap<Endpoint, ClockSkew>,
     disks: HashMap<String, DiskFault>,
+    /// `(to, voter)`: the voter changes every broker's withhold file lists.
+    withheld: BTreeSet<(String, String)>,
     /// Bumped per disk failure injected, so a second `FailOnce` or `IoOnce`
     /// fires again.
     disk_generation: u64,
@@ -795,27 +835,52 @@ fn await_partition_reread() {
 /// `peer/pool.rs`). A binary without it has no partition code.
 const PARTITION_MARKER: &[u8] = b"partitioned from this broker (fault injection)";
 
+/// The error a broker's withheld append returns (felix-replication's
+/// `raft/network.rs`). A binary without it has no withholding code.
+const WITHHOLD_MARKER: &[u8] = b"a voter change withheld from this member (fault injection)";
+
 /// Refuse a partition the broker at `binary` could not inject.
 ///
 /// An optimised broker built without `fault-injection` ignores its partition
 /// file, so a partition test against it would pass with nothing partitioned.
 /// Checked once per binary per process.
 fn require_partition_injection(binary: &Path) -> Result<()> {
-    static CHECKED: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+    require_marker(
+        binary,
+        PARTITION_MARKER,
+        "peer-partition injection, so this partition would sever nothing",
+    )
+}
+
+/// The same for a withheld voter change, which such a broker would send.
+fn require_withhold_injection(binary: &Path) -> Result<()> {
+    require_marker(
+        binary,
+        WITHHOLD_MARKER,
+        "Raft withholding, so this voter change would go out",
+    )
+}
+
+fn require_marker(binary: &Path, marker: &'static [u8], lacking: &str) -> Result<()> {
+    type Checked = Vec<(PathBuf, &'static [u8], bool)>;
+    static CHECKED: std::sync::Mutex<Checked> = std::sync::Mutex::new(Vec::new());
     let mut checked = CHECKED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let injects = match checked.iter().find(|(path, _)| path == binary) {
-        Some((_, injects)) => *injects,
+    let carries = match checked
+        .iter()
+        .find(|(path, seen, _)| path == binary && *seen == marker)
+    {
+        Some((_, _, carries)) => *carries,
         None => {
-            let injects = carries_partition_injection(binary)?;
-            checked.push((binary.to_path_buf(), injects));
-            injects
+            let carries = carries_marker(binary, marker)?;
+            checked.push((binary.to_path_buf(), marker, carries));
+            carries
         }
     };
-    if !injects {
+    if !carries {
         bail!(
-            "{} has no peer-partition injection, so this partition would sever nothing; \
+            "{} has no {lacking}; \
              build it with `cargo build -p felix-broker-service --bin felix-broker --features fault-injection`",
             binary.display()
         );
@@ -823,9 +888,9 @@ fn require_partition_injection(binary: &Path) -> Result<()> {
     Ok(())
 }
 
-fn carries_partition_injection(binary: &Path) -> Result<bool> {
+fn carries_marker(binary: &Path, marker: &[u8]) -> Result<bool> {
     let bytes = std::fs::read(binary).with_context(|| format!("read {}", binary.display()))?;
-    Ok(memchr::memmem::find(&bytes, PARTITION_MARKER).is_some())
+    Ok(memchr::memmem::find(&bytes, marker).is_some())
 }
 
 /// Put `body` at `path` by rename, so a broker reading the file sees the old

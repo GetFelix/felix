@@ -37,7 +37,6 @@ async fn every_component_holds_the_one_engine() {
     let auth = Arc::new(BrokerAuth::new("http://localhost".to_string()));
 
     let handler = peer_handler(&config, router, &engine, &broker, &auth);
-    assert!(Arc::ptr_eq(handler.engine(), &engine), "peer handler");
     assert!(
         Arc::ptr_eq(handler.forwarding().engine(), &engine),
         "forwarding handler"
@@ -311,8 +310,8 @@ async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
     let (registered, _) =
         felix_storage::storage_identity::load_or_create(root.path(), || [7; 16]).expect("id");
     // The rotation's id write, with nothing after it.
-    let on_disk = felix_storage::run_state::copy_trust::rotate_storage_id(root.path(), [8; 16])
-        .expect("rotate");
+    let on_disk =
+        felix_storage::run_state::rotate_storage_id(root.path(), [8; 16]).expect("rotate");
     let members = raft::held_shards(&broker);
     let shards = RaftShards {
         engine_shards: None,

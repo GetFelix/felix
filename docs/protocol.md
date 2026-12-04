@@ -1256,6 +1256,10 @@ What it does not say:
   is expected to run one policy. Nothing on the wire checks it.
 - `quorum` with `fsync: periodic` means a majority has the record written, not
   synced. Losing that majority to a machine crash inside the interval loses it.
+- `quorum` with `fsync: on_commit` means a majority synced the record, and
+  the leader that answers need not be one of them. If the leader's own fsync
+  fails after its followers have synced the record, the publish is acknowledged
+  and the leader's copy stops.
 - It is a view of the stream's settings, not a receipt. The ack of one publish
   can be stronger than reported (a publish this broker forwards to another
   owner is answered after the owner's write whatever `ack_at` says), never
@@ -2994,14 +2998,11 @@ negotiated `EXT_RECORD_HEADERS` gets them on its event frames, one block (or a
 zero length) per record; every other subscriber gets exactly the frame it got
 before. Consumer groups do not deliver headers.
 
-In a cluster, replication and forwarding carry the blocks, so a follower's log
-holds exactly the records the leader's does and a promoted follower delivers the
-same headers. A leader ships them to a follower that offers the `RECORD_HEADERS`
-peer capability, and the ingress broker forwards them to an owner that offers it
-([the peer protocol](internal-protocol.md#replication)). A follower from an
-older build does not offer it: the leader holds shipping at the first record with
-a block rather than send it bare, so that follower stays behind until it is
-upgraded.
+In a cluster, a shard's Raft entries carry the blocks, so every member's log
+holds exactly the records the leader's does and a new leader delivers the same
+headers. The ingress broker forwards them only to an owner that offers the
+`RECORD_HEADERS` peer capability
+([the peer protocol](internal-protocol.md#authorization-across-a-forward)).
 
 Header names that start with `felix.` are reserved for Felix's own listeners
 (the MQTT listener will use `felix.mqtt.*`). A publish that carries one is

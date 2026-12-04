@@ -276,6 +276,7 @@ fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeCo
     }
     if let Some(threads) = settings.group_threads {
         timers.group_threads = threads;
+        timers.cache_threads = threads;
     }
     if let Some(every) = settings.cache_snapshot_every {
         timers.cache_snapshot_every = every;
@@ -698,23 +699,20 @@ pub(super) fn peer_handler(
     engine: &Arc<shard_routing::StreamEngine>,
     broker: &Arc<Broker>,
     auth: &Arc<BrokerAuth>,
-) -> peer_dispatch::BrokerPeerHandler<shard_routing::StreamEngine> {
+) -> peer_dispatch::BrokerPeerHandler {
     let advertise_addr = config
         .membership
         .as_ref()
         .map(|membership| membership.advertise_addr.clone())
         .unwrap_or_default();
-    peer_dispatch::BrokerPeerHandler::new(
-        crate::serving::forward::ForwardingHandler::new(
-            Arc::clone(broker),
-            Arc::clone(engine),
-            Arc::clone(router),
-            advertise_addr,
-            Duration::from_millis(config.publish_quorum_timeout_ms.max(1)),
-            Arc::clone(auth),
-        ),
+    peer_dispatch::BrokerPeerHandler::new(crate::serving::forward::ForwardingHandler::new(
+        Arc::clone(broker),
         Arc::clone(engine),
-    )
+        Arc::clone(router),
+        advertise_addr,
+        Duration::from_millis(config.publish_quorum_timeout_ms.max(1)),
+        Arc::clone(auth),
+    ))
 }
 
 /// The shard watch and the routing feed.
