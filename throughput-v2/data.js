@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796368221502,
+  "lastUpdate": 1796368505490,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79768,6 +79768,58 @@ window.BENCHMARK_DATA = {
             "range": "92702.21",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1309961.38\nmean: 1269680.57\nstdev: 92702.21\ncv: 7.30%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a87c82345242d35f5ff5d71a3b1624d96e1c1cc7",
+          "message": "sim(raft): check stale reads in the Raft simulation (#3617) (#3629)\n\n* sim(raft): record reads through the read barrier and check stale reads (#3617)\n\nThe Raft simulator built its history with exact_tails off, so the\nchecker's rw edges, the only stale-read check, had not run on any seed\nsince the hybrid simulator went. Its readers read any member's log up to\nthe read bound with no barrier, which a lagging follower or a deposed\nleader can serve short of an acknowledged record.\n\nEach read now passes the broker's read barrier first, as a replay does\n(a leader's lease or read-index round, the leader's read index on a\nfollower), and only then reads below the member's read bound. A read the\nbarrier refuses, or one whose member stops meanwhile, is not recorded.\nWhere the clocks are skewed past what the lease is sized for, a leader\nconfirms by a round. With that, the history sets exact_tails.\n\nRaftSimConfig::stale_read is the twin: the leader the early leader change\ncut off serves a read with no barrier, and\na_deposed_leaders_read_without_the_barrier_is_reported_stale expects the\nchecker to report it as G-single-realtime and nothing else. It fails with\nexact_tails off.\n\nSpec-Unaffected: simulator and docs only; no product or TLA-modelled behaviour changes.\n\n* sim(raft): lower the read floor now that a refused read is not recorded (#3617)\n\nSeed 36 of raft-majority-cut-relaxed recorded 196 reads and failed as\nchecking too little: its shards close after the cut, and the read barrier\nrefuses every read from then on. No check found anything wrong with it.\n\nSpec-Unaffected: a simulator coverage floor and its doc line only.\n\n* test(sim): keep the read floor at 200, lower only for relaxed majority cuts\n\nSpec-Unaffected: test threshold only",
+          "timestamp": "2026-12-03T23:05:24-08:00",
+          "tree_id": "d1ba23f1c2d0679f8802a63f022f1fea4f3dc7ef",
+          "url": "https://github.com/GetFelix/felix/commit/a87c82345242d35f5ff5d71a3b1624d96e1c1cc7"
+        },
+        "date": 1796368504761,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 730126.95,
+            "range": "74227.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 730126.95\nmean: 773748.70\nstdev: 74227.54\ncv: 9.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 730126.95,
+            "range": "74227.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 730126.95\nmean: 773748.70\nstdev: 74227.54\ncv: 9.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 178590.92,
+            "range": "1133.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 178590.92\nmean: 178901.06\nstdev: 1133.56\ncv: 0.63%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1785909.17,
+            "range": "11335.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1785909.17\nmean: 1789010.61\nstdev: 11335.54\ncv: 0.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
