@@ -892,6 +892,30 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                 )
                 .await?
             }
+            Message::GroupConfigure {
+                tenant_id,
+                namespace,
+                stream,
+                shard,
+                group,
+                claims,
+                request_id,
+            } => {
+                group::group_admin(
+                    &cx,
+                    &mut session,
+                    group::GroupTarget {
+                        tenant_id,
+                        namespace,
+                        stream,
+                        shard,
+                        group,
+                    },
+                    group::GroupAdmin::Configure { claims },
+                    request_id,
+                )
+                .await?
+            }
             Message::CachePutIf {
                 tenant_id,
                 namespace,
@@ -1141,6 +1165,7 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
             | Message::GroupPosition { .. }
             | Message::GroupInfo { .. }
             | Message::GroupDeleted { .. }
+            | Message::GroupConfigured { .. }
             | Message::GroupExtended { .. }
             | Message::CacheValue { .. }
             | Message::CacheOk { .. }

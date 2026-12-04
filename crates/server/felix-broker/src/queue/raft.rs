@@ -39,7 +39,9 @@ use felix_storage::log::ReadPage;
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use super::entry::{ClaimHolder, Claims, CreatedBy, CreationToken, GroupEntry, GroupOp};
+use super::entry::{
+    ClaimHolder, Claims, ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp,
+};
 use super::reader::{Claimed, GroupKey, GroupSnapshot, Seek};
 use super::table::ShardGroups;
 use super::tracker::{GroupConsumer, GroupTracker};
@@ -167,6 +169,11 @@ const TRACKER_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How often an operation also sweeps for idle trackers.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// How a group's claims are held until a `Configure` says otherwise. Every
+/// claim is still written to the log, whatever the setting, so this is what
+/// an unconfigured group gets.
+pub(crate) const DEFAULT_CLAIMS: ClaimsSetting = ClaimsSetting::Durable;
 
 impl<C: GroupConsensus> RaftGroups<C> {
     pub fn new(consensus: C, visibility: Duration, max_attempts: u32) -> Self {
@@ -761,6 +768,38 @@ impl<C: GroupConsensus> RaftGroups<C> {
         written.map(|()| existed)
     }
 
+    /// Set how the group holds its claims on this shard. Answered with the
+    /// setting in force once its `Configure` has applied. Kept by name, so a
+    /// seek or a delete leaves it.
+    ///
+    /// Every claim is still written to the log, so `Leader` is recorded and
+    /// changes nothing yet.
+    pub async fn configure(
+        &self,
+        key: &GroupKey,
+        claims: ClaimsSetting,
+        deadline: Instant,
+    ) -> Result<ClaimsSetting> {
+        // Under the slot lock, so no poll runs between the read and the
+        // apply under a setting that is not yet the table's.
+        let (fresh, guard) = self.locked(key, deadline).await?;
+        // Once claims can be leader-held, a switch to `durable` must first
+        // write the standing claims, or a new leader would hand them out
+        // again. Today every claim is already in the table.
+        let current = fresh.groups.read().table().setting(&key.group);
+        let written = if current == Some(claims) {
+            Ok(())
+        } else {
+            let entry = GroupEntry {
+                group: key.group.clone(),
+                op: GroupOp::Configure { claims },
+            };
+            self.write(key, fresh.term, &entry, deadline).await
+        };
+        self.release(key, guard);
+        written.map(|()| claims)
+    }
+
     /// Once this returns, this member has applied every entry of the shard
     /// answered before it was called: a read index and the apply up to it.
     pub async fn confirm(&self, key: &GroupKey, deadline: Instant) -> Result<()> {
@@ -771,10 +810,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// in flight and owed are this leader's memory.
     pub async fn describe(&self, key: &GroupKey, deadline: Instant) -> Result<GroupSnapshot> {
         let (fresh, mut guard) = self.locked(key, deadline).await?;
-        let (committed, dead_letters) = {
+        let (committed, dead_letters, claims) = {
             let groups = fresh.groups.read();
-            let state = groups.table().group(&key.group);
-            (state.map(|s| s.cursor), state.map_or(0, |s| s.dead.len()))
+            let table = groups.table();
+            let state = table.group(&key.group);
+            (
+                state.map(|s| s.cursor),
+                state.map_or(0, |s| s.dead.len()),
+                table.setting(&key.group).unwrap_or(DEFAULT_CLAIMS),
+            )
         };
         let (in_flight, owed) = match guard.as_mut() {
             Some(held) => {
@@ -788,6 +832,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             in_flight: in_flight as u64,
             owed: owed as u64,
             dead_letters: dead_letters as u64,
+            claims,
         })
     }
 

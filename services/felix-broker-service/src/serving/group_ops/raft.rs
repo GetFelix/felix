@@ -376,6 +376,16 @@ impl OnRaft {
             .await
             .map_err(broker)
     }
+
+    pub(super) async fn configure(
+        &self,
+        claims: felix_broker::ClaimsSetting,
+    ) -> Result<felix_broker::ClaimsSetting, ClientError> {
+        self.groups
+            .configure(&self.key, claims, self.deadline())
+            .await
+            .map_err(broker)
+    }
 }
 
 /// A poll that failed. Only a later one whose leadership moved answers empty;

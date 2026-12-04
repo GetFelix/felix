@@ -674,7 +674,7 @@ leader would otherwise answer from state its successor has moved past.
 { "type": "group_position", "offset": <number>, "moved": <bool>, "request_id": <number> }
 { "type": "group_info", "committed": <number>?, "tail": <number>,
   "in_flight": <number>, "owed": <number>, "dead_letters": <number>,
-  "request_id": <number> }
+  "claims": "leader" | "durable", "request_id": <number> }
 { "type": "group_deleted", "existed": <bool>, "request_id": <number> }
 ```
 
@@ -684,6 +684,49 @@ cursor, `tail` is the shard's committed tail, so `tail - committed` is how far
 behind the group is, and `owed` counts records owed again after a nack or a
 lapsed claim. `owed` is the leader's memory, and starts again from zero when the shard
 changes leader. `in_flight` starts from the claims the new leader rebuilt.
+`claims` is how the group holds its claims on the shard (see
+[GroupConfigure](#groupconfigure)); a group that was never configured reports
+`durable`. On a shard that does not run Raft it is always `leader`.
+
+### GroupConfigure
+```
+{ "type": "group_configure", "tenant_id": "...", "namespace": "...", "stream": "...",
+  "shard": <number>, "group": "<string>", "claims": "leader" | "durable",
+  "request_id": <number> }
+```
+
+Sets how a group holds its claims on one shard. Sent only to a broker that
+advertised `FEATURE_GROUP_ADMIN`, and only to the shard's leader; a stream with
+several shards needs one request per shard, as for `group_delete`. There is no
+broker-wide default to change, because the shard's leader decides how a claim
+is held and two leaders of one shard must agree.
+
+- `durable`: every claim and extension is a group entry in the shard's log,
+  applied before the poll or extension is answered, so the next leader holds
+  it and two consumers never hold one record.
+- `leader`: claims are the leader's memory, held for the visibility timeout. A
+  new leader hands out again what the old one had handed out.
+
+This broker still writes every group's claims to the log, so a group set to
+`leader` keeps that setting but behaves as `durable`.
+
+The setting is a group entry in the shard's Raft log and is answered with
+`group_configured` once it has applied. It is kept by name, apart from the
+group's cursor and claims: a `group_seek` or a `group_delete` leaves it, and a
+group deleted and polled again keeps it. Only another `group_configure` changes
+it. Sending the setting the group already has writes nothing. `claims` is
+required; a request without it, or with any other value, is not decoded.
+
+Needs `group.manage`, as `group_seek` does. A shard that does not run Raft has
+no group table to keep the setting in, and refuses the request with
+`invalid_request` (`fatal`).
+
+### GroupConfigured (server -> client)
+```
+{ "type": "group_configured", "claims": "leader" | "durable", "request_id": <number> }
+```
+
+`claims` is the setting now in force.
 
 ### GroupAck / GroupNack
 ```
@@ -2272,7 +2315,7 @@ Features are advertised in the same handshake, in an optional field:
 | `0x20_0000` | `FEATURE_SUBSCRIPTION_LAGGED` | The client reads `subscription_lagged`, and the broker ends a durable-stream subscription at its first queue drop with it |
 | `0x40_0000` | `FEATURE_GROUP_SKIPPED` | Offered by a client that reads `skipped_before` on a `GroupRecord`. Advertised by a broker with consumer groups. The field is sent only to a client that offered it |
 | `0x80_0000` | `FEATURE_GROUP_PUBLISHER` | Offered by a client that reads `publisher` on a `GroupRecord`. Advertised by a broker with consumer groups. The field is sent only to a client that offered it. See [Event batch publisher](#event-batch-publisher) |
-| `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe` and `group_delete`. See [GroupSeek](#groupseek--groupdescribe--groupdelete) |
+| `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe`, `group_delete` and `group_configure`. See [GroupSeek](#groupseek--groupdescribe--groupdelete) and [GroupConfigure](#groupconfigure) |
 | `0x200_0000` | `FEATURE_CACHE_CONDITIONAL` | The broker accepts `cache_put_if` and `cache_delete_if`. Offered by a client that reads `version` on a `cache_value`; the field is sent only to a client that offered it. See [CachePutIf](#cacheputif) |
 | `0x400_0000` | `FEATURE_RECORD_TIMESTAMPS` | The broker answers `offset_for_time`. Offered by a client that reads `timestamp_micros` on a `GroupRecord`; the field is sent only to a client that offered it. See [Event batch timestamps](#event-batch-timestamps) |
 | `0x800_0000` | `FEATURE_GROUP_CLAIM_CONTROL` | The broker serves `group_extend` and `group_dead_letter`, and honours `delay_ms` and `attempts` on `group_nack` and `visibility_ms` on `group_poll`. See [GroupExtend](#groupextend--groupextended) |
@@ -2488,7 +2531,7 @@ A subscribe for a shard the broker does not own is answered with `not_leader`,
 naming the broker that does. So is every consumer-group request (`group_poll`,
 `group_ack`, `group_nack`, `group_dead_letters`, `group_discard`,
 `group_redrive`, `group_seek`, `group_describe`, `group_delete`,
-`group_extend` and `group_dead_letter`), since only
+`group_configure`, `group_extend` and `group_dead_letter`), since only
 the shard's leader holds its groups. Each group
 request has a stream of its own, so the answer needs no `request_id`: it answers
 the one request on that stream.

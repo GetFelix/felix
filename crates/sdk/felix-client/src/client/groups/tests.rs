@@ -27,6 +27,7 @@ fn lag_counts_from_the_cursor_or_the_start() {
         in_flight: 0,
         owed: 0,
         dead_letters: 0,
+        claims: felix_wire::GroupClaims::Durable,
     };
     assert_eq!(info.lag(), 6);
     assert_eq!(

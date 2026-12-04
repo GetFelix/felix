@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Notify, OnceCell, OwnedMutexGuard};
 
 use super::cursors::{ConsumerGroups, DeadLetterMark};
 use super::dead_letters::DeadLetters;
+use super::entry::ClaimsSetting;
 use super::tracker::{GroupConsumer, GroupTracker};
 use crate::error::{BrokerError, Result};
 
@@ -804,6 +805,8 @@ impl GroupReader {
             in_flight: in_flight as u64,
             owed: owed as u64,
             dead_letters: dead_letters as u64,
+            // Claims here are this broker's memory alone.
+            claims: ClaimsSetting::Leader,
         })
     }
 
@@ -1245,6 +1248,8 @@ pub struct GroupSnapshot {
     pub owed: u64,
     /// Records the group gave up on.
     pub dead_letters: u64,
+    /// How the group's claims are held on this shard.
+    pub claims: ClaimsSetting,
 }
 
 /// One record handed to a consumer, with the offset it must acknowledge.

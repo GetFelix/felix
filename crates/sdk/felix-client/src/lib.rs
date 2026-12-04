@@ -105,8 +105,8 @@ pub use trim::ConditionalTrim;
 pub use felix_wire::routing::ShardRouting;
 pub use felix_wire::{
     AckCopies, AckDurability, AckFsync, AckMode, AckPoint, BrokerEndpoint, CacheCondition,
-    CursorErrorReason, ErrorCode, ErrorDetail, GroupRecord, InspectedAssignment, InspectedFence,
-    InspectedLease, InspectedRaft, InspectedReplica, InspectedSubscription, PublishRefusalReason,
-    RecordHeaders, RetryClass, ShardInspection, ShardKind, ShardOwner, StartPosition, StreamRecord,
-    SubscriptionCursor, SubscriptionFilter,
+    CursorErrorReason, ErrorCode, ErrorDetail, GroupClaims, GroupRecord, InspectedAssignment,
+    InspectedFence, InspectedLease, InspectedRaft, InspectedReplica, InspectedSubscription,
+    PublishRefusalReason, RecordHeaders, RetryClass, ShardInspection, ShardKind, ShardOwner,
+    StartPosition, StreamRecord, SubscriptionCursor, SubscriptionFilter,
 };

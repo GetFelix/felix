@@ -94,6 +94,7 @@ fn infos_arrive_indexed_by_shard_and_a_failure_has_none() {
         in_flight: 0,
         owed: 0,
         dead_letters,
+        claims: felix_client::GroupClaims::Durable,
     };
     Completion::<Infos>::new(Some(described), data)
         .unwrap()
