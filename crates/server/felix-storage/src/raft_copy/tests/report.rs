@@ -12,13 +12,12 @@ use tempfile::TempDir;
 
 use super::reclaim::{kept_dir, rotated};
 use super::*;
-use crate::DiskLog;
 use crate::raft_log::snapshot::{self, SnapshotId, StoredSnapshot};
 use crate::raft_log::tests::writes::append_flushed;
 use crate::raft_log::tests::{Codec, TestEntry, Types, log_id, normal};
 use crate::raft_log::{EntryCodec, RaftLog};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 type Sets = Vec<BTreeSet<(u64, u64)>>;
 
 const SPACING: u64 = 4096;
@@ -54,8 +53,8 @@ fn sets(joint: &[&[u64]]) -> Sets {
 }
 
 fn open(dir: &Path) -> Log {
-    let log = DiskLog::open(dir, "t/ns/raft/0", config()).expect("open");
-    Log::new(log, Codec).expect("a Raft log")
+    let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
+    Log::on_frames(log, Codec, crate::raft_log::TailBudget::process()).expect("a Raft log")
 }
 
 fn membership(term: u64, index: u64, joint: &[&[u64]]) -> TestEntry {
@@ -109,7 +108,7 @@ async fn every_membership_entry_is_reported_with_both_halves() {
         &[(2, &[&[1, 2, 3]]), (5, &[&[1, 2, 3], &[1, 4, 5]])],
     )
     .await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 
     let report = report(dir.path(), 0);
     assert_eq!(
@@ -126,7 +125,7 @@ async fn a_membership_purged_from_the_log_is_read_from_the_snapshot() {
     let dir = tempfile::tempdir().expect("dir");
     let mut raft = write(dir.path(), &[(2, &[&[1, 2], &[3, 4]])]).await;
     raft.purge(log_id(1, 6)).await.expect("purge");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     snapshot_holding(dir.path(), 6, 2, &[&[1, 2], &[3, 4]]);
 
     let report = report(dir.path(), 0);
@@ -141,7 +140,7 @@ async fn a_membership_purged_from_the_log_is_read_from_the_snapshot() {
 async fn only_the_epochs_own_memberships_are_reported() {
     let dir = tempfile::tempdir().expect("dir");
     let raft = write(dir.path(), &[(1, &[&[7, 8, 9]]), (7, &[&[1, 2, 3]])]).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     snapshot_holding(dir.path(), 1, 1, &[&[7, 8, 9]]);
     let file = EpochFile {
         incarnation: 3,
@@ -186,7 +185,7 @@ async fn a_kept_copys_memberships_are_reported() {
 async fn a_membership_that_does_not_decode_fails_the_report() {
     let dir = tempfile::tempdir().expect("dir");
     let raft = write(dir.path(), &[]).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     let stored = StoredSnapshot {
         last: Some(SnapshotId { term: 1, index: 1 }),
         meta: Bytes::from_static(b"not json"),
@@ -203,7 +202,7 @@ async fn a_purge_past_the_snapshot_fails_the_report() {
     let dir = tempfile::tempdir().expect("dir");
     let mut raft = write(dir.path(), &[(2, &[&[1, 2, 3]])]).await;
     raft.purge(log_id(1, 6)).await.expect("purge");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     build_report(dir.path(), SPACING, &BTreeSet::new(), 0, false, &Reader)
         .expect_err("no snapshot");
     snapshot_holding(dir.path(), 5, 2, &[&[1, 2, 3]]);
@@ -220,7 +219,7 @@ async fn a_purge_past_the_snapshot_fails_the_report() {
 async fn a_copy_with_no_epoch_file_past_epoch_zero_reports_every_membership() {
     let dir = tempfile::tempdir().expect("dir");
     let raft = write(dir.path(), &[(1, &[&[7, 8, 9]]), (7, &[&[1, 2, 3]])]).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 
     let report = report(dir.path(), 1);
     assert_eq!(report.memberships, Some(sets(&[&[7, 8, 9], &[1, 2, 3]])));

@@ -56,6 +56,7 @@ use felix_replication::raft::{
 use felix_replication::{ShardKey, ShardKind};
 use felix_storage::DiskLog;
 use felix_storage::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogConfig, RecordMark};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio_util::sync::CancellationToken;
@@ -377,7 +378,12 @@ async fn idle_groups_cost_little_cpu() {
         for (broker, runtime) in brokers.iter().zip(&runtimes) {
             let dir = root.path().join(broker).join(n.to_string());
             std::fs::create_dir_all(&dir).expect("dir");
-            let log = DiskLog::open(dir, format!("t/ns/orders/{n}"), config.clone()).expect("log");
+            let log = FrameStore::open(
+                &dir,
+                &format!("t/ns/orders/{n}"),
+                FrameStoreConfig::from(&config),
+            )
+            .expect("log");
             let group = GroupId::new(shard(n), 0);
             runtime.admit(&group, placed.clone(), placed.clone());
             runtime.open(group, 1, log).await.expect("open");

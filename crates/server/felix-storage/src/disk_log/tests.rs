@@ -11,8 +11,6 @@ mod dir_lock;
 mod durability;
 #[cfg(feature = "sim")]
 mod flush_failures;
-#[cfg(feature = "raft")]
-mod gap;
 #[cfg(feature = "sim")]
 mod generation_crash_points;
 mod generation_start;

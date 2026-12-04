@@ -93,7 +93,7 @@ pub(crate) fn discard_pending(dir: &Path) -> io::Result<bool> {
         })
     });
     if !caught_up {
-        crate::disk_log::store_saved_commit(dir, 0, 0).map_err(io::Error::other)?;
+        super::commit_id::store(dir, 0, 0)?;
         super::start::empty_log(dir)?;
     }
     super::staging::discard(dir)?;

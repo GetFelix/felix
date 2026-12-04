@@ -247,10 +247,19 @@ async fn a_reopened_store_waits_for_an_old_seals_failed_sync() {
         .expect("task");
     at.expect("the seal's directory sync parked");
 
+    // A close waits for the seal, so no reopen gets the lock this early.
+    // The lock is handed over by hand to check that the tracker holds if
+    // some path ever lets it go sooner.
+    let lock = store.inner.dir_lock.lock().take().expect("the lock");
     let shard = root.shard();
     let voting = tokio::spawn(async move {
         let store = tokio::task::spawn_blocking(move || {
-            FrameStore::open(&shard, "t/ns/raft/0", frame_config(FsyncMode::OnCommit))
+            FrameStore::open_holding(
+                &shard,
+                "t/ns/raft/0",
+                frame_config(FsyncMode::OnCommit),
+                lock,
+            )
         })
         .await
         .expect("task")?;

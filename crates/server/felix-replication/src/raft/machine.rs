@@ -18,9 +18,9 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 
 use felix_broker::{GroupEntry, GroupTable, ShardGroups};
-use felix_storage::DiskLog;
 use felix_storage::disk_log::CarriedFloor;
 use felix_storage::log::FsyncMode;
+use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{
     LogPoint, LogReader, SnapshotId, SnapshotStore, StoredReader, StoredSnapshot,
 };
@@ -99,13 +99,13 @@ pub(crate) struct Machine {
     /// `None` in a cache shard's group.
     groups: Option<Groups>,
     /// A stream shard's log, `None` in a cache shard's group.
-    log: Option<DiskLog>,
+    log: Option<FrameStore>,
     /// The Raft log, of either kind of shard.
-    raft_log: Option<DiskLog>,
+    raft_log: Option<FrameStore>,
     /// Where a purge asked for the next stream snapshot, and the log it
     /// folds from to get there.
     purge_at: PurgeAt,
-    reader: Option<LogReader<ShardTypes, ShardCodec>>,
+    reader: Option<LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>>,
     /// Held by a test to keep this member from applying.
     #[cfg(test)]
     pub(crate) hold: Arc<tokio::sync::Mutex<()>>,
@@ -124,7 +124,7 @@ impl Machine {
     pub(crate) async fn open(
         snapshots: SnapshotStore,
         kind: ShardKind,
-        log: Option<&DiskLog>,
+        log: Option<&FrameStore>,
         watch: Option<CacheWatch>,
     ) -> io::Result<Opened> {
         let stored = snapshots.current().await?;
@@ -211,7 +211,7 @@ impl Machine {
 /// the log no longer holds the entries (a purge or an install dropped
 /// them): its reads then see the rest of the batch the same way.
 async fn open_batch(
-    log: Option<&DiskLog>,
+    log: Option<&FrameStore>,
     applied: Option<LogPoint>,
 ) -> io::Result<Option<OpenBatch>> {
     use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark, conditional};
@@ -476,7 +476,7 @@ pub(crate) fn base_snapshot(
 /// crashed after storing it, which is returned as it is.
 pub(crate) async fn gap_snapshot(
     dir: &std::path::Path,
-    log: &DiskLog,
+    log: &FrameStore,
     kind: ShardKind,
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
@@ -531,8 +531,12 @@ pub(crate) async fn gap_snapshot_in(
     base: Option<LogPoint>,
     gap_end: LogPoint,
 ) -> io::Result<StoredSnapshot> {
-    let log =
-        DiskLog::open(dir, dir.display().to_string(), config.clone()).map_err(io::Error::other)?;
+    let log = FrameStore::open(
+        dir,
+        &dir.display().to_string(),
+        felix_storage::raft_log::FrameStoreConfig::from(config),
+    )
+    .map_err(io::Error::other)?;
     let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end).await;
     log.close().await.map_err(io::Error::other)?;
     folded
@@ -541,7 +545,7 @@ pub(crate) async fn gap_snapshot_in(
 /// The state machine's data after the entries `from..=base` of `log` are
 /// applied over `data`, for [`gap_snapshot`].
 async fn fold_through(
-    log: &DiskLog,
+    log: &FrameStore,
     kind: ShardKind,
     data: Bytes,
     from: u64,
@@ -556,10 +560,12 @@ async fn fold_through(
         ShardKind::Cache => cache = Some(restore(data, applied).await?),
     }
     if let Some(base) = base {
-        let raft = felix_storage::raft_log::RaftLog::<ShardTypes, ShardCodec>::new(
-            log.clone(),
-            ShardCodec,
-        )?;
+        let raft =
+            felix_storage::raft_log::RaftLog::<ShardTypes, ShardCodec, FrameStore>::on_frames(
+                log.clone(),
+                ShardCodec,
+                felix_storage::raft_log::TailBudget::process(),
+            )?;
         let mut reader = raft.reader();
         let mut next = from;
         while next <= base.index {
@@ -623,7 +629,7 @@ async fn fold_through(
 /// hybrid shard's are by retention.
 pub(crate) async fn replay_from_log(
     snapshots: &SnapshotStore,
-    mut reader: LogReader<ShardTypes, ShardCodec>,
+    mut reader: LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>,
     from: u64,
     tail: u64,
     keep: &(dyn Fn(&str) -> bool + Sync),
@@ -722,12 +728,15 @@ pub(crate) struct Builder {
     /// A stream shard's group table as of `state.last_applied`.
     groups: Option<GroupTable>,
     /// A stream shard's log.
-    log: Option<DiskLog>,
+    log: Option<FrameStore>,
     /// The Raft log, synced before a snapshot is stored.
-    raft_log: Option<DiskLog>,
+    raft_log: Option<FrameStore>,
     /// Set for a purge snapshot: the entry it is written at, below the
     /// applied one, and the log it folds the state up to there from.
-    purge: Option<(u64, LogReader<ShardTypes, ShardCodec>)>,
+    purge: Option<(
+        u64,
+        LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>,
+    )>,
     #[cfg(test)]
     fold_gate: FoldGate,
 }
@@ -790,8 +799,8 @@ impl Builder {
     async fn build_purge(
         &mut self,
         at: u64,
-        mut reader: LogReader<ShardTypes, ShardCodec>,
-        log: &DiskLog,
+        mut reader: LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>,
+        log: &FrameStore,
     ) -> io::Result<SnapshotOf<ShardTypes, SnapshotData>> {
         // An install can land while this runs (openraft builds off its
         // state machine task) and reset the log past the stored snapshot
@@ -902,7 +911,7 @@ impl Builder {
 /// passes on the floor it serves, the higher of its own and any it
 /// installed, never only the bytes it was sent: a member that installs from
 /// it skips the trim records too.
-async fn stream_data(log: &DiskLog, state: &State, groups: GroupTable) -> io::Result<Bytes> {
+async fn stream_data(log: &FrameStore, state: &State, groups: GroupTable) -> io::Result<Bytes> {
     let base = state.last_applied.map_or(0, |id| id.index + 1);
     let cuts = log
         .forgotten_cuts_from(base)
@@ -933,7 +942,7 @@ async fn stream_data(log: &DiskLog, state: &State, groups: GroupTable) -> io::Re
 /// the raise-only floor file, synced, before the snapshot is stored. A crash
 /// at any point leaves a durable floor no lower than before: the file never
 /// goes down, and the old snapshot and log still hold what they held.
-async fn keep_floor(log: &DiskLog, purge: Option<CarriedFloor>) -> io::Result<()> {
+async fn keep_floor(log: &FrameStore, purge: Option<CarriedFloor>) -> io::Result<()> {
     let log = log.clone();
     cpu(move || {
         if let Some(own) = log.head_trim() {
@@ -986,7 +995,10 @@ impl Machine {
 
     /// Let the purge driver ask for a stream snapshot below the applied
     /// entry, folded from `reader`. Returns where it asks.
-    pub(crate) fn purging(&mut self, reader: LogReader<ShardTypes, ShardCodec>) -> PurgeAt {
+    pub(crate) fn purging(
+        &mut self,
+        reader: LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>,
+    ) -> PurgeAt {
         self.reader = Some(reader);
         self.report_applied();
         Arc::clone(&self.purge_at)

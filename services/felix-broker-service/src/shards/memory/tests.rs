@@ -14,6 +14,8 @@ use crate::shards::routing::{
     CatalogSource, Dispatch, FeedState, IngressRouter, Reason, routing_table_from, spawn_feed,
 };
 
+#[cfg(feature = "raft")]
+mod groups;
 mod release;
 
 const LOCAL: &str = "broker-a";

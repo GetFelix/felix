@@ -14,6 +14,10 @@
 //! and the commit id in `raft-committed`, written at most once per
 //! [`COMMIT_PERSIST_INTERVAL`].
 //!
+//! The head trims follow a record log's rules too. A trim's floor applies
+//! once its entry is durable and committed, so a crash or a later leader
+//! can never take back a floor a read was refused under.
+//!
 //! [`DiskLog::save_vote`]: crate::DiskLog::save_vote
 
 use std::future::Future;
@@ -25,16 +29,28 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::entry_frame::{frame_from_record, record_from_frame};
-use super::frame_log::{EpochStart, FrameLog, FrameLogConfig, LogStart, Wrote, offset_after};
+use super::entry_frame::{frame_from_record, frame_ref, record_from_frame};
+use super::frame_log::{
+    EpochStart, FrameLog, FrameLogConfig, LogStart, Wrote, offset_after, remove_segments,
+};
 use super::purged;
 use super::store::{Appended, RaftStore};
-use crate::disk_log::{COMMIT_PERSIST_INTERVAL, Refused, VoteFile, WriteClock, WriterAt};
-use crate::log::{
-    AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, RecordMark, UNKNOWN_WRITER, WrittenBy,
+use crate::disk_log::dir_lock::DirLock;
+use crate::disk_log::{
+    COMMIT_PERSIST_INTERVAL, CarriedFloor, ForgottenCuts, FrameHead, FrameProducers, HeadTrim,
+    InlineWrites, ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
+use crate::log::{
+    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
+    ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+};
+use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
-use crate::{Result, StorageError};
+use crate::segment::frame::{FrameKind, FrameRef, WriteFrame};
+use crate::{Result, StorageError, metrics_names};
+
+/// The most records one client read returns: a record log's default.
+const MAX_RECORDS_PER_READ: usize = 10_000;
 
 /// The file the commit id is kept in.
 pub(crate) const COMMITTED_FILE: &str = "raft-committed";
@@ -46,10 +62,34 @@ pub struct FrameStoreConfig {
     pub fsync_mode: FsyncMode,
 }
 
+impl From<&LogConfig> for FrameStoreConfig {
+    /// The settings a frame log takes from a record log's. The one place a
+    /// group's [`LogConfig`] becomes a frame store's.
+    fn from(config: &LogConfig) -> Self {
+        Self {
+            frames: FrameLogConfig {
+                segment_bytes: config.segment_size_bytes,
+                index_spacing_bytes: config.index_spacing_bytes,
+                preallocate: config.preallocate_segments,
+                repair_checksum_tail: config.repair_checksum_tail,
+            },
+            fsync_mode: config.fsync_mode,
+        }
+    }
+}
+
 /// A Raft log of batch frames. Cheap to clone; every clone is the same log.
 #[derive(Clone)]
 pub struct FrameStore {
     inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for FrameStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameStore")
+            .field("label", &self.inner.label)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An append written and not yet known durable.
@@ -88,9 +128,15 @@ struct Inner {
     /// until it returns, so a caller that stops waiting cannot let a second
     /// sync start beside one still running: see [`FrameStore::sync_holding`].
     sync_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Taken by each purge's trim until its segments are unlinked, and by a
+    /// close, so trims unlink in the order asked and none after the
+    /// directory is handed on.
+    trims: Arc<tokio::sync::Mutex<()>>,
     /// Serializes a flush's rename of a sealed segment's successor with
-    /// truncation, purges and resets. Lock order: `sync_turn`, `fence`,
-    /// `syncing`, this, `log`.
+    /// truncation, purges and resets. Lock order: `sync_turn` or `trims`
+    /// (async, so taken before any guard below), `spare_build`, `fence`,
+    /// `syncing`, this, `log`. `commit_write` comes after `fence` and is
+    /// never taken with `log` held. `committed` is taken last of all.
     seal: parking_lot::Mutex<()>,
     /// Held shared by a flush across its sync of a retired segment, until a
     /// failure has poisoned the log, and exclusively by a rename, before
@@ -104,27 +150,75 @@ struct Inner {
     /// [`FrameStore::close`] to set `closed`. So once either returns,
     /// nothing changes the directory: a crash test reboots right after a
     /// poison, and a reopen, copy or restore may own the directory after a
-    /// close. Taken before every other lock, and never twice by one thread.
+    /// close. Taken after `sync_turn` or `trims` and `spare_build`, before
+    /// `syncing`, `seal` and `log`, and never twice by one thread.
     fence: parking_lot::RwLock<()>,
     /// The log's settled seal (see [`FrameLog::settled`]), for appends that
     /// wait for one at the ceiling.
     sealed: watch::Sender<u64>,
+    /// Held by a spare segment's build from its check to its install, and
+    /// by a close before the fence, so no build touches the directory after
+    /// a close returns. A build stopped by a test holds this but not the
+    /// fence, so it can hold off a close but never a poison.
+    spare_build: parking_lot::Mutex<()>,
+    /// Reservation steps an append left for [`apply_extensions`], which
+    /// runs them on the blocking pool so no append waits on an fallocate.
+    extensions: parking_lot::Mutex<Vec<crate::segment::reservation::Extension>>,
+    extension_due: AtomicBool,
+    /// Records appended, and those a flush has covered: the group-commit
+    /// fan-in counts records, as a record log's does.
+    records_written: AtomicU64,
+    records_flushed: AtomicU64,
+    #[cfg(test)]
+    extensions_applied: AtomicU64,
     failed: parking_lot::Mutex<Option<String>>,
     closed: AtomicBool,
+    /// Fails the next sync, for a test.
+    fail_next_sync: AtomicBool,
+    /// Fails the first sync that reaches past this index, for a test.
+    fail_sync_past: AtomicU64,
+    /// Leaves out the poison marker, as a failed write of it would.
+    fail_poison_marker: AtomicBool,
+    /// A write of the commit id waits for its interval.
+    commit_trailing: AtomicBool,
+    /// The lock on `dir`, held while the log is open. Taken out by a close,
+    /// so a log opened after it returns finds the directory free.
+    dir_lock: parking_lot::Mutex<Option<DirLock>>,
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
     /// Holds `dir` tracked while this log is open: see `io::sync_dir`.
     _tracked: crate::io::TrackedDir,
+    /// Held across each write of the commit file, so the last one to land
+    /// is of the newest id. `committed` is never held across one: every
+    /// `save_committed` and read takes it.
+    commit_write: parking_lot::Mutex<()>,
+    /// Taken under `log`, so it changes in the log's order.
+    producers: parking_lot::Mutex<FrameProducers>,
+    /// The trims, taken under `log` when they change. `head_floor` and
+    /// `head_pending` copy it out, so a read checks the floor without the
+    /// lock while no trim waits to apply.
+    head: parking_lot::Mutex<FrameHead>,
+    head_floor: AtomicU64,
+    head_pending: AtomicBool,
     /// Syncs that reached the disk.
-    #[cfg(test)]
     syncs: AtomicU64,
+    inline: InlineWrites,
+    /// Appends written on their caller's thread.
+    #[cfg(test)]
+    inline_appends: AtomicU64,
     /// Stops fsyncs just before they start, for a test.
     #[cfg(test)]
     fsync_gate: (parking_lot::Mutex<FsyncGate>, parking_lot::Condvar),
     /// Fsyncs that reached the gate.
     #[cfg(test)]
     at_fsync: AtomicU64,
+    /// Stops a trim's unlinks just before they start, for a test.
+    #[cfg(test)]
+    unlink_gate: (parking_lot::Mutex<bool>, parking_lot::Condvar),
+    /// Trims that reached the gate.
+    #[cfg(test)]
+    at_unlink: AtomicU64,
     /// Stops a flush at a step of a seal, for a test.
     #[cfg(test)]
     seal_gate: (parking_lot::Mutex<SealGate>, parking_lot::Condvar),
@@ -224,8 +318,37 @@ impl FrameStore {
     ///
     /// Under [`FsyncMode::Periodic`] this starts the sync task, so it needs
     /// a Tokio runtime.
+    ///
+    /// The directory is locked for as long as the log is open: another open
+    /// of it, in this process or another, fails with
+    /// [`io::ErrorKind::ResourceBusy`].
     pub fn open(dir: &Path, label: &str, config: FrameStoreConfig) -> Result<Self> {
         crate::fs::create_dir_all(dir)?;
+        let lock = DirLock::take(dir)?;
+        Self::open_holding(dir, label, config, lock)
+    }
+
+    /// [`Self::open`] with the lock on `dir` already held, so whoever took
+    /// it could look at and change the directory first.
+    pub(crate) fn open_holding(
+        dir: &Path,
+        label: &str,
+        config: FrameStoreConfig,
+        lock: DirLock,
+    ) -> Result<Self> {
+        crate::disk_log::engine_marker::refuse_record_raft_log(dir)?;
+        // A peer may have counted entries past what the failed sync left,
+        // so the copy must not come back under its id: the copy root
+        // rotates it before the log opens.
+        if crate::fs::try_exists(dir.join(crate::disk_log::RAFT_COPY_FILE))?
+            && crate::fs::try_exists(dir.join(crate::disk_log::durable_mark::poison_file_name()))?
+        {
+            return Err(StorageError::Io(io::Error::other(format!(
+                "{label}: {} holds a Raft copy whose log was poisoned; it opens only \
+                 through its copy root, which gives it a new copy id",
+                dir.display()
+            ))));
+        }
         // Keeps a failure an earlier open here saw: nothing in this open
         // rewrites what it may have dropped, as a record log's does.
         let tracked = crate::io::track_dir_syncs(dir, true);
@@ -246,6 +369,7 @@ impl FrameStore {
         }
         let vote = VoteFile::open(dir)?;
         let committed = load_committed(dir, &log)?;
+        let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
         let inner = Arc::new(Inner {
             label: label.to_owned(),
@@ -261,12 +385,25 @@ impl FrameStore {
                 stopped: false,
             }),
             sync_turn: Arc::new(tokio::sync::Mutex::new(())),
+            trims: Arc::default(),
             seal: parking_lot::Mutex::new(()),
             syncing: parking_lot::RwLock::new(()),
             fence: parking_lot::RwLock::new(()),
             sealed: watch::Sender::new(0),
+            spare_build: parking_lot::Mutex::new(()),
+            extensions: parking_lot::Mutex::new(Vec::new()),
+            extension_due: AtomicBool::new(false),
+            records_written: AtomicU64::new(0),
+            records_flushed: AtomicU64::new(0),
+            #[cfg(test)]
+            extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
+            fail_next_sync: AtomicBool::new(false),
+            fail_sync_past: AtomicU64::new(u64::MAX),
+            fail_poison_marker: AtomicBool::new(false),
+            commit_trailing: AtomicBool::new(false),
+            dir_lock: parking_lot::Mutex::new(Some(lock)),
             progress: OnceLock::new(),
             vote: parking_lot::Mutex::new(vote),
             _tracked: tracked,
@@ -276,12 +413,24 @@ impl FrameStore {
                 saved_at: None,
                 on_disk: committed,
             }),
-            #[cfg(test)]
+            commit_write: parking_lot::Mutex::new(()),
+            producers: parking_lot::Mutex::new(producers),
+            head: parking_lot::Mutex::new(head),
+            head_floor: AtomicU64::new(0),
+            // Applied at the first read.
+            head_pending: AtomicBool::new(true),
             syncs: AtomicU64::new(0),
+            inline: InlineWrites::default(),
+            #[cfg(test)]
+            inline_appends: AtomicU64::new(0),
             #[cfg(test)]
             fsync_gate: Default::default(),
             #[cfg(test)]
             at_fsync: AtomicU64::new(0),
+            #[cfg(test)]
+            unlink_gate: Default::default(),
+            #[cfg(test)]
+            at_unlink: AtomicU64::new(0),
             #[cfg(test)]
             seal_gate: Default::default(),
             #[cfg(test)]
@@ -300,28 +449,509 @@ impl FrameStore {
     /// Sync what was written and stop: every later call fails with
     /// [`StorageError::Closed`].
     pub async fn close(&self) -> Result<()> {
-        let mut synced = RaftStore::sync(self).await;
+        self.close_keeping_lock().await.map(drop)
+    }
+
+    /// [`Self::close`], handing the lock on the directory back instead of
+    /// letting it go. `None` when the log was closed already. On an error
+    /// the lock is let go.
+    pub(crate) async fn close_keeping_lock(&self) -> Result<Option<DirLock>> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // A failure armed for the next sync lands at close too, whatever is
+        // pending, as a failing disk's would.
+        let mut synced = if self.inner.fail_next_sync.load(Ordering::Acquire) {
+            self.blocking(|inner| inner.sync_now().map(drop)).await
+        } else {
+            RaftStore::sync(self).await
+        };
         // A seal whose new segment holds no entry yet is owed no durable
         // bound, so the sync above may have left it.
         if synced.is_ok() && self.inner.log.read().sealing().is_some() {
             let turn = Arc::clone(&self.inner.sync_turn).lock_owned().await;
             synced = self.sync_holding(turn).await.0.map(|_| ());
         }
+        // A trim still unlinking finishes first, so no unlink lands in the
+        // directory once it is handed on.
+        let _trims = self.inner.trims.lock().await;
         // On the blocking pool: a change holding the fence may be in an
         // fsync. If the pool is gone, shut here, since `closed` must be set.
         let inner = Arc::clone(&self.inner);
-        if felix_common::blocking::spawn(move || inner.shut())
-            .await
-            .is_err()
-        {
-            self.inner.shut();
-        }
+        let shut = match felix_common::blocking::spawn(move || inner.shut()).await {
+            Ok(shut) => shut,
+            Err(_) => self.inner.shut(),
+        };
         self.inner.stop();
-        synced
+        let (lock, saved) = shut;
+        synced.and(saved).map(|()| lock)
+    }
+}
+
+/// Cutting a copy back to a backup point, offline.
+impl FrameStore {
+    /// Cut the log back to `point`, an index, and save `point` as one past
+    /// the committed index, raised or lowered: a restore goes back in time
+    /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
+    /// ends before `point` or begins after it, and with nothing written
+    /// unless the entry below `point` was written by `generation`. `purged`
+    /// is the generation of the purged or snapshotted id at `point - 1`,
+    /// which stands in when the log starts at `point`. Running it again is
+    /// a no-op.
+    pub(crate) async fn restore_to(
+        &self,
+        point: Offset,
+        generation: Option<u64>,
+        purged: Option<u64>,
+    ) -> Result<()> {
+        let (base, tail) = (
+            self.inner.base.load(Ordering::Acquire),
+            self.inner.tail.load(Ordering::Acquire),
+        );
+        if point > tail || point < base {
+            return Err(StorageError::OutsideLog {
+                offset: point,
+                base,
+                tail,
+            });
+        }
+        let below = match point.checked_sub(1) {
+            Some(last) if last >= base => match RaftStore::writer_at(self, last).await? {
+                WriterAt::Generation(written) => written,
+                _ => 0,
+            },
+            // The log starts at the point: only the purged or snapshot id
+            // remembers the entry below it.
+            Some(_) => purged.unwrap_or(0),
+            None => 0,
+        };
+        if let Some(expect) = generation
+            && below != expect
+        {
+            let why = if below == 0 {
+                "no record of its term, so this copy cannot show it holds the point".to_string()
+            } else {
+                format!(
+                    "the entry below {point} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there"
+                )
+            };
+            return Err(StorageError::Io(io::Error::other(format!(
+                "{}: {why}",
+                self.inner.label
+            ))));
+        }
+        // On disk before anything is cut, so a restore interrupted between
+        // the two can be run again.
+        self.blocking(move |inner| {
+            inner.check_usable()?;
+            let _writing = inner.commit_write.lock();
+            if inner.committed.lock().on_disk != (point, below) {
+                inner.poison_on_sync_failure(
+                    "the commit file",
+                    store_committed(&inner.dir, point, below),
+                )?;
+            }
+            let mut committed = inner.committed.lock();
+            committed.on_disk = (point, below);
+            committed.offset = point;
+            committed.generation = below;
+            Ok(())
+        })
+        .await?;
+        if point == tail {
+            return Ok(());
+        }
+        RaftStore::truncate(self, point).await
+    }
+}
+
+/// The idempotent producers' table, with a record log's rules: see the
+/// methods of the same names on [`DiskLog`](crate::DiskLog).
+impl FrameStore {
+    pub fn producer_sequence(&self, producer_id: u64, sequence: u64) -> ProducerSequence {
+        self.inner
+            .producers
+            .lock()
+            .state()
+            .classify(producer_id, sequence)
+    }
+
+    pub fn producer_unfinished(&self, producer_id: u64, sequence: u64) -> Option<UnfinishedBatch> {
+        self.inner
+            .producers
+            .lock()
+            .state()
+            .unfinished(producer_id, sequence)
+    }
+
+    pub fn producer_next_sequence(&self, producer_id: u64) -> Option<u64> {
+        self.inner
+            .producers
+            .lock()
+            .state()
+            .next_sequence(producer_id)
+    }
+
+    pub fn producer_lift_basis(&self, producer_id: u64) -> Option<u64> {
+        self.inner.producers.lock().state().lift_basis(producer_id)
+    }
+
+    pub fn producer_highest_known(&self, ids: std::ops::RangeInclusive<u64>) -> Option<u64> {
+        self.inner.producers.lock().state().highest_known(ids)
+    }
+
+    /// The cut batches a copy of this log that starts at `base` has to
+    /// refuse by name. Read from the log's oldest record a few entries at a
+    /// time, so appends go on in between; a purge meanwhile starts it over.
+    pub async fn forgotten_cuts_from(&self, base: Offset) -> Result<ForgottenCuts> {
+        self.blocking(move |inner| {
+            'scan: loop {
+                let (oldest, mut from, mut carried) = {
+                    let log = inner.log.read();
+                    inner.check_usable()?;
+                    let carried = inner.producers.lock().carried_from();
+                    (log.oldest_index(), log.oldest_index(), carried)
+                };
+                while from < base {
+                    let frames = {
+                        let log = inner.log.read();
+                        inner.check_usable()?;
+                        if log.oldest_index() != oldest {
+                            continue 'scan;
+                        }
+                        held_frames(&log, from)?
+                    };
+                    let Some(last) = frames.last() else { break };
+                    from = last.index + 1;
+                    for frame in frames {
+                        let record = record_from_frame(frame).map_err(StorageError::Io)?;
+                        if record.offset >= base {
+                            break;
+                        }
+                        carried.observe(record.offset, record.mark, &record.payload);
+                    }
+                }
+                return Ok(carried.finish(base));
+            }
+        })
+        .await
+    }
+
+    /// Take in the cut batches a snapshot at `base` carries, saved before
+    /// this returns, ahead of the reset to `base`.
+    pub async fn remember_forgotten_cuts(&self, base: Offset, cuts: ForgottenCuts) -> Result<()> {
+        self.blocking(move |inner| {
+            let _fence = inner.fenced()?;
+            let installed = inner.producers.lock().install(base, cuts);
+            inner.poison_on_sync_failure("the forgotten cuts", installed)
+        })
+        .await
+    }
+}
+
+/// The head trims, with a record log's rules: see the methods of the same
+/// names on [`DiskLog`](crate::DiskLog). A trim's floor applies once its
+/// entry is durable and committed.
+impl FrameStore {
+    /// The oldest index a read is served from: the log's base, or the head
+    /// floor when that is higher.
+    pub fn readable_base(&self) -> Offset {
+        self.base_offset().max(self.inner.head_floor())
+    }
+
+    pub fn head_trim(&self) -> Option<HeadTrim> {
+        let mut head = self.inner.head.lock();
+        self.inner.apply_head(&mut head);
+        head.trim()
+    }
+
+    pub fn pending_trim_floor(&self) -> Option<Offset> {
+        if !self.inner.head_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut head = self.inner.head.lock();
+        self.inner.apply_head(&mut head);
+        head.pending_floor()
+    }
+
+    pub fn floor_as_of(&self, index: Offset) -> Offset {
+        self.inner.head.lock().floor_as_of(index)
+    }
+
+    pub fn carried_floor(&self) -> Option<CarriedFloor> {
+        self.inner.head.lock().carried()
+    }
+
+    /// See [`DiskLog::retention_cut`](crate::DiskLog::retention_cut): where
+    /// `bounds` would start the log, always a segment boundary. The leader
+    /// hides what it names with a head trim; only a purge removes segments.
+    pub async fn retention_cut(&self, bounds: Retention) -> Result<Option<Offset>> {
+        if !bounds.is_set() {
+            return Ok(None);
+        }
+        let hidden_below = self.inner.head_floor();
+        self.blocking(move |inner| {
+            inner.check_usable()?;
+            let (sealed, active) = inner.log.read().sealed_sizes();
+            let mut total = sealed.iter().map(|(_, bytes)| bytes).sum::<u64>() + active;
+            let max_age = bounds
+                .age
+                .map(|age| age.as_micros().min(u128::from(u64::MAX)) as u64);
+            let now = now_micros();
+            let mut cut = None;
+            for (next, bytes) in sealed {
+                let hidden = next <= hidden_below;
+                let over_size = bounds.bytes.is_some_and(|max| total > max);
+                // The newest entry decides, so nothing younger than the
+                // bound goes; a segment whose last entry cannot be read is
+                // kept.
+                let too_old = !hidden
+                    && match max_age {
+                        Some(max_age) => inner
+                            .newest_timestamp(next)?
+                            .is_some_and(|newest| now.saturating_sub(newest) > max_age),
+                        None => false,
+                    };
+                if !hidden && !over_size && !too_old {
+                    break;
+                }
+                total = total.saturating_sub(bytes);
+                cut = Some(next);
+            }
+            Ok(cut)
+        })
+        .await
+    }
+
+    pub fn carry_floor(&self, carried: CarriedFloor) -> Result<HeadTrim> {
+        let _fence = self.inner.fenced()?;
+        let mut head = self.inner.head.lock();
+        let carried = head.carry(carried);
+        self.inner
+            .poison_on_sync_failure("the carried floor", carried)?;
+        self.inner.apply_head(&mut head);
+        Ok(head.trim().expect("a floor was just carried"))
+    }
+}
+
+/// A frame log's state as a stream's log reports it. The same names as
+/// [`RaftStore`]'s, which is not exported, so a reader outside this crate
+/// can ask.
+impl FrameStore {
+    /// Where the oldest segment starts.
+    pub fn base_offset(&self) -> Offset {
+        RaftStore::base_offset(self)
+    }
+
+    /// Whether the log was closed.
+    pub fn is_closed(&self) -> bool {
+        RaftStore::is_closed(self)
+    }
+
+    /// Whether a failed write or sync stopped the log.
+    pub fn is_poisoned(&self) -> bool {
+        RaftStore::is_poisoned(self)
+    }
+
+    pub fn fsync_mode(&self) -> FsyncMode {
+        self.inner.config.fsync_mode
+    }
+
+    /// The directory the log lives in.
+    pub fn dir(&self) -> &Path {
+        &self.inner.dir
+    }
+
+    /// The name the log reports under.
+    pub fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    /// The settings this log was opened with.
+    pub fn config(&self) -> FrameStoreConfig {
+        self.inner.config
+    }
+
+    /// One past the committed index.
+    pub fn committed_offset(&self) -> Offset {
+        RaftStore::committed(self).0
+    }
+
+    /// The first index of every segment on disk, oldest first.
+    pub fn segment_firsts(&self) -> Vec<u64> {
+        let _log = self.inner.log.read();
+        super::frame_log::segment_firsts(&self.inner.dir).unwrap_or_default()
+    }
+
+    /// Syncs that reached the disk since the log opened.
+    pub fn flushes(&self) -> u64 {
+        self.inner.syncs.load(Ordering::Relaxed)
+    }
+
+    /// Hold every sync of this log until the guard is dropped. Writes still
+    /// land. For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub async fn hold_flushes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.sync_turn.lock().await
+    }
+
+    /// Hold every head trim of this log, a purge's included, until the
+    /// guard is dropped. For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub async fn hold_head_trims(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.trims.lock().await
+    }
+
+    /// Fail the first sync that would make the entry at `index` durable, as
+    /// [`Self::fail_next_flush`] does. Syncs of earlier entries pass.
+    pub fn fail_flush_past(&self, index: Offset) {
+        self.inner.fail_sync_past.store(index, Ordering::Release);
+    }
+
+    /// Leave no poison marker when this log is poisoned, as a failed write
+    /// of it would.
+    pub fn fail_poison_marker(&self) {
+        self.inner.fail_poison_marker.store(true, Ordering::Release);
+    }
+
+    /// Cut the log's entries and start again at `base`. Not an API.
+    #[doc(hidden)]
+    pub async fn reset_to_for_tests(&self, base: Offset) -> Result<()> {
+        RaftStore::reset_to(self, base).await
+    }
+
+    /// Fail this log's next sync, as a failed fsync would: the log is
+    /// poisoned and leaves its marker. For tests, in this crate and outside.
+    pub fn fail_next_flush(&self) {
+        self.inner.fail_next_sync.store(true, Ordering::Release);
+    }
+
+    /// Stop as a crash does: nothing is synced or saved, and the
+    /// directory is free for another open.
+    #[cfg(test)]
+    pub(crate) fn crash_for_tests(&self) {
+        // A spare build in flight finishes first, then the fence, so no
+        // change that passed its check lands after the lock is let go.
+        let _build = self.inner.spare_build.lock();
+        let _fence = self.inner.fence.write();
+        let _log = self.inner.log.write();
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.dir_lock.lock().take();
+        self.inner.stop();
+    }
+
+    /// Wait until the commit file holds the id in memory: `save_committed`
+    /// writes it behind the call. Panics after ten seconds of wall time
+    /// (paused test time would race past a write on the blocking pool), so
+    /// a write that never comes fails the test.
+    #[cfg(test)]
+    pub(crate) async fn commit_written(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            {
+                let committed = self.inner.committed.lock();
+                if committed.on_disk == (committed.offset, committed.generation) {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: the commit was never written",
+                self.inner.label
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Move the commit offset in memory and leave what is saved, which
+    /// nothing outside a test can do.
+    #[cfg(test)]
+    pub(crate) fn move_commit_offset_for_tests(&self, offset: Offset) {
+        self.inner.committed.lock().offset = offset;
+    }
+
+    /// One past the committed index the commit file holds: what a restart
+    /// reads back. At or below [`Self::committed_offset`], which is saved
+    /// behind the caller.
+    pub fn saved_committed_offset(&self) -> Offset {
+        let committed = self.inner.committed.lock();
+        committed.on_disk.0.min(committed.offset)
+    }
+
+    /// Everything below this survives a crash.
+    pub fn durable_offset(&self) -> Offset {
+        self.inner.durable.borrow().through
+    }
+
+    /// Force a sync of everything written.
+    pub async fn sync(&self) -> Result<()> {
+        RaftStore::sync(self).await
+    }
+
+    /// Return once everything below `target` is as durable as an append
+    /// would have made it: at once unless every append waits for its sync.
+    pub async fn ensure_durable(&self, target: Offset) -> Result<()> {
+        if self.inner.written_commit() {
+            return Ok(());
+        }
+        self.sync_through(target).await
+    }
+}
+
+/// Writes a test needs to put records in a frame log without a Raft log.
+#[cfg(any(test, feature = "fault-injection"))]
+impl FrameStore {
+    /// Append `records` at `first`, written by `generation`. Not an API.
+    #[doc(hidden)]
+    pub async fn append_for_tests(
+        &self,
+        first: Offset,
+        records: Vec<AppendRecord>,
+        generation: u64,
+    ) -> Result<()> {
+        let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+            generation,
+            start_offset: first,
+        }]);
+        match self
+            .append_pending_at_timed(first, records, writers, None)
+            .await
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(StorageError::Unsupported("append did not follow the log")),
+            Err(_) => Err(StorageError::Unsupported("append refused")),
+        }
     }
 }
 
 impl Inner {
+    /// Write the commit id as it stands, if the file holds another.
+    fn persist_commit(&self) -> Result<()> {
+        let _writing = self.commit_write.lock();
+        let (now, on_disk) = {
+            let committed = self.committed.lock();
+            ((committed.offset, committed.generation), committed.on_disk)
+        };
+        if on_disk != now {
+            self.poison_on_sync_failure(
+                "the commit file",
+                store_committed(&self.dir, now.0, now.1),
+            )?;
+            self.committed.lock().on_disk = now;
+        }
+        Ok(())
+    }
+
+    /// Refuses a closed log. A poisoned one still serves reads, as a
+    /// record log does: what it wrote is still there, and a reader checks
+    /// every frame.
+    fn check_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Closed(self.label.clone()));
+        }
+        Ok(())
+    }
+
     fn check_usable(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed(self.label.clone()));
@@ -351,18 +981,31 @@ impl Inner {
         }
     }
 
-    /// Set `closed` once every change that passed its check is done, and
-    /// remove the spare the log will not use.
-    fn shut(&self) {
+    /// Set `closed` once every change that passed its check is done, write
+    /// the last commit, remove the spare the log will not use, and hand back
+    /// the lock on the directory with how the commit's write went.
+    fn shut(&self) -> (Option<DirLock>, Result<()>) {
+        // A spare build finishes first: its file must not land, or go,
+        // after the directory is handed on.
+        let _build = self.spare_build.lock();
         let _fence = self.fence.write();
         let usable = self.check_usable().is_ok();
+        // The last commit is written at shutdown, whatever the interval.
+        let saved = if usable {
+            self.persist_commit()
+        } else {
+            Ok(())
+        };
         self.closed.store(true, Ordering::Release);
-        let spare = self.log.write().take_spare();
-        if let Some(spare) = spare
+        // Under `log`, so a write that checked under its read lock before
+        // `closed` was set is done before the directory is handed on.
+        let mut log = self.log.write();
+        if let Some(spare) = log.take_spare()
             && usable
         {
             let _ = crate::fs::remove_file(spare.path());
         }
+        (self.dir_lock.lock().take(), saved)
     }
 
     /// The fence, the seal lock and `log`, for a call that may change the
@@ -390,8 +1033,29 @@ impl Inner {
     }
 
     fn poison(&self, reason: String) {
-        self.failed.lock().get_or_insert(reason);
+        // First: a reopen that finds the log stopped must also find the
+        // directory counted, whatever fails below.
+        crate::disk_log::durable_mark::note_poisoned_dir(&self.dir);
+        let reason_for_log = reason.clone();
+        let first = {
+            let mut failed = self.failed.lock();
+            let first = failed.is_none();
+            failed.get_or_insert(reason);
+            first
+        };
+        if first && !self.fail_poison_marker.load(Ordering::Acquire) {
+            tracing::error!(shard = %self.label, %reason_for_log, "log stopped; it will reject further appends");
+            crate::disk_log::note_poisoned_frames(&self.label, &reason_for_log, &self.dir);
+            // Not synced, as on a record log: a process restart finds it.
+            let marker = crate::disk_log::durable_mark::poison_file_name();
+            let _ = crate::fs::File::create(self.dir.join(marker));
+        }
         self.stop();
+        // A process crash from here on may have lost what this log
+        // acknowledged, so the next start must not keep the storage id.
+        if first {
+            crate::run_state::forget_watched(&self.dir);
+        }
     }
 
     /// Wake every waiter, to find the log stopped.
@@ -407,14 +1071,17 @@ impl Inner {
         result.inspect_err(|err| self.poison(format!("{what} failed ({err})")))
     }
 
-    /// Poison the log on a failed sync only, which may have taken an error
-    /// another sync of the directory needed to see.
+    /// Poison the log if `result` is a flush that failed, as a record log
+    /// does for its small state files: the file on disk may be the new one,
+    /// the old one or neither, and a retry could report success for pages
+    /// the kernel dropped.
     fn poison_on_sync_failure<T>(&self, what: &str, result: Result<T>) -> Result<T> {
-        result.inspect_err(|err| {
-            if err.is_sync_failure() {
-                self.poison(format!("{what} failed ({err})"));
-            }
-        })
+        if let Err(err) = &result
+            && err.is_sync_failure()
+        {
+            self.poison(format!("a flush of {what} failed ({err})"));
+        }
+        result
     }
 
     fn moved(&self, log: &FrameLog) {
@@ -426,6 +1093,23 @@ impl Inner {
             *at = (*at).max(settled);
             raised
         });
+    }
+
+    /// Count the records in frames just written, for the group-commit
+    /// fan-in. Blanks, membership changes, trims and group writes hold none.
+    fn note_records(&self, kinds: impl Iterator<Item = FrameKind>) {
+        let records = kinds.filter(|kind| kind.holds_records()).count() as u64;
+        self.records_written.fetch_add(records, Ordering::Release);
+    }
+
+    /// Keep the reservation steps the last write left, for
+    /// [`apply_extensions`] to run once the append is done.
+    fn note_extensions(&self, log: &mut FrameLog) {
+        let due = log.take_extensions();
+        if !due.is_empty() {
+            self.extensions.lock().extend(due);
+            self.extension_due.store(true, Ordering::Release);
+        }
     }
 
     /// Lower the durable bound to the log's end after a cut.
@@ -447,6 +1131,7 @@ impl Inner {
             Ok(fence) => fence,
             Err(error) => return Err(refusal(error, Some(records))),
         };
+        let digests = FrameProducers::digests(&records);
         let mut log = self.log.write();
         if first != log.next_index() {
             return Ok(AppendStep::Stale);
@@ -455,13 +1140,85 @@ impl Inner {
             Ok(frames) => frames,
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
+        match self.write_frames(&mut log, None, &frames, &records, &digests) {
+            Ok(written) => Ok(written.step(&log, records)),
+            Err((error, kept)) => Err(refusal(error, kept.then_some(records))),
+        }
+    }
+
+    /// [`Self::append`] on the caller's thread, as a record log writes a
+    /// small append: a hop to the blocking pool costs more than the write.
+    /// Only when the locks are free and the frames fit in the active
+    /// segment, so the write is one `pwrite` into the page cache and never
+    /// a roll's file work. Otherwise the records and writers come back,
+    /// with nothing changed.
+    #[allow(clippy::type_complexity)]
+    fn append_inline(
+        &self,
+        first: Offset,
+        records: Vec<AppendRecord>,
+        writers: WrittenBy,
+    ) -> std::result::Result<std::result::Result<AppendStep, Refused>, (Vec<AppendRecord>, WrittenBy)>
+    {
+        if !self.inline.allow(&records) {
+            return Err((records, writers));
+        }
+        let digests = FrameProducers::digests(&records);
+        let Some(_fence) = self.fence.try_read() else {
+            return Err((records, writers));
+        };
+        if let Err(error) = self.check_usable() {
+            return Ok(Err(refusal(error, Some(records))));
+        }
+        let Some(mut log) = self.log.try_write() else {
+            return Err((records, writers));
+        };
+        if first != log.next_index() {
+            return Ok(Ok(AppendStep::Stale));
+        }
+        let frames = match frames(&records, first, log.next_offset(), &writers) {
+            Ok(frames) => frames,
+            Err(err) => return Ok(Err(refusal(StorageError::Io(err), None))),
+        };
+        if !log.fits_active(&frames) {
+            return Err((records, writers));
+        }
+        // Taken now, so the write never waits on it after landing: a
+        // snapshot install holds it through an fsync.
+        let Some(producers) = self.producers.try_lock() else {
+            return Err((records, writers));
+        };
+        let began = std::time::Instant::now();
+        let written = self.write_frames(&mut log, Some(producers), &frames, &records, &digests);
+        self.inline.note_write(began.elapsed());
+        #[cfg(test)]
+        self.inline_appends.fetch_add(1, Ordering::Relaxed);
+        Ok(match written {
+            Ok(written) => Ok(written.step(&log, records)),
+            Err((error, kept)) => Err(refusal(error, kept.then_some(records))),
+        })
+    }
+
+    /// Write `frames`, made from `records`, at the log's next index. An
+    /// error comes with whether the log is unchanged, in which case the
+    /// caller gets the records back to retry.
+    fn write_frames(
+        &self,
+        log: &mut FrameLog,
+        producers: Option<parking_lot::MutexGuard<'_, FrameProducers>>,
+        frames: &[FrameRef<'_>],
+        records: &[AppendRecord],
+        digests: &[u64],
+    ) -> std::result::Result<Written, (StorageError, bool)> {
+        let first = log.next_index();
+        let first_offset = log.next_offset();
         let sealing = log.sealing();
-        let wrote = match log.append_until_sealed(&frames) {
+        let wrote = match log.append_until_sealed(frames) {
             Ok(wrote) => wrote,
             // Refused before anything was written: the log is as it was,
             // and the same append would be refused again.
             Err(error) if is_refusal(&error) && log.next_index() == first => {
-                return Err(refusal(error, None));
+                return Err((error, false));
             }
             // A write the disk refused (full, or an I/O error) was cut back
             // off, so the log is as it was and the append can be tried
@@ -469,21 +1226,66 @@ impl Inner {
             Err(error @ (StorageError::Full(_) | StorageError::Io(_)))
                 if log.next_index() == first && log.writable() =>
             {
-                return Err(refusal(error, Some(records)));
+                return Err((error, true));
             }
             // Anything else may have left part of the append on disk, so the
             // log stops rather than write over it.
             Err(error) => {
                 self.poison(format!("an append at index {first} failed ({error})"));
-                return Err(refusal(error, None));
+                return Err((error, false));
             }
         };
-        self.moved(&log);
+        let done = match wrote {
+            Wrote::All => frames.len(),
+            Wrote::Until { frames: done, .. } => done,
+        };
+        self.note_records(frames[..done].iter().map(|frame| frame.kind));
+        // The frames a pending seal held back, owned, since the wait for it
+        // outlives this borrow of the records.
+        let rest = match wrote {
+            Wrote::All => None,
+            Wrote::Until { frames: done, seal } => {
+                let rest = frames[done..]
+                    .iter()
+                    .zip(&records[done..])
+                    .map(|(frame, record)| {
+                        frame_from_record(
+                            record.clone(),
+                            frame.generation,
+                            frame.index,
+                            frame.base_offset,
+                        )
+                    })
+                    .collect::<io::Result<Vec<_>>>();
+                match rest {
+                    Ok(rest) => Some((seal, rest)),
+                    Err(err) => {
+                        let error = StorageError::Io(err);
+                        self.poison(format!("an append at index {first} failed ({error})"));
+                        return Err((error, false));
+                    }
+                }
+            }
+        };
+        // The whole append is in the tables from here: a failure writing
+        // the rest of it poisons the log.
+        producers
+            .unwrap_or_else(|| self.producers.lock())
+            .observe(first_offset, records, digests);
         let holds_trim = records
             .iter()
             .any(|record| matches!(record.mark, RecordMark::Trim { .. }));
-        let rolled = log.sealing().is_some() && log.sealing() != sealing;
-        Ok(appended(&log, wrote, frames, records, holds_trim, rolled))
+        if holds_trim {
+            self.head.lock().observe(first_offset, records);
+            self.head_pending.store(true, Ordering::Release);
+        }
+        self.moved(log);
+        self.note_extensions(log);
+        Ok(Written {
+            rest,
+            holds_trim,
+            rolled: log.sealing().is_some() && log.sealing() != sealing,
+        })
     }
 
     /// Append what an append left at the ceiling, once the seal it waited
@@ -491,7 +1293,7 @@ impl Inner {
     /// here poisons the log.
     fn append_rest(
         &self,
-        rest: Vec<crate::segment::frame::Frame>,
+        mut rest: Vec<crate::segment::frame::Frame>,
         records: Vec<AppendRecord>,
         holds_trim: bool,
     ) -> std::result::Result<AppendStep, Refused> {
@@ -508,9 +1310,25 @@ impl Inner {
             }
             let sealing = log.sealing();
             let wrote = log.append_until_sealed(&rest)?;
+            let done = match wrote {
+                Wrote::All => rest.len(),
+                Wrote::Until { frames: done, .. } => done,
+            };
+            self.note_records(rest[..done].iter().map(|frame| frame.kind));
             self.moved(&log);
-            let rolled = log.sealing().is_some() && log.sealing() != sealing;
-            Ok(appended(&log, wrote, rest, records, holds_trim, rolled))
+            self.note_extensions(&mut log);
+            let written = Written {
+                rest: match wrote {
+                    Wrote::All => None,
+                    Wrote::Until { frames: done, seal } => {
+                        rest.drain(..done);
+                        Some((seal, rest))
+                    }
+                },
+                holds_trim,
+                rolled: log.sealing().is_some() && log.sealing() != sealing,
+            };
+            Ok(written.step(&log, records))
         })();
         step.map_err(|error| {
             self.poison(format!("the rest of an append failed ({error})"));
@@ -531,13 +1349,20 @@ impl Inner {
     /// `docs/storage-format.md`, "A Raft log of frames".
     fn sync_now(&self) -> Result<bool> {
         self.check_usable()?;
-        let (point, through, cuts) = {
+        let (point, through, cuts, written) = {
             let log = self.log.read();
             let point = self.poison_on("a sync", log.sync_point())?;
-            (point, log.next_index(), self.cuts.load(Ordering::Acquire))
+            let written = self.records_written.load(Ordering::Acquire);
+            (
+                point,
+                log.next_index(),
+                self.cuts.load(Ordering::Acquire),
+                written,
+            )
         };
         #[cfg(test)]
         self.hold_fsync();
+        let started = std::time::Instant::now();
         let syncing = self.syncing.read();
         let sealed = point.sync_sealed();
         #[cfg(test)]
@@ -549,6 +1374,7 @@ impl Inner {
         if let Err(err) = sealed {
             #[cfg(test)]
             self.park(SealStep::SealSyncFailed);
+            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
             // Linux reports a writeback error once, so a later sync of the
             // same file could pass without its data on disk.
             return self.poison_on("a seal", Err(StorageError::SyncFailed(err.to_string())));
@@ -561,13 +1387,27 @@ impl Inner {
         if point.seal().is_some() {
             self.park(SealStep::SealedSynced);
         }
-        if let Err(err) = point.sync() {
+        let injected = self.fail_next_sync.swap(false, Ordering::AcqRel)
+            || self
+                .fail_sync_past
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |past| {
+                    (through > past).then_some(u64::MAX)
+                })
+                .is_ok();
+        if let Err(err) = if injected {
+            Err(io::Error::other("injected fsync failure"))
+        } else {
+            point.sync()
+        } {
             #[cfg(test)]
             self.park(SealStep::SyncFailed);
+            metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
-        #[cfg(test)]
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!(metrics_names::SYNC_TOTAL).increment(1);
+        metrics::histogram!(metrics_names::SYNC_DURATION_SECONDS)
+            .record(started.elapsed().as_secs_f64());
         #[cfg(test)]
         if point.seal().is_none() {
             self.park(SealStep::Synced);
@@ -596,6 +1436,13 @@ impl Inner {
                 durable.through = durable.through.max(through);
                 raised
             });
+            // The group-commit fan-in, as a record log counts it: records
+            // this flush covered, when appends wait for it.
+            let covered =
+                written.saturating_sub(self.records_flushed.fetch_max(written, Ordering::AcqRel));
+            if covered > 0 && self.config.fsync_mode == FsyncMode::OnCommit {
+                metrics::histogram!(metrics_names::SYNC_BATCH_APPENDS).record(covered as f64);
+            }
         }
         if let Some(progress) = self.progress.get() {
             progress();
@@ -652,6 +1499,16 @@ impl Inner {
     }
 
     #[cfg(test)]
+    fn hold_unlink(&self) {
+        let (held, opened) = &self.unlink_gate;
+        let mut held = held.lock();
+        self.at_unlink.fetch_add(1, Ordering::AcqRel);
+        while *held {
+            opened.wait(&mut held);
+        }
+    }
+
+    #[cfg(test)]
     fn hold_fsync(&self) {
         let (gate, opened) = &self.fsync_gate;
         let mut gate = gate.lock();
@@ -667,6 +1524,128 @@ impl Inner {
             return Some(Ok(()));
         }
         self.check_usable().err().map(Err)
+    }
+
+    /// Records from `range.start`, about `range.max_bytes` of them, and the
+    /// end the read ran to. Skipping trims, a start below the readable base
+    /// is refused as a record log refuses it; with them nothing is.
+    fn read_records(
+        &self,
+        range: ReadRange,
+        trims: TrimRecords,
+    ) -> Result<(Vec<LogRecord>, Offset)> {
+        let skip = matches!(trims, TrimRecords::Skip);
+        // A client read is capped as a record log's is; the Raft log reads
+        // by its own budget.
+        let cap = if skip {
+            MAX_RECORDS_PER_READ
+        } else {
+            usize::MAX
+        };
+        let log = self.log.read();
+        if skip {
+            let base = log.oldest_index();
+            let mut head = self.head.lock();
+            self.apply_head(&mut head);
+            let oldest = base.max(head.floor());
+            if range.start < oldest {
+                return Err(StorageError::Trimmed {
+                    requested: range.start,
+                    oldest,
+                    trim_headers: head.trim().map(|trim| trim.headers),
+                });
+            }
+        }
+        let end = log.next_index();
+        let mut records = Vec::new();
+        let mut bytes = 0;
+        let mut from = first_index_at(&log, range.start)?;
+        let mut seen = range.start;
+        // Some at a time, so a read of a long log stops near its budget.
+        const STEP: u64 = 64;
+        while from < end && records.len() < cap && (records.is_empty() || bytes < range.max_bytes) {
+            let until = from.saturating_add(STEP).min(end);
+            let mut frames = log.read_held(from, until)?;
+            if frames.is_empty() {
+                // A re-form's gap has no indexes: go on at the first entry
+                // past it, if the log has one. Held, not read by offset:
+                // a later re-form's purged id hides an earlier epoch's
+                // entries from offset reads, and they are still the
+                // stream's records.
+                match log.next_held_index(until) {
+                    Some(next) => {
+                        frames = log.read_held(next, next.saturating_add(STEP).min(end))?
+                    }
+                    None => break,
+                }
+                if frames.is_empty() {
+                    break;
+                }
+            }
+            for frame in frames {
+                from = frame.index + 1;
+                // Every entry takes max(count, 1) offsets, so one that holds
+                // no record (a trim, a blank) still moves the read past it.
+                seen = seen.max(
+                    frame
+                        .base_offset
+                        .saturating_add(u64::from(frame.count().max(1))),
+                );
+                let record = record_from_frame(frame).map_err(StorageError::Io)?;
+                if skip && record.mark.is_trim() {
+                    continue;
+                }
+                bytes += record.payload.len();
+                records.push(record);
+                if bytes >= range.max_bytes || records.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok((records, seen))
+    }
+
+    /// The time of the entry just below `next`.
+    fn newest_timestamp(&self, next: Offset) -> Result<Option<u64>> {
+        let Some(last) = next.checked_sub(1) else {
+            return Ok(None);
+        };
+        let frame = self.log.read().read_held(last, next)?.into_iter().next();
+        frame
+            .filter(|frame| frame.index == last)
+            .map(|frame| record_from_frame(frame).map(|record| record.timestamp_micros))
+            .transpose()
+            .map_err(StorageError::Io)
+    }
+
+    /// Keep the trims of what `log` still holds.
+    fn keep_head(&self, log: &FrameLog) {
+        let mut head = self.head.lock();
+        head.keep(log.oldest_index(), log.next_index());
+        self.apply_head(&mut head);
+    }
+
+    /// Where a trim's floor starts to apply: below the durable bound and
+    /// the commit. An entry above either can still be lost to a crash or
+    /// cut by a later leader, and its floor would hide records nobody asked
+    /// to hide.
+    fn head_apply_bound(&self) -> Offset {
+        let durable = self.durable.borrow().through;
+        durable.min(self.committed.lock().offset)
+    }
+
+    fn apply_head(&self, head: &mut FrameHead) {
+        let pending = head.apply(self.head_apply_bound());
+        self.head_floor.store(head.floor(), Ordering::Release);
+        self.head_pending.store(pending, Ordering::Release);
+    }
+
+    fn head_floor(&self) -> Offset {
+        if self.head_pending.load(Ordering::Acquire) {
+            let mut head = self.head.lock();
+            self.apply_head(&mut head);
+        }
+        self.head_floor.load(Ordering::Acquire)
     }
 
     fn written_commit(&self) -> bool {
@@ -685,6 +1664,50 @@ impl FrameStore {
                 .await
                 .map_err(|err| StorageError::Io(io::Error::other(err)))?
         }
+    }
+
+    /// Write the commit file on the blocking pool, behind the caller.
+    /// openraft awaits `save_committed` before it applies, so a slow or
+    /// failing write there would hold back an entry a majority already
+    /// holds, and a failed one would stop the group before it answers. A
+    /// failed flush poisons the log from here instead.
+    fn write_commit_now(&self) {
+        let inner = Arc::downgrade(&self.inner);
+        drop(felix_common::blocking::spawn(move || {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            if let Ok(_fence) = inner.fenced() {
+                let _ = inner.persist_commit();
+            }
+        }));
+    }
+
+    /// A commit the interval held back is written once it passes, so a
+    /// group that goes quiet leaves the file at its last commit.
+    fn write_commit_later(&self) {
+        if self.inner.commit_trailing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inner = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(COMMIT_PERSIST_INTERVAL).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            // Before the write, so a commit that lands during it schedules
+            // another.
+            inner.commit_trailing.store(false, Ordering::Release);
+            let store = FrameStore { inner };
+            let _ = store
+                .blocking(|inner| {
+                    let _fence = inner.fenced()?;
+                    inner.persist_commit()?;
+                    inner.committed.lock().saved_at = Some(tokio::time::Instant::now());
+                    Ok(())
+                })
+                .await;
+        });
     }
 
     /// Wait until a sync has covered everything below `target`, syncing if
@@ -770,7 +1793,7 @@ impl FrameStore {
     }
 
     pub(crate) fn syncs(&self) -> u64 {
-        self.inner.syncs.load(Ordering::Relaxed)
+        self.flushes()
     }
 
     /// Stop every fsync just before it starts, until [`Self::pass_fsyncs`]
@@ -795,6 +1818,23 @@ impl FrameStore {
     /// How many fsyncs have reached the point [`Self::hold_fsyncs`] stops at.
     pub(crate) fn fsyncs_started(&self) -> u64 {
         self.inner.at_fsync.load(Ordering::Acquire)
+    }
+
+    /// Stop every purge's unlinks just before they start, after the log's
+    /// lock is let go, until [`Self::release_unlinks`].
+    pub(crate) fn hold_unlinks(&self) {
+        *self.inner.unlink_gate.0.lock() = true;
+    }
+
+    pub(crate) fn release_unlinks(&self) {
+        let (held, opened) = &self.inner.unlink_gate;
+        *held.lock() = false;
+        opened.notify_all();
+    }
+
+    /// How many purges have reached the point [`Self::hold_unlinks`] stops at.
+    pub(crate) fn unlinks_started(&self) -> u64 {
+        self.inner.at_unlink.load(Ordering::Acquire)
     }
 
     /// Stop every flush that reaches `step` of a seal, until
@@ -972,31 +2012,10 @@ impl RaftStore for FrameStore {
         range: ReadRange,
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
         self.blocking(move |inner| {
-            inner.check_usable()?;
-            let log = inner.log.read();
-            let end = log.next_index();
-            let mut records = Vec::new();
-            let mut bytes = 0;
-            let mut from = range.start;
-            // Some at a time, so a read of a long log stops near its budget.
-            const STEP: u64 = 64;
-            while from < end && (records.is_empty() || bytes < range.max_bytes) {
-                let until = from.saturating_add(STEP).min(end);
-                let frames = log.read_held(from, until)?;
-                if frames.is_empty() {
-                    break;
-                }
-                for frame in frames {
-                    from = frame.index + 1;
-                    let record = record_from_frame(frame).map_err(StorageError::Io)?;
-                    bytes += record.payload.len();
-                    records.push(record);
-                    if bytes >= range.max_bytes {
-                        break;
-                    }
-                }
-            }
-            Ok(records)
+            inner.check_open()?;
+            inner
+                .read_records(range, TrimRecords::Include)
+                .map(|(records, _)| records)
         })
     }
 
@@ -1007,11 +2026,21 @@ impl RaftStore for FrameStore {
         writers: WrittenBy,
         _clock: Option<&Arc<WriteClock>>,
     ) -> Appended<FramePending> {
-        let inner = Arc::clone(&self.inner);
-        let mut step = felix_common::blocking::spawn(move || inner.append(first, records, writers))
-            .await
-            .unwrap_or_else(|err| Err(refusal(StorageError::Io(io::Error::other(err)), None)));
+        let mut step = match self.inner.append_inline(first, records, writers) {
+            Ok(step) => step,
+            Err((records, writers)) => {
+                let inner = Arc::clone(&self.inner);
+                felix_common::blocking::spawn(move || inner.append(first, records, writers))
+                    .await
+                    .unwrap_or_else(|err| {
+                        Err(refusal(StorageError::Io(io::Error::other(err)), None))
+                    })
+            }
+        };
         loop {
+            if self.inner.extension_due.load(Ordering::Acquire) {
+                apply_extensions(&self.inner);
+            }
             match step? {
                 AppendStep::Stale => return Ok(None),
                 AppendStep::Done(pending, records, rolled) => {
@@ -1088,6 +2117,13 @@ impl RaftStore for FrameStore {
             if offset >= log.next_index() {
                 return Ok(());
             }
+            // As a record log refuses it: Raft never cuts a committed entry,
+            // so a cut below the commit is a caller's bug, and this copy may
+            // be the last to hold what it would discard.
+            let commit = inner.committed.lock().offset;
+            if offset < commit {
+                return Err(StorageError::BelowCommit { offset, commit });
+            }
             if offset < log.first_index() {
                 return Err(StorageError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1101,6 +2137,9 @@ impl RaftStore for FrameStore {
             let kept = (offset > log.first_index()).then(|| offset - 1);
             inner.poison_on("a truncation", log.truncate_after(kept))?;
             inner.cut(&log);
+            inner.keep_head(&log);
+            let producers = inner.poison_on("a truncation", producers_of(&inner.dir, &log))?;
+            *inner.producers.lock() = producers;
             Ok(())
         })
     }
@@ -1113,6 +2152,9 @@ impl RaftStore for FrameStore {
             if base == log.next_index() && log.last_held().is_none() {
                 return Ok(());
             }
+            // Saved before the records go: a batch the log held part of
+            // below the new base stays refused.
+            inner.poison_on("a reset", inner.producers.lock().forget_before(base))?;
             if let Some(purged) = base.checked_sub(1) {
                 inner.poison_on("a reset", log.purge_through(purged))?;
             }
@@ -1122,6 +2164,10 @@ impl RaftStore for FrameStore {
             };
             inner.poison_on("a reset", log.restart_at(start))?;
             inner.cut(&log);
+            inner.poison_on("a reset", inner.producers.lock().reset_done())?;
+            inner.keep_head(&log);
+            let producers = inner.poison_on("a reset", producers_of(&inner.dir, &log))?;
+            *inner.producers.lock() = producers;
             // Nothing below the new start is held, so nothing is owed.
             inner
                 .durable
@@ -1158,17 +2204,44 @@ impl RaftStore for FrameStore {
     }
 
     fn trim_before(&self, before: Offset) -> impl Future<Output = Result<()>> + Send {
-        self.blocking(move |inner| {
-            let _fence = inner.fenced()?;
-            let Some(purged) = before.checked_sub(1) else {
-                return Ok(());
-            };
-            let _seal = inner.seal.lock();
-            let mut log = inner.log.write();
-            inner.poison_on("a purge", log.purge_through(purged))?;
-            inner.moved(&log);
-            Ok(())
-        })
+        let store = self.clone();
+        async move {
+            // Taken before the fence, which a guard held across an await
+            // cannot be.
+            let turn = Arc::clone(&store.inner.trims).lock_owned().await;
+            store
+                .blocking(move |inner| {
+                    let _turn = turn;
+                    // Held through the unlinks, so a poison or a close waits
+                    // for them.
+                    let _fence = inner.fenced()?;
+                    let Some(purged) = before.checked_sub(1) else {
+                        return Ok(());
+                    };
+                    let dropped = {
+                        let _seal = inner.seal.lock();
+                        let mut log = inner.log.write();
+                        // The forgotten batches are saved first: once the
+                        // segments go, no record holds them.
+                        inner
+                            .producers
+                            .lock()
+                            .prune(log.oldest_after_purge(purged))?;
+                        let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
+                        inner.moved(&log);
+                        inner.keep_head(&log);
+                        dropped
+                    };
+                    // Unlinked and synced off the log's lock, so appends and
+                    // reads never wait on the device for a purge (#3263).
+                    #[cfg(test)]
+                    inner.hold_unlink();
+                    // A failure stops the log: the segments are off its list,
+                    // and a later reset would leave them beside its new base.
+                    inner.poison_on("a purge", remove_segments(&inner.dir, &dropped))
+                })
+                .await
+        }
     }
 
     fn accepted_vote(&self) -> (u64, Option<Arc<str>>, bool) {
@@ -1186,7 +2259,7 @@ impl RaftStore for FrameStore {
             let _fence = inner.fenced()?;
             let mut vote = inner.vote.lock();
             let saved = vote.save(&inner.dir, &inner.label, generation, &leader, committed);
-            inner.poison_on_sync_failure("saving the vote", saved)
+            inner.poison_on_sync_failure("the vote", saved)
         })
     }
 
@@ -1212,32 +2285,71 @@ impl RaftStore for FrameStore {
             }
             due
         };
-        if !write {
-            return Ok(());
+        if write {
+            self.write_commit_now();
+        } else {
+            self.write_commit_later();
         }
-        self.blocking(move |inner| {
-            let _fence = inner.fenced()?;
-            let (offset, generation) = {
-                let committed = inner.committed.lock();
-                (committed.offset, committed.generation)
-            };
-            let stored = store_committed(&inner.dir, offset, generation);
-            inner.poison_on_sync_failure("saving the commit id", stored)?;
-            inner.committed.lock().on_disk = (offset, generation);
-            Ok(())
-        })
-        .await
+        Ok(())
     }
 }
 
+/// A frame log read as a stream's log, with a record log's read rules.
+/// Entries are written and cut only through the Raft log, so the calls
+/// that would write or cut one are refused.
+// Named in full, so a caller with `RaftStore` in scope is not left with
+// two `truncate`s.
+impl crate::log::AppendOnlyLog for FrameStore {
+    fn append(&self, _records: &[AppendRecord]) -> BoxFuture<'_, Result<AppendResult>> {
+        Box::pin(async { Err(written_through_raft()) })
+    }
+
+    fn read_range(&self, range: ReadRange) -> BoxFuture<'_, Result<ReadPage>> {
+        let start = range.start;
+        let read = self.blocking(move |inner| {
+            inner.check_open()?;
+            inner.read_records(range, TrimRecords::Skip)
+        });
+        Box::pin(async move {
+            let (records, end) = read.await?;
+            // An empty page skipped nothing but trims, so the next read
+            // starts past them.
+            let next = records
+                .last()
+                .map_or(end.max(start), |record| record.offset + 1);
+            Ok(ReadPage { records, next })
+        })
+    }
+
+    fn read_range_with_trims(&self, range: ReadRange) -> BoxFuture<'_, Result<Vec<LogRecord>>> {
+        Box::pin(RaftStore::read_range_with_trims(self, range))
+    }
+
+    fn tail_offset(&self) -> BoxFuture<'_, Result<Offset>> {
+        Box::pin(RaftStore::tail_offset(self))
+    }
+
+    fn truncate(&self, _offset: Offset) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(written_through_raft()) })
+    }
+
+    fn seal(&self) -> BoxFuture<'_, Result<SealedSegment>> {
+        Box::pin(async { Err(written_through_raft()) })
+    }
+}
+
+fn written_through_raft() -> StorageError {
+    StorageError::Unsupported("a frame log is written and cut only through its Raft log")
+}
+
 /// The frames that hold `records` from index `first`, each at the base
-/// offset the one before it derives.
-fn frames(
-    records: &[AppendRecord],
+/// offset the one before it derives, borrowing the records.
+fn frames<'a>(
+    records: &'a [AppendRecord],
     first: Offset,
     mut offset: Offset,
     writers: &WrittenBy,
-) -> io::Result<Vec<crate::segment::frame::Frame>> {
+) -> io::Result<Vec<FrameRef<'a>>> {
     let WrittenBy::Writers(runs) = writers else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1251,7 +2363,7 @@ fn frames(
         while let Some(run) = runs.next_if(|run| run.start_offset <= index) {
             generation = run.generation;
         }
-        let frame = frame_from_record(record.clone(), generation, index, offset)?;
+        let frame = frame_ref(record, generation, index, offset)?;
         offset = offset_after(offset, frame.count())
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))?;
         frames.push(frame);
@@ -1259,36 +2371,31 @@ fn frames(
     Ok(frames)
 }
 
-/// What an append's pass left: done, or `frames` from where it stopped
-/// waiting for a seal.
-fn appended(
-    log: &FrameLog,
-    wrote: Wrote,
-    mut frames: Vec<crate::segment::frame::Frame>,
-    records: Vec<AppendRecord>,
+/// What one pass of an append wrote, before its records go into the step.
+struct Written {
+    /// The seal a ceiling made the rest wait for, and the rest.
+    rest: Option<(u64, Vec<crate::segment::frame::Frame>)>,
     holds_trim: bool,
     rolled: bool,
-) -> AppendStep {
-    match wrote {
-        Wrote::All => AppendStep::Done(
-            FramePending {
-                target: log.next_index(),
-                holds_trim,
-            },
-            records,
-            rolled,
-        ),
-        Wrote::Until {
-            frames: written,
-            seal,
-        } => {
-            frames.drain(..written);
-            AppendStep::Waiting {
-                seal,
-                rest: frames,
+}
+
+impl Written {
+    fn step(self, log: &FrameLog, records: Vec<AppendRecord>) -> AppendStep {
+        match self.rest {
+            None => AppendStep::Done(
+                FramePending {
+                    target: log.next_index(),
+                    holds_trim: self.holds_trim,
+                },
                 records,
-                holds_trim,
-            }
+                self.rolled,
+            ),
+            Some((seal, rest)) => AppendStep::Waiting {
+                seal,
+                rest,
+                records,
+                holds_trim: self.holds_trim,
+            },
         }
     }
 }
@@ -1311,20 +2418,22 @@ fn build_spare(inner: &Arc<Inner>) {
         let Some(inner) = inner.upgrade() else {
             return;
         };
+        let _build = inner.spare_build.lock();
         let built = match inner.fenced() {
-            Ok(_fence) => match BlankSegment::create(&path, reserve, true) {
-                Ok(built) => Some(built),
-                Err(err) if err.is_sync_failure() => {
-                    #[cfg(test)]
+            // A failed directory flush puts the directory's other entries in
+            // doubt too, so it stops the log; anything else only costs the
+            // spare.
+            Ok(_fence) => {
+                let built = BlankSegment::create(&path, reserve, true);
+                #[cfg(test)]
+                if built.as_ref().is_err_and(StorageError::is_sync_failure) {
                     inner.park(SealStep::SpareSyncFailed);
-                    inner.poison(format!("making a spare segment failed ({err})"));
-                    None
                 }
-                Err(err) => {
-                    tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment");
-                    None
-                }
-            },
+                inner
+                    .poison_on_sync_failure("a spare segment", built)
+                    .inspect_err(|err| tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment"))
+                    .ok()
+            }
             Err(_) => None,
         };
         // Outside the fence, so a held build never holds off a poison.
@@ -1342,6 +2451,38 @@ fn build_spare(inner: &Arc<Inner>) {
         };
         if let Some(unused) = unused {
             inner.remove_spare(&unused);
+        }
+    }));
+}
+
+/// Reserve the blocks appends left due, on the blocking pool, so an append
+/// writes into reserved blocks without ever waiting on an fallocate. One
+/// that has not run yet only means a write allocates as it goes. A close
+/// waits for one in flight through `spare_build`, and none runs after.
+fn apply_extensions(inner: &Arc<Inner>) {
+    if !inner.extension_due.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let due = std::mem::take(&mut *inner.extensions.lock());
+    if due.is_empty() {
+        return;
+    }
+    let inner = Arc::downgrade(inner);
+    drop(felix_common::blocking::spawn(move || {
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let _build = inner.spare_build.lock();
+        if inner.check_usable().is_err() {
+            return;
+        }
+        for extension in due {
+            if let Err(err) = extension.apply() {
+                metrics::counter!(metrics_names::SEGMENT_RESERVE_FAILED_TOTAL).increment(1);
+                tracing::warn!(log = %inner.label, %err, "could not reserve ahead of a frame segment's writes");
+            }
+            #[cfg(test)]
+            inner.extensions_applied.fetch_add(1, Ordering::Relaxed);
         }
     }));
 }
@@ -1400,17 +2541,24 @@ async fn sync_every(inner: Weak<Inner>, interval: Duration) {
     }
 }
 
-fn store_committed(dir: &Path, offset: Offset, generation: u64) -> Result<()> {
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Save `offset` and its generation as `dir`'s commit id, whether or not a
+/// store has the directory open.
+pub(crate) fn store_committed(dir: &Path, offset: Offset, generation: u64) -> Result<()> {
     let body = [offset.to_be_bytes(), generation.to_be_bytes()].concat();
     let crc = crate::segment::format::crc32(&[&body]);
     crate::state_file::store(dir, COMMITTED_FILE, &[&body, &crc.to_be_bytes()])
         .map_err(StorageError::Io)
 }
 
-/// The saved commit id, checked against `log`: lowered to the log's end when
-/// a crash took entries it named, dropped when its entry is of another
-/// generation. A file that does not decode fails the open.
-fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
+/// The commit id `dir` saved, as written, read without opening the log:
+/// zeros when it saved none. A file that does not decode is an error.
+pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
     let Some(bytes) = crate::state_file::load(dir, COMMITTED_FILE)? else {
         return Ok((0, 0));
     };
@@ -1426,6 +2574,93 @@ fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
     }
     let offset = u64::from_be_bytes(body[..8].try_into().expect("eight bytes"));
     let generation = u64::from_be_bytes(body[8..].try_into().expect("eight bytes"));
+    Ok((offset, generation))
+}
+
+/// The producer table and the head of `log`, read from every record it
+/// holds in one pass.
+fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
+    let mut trims = Vec::new();
+    let mut from = log.oldest_index();
+    let producers = FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+        let frames = held_frames(log, from)?;
+        if let Some(last) = frames.last() {
+            from = last.index + 1;
+        }
+        let records = frames
+            .into_iter()
+            .map(|frame| record_from_frame(frame).map_err(StorageError::Io))
+            .collect::<Result<Vec<_>>>()?;
+        trims.extend(
+            records
+                .iter()
+                .filter(|record| record.mark.is_trim())
+                .cloned(),
+        );
+        Ok(records)
+    })?;
+    Ok((producers, FrameHead::rebuild(dir, &trims)?))
+}
+
+/// The producer table of `log`, read from every record it holds.
+/// The index of the entry holding `offset`, or the first one after it.
+/// Offsets skip over a re-form's gap while indexes do not, so a read at an
+/// offset cannot start at the same number as an index.
+fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
+    let direct = log.read_held(offset, offset.saturating_add(1))?;
+    if direct
+        .first()
+        .is_some_and(|frame| frame.index == offset && frame.base_offset == offset)
+    {
+        return Ok(offset);
+    }
+    let found = log.read_from_offset(offset, 1)?;
+    Ok(found
+        .iter()
+        .find(|frame| frame.end_offset().is_none_or(|end| end > offset))
+        .map(|frame| frame.index)
+        // Below a later re-form's purged id an offset read sees nothing,
+        // though the segments still hold the entries.
+        .or_else(|| log.next_held_index(offset))
+        .unwrap_or_else(|| log.next_index()))
+}
+
+fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
+    let mut from = log.oldest_index();
+    FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+        let frames = held_frames(log, from)?;
+        if let Some(last) = frames.last() {
+            from = last.index + 1;
+        }
+        frames
+            .into_iter()
+            .map(|frame| record_from_frame(frame).map_err(StorageError::Io))
+            .collect()
+    })
+}
+
+/// A few entries from index `from` on, below the purged id too; none past
+/// the end.
+fn held_frames(log: &FrameLog, from: Offset) -> Result<Vec<crate::segment::frame::Frame>> {
+    const STEP: u64 = 64;
+    log.read_held(from, from.saturating_add(STEP))
+}
+
+/// The saved commit id, checked against `log`: lowered to the log's end when
+/// a crash took entries it named, dropped when its entry is of another
+/// generation. A file that does not decode fails the open.
+///
+/// One at or below the purged id is kept as saved. Only committed entries
+/// are purged, so it is true, and a re-form start saves it there for the
+/// vouch rule (#2640): held as 0 in memory, the next save could write a
+/// lower commit over it.
+fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)> {
+    let (offset, generation) = saved_committed(dir)?;
+    if let Some(index) = offset.checked_sub(1)
+        && purged::load(dir)?.is_some_and(|purged| index <= purged.index)
+    {
+        return Ok((offset, generation));
+    }
     let Some(last) = log.last_held() else {
         return Ok((0, 0));
     };
