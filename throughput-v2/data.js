@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796361204991,
+  "lastUpdate": 1796364530122,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79664,6 +79664,58 @@ window.BENCHMARK_DATA = {
             "range": "65089.73",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1619830.62\nmean: 1592724.81\nstdev: 65089.73\ncv: 4.09%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9d3989ad4acd1fc6650dc4765af6d7b5e721ac37",
+          "message": "feat(clients): subscribe with an end offset in Python, Node.js, C and C# (#1911) (#3624)\n\n* test(conformance): a subscription with an end offset stops there and says so (#1911)\n\nAdds pubsub.range_ends_at_its_end to the catalogue, required, and a live\ncheck of it through felix-client in the protocol suite.\n\n* feat(python): subscribe takes an end offset and reports reached_end (#1911)\n\n* feat(typescript): subscribe takes an end offset and reports reachedEnd (#1911)\n\n* feat(capi): felix_client_subscribe_range and FELIX_CLOSE_REACHED_END (#1911)\n\n* feat(dotnet): SubscribeRangeAsync and CloseReason.ReachedEnd (#1911)\n\n* docs(clients): subscribing to a range in Python, Node.js, C and C# (#1911)",
+          "timestamp": "2026-12-03T21:53:17-08:00",
+          "tree_id": "8b486b7b4db165e6002d0778cc699c30e7bb5260",
+          "url": "https://github.com/GetFelix/felix/commit/9d3989ad4acd1fc6650dc4765af6d7b5e721ac37"
+        },
+        "date": 1796364529459,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 368359.37,
+            "range": "19970.30",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 368359.37\nmean: 360721.69\nstdev: 19970.30\ncv: 5.54%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 368359.37,
+            "range": "19970.30",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 368359.37\nmean: 360721.69\nstdev: 19970.30\ncv: 5.54%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83289.63,
+            "range": "1980.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83289.63\nmean: 82737.53\nstdev: 1980.18\ncv: 2.39%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 832896.28,
+            "range": "19801.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 832896.28\nmean: 827375.31\nstdev: 19801.74\ncv: 2.39%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
