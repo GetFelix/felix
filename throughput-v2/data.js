@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796395660897,
+  "lastUpdate": 1796401785066,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80340,6 +80340,58 @@ window.BENCHMARK_DATA = {
             "range": "88742.74",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1396169.50\nmean: 1379679.87\nstdev: 88742.74\ncv: 6.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b39c6b429c2c5f6ff3ec4741cfc149159a5f1559",
+          "message": "groups: refuse a stale ack of a redriven record (#3652)\n\n* fix(groups): refuse a stale ack of a redriven record (#3360)\n\nAn ack of a redriven record that nobody was handed since the redrive came\nfrom a consumer that held it before it was dead-lettered. RaftGroups::ack\ntook it, since the offset is below what was handed out, and wrote\nFinishRedrive, so the redrive ended with no delivery. It is now refused\nwith GroupClaimLapsed (stale_claim) and writes nothing; the record is\ndelivered again. \"Delivered since the redrive\" is a claim in flight or a\ncount, which a dead letter and a redrive both clear.\n\nThis is the spec's RefuseStaleRedrive: FelixRaftGroups.cfg runs with it\nTRUE, and FelixRaftGroupsStaleAckFinishesRedrive (FALSE) fails\nRedriveDelivered. a_stale_ack_of_a_redriven_record_is_refused fails with\nthe check removed (the stale ack is answered OK).\n\nSpec-Unaffected: the code now matches FelixRaftGroups' RefuseStaleRedrive\n\n* docs(protocol): a stale ack of a redriven record is refused with stale_claim (#3360)",
+          "timestamp": "2026-12-04T16:10:30Z",
+          "tree_id": "e092c6279048cf6270ec82304c9ed3a5284cf2cc",
+          "url": "https://github.com/GetFelix/felix/commit/b39c6b429c2c5f6ff3ec4741cfc149159a5f1559"
+        },
+        "date": 1796401784298,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 352017.12,
+            "range": "8998.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 352017.12\nmean: 355673.63\nstdev: 8998.48\ncv: 2.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 352017.12,
+            "range": "8998.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 352017.12\nmean: 355673.63\nstdev: 8998.48\ncv: 2.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82622.42,
+            "range": "1066.75",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82622.42\nmean: 82566.33\nstdev: 1066.75\ncv: 1.29%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 826224.15,
+            "range": "10667.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 826224.15\nmean: 825663.29\nstdev: 10667.53\ncv: 1.29%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
