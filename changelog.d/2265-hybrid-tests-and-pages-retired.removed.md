@@ -6,7 +6,3 @@
   removed, and `ClusterConfig::upgraded_fleet` is a plain `bool`.
   `FELIX_TEST_SHARD_ENGINE=hybrid` still stops a cluster start. The gate workflows no
   longer take an `engine` input.
-- A start no longer scans every shard directory for hybrid data before it removes the
-  retired `copy-trust` files. The broker already refuses a root that holds hybrid data,
-  in every store, before it opens storage, and a new test drives that refusal through a
-  full clustered start (#2265).

@@ -1416,11 +1416,23 @@ const RETIRED_FILE_NAMES: &[&str] = &[
 /// Remove the [`RETIRED_FILE_NAMES`] under `root`, synced with the
 /// directory when one was there.
 ///
-/// It does not look for hybrid shard data first. The broker refuses a root
-/// that holds any before it begins a run (`refuse_hybrid_data` in the broker
-/// service), which keeps `copy-trust` for a rollback to 0.7, and every other
-/// caller begins on a root a Raft build made.
+/// Not on a root that still holds hybrid shard data in any store: a rollback
+/// to 0.7 would read a missing `copy-trust` as a fresh one and forget which
+/// copies it doubted. The broker refuses such a root before it gets here; this
+/// covers any caller that does not. The scan of every shard directory runs
+/// only when a retired file is there to remove.
 fn remove_retired(root: &Path) -> Result<()> {
+    let mut any = false;
+    for name in RETIRED_FILE_NAMES {
+        any |= crate::fs::try_exists(root.join(name)).map_err(StorageError::Io)?;
+    }
+    if !any {
+        return Ok(());
+    }
+    #[cfg(feature = "raft")]
+    if crate::raft_copy::hybrid_data_under(root)?.is_some() {
+        return Ok(());
+    }
     let mut removed = false;
     for name in RETIRED_FILE_NAMES {
         match crate::fs::remove_file(root.join(name)) {
