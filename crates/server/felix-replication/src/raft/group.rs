@@ -104,7 +104,8 @@ pub(crate) struct Group {
     root: Option<MarkLog>,
     /// The brokers on which this group's member refused this one's calls.
     refusals: Arc<Refusals>,
-    /// One past the newest term a failed write already stepped down from.
+    /// One past the newest term given up by a failed write stepping down or
+    /// by a planned transfer, so a term is handed on once.
     stepped_down: AtomicU64,
     /// What the log holds written and flushed, as the adapter reports it.
     positions: tokio::sync::watch::Receiver<LogPositions>,
@@ -2611,7 +2612,9 @@ impl Group {
     /// memory for the term (a consumer group's leader-held claims), giving
     /// up after `within`. Its guard is dropped once the term is closed, so
     /// nothing the host serves between the hand-over and the close goes
-    /// unwritten. See `docs/group-claims-design.md`, "Leader change".
+    /// unwritten. `None`, and nothing for the caller to ask, if the term
+    /// was already given up by [`Self::step_down_in`]. See
+    /// `docs/group-claims-design.md`, "Leader change".
     pub(super) async fn hand_over_and_close(
         &self,
         only: Option<u64>,
@@ -2626,6 +2629,17 @@ impl Group {
             Some(handing) => Some(handing.await),
             None => None,
         };
+        // Taken as `step_down_in` takes it: a flush whose outcome is unknown
+        // steps down and asks a successor itself, and a write failing after
+        // this transfer must not ask another. Either way one ask per term.
+        if let Some(term) = term
+            && self
+                .stepped_down
+                .fetch_max(term + 1, std::sync::atomic::Ordering::AcqRel)
+                > term
+        {
+            return None;
+        }
         let closed = self.transfer_starting_in(only).await;
         drop(guard);
         closed

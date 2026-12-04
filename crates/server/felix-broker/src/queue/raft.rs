@@ -856,8 +856,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
     ///
     /// The fence stays up until [`Fenced`] is dropped, which the caller does
     /// once the term is closed, so nothing is handed out in this term after
-    /// the flush. An error means the flush did not finish by `deadline`;
-    /// claims not in the table are then redelivered as after a crash.
+    /// the flush. A group whose slot is still busy at half of `deadline` is
+    /// skipped and the rest are written. An error means some claims were not
+    /// written by `deadline`; those are redelivered as after a crash.
     pub async fn hand_over(
         &self,
         shard: &GroupKey,
@@ -890,14 +891,29 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .filter(|(key, _)| shard_id(key) == *id)
             .map(|(key, slot)| (key.group.clone(), Arc::clone(&slot.cell)))
             .collect();
+        // The drain gets half the time, so the flush still has the rest to
+        // apply. Past it a free slot is still taken: the lock is tried first.
+        let start = Instant::now();
+        let drain_by = start + deadline.saturating_duration_since(start) / 2;
         let mut entries = Vec::new();
+        let mut busy = 0usize;
         for (group, cell) in cells {
             // Taking the slot waits for an operation that passed `locked`
             // before the fence and may still be handing out (DrainBeforeFlush).
-            let lock = tokio::time::timeout_at(deadline.into(), cell.lock());
-            let mut held = lock.await.map_err(|_| BrokerError::ProposalsStalled {
-                waited: Duration::ZERO,
-            })?;
+            let lock = tokio::time::timeout_at(drain_by.into(), cell.lock());
+            let Ok(mut held) = lock.await else {
+                // Its claims go unwritten and are redelivered as after a
+                // crash; every other group's are still written.
+                busy += 1;
+                tracing::warn!(
+                    stream = %shard.stream,
+                    shard = shard.shard,
+                    group = %group,
+                    term,
+                    "a planned transfer's hand-over found the group busy and skipped it"
+                );
+                continue;
+            };
             let Some(held) = held.as_mut() else {
                 continue;
             };
@@ -919,7 +935,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
         }
         // Everything this leader proposed in the term, the flush last: an ack
         // that settled a record in its tracker is in the table too.
-        self.own_applied(shard, term, deadline).await
+        self.own_applied(shard, term, deadline).await?;
+        if busy > 0 {
+            return Err(BrokerError::ProposalsStalled {
+                waited: drain_by.saturating_duration_since(start),
+            });
+        }
+        Ok(())
     }
 
     /// Once this returns, this member has applied every entry of the shard

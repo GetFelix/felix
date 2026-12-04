@@ -136,7 +136,9 @@ impl Group {
     pub(crate) async fn transfer_in(&self, term: u64, to: MemberId) -> Option<u64> {
         let within = Duration::from_millis(self.pace.timers.election_min);
         let start = std::time::Instant::now();
-        let term = self.hand_over_and_close(Some(term), within).await?;
+        // At most half to the host's hand-over, so `to` still has the rest
+        // to catch up, its flush included.
+        let term = self.hand_over_and_close(Some(term), within / 2).await?;
         self.hand_over(term, to, within.saturating_sub(start.elapsed()))
             .await;
         Some(term)
@@ -172,7 +174,7 @@ impl Group {
 
     /// Hand the leadership of `term` to `to` once `to` holds this leader's
     /// whole log and this leader has applied it, waiting at most `within`,
-    /// the host's hand-over included. The shard closes first, so no new write lands meanwhile and a busy
+    /// at most half of it on the host's hand-over. The shard closes first, so no new write lands meanwhile and a busy
     /// log stops growing away from `to`. The apply is waited for because a
     /// write's waiter is acked only by its commit, seen here: a write that
     /// commits before the hand-over is answered by it. Two can still be
@@ -190,7 +192,8 @@ impl Group {
         // The term is checked in the read that gives up the lease, so a
         // later term this member won meanwhile is never closed.
         let start = std::time::Instant::now();
-        let term = self.hand_over_and_close(Some(term), within).await?;
+        // As in `transfer_in`: half to the hand-over, the rest to catching up.
+        let term = self.hand_over_and_close(Some(term), within / 2).await?;
         let within = within.saturating_sub(start.elapsed());
         #[cfg(any(test, feature = "testing"))]
         self.placed_transfers

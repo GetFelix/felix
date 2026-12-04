@@ -16,7 +16,12 @@ use crate::engine::{CommitError, EngineHost, Written};
 
 /// What a runtime told its host, in order.
 #[derive(Default)]
-struct Told(Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>);
+/// With a group in `.1`, its hand-over steps that group down, as a flush
+/// whose outcome is unknown does.
+struct Told(
+    Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>,
+    std::sync::OnceLock<Arc<group::Group>>,
+);
 
 /// A hand-over's guard, which notes when it is dropped.
 struct Unfence(Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>, u64);
@@ -50,7 +55,13 @@ impl EngineHost for Told {
     ) -> crate::engine::HandOver {
         self.0.lock().push(("handing_over", generation));
         let told = Arc::clone(&self.0);
-        Box::pin(async move { Box::new(Unfence(told, generation)) as Box<dyn Send> })
+        let steps_down = self.1.get().cloned();
+        Box::pin(async move {
+            if let Some(group) = steps_down {
+                group.step_down_in(generation).await;
+            }
+            Box::new(Unfence(told, generation)) as Box<dyn Send>
+        })
     }
 }
 
@@ -867,6 +878,29 @@ async fn a_planned_transfer_hands_over_before_the_term_closes() {
     let follower = led.followers().next().expect("a follower");
     let (group, to) = member_of(&led, &follower);
     assert_eq!(group.transfer_in(led.term, to).await, Some(led.term));
+    let term = led.term;
+    assert_eq!(
+        led.told()[..4],
+        [
+            ("opened", term),
+            ("handing_over", term),
+            ("deposed", term),
+            ("unfenced", term),
+        ]
+    );
+    led.cluster.stop().await;
+}
+
+/// **A term a failed flush already gave up is not asked for again.** The
+/// hand-over's write failing with an unknown outcome steps the leader down,
+/// which asks a successor; the planned transfer then asks nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hand_over_that_stepped_down_asks_no_transfer() {
+    let mut led = led().await;
+    let follower = led.followers().next().expect("a follower");
+    let (group, to) = member_of(&led, &follower);
+    let _ = led.hosts[&*led.leader.broker].1.set(Arc::clone(&group));
+    assert_eq!(group.transfer_in(led.term, to).await, None);
     let term = led.term;
     assert_eq!(
         led.told()[..4],

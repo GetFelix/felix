@@ -2295,3 +2295,29 @@ async fn a_failed_hand_over_unfences() {
     drop(fenced);
     assert_eq!(fx.poll(G, 1).await.expect("the fence stayed up"), vec![1]);
 }
+
+/// A group whose slot stays busy past the drain's share of the bound is
+/// skipped, and every other group's claims are still written.
+#[tokio::test]
+async fn a_busy_group_does_not_cost_another_groups_claims() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    assert_eq!(fx.poll(OTHER, 1).await.expect("poll"), vec![0]);
+    let stuck = {
+        let slots = fx.groups.slots.lock();
+        Arc::clone(&slots.slots.get(&key(G)).expect("a slot").cell)
+    };
+    let held = stuck.lock_owned().await;
+    let bound = Instant::now() + Duration::from_millis(200);
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, bound).await;
+    assert!(flushed.is_err(), "a skipped group went unreported");
+    drop(held);
+    fx.fake().new_term();
+    drop(fenced);
+    assert_eq!(
+        fx.poll(OTHER, 2).await.expect("poll"),
+        vec![1],
+        "a busy group cost another group's claim"
+    );
+}

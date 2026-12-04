@@ -196,16 +196,18 @@ in-memory shard's answer still checks the lease.
 [`per-shard-raft.md`](per-shard-raft.md), "The engine interface", has the
 trait as it is now.
 
-`WriteFence` has three methods:
+`WriteFence` has four methods:
 
 | Method | Meaning |
 | --- | --- |
 | `quiesced(shard)` | The write fence is closed with no write inside |
 | `opened(shard, generation)` | This broker leads the shard and may take writes. The default does nothing |
 | `deposed(shard, generation)` | A newer leader exists: stop taking writes. The default does nothing |
+| `handing_over(shard, generation, deadline)` | A planned transfer is about to close the term: write what is held only in memory (a consumer group's leader-held claims) while the shard is open. The guard it returns is dropped once the term is closed. The default does nothing |
 
 The crate's own `EngineHost` trait (`engine/host.rs:49` `EngineHost`) is the
-two-callback view the engine uses, and `Host` adapts a `WriteFence` to it.
+view the engine uses (`opened`, `deposed` and `handing_over`), and `Host`
+adapts a `WriteFence` to it.
 
 ## Per-shard Raft behind the same traits
 
