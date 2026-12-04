@@ -29,6 +29,8 @@ public enum CloseReason
     Ended = 1,
     /// <summary>The stream was deleted.</summary>
     StreamDeleted = 2,
+    /// <summary>A subscription made with an end offset delivered every record below it.</summary>
+    ReachedEnd = 3,
 }
 
 /// <summary>What a subscription does when its client-side queue is full.</summary>

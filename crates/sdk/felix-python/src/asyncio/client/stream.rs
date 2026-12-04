@@ -9,12 +9,14 @@ use crate::args::parse_start;
 use crate::asyncio::{AsyncShardedSubscription, AsyncSubscription};
 use crate::conditional::ConditionalTrim;
 use crate::errors::to_py_err;
+use crate::feed::Feed;
 use crate::stream_page::OwnedStreamPage;
 
 #[pymethods]
 impl AsyncClient {
-    /// Subscribe to a stream, awaiting an `AsyncSubscription`.
-    #[pyo3(signature = (tenant_id, namespace, stream, *, start=None, shard=0))]
+    /// Subscribe to a stream, awaiting an `AsyncSubscription`. `end` bounds
+    /// it; see the synchronous `Client.subscribe`.
+    #[pyo3(signature = (tenant_id, namespace, stream, *, start=None, shard=0, end=None))]
     fn subscribe<'py>(
         &self,
         py: Python<'py>,
@@ -23,6 +25,7 @@ impl AsyncClient {
         stream: &str,
         start: Option<Py<PyAny>>,
         shard: u32,
+        end: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let start = parse_start(py, start)?;
         let inner = Arc::clone(&self.inner);
@@ -32,10 +35,10 @@ impl AsyncClient {
             stream.to_string(),
         );
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let subscription = inner
-                .subscribe_shard(&tenant_id, &namespace, &stream, shard, start)
-                .await
-                .map_err(to_py_err)?;
+            let subscription =
+                Feed::open(&inner, &tenant_id, &namespace, &stream, shard, start, end)
+                    .await
+                    .map_err(to_py_err)?;
             Ok(AsyncSubscription::new(subscription))
         })
     }

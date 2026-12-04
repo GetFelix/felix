@@ -44,7 +44,7 @@ it), which takes a few minutes. After that it prints one line a second:
 
 One setting is demo tuning: the control plane declares a broker dead after
 3 s instead of the default, so you do not wait about 20 s. A shard's copies
-elect a leader among themselves, with the control plane [out of that path](/deployment/failover-without-control-plane/).
+elect a leader among themselves, with the control plane [out of that path](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 ## Kill the leader
 
@@ -105,7 +105,7 @@ broker again before you try anything else:
 ```
 
 A broker restarted while the control plane is down waits for it before it
-serves; see [Limits](/deployment/failover-without-control-plane/#on-raft).
+serves; see [While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
 
 ## The receipt
 

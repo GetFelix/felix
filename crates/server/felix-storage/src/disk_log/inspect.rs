@@ -45,7 +45,7 @@ pub enum Store {
 }
 
 impl Store {
-    const ALL: [Store; 5] = [
+    pub(crate) const ALL: [Store; 5] = [
         Store::Stream,
         Store::Cache,
         Store::Groups,

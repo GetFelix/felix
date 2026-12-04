@@ -374,6 +374,8 @@ class SubscriptionHandle:
     """How many times it was reopened after losing its connection."""
     stream_deleted: bool
     """The broker said the stream was deleted."""
+    reached_end: bool
+    """A subscription opened with ``end`` delivered every record below it."""
     queue_capacity: int | None
     """Batches the broker queues for this subscription, as granted."""
     def next_event(self, timeout: float | None = None) -> Event | None: ...
@@ -707,6 +709,7 @@ class Client:
         *,
         start: StartPosition | None = None,
         shard: int = 0,
+        end: int | None = None,
     ) -> SubscriptionHandle: ...
     def cache_put(
         self,
@@ -1024,6 +1027,8 @@ class AsyncSubscription:
     moves: int
     reconnects: int
     stream_deleted: bool
+    reached_end: bool
+    """A subscription opened with ``end`` delivered every record below it."""
     queue_capacity: int | None
 
     @property
@@ -1107,6 +1112,7 @@ class AsyncClient:
         *,
         start: StartPosition | None = None,
         shard: int = 0,
+        end: int | None = None,
     ) -> AsyncSubscription: ...
     async def cache_put(
         self,

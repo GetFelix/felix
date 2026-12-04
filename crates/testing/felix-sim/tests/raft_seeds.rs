@@ -26,11 +26,16 @@ fn env(name: &str, default: u64) -> u64 {
 }
 
 // What a seed must exercise to count. Seeds 1-40 on 2 shards each had at
-// least 9 terms led, 2400 live deliveries, 2600 acknowledged writes, 530
-// reads and 6 faults; the floors sit well below that.
+// least 9 terms led, 2400 live deliveries, 2600 acknowledged writes and 6
+// faults. A read waits for the read barrier, and one the barrier refuses is
+// not recorded, so reads run lower: 196 on seed 36 of
+// raft-majority-cut-relaxed, whose shards close after the cut. The floors sit
+// below that.
 const MIN_DELIVERIES: usize = 500;
 const MIN_ACKNOWLEDGED: usize = 1000;
 const MIN_READS: usize = 200;
+// A relaxed majority cut closes the shards early, so fewer reads fit.
+const MIN_READS_MAJORITY_CUT_RELAXED: usize = 150;
 const MIN_FAULTS: usize = 4;
 
 /// Why `outcome` checked too little to mean anything, if it did.
@@ -56,6 +61,11 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
         .filter(|f| f.what.starts_with("wipe ") || f.what.starts_with("restore "))
         .count()
         + outcome.power.cuts;
+    let min_reads = if disks == Disks::MajorityCutRelaxed {
+        MIN_READS_MAJORITY_CUT_RELAXED
+    } else {
+        MIN_READS
+    };
     if outcome.terms_led <= shards as usize {
         Some(format!(
             "leadership never moved ({} terms led)",
@@ -70,7 +80,7 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
         Some(format!("{} live deliveries", outcome.deliveries.len()))
     } else if history.acknowledged() < MIN_ACKNOWLEDGED {
         Some(format!("{} acknowledged writes", history.acknowledged()))
-    } else if reads < MIN_READS {
+    } else if reads < min_reads {
         Some(format!("{reads} reads"))
     } else if faults < MIN_FAULTS {
         Some(format!("{faults} faults"))

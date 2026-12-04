@@ -8,23 +8,6 @@ use super::Cluster;
 use crate::wait;
 
 impl Cluster {
-    /// The replicas `node_id` has stopped shipping to as a leader, from its
-    /// `/replication/halted` listing. A halted replica is out of every quorum
-    /// until it is rebuilt.
-    pub(crate) async fn halted_replicas(&self, node_id: &str) -> Result<Vec<HaltedReplica>> {
-        let node = self
-            .node(node_id)
-            .ok_or_else(|| anyhow!("unknown node {node_id}"))?;
-        self.http
-            .get(format!("http://{}/replication/halted", node.metrics_addr))
-            .send()
-            .await
-            .context("read /replication/halted")?
-            .json()
-            .await
-            .context("decode /replication/halted")
-    }
-
     /// Read one counter or gauge from a broker's `/metrics`.
     ///
     /// `None` when the metric has never been recorded, which for a counter is
@@ -84,9 +67,6 @@ impl Cluster {
     /// that is not placement's is taken only once it has kept leading for a
     /// moment. Past the timeout the elected leader is returned as it stands.
     pub async fn serving_leader(&self, stream: &str, timeout: Duration) -> Result<String> {
-        if !self.config.raft_brokers() {
-            return self.owner(stream).await;
-        }
         let deadline = Instant::now() + wait::budget(timeout);
         let settles = RAFT_LEADER_SETTLES.min(timeout / 2);
         let mut settle = LeaderSettle::default();
@@ -113,9 +93,6 @@ impl Cluster {
     /// or on Raft the member leading at the highest term with a majority
     /// holding its commit index.
     pub async fn serving_cache_leader(&self, cache: &str, timeout: Duration) -> Result<String> {
-        if !self.config.raft_brokers() {
-            return self.shard_owner_of("cache", cache, 0).await;
-        }
         let what = format!("a leader of cache {cache}");
         wait::until_some(timeout, &what, || async {
             self.raft_serving("cache", cache)
@@ -127,7 +104,7 @@ impl Cluster {
     }
 
     /// [`Self::serving_leader`] once it is a broker other than `dead`,
-    /// stepping placement meanwhile so a hybrid shard is promoted.
+    /// stepping placement meanwhile.
     pub async fn promoted_leader(
         &self,
         stream: &str,
@@ -137,13 +114,10 @@ impl Cluster {
         let what = format!("a leader of {stream} other than {dead}");
         wait::until_some(timeout, &what, || async {
             self.place_shards().await;
-            let leader = if self.config.raft_brokers() {
-                self.wait_for_raft_leader(stream, Duration::from_secs(1))
-                    .await
-                    .ok()
-            } else {
-                self.owner(stream).await.ok()
-            };
+            let leader = self
+                .wait_for_raft_leader(stream, Duration::from_secs(1))
+                .await
+                .ok();
             leader.filter(|leader| leader != dead)
         })
         .await
@@ -158,9 +132,6 @@ impl Cluster {
         stream: &str,
         timeout: Duration,
     ) -> Result<String> {
-        if !self.config.raft_brokers() {
-            return self.wait_for_replication(stream, timeout).await;
-        }
         self.every_member_level(felix_client::ShardKind::Stream, stream, timeout)
             .await
     }
@@ -168,16 +139,13 @@ impl Cluster {
     /// On Raft, wait until every running broker's member of `cache`'s shard
     /// 0 holds the log through its leader's last entry, and return the
     /// leader. What a test that kills the leader next waits for, in place of
-    /// the hybrid's shipped records and replica report, which a Raft cache
-    /// never makes. Fails on the hybrid.
+    /// a shipped-records report, which a Raft cache
+    /// never makes.
     pub async fn wait_for_every_cache_member_level(
         &self,
         cache: &str,
         timeout: Duration,
     ) -> Result<String> {
-        if !self.config.raft_brokers() {
-            bail!("{cache} is replicated by the hybrid, which reports no Raft members");
-        }
         self.every_member_level(felix_client::ShardKind::Cache, cache, timeout)
             .await
     }
@@ -246,11 +214,6 @@ impl Cluster {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }
-
-    /// Whether the brokers run Raft groups rather than hybrid replication.
-    pub fn raft(&self) -> bool {
-        self.config.raft_brokers()
     }
 
     /// The member leading shard 0 of the `kind` (`stream` or `cache`) named
@@ -331,11 +294,8 @@ impl Cluster {
     /// that set it, or that created a stream later, calls this itself.
     ///
     /// Nothing is written. Two looks in a row must agree, so a leader seen
-    /// between two elections does not count. Returns at once on the hybrid.
+    /// between two elections does not count.
     pub async fn await_raft_leaders_placed(&self, timeout: Duration) -> Result<()> {
-        if !self.raft() {
-            return Ok(());
-        }
         let budget = wait::budget(timeout);
         let deadline = Instant::now() + budget;
         let mut last = None;
@@ -362,19 +322,15 @@ impl Cluster {
     }
 
     /// One look, no waiting: the first Raft shard its placed leader does not
-    /// lead, and why, or `None` when every one is led as placed. Always
-    /// `None` on the hybrid.
+    /// lead, and why, or `None` when every one is led as placed.
     pub async fn raft_hand_over_pending(&self) -> Option<String> {
-        if !self.raft() {
-            return None;
-        }
         self.raft_leader_terms().await.err()
     }
 
     /// [`Self::raft_hand_over_pending`] for one stream made after the cluster
     /// started, which the configured streams do not name.
     pub async fn raft_hand_over_pending_for(&self, stream: &crate::StreamSpec) -> Option<String> {
-        if !self.raft() || !stream.durable {
+        if !stream.durable {
             return None;
         }
         let targets = vec![(
@@ -606,18 +562,6 @@ impl LeaderSettle {
         };
         now.duration_since(since) >= settles
     }
-}
-
-/// One entry of a broker's `/replication/halted`.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub(crate) struct HaltedReplica {
-    /// `stream` or `cache`.
-    pub(crate) kind: String,
-    pub(crate) stream: String,
-    pub(crate) shard: u32,
-    /// The follower that stopped.
-    pub(crate) node_id: String,
-    pub(crate) reason: String,
 }
 
 #[cfg(test)]

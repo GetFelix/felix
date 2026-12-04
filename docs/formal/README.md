@@ -20,6 +20,9 @@ carries on top of its records, and `FelixCrossShardCommit` for commits across
 shards. The hybrid engine's models are deleted; the v0.7.0 tag holds them. See
 [hybrid-retirement.md](../hybrid-retirement.md).
 
+[invariants.md](../invariants.md) lists each promise Felix makes with the
+property here, the simulator check, the history rule and the test that hold it.
+
 ## What is checked
 
 Most invariants are named in the spec and in the table of configurations

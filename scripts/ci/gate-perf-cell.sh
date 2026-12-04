@@ -4,6 +4,11 @@
 #
 #   gate-perf-cell.sh <bin dir> <side> <cell> <rf> <payload bytes> <batch> <secs> <round> <results.jsonl>
 #
+# <rf> is a replication factor, or `mem` for an in-memory stream on three brokers. A mem
+# trial checks that the stream was created with durable: false, and that a Raft side's
+# brokers served it as memory groups and a baseline's did not; a trial that cannot show
+# it fails instead of reporting.
+#
 # <bin dir> holds felix-cluster, felix-loadgen and the side's felix-broker, which
 # the cluster finds next to its own executable. The gate gives each side its own
 # harness and load generator (see gate-perf.yml for why).
@@ -83,7 +88,9 @@ trap cleanup EXIT
 # RF 1 is the single-node cell: one broker, no peers.
 nodes=3
 [ "$rf" = 1 ] && nodes=1
-env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up --nodes "$nodes" --stream perf --replication-factor "$rf" >"$work/up.log" 2>&1 &
+stream=(--stream perf --replication-factor "$rf")
+[ "$rf" = mem ] && stream=(--stream perf --replication-factor 1 --in-memory)
+env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up --nodes "$nodes" "${stream[@]}" >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 240); do
   grep -q '^cluster up\.' "$work/up.log" && break
@@ -119,10 +126,25 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"
+if [ "$rf" = mem ]; then
+  # An in-memory stream has no shard directory, so the marker cannot show the engine.
+  # The broker logs can: only a Raft broker serves an in-memory shard as a memory group.
+  grep -q '^stream perf: .*durable: false$' "$work/up.log" \
+    || { echo "::error::$side $cell round $round: the harness did not create perf in memory" >&2; exit 1; }
+  serving=$(find "$work" -type f -name broker.log -exec cat {} + 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'in-memory shard serving' || true)
+  grouped=$(grep -cE 'memory_group(=|":)true' <<<"$serving" || true)
+  echo "memory check: $side $cell round $round: stream perf durable: false, $grouped in-memory shard opens as memory groups"
+  case "${engine:-default}:$grouped" in
+    raft:0) echo "::error::asked for raft but no in-memory shard was served as a memory group" >&2; exit 1 ;;
+    raft:*|hybrid:0|default:0) ;;
+    *) echo "::error::asked for ${engine:-the release default} but $grouped in-memory shards were memory groups" >&2; exit 1 ;;
+  esac
+  markers=mem
+fi
 case "${engine:-default}:$markers" in
   raft:0) echo "asked for raft but no shard directory carries the raft marker" >&2; exit 1 ;;
   raft:*|hybrid:0) ;;
-  default:0) ;;
+  default:0|default:mem|hybrid:mem) ;;
   *) echo "asked for ${engine:-the release default} but $markers shard directories carry the raft marker" >&2; exit 1 ;;
 esac
 

@@ -45,35 +45,24 @@ fn on_commit(streams: Vec<StreamSpec>) -> ClusterConfig {
     }
 }
 
-/// Publish through `node` and expect a refusal typed `code` and `retry`. On
-/// Raft any refusal that leaves the outcome unknown or names another leader,
-/// since the entry may still land, or a plain retry from a core still held on
-/// an earlier append, which proposed nothing.
-async fn expect_refused(
-    cluster: &Cluster,
-    node: &str,
-    payload: &str,
-    code: ErrorCode,
-    retry: RetryClass,
-) {
+/// Publish through `node` and expect a refusal that leaves the outcome
+/// unknown or names another leader, since the entry may still land, or a
+/// plain retry from a core still held on an earlier append, which proposed
+/// nothing.
+async fn expect_refused(cluster: &Cluster, node: &str, payload: &str) {
     let err = cluster
         .publish_via(node, STREAM, payload.as_bytes().to_vec())
         .await
         .expect_err("a publish was acknowledged although the write behind it failed");
     // Not formatted: it came over TLS, and the code is what a client acts on.
     let typed = scenarios::broker_error(&err).expect("the refusal had no code");
-    if felix_cluster::suite_runs_on_raft() {
-        assert!(
-            matches!(
-                typed.retry,
-                RetryClass::OutcomeUnknown | RetryClass::Redirect
-            ) || (typed.code == ErrorCode::ShardUnavailable && typed.retry == RetryClass::Retry),
-            "refusal of {payload}: {typed:?}"
-        );
-        return;
-    }
-    assert_eq!(typed.code, code, "refusal of {payload}");
-    assert_eq!(typed.retry, retry, "refusal of {payload}");
+    assert!(
+        matches!(
+            typed.retry,
+            RetryClass::OutcomeUnknown | RetryClass::Redirect
+        ) || (typed.code == ErrorCode::ShardUnavailable && typed.retry == RetryClass::Retry),
+        "refusal of {payload}: {typed:?}"
+    );
 }
 
 /// Publish through `node`, retrying for a while: a healed follower may need
@@ -95,12 +84,8 @@ async fn publish_eventually(cluster: &Cluster, node: &str, payload: &str) {
 }
 
 /// Check a replay against what was acknowledged: exactly `acked`, in order,
-/// once each. On Raft a refused payload may also be there, once at most.
+/// once each. A refused payload may also be there, once at most.
 fn assert_holds(held: &[String], acked: &[&str], refused: &[&str]) {
-    if !felix_cluster::suite_runs_on_raft() {
-        assert_eq!(held, acked);
-        return;
-    }
     let kept: Vec<&str> = held
         .iter()
         .map(String::as_str)
@@ -115,12 +100,9 @@ fn assert_holds(held: &[String], acked: &[&str], refused: &[&str]) {
     }
 }
 
-/// The node a publish goes through after healing: on Raft, whoever leads
-/// now, since a held append stops the old leader's heartbeats.
-async fn leader_after_healing(cluster: &Cluster, before: &str) -> String {
-    if !felix_cluster::suite_runs_on_raft() {
-        return before.to_string();
-    }
+/// The node a publish goes through after healing: whoever leads now, since a
+/// held append stops the old leader's heartbeats.
+async fn leader_after_healing(cluster: &Cluster) -> String {
     cluster
         .serving_leader(STREAM, Duration::from_secs(30))
         .await
@@ -172,22 +154,8 @@ async fn a_full_disk_fails_the_publish_and_leaves_no_trace() {
         fault: WriteFault::NoSpace,
     };
     cluster.inject(&fault).await.expect("inject");
-    expect_refused(
-        &cluster,
-        &owner,
-        "disk-full-1",
-        ErrorCode::Overloaded,
-        RetryClass::RetryAfter,
-    )
-    .await;
-    expect_refused(
-        &cluster,
-        &owner,
-        "disk-full-2",
-        ErrorCode::Overloaded,
-        RetryClass::RetryAfter,
-    )
-    .await;
+    expect_refused(&cluster, &owner, "disk-full-1").await;
+    expect_refused(&cluster, &owner, "disk-full-2").await;
 
     cluster.heal(&fault).await.expect("heal");
     // On Raft a refused write is held and retried with a backoff, so the
@@ -245,29 +213,19 @@ async fn a_single_failed_write_does_not_stop_the_log() {
     cluster.inject(&fault).await.expect("inject");
     // The only log on `owner` taking writes is this one, so the failure is
     // this publish's. Aimed at segment appends: a mark write taking it
-    // instead stops the member, which the next test covers. On Raft the held append is retried and lands, so the
-    // publish may be acknowledged, and is then in the log like any other.
+    // instead stops the member, which the next test covers. The held append is
+    // retried and lands, so the publish may be acknowledged, and is then in
+    // the log like any other.
     let mut acked = vec!["before"];
-    if felix_cluster::suite_runs_on_raft() {
-        match cluster
-            .publish_via(&owner, STREAM, b"refused".to_vec())
-            .await
-        {
-            Ok(()) => acked.push("refused"),
-            Err(err) => {
-                let typed = scenarios::broker_error(&err).expect("the refusal had no code");
-                assert_eq!(typed.retry, RetryClass::OutcomeUnknown, "{typed:?}");
-            }
+    match cluster
+        .publish_via(&owner, STREAM, b"refused".to_vec())
+        .await
+    {
+        Ok(()) => acked.push("refused"),
+        Err(err) => {
+            let typed = scenarios::broker_error(&err).expect("the refusal had no code");
+            assert_eq!(typed.retry, RetryClass::OutcomeUnknown, "{typed:?}");
         }
-    } else {
-        expect_refused(
-            &cluster,
-            &owner,
-            "refused",
-            ErrorCode::Storage,
-            RetryClass::OutcomeUnknown,
-        )
-        .await;
     }
     cluster
         .publish_via(&owner, STREAM, b"after".to_vec())
@@ -294,9 +252,6 @@ async fn a_single_failed_write_does_not_stop_the_log() {
 #[serial]
 #[tokio::test]
 async fn a_single_failed_mark_write_stops_the_member_until_it_reopens() {
-    if !felix_cluster::suite_runs_on_raft() {
-        return;
-    }
     const STOPPED: &str = "a Raft member stopped on a storage error";
     let cluster = Cluster::start(on_commit(vec![StreamSpec::new(STREAM, 1)]))
         .await
@@ -411,17 +366,10 @@ async fn a_quorum_leader_whose_write_fails_does_not_ack() {
         fault: WriteFault::Io,
     };
     cluster.inject(&fault).await.expect("inject");
-    expect_refused(
-        &cluster,
-        &leader,
-        "leader-disk-bad",
-        ErrorCode::Storage,
-        RetryClass::OutcomeUnknown,
-    )
-    .await;
+    expect_refused(&cluster, &leader, "leader-disk-bad").await;
 
     cluster.heal(&fault).await.expect("heal");
-    let leader = leader_after_healing(&cluster, &leader).await;
+    let leader = leader_after_healing(&cluster).await;
     publish_eventually(&cluster, &leader, "after").await;
     assert_holds(
         &replay(&cluster, &leader).await,
@@ -469,19 +417,12 @@ async fn a_follower_whose_write_fails_does_not_count_toward_the_majority() {
         .expect("the leader and the healthy follower are a majority");
 
     cluster.inject(&faults[1]).await.expect("inject");
-    expect_refused(
-        &cluster,
-        &leader,
-        "both-followers-full",
-        ErrorCode::QuorumTimeout,
-        RetryClass::OutcomeUnknown,
-    )
-    .await;
+    expect_refused(&cluster, &leader, "both-followers-full").await;
 
     for fault in &faults {
         cluster.heal(fault).await.expect("heal");
     }
-    let leader = leader_after_healing(&cluster, &leader).await;
+    let leader = leader_after_healing(&cluster).await;
     publish_eventually(&cluster, &leader, "after").await;
     cluster.shutdown().await;
 }
