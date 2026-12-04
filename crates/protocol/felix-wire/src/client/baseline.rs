@@ -163,8 +163,10 @@ pub fn client_missing_baseline(
 /// What a broker lacks of the broker baselines, given the fields of its
 /// `AuthOk`, as `(flags, features, features_hi, flags_ext)`.
 ///
-/// The extension word counts only behind [`FLAG_EXTENDED`], so it is checked
-/// only against a client that offered [`BROKER_BASELINE_FLAGS_EXT`].
+/// The extension word counts only behind [`FLAG_EXTENDED`]. Its bits are
+/// always required, so call this only for a client that offered
+/// [`BROKER_BASELINE_FLAGS_EXT`], as every 0.8 client does: a broker answers
+/// the word only to a client that offered it.
 pub fn broker_missing_baseline(
     flags: u16,
     features: Option<u32>,
