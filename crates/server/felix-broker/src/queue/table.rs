@@ -575,6 +575,13 @@ impl ShardGroups {
     /// Replace the table, as a rebuild from the log does. Trackers are
     /// forgotten with it: they were hydrated from the table being replaced.
     pub fn reset(&mut self, table: GroupTable) {
+        // A leader-held claim lives only in a tracker, so a leader must not
+        // swap its table mid-term. Open comes before leading, and a stream
+        // member refuses snapshot installs.
+        debug_assert!(
+            self.trackers.is_empty(),
+            "a group table reset while trackers serve from it"
+        );
         self.table = table;
         self.trackers.clear();
     }
@@ -584,6 +591,12 @@ impl ShardGroups {
     /// the tracker: the table will never take that tracker's writes.
     pub fn apply(&mut self, term: u64, index: u64, entry: &GroupEntry) -> Folded {
         let folded = self.table.apply(term, index, entry);
+        // A seek or delete voids every claim of the group, and a tracker kept
+        // through an unsettled answer must not serve on from the old cursor.
+        if folded == Folded::Applied && matches!(entry.op, GroupOp::Seek { .. } | GroupOp::Delete) {
+            self.trackers.remove(&entry.group);
+            return folded;
+        }
         if let Folded::Dropped { .. } = folded
             && let Some(cre) = entry.op.creation()
             && self.trackers.get(&entry.group) == Some(&cre)

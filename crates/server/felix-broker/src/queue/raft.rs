@@ -23,11 +23,19 @@
 //!   One that writes nothing takes the read index before it answers.
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
-//! - A poll answers only once a claim entry for what it hands out has
-//!   applied, and an extension likewise, so a new leader holds every claim a
-//!   consumer was told about. It holds each for its full visibility from
-//!   when it rebuilds the tracker, never less than the old leader promised.
+//! - A claim is held as the group's setting says (`docs/group-claims-design.md`).
+//!   Under `leader`, the default, it is this tracker's memory: a poll writes
+//!   only the counts of the records it delivers again, and an extension
+//!   writes nothing. Under `durable`, a poll answers only once a claim entry
+//!   for what it hands out has applied, and an extension likewise, so a new
+//!   leader holds every claim a consumer was told about, for its full
+//!   visibility from when it rebuilds the tracker.
+//! - A tracker holding leader-held claims is never dropped while its term
+//!   lasts: a refused proposal keeps it and undoes only what the failed
+//!   operation did, and a seek or delete answered unsettled keeps it until
+//!   the apply path forgets it.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +45,9 @@ use felix_storage::log::ReadPage;
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use super::entry::{ClaimHolder, Claims, CreatedBy, CreationToken, GroupEntry, GroupOp};
+use super::entry::{
+    ClaimHolder, Claims, ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp,
+};
 use super::reader::{Claimed, GroupKey, GroupSnapshot, Seek};
 use super::table::ShardGroups;
 use super::tracker::{GroupConsumer, GroupTracker};
@@ -154,6 +164,9 @@ const TRACKER_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How often an operation also sweeps for idle trackers.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// How a group's claims are held until a `Configure` says otherwise.
+pub(crate) const DEFAULT_CLAIMS: ClaimsSetting = ClaimsSetting::Leader;
 
 impl<C: GroupConsensus> RaftGroups<C> {
     pub fn new(consensus: C, visibility: Duration, max_attempts: u32) -> Self {
@@ -360,18 +373,39 @@ impl<C: GroupConsensus> RaftGroups<C> {
             }
             guard.as_mut().expect("applied").created = true;
         }
-        if !claimed.is_empty() {
-            // Before anything goes out, so a new leader never hands a record
-            // a consumer was given to someone else before its claim lapses.
-            let held = guard.as_ref().expect("current hydrates");
-            let entry = GroupOp::Claim {
-                cre: held.cre,
-                claims: Claims {
-                    holder: holder_of(&held.tracker, claimed[0].offset),
-                    visibility_ms: millis(visibility),
-                    records: claimed.iter().map(|c| (c.offset, c.attempts)).collect(),
-                },
-            };
+        let entry = (!claimed.is_empty())
+            .then(|| {
+                let held = guard.as_ref().expect("current hydrates");
+                match setting_of(held, &key.group) {
+                    // Before anything goes out, so a new leader never hands a
+                    // record a consumer was given to someone else before its
+                    // claim lapses.
+                    ClaimsSetting::Durable => Some(GroupOp::Claim {
+                        cre: held.cre,
+                        claims: Claims {
+                            holder: holder_of(&held.tracker, claimed[0].offset),
+                            visibility_ms: millis(visibility),
+                            records: claimed.iter().map(|c| (c.offset, c.attempts)).collect(),
+                        },
+                    }),
+                    // Only a redelivery's count, so a new leader keeps the
+                    // dead-letter bound. A first delivery writes nothing.
+                    ClaimsSetting::Leader => {
+                        let mut records: Vec<(u64, u32)> = claimed
+                            .iter()
+                            .filter(|c| c.attempts >= 2)
+                            .map(|c| (c.offset, c.attempts))
+                            .collect();
+                        records.sort_unstable();
+                        (!records.is_empty()).then_some(GroupOp::Attempts {
+                            cre: held.cre,
+                            records,
+                        })
+                    }
+                }
+            })
+            .flatten();
+        if let Some(entry) = entry {
             let first = claimed[0].offset;
             if let Err(err) = self
                 .write_held(key, &mut guard, entry, first, deadline)
@@ -503,7 +537,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
     }
 
     /// Keep the claim `attempts` names on `offset` standing until `by` after
-    /// `now`. Answered once the extension's claim entry has applied.
+    /// `now`. On a `durable` group, answered once the extension's claim entry
+    /// has applied.
     pub async fn extend(
         &self,
         key: &GroupKey,
@@ -518,6 +553,11 @@ impl<C: GroupConsensus> RaftGroups<C> {
         check_handed_out(&held.tracker, offset)?;
         if !held.tracker.extend(offset, attempts, now, now + by) {
             return Err(BrokerError::GroupClaimLapsed { offset });
+        }
+        // Leader-held: the lease moved in memory. The read index `current`
+        // took is what keeps a deposed leader from answering.
+        if setting_of(held, &key.group) == ClaimsSetting::Leader {
+            return Ok(());
         }
         let entry = GroupOp::Claim {
             cre: held.cre,
@@ -578,13 +618,17 @@ impl<C: GroupConsensus> RaftGroups<C> {
             cre: held.cre,
             offset,
         };
-        // Owed before the write: a tracker that outlives an unanswered wait
+        // Proposed first, so a refusal leaves the tracker as it was.
+        let pending = self.propose_held(key, &mut guard, vec![entry]).await?;
+        // Owed before the wait: a tracker that outlives an unanswered wait
         // serves only once the entry has applied (see `write_held`).
         let held = guard.as_mut().expect("current hydrates");
         held.tracker.redrive(offset);
         held.tracker.mark_redriven(offset);
-        self.write_held(key, &mut guard, entry, offset, deadline)
-            .await?;
+        if !self.applied_kept(key, &pending, deadline).await? {
+            guard.take();
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
         Ok(true)
     }
 
@@ -652,10 +696,11 @@ impl<C: GroupConsensus> RaftGroups<C> {
             group: key.group.clone(),
             op: GroupOp::Seek { to: offset, if_new },
         };
-        if let Err(err) = self.write(key, fresh.term, &entry, deadline).await {
-            self.forget(key, &fresh, &mut guard);
-            return Err(err);
-        }
+        // A refused seek changed nothing. One answered unsettled may still
+        // apply in this term: the next operation's `ready` waits for it, and
+        // the apply path forgets the tracker if it lands. Either way the
+        // tracker's claims stand until then.
+        self.write(key, fresh.term, &entry, deadline).await?;
         // The table's token, not one made from the proposal: the fold names
         // the incarnation, and it is what later writes are checked against.
         let (cre, tracker) = {
@@ -702,10 +747,61 @@ impl<C: GroupConsensus> RaftGroups<C> {
             group: key.group.clone(),
             op: GroupOp::Delete,
         };
+        // Forgotten only once the delete applied, as for a seek.
         let written = self.write(key, fresh.term, &entry, deadline).await;
-        self.forget(key, &fresh, &mut guard);
+        if written.is_ok() {
+            self.forget(key, &fresh, &mut guard);
+        }
         self.release(key, guard);
         written.map(|()| existed)
+    }
+
+    /// Set how the group holds its claims on this shard. Answered with the
+    /// setting in force once its `Configure` has applied.
+    ///
+    /// A switch from `leader` to `durable` first writes the tracker's
+    /// standing claims, one entry per holder, and the counts of records it
+    /// delivered and no longer holds, in the same proposal: from the answer
+    /// on, a new leader finds all of them in the table. The slot stays
+    /// locked until the `Configure` applies, so no poll runs under a setting
+    /// that is not yet the table's.
+    pub async fn configure(
+        &self,
+        key: &GroupKey,
+        claims: ClaimsSetting,
+        deadline: Instant,
+    ) -> Result<ClaimsSetting> {
+        let (fresh, mut guard) = self.locked(key, deadline).await?;
+        let current = fresh.groups.read().table().setting(&key.group);
+        if current == Some(claims) {
+            return Ok(claims);
+        }
+        let configure = GroupOp::Configure { claims };
+        let flush = match guard.as_mut() {
+            Some(held)
+                if claims == ClaimsSetting::Durable
+                    && current.unwrap_or(DEFAULT_CLAIMS) == ClaimsSetting::Leader =>
+            {
+                flush_ops(held, Instant::now())
+            }
+            _ => Vec::new(),
+        };
+        if flush.is_empty() {
+            let entry = GroupEntry {
+                group: key.group.clone(),
+                op: configure,
+            };
+            self.write(key, fresh.term, &entry, deadline).await?;
+            return Ok(claims);
+        }
+        let ops: Vec<GroupOp> = flush.into_iter().chain([configure]).collect();
+        let pending = self.propose_held(key, &mut guard, ops).await?;
+        // The configure always applies. Claims the fold dropped belonged to
+        // an incarnation a seek or delete already voided.
+        if !self.applied_kept(key, &pending, deadline).await? {
+            guard.take();
+        }
+        Ok(claims)
     }
 
     /// Once this returns, this member has applied every entry of the shard
@@ -791,9 +887,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
         offset: u64,
         how: Settled,
     ) -> Result<Option<Pending>> {
-        let held = guard.as_mut().expect("hydrated");
-        let advanced = held.tracker.ack(offset);
-        let redriven = held.tracker.take_redriven(offset);
+        let held = guard.as_ref().expect("hydrated");
+        let advanced = held.tracker.ack_would_advance(offset);
+        let redriven = held.tracker.is_redriven(offset);
         let cre = held.cre;
         // An ack the table's cursor has not passed and no advance here
         // covers is written on its own. The tracker's position is not enough:
@@ -816,17 +912,31 @@ impl<C: GroupConsensus> RaftGroups<C> {
         .into_iter()
         .flatten()
         .collect();
+        let settle = |guard: &mut OwnedMutexGuard<Option<Tracked>>| {
+            let tracker = &mut guard.as_mut().expect("hydrated").tracker;
+            tracker.ack(offset);
+            tracker.take_redriven(offset);
+        };
         if ops.is_empty() {
+            settle(guard);
             return Ok(None);
         }
         // One proposal: appended together in this order, so the settle
         // waits for one local write, not one per entry.
-        self.propose_held(key, guard, ops).await.map(Some)
+        let proposed = self.propose_held(key, guard, ops).await;
+        // A refused ack leaves the tracker as it was, so a retry proposes
+        // again what the table lacks. A dead letter is on disk already and
+        // settles regardless: a later advance, or a new leader's hydrate,
+        // passes it.
+        if proposed.is_ok() || how == Settled::Dead {
+            settle(guard);
+        }
+        proposed.map(Some)
     }
 
-    /// Write a tracker-decided entry. The tracker is forgotten when the
-    /// proposal is refused or the fold dropped it; the claim on `offset` is
-    /// then answered lapsed, and the next operation hydrates afresh.
+    /// Write a tracker-decided entry. The tracker is forgotten when the fold
+    /// dropped the entry; the claim on `offset` is then answered lapsed, and
+    /// the next operation hydrates afresh. A refused proposal keeps it.
     ///
     /// A wait that gives up keeps the tracker: the next operation's
     /// [`Self::ready`] waits for this entry in the same term, and
@@ -849,8 +959,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
         Ok(())
     }
 
-    /// Propose tracker-decided entries as one write. A refusal forgets the
-    /// tracker.
+    /// Propose tracker-decided entries as one write.
+    ///
+    /// A refusal keeps the tracker: its leader-held claims exist nowhere
+    /// else, and dropping it mid-term would hand them out again. Nothing of
+    /// ours was appended, or this member no longer leads `term` (see
+    /// [`GroupConsensus::propose`]) and [`Self::locked`] drops the tracker
+    /// at the next operation. The caller undoes what it decided.
     async fn propose_held(
         &self,
         key: &GroupKey,
@@ -866,20 +981,12 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .collect();
         let held = guard.as_ref().expect("hydrated");
         let (cre, term, groups) = (held.cre, held.term, Arc::clone(&held.groups));
-        match self.propose(key, term, &entries).await {
-            Ok(proposed) => Ok(Pending {
-                proposed,
-                cre,
-                groups,
-            }),
-            // Nothing was appended, or this member no longer leads `term`
-            // (see `GroupConsensus::propose`): either way no entry of ours
-            // is left for a later hydrate to miss.
-            Err(err) => {
-                guard.take();
-                Err(err)
-            }
-        }
+        let proposed = self.propose(key, term, &entries).await?;
+        Ok(Pending {
+            proposed,
+            cre,
+            groups,
+        })
     }
 
     /// Wait for `pending` to apply. False when the apply path forgot the
@@ -1081,6 +1188,11 @@ impl<C: GroupConsensus> RaftGroups<C> {
                     let lapses = now + Duration::from_millis(claim.visibility_ms);
                     tracker.restore_claim(offset, claim.attempts, holder, lapses);
                 }
+                // The larger of a record's claim and its written count, so
+                // neither a switch of setting nor a redelivery lowers it.
+                for (&offset, &attempts) in &state.attempts {
+                    tracker.seed_attempts(offset, attempts);
+                }
             }
             groups.track(&key.group, cre);
             drop(groups);
@@ -1105,14 +1217,18 @@ impl<C: GroupConsensus> RaftGroups<C> {
 
     /// Drop every tracker nobody is using that has been idle for
     /// [`TRACKER_IDLE`] (at least twice the visibility timeout) and holds no
-    /// standing claim. Losing one costs what a leader change does. Returns
-    /// how many went.
+    /// standing claim. A `leader` group's tracker that counts a delivery of
+    /// an unsettled record stays too: a first delivery's count is only here.
+    /// Returns how many went.
     pub(crate) fn evict_idle(&self, now: Instant) -> usize {
         let idle_after = TRACKER_IDLE.max(self.visibility * 2);
-        let evicted = self.evict(|_, slot, held| {
+        let evicted = self.evict(|key, slot, held| {
             now.saturating_duration_since(slot.last_used) >= idle_after
-                && held
-                    .is_none_or(|held| held.tracker.last_lapse().is_none_or(|lapse| lapse <= now))
+                && held.is_none_or(|held| {
+                    held.tracker.last_lapse().is_none_or(|lapse| lapse <= now)
+                        && !(held.tracker.counts_any()
+                            && setting_of(held, &key.group) == ClaimsSetting::Leader)
+                })
         });
         self.slots.lock().last_sweep = Some(now);
         evicted
@@ -1221,6 +1337,61 @@ struct Pending {
 enum Settled {
     Acked,
     Dead,
+}
+
+/// How `held`'s group holds its claims now, from the applied table: a
+/// switch holds the slot until its `Configure` applies.
+fn setting_of(held: &Tracked, group: &str) -> ClaimsSetting {
+    held.groups
+        .read()
+        .table()
+        .setting(group)
+        .unwrap_or(DEFAULT_CLAIMS)
+}
+
+/// The entries that put `held`'s leader-held claims and counts in the
+/// table: one `Claim` per holder, at the longest visibility it has left,
+/// rounded up, then one `Attempts` for records delivered and not held.
+/// Rounding up only holds a record longer after a change of leader.
+fn flush_ops(held: &mut Tracked, now: Instant) -> Vec<GroupOp> {
+    type ByHolder = BTreeMap<Option<ClaimHolder>, (Duration, Vec<(u64, u32)>)>;
+    let cre = held.cre;
+    let mut by_holder = ByHolder::new();
+    for claim in held.tracker.standing(now) {
+        let holder = claim.holder.map(|(principal, name)| ClaimHolder {
+            principal: principal.to_owned(),
+            name: name.to_owned(),
+        });
+        let left = claim.lapses.saturating_duration_since(now);
+        let (longest, records) = by_holder.entry(holder).or_default();
+        *longest = (*longest).max(left);
+        records.push((claim.offset, claim.attempts));
+    }
+    let mut ops: Vec<GroupOp> = by_holder
+        .into_iter()
+        .map(|(holder, (longest, records))| GroupOp::Claim {
+            cre,
+            claims: Claims {
+                holder,
+                visibility_ms: millis_up(longest),
+                records,
+            },
+        })
+        .collect();
+    let counts = held.tracker.unheld_counts();
+    if !counts.is_empty() {
+        ops.push(GroupOp::Attempts {
+            cre,
+            records: counts,
+        });
+    }
+    ops
+}
+
+fn millis_up(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos().div_ceil(1_000_000))
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 fn shard_id(key: &GroupKey) -> ShardId {

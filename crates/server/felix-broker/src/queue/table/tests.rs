@@ -217,14 +217,22 @@ fn refresh_on_drop_a_dropped_write_of_the_tracker_forgets_it() {
 /// TermBoundTrackers: a change of term forgets every tracker, and so does a
 /// rebuilt table.
 #[test]
-fn term_bound_trackers_end_with_the_term_and_with_a_rebuild() {
+fn term_bound_trackers_end_with_the_term() {
     let mut groups = ShardGroups::default();
     groups.track("a", hydrated(0));
     groups.end_term();
     assert_eq!(groups.tracker("a"), None);
+}
+
+/// A leader-held claim exists only in its tracker, so a table that trackers
+/// serve from must not be swapped under them.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a group table reset while trackers serve from it")]
+fn a_reset_under_a_live_tracker_is_refused() {
+    let mut groups = ShardGroups::default();
     groups.track("a", hydrated(0));
     groups.reset(GroupTable::default());
-    assert_eq!(groups.tracker("a"), None);
 }
 
 /// KeepRedriven: a redrive keeps the record owed in the table until it is
