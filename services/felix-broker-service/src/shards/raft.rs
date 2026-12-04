@@ -2308,8 +2308,12 @@ impl EngineShards for RaftShards {
         let _ = self.leading.lease.set(lease);
     }
 
-    fn runs_memory(&self) -> bool {
+    fn runs_memory(&self) -> Option<bool> {
         self.memory.decide()
+    }
+
+    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
+        self.memory.supersede(served);
     }
 
     fn serve_memory<'a>(

@@ -49,8 +49,15 @@ pub(crate) struct EngineMemory {
     runs: AtomicBool,
     served: parking_lot::Mutex<HashMap<ShardKey, Served>>,
     /// Shards released from this broker and closed here, by the release's
-    /// generation. The heartbeat reports them.
+    /// generation, and shards held back by [`Self::superseded`], by the
+    /// generation `shards::memory` served. The heartbeat reports them.
     released: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+    /// The generation `shards::memory` served each shard at when it handed
+    /// it over. A group starts empty, so opening one at that generation
+    /// would show a resuming reader offset 0 under the generation it read.
+    /// The shard waits, reported, until the control plane names this
+    /// broker again at the next one.
+    superseded: parking_lot::Mutex<HashMap<ShardKey, u64>>,
 }
 
 impl EngineMemory {
@@ -71,6 +78,7 @@ impl EngineMemory {
             runs: AtomicBool::new(false),
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
+            superseded: parking_lot::Mutex::default(),
         }
     }
 
@@ -89,16 +97,35 @@ impl EngineMemory {
     /// lease to fence the groups. Until then `shards::memory` serves them,
     /// so a broker that predates the switch never serves beside one that
     /// made it.
-    pub(super) fn decide(&self) -> bool {
-        let runs = self.lease.get().is_some() && self.fleet.supports(fleet::RAFT_MEMORY_SHARDS);
+    ///
+    /// `None` while this broker cannot tell: it has a lease and has not yet
+    /// taken a registration's answer. Neither path serves the shards then,
+    /// since a new cluster finalizes the feature at its first registration
+    /// and the answer may still be on its way.
+    pub(super) fn decide(&self) -> Option<bool> {
+        let runs = match self.lease.get() {
+            Some(_) => self.fleet.view().decides(fleet::RAFT_MEMORY_SHARDS),
+            None => Some(false),
+        };
+        let wanted = runs == Some(true);
         // Set at once, cleared only by the pass that has closed every group
         // ([`Self::apply`]): until then a write to a shard just unserved
         // would still find its group open.
-        self.wanted.store(runs, Ordering::Release);
-        if runs {
+        self.wanted.store(wanted, Ordering::Release);
+        if wanted {
             self.runs.store(true, Ordering::Release);
         }
         runs
+    }
+
+    /// Note the generations `shards::memory` served, in the pass that hands
+    /// its shards over.
+    pub(super) fn supersede(&self, served: &HashMap<ShardKey, u64>) {
+        let mut superseded = self.superseded.lock();
+        for (key, generation) in served {
+            let floor = superseded.entry(key.clone()).or_default();
+            *floor = (*floor).max(*generation);
+        }
     }
 
     /// Whether the engine serves in-memory shards as of the last pass.
@@ -173,6 +200,8 @@ impl EngineMemory {
                 && !assignment.is_draining()
                 && self.in_memory_at(key, assignment.incarnation).await;
             if !serves {
+                // Another owner or a release comes at a later generation.
+                self.superseded.lock().remove(key);
                 if let Some(served) = current {
                     closes.push((key.clone(), served, handoff(assignment, &self.local)));
                 }
@@ -182,6 +211,16 @@ impl EngineMemory {
                 generation: assignment.generation,
                 incarnation: assignment.incarnation,
             };
+            {
+                let mut superseded = self.superseded.lock();
+                match superseded.get(key) {
+                    Some(old) if wanted.generation <= *old => continue,
+                    Some(_) => {
+                        superseded.remove(key);
+                    }
+                    None => {}
+                }
+            }
             match current {
                 Some(served) if served == wanted => {}
                 // The next generation on the same owner: nobody served in
@@ -201,6 +240,9 @@ impl EngineMemory {
                 None => opens.push((key.clone(), wanted)),
             }
         }
+        self.superseded
+            .lock()
+            .retain(|key, _| assignments.contains_key(key));
         let gone: Vec<(ShardKey, Served)> = {
             let served = self.served.lock();
             let mut gone: Vec<_> = served
@@ -238,13 +280,21 @@ impl EngineMemory {
         }
         // After every close above has finished, so a release is never
         // reported for a shard whose group can still answer a write.
-        let released = assignments
+        let mut released: HashMap<ShardKey, u64> = assignments
             .iter()
             .filter(|(key, assignment)| {
                 is_release(assignment, &self.local) && !self.served.lock().contains_key(*key)
             })
             .map(|(key, assignment)| (key.clone(), assignment.generation))
             .collect();
+        // Reported like a release: the control plane names this broker
+        // again, at the next generation.
+        released.extend(
+            self.superseded
+                .lock()
+                .iter()
+                .map(|(key, generation)| (key.clone(), *generation)),
+        );
         *self.released.lock() = released;
     }
 

@@ -305,7 +305,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 22] = [
 /// registration wakes, which may place a shard on the registering broker at
 /// once, cannot make the cluster's first registration read as not new.
 pub(crate) async fn never_placed(
-    store: &(dyn crate::store::ControlPlaneStore + Send + Sync),
+    store: &dyn crate::store::ControlPlaneStore,
 ) -> Result<bool, StoreError> {
     // On Raft these read this member's applied state, which may lag the
     // leader. That is safe because the finalize checks every node record
@@ -339,7 +339,7 @@ pub(crate) async fn never_placed(
 /// next node incarnation, so a store whose brokers ran before, as every
 /// upgraded one's did, never reads as new.
 pub(crate) async fn is_new_cluster(
-    store: &(dyn crate::store::ControlPlaneStore + Send + Sync),
+    store: &dyn crate::store::ControlPlaneStore,
     never_placed: bool,
 ) -> Result<bool, StoreError> {
     Ok(never_placed
@@ -439,6 +439,45 @@ pub(crate) async fn finalize_new_cluster(
     enabled
 }
 
+/// Finalize [`NEW_CLUSTER`] before a new cluster's first placement, as its
+/// registrations would, and say whether placement need not ask again.
+///
+/// A registration wakes placement before its own finalize finishes, so
+/// without this a shard could be placed while the features are still
+/// being finalized, and a broker registering in between would be answered
+/// without them. It would serve under the old rules and switch a moment
+/// later: an in-memory shard would lose what it had acknowledged.
+///
+/// Not settled while no broker serves, since nothing can be finalized or
+/// placed yet, or while a store error or an older control-plane member
+/// held the finalize back. Placement goes ahead in that last case:
+/// waiting on an upgrade could hold every shard for good.
+pub(crate) async fn settle_before_first_placement(
+    store: &dyn crate::store::ControlPlaneStore,
+) -> bool {
+    let Ok(enabled) = store.enabled_fleet_features().await else {
+        return false;
+    };
+    if all_enabled(&enabled) {
+        return true;
+    }
+    match never_placed(store).await {
+        Ok(true) => {}
+        Ok(false) => return true,
+        Err(_) => return false,
+    }
+    let Ok(nodes) = store.list_nodes().await else {
+        return false;
+    };
+    if !nodes.iter().any(|node| node.status.lifecycle.is_serving()) {
+        return false;
+    }
+    if !is_new_cluster(store, true).await.unwrap_or(false) {
+        return true;
+    }
+    !finalize_in_order(store, enabled).await.1
+}
+
 fn all_enabled(enabled: &BTreeSet<String>) -> bool {
     NEW_CLUSTER
         .iter()
@@ -498,7 +537,7 @@ fn retry(store: &Store, pending: &Arc<NewClusterFinalize>) {
 /// from then on. A feature whose prerequisites did not finalize is skipped.
 /// Answers with the enabled set after, and whether to try again.
 async fn finalize_in_order(
-    store: &(dyn crate::store::ControlPlaneStore + Send + Sync),
+    store: &dyn crate::store::ControlPlaneStore,
     mut enabled: BTreeSet<String>,
 ) -> (BTreeSet<String>, bool) {
     // `majority_ack` and the features after it are safe only once every

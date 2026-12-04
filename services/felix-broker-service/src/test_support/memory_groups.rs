@@ -154,7 +154,7 @@ impl EngineServed {
         use crate::shards::routing::EngineShards;
         let fed: felix_common::random::HashMap<_, _> =
             of.iter().map(|a| (a.key.clone(), a.clone())).collect();
-        let runs = self.shards.runs_memory();
+        let runs = self.shards.runs_memory() == Some(true);
         if runs {
             self.shards.serve_memory(&fed).await;
         }

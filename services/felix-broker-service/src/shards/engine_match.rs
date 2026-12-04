@@ -320,8 +320,16 @@ impl<R: PeerRequester + Send + Sync + 'static> EngineShards for EngineMatch<R> {
         }
     }
 
-    fn runs_memory(&self) -> bool {
-        self.inner.as_ref().is_some_and(|inner| inner.runs_memory())
+    fn runs_memory(&self) -> Option<bool> {
+        self.inner
+            .as_ref()
+            .map_or(Some(false), |inner| inner.runs_memory())
+    }
+
+    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
+        if let Some(inner) = &self.inner {
+            inner.memory_superseded(served);
+        }
     }
 
     fn serve_memory<'a>(
