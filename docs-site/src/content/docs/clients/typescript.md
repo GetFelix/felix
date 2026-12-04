@@ -759,6 +759,24 @@ while (next < end) {
 
 `nextOffset` is where the next page starts. Offsets that hold no record are passed over, so it is not always the last offset plus one. A `maxRecords` of `0` takes the broker's cap. A `from` below what retention kept, or past the tail, is a `CursorError`. Each `StreamRecord` has the `offset`, `payload`, `publisher` (when the broker recorded one) and `timestampMicros`. Only the shard's leader answers, and it needs the `stream.subscribe` permission.
 
+### Subscribing to a range
+
+To export a large range, give `subscribe` an `end` after `start` and `shard`: the offset after the last record you want. The records arrive on the binary event path, and the subscription finishes on its own once it has delivered them:
+
+```ts
+const events = await client.subscribe("t1", "default", "orders", 1200n, 0, 1700n);
+let last: bigint | null = null;
+for (let event = await events.nextEvent(); event !== null; event = await events.nextEvent()) {
+  await handle(event.payload);
+  last = event.offset;
+}
+if (!events.reachedEnd) {
+  // It stopped short. Subscribe again from last + 1n.
+}
+```
+
+`reachedEnd` is true once every record below `end` has been delivered. A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live delivery and stops at `end`. Unlike an open subscription, a range is not followed to another broker and does not resubscribe: if the shard moves or the reader falls behind, `nextEvent` rejects or resolves `null` with `reachedEnd` false, and you subscribe again from the offset after the last event. It needs a durable stream.
+
 ### Offsets are how you notice a drop
 
 Under the default policy, subscriber queues shed records instead of blocking

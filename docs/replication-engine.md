@@ -114,12 +114,12 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 (`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
 `Engine::await_commit`:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:946` `await_commit` and `:1036` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:231` `await_commit`
-- MQTT: `serving/mqtt/writes.rs:459` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:960` `await_commit` and `:1065` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:240` `await_commit`
+- MQTT: `serving/mqtt/writes.rs:472` `await_commit`
 - Kafka: `serving/kafka.rs:329` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:446` `await_commit`
-- Forwarded writes: `serving/forward/owner.rs:256` `await_commit`
+- Forwarded writes: `serving/forward/owner.rs:278` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
 `RaftEngine::admit_local_ack` (`raft/engine.rs:143` `admit_local_ack`) says the lease holds;
@@ -153,7 +153,7 @@ learner that replicates without a vote before it becomes a voter. A follower
 too far behind to catch up from the log gets a snapshot (`raft/install.rs`).
 The broker learns of a change through the routing feed, so
 `Engine::placement_changed` has nothing left to do on `StreamEngine`
-(`services/felix-broker-service/src/shards/engine.rs:943` `placement_changed`).
+(`services/felix-broker-service/src/shards/engine.rs:989` `placement_changed`).
 
 ### 5. Read bound
 
@@ -1362,7 +1362,7 @@ leader's lease must satisfy
     lease * (1 + ρ) / (1 - ρ) <= election_timeout_max
 
 so that the leader stops before any follower can vote for someone else. The
-engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:91` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
+engine sets the lease from `ρ` (`RuntimeConfig::clock_drift_ppm`, `raft/runtime.rs:93` `clock_drift_ppm`). The config refuses a lease that breaks the inequality.
 
 **openraft settings.** `heartbeat_interval`, `election_timeout_min` and
 `election_timeout_max`, plus the follower-side vote refusal above. With its
@@ -1597,8 +1597,7 @@ The head and the baseline run the same tests, on the same runners:
 ### How to run the gate
 
 Everything runs in GitHub Actions, never on a laptop. Start **Gate - no-regression
-report** (`gate.yml`) with "Run workflow", leave the `engine` at `raft` (the only
-choice) and leave the sizes at their defaults for the real gate. It calls four parts
+report** (`gate.yml`) with "Run workflow" and leave the sizes at their defaults for the real gate. It calls four parts
 and writes one report:
 
 | Workflow | Criterion | What it runs |
@@ -1656,11 +1655,10 @@ cannot clear a release; the gate needs the dedicated runner
 (`vars.FELIX_LARGE_RUNNER`).
 
 The last job, `report`, assembles `gate-report.md` (also in the run summary and
-in the `gate-report-<engine>` artifact): one row per criterion with pass, fail
+in the `gate-report-raft` artifact): one row per criterion with pass, fail
 or "unavailable", the tables, the failing seeds with replay commands, and the
-code size of criterion 7. The workflow is red only when a criterion fails. With
-`engine: raft` before the engine exists, each part writes "unavailable" and the
-report says NOT AVAILABLE.
+code size of criterion 7. The workflow is red only when a criterion fails. A
+part not built yet writes "unavailable", and the report says NOT AVAILABLE.
 
 The history part lists simulator stalls but does not fail on them, and the
 report does not yet compare stalls between engines; the stall rule of

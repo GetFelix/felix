@@ -46,11 +46,7 @@ pub mod frame_log;
 pub(crate) mod frame_store;
 pub(crate) mod held;
 mod hide;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "memory groups, not built yet, open it")
-)]
-pub(crate) mod memory;
+pub mod memory;
 pub(crate) mod purged;
 mod reader;
 mod removal;

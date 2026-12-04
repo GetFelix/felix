@@ -254,10 +254,10 @@ export default defineConfig({
             { label: 'Adding and Removing Brokers', slug: 'deployment/scaling' },
             { label: 'Moving Shards by Hand', slug: 'deployment/moving-shards' },
             { label: 'Control-plane HA', slug: 'deployment/control-plane-ha' },
-            { label: 'Failover Without the Control Plane', slug: 'deployment/failover-without-control-plane' },
             { label: 'Backup and Restore', slug: 'deployment/backup-and-restore' },
             { label: 'Graceful Shutdown', slug: 'deployment/graceful-shutdown' },
             { label: 'Upgrades & Compatibility', slug: 'deployment/upgrades' },
+            { label: 'Upgrading to 0.8', slug: 'release-notes/upgrading-to-0-8' },
             { label: 'Diagnosing a Cluster', slug: 'deployment/diagnosing' },
           ],
         },
@@ -282,6 +282,7 @@ export default defineConfig({
           // (scripts/gen-release-notes.mjs); version order comes from frontmatter.
           items: [
             { label: 'Overview', slug: 'release-notes' },
+            { label: 'Upgrading to 0.8', slug: 'release-notes/upgrading-to-0-8' },
             { label: 'Upgrading to 0.7', slug: 'release-notes/upgrading-to-0-7' },
             { autogenerate: { directory: 'release-notes/releases' } },
           ],

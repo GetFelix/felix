@@ -326,7 +326,6 @@ impl Cluster {
     /// Every shard's placement, with what a liveness check needs to say why
     /// a shard is stuck: the transition it is in.
     pub(crate) async fn shard_statuses(&self) -> Result<Vec<ShardStatus>> {
-        use felix_controlplane_service::model::ShardState;
         let store = self.control_plane().live_store();
         let assignments = store
             .list_shard_assignments()
@@ -338,12 +337,7 @@ impl Cluster {
                 kind: a.key.kind.as_str(),
                 name: a.key.stream,
                 shard: a.key.shard,
-                leader: a.leader,
                 generation: a.generation,
-                successor: a.successor,
-                joining: a.joining,
-                fenced: a.state == ShardState::Draining,
-                move_reason: a.move_reason.map(|reason| reason.as_str()),
             })
             .collect())
     }
@@ -400,16 +394,7 @@ pub(crate) struct ShardStatus {
     pub(crate) kind: &'static str,
     pub(crate) name: String,
     pub(crate) shard: u32,
-    pub(crate) leader: String,
     pub(crate) generation: u64,
-    /// The broker a move is handing leadership to.
-    pub(crate) successor: Option<String>,
-    /// The broker a follower replacement is copying the log to.
-    pub(crate) joining: Option<String>,
-    /// Fenced for a move's cut-over: the leader has stopped serving.
-    pub(crate) fenced: bool,
-    /// Why the move or replacement in flight was started.
-    pub(crate) move_reason: Option<&'static str>,
 }
 
 fn step_of(response: serde_json::Value) -> Result<String> {

@@ -1,0 +1,143 @@
+---
+title: Upgrading to 0.8
+description: There is no upgrade from 0.7 to 0.8. How to move to 0.8 by starting a new cluster, and what 0.8 does when it finds 0.7 data.
+---
+
+There is no upgrade from 0.7 to 0.8. In 0.8 every durable shard is a Raft
+group. 0.7 used a different replication protocol, and 0.8 cannot read what it
+wrote. Neither the brokers' data nor the control plane's metadata carries over,
+there is no in-place switch, and there is no conversion tool
+([#2234](https://github.com/GetFelix/felix/issues/2234) is not planned for
+0.8). You move to 0.8 by starting a new cluster on empty data directories.
+
+[Upgrades and compatibility](/deployment/upgrades/) has the rules for
+upgrades within 0.8.
+
+## Before you stop 0.7
+
+Everything the control plane holds starts over: tenants, namespaces, streams,
+caches, RBAC policies, consumer checkpoints, signing keys and shard
+assignments. Every token issued by 0.7 stops working. Write down what you
+will recreate while 0.7 is still running:
+
+```bash
+felixctl tenant ls --json > tenants.json
+felixctl namespace ls --json > namespaces.json
+felixctl stream ls --json > streams.json
+felixctl cache ls --json > caches.json
+```
+
+Records do not carry over either. If you need some of them in 0.8, read them
+from the 0.7 cluster with a client before you stop it, and publish them to
+the 0.8 cluster once its streams exist. Felix has no tool that does this for
+you.
+
+Keep the old data directories if you may want to go back to 0.7.
+
+## Moving to 0.8
+
+1. Stop every client, broker and control-plane member.
+2. Move each old data directory aside, or give each process a new volume.
+   For a broker that is `FELIX_DURABLE_STORAGE_DIR`, and for a control-plane
+   member `FELIX_RAFT_DATA_DIR`.
+
+   ```bash
+   mv /var/lib/felix/broker /var/lib/felix/broker-0.7
+   mv /var/lib/felix/controlplane /var/lib/felix/controlplane-0.7
+   ```
+
+3. Start every control-plane member on 0.8 with an empty
+   `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`, as for a
+   new cluster.
+4. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR`.
+5. Recreate tenants, namespaces, streams and caches, set up RBAC again, and
+   issue new tokens. For example:
+
+   ```bash
+   felixctl tenant create acme
+   felixctl namespace create payments
+   felixctl stream create orders --shards 4 --replication 3 --consistency quorum
+   ```
+
+6. Publish any records you kept from 0.7.
+7. Remove retired variables from your configuration (see
+   [Retired settings](#retired-settings)).
+
+To go back, stop everything and start 0.7 on the directories you moved aside.
+Do not start 0.7 on a directory 0.8 wrote.
+
+## What 0.8 does with a 0.7 data directory
+
+If you skip the wipe, 0.8 refuses to start rather than serve or remove 0.7
+data.
+
+**A broker** with durable storage checks its data directory before it opens
+anything. It looks for a shard directory that holds a log but no Raft copy
+file, in `FELIX_DURABLE_STORAGE_DIR` and in its `caches`, `counters`,
+`groups` and `dead-letters` directories. That is what 0.7 left for every
+durable stream and cache shard that held data. If it finds one, it refuses
+to start, whether it runs alone or in a cluster, and changes nothing:
+
+```text
+<dir> holds data the hybrid engine wrote, and this broker runs its shards on
+Raft, which cannot open it and 0.8 does not migrate it. Point
+FELIX_DURABLE_STORAGE_DIR at an empty directory
+```
+
+A 0.7 directory with no log in it passes that check. A broker that has a
+`FELIX_NODE_TOKEN` then compares the directory with the control plane's
+metadata group. The directory holds files but records no group, and a new 0.8
+control plane recorded its group on an empty catalog, so the broker refuses to
+start with "the data directory holds data but records no control-plane
+metadata group" (see
+[A recreated control plane](/deployment/upgrades/#a-recreated-control-plane)).
+Without a node token that check is skipped with a warning, and a broker that
+goes on to open its storage removes the 0.7 files `copy-trust` and
+`copy-trust-kept` from the directory without reading them.
+
+**A control-plane member** whose `FELIX_RAFT_DATA_DIR` holds 0.7's
+`raft.redb` refuses to start and changes nothing:
+
+```text
+<dir>/raft.redb holds a control-plane store from Felix 0.7 or earlier, which
+this build cannot read. Nothing was changed. ...
+```
+
+In every case the fix is the same: start on an empty directory.
+
+## Retired settings
+
+These belonged to the 0.7 replication protocol. A 0.8 broker or control plane
+that finds one set logs it at start as retired, by name, and it has no effect.
+None of them stops the process, except `FELIX_SHARD_ENGINE` as below.
+
+- `FELIX_INTERNAL_ELECTION`, `FELIX_INTERNAL_FENCE`, `FELIX_UNIFIED_FENCE`
+- `FELIX_ELECTION_DEFER_FOR_MS`, `FELIX_LEADER_SUSPECT_AFTER_MS`,
+  `FELIX_SHARD_SUSPECT_AFTER_MS`
+- `FELIX_SHARD_ELECTION_HOLD_MS`, `FELIX_SHARD_FENCE_TIMEOUT_MS`,
+  `FELIX_SHARD_PENDING_SET_TIMEOUT_MS`, `FELIX_SHARD_STUCK_LEADER_MS`,
+  `FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS`
+- `FELIX_REPLICATION_REBUILD_BYTES_PER_SEC`,
+  `FELIX_REPLICATION_REBUILD_MAX_CONCURRENT`
+- `FELIX_SHARD_MOVES_MAX_CONCURRENT`, `FELIX_SHARD_MOVES_MAX_PER_NODE`,
+  `FELIX_SHARD_MOVE_BYTES_PER_SEC`, `FELIX_SHARD_MOVE_TIMEOUT_MS`,
+  `FELIX_SHARD_RESTORE_STALL_MS`
+
+`FELIX_SHARD_ENGINE` is retired too. Unset or `raft`, the process starts.
+`hybrid` is refused at start by both the broker and the control plane:
+
+```text
+FELIX_SHARD_ENGINE=hybrid is refused: the hybrid shard engine was removed and
+shards run only on Raft; leave FELIX_SHARD_ENGINE unset
+```
+
+Any other value is refused as well. See
+[Retired variables](/reference/environment-variables/#retired-variables).
+
+## What stays the same
+
+Failover never needs the control plane: when a shard's leader dies, its Raft
+group elects a new one among the copies that are left. In-memory streams
+still have one owner that the control plane places, and wait for it as
+before. The client protocol is negotiated as in every release (see
+[Upgrades and compatibility](/deployment/upgrades/#client-protocol-negotiated-so-order-does-not-matter)).

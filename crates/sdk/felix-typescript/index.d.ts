@@ -755,6 +755,12 @@ export declare class SubscriptionHandle {
    */
   readonly streamDeleted: boolean;
   /**
+   * Whether a subscription opened with `end` delivered every record below it.
+   * Check it once `nextEvent` returns `null`: `false` means it stopped short,
+   * and a new range from the offset after the last event picks it up.
+   */
+  readonly reachedEnd: boolean;
+  /**
    * The next record, or `null` once the subscription has ended.
    *
    * There is no timeout argument because a caller that wants one can race this
@@ -1251,6 +1257,12 @@ export declare class Client {
    *
    * A subscription reads **one shard**: `shard`, which is shard 0 by default.
    * `subscribeSharded` is what reads the whole stream.
+   *
+   * `end` bounds it: the subscription delivers every record below `end` (the
+   * offset after the last one wanted) and then ends with `reachedEnd` true.
+   * It needs a durable stream. A bounded subscription is not followed to a
+   * new owner: if it ends with `reachedEnd` false, subscribe again from the
+   * offset after the last event.
    */
   subscribe(
     tenantId: string,
@@ -1258,6 +1270,7 @@ export declare class Client {
     stream: string,
     start?: StartPosition,
     shard?: number,
+    end?: bigint,
   ): Promise<SubscriptionHandle>;
 
   /**

@@ -30,6 +30,14 @@ fn a_replication_factor_makes_a_quorum_stream() {
 }
 
 #[test]
+fn in_memory_makes_the_stream_in_memory() {
+    assert!(up_stream(&args(&["up"])).unwrap().durable);
+    let spec = up_stream(&args(&["up", "--in-memory", "--stream", "perf"])).unwrap();
+    assert!(!spec.durable);
+    assert_eq!((spec.name.as_str(), spec.replication_factor), ("perf", 1));
+}
+
+#[test]
 fn zero_is_refused() {
     assert!(up_stream(&args(&["up", "--replication-factor", "0"])).is_err());
 }
