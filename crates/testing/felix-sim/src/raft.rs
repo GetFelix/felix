@@ -41,7 +41,8 @@ use felix_replication::{ShardKey, ShardKind};
 use felix_storage::log::{AppendOnlyLog, FsyncMode, LogConfig, ReadRange, RecordMark};
 use felix_storage::raft_copy::{ControlPlaneCopy, CopyRoot, Rotation};
 use felix_storage::raft_log::term_of_generation;
-use felix_storage::{DiskLog, EphemeralCache, StorageId, run_state, sim_fs, storage_identity};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
+use felix_storage::{EphemeralCache, StorageId, run_state, sim_fs, storage_identity};
 use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -420,7 +421,7 @@ struct Member {
     broker: Broker,
     /// Per shard: the broker's stream and the Raft log under it.
     streams: Vec<StreamHandle>,
-    logs: Vec<DiskLog>,
+    logs: Vec<FrameStore>,
     /// Per shard: the member this broker runs, by the copy its directory
     /// holds.
     copies: Vec<MemberId>,
@@ -620,7 +621,8 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
             None => {
                 let path = dir.join(stream(shard));
                 std::fs::create_dir_all(&path)?;
-                let log = DiskLog::open(path, list(shard), log_config.clone())?;
+                let log =
+                    FrameStore::open(&path, &list(shard), FrameStoreConfig::from(&log_config))?;
                 runtime
                     .open(group, 1, log.clone())
                     .await
@@ -2164,7 +2166,7 @@ impl Sim {
     /// Cut `member`'s power now. Its peers hear nothing from it after.
     fn cut_now(&self, member: usize, rng: &mut Rng) -> Cut {
         let at = self.at(member);
-        let durable = at.logs.iter().map(DiskLog::durable_offset).collect();
+        let durable = at.logs.iter().map(FrameStore::durable_offset).collect();
         if let Err(err) = sim_fs::cut_power(&self.dirs[member].0, rng.below(u64::MAX)) {
             self.finding(format!("could not cut {}'s power: {err}", name(member)));
         }
@@ -2190,7 +2192,7 @@ impl Sim {
             let (fired, slot) = (fired.clone(), slot.clone());
             // Inside the member's write: stop it before it runs on.
             move |segment: &Path, from: u64| {
-                let durable: Vec<u64> = logs.iter().map(DiskLog::durable_offset).collect();
+                let durable: Vec<u64> = logs.iter().map(FrameStore::durable_offset).collect();
                 links.set_down(member, true);
                 down.cancel();
                 *slot.lock() = Some((segment.to_path_buf(), from, durable));

@@ -176,3 +176,71 @@ fn a_piece_frame_outside_its_batch_is_refused() {
     entry_from_frame::<Types, Codec>(&Codec, bad, 1)
         .expect_err("a conditional piece has no producer");
 }
+
+/// **An append writes the same bytes from a borrowed record as from a built
+/// frame**, so writing without building one leaves the on-disk format as
+/// it was.
+#[test]
+fn a_borrowed_frame_encodes_as_the_frame_built_from_its_record() {
+    use crate::segment::frame::{WriteFrame, encode_frame};
+
+    let batch = ProducerBatch {
+        producer_id: 9,
+        sequence: 4,
+        len: 3,
+    };
+    let marks = [
+        RecordMark::None,
+        RecordMark::Commit,
+        RecordMark::Group,
+        RecordMark::GenerationStart,
+        RecordMark::Membership,
+        RecordMark::Trim { floor: 2 },
+        RecordMark::Opens(ProducerBatch { len: 1, ..batch }),
+        RecordMark::Opens(batch),
+        RecordMark::Piece(BatchPiece {
+            producer_id: 9,
+            sequence: 4,
+            position: 1,
+            len: 3,
+        }),
+        RecordMark::CondPiece(CondPiece {
+            position: 1,
+            len: 3,
+        }),
+    ];
+    // A record-holding mark goes once with headers and a publisher, once
+    // with neither.
+    for (mark, bare) in marks
+        .into_iter()
+        .flat_map(|mark| [(mark, false), (mark, true)])
+    {
+        let holds_record = matches!(
+            mark,
+            RecordMark::None
+                | RecordMark::Commit
+                | RecordMark::Opens(_)
+                | RecordMark::Piece(_)
+                | RecordMark::CondPiece(_)
+        );
+        let record = AppendRecord {
+            payload: Bytes::from_static(b"payload"),
+            timestamp_micros: 77,
+            mark,
+            publisher: (holds_record && !bare).then(|| Bytes::from_static(b"me")),
+            headers: (holds_record && !bare).then(|| Box::new(Bytes::from_static(b"hdr"))),
+        };
+        let built = frame_from_record(record.clone(), 3, 11, 40).expect("frame");
+        let borrowed = frame_ref(&record, 3, 11, 40).expect("frame");
+        assert_eq!(borrowed.check(), Ok(()), "{mark:?} bare {bare}");
+        assert_eq!(
+            (borrowed.count(), WriteFrame::encoded_len(&borrowed)),
+            (built.count(), built.encoded_len()),
+            "{mark:?}"
+        );
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        encode_frame(&mut want, &built);
+        borrowed.encode(&mut got);
+        assert_eq!(got, want, "{mark:?} bare {bare}");
+    }
+}

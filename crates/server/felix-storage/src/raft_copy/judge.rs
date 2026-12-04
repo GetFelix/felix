@@ -10,12 +10,12 @@ use super::gate::GatePassed;
 use super::marks::{self, CopyMarks, MarkLog};
 use super::rotated_by::{self, RotatedBy};
 use super::{ShardMarks, VoteMark, log_below};
+use crate::StorageId;
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::layout::{KEPT_DIR, kept_name, kept_of};
 use crate::disk_log::{crash_point, engine_marker};
 use crate::log::LogConfig;
-use crate::raft_log::{held, reserved, state_file};
-use crate::{DiskLog, StorageId};
+use crate::raft_log::{FrameStore, FrameStoreConfig, RaftStore, held, reserved, state_file};
 use felix_common::random::HashMap;
 
 /// Longer shard names do not fit a mark.
@@ -37,7 +37,7 @@ type MarksBefore = Option<(StorageId, HashMap<Arc<str>, ShardMarks>)>;
 pub struct OpenedCopy {
     /// The copy id this member is, from the directory's copy file.
     pub copy: u64,
-    pub log: DiskLog,
+    pub log: FrameStore,
     /// The shard's marks, for the Raft log to keep as it moves.
     pub marks: CopyMarks,
     /// Set when the directory held no copy it could keep.
@@ -92,13 +92,13 @@ pub struct KeptCopy {
 /// What the files in a directory say about the copy it holds.
 enum Judged {
     /// It may keep its copy id once its log, open here, is judged too.
-    Keep(CopyFile, DiskLog),
+    Keep(CopyFile, FrameStore),
     /// It rotates, under the lock it was judged under.
     Rotate(RotateReason, DirLock),
     /// It was minted under the storage id a relaxed crash rotated and meets
     /// the marks the root set aside for it. It rotates, and is kept as a
     /// power cut if its log, open here, still holds this vote.
-    CheckVote(VoteMark, DiskLog),
+    CheckVote(VoteMark, FrameStore),
 }
 
 impl CopyRoot {
@@ -438,7 +438,7 @@ pub fn kept_copies(dir: &Path) -> io::Result<Vec<KeptCopy>> {
 
 /// Whether the log's vote or last log id is below the shard's marks.
 async fn judge_log(
-    log: &DiskLog,
+    log: &FrameStore,
     marks: &MarkLog,
     shard: &str,
 ) -> io::Result<Option<RotateReason>> {
@@ -471,6 +471,9 @@ fn judge_dir(
     config: LogConfig,
     lock: DirLock,
 ) -> io::Result<Judged> {
+    // Before any rotation, which would move the records aside as a copy
+    // to replace.
+    engine_marker::refuse_record_raft_log(dir).map_err(io::Error::other)?;
     // A re-form start that did not finish has to be run again first.
     if super::start::building(dir)? {
         return Err(io::Error::other(format!(
@@ -636,8 +639,9 @@ fn rotate(
     Ok((copy, kept))
 }
 
-fn open_log(dir: &Path, label: &str, config: LogConfig, lock: DirLock) -> io::Result<DiskLog> {
-    DiskLog::open_holding(dir, label.to_string(), config, None, lock).map_err(io::Error::other)
+fn open_log(dir: &Path, label: &str, config: LogConfig, lock: DirLock) -> io::Result<FrameStore> {
+    FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)
+        .map_err(io::Error::other)
 }
 
 /// Run `work` on the blocking pool. Opening a copy creates, writes and

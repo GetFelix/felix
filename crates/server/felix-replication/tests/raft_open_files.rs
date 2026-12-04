@@ -93,7 +93,6 @@ async fn a_member_stays_within_the_open_file_budget() {
         net.brokers.lock().insert(broker.into(), runtime);
     }
     let runtime = |broker: &str| net.brokers.lock()[broker].clone();
-    let mut providers = Vec::new();
     // Segments too big to roll: an idle member has nothing sealed, so any
     // descriptor past the per-shard budget is a member's own.
     let config = LogConfig {
@@ -152,13 +151,17 @@ async fn a_member_stays_within_the_open_file_budget() {
     let before = open_files();
     let mut logs = Vec::new();
     for broker in BROKERS {
-        let provider =
-            DiskLogProvider::new(root.path().join(broker), config.clone()).expect("provider");
         for n in 0..GROUPS {
-            let log = provider.open_shard(&log_shard(broker, n)).expect("log");
+            let dir = root.path().join(broker).join(n.to_string());
+            std::fs::create_dir_all(&dir).expect("dir");
+            let log = felix_storage::raft_log::FrameStore::open(
+                &dir,
+                &format!("t/ns/{broker}/orders/{n}"),
+                felix_storage::raft_log::FrameStoreConfig::from(&config),
+            )
+            .expect("log");
             logs.push((broker, n, log));
         }
-        providers.push(provider);
     }
     let members: BTreeSet<_> = BROKERS.iter().map(|b| MemberId::new(*b, 1)).collect();
     for (broker, n, log) in &logs {

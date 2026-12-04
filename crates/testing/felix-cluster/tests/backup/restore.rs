@@ -5,10 +5,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use felix_cluster::{Cluster, ClusterConfig, StreamSpec, broker_binary};
-use felix_storage::DiskLog;
-use felix_storage::disk_log::engine_marker;
 use felix_storage::disk_log::layout::shard_dir;
-use felix_storage::log::{AppendOnlyLog, LogConfig, ReadRange, ShardKey};
+use felix_storage::log::{AppendOnlyLog, FsyncMode, LogConfig, ReadRange, ShardKey};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 use serial_test::serial;
 
 use super::{LOAD_WARMUP, Load, point_shard, take_point};
@@ -66,7 +65,7 @@ async fn a_live_copy_restored_to_the_point_keeps_every_ack_before_it_and_nothing
         );
         let log = open_copy(&dir, &format!("{STREAM}/{shard}")).expect("open the copy");
         copied_past_the_point |= log.tail_offset().await.expect("tail") > entry.logs.records;
-        log.shutdown().await.expect("close the copy");
+        log.close().await.expect("close the copy");
     }
     assert!(
         copied_past_the_point,
@@ -101,9 +100,9 @@ async fn a_live_copy_restored_to_the_point_keeps_every_ack_before_it_and_nothing
             "{STREAM}/{shard} restored to {tail}, not to the point"
         );
         assert!(
-            log.commit_offset() <= entry.logs.records,
+            log.committed_offset() <= entry.logs.records,
             "{STREAM}/{shard} still claims {} committed, past the point at {}",
-            log.commit_offset(),
+            log.committed_offset(),
             entry.logs.records
         );
         let records = log
@@ -167,7 +166,7 @@ fn copy_live_shard(from: &Path, to: &Path) {
                 .expect("name")
         })
         .collect();
-    let is_segment = |name: &str| name.ends_with(".log") || name.ends_with(".index");
+    let is_segment = |name: &str| name.ends_with(".frames") || name.ends_with(".fidx");
     names.sort_by_key(|name| (is_segment(name), name.clone()));
     for name in names {
         // A temporary a rename is about to replace can vanish mid-listing.
@@ -176,16 +175,12 @@ fn copy_live_shard(from: &Path, to: &Path) {
 }
 
 /// Open a copied shard directory as `felix-broker restore-point` does: a
-/// Raft member's log as a Raft log, whose offsets are entry indexes, like
+/// Raft member's log is a frame log, whose offsets are entry indexes, like
 /// the point's for that shard.
-fn open_copy(dir: &Path, label: &str) -> felix_storage::Result<DiskLog> {
-    let raft_log = engine_marker::claimed_for_raft(dir, label)?;
-    DiskLog::open(
-        dir,
-        label,
-        LogConfig {
-            raft_log,
-            ..LogConfig::default()
-        },
-    )
+fn open_copy(dir: &Path, label: &str) -> felix_storage::Result<FrameStore> {
+    let config = LogConfig {
+        fsync_mode: FsyncMode::OnCommit,
+        ..LogConfig::default()
+    };
+    FrameStore::open(dir, label, FrameStoreConfig::from(&config))
 }

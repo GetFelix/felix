@@ -165,8 +165,10 @@ empty file and deleted.
 
 ### The flush sequence
 
-Lock order, everywhere: `sync_turn`, then `syncing`, then the seal lock,
-then `log`. A flush holds `syncing` shared across its sync of N, until a
+Lock order, everywhere: `sync_turn` or `trims`, then `spare_build`, then
+`fence`, then `syncing`, then the seal lock, then `log`. The first two are
+async locks, so a task takes them before any of the others. A flush
+holds `syncing` shared across its sync of N, until a
 failure has poisoned the log, and the rename takes it exclusively before
 the seal lock, so truncation and purges never wait out another flush's
 fsyncs. It covers only N's sync, which the live-name rule needs. N+1's
@@ -188,8 +190,9 @@ and then takes the fence exclusively, so once it returns nothing changes
 the directory. A crash test poisons the store and reboots the simulated
 disk right away. Without the fence, a writer that had passed its check
 could change the rebooted disk, for example by giving a live name to a
-provisional segment whose header never arrived. The fence is the
-outermost lock and no thread takes it twice. A poison can wait out one
+provisional segment whose header never arrived. Only `sync_turn`,
+`trims` and `spare_build` are taken before the fence, and no thread takes
+it twice. A poison can wait out one
 fsync, such as a truncation's. A poison from inside the store never takes
 the fence.
 

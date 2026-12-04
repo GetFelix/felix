@@ -19,7 +19,8 @@ use crate::log::{
     AppendRecord, BatchPiece, CondPiece, LogRecord, Offset, ProducerBatch, RecordMark,
 };
 use crate::segment::frame::{
-    Frame, FrameBody, FrameKind, FrameRecord, PIECE_CONDITIONAL, PieceTag, ProducerTag,
+    BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, PIECE_CONDITIONAL, PieceTag,
+    ProducerTag, RecordRef,
 };
 
 /// The frame that holds `entry` at `base_offset`.
@@ -51,66 +52,11 @@ pub(crate) fn frame_from_record(
     index: u64,
     base_offset: Offset,
 ) -> io::Result<Frame> {
-    let opaque = |kind, record: AppendRecord| -> io::Result<(FrameKind, FrameBody)> {
-        if record.publisher.is_some() || record.headers.is_some() {
-            return Err(invalid(format!(
-                "entry {index}: a {kind:?} frame holds no publisher or headers"
-            )));
-        }
-        Ok((kind, FrameBody::Opaque(record.payload)))
-    };
-    let (kind, body) = match record.mark {
-        RecordMark::GenerationStart => opaque(FrameKind::Blank, record)?,
-        RecordMark::Membership => opaque(FrameKind::Membership, record)?,
-        RecordMark::Trim { floor } => opaque(FrameKind::Trim { floor }, record)?,
-        RecordMark::Group => opaque(FrameKind::Group, record)?,
-        RecordMark::Commit => (FrameKind::Commit, one(record)),
-        RecordMark::None => (FrameKind::Data { producer: None }, one(record)),
-        RecordMark::Opens(batch) if batch.len == 1 => {
-            let producer = ProducerTag {
-                producer_id: batch.producer_id,
-                first_sequence: batch.sequence,
-            };
-            let kind = FrameKind::Data {
-                producer: Some(producer),
-            };
-            (kind, one(record))
-        }
-        RecordMark::Opens(batch) => {
-            let piece = PieceTag {
-                producer_id: batch.producer_id,
-                sequence: batch.sequence,
-                position: 0,
-                len: batch.len,
-                flags: 0,
-            };
-            (FrameKind::Piece(piece), one(record))
-        }
-        RecordMark::Piece(at) => {
-            let piece = PieceTag {
-                producer_id: at.producer_id,
-                sequence: at.sequence,
-                position: at.position,
-                len: at.len,
-                flags: 0,
-            };
-            (FrameKind::Piece(piece), one(record))
-        }
-        RecordMark::CondPiece(at) => {
-            let piece = PieceTag {
-                producer_id: 0,
-                sequence: 0,
-                position: at.position,
-                len: at.len,
-                flags: PIECE_CONDITIONAL,
-            };
-            (FrameKind::Piece(piece), one(record))
-        }
-        mark => {
-            return Err(invalid(format!(
-                "entry {index}: a frame has no place for a {mark:?} record"
-            )));
-        }
+    let (kind, holds_record) = kind_of(&record, index)?;
+    let body = if holds_record {
+        one(record)
+    } else {
+        FrameBody::Opaque(record.payload)
     };
     let frame = Frame {
         kind,
@@ -123,6 +69,102 @@ pub(crate) fn frame_from_record(
         .check()
         .map_err(|why| invalid(format!("entry {index}: {why}")))?;
     Ok(frame)
+}
+
+/// [`frame_from_record`] borrowing `record`, for an append that writes it
+/// at once, so it neither copies the record nor allocates. It is not
+/// checked here, since the frame log checks every frame of an append before
+/// it writes any.
+pub(crate) fn frame_ref(
+    record: &AppendRecord,
+    generation: u64,
+    index: u64,
+    base_offset: Offset,
+) -> io::Result<FrameRef<'_>> {
+    let (kind, holds_record) = kind_of(record, index)?;
+    let body = if holds_record {
+        BodyRef::Record(RecordRef {
+            timestamp_micros: record.timestamp_micros,
+            payload: &record.payload,
+            headers: record.headers.as_deref().map(|headers| &headers[..]),
+            publisher: record.publisher.as_deref(),
+        })
+    } else {
+        BodyRef::Opaque(&record.payload)
+    };
+    Ok(FrameRef {
+        kind,
+        index,
+        generation,
+        base_offset,
+        body,
+    })
+}
+
+/// The kind of frame `record` goes in, and whether the frame holds it as a
+/// record rather than as an opaque body.
+fn kind_of(record: &AppendRecord, index: u64) -> io::Result<(FrameKind, bool)> {
+    let opaque = |kind| -> io::Result<(FrameKind, bool)> {
+        if record.publisher.is_some() || record.headers.is_some() {
+            return Err(invalid(format!(
+                "entry {index}: a {kind:?} frame holds no publisher or headers"
+            )));
+        }
+        Ok((kind, false))
+    };
+    Ok(match record.mark {
+        RecordMark::GenerationStart => opaque(FrameKind::Blank)?,
+        RecordMark::Membership => opaque(FrameKind::Membership)?,
+        RecordMark::Trim { floor } => opaque(FrameKind::Trim { floor })?,
+        RecordMark::Group => opaque(FrameKind::Group)?,
+        RecordMark::Commit => (FrameKind::Commit, true),
+        RecordMark::None => (FrameKind::Data { producer: None }, true),
+        RecordMark::Opens(batch) if batch.len == 1 => {
+            let producer = ProducerTag {
+                producer_id: batch.producer_id,
+                first_sequence: batch.sequence,
+            };
+            let kind = FrameKind::Data {
+                producer: Some(producer),
+            };
+            (kind, true)
+        }
+        RecordMark::Opens(batch) => {
+            let piece = PieceTag {
+                producer_id: batch.producer_id,
+                sequence: batch.sequence,
+                position: 0,
+                len: batch.len,
+                flags: 0,
+            };
+            (FrameKind::Piece(piece), true)
+        }
+        RecordMark::Piece(at) => {
+            let piece = PieceTag {
+                producer_id: at.producer_id,
+                sequence: at.sequence,
+                position: at.position,
+                len: at.len,
+                flags: 0,
+            };
+            (FrameKind::Piece(piece), true)
+        }
+        RecordMark::CondPiece(at) => {
+            let piece = PieceTag {
+                producer_id: 0,
+                sequence: 0,
+                position: at.position,
+                len: at.len,
+                flags: PIECE_CONDITIONAL,
+            };
+            (FrameKind::Piece(piece), true)
+        }
+        mark => {
+            return Err(invalid(format!(
+                "entry {index}: a frame has no place for a {mark:?} record"
+            )));
+        }
+    })
 }
 
 /// The entry `frame` holds. `first_index` is the log's first index: a frame

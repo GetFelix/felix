@@ -84,6 +84,11 @@ fn round_trip(frame: &Frame) {
     let len = encode_frame(&mut bytes, frame);
     assert_eq!(len, bytes.len() as u64);
     assert_eq!(len, frame.encoded_len());
+    // The checksum is carried on from the header's hash: it must match one
+    // taken over the bytes afresh.
+    let mut fresh = bytes.clone();
+    reseal(&mut fresh);
+    assert_eq!(fresh, bytes, "the checksums differ from a fresh hash");
     let (decoded, used) = decode_frame(&bytes).expect("decode");
     assert_eq!(&decoded, frame);
     assert_eq!(used, len);

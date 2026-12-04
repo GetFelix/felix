@@ -8,18 +8,17 @@ use tempfile::TempDir;
 
 use super::reclaim::{kept_dir, rotated};
 use super::*;
-use crate::DiskLog;
 use crate::raft_log::tests::writes::append_flushed;
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
-use crate::raft_log::{LogPoint, RaftLog, reserved};
+use crate::raft_log::{LogPoint, RaftLog, held, reserved};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 const SPACING: u64 = 4096;
 
 fn open(dir: &TempDir) -> Log {
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
-    Log::new(log, Codec).expect("a Raft log")
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    Log::on_frames(log, Codec, crate::raft_log::TailBudget::process()).expect("a Raft log")
 }
 
 /// A log holding entries 0..=9 of term 1 whose saved commit names (term 5,
@@ -34,13 +33,17 @@ async fn saved_commit_past_the_log() -> TempDir {
     raft.save_committed(Some(log_id(5, 10)))
         .await
         .expect("save");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 
     let dir = tempfile::tempdir().expect("dir");
     let mut raft = open(&dir);
     append_flushed(&mut raft, &entries[..10]).await;
-    raft.disk_log().close().await.expect("close");
-    std::fs::copy(ahead.path().join("replica"), dir.path().join("replica")).expect("copy");
+    raft.frame_store().close().await.expect("close");
+    std::fs::copy(
+        ahead.path().join("raft-committed"),
+        dir.path().join("raft-committed"),
+    )
+    .expect("copy");
     dir
 }
 
@@ -59,7 +62,7 @@ async fn a_kept_saved_commit_past_its_last_entry_is_cut_at_the_entry() {
         raft.read_committed().await.expect("read"),
         Some(log_id(1, 9))
     );
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 }
 
 /// The cut lands on an earlier entry of the committed one's log, so a
@@ -71,14 +74,18 @@ async fn a_kept_commit_cut_onto_a_later_terms_entry_vouches_for_nothing() {
     let entries: Vec<_> = (0..4).map(|index| normal(2, index, "x")).collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(2, 3))).await.expect("save");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 
     let dir = tempfile::tempdir().expect("dir");
     let mut raft = open(&dir);
     let other: Vec<_> = (0..2).map(|index| normal(3, index, "y")).collect();
     append_flushed(&mut raft, &other).await;
-    raft.disk_log().close().await.expect("close");
-    std::fs::copy(ahead.path().join("replica"), dir.path().join("replica")).expect("copy");
+    raft.frame_store().close().await.expect("close");
+    std::fs::copy(
+        ahead.path().join("raft-committed"),
+        dir.path().join("raft-committed"),
+    )
+    .expect("copy");
 
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!(kept.last, Some(1));
@@ -95,14 +102,18 @@ async fn a_kept_commit_on_another_terms_entry_inside_the_log_vouches_for_nothing
     entries.push(normal(2, 5, "other"));
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(2, 5))).await.expect("save");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
 
     let dir = tempfile::tempdir().expect("dir");
     let mut raft = open(&dir);
     let ours: Vec<_> = (0..6).map(|index| normal(1, index, "x")).collect();
     append_flushed(&mut raft, &ours).await;
-    raft.disk_log().close().await.expect("close");
-    std::fs::copy(ahead.path().join("replica"), dir.path().join("replica")).expect("copy");
+    raft.frame_store().close().await.expect("close");
+    std::fs::copy(
+        ahead.path().join("raft-committed"),
+        dir.path().join("raft-committed"),
+    )
+    .expect("copy");
 
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(5), None));
@@ -116,8 +127,10 @@ async fn a_kept_commit_inside_the_log_stands() {
     let entries: Vec<_> = (0..6).map(|index| normal(1, index, "x")).collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(1, 3))).await.expect("save");
-    raft.disk_log().commit_offset_persisted().await;
-    raft.disk_log().close().await.expect("close");
+    while raft.frame_store().saved_committed_offset() < 4 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    raft.frame_store().close().await.expect("close");
 
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(5), Some(3)));
@@ -160,7 +173,7 @@ async fn a_kept_copy_vouches_for_its_purged_id_when_its_saved_commit_is_behind()
                 .expect("save");
         }
         raft.purge(log_id(1, 20)).await.expect("purge");
-        raft.disk_log().close().await.expect("close");
+        raft.frame_store().close().await.expect("close");
 
         let kept = read_kept(dir.path(), SPACING).expect("read");
         assert_eq!(
@@ -176,7 +189,7 @@ async fn a_kept_copy_vouches_for_its_purged_id_when_its_saved_commit_is_behind()
 #[tokio::test]
 async fn a_kept_commit_saved_with_no_generation_vouches_for_nothing() {
     let dir = tempfile::tempdir().expect("dir");
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
     let records: Vec<_> = (0..4u8)
         .map(|n| crate::log::AppendRecord {
             payload: bytes::Bytes::from(vec![n]),
@@ -186,9 +199,7 @@ async fn a_kept_commit_saved_with_no_generation_vouches_for_nothing() {
             headers: None,
         })
         .collect();
-    log.append_at_generation_for_tests(&records, 0)
-        .await
-        .expect("append");
+    log.append_for_tests(0, records, 0).await.expect("append");
     log.save_committed(2, 0).await.expect("save");
     log.close().await.expect("close");
 
@@ -370,7 +381,7 @@ async fn started(extra: &[(u64, u64)]) -> TempDir {
     let mut entries: Vec<_> = (0..5).map(|index| normal(1, index, "base")).collect();
     entries.extend(extra.iter().map(|&(term, index)| normal(term, index, "x")));
     append_flushed(&mut raft, &entries).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     crate::raft_log::store_purged(dir.path(), 7, crate::raft_log::generation_of(1).unwrap())
         .expect("purged");
     let file = EpochFile {
@@ -482,7 +493,7 @@ async fn log_of(len: u64) -> TempDir {
     let mut raft = open(&dir);
     let entries: Vec<_> = (0..len).map(|index| normal(1, index, "x")).collect();
     append_flushed(&mut raft, &entries).await;
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     dir
 }
 
@@ -567,7 +578,7 @@ async fn a_copy_reads_its_floor_from_the_trim_records_below_its_commit() {
         .collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(1, 6))).await.expect("save");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     let lower = CarriedFloor {
         offset: 1,
         floor: 1,
@@ -579,4 +590,54 @@ async fn a_copy_reads_its_floor_from_the_trim_records_below_its_commit() {
     let floor = read.floor.expect("a floor from the trim records");
     assert_eq!((floor.offset, floor.floor), (5, 4));
     assert_eq!(floor.headers, bytes::Bytes::from_static(b"trim:4"));
+}
+
+/// A kept frame log is read as frames, without opening it: its last entry,
+/// its saved commit, the term at an index and its membership entries, with
+/// a torn tail ignored and left in place. Read as a record log, it holds
+/// nothing and saved no commit, and a re-form would take it for empty.
+#[tokio::test]
+async fn a_kept_frame_log_reports_its_entries_and_commit() {
+    use crate::raft_log::tests::{membership, open_frames};
+    let dir = tempfile::tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let mut entries: Vec<_> = (0..6).map(|index| normal(1, index, "one")).collect();
+    entries.push(membership(2, 6));
+    entries.extend((7..12).map(|index| normal(2, index, "two")));
+    append_flushed(&mut raft, &entries).await;
+    raft.save_committed(Some(log_id(2, 9)))
+        .await
+        .expect("commit id");
+    raft.frame_store().close().await.expect("close");
+    let newest = crate::raft_log::frame_log::segment_firsts(dir.path())
+        .expect("segments")
+        .into_iter()
+        .last()
+        .expect("a segment");
+    assert!(newest > 0, "the log spans several segments");
+    let newest = crate::raft_log::frame_log::segment_path(dir.path(), newest);
+    let mut torn = std::fs::read(&newest).expect("read");
+    torn.extend([0u8; 64]);
+    std::fs::write(&newest, &torn).expect("tear the tail");
+
+    let kept = read_kept(dir.path(), SPACING).expect("read");
+    assert_eq!(kept.last, Some(11));
+    assert_eq!(kept.committed, Some(9));
+    let label = dir.path().display().to_string();
+    let generation = |term| crate::raft_log::generation_of(term).expect("generation");
+    let at = |index| held::generation_at(dir.path(), &label, SPACING, index).expect("read");
+    assert_eq!(at(3), Some(Some(generation(1))));
+    assert_eq!(at(8), Some(Some(generation(2))));
+    assert_eq!(at(12), None);
+    let memberships: Vec<u64> = held::memberships(dir.path(), &label, SPACING, 0)
+        .expect("read")
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(memberships, [6]);
+    assert_eq!(
+        std::fs::read(&newest).expect("read"),
+        torn,
+        "the copy was cut"
+    );
 }

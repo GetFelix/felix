@@ -1,8 +1,8 @@
 //! Installing a purged stream shard's snapshot (#2602).
 
 use bytes::Bytes;
-use felix_storage::DiskLog;
 use felix_storage::disk_log::CarriedFloor;
+use felix_storage::raft_log::FrameStore;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf};
 
@@ -101,7 +101,7 @@ fn a_snapshot_without_a_floor_is_refused() {
 
 /// A stream shard's state machine and log over `dir`, reopened as a restart
 /// would.
-async fn stream_machine(dir: &std::path::Path) -> (Machine, DiskLog) {
+async fn stream_machine(dir: &std::path::Path) -> (Machine, FrameStore) {
     let log = open_log(dir, "m", 0, log_config());
     let snapshots = felix_storage::raft_log::SnapshotStore::open(dir).expect("store");
     let opened = Machine::open(snapshots, ShardKind::Stream, Some(&log), None).await;
@@ -206,7 +206,12 @@ async fn a_purge_build_racing_an_install_answers_the_installed_snapshot() {
 
     let dir = tempfile::tempdir().expect("dir");
     let (mut machine, log) = stream_machine(dir.path()).await;
-    let raft = RaftLog::<ShardTypes, ShardCodec>::new(log.clone(), ShardCodec).expect("raft log");
+    let raft = RaftLog::<ShardTypes, ShardCodec, FrameStore>::on_frames(
+        log.clone(),
+        ShardCodec,
+        felix_storage::raft_log::TailBudget::process(),
+    )
+    .expect("raft log");
     let purge_at = machine.purging(raft.reader());
     machine
         .install_snapshot(&meta(0), data(snapshot(10)))

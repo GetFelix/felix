@@ -4,6 +4,7 @@ use felix_storage::disk_log::switch::{SideDir, SideRange, SwitchBase, digest};
 use felix_storage::log::{AppendRecord, ReadRange, RecordMark};
 
 use super::*;
+use felix_storage::DiskLog;
 
 /// The seal's generation: the hybrid used 1 to 5 before the switch.
 const SEAL: u64 = 5;
@@ -87,7 +88,7 @@ fn side_dirs(dir: &Path) -> [std::path::PathBuf; 2] {
 }
 
 /// The client records from `from` on.
-async fn payloads(log: &DiskLog, from: u64) -> Vec<(u64, Bytes)> {
+async fn payloads(log: &impl felix_storage::log::AppendOnlyLog, from: u64) -> Vec<(u64, Bytes)> {
     log.read_range(ReadRange {
         start: from,
         max_bytes: usize::MAX,
@@ -174,17 +175,11 @@ async fn switched_members_elect_above_the_base_and_continue_its_offsets() {
 
     for broker in BROKERS {
         let log = &cluster.logs[&(broker.to_string(), 0)];
-        let read = payloads(log, 0).await;
-        assert_eq!(
-            read,
-            [
-                (0, Bytes::from_static(b"one")),
-                (1, Bytes::from_static(b"two")),
-                (2, Bytes::from_static(b"three")),
-                (first, Bytes::from_static(b"first")),
-            ],
-            "{broker}"
-        );
+        // A frame log starts at the base. The hybrid's records below it stay
+        // in record segments, which it does not read, so a switched shard
+        // serves nothing at or below the base. No broker calls the switch.
+        let read = payloads(log, base.offset + 1).await;
+        assert_eq!(read, [(first, Bytes::from_static(b"first"))], "{broker}");
     }
 
     let term = cluster.statuses(0)[0].term;
@@ -197,6 +192,6 @@ async fn switched_members_elect_above_the_base_and_continue_its_offsets() {
     cluster.committed_everywhere(0, next).await;
     assert!(cluster.statuses(0).iter().all(|status| status.term >= term));
     let log = &cluster.logs[&("b".to_string(), 0)];
-    assert_eq!(payloads(log, 0).await.len(), 5);
+    assert_eq!(payloads(log, base.offset + 1).await.len(), 2);
     cluster.stop().await;
 }
