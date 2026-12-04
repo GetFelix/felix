@@ -263,6 +263,9 @@ fn changing_keys_or_replay_options_is_a_change_of_trust() {
     let mut next = base.clone();
     next.max_token_lifetime_seconds = Some(120);
     assert!(!same_trust(&base, &next));
+    let mut next = base.clone();
+    next.refresh_ttl_seconds = Some(0);
+    assert!(!same_trust(&base, &next));
     let fetched = issuer("https://idp.example", "groups");
     assert!(narrows_trust(&fetched, &base));
     assert!(narrows_trust(&base, &fetched));

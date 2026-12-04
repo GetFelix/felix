@@ -419,6 +419,19 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             (Dispatch::Unavailable(_), _) if on_raft => return Sent::Leaderless,
             (Dispatch::Unavailable(_), _) => return Sent::Refused(Refusal::NotOwner),
         };
+        if !handle.is_durable()
+            && let Err(err) = self
+                .engine
+                .write_in_memory(Some(key), generation, payloads, Some(headers))
+                .await
+        {
+            return match err {
+                CommitError::NotAppended { .. } => Sent::Refused(Refusal::NotOwner),
+                // In the memory group but not acknowledged: the same sequence
+                // sent again is settled by whoever owns the shard then.
+                _ => Sent::Unanswered("memory_group_unanswered"),
+            };
+        }
 
         let claimed = match self
             .broker
@@ -471,6 +484,11 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         // answering for the shard now.
         if ingress.is_some_and(|ingress| !ingress.fence().answerable(key, generation)) {
             return Sent::Refused(Refusal::NotOwner);
+        }
+        // The lease lapsed after the claim: a successor may already own the
+        // shard without this batch. Sent again under its sequence, it settles.
+        if ingress.is_some_and(|ingress| ingress.fence().answer_lease().is_err()) {
+            return Sent::Unanswered("lease_lapsed");
         }
         Sent::Written
     }

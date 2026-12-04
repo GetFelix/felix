@@ -47,7 +47,6 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
     })
     .await
     .expect("start cluster");
-    // On Raft the member the group elected serves, not the one placement named.
     let leader = cluster
         .serving_leader(STREAM, Duration::from_secs(30))
         .await
@@ -59,31 +58,17 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
         .collect();
     assert_eq!(followers.len(), 2, "{followers:?}");
 
-    // The harness publishes a probe of its own first, so the log's start is
-    // read from offsets rather than payloads.
-    let mut early = None;
-    let mut last_early = 0;
     for i in 0..5 {
-        let offset = cluster
-            .publish_via_at(&leader, STREAM, format!("early-{i}").into_bytes())
+        cluster
+            .publish_via(&leader, STREAM, format!("early-{i}").into_bytes())
             .await
             .expect("publish while whole");
-        early = early.or(offset);
-        last_early = offset.unwrap_or(last_early);
     }
-    let early = early.expect("a durable publish reports its offset");
-    let raft = felix_cluster::suite_runs_on_raft();
-    if raft {
-        cluster
-            .wait_for_replication(STREAM, Duration::from_secs(20))
-            .await
-            .expect("both followers hold the early records");
-    }
-    let settled_index = if raft {
-        last_index(&cluster, &leader).await
-    } else {
-        None
-    };
+    cluster
+        .wait_for_replication(STREAM, Duration::from_secs(20))
+        .await
+        .expect("both followers hold the early records");
+    let settled_index = last_index(&cluster, &leader).await;
 
     for follower in &followers {
         cluster.stop_node(follower).await.expect("stop a follower");
@@ -98,7 +83,7 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
     let mut waiting = tokio::task::JoinSet::new();
     let mut answered = Vec::new();
     for (i, client) in clients.into_iter().enumerate() {
-        if i == 1 && raft {
+        if i == 1 {
             // A Raft leader with no majority in reach may refuse a record
             // outright and write nothing, rather than hold it. Either way the
             // first is settled before the rest are sent.
@@ -140,29 +125,26 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
     let mut refused = std::collections::BTreeSet::new();
     for answer in answered {
         match answer {
-            Ok((i, Err(err))) if raft && format!("{err:#}").contains("nothing was written") => {
+            Ok((i, Err(err))) if format!("{err:#}").contains("nothing was written") => {
                 refused.insert(i);
             }
             other => panic!("a publish was answered with no follower up: {other:?}"),
         }
     }
 
-    if raft {
-        // A Raft leader trims only by a committed entry, so with no majority
-        // retention cannot move its floor. Nor can it confirm that floor: a
-        // read from the start needs a read-index round, which no majority
-        // answers, so the replay is refused rather than served.
-        let refused = cluster.replay_on(&leader, STREAM).await;
-        let err = refused
-            .err()
-            .expect("a leader with no majority served a replay");
-        assert!(
-            format!("{err:#}").contains("cannot be subscribed to right now"),
-            "the replay was refused for another reason: {err:#}"
-        );
-    } else {
-        assert_floor_held(&cluster, &leader, early).await;
-    }
+    // A Raft leader trims only by a committed entry, so with no majority
+    // retention cannot move its floor. Nor can it confirm that floor: a read
+    // from the start needs a read-index round, which no majority answers, so
+    // the replay is refused rather than served.
+    let err = cluster
+        .replay_on(&leader, STREAM)
+        .await
+        .err()
+        .expect("a leader with no majority served a replay");
+    assert!(
+        format!("{err:#}").contains("cannot be subscribed to right now"),
+        "the replay was refused for another reason: {err:#}"
+    );
 
     for follower in &followers {
         cluster
@@ -184,7 +166,7 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
     for answer in answers {
         let (i, answer) = answer.expect("publish task");
         match answer {
-            Err(err) if raft && format!("{err:#}").contains("nothing was written") => {}
+            Err(err) if format!("{err:#}").contains("nothing was written") => {}
             answer => {
                 answer.unwrap_or_else(|err| panic!("publish {i} was not acknowledged: {err:#}"));
             }
@@ -202,24 +184,4 @@ async fn retention_waits_for_the_followers_of_a_quorum_stream() {
     )
     .await
     .expect("the leader takes publishes once its followers are back");
-}
-
-/// The leader's log still starts at or below `early`, read by a replay.
-async fn assert_floor_held(cluster: &Cluster, leader: &str, early: u64) {
-    let first = {
-        let (_client, mut subscription) = cluster.replay_on(leader, STREAM).await.expect("replay");
-        tokio::time::timeout(Duration::from_secs(5), subscription.next_event())
-            .await
-            .expect("a replayed record")
-            .expect("replay")
-            .expect("a record")
-    };
-    let start = first
-        .offset
-        .expect("a durable stream's events carry offsets");
-    assert!(
-        start <= early,
-        "retention deleted records above the commit offset: the leader's log now \
-         starts at {start}, past early-0 at {early}",
-    );
 }

@@ -11,42 +11,36 @@
 //! Flows, correlation rules, and the error table live in
 //! `docs/internal-protocol.md`.
 
+mod capabilities;
 mod codec;
-mod election;
 mod error_code;
-mod fence;
 mod forward;
 mod handshake;
 mod header;
 mod message;
 mod raft;
 mod replicate;
-mod seal;
+mod retired;
 
+pub use capabilities::PeerCapabilities;
 pub use codec::EncodedFrame;
-pub use election::{
-    FenceElection, MAX_EARLIER_SETS, MAX_SET_MEMBERS, MAX_SET_NODE_BYTES, PreVote, PreVoteAnswer,
-    PreVoteRefusal, ReplicaSetView, SetMember,
-};
 pub use error_code::ErrorCode;
-pub use fence::{Fence, FenceAttestation, FenceOk, PeerCapabilities, Ping, Pong, ReplicateFetch};
 pub use forward::{
     AckMode, CacheOpKind, ClientCertified, ForwardCacheCondition, ForwardCacheError,
     ForwardCacheOk, ForwardCacheOp, ForwardCacheOutcome, ForwardLease, ForwardProducer,
     ForwardPublish, ForwardPublishError, ForwardPublishOk, LeaseForwardCacheOk, NotLeader,
 };
-pub use handshake::{Hello, HelloOk, RaftLayouts};
+pub use handshake::{Hello, HelloOk, Ping, Pong, RaftLayouts};
 pub use header::{
-    FROM_COPY_BYTES, FrameEnvelope, INTERNAL_MAGIC, INTERNAL_VERSION, InternalHeader, Kind,
-    MAX_BODY_BYTES, MAX_ENVELOPE_BYTES, MAX_INNER_BODY_BYTES, correlation_id_in,
+    FrameEnvelope, INTERNAL_MAGIC, INTERNAL_VERSION, InternalHeader, Kind, MAX_BODY_BYTES,
+    MAX_ENVELOPE_BYTES, MAX_INNER_BODY_BYTES, correlation_id_in,
 };
 pub use message::{InternalMessage, ShardRef};
 pub use raft::{RaftAnswer, RaftCall};
-pub use replicate::{
-    GenerationStart, ProducerMark, RefusalReason, ReplicaLog, ReplicateBootstrap, ReplicateError,
-    ReplicateOk, ReplicateRebuild, ReplicateRecords, batch_checksum,
+pub use replicate::{GenerationStart, ProducerMark, RefusalReason, ReplicateError, batch_checksum};
+pub use retired::{
+    RETIRED_CAPABILITY_BITS, RETIRED_KINDS, RetiredBit, RetiredKind, RetiredRefusal, retired_kind,
 };
-pub use seal::{FromCopy, SealAck, SealAckOk, SealFence, SealFenceOk, SealStarts};
 
 /// Longest identifier (tenant, namespace, stream, node id) accepted.
 pub const MAX_IDENT_BYTES: usize = 512;

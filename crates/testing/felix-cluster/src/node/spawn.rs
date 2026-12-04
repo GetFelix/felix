@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 
 use super::{
     BrokerNode, boot_id_file, clock_fault_file, partition_file, storage_dir, storage_fault_file,
+    withhold_file,
 };
 use crate::proxy::Links;
 use crate::{ClusterConfig, Credentials, pki, ports};
@@ -90,6 +91,7 @@ pub(crate) fn spawn_broker(
         .env("FELIX_PEER_PARTITION_FILE", partition_file(&data_dir))
         .env("FELIX_CLOCK_FAULT_FILE", clock_fault_file(&data_dir))
         .env("FELIX_STORAGE_FAULT_FILE", storage_fault_file(&data_dir))
+        .env("FELIX_RAFT_WITHHOLD_FILE", withhold_file(&data_dir))
         .env("FELIX_STORAGE_BOOT_ID_FILE", boot_id_file(&data_dir))
         // Each broker generates its own certificate, so each needs its own
         // file: one shared path would leave every broker but the last
@@ -139,9 +141,6 @@ pub(crate) fn spawn_broker(
     }
     if config.power_loss {
         command.env("FELIX_STORAGE_POWER_LOSS_ROOT", &storage);
-    }
-    if config.joint_fence {
-        command.envs(joint_fence_broker_env());
     }
     command.envs(config.broker_env.iter().map(|(key, value)| (key, value)));
     if let Some(env) = config.node_env.get(index) {
@@ -225,31 +224,4 @@ pub fn built_binary(name: &str) -> Result<PathBuf> {
         }
     }
     Err(anyhow!("{name} not found above {}", exe.display()))
-}
-
-/// What a broker of this build reports, plus `joint_fence` and the
-/// `ELECTION` capability it offers under `FELIX_INTERNAL_ELECTION`.
-/// The broker environment [`ClusterConfig::joint_fence`] sets: every broker
-/// offers `ELECTION` and reports `joint_fence`. Alone, in
-/// `ClusterConfig::broker_env`, nothing finalizes the feature, so a test can
-/// run without it and finalize it later with
-/// [`Cluster::finalize_fleet_features`](crate::Cluster::finalize_fleet_features).
-pub fn joint_fence_broker_env() -> Vec<(String, String)> {
-    vec![
-        ("FELIX_INTERNAL_ELECTION".to_string(), "true".to_string()),
-        (
-            "FELIX_TEST_FLEET_FEATURES".to_string(),
-            joint_fence_features(),
-        ),
-    ]
-}
-
-fn joint_fence_features() -> String {
-    use felix_common::fleet::{IMPLEMENTED, JOINT_FENCE, NON_VOTING, PEER_ELECTION, START_HOLDERS};
-    IMPLEMENTED
-        .iter()
-        .chain(&[JOINT_FENCE, PEER_ELECTION, START_HOLDERS, NON_VOTING])
-        .map(|feature| feature.name())
-        .collect::<Vec<_>>()
-        .join(",")
 }

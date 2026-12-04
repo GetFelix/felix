@@ -61,7 +61,7 @@ serves an empty log.
 
 | Level | An ack means | Loss window |
 | --- | --- | --- |
-| `Leader` | A durable stream, by default: the shard's leader has written it to its log under the fsync policy. With `FELIX_ACK_ON_COMMIT=0`, or on an in-memory stream, the leader has queued it | Everything the leader had not yet shipped, at **any** failover (see below); with ack on accept (`FELIX_ACK_ON_COMMIT=0`), also a record still queued when the leader crashes or its lease runs out |
+| `Leader` | A durable stream, by default: the shard's leader has written it to its log under the fsync policy. With `FELIX_ACK_ON_COMMIT=0`, or on an in-memory stream, the leader has queued it | Everything no majority held yet, at **any** failover (see below); with ack on accept (`FELIX_ACK_ON_COMMIT=0`), also a record still queued when the leader crashes or its lease runs out |
 | `Quorum` | A majority of the replica set, leader included, has it durably | None within the replica set |
 
 `Quorum` waits. A publish is not acknowledged until the leader can show a
@@ -79,18 +79,6 @@ for the write rather than one that claims it failed.
 > `a_fault_campaign_keeps_quorum_histories_valid`: the same holds for every
 > record acknowledged during a randomized run of kills, pauses and partitions,
 > checked with the [history checker](history-checker.md).
-
-The suite's faults do not reach one interleaving: a leader that acknowledges and
-dies before its next report, leaving a fresh report that names a replica without
-the record. The leader closes it by ordering: it waits for the report naming who
-holds a record to land before moving the quorum mark that releases the
-acknowledgement (#268). The hybrid's model check verified that design and showed the loss without the
-ordering (deleted with the engine; the v0.7.0 tag holds it). See
-`docs/replication-design.md` under "Who may be promoted". The guarantee rests on
-"landed" meaning the control plane recorded the report; it now answers each
-shard's report on its own merits rather than success for the whole batch, so a
-report it discarded (not leader, stale generation) no longer reads as landed;
-see "A `Quorum` ack rests on a report the control plane stored" below.
 
 **A durable stream acknowledges after the commit unless the operator opts out.**
 Committed means written to the stream's log and covered by its fsync policy.
@@ -136,16 +124,14 @@ stream with more than 1024 answers owed refuses the next acked publish with a
 retryable `overloaded` (`publish queue full`) before queueing it, so a retry
 cannot write it twice.
 
-It opens at any failover, not only when the leader's disk is lost. A replica is
-promoted, writes at the next generation, and when the old leader comes back as
-its follower, the records it had acknowledged and not shipped are a previous
-generation's suffix that disagrees with the new leader's log. They are
-truncated so the follower can rejoin. The disk surviving does not save them.
+It opens at any failover, not only when the leader's disk is lost. The group
+elects another member, and the records the old leader had acknowledged that no
+majority held are an uncommitted tail of its log. When it rejoins as a follower,
+the new leader's log replaces that tail. The disk surviving does not save them.
 
-Under `Quorum` that cut has a floor. The leader ships its quorum mark with every
-batch, and a follower, or a deposed leader rejoining as one, refuses to
-truncate or rebuild below the mark it last learned: those records were
-acknowledged, so a newer leader disagreeing with them is a fault to stop on, not a suffix to drop.
+Under `Quorum` the cut never reaches an acknowledged record: a record a
+majority has written in the leader's term survives a change of leader
+(`docs/per-shard-raft.md`, "Acknowledging a write").
 
 A majority is of the replica set, leader included: a set of three needs two, a
 set of five needs three, and a set of one needs one, which is why
@@ -171,7 +157,7 @@ what was acknowledged. The control plane does not take part in the election.
 
 **A durable shard with no replicas waits for its broker.** With
 `replication_factor: 1`, the default, the leader holds the only copy, so there
-is nothing to promote. The shard stays assigned to the lost broker and
+is no other member to elect. The shard stays assigned to the lost broker and
 unavailable until that broker comes back, when it serves the shard again with
 every record it held. Only an operator can give the records up:
 `POST /v1/placement/abandon/...` (`felixctl placement abandon`) places
@@ -273,18 +259,19 @@ tail, which may be stale; see "Consistency" above and "Where the guarantees
 stop". A write to a broker that does not lead the shard is not forwarded: it
 is answered `not_leader`.
 
-**A multi-record `publish_if` is not all or nothing on a `Quorum` stream.**
-The leader claims the whole batch at once, but records are shipped by bytes, so
-a batch can reach a follower in part, and a follower promoted with half of it
-keeps that half. After an error whose outcome is unknown (the connection
-dropped after the send, the broker gave up waiting for a majority, the leader
-was lost mid-ship) any prefix of the batch may exist. A refusal,
+**A multi-record `publish_if` is all or nothing to readers.** Each record is
+its own Raft entry, and a leader change can commit only a prefix of a batch,
+but every reader applies the whole-batch rule: a batch cut short holds no
+record, so history reads, delivery, consumer groups and Kafka fetches see a
+batch whole or not at all (`docs/per-shard-raft.md`, "Conditional
+publishes"). After an error whose outcome is unknown (the connection dropped
+after the send, the broker gave up waiting for a majority, the leader was
+lost) the batch may or may not be there. A refusal,
 a validation error, `offset_mismatch` and `forbidden` wrote nothing. The Rust
 client tells the two apart with `felix_client::outcome_unknown`; the bindings
 raise their outcome-unknown error for the first kind. After an unknown outcome,
-re-read from the expected offset to see how much landed. A batch that must be
-all or nothing uses `commit`, which is one record. A lost `commit` answer is
-reported the same way, as an unknown outcome.
+re-read from the expected offset to see whether it landed. A lost `commit`
+answer is reported the same way, as an unknown outcome.
 
 **A lost answer cannot be retried blindly.** The retry is refused by the write
 it repeats, which looks the same as losing to a rival. The writer reads the
@@ -301,11 +288,14 @@ An in-memory stream has no offsets, so it refuses a conditional write.
 
 ## Moves
 
-A shard whose leader is alive is moved rather than failed over: the
-destination copies the log, the leader is fenced and reports that its log has
-stopped growing, and only then does the destination lead.
-`docs/replication-design.md` ("Planned handoff") has the mechanism; this is
-what a client sees.
+A durable shard whose leader is alive is moved rather than failed over. Its
+leader hands leadership to another member once that member holds the whole
+log, and a copy moves to another broker by joining the group as a learner,
+catching up, and then replacing one member through a membership change
+(`docs/per-shard-raft.md`, "Leaders follow placement" and "The driver"). While
+the leader hands over, publishes are refused as retryable and nothing of them
+is written, so the client sends them again; every acknowledged record is in
+the log exactly once.
 
 An in-memory stream has no log to copy, so its shard is released instead.
 The old owner stops taking writes, closes the shard and says so on its next
@@ -320,29 +310,20 @@ subscribers, so sent again it can reach a subscriber twice.
 > `a_drained_owner_whose_feed_lags_is_the_only_one_that_admits` and
 > `a_write_unanswered_at_the_close_is_refused_at_its_answer`.
 
-- **Nothing acknowledged is lost, and nothing is stored twice.** Every write
-  the old leader accepted lands in its log before it reports drained, and the
-  new owner holds it before it leads. A write that finds the fence closed is
-  held or refused, never written late.
-- **A publish is held, not refused.** One that arrives between the fence and
-  the cut-over waits until the broker's routes show the new owner, then goes
+What follows is what a client sees when an in-memory shard changes owner.
+
+- **A publish is held, not refused.** One that arrives between the release
+  and the new owner taking over waits until the broker's routes show the new owner, then goes
   there. It is refused as `shard_unavailable` / `moving`, not written, only
-  past `FELIX_SHARD_MOVE_HOLD_MS` or `FELIX_SHARD_MOVE_HOLD_MAX`. Cache and
-  counter operations are held and forwarded the same way. Consumer-group
+  past `FELIX_SHARD_MOVE_HOLD_MS` or `FELIX_SHARD_MOVE_HOLD_MAX`. Consumer-group
   operations are held and then redirected to the new owner, which
   `Client`'s group calls (and the Python, TypeScript, C and C# clients') follow.
-- **Subscriptions follow.** The old leader ends each after the writes in
-  flight have fanned out, and sends `shard_moved` with the offset to resume
-  from. A `Client` subscription resumes on the new owner at
-  `max(last delivered + 1, resume_from)`, so on a durable stream nothing is
-  repeated or skipped; an in-memory stream resumes at the tail. A cache watch
-  gets the same frame and is reopened by the caller.
-- **Group state, counters and producer sequences move with the shard.** The
-  drained report waits for the successor to hold the group cursors, dead
-  letters and counters, and producer sequences are in the log's records. A
-  broker that gets a shard back rebuilds its groups' in-flight state from the
-  cursors rather than keeping what it held last time, so nothing finished
-  elsewhere is handed out again.
+- **Subscriptions follow.** The old owner ends each after the writes in
+  flight have fanned out, and sends `shard_moved` naming the new owner. A
+  `Client` subscription resumes there at the new owner's tail.
+
+On a durable shard, group state, counters and producer sequences are in the
+group's log, so the member that leads next holds them.
 
 > `continuous_publishing_through_a_move_is_never_refused`,
 > `a_subscription_follows_its_shard_to_the_new_owner`,
@@ -416,6 +397,18 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
 - **A slow subscriber is dropped from, not blocked on.** Each subscriber has a
   bounded queue with an explicit overflow policy, `DropNew` by default. A
   publisher never waits for a subscriber.
+
+  On a broker that follows a Raft shard, a full queue is not a drop yet. A
+  follower that lagged hands its subscribers a whole backlog at once, so the
+  subscriber whose queue overflows reads the rest from the log at its own
+  pace and rejoins live delivery at the tail. No other subscriber waits for
+  it. It is dropped, and ends with `subscription_lagged`, only after its
+  queue has had no room for 5 s. See "Delivering committed records" in
+  [per-shard-raft.md](per-shard-raft.md#delivering-committed-records).
+
+  > `a_follower_catching_up_gives_a_reader_that_keeps_up_every_record`,
+  > `a_stuck_subscriber_does_not_delay_another`,
+  > `a_subscriber_stuck_past_its_bound_ends_where_it_stopped`.
 - **A drop is detectable.** Delivered events on durable streams carry log
   offsets, so a gap in offsets is a drop. The one gap that is not is a
   new leader's generation-start record, which takes an offset and is never
@@ -551,7 +544,7 @@ how-to; this is the contract.
   budget rather than on a number this library can pick.
 - **The backoff is full jitter**: uniform over `[0, ceiling]` rather than the ceiling.
   Every client notices a failover at the same moment, and an unjittered backoff
-  sends all of them at the freshly promoted broker in step.
+  sends all of them at the newly elected leader in step.
 - **The broker's retry class decides what happens next.** `fatal` is returned
   at once. `outcome_unknown` is returned by `publish` and never re-sent;
   `publish_at_least_once` and the idempotent producer send it again, the first
@@ -569,8 +562,8 @@ how-to; this is the contract.
 
   **"Not found" is retried, for 5 s from the first one.** A broker learns its
   streams from the control plane and opens a shard only once it is given one,
-  so a broker promoted a moment ago reports the stream it is about to serve as
-  missing. Being named leader and being ready to serve are different moments;
+  so a broker named leader a moment ago can report the stream it is about to
+  serve as missing. Being named leader and being ready to serve are different moments;
   past a couple of control-plane syncs, the stream really is missing.
 
   A broker that predates error codes sends prose, and then only a credential
@@ -621,10 +614,9 @@ does not exist when it does, on the owner.
 > `a_value_written_through_one_broker_is_readable_through_every_other` and
 > `two_brokers_writing_one_key_do_not_diverge`.
 
-**A cache's shards are replicated.** A cache created with a replication factor
-above one has its log shipped to followers exactly as a stream's is, and a value
-written before the owning broker dies is readable from the replica promoted in
-its place.
+**A cache's shards are replicated.** A cache shard is a Raft group like a
+stream shard, and a value written before the leader's broker dies is readable
+from the member elected in its place.
 
 > `crates/testing/felix-cluster/tests/caches/cache_failover.rs::a_cache_value_survives_the_loss_of_its_owner`.
 
@@ -653,8 +645,8 @@ primitive state-sync applications need. `retained_count` in the confirmation
 makes joining an empty key a definite zero rather than silence. Negotiated as
 `FEATURE_CACHE_WATCH_RETAINED`, a bit of its own so an older watch-capable
 broker is never asked for state it would silently not deliver. Survives
-failover: a promoted replica serves the retained value from its rebuilt index,
-and the watch is live on it.
+failover: the newly elected leader serves the retained value, and the watch is
+live on it.
 
 > `services/felix-broker-service/tests/cache_watch.rs`, including
 > `a_retained_watch_delivers_current_state_then_live_under_concurrent_writes`,
@@ -669,7 +661,7 @@ same owner, same forwarding) but stored beside the cache, so a counter and a
 cache value sharing a key are unrelated. Each add answers with the sum
 including itself; never-written is distinct from zero. The sum survives
 restart, compaction (checkpoints, offsets never renumbered), and leader
-failover, where the promoted replica folds the true sum from its shipped log
+failover, where the newly elected leader holds the sum from its group's log
 and keeps counting. **At least once**: a retried add after a lost
 acknowledgement double-counts, since deltas carry no dedupe identity, and
 `docs/projections.md` records the decision.
@@ -754,31 +746,19 @@ Stated because a guarantee without its failure model is a slogan.
   A broker suspended *between* the commit-time lease check and its write
   reaching disk is a residual window bounded by the margin. The margin is a
   choice rather than a proof, and it is the one clock-shaped assumption left.
-- **`Leader` mode rests on the lease; `Quorum` does not.** A `Leader` write is
-  acknowledged by the leader alone, so nothing but the lease stops a deposed
-  leader from acknowledging one. A promoted leader fences its replicas (when
-  every replica supports the fence), so the old leader's records never reach
-  the new log, but a write it acknowledged
-  after the new leader took over is lost. That happens only if one of these
-  outlasts the slack between the broker giving up its lease and the control
-  plane handing the shard on (a quarter of the lease on the broker, plus
-  `FELIX_NODE_REGRANT_MARGIN_MS` on the control plane):
+- **`Leader` mode rests on the lease; `Quorum` does not.** A `Leader` write
+  is acknowledged from the leader's own log while the group's leader lease
+  holds (`FELIX_SHARD_RAFT_LEASE_MS`): a majority answered the leader within
+  that time, and its followers will not elect another leader for longer than
+  that. A write acknowledged on the lease is lost if the leader changes
+  before it commits, since the next leader never held it and replaces it. A
+  leader suspended past its lease, or whose clock runs slow, can also answer
+  one after the lease ran out. A `Quorum` write is acknowledged only once a
+  majority has written it in the leader's term, so none of this can lose one
+  (`docs/per-shard-raft.md`, "Acknowledging a write"). Choose `Quorum` where
+  that matters; `Leader` trades it for latency.
 
-  - the broker is suspended between its last lease check and the
-    acknowledgement;
-  - the broker's monotonic clock runs slow against the control plane's;
-  - the control plane counts a silent broker's time from a clock that runs
-    fast.
-
-  A clock step does none of these, since neither side reads a wall clock for
-  the lease. With `majority_ack` finalized, a `Quorum` stream acknowledges
-  only what a majority holds at its generation, and so does a `Quorum` cache
-  once `fenced_caches` is finalized too, so none of the three can lose an
-  acknowledged write there. Choose `Quorum` where that matters;
-  `Leader` trades it for latency. Closing the gap for `Leader` would take a
-  majority round on every write, which is what `Quorum` is.
-
-  > `a_leader_stream_refuses_writes_on_a_lapsed_lease_after_the_finalize`,
+  > `a_leader_stream_refuses_writes_on_a_lapsed_lease`,
   > `a_resumed_leader_does_not_acknowledge_writes_the_cluster_loses`.
 - **Idempotent producers, not exactly-once delivery.** A producer that takes an
   id from the broker and numbers its batches can re-send a batch whose
@@ -855,9 +835,9 @@ Stated because a guarantee without its failure model is a slogan.
   delivery and still would not make delivery exactly-once.
 
   **Group state survives failover whole** (#314, and now the dead letters too).
-  Both of a shard's group logs (the cursors and the offsets its groups gave up
-  on) replicate beside the shard's records, on the same replica set at the
-  same generation. A promoted replica resumes each group where it had reached,
+  A group's cursors and the offsets it gave up on are entries in the shard's
+  own Raft log (`crates/server/felix-broker/src/queue/raft.rs`), so the member
+  elected next resumes each group where it had reached,
   lists what it had abandoned, and serves an operator's redrive. A redrive is
   itself recorded in the dead-letter log before it is acknowledged, so a record
   redriven before a failover is still owed after it, until a consumer finishes

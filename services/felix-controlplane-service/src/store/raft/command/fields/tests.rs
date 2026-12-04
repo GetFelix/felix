@@ -313,6 +313,7 @@ fn issuer() -> IdpIssuerConfig {
         jwks: Some(jwks()),
         single_use_jti: true,
         max_token_lifetime_seconds: Some(120),
+        refresh_ttl_seconds: Some(300),
         claim_mappings: ClaimMappings {
             subject_claim: s("sub"),
             groups_claim: Some(s("groups")),
@@ -374,6 +375,7 @@ fn refresh_token() -> RefreshToken {
             at_secs: 1,
             successor_id: s("n"),
         }),
+        chain_expires_at_secs: Some(2),
     }
 }
 
@@ -1234,6 +1236,7 @@ fn a_command_at_its_defaults_needs_only_its_variant() {
     let mut token = refresh_token();
     token.narrowing = None;
     token.rotated = None;
+    token.chain_expires_at_secs = None;
     assert_eq!(MetaCommand::InsertRefreshToken { token }.version(), 0);
 }
 
@@ -1378,5 +1381,57 @@ fn the_level_table_names_one_feature_per_level() {
     assert!(
         rows.contains_key(&METADATA_VERSION),
         "no row for METADATA_VERSION"
+    );
+}
+
+/// **An issuer record from before `refresh_ttl_seconds` reads back
+/// unchanged** (#3600): the field defaults to absent, which keeps the global
+/// refresh TTL, and is not written back out, so the upsert keeps its old
+/// level and an older member reads the same bytes. Setting it, to 0
+/// included, needs level 59.
+#[test]
+fn an_issuer_record_without_a_refresh_ttl_is_unchanged() {
+    let old = serde_json::json!({
+        "issuer": "https://idp",
+        "audiences": ["a"],
+        "discovery_url": null,
+        "jwks_url": "https://idp/j",
+        "single_use_jti": true,
+        "max_token_lifetime_seconds": 120,
+        "claim_mappings": {"subject_claim": "sub", "groups_claim": null},
+    });
+    let issuer: IdpIssuerConfig = serde_json::from_value(old.clone()).expect("old record");
+    assert_eq!(issuer.refresh_ttl_seconds, None);
+    assert_eq!(serde_json::to_value(&issuer).expect("serializes"), old);
+    let upsert = |issuer| MetaCommand::UpsertIdpIssuer {
+        tenant_id: s("t"),
+        issuer,
+    };
+    assert_eq!(upsert(issuer.clone()).version(), 43);
+    for ttl in [0, 60] {
+        let mut set = issuer.clone();
+        set.refresh_ttl_seconds = Some(ttl);
+        assert_eq!(upsert(set).version(), 59, "refresh_ttl_seconds {ttl}");
+    }
+}
+
+/// **A refresh record from before `chain_expires_at_secs` reads back
+/// unchanged** (#3600), as a sliding chain, and a write that leaves it unset
+/// keeps its old level. A fixed end needs level 59.
+#[test]
+fn a_refresh_record_without_a_chain_end_is_unchanged() {
+    let mut token = refresh_token();
+    token.narrowing = None;
+    token.rotated = None;
+    token.chain_expires_at_secs = None;
+    let old = serde_json::to_value(&token).expect("serializes");
+    assert!(old.get("chain_expires_at_secs").is_none(), "{old}");
+    let read: RefreshToken = serde_json::from_value(old.clone()).expect("old record");
+    assert_eq!(read.chain_expires_at_secs, None);
+    assert_eq!(serde_json::to_value(&read).expect("serializes"), old);
+    token.chain_expires_at_secs = Some(5);
+    assert_eq!(
+        MetaCommand::InsertRefreshToken { token }.version(),
+        crate::store::raft::command::CHAIN_END_LEVEL
     );
 }

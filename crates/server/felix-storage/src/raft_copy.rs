@@ -62,7 +62,7 @@ pub use fresh_epoch::{FreshEpoch, abandon_start_due, write_fresh_epoch};
 pub use gate::{Behind, ControlPlaneCopy, Evidence, Gate, GatePassed, Unchecked, check};
 pub use judge::{
     CopyRoot, KeptCopy, OpenedCopy, RotateReason, Rotation, highest_reserved,
-    holds_log_without_copy, hybrid_log_under, kept_copies, reached_before,
+    holds_log_without_copy, hybrid_data_under, hybrid_log_under, kept_copies, reached_before,
 };
 pub(crate) use marks::sequence_before;
 pub use marks::{CopyMarks, MarkLog};
@@ -88,7 +88,7 @@ pub use restore::restore_copy;
     reason = "the re-form command, not built yet, uses them"
 )]
 pub(crate) use rotated_by::RotatedBy;
-pub use staging::{Staging, discard as discard_staged};
+pub use staging::{Staging, StagingStore, discard as discard_staged};
 pub use start::{ADOPTING, GapFold, adopt_staged, start_due, started_in};
 #[allow(
     unused_imports,

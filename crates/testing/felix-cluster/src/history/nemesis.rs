@@ -1041,12 +1041,8 @@ async fn restart_if_down(cluster: &mut Cluster, node: &str) -> Result<()> {
 /// leader or a follower again, not a learner.
 /// A copy that came back under a new id joins as a learner, and the next
 /// fault on another broker would then leave its group without a majority,
-/// which only an operator's re-form brings back. Nothing to wait for off
-/// Raft.
+/// which only an operator's re-form brings back.
 async fn copies_vote_again(cluster: &Cluster, node: &str) -> Result<()> {
-    if !cluster.raft() {
-        return Ok(());
-    }
     let control_plane = cluster
         .control_plane
         .as_ref()

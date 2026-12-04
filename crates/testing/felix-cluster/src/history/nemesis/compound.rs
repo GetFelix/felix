@@ -177,15 +177,7 @@ pub(super) async fn isolate(cluster: &mut Cluster, node: &str) -> Result<()> {
             let Ok(owners) = cluster.shard_owners().await else {
                 return false;
             };
-            let mut led: Vec<String> = if cluster.raft() {
-                raft_still_led(cluster, owners.into_keys(), node).await
-            } else {
-                owners
-                    .into_iter()
-                    .filter(|(_, leader)| leader == node)
-                    .map(|(shard, _)| shard)
-                    .collect()
-            };
+            let mut led = raft_still_led(cluster, owners.into_keys(), node).await;
             led.sort();
             let done = led.is_empty();
             *still_led.lock().expect("still-led lock") = led;

@@ -24,11 +24,10 @@ async fn start() -> Cluster {
             "2000".to_string(),
         )],
         inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
-        joint_fence: true,
         ..Default::default()
     })
     .await
-    .expect("start cluster with joint_fence")
+    .expect("start cluster")
 }
 
 async fn assignment(cluster: &Cluster) -> ShardAssignment {

@@ -27,6 +27,7 @@ use super::group::placed::{self, Placement};
 use super::group::{self, Group, Timers};
 use super::install::Unsendable;
 use super::membership::Target;
+use super::memory_group::MemoryGroup;
 use super::network::{RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request};
 use super::propose::Clock;
 use super::reach::Reach;
@@ -37,6 +38,7 @@ use crate::engine::{EngineHost, Host};
 use crate::{ShardKey, ShardKind};
 
 mod admission;
+mod memory;
 
 pub(crate) use admission::Admission;
 
@@ -126,6 +128,11 @@ pub struct RuntimeConfig {
     /// one per four cores, at most 8, and none under eight cores. See
     /// docs/per-shard-raft.md, "Group threads".
     pub group_threads: usize,
+    /// How many threads run cache groups, apart from the stream groups.
+    /// `0` places them as stream groups are placed. Defaults to as many as
+    /// `group_threads`, and one from four cores up where stream groups get
+    /// none.
+    pub cache_threads: usize,
     /// How long a leader holds an append that carries only a new commit
     /// index, for the next append to carry it instead. With no write after
     /// a commit, followers learn it this much later. Shorter than
@@ -165,6 +172,7 @@ impl Default for RuntimeConfig {
             placement: Placement::default(),
             max_elections_at_once: 64,
             group_threads: default_group_threads(),
+            cache_threads: default_cache_threads(),
             commit_hold: Duration::from_millis(1),
             beat_window: Duration::from_millis(1),
         }
@@ -225,17 +233,29 @@ fn start_group_threads(count: usize) -> Option<GroupThreads> {
         .ok()
 }
 
-/// Cache groups' own threads, as many as the stream groups have. Tenants
-/// size caches themselves, so they are not assumed few; separate pools keep
-/// a cache's core from queueing behind stream groups opened in bulk, which
-/// left lease reads waiting seconds (#3470). None when stream groups have
-/// none: every group then shares the work-stealing broker runtime, and a
-/// cache thread there would take back the cores the broker needs.
-fn start_cache_threads(group_threads: usize) -> Option<GroupThreads> {
-    if group_threads == 0 {
+pub(crate) fn default_cache_threads() -> usize {
+    cache_threads_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+/// As many cache group threads as stream group threads, and one from four
+/// cores up where stream groups have none. Separate threads keep a cache's
+/// core from queueing behind stream groups opened in bulk, which left lease
+/// reads waiting seconds (#3470, #3577). Under four cores every group shares
+/// the broker runtime, which has too few workers to give one up.
+pub(crate) fn cache_threads_for(cores: usize) -> usize {
+    match group_threads_for(cores) {
+        0 if cores >= 4 => 1,
+        threads => threads,
+    }
+}
+
+/// Cache groups' own threads, or none when `count` is 0. Tenants size
+/// caches themselves, so they are not assumed few.
+fn start_cache_threads(count: usize) -> Option<GroupThreads> {
+    if count == 0 {
         return None;
     }
-    GroupThreads::start_named(group_threads, "felix-raft-group-cache")
+    GroupThreads::start_named(count, "felix-raft-group-cache")
         .inspect_err(|err| {
             tracing::warn!(error = %err, "could not start the Raft cache group threads, so cache groups share the stream groups' threads");
         })
@@ -530,6 +550,10 @@ enum Slot {
     /// Reserved by an open that is still starting the member.
     Opening,
     Open(Arc<Group>),
+    /// A memory group. Only the memory calls reach it: every path that
+    /// takes a Raft member, peer messages and membership changes among them,
+    /// finds none here.
+    Memory(Arc<MemoryGroup>),
     /// Held by a close until the member has stopped, so no second member
     /// starts on the log while the first can still write to it.
     Closing(Arc<Group>),
@@ -598,7 +622,7 @@ impl Registry {
             .values()
             .filter_map(|slot| match slot {
                 Slot::Open(group) => Some(Arc::clone(group)),
-                Slot::Opening | Slot::Closing(_) => None,
+                Slot::Opening | Slot::Closing(_) | Slot::Memory(_) => None,
             })
             .collect();
         self.ticked.store(Arc::new(open));
@@ -609,6 +633,13 @@ impl Registry {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         match self.slots.read().by_shard.get(shard) {
             Some(Slot::Open(group)) => Some(Arc::clone(group)),
+            _ => None,
+        }
+    }
+
+    fn memory(&self, shard: &ShardKey) -> Option<Arc<MemoryGroup>> {
+        match self.slots.read().by_shard.get(shard) {
+            Some(Slot::Memory(group)) => Some(Arc::clone(group)),
             _ => None,
         }
     }
@@ -764,7 +795,7 @@ impl GroupRuntime {
                 stands_after: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
-                cache_threads: start_cache_threads(config.group_threads),
+                cache_threads: start_cache_threads(config.cache_threads),
                 home: tokio::runtime::Handle::try_current().ok(),
             }),
         })
@@ -1053,7 +1084,10 @@ impl GroupRuntime {
         match slots.by_shard.get(&shard) {
             None => {}
             Some(Slot::Closing(_)) => return Err(OpenError::Closing),
-            Some(Slot::Opening | Slot::Open(_)) => return Err(OpenError::AlreadyOpen),
+            Some(Slot::Memory(group)) if group.stopping() => return Err(OpenError::Closing),
+            Some(Slot::Opening | Slot::Open(_) | Slot::Memory(_)) => {
+                return Err(OpenError::AlreadyOpen);
+            }
         }
         slots.by_shard.insert(shard.clone(), Slot::Opening);
         Ok(Reserved {
@@ -1413,6 +1447,10 @@ impl GroupRuntime {
     /// unless [`Self::shutdown`] has taken the member over by then.
     pub async fn close(&self, shard: &ShardKey) -> bool {
         self.inner.stopped.lock().remove(shard);
+        if let Some(memory) = self.inner.registry.memory(shard) {
+            self.close_memory(memory).await;
+            return true;
+        }
         let registry = Arc::clone(&self.inner.registry);
         let (shard, group) = {
             let mut slots = registry.slots.write();
@@ -1420,6 +1458,7 @@ impl GroupRuntime {
                 Some((shard, Slot::Open(group) | Slot::Closing(group))) => {
                     (Arc::clone(shard), Arc::clone(group))
                 }
+                Some((_, Slot::Memory(_))) => return false,
                 // A slot still opening is its open's to place or free.
                 Some((_, Slot::Opening)) | None => return false,
             };
@@ -1520,6 +1559,7 @@ impl GroupRuntime {
         if let Some(ticker) = ticker {
             let _ = ticker.await;
         }
+        let mut memory = Vec::new();
         let groups: Vec<Arc<Group>> = {
             let mut slots = inner.registry.slots.write();
             slots.closed = true;
@@ -1533,11 +1573,16 @@ impl GroupRuntime {
                         Some(group)
                     }
                     Slot::Opening => None,
+                    Slot::Memory(group) => {
+                        memory.push(group);
+                        None
+                    }
                 })
                 .collect();
             inner.registry.publish(&slots);
             groups
         };
+        futures::future::join_all(memory.iter().map(|group| group.shutdown())).await;
         futures::future::join_all(groups.iter().map(|group| group.shutdown())).await;
         // One last batch per root, so a planned stop leaves every batched log
         // mark at its flushed log, members closed before this included. A

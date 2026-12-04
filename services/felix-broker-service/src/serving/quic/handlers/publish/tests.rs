@@ -4,6 +4,7 @@
 mod ack;
 mod ack_on_enqueue;
 mod admission;
+mod answer_lease;
 mod commit_ack;
 mod control_batch;
 mod control_binary;
@@ -16,6 +17,8 @@ mod idempotent_acks;
 mod ingress;
 mod lanes;
 mod lease_headroom;
+#[cfg(feature = "raft")]
+mod memory_group;
 #[cfg(feature = "raft")]
 mod on_raft;
 mod ownership_gate;

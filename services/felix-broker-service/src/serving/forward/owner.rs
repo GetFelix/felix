@@ -225,6 +225,28 @@ impl ForwardingHandler {
                     .into_publish_answer(correlation_id);
             }
         };
+        if !handle.is_durable()
+            && let Err(err) = self
+                .engine
+                .write_in_memory(
+                    Some(&key),
+                    publish.shard.generation,
+                    &publish.payloads,
+                    publish.headers.as_deref(),
+                )
+                .await
+        {
+            drop(fenced);
+            metrics::record_served(metrics::OUTCOME_REFUSED);
+            return match err {
+                // Nothing written: refused as the fence refuses.
+                CommitError::NotAppended { .. } => self
+                    .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
+                    .await
+                    .into_publish_answer(correlation_id),
+                _ => error(correlation_id, ErrorCode::LeadershipLost, err.to_string()),
+            };
+        }
         let published = match publish.producer {
             // A re-send of a batch this log already holds is answered with the
             // held batch's offsets, and still waits for the quorum below: the
@@ -291,6 +313,17 @@ impl ForwardingHandler {
                         .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
                         .await
                         .into_publish_answer(correlation_id);
+                }
+                // The lease lapsed after the claim: a successor may own the
+                // shard without this write, so its outcome is unknown.
+                if let Err(err) = self.ingress.fence().answer_lease() {
+                    metrics::record_served(metrics::OUTCOME_ERROR);
+                    let code = if publish.producer.is_some() {
+                        ErrorCode::LeadershipLost
+                    } else {
+                        ErrorCode::StorageFailed
+                    };
+                    return error(correlation_id, code, err.to_string());
                 }
                 metrics::record_served(metrics::OUTCOME_OK);
                 InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
@@ -755,6 +788,12 @@ impl ForwardingHandler {
                 });
             }
         };
+        // The write is in the store, but a successor may own the shard by now
+        // without it: the outcome is unknown, as on Raft.
+        if writes && let Err(err) = self.ingress.fence().answer_lease() {
+            metrics::record_served(metrics::OUTCOME_ERROR);
+            return cache_error(correlation_id, ErrorCode::LeadershipLost, err.to_string());
+        }
 
         metrics::record_served(metrics::OUTCOME_OK);
         if let (Some(mint), Some(outcome)) = (mint, outcome) {
@@ -1133,6 +1172,9 @@ impl ForwardingHandler {
                     .await;
                 drop(_fenced);
                 match added {
+                    Ok(_) if let Err(err) = self.ingress.fence().answer_lease() => {
+                        Err((ErrorCode::LeadershipLost, err.to_string()))
+                    }
                     Ok((sum, _)) => Ok(Some(sum)),
                     Err(err) => Err((ErrorCode::Unavailable, err.to_string())),
                 }

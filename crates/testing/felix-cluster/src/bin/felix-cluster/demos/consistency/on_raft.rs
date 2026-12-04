@@ -1,6 +1,6 @@
 //! `consistency` on the Raft shard engine.
 //!
-//! The fault is the same as on the hybrid, a leader cut off from its
+//! The fault is a leader cut off from its followers and then lost, but the
 //! followers and then lost, but the cost of `Leader` is different. A Raft
 //! group's two followers are a majority, so they elect one of themselves and
 //! the shard stays available. What `Leader` gives up is the records its old

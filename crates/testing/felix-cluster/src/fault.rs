@@ -62,6 +62,12 @@ pub enum Fault {
     Fsync { node: String, fault: FsyncFault },
     /// `node`'s writes fail. See [`WriteFault`].
     Write { node: String, fault: WriteFault },
+    /// Whichever broker leads a Raft group sends `to` no voter change that
+    /// makes `voter` a voter, and nothing after one, through the broker's
+    /// test-only withhold file. Holds a grown voter set written on the
+    /// leader and not committed for as long as the fault stays. Debug and
+    /// `fault-injection` builds only.
+    WithholdVoter { to: String, voter: String },
 }
 
 impl Fault {

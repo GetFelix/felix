@@ -175,6 +175,7 @@ impl MemFile {
     pub(crate) fn sync(&self) -> io::Result<()> {
         if let Some(tree) = self.tree.upgrade() {
             tree.before_flush()?;
+            tree.wait_file_flush();
             if self.segment.is_some() && tree.ignores_segment_flushes() {
                 return Ok(());
             }

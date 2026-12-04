@@ -44,6 +44,7 @@
 43 bootstrap_tenant_auth.seed.issuers[].jwks.keys[].y
 0 bootstrap_tenant_auth.seed.issuers[].jwks_url
 43 bootstrap_tenant_auth.seed.issuers[].max_token_lifetime_seconds
+59 bootstrap_tenant_auth.seed.issuers[].refresh_ttl_seconds
 43 bootstrap_tenant_auth.seed.issuers[].single_use_jti
 0 bootstrap_tenant_auth.seed.policies
 0 bootstrap_tenant_auth.seed.policies[].action
@@ -96,6 +97,7 @@
 43 change_auth_and_revoke.change.upsert_issuer.jwks.keys[].y
 9 change_auth_and_revoke.change.upsert_issuer.jwks_url
 43 change_auth_and_revoke.change.upsert_issuer.max_token_lifetime_seconds
+59 change_auth_and_revoke.change.upsert_issuer.refresh_ttl_seconds
 43 change_auth_and_revoke.change.upsert_issuer.single_use_jti
 9 change_auth_and_revoke.revocation
 9 change_auth_and_revoke.revocation.principal_ids
@@ -312,6 +314,7 @@
 43 import_state.state.idp_issuers[][][].jwks.keys[].y
 0 import_state.state.idp_issuers[][][].jwks_url
 43 import_state.state.idp_issuers[][][].max_token_lifetime_seconds
+59 import_state.state.idp_issuers[][][].refresh_ttl_seconds
 43 import_state.state.idp_issuers[][][].single_use_jti
 0 import_state.state.moves_paused
 0 import_state.state.namespace_changes
@@ -392,6 +395,7 @@
 0 import_state.state.rbac_policies[][][].object
 0 import_state.state.rbac_policies[][][].subject
 1 import_state.state.refresh_tokens
+59 import_state.state.refresh_tokens[].chain_expires_at_secs
 1 import_state.state.refresh_tokens[].expires_at_secs
 1 import_state.state.refresh_tokens[].family_id
 1 import_state.state.refresh_tokens[].groups
@@ -592,6 +596,7 @@
 0 import_state.state.v
 0 insert_refresh_token
 0 insert_refresh_token.token
+59 insert_refresh_token.token.chain_expires_at_secs
 0 insert_refresh_token.token.expires_at_secs
 0 insert_refresh_token.token.family_id
 0 insert_refresh_token.token.groups
@@ -827,6 +832,7 @@
 0 revoke_refresh_tokens_for_principal.tenant_id
 9 rotate_refresh_token
 9 rotate_refresh_token.next
+59 rotate_refresh_token.next.chain_expires_at_secs
 9 rotate_refresh_token.next.expires_at_secs
 9 rotate_refresh_token.next.family_id
 9 rotate_refresh_token.next.groups
@@ -948,6 +954,7 @@
 43 snapshot.state.idp_issuers[][][].jwks.keys[].y
 0 snapshot.state.idp_issuers[][][].jwks_url
 43 snapshot.state.idp_issuers[][][].max_token_lifetime_seconds
+59 snapshot.state.idp_issuers[][][].refresh_ttl_seconds
 43 snapshot.state.idp_issuers[][][].single_use_jti
 0 snapshot.state.moves_paused
 0 snapshot.state.namespace_changes
@@ -1028,6 +1035,7 @@
 0 snapshot.state.rbac_policies[][][].object
 0 snapshot.state.rbac_policies[][][].subject
 1 snapshot.state.refresh_tokens
+59 snapshot.state.refresh_tokens[].chain_expires_at_secs
 1 snapshot.state.refresh_tokens[].expires_at_secs
 1 snapshot.state.refresh_tokens[].family_id
 1 snapshot.state.refresh_tokens[].groups
@@ -1260,6 +1268,7 @@
 43 upsert_idp_issuer.issuer.jwks.keys[].y
 0 upsert_idp_issuer.issuer.jwks_url
 43 upsert_idp_issuer.issuer.max_token_lifetime_seconds
+59 upsert_idp_issuer.issuer.refresh_ttl_seconds
 43 upsert_idp_issuer.issuer.single_use_jti
 0 upsert_idp_issuer.tenant_id
 32 create_cache.needs_identity

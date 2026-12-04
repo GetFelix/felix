@@ -170,7 +170,14 @@ fn segment_sizes(dir: &Path) -> Vec<(PathBuf, u64)> {
         let path = entry.expect("entry").path();
         if path.extension().is_some_and(|ext| ext == "frames") {
             let len = std::fs::metadata(&path).expect("metadata").len();
-            sizes.push((path, len));
+            // An empty spare holds no byte, and the close removes it.
+            let spare = len == 0
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("pending-"));
+            if !spare {
+                sizes.push((path, len));
+            }
         }
     }
     sizes.sort();

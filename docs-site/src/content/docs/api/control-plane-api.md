@@ -111,9 +111,21 @@ Content-Type: application/json
 ```
 
 The answer has the same shape as the exchange's. A refresh token works once;
-each refresh returns its replacement. It lasts `FELIX_REFRESH_TOKEN_TTL_SECONDS`
-(30 days by default). The token keeps the audience its exchange chose, and
-naming a different `audience` is a `400`.
+each refresh returns its replacement. The chain lasts
+`FELIX_REFRESH_TOKEN_TTL_SECONDS` (30 days by default) from the exchange, and a
+replacement expires when the chain does, so `refresh_expires_in` counts down.
+The access token a refresh mints expires by then too. A chain with no IdP token
+behind it, such as a broker's node credential, slides instead: each refresh
+starts a full TTL.
+The token keeps the audience its exchange chose, and naming a different
+`audience` is a `400`.
+
+The exchange's `expires_in` is shorter than the access TTL when the IdP token
+expires sooner, since the Felix token never outlives it. The issuer's
+`refresh_ttl_seconds` and the IdP token's `felix_refresh_ttl` claim (seconds)
+can shorten the chain but never lengthen it. When the shortest of the three is
+0, the exchange answers without `refresh_token` and `refresh_expires_in`. A
+malformed `felix_refresh_ttl` refuses the exchange with `401`.
 
 ### POST /v1/tenants/{tenant_id}/token/delegate
 
@@ -170,13 +182,18 @@ Required fields:
   as a JWKS document, so the control plane never fetches for the issuer)
 - optional `single_use_jti` (accept each token's `jti` once) and
   `max_token_lifetime_seconds` (refuse a token whose `exp - iat` is larger)
+- optional `refresh_ttl_seconds`: the longest refresh chain an exchange of this
+  issuer's tokens starts, never past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. `0`
+  issues no refresh token. Setting it needs every control plane member at
+  metadata level 59 (`409` until then)
 
 ### Admin API: IdP Issuers
 
 IdP issuer admin endpoints require `tenant.manage` on `tenant:{tenant_id}`.
 That is enough to add an issuer no other tenant trusts. Changing an existing
-issuer's keys (`jwks_url`, `discovery_url`, `jwks`), its `single_use_jti` or
-`max_token_lifetime_seconds`, `audiences` or `claim_mappings`,
+issuer's keys (`jwks_url`, `discovery_url`, `jwks`), its `single_use_jti`,
+`max_token_lifetime_seconds` or `refresh_ttl_seconds`, `audiences` or
+`claim_mappings`,
 registering an issuer another tenant already trusts, and deleting an issuer
 also need `tenant.manage:cluster:*`, because those settings decide which
 principals and groups the issuer's tokens become.
@@ -356,8 +373,8 @@ A broker reports twenty-two features: `generation_start`, `majority_ack`,
 `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
 `raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform` and `raft_abandon`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
 `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them, so a broker that predates them is still refused once they are enabled. `lease_free_reads` is reported unless the broker runs with `FELIX_QUORUM_READS=lease`.
-Two more, `joint_fence` and `replica_election`, belong to the retired 0.7.0 replica election. No broker reports the capability they need, so the finalize is refused (see
-[Failover without the control plane](/deployment/failover-without-control-plane/#fleet-features)).
+Two more, `joint_fence` and `replica_election`, belonged to the 0.7 replica election, which is gone with the 0.7 replication protocol. No broker reports the capability they need, so the finalize is refused (see
+[Retired variables](/reference/environment-variables/#retired-variables)).
 
 Support turns nothing on. `POST /v1/fleet/features/{feature}/finalize`
 (`node.manage:cluster:*`) enables a feature, and answers 409 unless every

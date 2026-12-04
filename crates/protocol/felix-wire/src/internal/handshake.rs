@@ -93,3 +93,16 @@ impl std::fmt::Display for RaftLayouts {
         }
     }
 }
+
+/// A follower checking that the leader of a shard it follows is reachable.
+/// Carries nothing else: the answer is the whole point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping {
+    pub correlation_id: u64,
+}
+
+/// The answer to [`Ping`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pong {
+    pub correlation_id: u64,
+}
