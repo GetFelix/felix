@@ -651,3 +651,38 @@ async fn a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean() {
     assert!(sim_fs::flush_failed(&sim.0).expect("root"));
     drop(old);
 }
+
+/// **A reopen that fails before its recovery is through leaves the failure
+/// standing.** A closed, poisoned log's clone lives on. Its sync of the
+/// directory after the failed open must still fail: nothing took care of
+/// what the failure dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reopen_leaves_the_old_failure_standing() {
+    let sim = Sim::new("reopen-fails", 0);
+    let old = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    old.save_vote(1, "b1", false).await.expect("a first vote");
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    crate::io::sync_dir(&sim.dir()).expect_err("the armed failure");
+    old.save_vote(2, "b2", false)
+        .await
+        .expect_err("a vote after the failure");
+    let _ = old.close().await;
+
+    let manifest = crate::disk_log::offload::manifest::path_in(&sim.dir());
+    crate::fs::write(&manifest, b"not a manifest").expect("write");
+    DiskLog::open(sim.dir(), KEY, config()).expect_err("an open that cannot recover");
+    let synced = crate::io::sync_dir(&sim.dir());
+    assert!(
+        synced.is_err(),
+        "a clone's sync passed after a failed reopen: {synced:?}"
+    );
+
+    crate::fs::remove_file(&manifest).expect("remove");
+    let reopened = DiskLog::open(sim.dir(), KEY, config()).expect("a reopen that recovers");
+    reopened
+        .save_vote(3, "b3", false)
+        .await
+        .expect("a vote in the reopened log");
+    assert!(sim_fs::flush_failed(&sim.0).expect("root"));
+    drop(old);
+}

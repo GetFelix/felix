@@ -375,8 +375,16 @@ pub(crate) fn sync_dir(path: &std::path::Path) -> io::Result<()> {
 /// by the log that opens it. With `keep_failure` a failed sync of `dir`
 /// earlier in this process still fails the next one; without it the log's
 /// open takes care of what that failure dropped.
+#[cfg(feature = "raft")]
 pub(crate) fn track_dir_syncs(dir: &std::path::Path, keep_failure: bool) -> TrackedDir {
     dir_syncs::track(dir, keep_failure)
+}
+
+/// [`track_dir_syncs`] for a log whose open takes care of a failed sync of
+/// `dir` seen earlier: the failure is cleared for the open's own syncs, and
+/// for all syncs once [`dir_syncs::Opening::succeeded`] says it got through.
+pub(crate) fn track_dir_syncs_opening(dir: &std::path::Path) -> (TrackedDir, dir_syncs::Opening) {
+    dir_syncs::track_opening(dir)
 }
 
 /// The outer error is the open, the inner one the sync.

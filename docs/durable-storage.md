@@ -804,7 +804,9 @@ Four properties:
    log opened again at the same path in the same process keeps the
    failure, since its open rewrites nothing the failure may have dropped.
    A record log's open does (it cuts a poisoned log back to its durable
-   mark), so it starts clean, even while a clone of the closed log lives. A
+   mark), so it starts clean once its recovery is through, even while a
+   clone of the closed log lives. An open that fails before then leaves
+   the failure standing. A
    log opened while an older one's syncs of the directory still run waits
    for them and fails with them: a closed log's clone can still sync a
    cache snapshot. A frame log keeps its directory locked until a running
@@ -843,7 +845,8 @@ Four properties:
    > sync that passed waits on, or has yet to see, one that failed.
    > `a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean` (in
    > `disk_log/tests/flush_failures.rs`) reopens a poisoned record log while
-   > a clone of it lives, and
+   > a clone of it lives, and `a_failed_reopen_leaves_the_old_failure_standing`
+   > (same file) checks that one that cannot recover leaves the failure. And
    > `an_old_logs_syncs_are_tracked_after_a_newer_log_goes` and
    > `a_sync_dropped_before_it_finished_counts_as_failed` (in
    > `io/dir_syncs/tests.rs`) cover a closed log's syncs and a sync dropped

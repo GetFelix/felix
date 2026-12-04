@@ -1404,10 +1404,10 @@ impl DiskLog {
                 dir_lock::DirLock::take(&dir)?
             }
         };
-        // Not kept, as the directory lock means a reopen here follows the
-        // last log's close, and a poisoned log's reopen cuts back to its
-        // durable mark (`after_poison`).
-        let tracked = crate::io::track_dir_syncs(&dir, false);
+        // A failure seen here before is cleared once recovery is through: a
+        // poisoned log's reopen cuts back to its durable mark
+        // (`after_poison`). Until then it stands for a closed log's clones.
+        let (tracked, opening) = crate::io::track_dir_syncs_opening(&dir);
 
         if let Some(base_offset) = base_offset.filter(|base| *base > 0) {
             recovery::place_empty_shard(&dir, &label, &config, base_offset)?;
@@ -1446,6 +1446,7 @@ impl DiskLog {
         // A freshly created mark is lost with its directory entry, and with
         // it the repair rule for the whole first segment.
         crate::io::sync_dir(&dir).map_err(StorageError::Io)?;
+        opening.succeeded();
         // Read before the directory is handed to the segment set.
         let epochs = epochs::load(&dir);
         let saved = replica_state::load(&dir)?;

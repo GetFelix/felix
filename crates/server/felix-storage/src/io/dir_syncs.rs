@@ -96,6 +96,61 @@ pub(super) fn track(dir: &Path, keep_failure: bool) -> TrackedDir {
     }
 }
 
+std::thread_local! {
+    /// Directories whose open is under way on this thread, with the failure
+    /// it clears: `(dir, epoch, cleared)`. See [`track_opening`].
+    static OPENING: std::cell::RefCell<Vec<(PathBuf, u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Clears a failure for the syncs of the open that holds it, on its thread,
+/// until [`Opening::succeeded`] clears it for every sync. Dropped first, as
+/// when the open fails, the failure stands: a closed log's clone may still
+/// sync the directory, and nothing has taken care of what the failure
+/// dropped.
+pub(crate) struct Opening {
+    dir: PathBuf,
+    epoch: u64,
+    clears: u64,
+    /// The syncs it clears are this thread's.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Opening {
+    /// The open took care of the failure: clear it for every sync.
+    pub(crate) fn succeeded(self) {
+        let mut syncs = SYNCS.0.lock();
+        if let Some(tracked) = syncs.dirs.get_mut(&self.dir)
+            && tracked.epoch == self.epoch
+        {
+            tracked.cleared = tracked.cleared.max(self.clears);
+        }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.with_borrow_mut(|opening| {
+            opening.retain(|(dir, epoch, _)| !(*dir == self.dir && *epoch == self.epoch));
+        });
+    }
+}
+
+/// [`track`] for a log whose open takes care of a failure seen there before,
+/// once it gets through: see [`Opening`].
+pub(super) fn track_opening(dir: &Path) -> (TrackedDir, Opening) {
+    let tracked = track(dir, true);
+    let clears = SYNCS.0.lock().dirs[dir].failed_at;
+    OPENING.with_borrow_mut(|opening| opening.push((dir.to_path_buf(), tracked.epoch, clears)));
+    let opening = Opening {
+        dir: dir.to_path_buf(),
+        epoch: tracked.epoch,
+        clears,
+        _thread: std::marker::PhantomData,
+    };
+    (tracked, opening)
+}
+
 /// Forget `path` and every directory below it: it was removed or moved
 /// aside, so what is made there next is a new directory.
 pub(crate) fn forget_under(path: &Path) {
@@ -153,11 +208,17 @@ pub(super) fn started(dir: &Path) -> Option<Ticket> {
     let id = syncs.next;
     let tracked = syncs.dirs.get_mut(dir)?;
     tracked.running.insert(id);
+    let opening = OPENING.with_borrow(|opening| {
+        opening
+            .iter()
+            .find(|(opened, epoch, _)| opened == dir && *epoch == tracked.epoch)
+            .map(|(_, _, clears)| *clears)
+    });
     let ticket = Ticket {
         dir: dir.to_path_buf(),
         id,
         epoch: tracked.epoch,
-        cleared: tracked.cleared,
+        cleared: opening.map_or(tracked.cleared, |clears| clears.max(tracked.cleared)),
         finished: false,
     };
     syncs.next += 1;
