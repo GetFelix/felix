@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796405202231,
+  "lastUpdate": 1796405793677,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80444,6 +80444,58 @@ window.BENCHMARK_DATA = {
             "range": "52802.27",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1292739.54\nmean: 1269645.16\nstdev: 52802.27\ncv: 4.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f93267b4d3ab4d5822108dec3c2916120e41792a",
+          "message": "wire: EXT_PUBLISH_SHARD joins the 0.8 broker baseline (#3362) (#3650)\n\n* wire: EXT_PUBLISH_SHARD joins the 0.8 broker baseline (#3362)\n\nEvery 0.8 broker answers EXT_PUBLISH_SHARD to a client that offers it, and\nevery 0.8 client offers it. The client now refuses an auth_ok without it, as\nit refuses one missing any other baseline bit, and drops the per-stream\ncheck before a named-shard publish.\n\nbroker_missing_baseline takes server_flags_ext and reports missing extension\nbits; BROKER_BASELINE_FLAGS_EXT names them and baseline_auth_ok answers them.\n\nSpec-Unaffected: handshake refusal and client-side fallback only; publish order, acks and durability are unchanged\n\n* conformance: explicit_shard.negotiated is required and checks the whole broker baseline (#3362)\n\nThe protocol suite now checks that the reference broker answers the full\n0.8 broker baseline, extension word included, to a client that offered\nEXT_PUBLISH_SHARD. The C and C# suites claim the scenario with the existing\nbelow-baseline refusal test; Python and TypeScript already did. Also fixes\nthe C# exception doc and the broker_missing_baseline doc.\n\nSpec-Unaffected: conformance catalogue, tests and doc comments only",
+          "timestamp": "2026-12-04T17:23:24Z",
+          "tree_id": "0ab860669bf19ec572e8d1b0fee03561a9960c12",
+          "url": "https://github.com/GetFelix/felix/commit/f93267b4d3ab4d5822108dec3c2916120e41792a"
+        },
+        "date": 1796405792703,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 475319.41,
+            "range": "9497.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 475319.41\nmean: 479417.27\nstdev: 9497.22\ncv: 1.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 475319.41,
+            "range": "9497.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 475319.41\nmean: 479417.27\nstdev: 9497.22\ncv: 1.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 112252.4,
+            "range": "4403.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 112252.40\nmean: 110389.54\nstdev: 4403.81\ncv: 3.99%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1122524.01,
+            "range": "44038.14",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1122524.01\nmean: 1103895.42\nstdev: 44038.14\ncv: 3.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
