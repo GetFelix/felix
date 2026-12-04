@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796412413150,
+  "lastUpdate": 1796415972135,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102432,6 +102432,72 @@ window.BENCHMARK_DATA = {
             "range": "641.31",
             "unit": "us",
             "extra": "trials: 5\nmedian: 291.00\nmean: 712.80\nstdev: 641.31\ncv: 89.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4091f5b3b89d4a2ece7bc4bcf2eb1ce8dbbfda6e",
+          "message": "fix(transport): log the UDP buffer warning once per process; the link interposer closes idle flows (#2503) (#3663)\n\n* transport: log the UDP buffer clamp warning once per process (#2503)\n\nThe limit is the host's, so every endpoint after the first repeated the\nsame line. A conformance fixture opens enough endpoints for that to be\nabout 52 KB of startup output on a CI runner.\n\n* conformance: the link interposer closes a flow its client went quiet on (#2503)\n\nA flow kept its upstream socket for the life of the fixture. One the\nclient has not sent on for 30 seconds, five times the transport's idle\ntimeout, is now closed. Discarded datagrams count as activity, so a flow\nkilled by a reset stays dead while its client keeps trying.",
+          "timestamp": "2026-12-04T12:18:49-08:00",
+          "tree_id": "043ef8dfa1b782e11a3fe360a813437e1e1b14bc",
+          "url": "https://github.com/GetFelix/felix/commit/4091f5b3b89d4a2ece7bc4bcf2eb1ce8dbbfda6e"
+        },
+        "date": 1796415958723,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 91,
+            "range": "22.63",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 91.00\nmean: 100.60\nstdev: 22.63\ncv: 22.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 118,
+            "range": "24.54",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 118.00\nmean: 126.40\nstdev: 24.54\ncv: 19.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.40\nstdev: 1.52\ncv: 1.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 177,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 177.00\nmean: 177.40\nstdev: 2.07\ncv: 1.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 272,
+            "range": "161.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 272.00\nmean: 349.40\nstdev: 161.78\ncv: 46.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
