@@ -732,8 +732,12 @@ and how many it has recorded (`MemberNode`, `raft/types.rs`):
   learned its floor, from a leader at or above the floor. The leader writes
   one membership entry with the same voters and the slot's incarnation
   replaced (openraft's `ChangeMembers::SetNodes`), retiring the old one, and
-  answers once it is committed. It refuses a retired incarnation, and a claim
-  to replace its own. Only a claim from a member that lost its volume
+  answers once it is committed. The entry is proposed only if the
+  membership is still the one the leader checked the claim against
+  (openraft's `Precondition::LastMembershipLogId`); otherwise the claimant
+  asks again, so two claims for one slot never overwrite each other
+  (`a_claim_built_before_another_commits_is_retried_not_written`). It
+  refuses a retired incarnation, and a claim to replace its own. Only a claim from a member that lost its volume
   replaces an incarnation; the record claim below only fills an empty slot.
 - Until a leader has answered its claim, the member answers no leader, even
   one at or above its floor. If it answered sooner, the claim's entry could

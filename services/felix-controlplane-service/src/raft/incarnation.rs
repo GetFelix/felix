@@ -234,6 +234,14 @@ pub(super) enum Taken {
     Refused(String),
 }
 
+/// The slot a claim writes, and the log id of the membership it was built
+/// from.
+#[derive(Debug)]
+struct PlannedClaim {
+    next: MemberNode,
+    read_at: Option<super::types::LogId>,
+}
+
 /// What sending a claim around the group came to.
 #[derive(Debug)]
 enum Sent {
@@ -313,52 +321,71 @@ impl RaftHandle {
     /// claimant whose answer was lost, or whose leader was deposed after
     /// the commit, asks again and learns it.
     pub(super) async fn take_claim(&self, claim: &Claim) -> Taken {
+        let (term, planned) = match self.plan_claim(claim) {
+            Ok(planned) => planned,
+            Err(taken) => return taken,
+        };
+        // Behind the term's barrier, like any membership change.
+        if !self.await_own_blank(term, CLAIM_TIMEOUT).await {
+            return Taken::Retry("leadership not confirmed".into());
+        }
+        self.record_claim(claim, planned).await
+    }
+
+    /// Check `claim` against this leader's latest membership and build the
+    /// slot it would write. `Err` is the answer when there is nothing to
+    /// write.
+    fn plan_claim(&self, claim: &Claim) -> Result<(u64, PlannedClaim), Taken> {
         let (term, stored) = {
             let metrics = self.raft.metrics();
             let metrics = metrics.borrow_watched();
             if self.is_stopped() || metrics.current_leader != Some(self.id) {
-                return Taken::Retry("not the raft leader".into());
+                return Err(Taken::Retry("not the raft leader".into()));
             }
             (metrics.current_term, metrics.membership_config.clone())
         };
         if term < claim.floor {
-            return Taken::Retry(format!(
+            return Err(Taken::Retry(format!(
                 "this leader's term {term} is below the claimant's floor {}",
                 claim.floor
-            ));
+            )));
         }
         let Some(node) = stored.membership().get_node(&claim.member).cloned() else {
-            return Taken::Refused(format!("member {} is not in the group", claim.member));
+            return Err(Taken::Refused(format!(
+                "member {} is not in the group",
+                claim.member
+            )));
         };
         if node.incarnation.as_deref() == Some(claim.incarnation.as_str()) {
             let applied = self.raft.metrics().borrow_watched().last_applied;
-            return match stored.log_id().is_some() && *stored.log_id() <= applied {
-                true => Taken::Done,
-                false => Taken::Retry("the membership that records it has not committed".into()),
-            };
+            return Err(
+                match stored.log_id().is_some() && *stored.log_id() <= applied {
+                    true => Taken::Done,
+                    false => {
+                        Taken::Retry("the membership that records it has not committed".into())
+                    }
+                },
+            );
         }
         if node.retired.contains(&claim.incarnation) {
-            return Taken::Refused(format!(
+            return Err(Taken::Refused(format!(
                 "incarnation {} of member {} was replaced",
                 claim.incarnation, claim.member
-            ));
+            )));
         }
         if claim.member == self.id && node.incarnation.is_some() {
-            return Taken::Refused("the leader's own incarnation is not replaced".into());
+            return Err(Taken::Refused(
+                "the leader's own incarnation is not replaced".into(),
+            ));
         }
         if let Some(current) = &node.incarnation
             && !claim.replaces
         {
-            return Taken::Refused(format!(
+            return Err(Taken::Refused(format!(
                 "member {} is incarnation {current}; only a member that lost its volume \
                  replaces it",
                 claim.member
-            ));
-        }
-        // Behind the term's barrier, like any membership change: the
-        // membership read above is then one the log committed.
-        if !self.await_own_blank(term, CLAIM_TIMEOUT).await {
-            return Taken::Retry("leadership not confirmed".into());
+            )));
         }
         let mut next = node;
         if let Some(old) = next.incarnation.take() {
@@ -366,10 +393,32 @@ impl RaftHandle {
         }
         next.incarnation = Some(claim.incarnation.clone());
         next.claims += 1;
-        let retired = next.retired.clone();
-        // One entry with the same voters. It returns once committed.
-        let change = openraft::ChangeMembers::SetNodes(BTreeMap::from([(claim.member, next)]));
-        match self.raft.change_membership(change, true).await {
+        Ok((
+            term,
+            PlannedClaim {
+                next,
+                read_at: *stored.log_id(),
+            },
+        ))
+    }
+
+    /// Write the slot [`Self::plan_claim`] built, as one entry with the same
+    /// voters. It returns once committed.
+    async fn record_claim(&self, claim: &Claim, planned: PlannedClaim) -> Taken {
+        let retired = planned.next.retired.clone();
+        let change =
+            openraft::ChangeMembers::SetNodes(BTreeMap::from([(claim.member, planned.next)]));
+        // The slot was built from the membership at `read_at`. Any membership
+        // entry since, such as another claim for the slot, fails this and the
+        // claimant asks again, instead of being overwritten by a stale slot.
+        let unchanged = openraft::Precondition::LastMembershipLogId {
+            last_membership_log_id: planned.read_at,
+        };
+        match self
+            .raft
+            .change_membership_if(change, true, [unchanged])
+            .await
+        {
             Ok(_) => {
                 tracing::info!(
                     member = claim.member,

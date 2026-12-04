@@ -395,6 +395,52 @@ async fn a_claim_replaces_the_incarnation_and_retires_the_old_one() {
     handle.shutdown().await.expect("shutdown");
 }
 
+/// Two claims for the same empty slot read it before either is written: the
+/// new process replacing a lost volume, and the old process recording
+/// itself. The first commits. The second was built from the membership
+/// before it, so it is answered Retry instead of overwriting the first.
+#[tokio::test]
+async fn a_claim_built_before_another_commits_is_retried_not_written() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = started(dir.path()).await;
+    let (old, new) = ("a".repeat(32), "b".repeat(32));
+    handle
+        .raft
+        .initialize(BTreeMap::from([(1, MemberNode::at("127.0.0.1:1".into()))]))
+        .await
+        .expect("initialize");
+    leads(&handle).await;
+    assert!(
+        handle
+            .await_own_blank(handle.current_term(), Duration::from_secs(5))
+            .await
+    );
+    handle
+        .raft
+        .add_learner(2, MemberNode::at("127.0.0.1:2".into()), false)
+        .await
+        .expect("learner");
+    let claim = |incarnation: &str, replaces| Claim {
+        member: 2,
+        incarnation: incarnation.to_string(),
+        floor: 0,
+        replaces,
+    };
+
+    let stale = claim(&old, false);
+    let (_, planned) = handle.plan_claim(&stale).expect("plan");
+    assert_eq!(handle.take_claim(&claim(&new, true)).await, Taken::Done);
+    assert!(matches!(
+        handle.record_claim(&stale, planned).await,
+        Taken::Retry(_)
+    ));
+    assert_eq!(node(&handle, 2).incarnation, Some(new.clone()));
+    assert_eq!(node(&handle, 2).claims, 1);
+    // Asked again, the old process sees the slot taken.
+    assert!(matches!(handle.take_claim(&stale).await, Taken::Refused(_)));
+    handle.shutdown().await.expect("shutdown");
+}
+
 /// Until its claim is committed, a member that lost its volume answers no
 /// leader, even one at or above its floor.
 #[tokio::test]
