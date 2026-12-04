@@ -156,8 +156,8 @@ What a seed checks:
 
 A seed also fails when it checked too little: no leader change, no shard
 opened in a second term, no member ever passing the lease check on a run that
-judges it, or fewer than 500 live deliveries, 1000 acknowledged writes, 200
-reads or 4 faults (`crates/testing/felix-sim/tests/raft_seeds.rs:31` `MIN_DELIVERIES`).
+judges it, or fewer than 500 live deliveries, 1000 acknowledged writes, 150
+reads or 4 faults (`crates/testing/felix-sim/tests/raft_seeds.rs:34` `MIN_DELIVERIES`).
 
 ### A failed flush
 
