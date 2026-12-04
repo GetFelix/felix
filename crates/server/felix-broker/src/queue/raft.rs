@@ -20,7 +20,8 @@
 //!   current tracker does not: its own entries follow that one in the log.
 //!   While its term is still served it skips the read index as well, since
 //!   its entries are bound to that term and answered only once applied.
-//!   One that writes nothing takes the read index before it answers.
+//!   One that writes nothing takes the read index, and waits for this
+//!   leader's own entries in flight, before it answers.
 //! - A record that is not data is settled in the tracker alone. No entry is
 //!   proposed for it; the next advance over a data record covers it.
 //! - A poll answers only once a claim entry for what it hands out has
@@ -396,7 +397,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// with every earlier one, so this ack's last entry applied means all the
     /// leader proposed before it did too. A cut entry fails the wait.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
-        let (_fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
+        let (fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
         check_handed_out(&guard.as_ref().expect("current hydrates").tracker, offset)?;
         let pending = self
             .propose_settled(key, &mut guard, offset, Settled::Acked)
@@ -407,6 +408,14 @@ impl<C: GroupConsensus> RaftGroups<C> {
             // answer from a table a successor may have moved back.
             if read == Read::Skipped {
                 self.confirm_held(key, &guard, deadline).await?;
+            }
+            // Nothing new to write may mean an earlier ack of this record
+            // settled the tracker and its entry has not applied yet (#3620).
+            // Answered only once it has, and only if the fold kept it.
+            self.own_applied(key, fresh.term, deadline).await?;
+            let cre = guard.as_ref().expect("current hydrates").cre;
+            if fresh.groups.read().tracker(&key.group) != Some(cre) {
+                return Err(BrokerError::GroupClaimLapsed { offset });
             }
             return Ok(());
         };
