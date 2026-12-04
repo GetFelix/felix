@@ -800,9 +800,15 @@ Four properties:
    A log's directory is synced by more than one path with no lock in
    common: a seal's rename, a new or spare segment, the vote, the commit id
    and the other state files. So once a sync of a log's directory fails,
-   every later sync of it fails too, until a log opens the directory again,
-   and a sync that passes first waits for every sync of the directory that
-   started before it ended. Without that, a vote whose sync passed after a
+   every later sync of it fails too, and a sync that passes first waits
+   for every sync of the directory that started before it ended. A frame
+   log opened again at the same path in the same process keeps the
+   failure, since its open rewrites nothing the failure may have dropped.
+   A record log's open does (it cuts a poisoned log back to its durable
+   mark), so it starts clean. Removing the directory, moving it aside as a
+   rotation does, or restarting the process forgets the failure. A
+   directory whose syncs never failed is forgotten when its log is
+   dropped. Without that, a vote whose sync passed after a
    seal's took the error could be granted with its rename lost, and the
    node could vote twice in one term. A frame log also poisons itself when
    a sync fails while it makes a spare, saves the vote or saves the commit
@@ -862,10 +868,12 @@ Four properties:
    - *The cache's key index snapshot.* A failed sync of the file is tried
      again by the next compaction. Each try writes a new file, and a
      snapshot that a crash lost or left stale costs a full replay on the
-     next open, never a wrong read. A failed sync of the directory is not
-     tried again: it may have taken an error the log's own syncs of the
-     directory needed, so every later sync of it fails until the log opens
-     again.
+     next open, never a wrong read. A failed sync of the directory poisons
+     the cache shard's log like any failed flush of it, since that sync may
+     have taken an error the log's own syncs of the directory needed. The
+     shard refuses writes, `/ready` answers 503 naming the log, and a
+     restart (after a host reboot) reopens it, replaying the log if the
+     snapshot did not survive.
 
    > `a_failed_flush_poisons_the_log_after_its_caller_gives_up` (in
    > `disk_log/tests/durability.rs`) drops a flush during a failing sync.

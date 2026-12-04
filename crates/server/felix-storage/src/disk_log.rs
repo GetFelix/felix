@@ -1450,9 +1450,10 @@ impl DiskLog {
                 dir_lock::DirLock::take(&dir)?
             }
         };
-        // This log owns the directory now, so a failure an earlier owner saw
-        // is no longer its concern.
-        crate::io::track_dir_syncs(&dir);
+        // Not kept, as the directory lock means a reopen here follows the
+        // last log's close, and a poisoned log's reopen cuts back to its
+        // durable mark (`after_poison`).
+        let tracked = crate::io::track_dir_syncs(&dir, false);
 
         if let Some(base_offset) = base_offset.filter(|base| *base > 0) {
             recovery::place_empty_shard(&dir, &label, &config, base_offset)?;
@@ -1642,6 +1643,7 @@ impl DiskLog {
             head_pending: std::sync::atomic::AtomicBool::new(true),
             head_floor: AtomicU64::new(0),
             dir: epochs_dir,
+            _tracked: tracked,
             roll_state: AtomicU8::new(RollState::Idle as u8),
             failure: Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -1810,7 +1812,6 @@ impl DiskLog {
     }
 
     /// Stop the log for good, as a failed flush does.
-    #[cfg(feature = "raft")]
     pub(crate) fn poison(&self, reason: String) {
         self.inner.poison(reason);
     }
@@ -2623,6 +2624,8 @@ struct LogInner {
     /// flush is refused, so a stale handle cannot touch the files another log
     /// may now own.
     closed: std::sync::atomic::AtomicBool,
+    /// Holds `dir` tracked while this log is open: see `io::sync_dir`.
+    _tracked: crate::io::TrackedDir,
     /// Syncs of a retired segment outside the flush path, each counted from
     /// before its fsync until a failure is recorded. Linux reports a
     /// writeback error to one fsync of a file, so a flush's sync of the same

@@ -114,6 +114,8 @@ struct Inner {
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
+    /// Holds `dir` tracked while this log is open: see `io::sync_dir`.
+    _tracked: crate::io::TrackedDir,
     /// Syncs that reached the disk.
     #[cfg(test)]
     syncs: AtomicU64,
@@ -224,7 +226,9 @@ impl FrameStore {
     /// a Tokio runtime.
     pub fn open(dir: &Path, label: &str, config: FrameStoreConfig) -> Result<Self> {
         crate::fs::create_dir_all(dir)?;
-        crate::io::track_dir_syncs(dir);
+        // Keeps a failure an earlier open here saw: nothing in this open
+        // rewrites what it may have dropped, as a record log's does.
+        let tracked = crate::io::track_dir_syncs(dir, true);
         let purged = purged::load(dir)?.map(|purged| purged.index);
         let epochs = epochs(dir)?;
         let start = purged.map_or(0, |purged| purged.saturating_add(1));
@@ -265,6 +269,7 @@ impl FrameStore {
             closed: AtomicBool::new(false),
             progress: OnceLock::new(),
             vote: parking_lot::Mutex::new(vote),
+            _tracked: tracked,
             committed: parking_lot::Mutex::new(Committed {
                 offset: committed.0,
                 generation: committed.1,

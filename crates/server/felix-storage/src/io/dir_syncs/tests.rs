@@ -1,0 +1,167 @@
+//! Overlapping syncs of one directory, and how long a directory is tracked.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+#[cfg(feature = "sim")]
+use std::time::Duration;
+
+use super::*;
+
+type Park = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+/// By directory, so tests running at once each stop their own.
+static PARK: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Park>>> = LazyLock::new(Default::default);
+
+/// Stop the next sync of `dir` once its fsync has returned, before it is
+/// counted as finished: it says so on the first channel, then waits for the
+/// second.
+#[cfg(feature = "sim")]
+fn park_next(dir: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (parked, at) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    PARK.lock().insert(dir.to_path_buf(), (parked, held));
+    (at, release)
+}
+
+pub(super) fn park(dir: &Path) {
+    let hold = PARK.lock().remove(dir);
+    if let Some((parked, release)) = hold {
+        let _ = parked.send(());
+        let _ = release.recv();
+    }
+}
+
+#[cfg(feature = "sim")]
+struct Root(PathBuf);
+
+#[cfg(feature = "sim")]
+impl Root {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "felix-simfs-dir-syncs-{}-{name}",
+            std::process::id()
+        ));
+        crate::sim_fs::register_root(&root);
+        crate::io::create_dir_all_durable(&root.join("log")).expect("dir");
+        Self(root)
+    }
+
+    fn log(&self) -> PathBuf {
+        self.0.join("log")
+    }
+}
+
+#[cfg(feature = "sim")]
+impl Drop for Root {
+    fn drop(&mut self) {
+        crate::sim_fs::unregister_root(&self.0);
+    }
+}
+
+#[cfg(feature = "sim")]
+fn sync_on_a_thread(dir: &Path) -> std::thread::JoinHandle<io::Result<()>> {
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || crate::io::sync_dir(&dir))
+}
+
+/// **A sync that passes waits for an overlapping one, and fails with it.**
+/// The first sync takes the one-time EIO and has not finished; the second
+/// passes beside it and must not return until the first has, then fails.
+#[cfg(feature = "sim")]
+#[test]
+fn a_passing_sync_waits_for_an_overlapping_one_that_failed() {
+    let root = Root::new("waits");
+    let _tracked = track(&root.log(), true);
+    let (at, release) = park_next(&root.log());
+    crate::sim_fs::fail_flush(&root.0, 0).expect("arm");
+    let failing = sync_on_a_thread(&root.log());
+    at.recv_timeout(Duration::from_secs(10))
+        .expect("the first sync parked");
+
+    let passing = sync_on_a_thread(&root.log());
+    std::thread::sleep(Duration::from_millis(200));
+    let early = passing.is_finished();
+    drop(release);
+
+    assert!(!early, "a passing sync returned beside one that failed");
+    assert!(failing.join().expect("thread").is_err());
+    let passed = passing.join().expect("thread");
+    assert!(passed.is_err(), "a sync passed beside one that failed");
+    assert!(crate::sim_fs::flush_failed(&root.0).expect("root"));
+}
+
+/// **A sync that passed fails when a sync that overlapped it fails.** The
+/// first sync's fsync passes and it has not finished; a second, started
+/// meanwhile, takes the one-time EIO. The first may have passed on what
+/// the second's error dropped.
+#[cfg(feature = "sim")]
+#[test]
+fn a_passed_sync_fails_when_an_overlapping_one_fails() {
+    let root = Root::new("after");
+    let _tracked = track(&root.log(), true);
+    let (at, release) = park_next(&root.log());
+    let passed = sync_on_a_thread(&root.log());
+    at.recv_timeout(Duration::from_secs(10))
+        .expect("the first sync parked");
+
+    crate::sim_fs::fail_flush(&root.0, 0).expect("arm");
+    let failed = crate::io::sync_dir(&root.log());
+    drop(release);
+
+    assert!(failed.is_err(), "the armed failure");
+    let passed = passed.join().expect("thread");
+    assert!(passed.is_err(), "a sync passed beside one that failed");
+    assert!(crate::sim_fs::flush_failed(&root.0).expect("root"));
+}
+
+/// **A failure outlives the log that saw it, until its directory goes.** A
+/// log opened there again in this process keeps the failure unless it asks
+/// not to, and removing the directory forgets it. An older log dropped
+/// after a newer one opened leaves the newer one tracked, and a log that
+/// saw no failure leaves nothing behind.
+#[cfg(feature = "sim")]
+#[test]
+fn a_failure_outlives_its_log_until_the_directory_goes() {
+    let root = Root::new("lifecycle");
+    let first = track(&root.log(), true);
+    crate::sim_fs::fail_flush(&root.0, 0).expect("arm");
+    crate::io::sync_dir(&root.log()).expect_err("the armed failure");
+    crate::io::sync_dir(&root.log()).expect_err("a later sync of a failed directory");
+    drop(first);
+    assert!(
+        tracked(&root.log()),
+        "the failure was forgotten with its log"
+    );
+
+    let again = track(&root.log(), true);
+    crate::io::sync_dir(&root.log()).expect_err("a reopen kept the failure");
+    drop(again);
+    let relaxed = track(&root.log(), false);
+    crate::io::sync_dir(&root.log()).expect("a reopen that forgets it");
+    drop(relaxed);
+    assert!(
+        !tracked(&root.log()),
+        "a clean log left its directory tracked"
+    );
+
+    let failing = track(&root.log(), true);
+    crate::sim_fs::fail_flush(&root.0, 0).expect("arm");
+    crate::io::sync_dir(&root.log()).expect_err("the armed failure");
+    drop(failing);
+    crate::fs::remove_dir_all(root.log()).expect("remove");
+    assert!(!tracked(&root.log()), "a removed directory stayed tracked");
+    crate::io::create_dir_all_durable(&root.log()).expect("make it again");
+    let fresh = track(&root.log(), true);
+    crate::io::sync_dir(&root.log()).expect("a sync of the new directory");
+    drop(fresh);
+
+    let old = track(&root.log(), true);
+    let new = track(&root.log(), true);
+    drop(old);
+    assert!(tracked(&root.log()), "an older log untracked the new one");
+    crate::io::sync_dir(&root.log()).expect("a sync after a new open");
+    drop(new);
+    assert!(!tracked(&root.log()));
+    assert!(crate::sim_fs::flush_failed(&root.0).is_ok());
+}

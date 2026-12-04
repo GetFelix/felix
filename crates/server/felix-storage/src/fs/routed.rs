@@ -347,13 +347,24 @@ pub(crate) fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     match mem::route(path) {
         Some(routed) => routed.tree.remove_dir_all(&routed.rel),
         None => std::fs::remove_dir_all(path),
-    }
+    }?;
+    // What is made there next is a new directory.
+    crate::io::dir_syncs::forget_under(path);
+    Ok(())
 }
 
 /// A rename across the memory/disk boundary is refused: no real rename can
 /// cross filesystems either, and storage never asks for one.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
+    rename_routed(from, to)?;
+    // A directory moved aside, or moved over: what is there next is new.
+    crate::io::dir_syncs::forget_under(from);
+    crate::io::dir_syncs::forget_under(to);
+    Ok(())
+}
+
+fn rename_routed(from: &Path, to: &Path) -> io::Result<()> {
     match (mem::route(from), mem::route(to)) {
         (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.tree, &b.tree) => {
             a.tree.rename(&a.rel, &b.rel)

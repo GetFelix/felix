@@ -299,10 +299,10 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// A failed sync of the snapshot file is safe to retry: each try writes a
 /// new file, and a snapshot a crash lost or left stale is only a full
-/// replay. A failed sync of its directory is not: it may have taken an error
-/// the log's own syncs of the directory needed, so later syncs of it fail
-/// until the log opens again. Every flush of a snapshot write fails in turn,
-/// and after a crash the cache reads every value right.
+/// replay. A failed sync of its directory poisons the log instead: it may
+/// have taken an error the log's own syncs of the directory needed. Every
+/// flush of a snapshot write fails in turn, and after a crash the cache
+/// reads every value right.
 #[cfg(feature = "sim")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
@@ -333,17 +333,11 @@ async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
             break;
         }
         first.expect_err("a failed flush was reported as a snapshot");
-        if !log.is_poisoned() {
-            match shard.write_snapshot().await {
-                Ok(installed) => {
-                    assert!(installed, "flush {skip}: the retry installed nothing");
-                    retried += 1;
-                }
-                Err(err) => {
-                    assert!(err.is_sync_failure(), "flush {skip}: {err}");
-                    refused += 1;
-                }
-            }
+        if log.is_poisoned() {
+            refused += 1;
+        } else {
+            assert!(shard.write_snapshot().await.expect("retry"));
+            retried += 1;
         }
 
         drop((shard, log, cache));
@@ -358,5 +352,5 @@ async fn a_failed_snapshot_sync_is_retried_and_a_crash_reads_right() {
         sim_fs::unregister_root(&root);
     }
     assert!(retried >= 1, "no failed file sync was retried");
-    assert!(refused >= 1, "no failed directory sync refused the retry");
+    assert!(refused >= 1, "no failed directory sync poisoned the log");
 }

@@ -175,3 +175,51 @@ async fn a_vote_after_a_failed_directory_sync_is_refused() {
     );
     assert!(sim_fs::flush_failed(&root.0).expect("root"));
 }
+
+/// **A failed directory sync outlives the store, until the directory goes.**
+/// A store opened again at the same path in this process keeps the failure,
+/// since nothing in its open rewrites what the failure may have dropped. A
+/// store opened after the directory was removed and made again starts clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_directory_outlives_its_store_until_it_is_removed() {
+    let root = Root::new("reopen");
+    let store = open_store(&root.shard(), FsyncMode::OnCommit);
+    spare_ready(&store).await;
+    // The vote's file sync passes and its directory sync fails.
+    sim_fs::fail_flush(&root.0, 1).expect("arm");
+    let failed = store.save_vote(2, "b2", false).await;
+    assert!(failed.is_err(), "the armed failure");
+    assert!(sim_fs::flush_failed(&root.0).expect("root"));
+    assert!(
+        store.inner.failed.lock().is_some(),
+        "the log is not poisoned"
+    );
+    let _ = store.close().await;
+    drop(store);
+
+    // Opened again in place: the open or the next vote fails.
+    let reopened = FrameStore::open(
+        &root.shard(),
+        "t/ns/raft/0",
+        frame_config(FsyncMode::OnCommit),
+    );
+    if let Ok(store) = reopened {
+        let saved = store.save_vote(3, "b3", false).await;
+        assert!(saved.is_err(), "a reopen forgot the failed sync: {saved:?}");
+        let _ = store.close().await;
+    }
+
+    crate::fs::remove_dir_all(root.shard()).expect("delete the shard");
+    crate::io::create_dir_all_durable(&root.shard()).expect("make it again");
+    let store = open_store(&root.shard(), FsyncMode::OnCommit);
+    store
+        .save_vote(3, "b3", false)
+        .await
+        .expect("a vote in the new shard");
+    store.close().await.expect("close");
+    drop(store);
+    assert!(
+        until(|| !crate::io::dir_syncs::tracked(&root.shard())).await,
+        "a closed store left its directory tracked"
+    );
+}

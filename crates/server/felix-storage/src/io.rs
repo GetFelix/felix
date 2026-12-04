@@ -30,7 +30,8 @@
 //! (`log_thread`), and on Linux the flushes can be submitted to `io_uring`
 //! instead (`uring_fsync`).
 
-mod dir_syncs;
+pub(crate) mod dir_syncs;
+pub(crate) use dir_syncs::TrackedDir;
 pub(crate) mod log_thread;
 #[cfg(all(
     target_os = "linux",
@@ -357,7 +358,8 @@ fn sync_data_unmarked(site: IoSite, file: &File) -> io::Result<()> {
 ///
 /// For a directory a log tracks (see [`track_dir_syncs`]), a sync that passes
 /// waits for every sync of the same directory that started before it ended,
-/// and fails if any sync of it has failed since the log opened. Linux reports
+/// and fails if any sync of it has failed (see [`track_dir_syncs`] for how
+/// long that lasts). Linux reports
 /// a writeback error to one fsync, so without this a sync could pass after
 /// another took the error, and its caller would vouch for an entry the
 /// kernel dropped before the other caller stopped the log.
@@ -367,10 +369,12 @@ pub(crate) fn sync_dir(path: &std::path::Path) -> io::Result<()> {
     dir_syncs::finished(path, ticket, synced)?.map_err(SyncFailure::mark)
 }
 
-/// Track the syncs of `dir`, a log's directory, from now on, forgetting any
-/// failure seen before. Called by the log that opens it.
-pub(crate) fn track_dir_syncs(dir: &std::path::Path) {
-    dir_syncs::track(dir);
+/// Track the syncs of `dir`, a log's directory, until the guard drops. Held
+/// by the log that opens it. With `keep_failure` a failed sync of `dir`
+/// earlier in this process still fails the next one; without it the log's
+/// open takes care of what that failure dropped.
+pub(crate) fn track_dir_syncs(dir: &std::path::Path, keep_failure: bool) -> TrackedDir {
+    dir_syncs::track(dir, keep_failure)
 }
 
 /// The outer error is the open, the inner one the sync.
