@@ -318,3 +318,5 @@ async fn serves_only_a_registered_in_memory_incarnation() {
         "served a durable stream's shard in memory",
     );
 }
+
+mod release;

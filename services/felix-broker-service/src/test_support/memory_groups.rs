@@ -42,6 +42,11 @@ pub(crate) struct EngineServed {
 pub(crate) const LOCAL: &str = "broker-a";
 
 pub(crate) async fn engine_served() -> EngineServed {
+    engine_served_as(LOCAL).await
+}
+
+/// [`engine_served`] for the broker named `local`.
+pub(crate) async fn engine_served_as(local: &str) -> EngineServed {
     use crate::shards::routing::EngineShards;
 
     let root = tempfile::tempdir().expect("tempdir");
@@ -72,11 +77,11 @@ pub(crate) async fn engine_served() -> EngineServed {
     let feature = felix_common::fleet::RAFT_MEMORY_SHARDS.name();
     let fleet = Arc::new(felix_common::fleet::FleetGate::new([feature]));
     let runtime =
-        GroupRuntime::start(LOCAL, Default::default(), Arc::new(NoPeers)).expect("runtime");
+        GroupRuntime::start(local, Default::default(), Arc::new(NoPeers)).expect("runtime");
     let shards = RaftShards::new(
         Arc::clone(&broker),
         runtime.clone(),
-        LOCAL.to_string(),
+        local.to_string(),
         Arc::clone(&fleet),
     );
     let lease = Arc::new(crate::cluster::lease::LeaseState::on_tokio_clock(
@@ -87,7 +92,7 @@ pub(crate) async fn engine_served() -> EngineServed {
     let fence = Arc::new(crate::shards::lifecycle::fence::ShardFence::default());
     fence.bind_lease(Arc::clone(&lease));
     let router = Arc::new(felix_router::ShardRouter::new(
-        LOCAL,
+        local,
         "us-west-2",
         felix_router::RegionRouter::new("us-west-2".to_string()),
     ));
