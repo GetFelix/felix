@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796344163877,
+  "lastUpdate": 1796347183700,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79404,6 +79404,58 @@ window.BENCHMARK_DATA = {
             "range": "9563.21",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1335888.09\nmean: 1334397.52\nstdev: 9563.21\ncv: 0.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0bf4628f2c526e49b2dcc4679b82b5509e9823d5",
+          "message": "test(cluster): check the Quorum commit contract when the leader's fsync fails (#3614)\n\nA Quorum publish under OnCommit is answered at its commit, and the commit\ncounts the copies that fsynced the entry. Two followers that sync a record\nbefore the leader's own fsync fails commit it without the leader, so the\nack is correct and the leader's copy stops. The old test asserted that the\nleader's own flush has to succeed, which the engine never promised. It\nfailed when the followers won that race.\n\nReplace it with two tests, each fixing the race with a slow fsync on one\nside. With the followers slowed, the leader's copy stops first and the\npublish fails. With the leader's failing flush slowed, the followers commit\nfirst and the publish is acked, and the new leader holds the record at its\nacked offset, also after both followers restart. Both check that the\nleader's copy stops and stays closed while its disk fails. The docs now\nstate the same contract.\n\nRefs #3381\n\nSpec-Unaffected: test and docs now match the commit contract",
+          "timestamp": "2026-12-04T01:00:08Z",
+          "tree_id": "a4f8e32fb520018b66dc9113d14439de225b9c02",
+          "url": "https://github.com/GetFelix/felix/commit/0bf4628f2c526e49b2dcc4679b82b5509e9823d5"
+        },
+        "date": 1796347182937,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 518341.1,
+            "range": "20548.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 518341.10\nmean: 525962.41\nstdev: 20548.01\ncv: 3.91%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 518341.1,
+            "range": "20548.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 518341.10\nmean: 525962.41\nstdev: 20548.01\ncv: 3.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127291.45,
+            "range": "540.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127291.45\nmean: 127112.88\nstdev: 540.54\ncv: 0.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1272914.52,
+            "range": "5405.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1272914.52\nmean: 1271128.80\nstdev: 5405.39\ncv: 0.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
