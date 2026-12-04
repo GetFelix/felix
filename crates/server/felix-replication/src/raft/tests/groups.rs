@@ -270,6 +270,38 @@ async fn an_installed_snapshot_carries_the_group_table() {
     assert_eq!(reopened.read().table(), &full_fold(below));
 }
 
+/// **A deposed leader that still names trackers installs a stream
+/// snapshot.** A partitioned leader can come back below the purge floor
+/// before its deposition is handled, so its registry still names the old
+/// term's trackers. The install replaces the table and forgets them; it
+/// must not stop the member.
+#[tokio::test]
+async fn a_deposed_member_with_tracked_groups_installs_a_stream_snapshot() {
+    let writes = writes();
+    let sender_dir = tempdir().expect("dir");
+    let (mut sender, _) = stream_machine(sender_dir.path()).await;
+    sender
+        .apply(group_entries(1, &writes))
+        .await
+        .expect("apply");
+    let built = sender
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build");
+
+    let receiver_dir = tempdir().expect("dir");
+    let (mut receiver, receiver_groups) = stream_machine(receiver_dir.path()).await;
+    receiver_groups.write().track("a", CRE, 1);
+    receiver
+        .install_snapshot(&built.meta, built.snapshot)
+        .await
+        .expect("install");
+    assert_eq!(receiver_groups.read().tracker("a"), None);
+    assert_eq!(receiver_groups.read().table(), &full_fold(&writes));
+}
+
 /// **A group entry this build cannot read stops the member** rather than
 /// leave its table unlike the others'.
 #[tokio::test]

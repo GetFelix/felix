@@ -91,10 +91,9 @@ pub(crate) enum GroupCommand {
                       answering, so a new leader keeps them and two consumers never hold \
                       one record. `leader` keeps them in the leader's memory, which saves \
                       a write on every poll; after a leader change the records it had \
-                      handed out are delivered again. This broker still writes every \
-                      claim, so a group set to `leader` behaves as `durable` for now. The \
-                      setting stays through a seek or a delete. Needs the group.manage \
-                      permission.",
+                      handed out are delivered again. A group never configured is \
+                      `leader`. The setting stays through a seek or a delete. Needs the \
+                      group.manage permission.",
         after_long_help = "Examples:
   felixctl group configure orders billing --claims durable
   felixctl group configure orders billing --claims leader --shard 2"

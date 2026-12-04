@@ -120,21 +120,33 @@ and a connection older than the last one to reclaim never takes anything back.
 Give each live process its own name: two under one name work, but the newer
 takes what the older held when it first reclaims.
 
-On a Raft shard, the default on `main`, claims survive a change of leader.
-Every poll that hands records out, and every extension, is written to the
-shard's log before the consumer gets an answer, and the new leader rebuilds the
-claims from it. A holder can still extend, acknowledge or hand back its record,
-nobody else gets it while the claim stands, and a member that reconnects with
-`reclaim` takes it back from the new leader. The new leader cannot tell how much
-of a claim's time had passed, so it gives each one its full visibility (or
-extension) again from when it takes over: a claim lapses later than the old
-leader would have let it, never sooner. Every acknowledgement is written too,
+On a Raft shard, the default on `main`, a claim is held by the shard's leader.
+A poll writes nothing to the shard's log for a first delivery, so it waits for
+a read index and no commit. When the leader changes, every record claimed and not yet
+acknowledged is handed out again at once, possibly while its old holder is
+still working on it, so a consumer has to be idempotent. The old holder can
+no longer extend its claim, and `reclaim` gets nothing back. Within one
+leader's term a record still has one holder while its claim stands. A group
+set to `durable` (`group_configure`, or `felixctl group configure --claims
+durable`) writes every claim to the log instead, so the next leader keeps them;
+each poll then waits for a commit.
+
+A new group's setting comes from the client that creates it. The Rust client
+and the bindings built on it offer `FEATURE_LEADER_CLAIMS`, so their new groups
+are `leader`. A client that does not offer it, such as one built before the
+setting existed, creates `durable` groups and keeps the claims it was built
+for. A group that exists keeps its setting whichever client polls it, so check
+with `felixctl group describe` before you point an older consumer at a `leader`
+group.
+
+Attempt counts mostly survive. A record handed out again is answered only
+once its count is in the shard's log, so the next leader counts on from it
+and the attempt bound holds. Only a first delivery goes unrecorded: after a
+change of leader such a record reports attempt 1 again. Every acknowledgement is written too,
 including one ahead of the group's position, and answered only once it is in
 the log, so a record whose ack was answered is never delivered again, whoever
-leads. Plain nacks are not written, so a new leader holds those records as
-claimed until they lapse and then delivers them again. Those rebuilt claims
-do not count against `FELIX_GROUP_MAX_IN_FLIGHT`, so the new leader keeps
-handing out new records meanwhile.
+leads. Plain nacks are not written, so a new leader delivers those records
+again at once.
 
 ## Retries and giving up
 
@@ -199,7 +211,8 @@ groups it runs. See [Authentication and RBAC](/security/authentication/#rbac-mod
   is longer) has its in-memory state dropped and rebuilt from disk on its next
   request. That redelivers anything it still had in flight and restarts attempt
   counts, the same as a leader change. A group with a claim or a delayed nack
-  still standing is kept until it lapses.
+  still standing is kept until it lapses. On a Raft shard a group that counts
+  a delivery of a record not yet finished is kept too.
 
 Group state survives a leader failover. The position and the dead-letter list
 replicate beside the shard's records, so a promoted leader resumes where the

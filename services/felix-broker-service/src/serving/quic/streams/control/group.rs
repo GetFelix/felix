@@ -140,6 +140,7 @@ pub(super) async fn group_poll(
         // Zero is the broker's own, as for a client that predates the field.
         (visibility_ms > 0)
             .then(|| Duration::from_millis(visibility_ms.min(config.group_max_visibility_ms))),
+        crate::serving::group_ops::new_claims(session.peer_features_hi),
     )
     .await;
     let records = match polled {
@@ -808,6 +809,7 @@ pub(super) async fn group_admin(
             &group,
             start,
             if_new,
+            crate::serving::group_ops::new_claims(session.peer_features_hi),
         )
         .await
         .map(|seek| Message::GroupPosition {

@@ -535,11 +535,18 @@ acknowledged to commit, with `wait_ms` 0 too. It hands out nothing above the
 commit. If that wait takes longer than an election timeout the poll is refused
 with a retryable error instead of answered without them.
 
-On a Raft stream shard a poll's claims (offsets, attempts, the member, the
-visibility) are a group entry in the shard's log, applied before the poll is
-answered, so the next leader holds them. It records them as held on a
-connection older than any of its own, so a member's first `reclaim` there takes
-them back.
+On a Raft stream shard a group's claims are held by the shard's leader, with
+the visibility as a lease, and a poll writes nothing to the log for a first
+delivery. A record handed out again is answered only once its attempt count
+is a group entry, so the next leader counts on from it. A change of leader
+hands every claimed, unacknowledged record out again, possibly while its old
+holder still works on it, and a first delivery's count can start again at 1.
+A group set to `durable` writes its claims (offsets, attempts, the member,
+the visibility) as a group entry, applied before the poll is answered, so the
+next leader holds them. It records them as held on a connection older than
+any of its own, so a member's first `reclaim` there takes them back. See
+[GroupConfigure](#groupconfigure) for the setting and the default a new group
+gets.
 
 Both fields are optional and left out when unused, so an older broker reads the
 request it always did. Only a broker that advertised `FEATURE_GROUP_CONSUMER`
@@ -686,7 +693,7 @@ lapsed claim. `owed` is the leader's memory, and starts again from zero when the
 changes leader. `in_flight` starts from the claims the new leader rebuilt.
 `claims` is how the group holds its claims on the shard (see
 [GroupConfigure](#groupconfigure)); a group that was never configured reports
-`durable`. On a shard that does not run Raft it is always `leader`.
+`leader`. On a shard that does not run Raft it is always `leader`.
 
 ### GroupConfigure
 ```
@@ -707,8 +714,25 @@ is held and two leaders of one shard must agree.
 - `leader`: claims are the leader's memory, held for the visibility timeout. A
   new leader hands out again what the old one had handed out.
 
-This broker still writes every group's claims to the log, so a group set to
-`leader` keeps that setting but behaves as `durable`.
+A new group's setting depends on the client that creates it, by its first
+poll or a `group_seek`. One that offered `FEATURE_LEADER_CLAIMS` creates a
+`leader` group. Any other client, such as one built before the setting existed
+or a wire client of your own that does not offer the bit, creates a `durable`
+group, so it keeps the claims it was built for: the setting is written in the
+same proposal as the group's creation, before anything is handed out. Only
+a stored setting counts, and it outlives a delete: a group that was set with
+`group_configure`, or created `durable`, and is deleted and created again
+keeps that setting whichever client creates it. A `leader` group created by a
+client with the bit stores nothing, so after a delete the next creator's
+default applies. A group that exists keeps its setting whichever client uses
+it. A client without the
+bit that polls a `leader` group gets leader-held claims: a change of leader
+hands out again what it holds, and its first delivery's attempt count can
+start again at 1. A group no client has created yet describes as `leader`.
+
+A switch from `leader` to
+`durable` writes the claims the leader holds, in the same proposal as the
+setting, so from the answer on the next leader holds those claims too.
 
 The setting is a group entry in the shard's Raft log and is answered with
 `group_configured` once it has applied. It is kept by name, apart from the
@@ -797,8 +821,10 @@ that lost a record could extend the claim of whoever holds it now, and keep it
 from the group should that consumer die. A record nacked with a delay is not a
 claim and cannot be extended either.
 
-On a Raft stream shard an extension is a group entry like a poll's claims, and
-the next leader holds the record for the whole extension again from when it
+On a Raft stream shard an extension moves the leader's lease and writes
+nothing; the next leader answers an extension of an old claim
+`stale_claim`. On a `durable` group it is a group entry like a poll's claims, and the
+next leader holds the record for the whole extension again from when it
 takes over. A
 group's in-flight state is not evicted while a claim stands, however long.
 
@@ -2336,6 +2362,7 @@ Bits in the extended word (see [Extended feature word](#extended-feature-word)):
 | `0x40` | `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` | Offered by a client with `FEATURE_PUBLISH_PIPELINE`, answered by a broker that grants it a window: plain acked publishes are answered as they complete, and only idempotent ones keep request order. See [answers on completion](#answers-on-completion) |
 | `0x80` | `FEATURE_SUBSCRIBE_END` | The broker honours `end` on `subscribe` and finishes such a subscription with `subscription_ended`. See [Subscribe](#subscribe) |
 | `0x100` | `FEATURE_ACK_DURABILITY` | Offered by a client and advertised by a broker: `stream_shards_view` says what an acknowledged publish to the stream means. See [AckDurability](#ackdurability) |
+| `0x200` | `FEATURE_LEADER_CLAIMS` | Offered by a client and advertised by a broker: a consumer group this client creates on a Raft shard holds `leader` claims. A group created by a client without it is `durable`. Not in the 0.8 baseline. See [GroupConfigure](#groupconfigure) |
 
 Features are advertised in **both** directions. A client offers its own in the
 `auth` it already sends:
@@ -2426,7 +2453,8 @@ ignores.
 `FEATURE_STREAM_DELETED` the second, `FEATURE_PUBLISH_WIDTH` the third,
 `FEATURE_EXPLICIT_SHARD` the fourth, `FEATURE_HEAD_TRIM` the fifth,
 `FEATURE_LEASE_TOKEN` the sixth, `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` the
-seventh, `FEATURE_SUBSCRIBE_END` the eighth and `FEATURE_ACK_DURABILITY` the ninth. The Rust constants are
+seventh, `FEATURE_SUBSCRIBE_END` the eighth, `FEATURE_ACK_DURABILITY` the ninth
+and `FEATURE_LEADER_CLAIMS` the tenth. The Rust constants are
 `FEATURE_EXTENDED` and `KNOWN_FEATURES_HI` in `felix-wire`, with
 `offer_features`, `answer_features` and `peer_features_hi` applying the rules
 above.

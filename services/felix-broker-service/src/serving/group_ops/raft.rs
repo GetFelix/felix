@@ -164,6 +164,7 @@ impl OnRaft {
         recheck: Duration,
         consumer: Option<&felix_broker::GroupConsumer>,
         visibility: Option<Duration>,
+        new_claims: felix_broker::ClaimsSetting,
     ) -> Result<Vec<GroupRecord>, ClientError> {
         let until = Instant::now() + wait;
         let mut first = true;
@@ -191,6 +192,7 @@ impl OnRaft {
                         Instant::now(),
                         consumer,
                         visibility,
+                        new_claims,
                         self.deadline(),
                     )
                     .await
@@ -334,6 +336,7 @@ impl OnRaft {
         publish_ctx: &PublishContext,
         start: StartPosition,
         if_new: bool,
+        new_claims: felix_broker::ClaimsSetting,
     ) -> Result<felix_broker::Seek, ClientError> {
         let earliest = self.log.readable_base();
         // The tail a client sees is the records' end (see `describe`); the
@@ -342,7 +345,7 @@ impl OnRaft {
         let latest = publish_ctx.engine.records_end(&self.shard, end);
         let offset = super::seek_offset(start, earliest, latest, self.key.shard)?;
         self.groups
-            .seek(&self.key, offset, if_new, self.deadline())
+            .seek(&self.key, offset, if_new, new_claims, self.deadline())
             .await
             .map_err(broker)
     }

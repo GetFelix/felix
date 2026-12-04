@@ -620,8 +620,8 @@ impl Connection {
     /// consumers never hold one record, even across a failover.
     /// [`GroupClaims::Leader`] keeps them in the leader's memory, which takes
     /// a commit off every poll; a new leader hands out again what the old one
-    /// had handed out. The broker still writes every claim, so `Leader` is
-    /// recorded and acts as `Durable` for now.
+    /// had handed out. A group never configured is `Leader`. A switch to
+    /// `Durable` writes the claims the leader holds before it answers.
     ///
     /// The setting is kept by name: a seek or a delete leaves it, and only
     /// another configure changes it. Needs the `group.manage` permission.

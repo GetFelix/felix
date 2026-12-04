@@ -1,6 +1,6 @@
 //! Consumer groups across a Raft leader change, on three real members.
 
-use felix_broker::{BrokerError, GroupConsumer, GroupKey};
+use felix_broker::{BrokerError, ClaimsSetting, GroupConsumer, GroupKey};
 
 use super::*;
 
@@ -55,6 +55,7 @@ async fn claim(
             std::time::Instant::now(),
             Some(consumer),
             None,
+            felix_broker::ClaimsSetting::Leader,
             soon(),
         )
         .await?;
@@ -79,16 +80,51 @@ async fn move_leader(members: &[Member], to: usize) {
     .await;
 }
 
+/// Set the group's claims to `durable` on `member`, its leader. A group
+/// left alone holds them `leader`, the default.
+async fn hold_claims(member: &Member, claims: ClaimsSetting) {
+    if claims == ClaimsSetting::Durable {
+        let set = member
+            .shards
+            .groups()
+            .configure(&group_key(), claims, soon())
+            .await
+            .expect("configure");
+        assert_eq!(set, claims);
+    }
+}
+
+/// `offsets` as a first delivery each.
+fn first_deliveries(offsets: &[u64]) -> Vec<(u64, u32)> {
+    offsets.iter().map(|&o| (o, 1)).collect()
+}
+
 /// **A leader change mid-claim loses no record and hands none out twice.**
-/// Claims are group entries in the shard's log, so the new leader holds them:
-/// another consumer gets none of them, the holder reclaiming gets all of them
-/// back at the same attempt, and its acks are taken. The old leader serves no
-/// group operation and holds no tracker.
+/// A `durable` group's claims are entries in the shard's log, so the new
+/// leader holds them: another consumer gets none of them, the holder
+/// reclaiming gets all of them back at the same attempt, and its acks are
+/// taken. The old leader serves no group operation and holds no tracker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_change_mid_claim_skips_nothing_and_clears_the_old_trackers() {
+    leader_change_mid_claim(ClaimsSetting::Durable, true).await;
+}
+
+/// **A leader change mid-claim redelivers a `leader` group's claims and
+/// skips nothing.** Until the hand-over writes them, a planned move loses
+/// leader-held claims as a crash does: the new leader owes the records to
+/// the whole group, each as a first delivery again, and hands each out
+/// once. The old holder's late acks are still taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_change_mid_claim_redelivers_leader_held_claims() {
+    leader_change_mid_claim(ClaimsSetting::Leader, false).await;
+}
+
+/// `kept`: whether the new leader still holds the claims.
+async fn leader_change_mid_claim(claims: ClaimsSetting, kept: bool) {
     let (_net, members, leader) = trio().await;
     let orders = key("orders", 0);
     assert_eq!(members[leader].name, "broker-a");
+    hold_claims(&members[leader], claims).await;
     let term = members[leader].shards.leading(&orders).expect("term");
     let mut offsets = Vec::new();
     for payload in [b"r0", b"r1", b"r2", b"r3", b"r4"] {
@@ -127,19 +163,34 @@ async fn a_leader_change_mid_claim_skips_nothing_and_clears_the_old_trackers() {
         "the deposed leader served a group poll"
     );
 
-    assert_eq!(
-        poll(&members[2], &other, last + 1).await.expect("poll"),
-        Vec::<u64>::new(),
-        "the new leader handed a claimed record to another consumer"
-    );
-    let back = claim(&members[2], &reclaiming_holder(), last + 1)
-        .await
-        .expect("reclaim");
-    assert_eq!(
-        back,
-        offsets.iter().map(|&o| (o, 1)).collect::<Vec<_>>(),
-        "the holder did not get its claims back at the same attempt"
-    );
+    if kept {
+        assert_eq!(
+            poll(&members[2], &other, last + 1).await.expect("poll"),
+            Vec::<u64>::new(),
+            "the new leader handed a claimed record to another consumer"
+        );
+        let back = claim(&members[2], &reclaiming_holder(), last + 1)
+            .await
+            .expect("reclaim");
+        assert_eq!(
+            back,
+            first_deliveries(&offsets),
+            "the holder did not get its claims back at the same attempt"
+        );
+    } else {
+        assert_eq!(
+            claim(&members[2], &other, last + 1).await.expect("poll"),
+            first_deliveries(&offsets),
+            "the new leader did not owe every leader-held claim to the group"
+        );
+        assert_eq!(
+            poll(&members[2], &reclaiming_holder(), last + 1)
+                .await
+                .expect("reclaim"),
+            Vec::<u64>::new(),
+            "the new leader handed a record out twice in its term"
+        );
+    }
     let groups = members[2].shards.groups();
     for &offset in &offsets {
         groups.ack(&group_key(), offset, soon()).await.expect("ack");
@@ -159,12 +210,27 @@ async fn a_leader_change_mid_claim_skips_nothing_and_clears_the_old_trackers() {
 }
 
 /// **A member that leads again after losing the shard serves the replicated
-/// claims, not a stale tracker.** It rebuilds from the group's entries, so the
-/// claims still stand against others and the holder can reclaim them.
+/// claims, not a stale tracker.** It rebuilds a `durable` group from the
+/// group's entries, so the claims still stand against others and the holder
+/// can reclaim them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_leads_again_owes_what_it_claimed_before() {
+    member_that_leads_again(ClaimsSetting::Durable, true).await;
+}
+
+/// **A member that leads again owes a `leader` group's old claims to the
+/// group.** Its old term's tracker is gone and nothing was written, so each
+/// record goes out once more as a first delivery, to whoever polls first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_leads_again_owes_its_leader_held_claims_to_the_group() {
+    member_that_leads_again(ClaimsSetting::Leader, false).await;
+}
+
+/// `kept`: whether the claims survive the two leader changes.
+async fn member_that_leads_again(claims: ClaimsSetting, kept: bool) {
     let (_net, members, leader) = trio().await;
     let orders = key("orders", 0);
+    hold_claims(&members[leader], claims).await;
     let term = members[leader].shards.leading(&orders).expect("term");
     let mut offsets = Vec::new();
     for payload in [b"r0", b"r1", b"r2"] {
@@ -187,31 +253,50 @@ async fn a_member_that_leads_again_owes_what_it_claimed_before() {
     move_leader(&members, leader).await;
 
     let other = GroupConsumer::new("p", "o", 2, false);
+    let (to_other, to_holder) = if kept {
+        (Vec::new(), offsets.clone())
+    } else {
+        (offsets.clone(), Vec::new())
+    };
     assert_eq!(
-        poll(&members[leader], &other, last + 1)
+        claim(&members[leader], &other, last + 1)
             .await
             .expect("poll"),
-        Vec::<u64>::new(),
-        "a claim did not survive two leader changes"
+        first_deliveries(&to_other),
+        "{claims:?}: another consumer's poll after two leader changes"
     );
     assert_eq!(
         poll(&members[leader], &reclaiming_holder(), last + 1)
             .await
             .expect("reclaim"),
-        offsets,
-        "the holder could not reclaim after the shard came back"
+        to_holder,
+        "{claims:?}: the holder's reclaim after the shard came back"
     );
     stop(&members).await;
 }
 
 /// **A leader that dies mid-claim loses no record and hands none out twice.**
 /// No placement move, no hand-over: the member stops and the others elect.
-/// The new leader holds the dead one's claims from the log: another consumer
-/// gets none, the holder reclaims them, and its acks are taken.
+/// The new leader holds a `durable` group's claims from the log: another
+/// consumer gets none, the holder reclaims them, and its acks are taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_killed_leader_mid_claim_skips_nothing_and_hands_out_once() {
+    killed_leader_mid_claim(ClaimsSetting::Durable).await;
+}
+
+/// **A leader that dies mid-claim redelivers a `leader` group's claims
+/// once and skips nothing.** The claims died with it: the new leader owes
+/// every record to the group as a first delivery, hands each out once, and
+/// takes the old holder's late acks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_leader_mid_claim_redelivers_leader_held_claims_once() {
+    killed_leader_mid_claim(ClaimsSetting::Leader).await;
+}
+
+async fn killed_leader_mid_claim(claims: ClaimsSetting) {
     let (net, mut members, leader) = trio().await;
     let orders = key("orders", 0);
+    hold_claims(&members[leader], claims).await;
     let term = members[leader].shards.leading(&orders).expect("term");
     let mut offsets = Vec::new();
     for payload in [b"r0", b"r1", b"r2"] {
@@ -236,18 +321,33 @@ async fn a_killed_leader_mid_claim_skips_nothing_and_hands_out_once() {
     let next = served(&members).await;
     assert!(members[next].shards.leading(&orders).expect("term") > term);
 
-    assert_eq!(
-        poll(&members[next], &other, last + 1).await.expect("poll"),
-        Vec::<u64>::new(),
-        "a claim died with the leader"
-    );
-    assert_eq!(
-        poll(&members[next], &reclaiming_holder(), last + 1)
-            .await
-            .expect("reclaim"),
-        offsets,
-        "a record was skipped after the leader died"
-    );
+    if claims == ClaimsSetting::Durable {
+        assert_eq!(
+            poll(&members[next], &other, last + 1).await.expect("poll"),
+            Vec::<u64>::new(),
+            "a claim died with the leader"
+        );
+        assert_eq!(
+            poll(&members[next], &reclaiming_holder(), last + 1)
+                .await
+                .expect("reclaim"),
+            offsets,
+            "a record was skipped after the leader died"
+        );
+    } else {
+        assert_eq!(
+            claim(&members[next], &other, last + 1).await.expect("poll"),
+            first_deliveries(&offsets),
+            "a record was skipped after the leader died"
+        );
+        assert_eq!(
+            poll(&members[next], &reclaiming_holder(), last + 1)
+                .await
+                .expect("reclaim"),
+            Vec::<u64>::new(),
+            "the new leader handed a record out twice in its term"
+        );
+    }
     let groups = members[next].shards.groups();
     for &offset in &offsets {
         groups
@@ -259,6 +359,11 @@ async fn a_killed_leader_mid_claim_skips_nothing_and_hands_out_once() {
         groups.ack(&group_key(), last + 50, soon()).await,
         Err(BrokerError::GroupOffsetNotHandedOut { .. })
     ));
+    assert_eq!(
+        poll(&members[next], &other, last + 1).await.expect("poll"),
+        Vec::<u64>::new(),
+        "an acknowledged record was handed out again"
+    );
     stop(&members).await;
 }
 
@@ -293,6 +398,7 @@ fn poll_now(
             Duration::ZERO,
             None,
             None,
+            felix_broker::ClaimsSetting::Leader,
         );
         Ok(polled.await?.iter().map(|record| record.offset).collect())
     })

@@ -35,6 +35,12 @@ payload layout and ignoring one means confidently misparsing the body.
 against an old broker loses the features the old broker did not advertise, and
 nothing else.
 
+An old client against a new broker keeps the behaviour it was built for. For
+example, a consumer group created on a Raft shard by a client that does not
+offer `FEATURE_LEADER_CLAIMS` holds `durable` claims, and only a client that
+offers it creates `leader` groups. A group that exists keeps its setting
+whichever client polls it (see [Queues](/features/queues/)).
+
 `VERSION` (1) exists for a change negotiation cannot express, such as a
 header change. Bumping it would break every client at once, and nothing has
 needed to.

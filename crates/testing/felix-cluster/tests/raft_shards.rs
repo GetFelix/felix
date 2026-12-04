@@ -1506,13 +1506,14 @@ async fn a_consumer_group_on_a_raft_shard_serves_once_the_fleet_finalizes_it() {
     assert!(drained.is_empty(), "records left after acks: {drained:?}");
 }
 
-/// **A consumer's claims survive its Raft leader dying.** Claims are group
-/// entries in the shard's log, so the member elected next hands a claimed
+/// **A durable group's claims survive its Raft leader dying.** The claims
+/// are taken while the group is leader-held, and the switch to `durable`
+/// writes them before it answers, so the member elected next hands a claimed
 /// record to nobody else, the holder can still extend it, and the holder
 /// reconnecting with `reclaim` takes it back at the same attempt.
 #[tokio::test]
 #[serial]
-async fn a_group_claim_survives_its_raft_leader_dying() {
+async fn a_durable_group_claim_survives_its_raft_leader_dying() {
     if !opted_in() {
         return;
     }
@@ -1546,6 +1547,17 @@ async fn a_group_claim_survives_its_raft_leader_dying() {
             }
         }
     }
+    let set = cluster
+        .group_configure_via(
+            &leader,
+            STREAM,
+            0,
+            "workers",
+            felix_wire::GroupClaims::Durable,
+        )
+        .await
+        .expect("set the group durable");
+    assert_eq!(set, felix_wire::GroupClaims::Durable);
 
     cluster.kill_node(&leader).expect("kill the leader");
     let survivors: Vec<String> = nodes.into_iter().filter(|node| *node != leader).collect();
@@ -1582,6 +1594,88 @@ async fn a_group_claim_survives_its_raft_leader_dying() {
             .find(|record| record.offset == h.offset)
             .unwrap_or_else(|| panic!("{} was not reclaimed: {back:?}", h.offset));
         assert_eq!(again.attempts, h.attempts, "reclaiming spent an attempt");
+    }
+}
+
+/// **A leader-held claim is handed out again when its Raft leader dies.**
+/// A group's claims are its leader's memory unless the group is set to
+/// `durable`, so the member elected next owes every claimed, unacknowledged
+/// record to the whole group at once, as a first delivery, and the old
+/// holder can no longer extend its claim. Acknowledged records stay
+/// settled.
+#[tokio::test]
+#[serial]
+async fn a_leader_held_claim_is_redelivered_when_its_raft_leader_dies() {
+    if !opted_in() {
+        return;
+    }
+    let mut cluster = Cluster::start(raft_cluster()).await.expect("start cluster");
+    cluster
+        .finalize_fleet_features(&["raft_consumer_groups"], Duration::from_secs(30))
+        .await
+        .expect("finalize the group feature");
+    let nodes = cluster.node_ids();
+    let leader = leader_among(&cluster, &nodes).await;
+    for payload in [b"one".as_slice(), b"two", b"three"] {
+        publish_acked(&cluster, &leader, payload).await;
+    }
+    // Drain whatever the stream held before ours, so the claims below are on
+    // our records.
+    let mut held = Vec::new();
+    let mut acked = Vec::new();
+    while held.len() < 2 {
+        let records = cluster
+            .group_poll_as_via(&leader, STREAM, 0, "workers", "w", false, 1)
+            .await
+            .expect("poll as a member");
+        assert!(!records.is_empty(), "ran out of records: {held:?}");
+        for record in records {
+            if [b"one".as_slice(), b"two"].contains(&record.payload.as_ref()) {
+                held.push(record);
+            } else {
+                cluster
+                    .group_ack_via(&leader, STREAM, 0, "workers", record.offset)
+                    .await
+                    .expect("ack");
+                acked.push(record.offset);
+            }
+        }
+    }
+
+    cluster.kill_node(&leader).expect("kill the leader");
+    let survivors: Vec<String> = nodes.into_iter().filter(|node| *node != leader).collect();
+    let elected = leader_among(&cluster, &survivors).await;
+
+    let extended = cluster
+        .group_extend_via(
+            &elected,
+            STREAM,
+            0,
+            "workers",
+            &held[0],
+            Duration::from_secs(60),
+        )
+        .await;
+    assert!(
+        extended.is_err(),
+        "{elected} extended a claim only the dead leader held"
+    );
+    let others = cluster
+        .group_poll_as_via(&elected, STREAM, 0, "workers", "other", false, 10)
+        .await
+        .expect("another member polls the new leader");
+    for h in &held {
+        let again = others
+            .iter()
+            .find(|record| record.offset == h.offset)
+            .unwrap_or_else(|| panic!("{} was not handed out again: {others:?}", h.offset));
+        assert_eq!(again.attempts, 1, "a first delivery's count was recorded");
+    }
+    for record in &others {
+        assert!(
+            !acked.contains(&record.offset),
+            "{elected} handed out an acknowledged record: {record:?}"
+        );
     }
 }
 

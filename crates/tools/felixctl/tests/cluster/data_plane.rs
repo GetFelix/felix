@@ -435,7 +435,7 @@ async fn groups_and_counters_against_a_cluster() {
         .await
         .ok();
     assert!(run.stdout.starts_with("SHARD"), "{}", run.stdout);
-    assert_eq!(shard0["claims"], "durable", "{}", run.stdout);
+    assert_eq!(shard0["claims"], "leader", "{}", run.stdout);
 
     // The claims setting is set on every shard and stays through a seek.
     let args = op(&[
@@ -444,14 +444,14 @@ async fn groups_and_counters_against_a_cluster() {
         "jobs",
         "billing",
         "--claims",
-        "leader",
+        "durable",
         "--json",
     ]);
     let run = env.felixctl(&cluster, &strs(&args)).await.ok();
     let shards = run.json()["shards"].as_array().cloned().unwrap_or_default();
     assert!(!shards.is_empty(), "{}", run.stdout);
     assert!(
-        shards.iter().all(|shard| shard["claims"] == "leader"),
+        shards.iter().all(|shard| shard["claims"] == "durable"),
         "{}",
         run.stdout
     );
@@ -475,7 +475,7 @@ async fn groups_and_counters_against_a_cluster() {
         .ok();
     assert_eq!(
         run.json()["shards"][0]["claims"],
-        "leader",
+        "durable",
         "{}",
         run.stdout
     );

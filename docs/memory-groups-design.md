@@ -136,7 +136,7 @@ one is seeded from the restore incarnation and the change sequence
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
 | `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:513` `engine_dispatch`) | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:128-129` `reader_and_log`, `serving/group_ops.rs:737` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:145-146` `reader_and_log`, `serving/group_ops.rs:757` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2361` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted |
@@ -559,7 +559,7 @@ or returns offsets. Today's documented behaviour is kept for each one:
 
 | Request | Today on an in-memory stream | Raft path it would reach | Decision |
 | --- | --- | --- | --- |
-| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:181-182` `None`) | `serving/group_ops/raft.rs:53` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
+| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:198-199` `None`) | `serving/group_ops/raft.rs:53` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:305-309` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
 | Trim | Not available without a log | `serving/commit_ops.rs:302` `trim_at_on_raft` | Refuse |

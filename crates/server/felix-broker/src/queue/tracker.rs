@@ -7,9 +7,11 @@
 //!
 //! **In memory.** A leader that dies loses what was in flight, and the group
 //! resumes from its durable cursor, so those records are delivered again.
-//! On a Raft shard every hand-out and extension is also a group entry, and
-//! a new leader rebuilds the claims with
-//! [`GroupTracker::restore_claim`].
+//! On a Raft shard a group set to `durable` also writes every hand-out and
+//! extension as a group entry, and a new leader rebuilds those claims with
+//! [`GroupTracker::restore_claim`]. Any group writes the count of a
+//! redelivery, which a new leader takes back with
+//! [`GroupTracker::seed_attempts`].
 //!
 //! Pure logic with the clock passed in, so every rule here is testable without
 //! waiting for one.
@@ -251,10 +253,13 @@ impl GroupTracker {
         while claim.offsets.len() < max && self.high_water < tail {
             let offset = self.high_water;
             self.high_water += 1;
-            // Already settled or in play through a predecessor's claim.
+            // Already settled or in play through a predecessor's claim. A
+            // counted record was delivered before: it is held, owed, or was
+            // given up on above, never new.
             if self.acked_ahead.contains(&offset)
                 || self.in_flight.contains_key(&offset)
                 || self.redeliver.contains(&offset)
+                || self.attempts.contains_key(&offset)
             {
                 continue;
             }
@@ -275,6 +280,24 @@ impl GroupTracker {
         // consumer asked for and would otherwise have had.
         claim.capped = max < wanted && (!self.redeliver.is_empty() || self.high_water < tail);
         claim
+    }
+
+    /// Where [`Self::ack`] of `offset` would move the cursor, without
+    /// settling anything.
+    pub(crate) fn ack_would_advance(&self, offset: u64) -> Option<u64> {
+        if offset < self.committed {
+            return None;
+        }
+        let mut to = self.committed;
+        while to == offset || self.acked_ahead.contains(&to) {
+            to += 1;
+        }
+        (to != self.committed).then_some(to)
+    }
+
+    /// Whether settling `offset` would clear a durable redrive record.
+    pub(crate) fn is_redriven(&self, offset: u64) -> bool {
+        self.redriven.contains(&offset)
     }
 
     /// Settle one offset. Returns the new committed position if it moved.
@@ -457,14 +480,9 @@ impl GroupTracker {
         }
     }
 
-    /// Whether settling `offset` would clear a durable redrive record.
-    pub(crate) fn is_redriven(&self, offset: u64) -> bool {
-        self.redriven.contains(&offset)
-    }
-
     /// Whether `offset` was handed out since its redrive, here or, as a
-    /// written claim, by an earlier leader. A dead letter and a redrive
-    /// clear the count, so any count came after them.
+    /// written claim or count, by an earlier leader. A dead letter and a
+    /// redrive clear the count, so any count came after them.
     pub(crate) fn delivered_since_redrive(&self, offset: u64) -> bool {
         self.in_flight.contains_key(&offset) || self.attempts(offset) > 0
     }
@@ -535,6 +553,63 @@ impl GroupTracker {
                 .held += 1;
             self.holders.insert(offset, holder);
         }
+    }
+
+    /// Count `offset` as delivered `attempts` times already, unless this
+    /// tracker counts it higher or it is settled. For a tracker rebuilt from
+    /// a Raft shard's table, so a retried record keeps its count across a
+    /// change of leader.
+    pub(crate) fn seed_attempts(&mut self, offset: u64, attempts: u32) {
+        let settled = (offset < self.committed && !self.redriven.contains(&offset))
+            || self.acked_ahead.contains(&offset);
+        if settled || attempts == 0 {
+            return;
+        }
+        let count = self.attempts.entry(offset).or_insert(0);
+        *count = (*count).max(attempts);
+        // Owed, since only the owed path checks the attempt bound.
+        if !self.in_flight.contains_key(&offset) {
+            self.redeliver.insert(offset);
+        }
+    }
+
+    /// Whether any unsettled record has a delivery counted.
+    pub(crate) fn counts_any(&self) -> bool {
+        !self.attempts.is_empty()
+    }
+
+    /// Every standing claim at `now` as `(offset, attempts, holder, lapses)`,
+    /// ascending by offset. A delayed nack is not a claim.
+    pub(crate) fn standing(&mut self, now: Instant) -> Vec<StandingClaim<'_>> {
+        self.expire(now);
+        self.in_flight
+            .iter()
+            .filter(|(offset, _)| !self.delayed.contains(offset))
+            .map(|(&offset, &lapses)| StandingClaim {
+                offset,
+                attempts: self.attempts(offset).max(1),
+                holder: self
+                    .holders
+                    .get(&offset)
+                    .map(|held| (&*held.member.principal, &*held.member.name)),
+                lapses,
+            })
+            .collect()
+    }
+
+    /// `(offset, attempts)` of every unsettled record delivered at least once
+    /// that no claim holds now, ascending by offset. Call after
+    /// [`Self::standing`] at the same `now`.
+    pub(crate) fn unheld_counts(&self) -> Vec<(u64, u32)> {
+        self.attempts
+            .iter()
+            .filter(|&(offset, &count)| {
+                count > 0
+                    && (!self.in_flight.contains_key(offset) || self.delayed.contains(offset))
+                    && self.in_play(*offset)
+            })
+            .map(|(&offset, &count)| (offset, count))
+            .collect()
     }
 
     /// Who holds `offset`, as `(principal, name)`, if a named member does.
@@ -770,6 +845,16 @@ pub(crate) struct Claim {
     pub(crate) dead_lettered: Vec<DeadLettered>,
     /// The in-flight cap held this claim short of what was available.
     pub(crate) capped: bool,
+}
+
+/// One claim [`GroupTracker::standing`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StandingClaim<'a> {
+    pub(crate) offset: u64,
+    pub(crate) attempts: u32,
+    /// `(principal, name)` of the named member holding it.
+    pub(crate) holder: Option<(&'a str, &'a str)>,
+    pub(crate) lapses: Instant,
 }
 
 /// A record the group has given up on.

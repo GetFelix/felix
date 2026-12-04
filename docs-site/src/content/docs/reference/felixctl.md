@@ -595,7 +595,7 @@ felixctl group seek orders billing 1500 --shard 2
 
 ### `felixctl group configure`
 
-Set how GROUP holds its claims on every shard, or on --shard. `durable` writes each claim and extension to the shard's log before answering, so a new leader keeps them and two consumers never hold one record. `leader` keeps them in the leader's memory, which saves a write on every poll; after a leader change the records it had handed out are delivered again. This broker still writes every claim, so a group set to `leader` behaves as `durable` for now. The setting stays through a seek or a delete. Needs the group.manage permission.
+Set how GROUP holds its claims on every shard, or on --shard. `durable` writes each claim and extension to the shard's log before answering, so a new leader keeps them and two consumers never hold one record. `leader` keeps them in the leader's memory, which saves a write on every poll; after a leader change the records it had handed out are delivered again. A group never configured is `leader`. The setting stays through a seek or a delete. Needs the group.manage permission.
 
 ```text
 felixctl group configure [OPTIONS] --claims <MODE> <STREAM> <GROUP>

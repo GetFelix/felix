@@ -172,8 +172,8 @@ extension is written to the shard's log before the poll or extension is
 answered, so the next leader holds it and two consumers never work one record.
 With `GroupClaims::Leader` claims are the leader's memory: a poll costs no log
 write, and after a failover the records the old leader had handed out are
-delivered again. The broker still writes every claim today, so a group set to
-`Leader` behaves as `Durable`.
+delivered again. A group never configured is `Leader`, and switching it to
+`Durable` writes the claims the leader holds before the answer.
 
 Pick `Durable` when two workers on one record would cost you, such as long jobs
 kept alive by `group_extend`. Configuring needs `group.manage`:
