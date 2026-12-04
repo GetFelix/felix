@@ -2129,6 +2129,81 @@ async fn retried_ack_of_a_redriven_record(claims: ClaimsSetting) {
     );
 }
 
+/// A retried ack with nothing to write, answered once its term is over,
+/// has seen no entry of that term apply. The first ack's entry may have
+/// been cut, so the retry is not answered from the table. The term moving
+/// on between the retry's read index and its wait is a preemption, so the
+/// retry is driven step by step.
+#[tokio::test]
+async fn an_unwritten_ack_after_its_term_ended_is_not_answered_from_the_table() {
+    let fx = fixture(5);
+    let k = key(G);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(fx.groups.dead_letter(&k, 0, later()).await.expect("dead"));
+    fx.groups.ack(&k, 1, later()).await.expect("ack");
+    assert!(fx.groups.redrive(&k, 0, later()).await.expect("redrive"));
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    // The first ack proposes its finish, which does not commit.
+    fx.set(|s| s.stalled = true);
+    let first = fx.groups.ack(&k, 0, later()).await;
+    assert!(
+        matches!(first, Err(BrokerError::WriteUnsettled { .. })),
+        "{first:?}"
+    );
+    // The retry takes a read index in the same term and finds nothing to
+    // write: the first ack settled the tracker.
+    let t1 = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(t1 + 100));
+    let (fresh, mut guard, read) = fx
+        .groups
+        .current_with(&k, Await::Own, later())
+        .await
+        .expect("current");
+    assert_eq!(read, Read::Index);
+    assert_eq!(fresh.term, t1);
+    let pending = fx
+        .groups
+        .propose_settled(&k, &mut guard, 0, Settled::Acked)
+        .await
+        .expect("settle");
+    assert!(pending.is_none(), "the retry wrote");
+
+    // Preempted here: the term ends, the successor cuts the finish, and this
+    // member leads again and proposes in the new term.
+    fx.fake().new_term();
+    fx.groups.step_down(&k, t1);
+    fx.set(|s| {
+        s.stale_leading = None;
+        s.stalled = false;
+    });
+    let t2 = fx.fake().state.lock().term();
+    fx.groups.last_proposed.lock().insert(
+        shard_id(&k),
+        Proposed {
+            term: t2,
+            index: 1_000,
+        },
+    );
+    let answered = fx
+        .groups
+        .answer_unwritten(&k, &fresh, &guard, read, 0, later())
+        .await;
+    assert!(
+        answered.is_err(),
+        "a retry answered OK for a finish that never applied"
+    );
+    let redriven = fx
+        .fake()
+        .groups
+        .read()
+        .table()
+        .group(G)
+        .is_some_and(|state| state.redriven.contains(&0));
+    assert!(redriven, "the cut finish applied");
+}
+
 /// A deposed leader's registry forgets its trackers, so nothing names one
 /// of a term it no longer leads, and a snapshot install after that finds
 /// none.
