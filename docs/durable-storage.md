@@ -805,17 +805,18 @@ Four properties:
    log opened again at the same path in the same process keeps the
    failure, since its open rewrites nothing the failure may have dropped.
    A record log's open does (it cuts a poisoned log back to its durable
-   mark), so it starts clean once the log that saw the failure is gone. A
+   mark), so it starts clean, even while a clone of the closed log lives. A
    log opened while an older one's syncs of the directory still run waits
    for them and fails with them: a closed log's clone can still sync a
    cache snapshot, and a frame log dropped without a close can still be
    in a seal. The old log's syncs keep waiting too, and a failure among
    the syncs they waited for still fails them after a new log's open
    cleared it, so a cache snapshot is never counted durable on a sync that
-   passed beside the failed one. Removing the directory, moving it aside as a
-   rotation does, or restarting the process forgets the failure. A
-   directory whose syncs never failed is forgotten when its log is
-   dropped. Without that, a vote whose sync passed after a
+   passed beside the failed one. A sync whose caller panicked before it was
+   counted as finished counts as failed. Removing the directory, moving it
+   aside as a rotation does, or restarting the process forgets the failure.
+   A directory whose syncs never failed is forgotten when the last handle
+   on its log is dropped. Without that, a vote whose sync passed after a
    seal's took the error could be granted with its rename lost, and the
    node could vote twice in one term. A frame log also poisons itself when
    a sync fails while it makes a spare, saves the vote or saves the commit
@@ -841,6 +842,13 @@ Four properties:
    > `a_cleared_failure_still_fails_a_sync_that_overlapped_it` (in
    > `io/dir_syncs/tests.rs`) open the directory again while an old log's
    > sync that passed waits on, or has yet to see, one that failed.
+   > `a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean` (in
+   > `disk_log/tests/flush_failures.rs`) reopens a poisoned record log while
+   > a clone of it lives, and
+   > `an_old_logs_syncs_are_tracked_after_a_newer_log_goes` and
+   > `a_sync_dropped_before_it_finished_counts_as_failed` (in
+   > `io/dir_syncs/tests.rs`) cover a closed log's syncs and a sync dropped
+   > before it finished.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.

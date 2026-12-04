@@ -621,3 +621,33 @@ async fn a_reopened_log_waits_for_an_old_clones_failed_sync() {
     assert!(sim_fs::flush_failed(&sim.0).expect("root"));
     drop(old);
 }
+
+/// **A log opened over a closed, poisoned one starts clean while a clone
+/// of it lives.** The old log's directory sync failed and poisoned it, and
+/// the new log's open cuts back to the durable mark, so that open must not
+/// fail on the old failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean() {
+    let sim = Sim::new("reopen-poisoned", 0);
+    let old = DiskLog::open(sim.dir(), KEY, config()).expect("open");
+    old.save_vote(1, "b1", false).await.expect("a first vote");
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    crate::io::sync_dir(&sim.dir()).expect_err("the armed failure");
+    old.save_vote(2, "b2", false)
+        .await
+        .expect_err("a vote after the failure");
+    assert!(old.is_poisoned(), "the log is not poisoned");
+    let _ = old.close().await;
+
+    let reopened = DiskLog::open(sim.dir(), KEY, config());
+    let reopened = match reopened {
+        Ok(log) => log,
+        Err(error) => panic!("a clean reopen failed on the old log's failure: {error}"),
+    };
+    reopened
+        .save_vote(3, "b3", false)
+        .await
+        .expect("a vote in the reopened log");
+    assert!(sim_fs::flush_failed(&sim.0).expect("root"));
+    drop(old);
+}
