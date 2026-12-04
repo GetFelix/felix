@@ -120,16 +120,6 @@ test("a publish refusal carries its reason and fields", () => {
   assert.equal(forgotten.expected, undefined);
 });
 
-test("a trim the client would not send is a TrimError", () => {
-  const err = errors.typed(
-    native("FELIX_TRIM: this broker does not support head trims"),
-  );
-  assert.ok(err instanceof errors.TrimError);
-  assert.ok(err instanceof errors.FelixError);
-  assert.equal(err.kind, "FELIX_TRIM");
-  assert.equal(err.retryable, false);
-});
-
 test("a cursor error carries where to resume and the trim's headers", () => {
   const trimmed = errors.typed(
     native(

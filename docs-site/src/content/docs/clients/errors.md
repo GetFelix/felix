@@ -69,7 +69,6 @@ These come from the client, before or after the broker is involved.
 | An idempotent producer was refused | `PublishRefused` | `PublishRefusedError` with `reason` | n/a | n/a |
 | A subscription fell behind and records were dropped | `SubscriptionLagged` | n/a, the client resubscribes | n/a | n/a |
 | A commit was refused before it was sent | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `InvalidArgument` | same |
-| A head trim was refused before it was sent | `TrimError` | `TrimError` | `Unsupported` | `FELIX_STATUS_UNSUPPORTED` |
 | A bad argument | an `anyhow` error | `ValueError` in Python, `InvalidArgumentError` in TypeScript | `InvalidArgument` | `FELIX_STATUS_INVALID_ARGUMENT` |
 | The call was cancelled | the future is dropped | n/a | `OperationCanceledException` | `FELIX_STATUS_CANCELLED` |
 

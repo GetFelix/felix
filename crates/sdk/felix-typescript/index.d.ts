@@ -288,11 +288,6 @@ export declare class EventCountError extends CommitError {
   readonly count: number;
 }
 
-/**
- * A head trim was refused before it was sent: the broker does not support
- * them. Retrying will not help.
- */
-export declare class TrimError extends FelixError {}
 
 /**
  * The broker would not append an idempotent publish, and said why. Nothing was
@@ -1483,10 +1478,8 @@ export declare class Client {
    * when the tail matches. Needs `stream.trim`, and a durable stream without
    * atomic commits.
    *
-   * Rejects with a `TrimError`, sending nothing, when the broker does not
-   * support head trims. A trim that timed out rejects with an
-   * `OutcomeUnknownError`: it may have landed, and sending it again then
-   * resolves with the current tail.
+   * A trim that timed out rejects with an `OutcomeUnknownError`: it may have
+   * landed, and sending it again then resolves with the current tail.
    */
   trimBefore(
     tenantId: string,

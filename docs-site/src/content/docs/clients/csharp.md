@@ -806,7 +806,6 @@ Every other refusal is a `FelixException` whose `Status` says what to do next:
 
 | Status | Meaning | Retry |
 | --- | --- | --- |
-| `Unsupported` | the broker did not advertise head trims; nothing was sent | never |
 | `Error` | the fleet has not finalized head trims (`feature_not_enabled`), the stream holds atomic commits, `before` is past `expectedOffset`, or the stream is not durable; the message names which | not until fixed |
 | `Auth` | the token lacks `stream.trim` | never |
 | `OutcomeUnknown` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |

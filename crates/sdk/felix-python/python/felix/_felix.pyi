@@ -156,9 +156,6 @@ class EventCountError(CommitError):
 
     count: int
 
-class TrimError(FelixError):
-    """A head trim was refused before it was sent: the broker does not support them."""
-
 class PublishRefusedError(FelixError):
     """The broker would not append an idempotent publish. Nothing was written."""
 

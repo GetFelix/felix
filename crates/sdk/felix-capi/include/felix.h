@@ -1104,9 +1104,9 @@ typedef void (*FelixTrimCallback)(void *user_data,
 // idempotent.
 #define FELIX_STATUS_OUTCOME_UNKNOWN 27
 
-// The broker does not advertise atomic commits or head trims, so the call
-// was not sent; retrying the same call will not help. Other missing broker
-// features are still reported as `FELIX_STATUS_ERROR`.
+// The broker does not advertise record headers, so the call was not sent;
+// retrying the same call will not help. Other missing broker features are
+// still reported as `FELIX_STATUS_ERROR`.
 #define FELIX_STATUS_UNSUPPORTED 28
 
 // Only records published after the subscription is made.
@@ -3378,10 +3378,9 @@ FelixStatus felix_client_connections_per_node(const struct FelixClient *client,
 // `trimmed` true with `has_offset` false, but only when the tail matches.
 //
 // Needs the `stream.trim` permission (`FELIX_STATUS_AUTH` without it) and a
-// durable stream without atomic commits. A broker that does not advertise
-// head trims completes the call with `FELIX_STATUS_UNSUPPORTED`, sending
-// nothing. Other refusals, such as a fleet that has not finalized head trims,
-// are `FELIX_STATUS_ERROR` with the broker's reason in the message.
+// durable stream without atomic commits. Other refusals, such as a fleet that
+// has not finalized head trims, are `FELIX_STATUS_ERROR` with the broker's
+// reason in the message.
 //
 // A write: cancelled after it may have been sent, or when the broker stopped
 // waiting for it, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. The trim

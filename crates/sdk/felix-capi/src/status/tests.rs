@@ -97,12 +97,6 @@ fn a_publish_whose_ack_was_lost_is_outcome_unknown() {
 }
 
 #[test]
-fn a_trim_the_client_would_not_send_is_unsupported() {
-    let unsupported = anyhow::Error::from(felix_client::TrimError::Unsupported).context("trim");
-    assert_eq!(classify(&unsupported), FELIX_STATUS_UNSUPPORTED);
-}
-
-#[test]
 fn record_header_refusals_are_classified() {
     use felix_client::RecordHeadersError;
     let unsupported = anyhow::Error::from(RecordHeadersError::Unsupported).context("publish");

@@ -171,12 +171,6 @@ fn a_publish_refusal_is_its_own_class_and_keeps_its_reason() {
 }
 
 #[test]
-fn a_trim_the_client_would_not_send_is_its_own_class() {
-    let err = anyhow::Error::from(felix_client::TrimError::Unsupported).context("trim_before");
-    assert_eq!(classify(&err).kind, Kind::Trim);
-}
-
-#[test]
 fn a_cursor_error_keeps_where_to_resume() {
     let err: anyhow::Error = felix_client::SubscribeCursorError {
         reason: felix_wire::CursorErrorReason::TooOld,

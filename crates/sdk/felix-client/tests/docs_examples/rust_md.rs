@@ -814,7 +814,7 @@ mod trimming_a_shard_s_head_1 {
 
     async fn example(client: &Client, floor: u64, mut next: u64) -> Result<()> {
         use anyhow::bail;
-        use felix_client::{BrokerError, ConditionalTrim, RetryClass, TrimError};
+        use felix_client::{BrokerError, ConditionalTrim, RetryClass};
 
         // `next` is the shard's next offset as this writer last saw it, and `floor`
         // the first offset it still needs. `floor` can be at most `next`.
@@ -833,7 +833,6 @@ mod trimming_a_shard_s_head_1 {
             Ok(ConditionalTrim::Refused { tail }) => {
                 bail!("the shard moved on; its next offset is {tail}")
             }
-            Err(err) if err.is::<TrimError>() => bail!("this broker cannot trim: {err}"),
             Err(err) => match err.downcast_ref::<BrokerError>() {
                 // The broker stopped waiting. The trim may have landed.
                 Some(refusal) if matches!(refusal.retry, RetryClass::OutcomeUnknown) => {
