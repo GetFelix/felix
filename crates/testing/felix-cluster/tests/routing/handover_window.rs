@@ -155,8 +155,8 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
     let measured = log.measure();
     println!(
         "handover window: move {measured}, handed over after {handed_over:?}, \
-         first group ack on the new leader after {:?} ({} retried, {} of them stalled)",
-        group.landed_after, group.retried, group.stalled
+         first group ack on the new leader after {:?} ({} retried, {} redirected, {} stalled)",
+        group.landed_after, group.retried, group.redirected, group.stalled
     );
     let got = read_whole_log(&cluster, &destination).await;
     log.assert_contract(&got);
@@ -277,6 +277,9 @@ struct GroupCall {
     /// From the hand-over seen to the first ack that landed.
     landed_after: Duration,
     retried: usize,
+    /// Retries told the shard is still led elsewhere: placement names the
+    /// destination before its group has handed leadership over.
+    redirected: usize,
     /// Retries that were `ProposalsStalled`: a read-index round that found
     /// no majority for the whole read bound.
     stalled: usize,
@@ -291,7 +294,7 @@ async fn group_call_after_hand_over(cluster: &Cluster, leader: &str) -> GroupCal
     let client = felix_cluster::client::connect(addr, &cluster.tenant_id, &cluster.client_token())
         .await
         .expect("connect to the new leader");
-    let (mut retried, mut stalled) = (0, 0);
+    let (mut retried, mut redirected, mut stalled) = (0, 0, 0);
     let mut refused = |err: anyhow::Error, what: &str| {
         assert!(
             answer(&err) == Answer::Retryable && started.elapsed() < Duration::from_secs(60),
@@ -299,6 +302,12 @@ async fn group_call_after_hand_over(cluster: &Cluster, leader: &str) -> GroupCal
             describe(&err)
         );
         retried += 1;
+        if err
+            .chain()
+            .any(|cause| cause.is::<felix_client::NotLeaderError>())
+        {
+            redirected += 1;
+        }
         if format!("{err:#}").contains("has not settled a batch") {
             stalled += 1;
         }
@@ -335,6 +344,7 @@ async fn group_call_after_hand_over(cluster: &Cluster, leader: &str) -> GroupCal
     GroupCall {
         landed_after: started.elapsed(),
         retried,
+        redirected,
         stalled,
     }
 }
@@ -557,6 +567,14 @@ pub(super) enum Answer {
 pub(super) fn answer(err: &anyhow::Error) -> Answer {
     if felix_client::outcome_unknown(err) {
         return Answer::OutcomeUnknown;
+    }
+    // A single-broker connection answers a shard led elsewhere with this,
+    // uncoded: nothing was applied, and the leader it names takes it.
+    if err
+        .chain()
+        .any(|cause| cause.is::<felix_client::NotLeaderError>())
+    {
+        return Answer::Retryable;
     }
     match err
         .chain()
