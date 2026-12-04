@@ -100,10 +100,9 @@ and nothing is written. It is never wrapped onto another shard. The same goes
 for `publish_if_on_shard` and the commits below.
 
 The batch is a binary frame that carries the shard in the `EXT_PUBLISH_SHARD`
-extension, so it goes at the same throughput as any other publish. It needs a
-broker that answered that extension when the client connected, and otherwise
-fails without sending anything: a broker that did not would write the
-batch to the shard its key hashes to, or shard 0. `publish_if_on_shard` and
+extension, so it goes at the same throughput as any other publish. Every 0.8
+broker takes it, and the client refuses a broker that does not when it
+connects. `publish_if_on_shard` and
 the commits below name their shard with `FEATURE_EXPLICIT_SHARD`. Caches take
 no shard: a cache value is found
 by hashing its key on every read.

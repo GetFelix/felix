@@ -166,8 +166,7 @@ if [ "$rf" = mem ]; then
     || { echo "::error::$side $cell round $round: the harness did not create perf in memory" >&2; exit 1; }
   serving=$(find "$work" -type f -name broker.log -exec cat {} + 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep 'in-memory shard serving' || true)
   grouped=$(grep -cE 'memory_group(=|":)true' <<<"$serving" || true)
-  # Served by the Raft engine itself once the fleet finalized raft_memory_shards;
-  # the rest went through shards::memory and the fence.
+  # Every in-memory shard on a Raft broker is served by the engine itself.
   on_engine=$(grep -cE 'engine(=|":)"raft"' <<<"$serving" || true)
   echo "memory check: $side $cell round $round: stream perf durable: false, $grouped in-memory shard opens as memory groups, $on_engine served by the Raft engine"
   case "${engine:-default}:$grouped" in

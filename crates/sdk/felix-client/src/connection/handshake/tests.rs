@@ -303,3 +303,58 @@ async fn a_draining_or_overloaded_refusal_is_not_an_auth_error() -> Result<()> {
     }
     Ok(())
 }
+
+/// **A broker that does not answer `EXT_PUBLISH_SHARD` is below the
+/// baseline**: the client refuses it at the handshake, so a named-shard
+/// publish never has to check per stream.
+#[tokio::test]
+async fn an_auth_ok_without_the_named_shard_extension_is_refused() -> Result<()> {
+    let (server_config, cert) = build_server_config()?;
+    let server = QuicServer::bind(
+        "127.0.0.1:0".parse()?,
+        server_config,
+        TransportConfig::default(),
+    )?;
+    let addr = server.local_addr()?;
+    let task = tokio::spawn(async move {
+        while let Ok(connection) = server.accept().await {
+            tokio::spawn(async move {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let mut scratch = BytesMut::new();
+                    let _ = read_message(&mut recv, &mut scratch).await;
+                    let mut answer = felix_wire::baseline_auth_ok();
+                    if let Message::AuthOk {
+                        server_flags,
+                        server_flags_ext,
+                        ..
+                    } = &mut answer
+                    {
+                        *server_flags &= !felix_wire::FLAG_EXTENDED;
+                        *server_flags_ext = None;
+                    }
+                    let _ = write_message(&mut send, answer).await;
+                }
+            });
+        }
+    });
+    let connected = timeout(
+        Duration::from_secs(5),
+        Connection::connect_with_transport(
+            addr,
+            "localhost",
+            build_client_config(cert)?,
+            TransportConfig::default(),
+        ),
+    )
+    .await?;
+    task.abort();
+    let err = match connected {
+        Ok(_) => anyhow::bail!("a broker without EXT_PUBLISH_SHARD was accepted"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("flags_ext 0x00000002"),
+        "{err:#}"
+    );
+    Ok(())
+}

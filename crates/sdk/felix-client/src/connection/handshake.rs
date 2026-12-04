@@ -40,8 +40,8 @@ impl Credentials {
             flags: felix_wire::KNOWN_FLAGS
                 & !felix_wire::FLAG_EVENT_BATCH_PUBLISHER
                 & !felix_wire::FLAG_EVENT_BATCH_TIMESTAMPS,
-            // Costs nothing until a publish names a shard.
-            flags_ext: felix_wire::EXT_PUBLISH_SHARD,
+            // Every 0.8 broker answers these, and one that does not is refused.
+            flags_ext: felix_wire::BROKER_BASELINE_FLAGS_EXT,
         }
     }
 
@@ -229,12 +229,14 @@ async fn authenticate_stream(
                 server_flags,
                 server_features,
                 server_features_hi,
+                server_flags_ext,
             );
-            if missing != (0, 0, 0) {
-                let (flags, features, features_hi) = missing;
+            if missing != (0, 0, 0, 0) {
+                let (flags, features, features_hi, flags_ext) = missing;
                 return Err(anyhow::anyhow!(
                     "broker does not advertise the 0.8 baseline: missing flags {flags:#06x}, \
-                     features {features:#010x}, features_hi {features_hi:#010x}"
+                     features {features:#010x}, features_hi {features_hi:#010x}, \
+                     flags_ext {flags_ext:#010x}"
                 ));
             }
             Ok(Negotiated {

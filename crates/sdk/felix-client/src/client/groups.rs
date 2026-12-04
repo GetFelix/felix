@@ -755,15 +755,31 @@ impl Connection {
         let frame = message
             .encode()
             .with_context(|| format!("encode {what} request"))?;
-        write_frame_parts(&mut send, &frame)
+        let sent = write_frame_parts(&mut send, &frame)
             .await
-            .with_context(|| format!("send {what} request"))
-            .map_err(lost)?;
+            .with_context(|| format!("send {what} request"));
         let mut scratch = BytesMut::with_capacity(64 * 1024);
-        let answer =
-            read_message_with_limit(&mut recv, &mut scratch, self.runtime_config.max_frame_bytes)
-                .await
-                .map_err(lost)?;
+        let answer = match sent {
+            Ok(()) => read_message_with_limit(
+                &mut recv,
+                &mut scratch,
+                self.runtime_config.max_frame_bytes,
+            )
+            .await
+            .map_err(lost)?,
+            // A broker that refuses a frame for its size stops reading it,
+            // which fails the write; its refusal is what to report.
+            Err(err) => match refusal_after_failed_write(
+                &mut recv,
+                &mut scratch,
+                self.runtime_config.max_frame_bytes,
+            )
+            .await
+            {
+                Some(refusal) => Some(refusal),
+                None => return Err(lost(err)),
+            },
+        };
         let _ = send.finish();
         match answer {
             Some(Message::Error {
@@ -1018,6 +1034,23 @@ fn dead_letter_change_refusal(redrive: bool) -> &'static str {
         "group redrive refused"
     } else {
         "group discard refused"
+    }
+}
+
+/// How long a failed write waits for the refusal that explains it.
+const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The coded `error` a broker sent before it stopped reading a request, if
+/// it sent one.
+async fn refusal_after_failed_write(
+    recv: &mut quinn::RecvStream,
+    scratch: &mut BytesMut,
+    max_frame_bytes: usize,
+) -> Option<Message> {
+    let read = read_message_with_limit(recv, scratch, max_frame_bytes);
+    match tokio::time::timeout(REFUSAL_WAIT, read).await {
+        Ok(Ok(Some(refusal @ Message::Error { code: Some(_), .. }))) => Some(refusal),
+        _ => None,
     }
 }
 

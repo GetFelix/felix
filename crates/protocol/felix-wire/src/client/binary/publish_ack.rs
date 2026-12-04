@@ -287,6 +287,7 @@ pub fn decode_publish_ack(frame: &Frame) -> Result<PublishAck> {
         Some(ErrorDetail {
             reason: (!reason.is_empty()).then_some(reason),
             retry_after_ms: (retry_after_ms != 0).then_some(retry_after_ms),
+            limit_bytes: None,
         })
     } else {
         None

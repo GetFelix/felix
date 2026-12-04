@@ -25,8 +25,9 @@ pub(crate) fn set_raft_without_groups(engine: &StreamEngine, broker: &Arc<Broker
 }
 
 /// A cluster broker whose Raft engine serves in-memory stream shards: the
-/// fleet has finalized `raft_memory_shards` when `finalized`, the lease
-/// holds, and stream `ticks` of tenant `t1` is registered in memory.
+/// lease holds, and stream `ticks` of tenant `t1` is registered in memory.
+/// Its fleet gate has finalized nothing, as before the registration's
+/// answer arrives.
 pub(crate) struct EngineServed {
     pub(crate) broker: Arc<Broker>,
     pub(crate) shards: Arc<RaftShards>,
@@ -40,7 +41,12 @@ pub(crate) struct EngineServed {
 
 pub(crate) const LOCAL: &str = "broker-a";
 
-pub(crate) async fn engine_served(finalized: bool) -> EngineServed {
+pub(crate) async fn engine_served() -> EngineServed {
+    engine_served_as(LOCAL).await
+}
+
+/// [`engine_served`] for the broker named `local`.
+pub(crate) async fn engine_served_as(local: &str) -> EngineServed {
     use crate::shards::routing::EngineShards;
 
     let root = tempfile::tempdir().expect("tempdir");
@@ -70,15 +76,12 @@ pub(crate) async fn engine_served(finalized: bool) -> EngineServed {
     let broker = Arc::new(broker);
     let feature = felix_common::fleet::RAFT_MEMORY_SHARDS.name();
     let fleet = Arc::new(felix_common::fleet::FleetGate::new([feature]));
-    if finalized {
-        fleet.restart([feature]);
-    }
     let runtime =
-        GroupRuntime::start(LOCAL, Default::default(), Arc::new(NoPeers)).expect("runtime");
+        GroupRuntime::start(local, Default::default(), Arc::new(NoPeers)).expect("runtime");
     let shards = RaftShards::new(
         Arc::clone(&broker),
         runtime.clone(),
-        LOCAL.to_string(),
+        local.to_string(),
         Arc::clone(&fleet),
     );
     let lease = Arc::new(crate::cluster::lease::LeaseState::on_tokio_clock(
@@ -89,7 +92,7 @@ pub(crate) async fn engine_served(finalized: bool) -> EngineServed {
     let fence = Arc::new(crate::shards::lifecycle::fence::ShardFence::default());
     fence.bind_lease(Arc::clone(&lease));
     let router = Arc::new(felix_router::ShardRouter::new(
-        LOCAL,
+        local,
         "us-west-2",
         felix_router::RegionRouter::new("us-west-2".to_string()),
     ));
@@ -150,14 +153,10 @@ pub(crate) fn ticks_on(leader: &str, generation: u64) -> crate::shards::watch::S
 
 impl EngineServed {
     /// One feed pass's in-memory shards, as the feed hands them over.
-    pub(crate) async fn feed(&self, of: &[crate::shards::watch::ShardAssignment]) -> bool {
+    pub(crate) async fn feed(&self, of: &[crate::shards::watch::ShardAssignment]) {
         use crate::shards::routing::EngineShards;
         let fed: felix_common::random::HashMap<_, _> =
             of.iter().map(|a| (a.key.clone(), a.clone())).collect();
-        let runs = self.shards.runs_memory() == Some(true);
-        if runs {
-            self.shards.serve_memory(&fed).await;
-        }
-        runs
+        self.shards.serve_memory(&fed).await;
     }
 }

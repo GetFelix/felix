@@ -195,6 +195,11 @@ export interface ErrorDetail {
    * `retry` for a shard that is `moving`.
    */
   retry_after_ms?: number;
+  /**
+   * For `limit_exceeded` with reason `frame_too_large`: the broker's frame
+   * limit, in bytes.
+   */
+  limit_bytes?: number;
 }
 
 /** Base class for every error this client raises. */
@@ -1224,8 +1229,7 @@ export declare class Client {
   /**
    * Publish `payloads` (at least one) as one batch to the named shard, rather
    * than the shard a key would hash to. A shard the stream does not have is
-   * refused with `invalid_request` and nothing is written; a broker that does
-   * not answer `EXT_PUBLISH_SHARD` rejects the call without sending anything.
+   * refused with `invalid_request` and nothing is written.
    * Resolves to the batch's first log offset, or `null` as `publish` does.
    */
   publishOnShard(

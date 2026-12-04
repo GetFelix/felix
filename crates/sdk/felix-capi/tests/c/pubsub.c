@@ -3924,16 +3924,18 @@ static long no_commit_requests(const struct fixture *f) {
 }
 
 /* A client refuses a broker that does not advertise the 0.8 baseline, which
-   includes FEATURE_ATOMIC_COMMIT: connecting to one that advertised nothing
-   fails, and nothing reaches it. The commit that succeeds against a baseline
+   includes FEATURE_ATOMIC_COMMIT and EXT_PUBLISH_SHARD: connecting to one that
+   advertised nothing fails, and nothing reaches it. The commit that succeeds against a baseline
    broker is in commits(). */
 static void commits_negotiated(const struct fixture *f, const char *run) {
   if (!f->no_commit_addrs[0] || !f->control_url[0]) {
     SKIP("commit.negotiated", "the fixture file has no no_commit_addrs or control_url");
+    SKIP("explicit_shard.negotiated", "the fixture file has no no_commit_addrs or control_url");
     return;
   }
   FelixClient *client = NULL;
   SCENARIO_BEGIN("commit.negotiated");
+  SCENARIO_BEGIN("explicit_shard.negotiated");
   (void)run;
   FelixStatus status =
       connect_sync(f->no_commit_addrs, f->tenant, f->token, f->ca_file, &client);
@@ -3944,6 +3946,7 @@ static void commits_negotiated(const struct fixture *f, const char *run) {
   }
   long sent = no_commit_requests(f);
   CHECK(sent == 0, "the broker below the baseline was sent %ld commits or state reads", sent);
+  SCENARIO_END("explicit_shard.negotiated");
   SCENARIO_END("commit.negotiated");
 }
 

@@ -121,7 +121,6 @@ async fn a_forward_to_an_engine_served_in_memory_shard_lands_in_its_group() {
     );
     let mut assignment = crate::test_support::memory_groups::ticks_on(LOCAL, GENERATION);
     assignment.key = key.clone();
-    assert_eq!(shards.runs_memory(), Some(true));
     shards
         .serve_memory(&[(key.clone(), assignment)].into_iter().collect())
         .await;

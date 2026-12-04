@@ -79,8 +79,7 @@ pub(crate) struct FinalizeQuery {
 ///
 /// # Errors
 /// - 409 when a serving broker lacks the feature, no broker is serving, a
-///   feature it needs is not enabled yet, a control-plane member runs an
-///   older build (`raft_memory_shards`), or the name is `peer_election`,
+///   feature it needs is not enabled yet, or the name is `peer_election`,
 ///   `start_holders` or `non_voting`, which brokers report but operators
 ///   cannot enable.
 /// - 500 when the store cannot be read or written.
@@ -119,16 +118,13 @@ pub(crate) async fn finalize_fleet_feature(
         &feature,
         crate::cluster::fleet::ELECTION_METADATA_LEVEL_READY,
     );
-    let members =
-        crate::cluster::fleet::check_members(&feature, state.store.every_member_current().await);
 
     if query.dry_run {
         let enabled = already.contains(&feature);
         let would_enable = enabled
             || (requires.is_empty()
                 && crate::cluster::fleet::check_finalize(&nodes, &feature).is_ok()
-                && election.is_ok()
-                && members.is_ok());
+                && election.is_ok());
         return Ok(Json(FleetFinalizeResponse {
             feature,
             dry_run: true,
@@ -146,7 +142,7 @@ pub(crate) async fn finalize_fleet_feature(
         ref other => api_internal("finalize a fleet feature", other),
     })?;
     if !already.contains(&feature) {
-        election.and(members).map_err(|err| match err {
+        election.map_err(|err| match err {
             StoreError::Conflict(ref message) => api_conflict("conflict", message),
             ref other => api_internal("finalize a fleet feature", other),
         })?;

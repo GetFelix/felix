@@ -93,8 +93,9 @@ of one.
 
 An acknowledged batch carries a `request_id` and is answered with a binary ack
 that names it. To pick the shard directly instead of hashing a key, a client
-that negotiated `EXT_PUBLISH_SHARD` sends the shard in the frame; a shard the
-stream does not have is refused with `invalid_request`.
+sends the shard in the frame under `EXT_PUBLISH_SHARD`, which every 0.8 broker
+answers to a client that offers it; a shard the stream does not have is
+refused with `invalid_request`.
 
 **Example usage**:
 
