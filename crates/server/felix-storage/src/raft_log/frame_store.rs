@@ -829,11 +829,12 @@ impl FrameStore {
     }
 
     /// Wait until the commit file holds the id in memory: `save_committed`
-    /// writes it behind the call.
-    /// Panics after ten seconds, so a write that never comes fails the test.
+    /// writes it behind the call. Panics after ten seconds of wall time
+    /// (paused test time would race past a write on the blocking pool), so
+    /// a write that never comes fails the test.
     #[cfg(test)]
     pub(crate) async fn commit_written(&self) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             {
                 let committed = self.inner.committed.lock();
@@ -842,7 +843,7 @@ impl FrameStore {
                 }
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
+                std::time::Instant::now() < deadline,
                 "{}: the commit was never written",
                 self.inner.label
             );
