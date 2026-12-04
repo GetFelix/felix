@@ -115,9 +115,10 @@ pub struct SyncPoint {
 }
 
 impl SyncPoint {
-    /// Sync the segment's data.
+    /// Sync the segment's data. Tagged as a segment flush, as a record
+    /// segment's is, so a test fault aimed at segment flushes takes it.
     pub fn sync(&self) -> std::io::Result<()> {
-        crate::io::sync_data(&self.file)
+        crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file)
     }
 
     /// The pending seal this point captured, if any.
@@ -128,7 +129,7 @@ impl SyncPoint {
     /// Sync the segment the captured seal retired, whole.
     pub fn sync_sealed(&self) -> std::io::Result<()> {
         match &self.seal {
-            Some((_, file)) => crate::io::sync_data(file),
+            Some((_, file)) => crate::io::sync_data_at(crate::io::IoSite::Segment, file),
             None => Ok(()),
         }
     }

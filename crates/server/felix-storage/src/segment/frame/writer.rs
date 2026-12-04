@@ -365,7 +365,7 @@ impl FrameWriter {
     /// Make every written frame durable. A failure poisons the writer.
     pub fn sync(&mut self) -> Result<()> {
         self.check_usable()?;
-        if let Err(err) = sync_data(&self.file) {
+        if let Err(err) = crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file) {
             self.poisoned = Some(format!("frame sync failed: {err}"));
             return Err(StorageError::SyncFailed(err.to_string()));
         }

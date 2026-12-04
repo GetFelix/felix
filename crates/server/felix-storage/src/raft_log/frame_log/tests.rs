@@ -746,6 +746,32 @@ fn a_crash_with_a_seal_pending_keeps_the_new_segment() {
     assert_eq!(entries(&log, 1, last + 1), history(1, last));
 }
 
+/// **The flushes that make appends durable are segment flushes**, as a
+/// record segment's are, so a test fault aimed at segment flushes
+/// (`fsync_to=segments`) takes them: the sealed segment's, the active
+/// one's, and a sync of the log itself.
+#[test]
+fn appends_are_made_durable_by_segment_flushes() {
+    use crate::io::{IoSite, SYNC_SITES};
+    let take = || SYNC_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    roll_pending(&mut log, &history(4, 40));
+    let point = log.sync_point().expect("point");
+    assert!(point.seal().is_some(), "no seal pending");
+    take();
+    point.sync_sealed().expect("sync the sealed segment");
+    assert_eq!(take(), [IoSite::Segment]);
+    point.sync().expect("sync the active segment");
+    assert_eq!(take(), [IoSite::Segment]);
+    log.sync().expect("sync");
+    assert!(
+        take().contains(&IoSite::Segment),
+        "a sync of the log made no segment flush"
+    );
+}
+
 /// **A provisional segment the open cannot read stays, and the open fails.**
 /// Taking it for headerless would remove the entries it holds.
 #[cfg(unix)]
