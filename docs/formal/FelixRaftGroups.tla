@@ -221,6 +221,7 @@ CONSTANTS
     ClaimsDurable,   \* the group's setting at the start
     MaxAttempts,     \* deliveries before a record is dead-lettered
     MaxRefusals,     \* refused proposals and unsettled seeks or deletes
+    MaxAckRetries,   \* acks a tracker takes again after taking them once
     MaxSwitches,     \* changes of the setting
     MaxTransfers,    \* planned leadership transfers
     CreationCheck,
@@ -260,6 +261,7 @@ ASSUME
     /\ Claims \in BOOLEAN /\ ClaimsDurable \in BOOLEAN
     /\ MaxAttempts \in Nat /\ MaxAttempts > 0
     /\ MaxRefusals \in Nat /\ MaxSwitches \in Nat /\ MaxTransfers \in Nat
+    /\ MaxAckRetries \in Nat
     /\ KeepTrackerInTerm \in BOOLEAN /\ UntrackOnSeek \in BOOLEAN
     /\ ClaimBeforeAnswer \in BOOLEAN /\ SeedAttemptsFromClaims \in BOOLEAN
     /\ DrainBeforeFlush \in BOOLEAN /\ DurableAfterUnfence \in BOOLEAN
@@ -292,7 +294,7 @@ VARIABLES
     xfer,      \* the leader's planned transfer: where it is, and whether a
                \* poll that passed the slot lock before the fence may still
                \* hand out
-    spent,     \* refusals, switches and transfers used
+    spent,     \* refusals, switches, transfers and ack retries used
     cancelled  \* history: a redrive was finished with no delivery since it
 
 hist == <<waiting, answered, reissued, cancelled>>
@@ -498,7 +500,7 @@ Init ==
     /\ polls = {}
     /\ seen = [o \in Records |-> Fresh]
     /\ xfer = NoXfer
-    /\ spent = [ref |-> 0, sw |-> 0, xf |-> 0]
+    /\ spent = [ref |-> 0, sw |-> 0, xf |-> 0, rt |-> 0]
     /\ cancelled = FALSE
 
 \* A dead letter or an ack at or above the cursor starts settled: a leader
@@ -626,6 +628,17 @@ AckPlan(o) ==
                  ELSE {}
     IN [t |-> s.t, es |-> s.adv \cup fin \cup ahead, fin |-> fin]
 
+\* An ack this tracker already took, of a record now settled.
+Retried(o) ==
+    LET t == Lead IN
+    /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
+    /\ AckRefusesDead => o \notin Fold(Full).dead
+
+\* A retry spends one of MaxAckRetries. An ack of a dead letter that
+\* AckRefusesDead = FALSE takes is not bounded by it.
+SpendRetry(o) ==
+    [spent EXCEPT !.rt = IF Retried(o) /\ @ < MaxAckRetries THEN @ + 1 ELSE @]
+
 \* Which acknowledgements the leader takes. Any unsettled record delivered
 \* since its last restart, as the code accepts any offset below what was
 \* handed out: a late ack after a lapse, or of a previous leader's
@@ -642,15 +655,17 @@ AckPlan(o) ==
 \* duplicate adds nothing. The refusal itself is checked by the code tests
 \* `an_ack_of_a_dead_letter_is_refused` (queue/raft and queue/reader). The
 \* code also takes an ack of an unsettled record no consumer was given;
-\* that only settles it early, and is left out.
+\* that only settles it early, and is left out. Retries are bounded by
+\* MaxAckRetries per run: one already reaches a retry answered before the
+\* first ack is durable, and more only repeat that interleaving with
+\* further idempotent `ack` entries.
 CanAck(o) ==
     LET t == Lead IN
     /\ ~t.none
     /\ Claims => ~Busy
     /\ \/ Unsettled(t, o) /\ (o \in t.out \/ seen[o].d > 0)
        \/ Unsettled(t, o) /\ ~RefuseStaleRedrive /\ Claims /\ o \in t.owed
-       \/ /\ MaxRefusals > 0 /\ ~Unsettled(t, o) /\ t.hyd \in acks[o]
-          /\ AckRefusesDead => o \notin Fold(Full).dead
+       \/ MaxRefusals > 0 /\ spent.rt < MaxAckRetries /\ Retried(o)
        \/ /\ ~AckRefusesDead /\ "redrive" \in UserOps
           /\ ~Unsettled(t, o) /\ o < t.pos /\ o \in Fold(Full).dead
 
@@ -677,8 +692,9 @@ Ack(o) ==
     /\ seen' = IF Claims THEN [seen EXCEPT ![o] = Fresh] ELSE seen
     /\ cancelled' = (cancelled \/
                      (Claims /\ p.fin # {} /\ o \notin t.out /\ seen[o].d = 0))
+    /\ spent' = SpendRetry(o)
     /\ UNCHANGED <<log, tail, leader, served, badIfNew, changes, reissued,
-                   xfer, spent>>
+                   xfer>>
 
 \* The ack's proposal is refused while this member still leads: nothing is
 \* appended and the ack is not answered. With RollbackSettle the settle is
@@ -696,7 +712,7 @@ RefuseAck(o) ==
     /\ p.es # {}
     /\ trk' = [trk EXCEPT ![leader] = p.t]
     /\ acks' = [acks EXCEPT ![o] = @ \cup {t.hyd}]
-    /\ spent' = [spent EXCEPT !.ref = @ + 1]
+    /\ spent' = [SpendRetry(o) EXCEPT !.ref = @ + 1]
     /\ UNCHANGED <<log, tail, pend, leader, served, badIfNew, changes, hist,
                    held, polls, seen, xfer>>
 
