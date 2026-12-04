@@ -133,7 +133,8 @@ struct Inner {
     /// Serializes a flush's rename of a sealed segment's successor with
     /// truncation, purges and resets. Lock order: `sync_turn` or `trims`
     /// (async, so taken before any guard below), `spare_build`, `fence`,
-    /// `syncing`, this, `log`.
+    /// `syncing`, this, `log`. `commit_write` comes after `fence` and is
+    /// never taken with `log` held. `committed` is taken last of all.
     seal: parking_lot::Mutex<()>,
     /// Held shared by a flush across its sync of a retired segment, until a
     /// failure has poisoned the log, and exclusively by a rename, before
@@ -829,8 +830,10 @@ impl FrameStore {
 
     /// Wait until the commit file holds the id in memory: `save_committed`
     /// writes it behind the call.
+    /// Panics after ten seconds, so a write that never comes fails the test.
     #[cfg(test)]
     pub(crate) async fn commit_written(&self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             {
                 let committed = self.inner.committed.lock();
@@ -838,6 +841,11 @@ impl FrameStore {
                     return;
                 }
             }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: the commit was never written",
+                self.inner.label
+            );
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
@@ -2074,6 +2082,13 @@ impl RaftStore for FrameStore {
             })?;
             if offset >= log.next_index() {
                 return Ok(());
+            }
+            // As a record log refuses it: Raft never cuts a committed entry,
+            // so a cut below the commit is a caller's bug, and this copy may
+            // be the last to hold what it would discard.
+            let commit = inner.committed.lock().offset;
+            if offset < commit {
+                return Err(StorageError::BelowCommit { offset, commit });
             }
             if offset < log.first_index() {
                 return Err(StorageError::Io(io::Error::new(

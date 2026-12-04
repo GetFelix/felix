@@ -283,6 +283,36 @@ async fn a_truncation_below_the_first_index_is_refused() {
     assert_eq!(store.tail_now(), 3);
 }
 
+/// **A truncation below the commit is refused**, as a record log refuses
+/// it, and the log keeps every entry. A cut at the commit is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncation_below_the_commit_is_refused() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 6).await;
+    RaftStore::save_committed(&store, 3, 1)
+        .await
+        .expect("commit");
+
+    let err = store
+        .truncate(2)
+        .await
+        .expect_err("a truncation below the commit was taken");
+    assert!(
+        matches!(
+            err,
+            StorageError::BelowCommit {
+                offset: 2,
+                commit: 4
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(store.tail_now(), 6);
+    store.truncate(4).await.expect("a truncation at the commit");
+    assert_eq!(store.tail_now(), 4);
+}
+
 /// **A roll during an fsync does not let the bound pass what was synced.**
 /// The held fsync covers the old active segment; frames appended after it
 /// roll into new segments no fsync of theirs has covered yet.
@@ -628,16 +658,19 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
         .await
         .expect_err("another leader in a committed term");
 
-    raft.truncate_after(Some(log_id(1, 0))).await.expect("cut");
+    // A cut below the commit is refused, so the file is what names an id
+    // past the log, as a crash that took the tail after it was saved would.
     raft.frame_store().crash_for_tests();
     drop(raft);
+    let (offset, generation) = saved_committed(dir.path()).expect("saved");
+    store_committed(dir.path(), offset + 5, generation).expect("store");
     let mut raft = open_frames(&dir);
     assert_eq!(
         raft.read_committed().await.expect("committed"),
-        Some(log_id(1, 0)),
+        Some(log_id(1, 2)),
         "lowered to the log's end"
     );
-    assert_eq!(all(&raft).await.expect("read").len(), 1);
+    assert_eq!(all(&raft).await.expect("read").len(), 3);
 }
 
 /// **A small append that fits the active segment is written on the
