@@ -485,6 +485,13 @@ impl Client {
                 }
                 Ok(acked.offset)
             }
+            // The refusal ended the publish stream, and only a new
+            // connection opens another. The broker is fine, so the error
+            // stays as it is.
+            Err(err) if ended_publish_stream(&err) => {
+                let _ = self.reconnect(&client).await;
+                Err(err)
+            }
             Err(err) if !wants_reconnect(&err) => Err(err),
             Err(err) => {
                 // Reconnect before returning, so the caller's next publish does
@@ -498,6 +505,14 @@ impl Client {
             }
         }
     }
+}
+
+/// Whether the broker refused a frame for its size, which closes the stream
+/// the frame came on.
+fn ended_publish_stream(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::BrokerError>()
+        .is_some_and(|refusal| refusal.reason() == Some(felix_wire::limit_reason::FRAME_TOO_LARGE))
 }
 
 /// How long to wait before sending a refused publish again, or `None` when

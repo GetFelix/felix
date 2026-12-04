@@ -579,7 +579,8 @@ A request failed.
   "message": "string",
   "code": "string | absent",
   "retry": "retry | retry_after | redirect | outcome_unknown | fatal | absent",
-  "detail": { "reason": "string | absent", "retry_after_ms": "number | absent" }
+  "detail": { "reason": "string | absent", "retry_after_ms": "number | absent",
+              "limit_bytes": "number | absent" }
 }
 ```
 

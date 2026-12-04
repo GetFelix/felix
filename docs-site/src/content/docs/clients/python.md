@@ -945,7 +945,10 @@ Every exception carries three attributes from the broker:
 - `retry`: what you may do about it: `"retry"`, `"retry_after"`,
   `"redirect"`, `"outcome_unknown"` or `"fatal"`.
 - `detail`: a dict of extra facts, such as `{"reason": "fenced"}` for an
-  unavailable shard or `retry_after_ms`, or `None`.
+  unavailable shard or `retry_after_ms`, or `None`. A request too big for
+  one frame is a `limit_exceeded` whose detail is
+  `{"reason": "frame_too_large", "limit_bytes": ...}`, the broker's frame
+  limit.
 
 The class is picked from `code`, except that an `outcome_unknown` retry class
 always makes an `OutcomeUnknownError`: whatever went wrong, "this may have been

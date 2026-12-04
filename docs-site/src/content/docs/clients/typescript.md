@@ -886,7 +886,9 @@ Every error carries what the broker said about it:
 - `retry`: what you may do about it: `"retry"`, `"retry_after"`,
   `"redirect"`, `"outcome_unknown"` or `"fatal"`.
 - `detail`: extra facts, such as `{ reason: "fenced" }` for an unavailable
-  shard or `retry_after_ms`.
+  shard or `retry_after_ms`. A request too big for one frame is a
+  `limit_exceeded` whose detail is
+  `{ reason: "frame_too_large", limit_bytes }`, the broker's frame limit.
 
 `retryable` follows `retry` when the broker sent one: `true` for `retry`,
 `retry_after` and `redirect`, `false` otherwise. So a `NotFoundError` can be

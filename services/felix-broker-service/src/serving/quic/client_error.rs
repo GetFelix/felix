@@ -98,6 +98,20 @@ impl ClientError {
         Self::limit_exceeded(message).with_reason(CACHE_FULL_REASON)
     }
 
+    /// A frame over the stream's frame limit; it was not read. The limit
+    /// goes in the detail so a client can size its next request.
+    pub(crate) fn frame_too_large(length: usize, limit: usize) -> Self {
+        let mut error = Self::limit_exceeded(format!(
+            "frame of {length} bytes exceeds the limit of {limit} bytes"
+        ))
+        .with_reason(felix_wire::limit_reason::FRAME_TOO_LARGE);
+        error
+            .detail
+            .get_or_insert_with(ErrorDetail::default)
+            .limit_bytes = Some(limit as u64);
+        error
+    }
+
     pub(crate) fn draining(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Draining, message)
     }
