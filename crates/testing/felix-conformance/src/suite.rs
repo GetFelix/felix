@@ -30,7 +30,7 @@ use fixture::{
     build_auth_fixture, build_client_config, build_quinn_client_config, build_server_config,
 };
 use raw::{run_cache, run_pubsub};
-use sdk::{run_client_cache, run_client_pubsub};
+use sdk::{RANGE_STREAM, run_client_cache, run_client_pubsub, run_client_range};
 use shard_move::{DELETED_STREAM, MOVED_STREAM, run_shard_move, run_stream_deleted};
 use token::run_client_token;
 
@@ -78,6 +78,17 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
             },
         )
         .await?;
+    broker
+        .register_stream(
+            "t1",
+            "default",
+            RANGE_STREAM,
+            felix_broker::StreamMetadata {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .await?;
     let (server_config, cert) = build_server_config().context("build server config")?;
     let server = Arc::new(QuicServer::bind(
         "127.0.0.1:0".parse()?,
@@ -107,6 +118,7 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
     run_pubsub(&connection, &auth).await?;
     run_cache(&connection, &auth).await?;
     run_client_pubsub(addr, cert.clone(), &auth).await?;
+    run_client_range(addr, cert.clone(), &auth).await?;
     run_client_cache(addr, cert.clone(), &auth).await?;
     run_client_token(addr, cert.clone(), &auth).await?;
     run_commit(&connection, &auth).await?;

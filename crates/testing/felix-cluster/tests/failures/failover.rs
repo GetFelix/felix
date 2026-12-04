@@ -344,12 +344,10 @@ async fn failover_completes_within_the_configured_bound() {
 }
 
 /// **Deregistering a live leader does not make two leaders.** The broker
-/// keeps running on the lease it was granted before it was deregistered, so
-/// a follower is promoted only once that lease has provably run out -- and
-/// then it is, without the broker having to stop.
+/// keeps leading its group, and placement, paused, cannot depose it.
 #[serial]
 #[tokio::test]
-async fn a_deregistered_leader_is_replaced_only_after_its_lease() {
+async fn a_deregistered_leader_stays_the_one_leader() {
     let cluster = Cluster::start(quorum_config())
         .await
         .expect("start cluster");
@@ -359,54 +357,23 @@ async fn a_deregistered_leader_is_replaced_only_after_its_lease() {
         .await
         .expect("publish");
     let leader = replication_settled(&cluster).await;
-    // A broker still running would hand the shard over through a move as
-    // soon as it is fenced, which is safe and not what this is about. With
-    // moves paused only the lease can end the wait.
+    // A broker still running would hand the shard over through a move, which
+    // is safe and not what this is about.
     cluster.pause_placement().await.expect("pause moves");
 
     cluster
         .deregister_node(&leader)
         .await
         .expect("deregister the leader");
-    let deregistered = std::time::Instant::now();
-    // Stepped at once, as a pass woken by the change would be. A caught-up
-    // replica is on hand, so only the fence keeps it from being promoted.
     cluster.place_shards().await;
-    if felix_cluster::suite_runs_on_raft() {
-        // A Raft group elects its own leader and placement cannot depose it:
-        // the deregistered broker leads until an election or a member swap,
-        // and a paused placement makes neither. What must hold is that it
-        // stays the one leader, past where a hybrid lease would have run out.
-        one_leader_throughout(&cluster, &leader, Duration::from_secs(5)).await;
-        let payloads = replay_until(&cluster, &leader, Duration::from_secs(30)).await;
-        assert!(
-            payloads.iter().any(|payload| payload == b"before leaving"),
-            "the deregistered leader replayed {payloads:?}",
-        );
-        cluster.shutdown().await;
-        return;
-    }
-    assert_eq!(
-        cluster.owner(STREAM).await.expect("owner"),
-        leader,
-        "a follower was promoted while the deregistered leader's lease ran",
-    );
-
-    failover_from(&cluster, &leader, Duration::from_secs(30))
-        .await
-        .expect("the shard should move once the lease has run out");
-    // The harness waits 1.25 s of silence; the last heartbeat was at most an
-    // interval or so before the deregistration.
-    let waited = deregistered.elapsed();
-    assert!(
-        waited >= Duration::from_millis(800),
-        "promoted {waited:?} after deregistering, inside the lease",
-    );
-    let promoted = cluster.owner(STREAM).await.expect("owner");
-    let payloads = replay_until(&cluster, &promoted, Duration::from_secs(30)).await;
+    // A Raft group elects its own leader and placement cannot depose it: the
+    // deregistered broker leads until an election or a member swap, and a
+    // paused placement makes neither.
+    one_leader_throughout(&cluster, &leader, Duration::from_secs(5)).await;
+    let payloads = replay_until(&cluster, &leader, Duration::from_secs(30)).await;
     assert!(
         payloads.iter().any(|payload| payload == b"before leaving"),
-        "the promoted broker replayed {payloads:?}",
+        "the deregistered leader replayed {payloads:?}",
     );
     cluster.shutdown().await;
 }
@@ -504,34 +471,15 @@ async fn written_to_owner(cluster: &Cluster, owner: &str, payload: &[u8]) {
     .expect("the record is in the owner's log");
 }
 
-/// Step placement until it holds the shard unplaced: the owner is marked
-/// down, which is when placement used to hand the shard to the survivor. A
-/// stopped broker stops being placeable a little before that.
-///
-/// On Raft placement keeps the owner named rather than holding the shard
-/// unplaced, so this steps it past the point the owner is marked down and
-/// checks it is never placed elsewhere.
+/// Step placement past the point the owner is marked down and check it is
+/// never placed elsewhere: placement keeps the owner named.
 async fn stranded(cluster: &Cluster) {
-    if felix_cluster::suite_runs_on_raft() {
-        let until = std::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(5));
-        while std::time::Instant::now() < until {
-            let outcome = cluster.place_shards().await;
-            assert_eq!(outcome.placed, 0, "the shard was placed away from its log");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        return;
+    let until = std::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(5));
+    while std::time::Instant::now() < until {
+        let outcome = cluster.place_shards().await;
+        assert_eq!(outcome.placed, 0, "the shard was placed away from its log");
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    felix_cluster::wait::until(
-        Duration::from_secs(30),
-        "placement to hold the shard for its owner",
-        || async {
-            let outcome = cluster.place_shards().await;
-            assert_eq!(outcome.placed, 0, "the shard was placed away from its log");
-            outcome.unplaceable == 1
-        },
-    )
-    .await
-    .expect("the shard is held unplaced");
 }
 
 /// **An unreplicated durable shard waits for its owner.** The owner holds the
@@ -571,9 +519,9 @@ async fn an_unreplicated_durable_shard_waits_for_its_owner() {
 }
 
 /// **Giving the log up is an operator's call.** Abandoning the stranded shard
-/// places it on the surviving broker, which then serves it. On Raft the
-/// owner's data directory must be declared dead first: a broker that is only
-/// down may come back with acknowledged records.
+/// places it on the surviving broker, which then serves it. The owner's data
+/// directory must be declared dead first: a broker that is only down may come
+/// back with acknowledged records.
 #[serial]
 #[tokio::test]
 async fn an_operator_can_abandon_the_log_of_a_shard_whose_owner_is_gone() {
@@ -594,19 +542,17 @@ async fn an_operator_can_abandon_the_log_of_a_shard_whose_owner_is_gone() {
 
     cluster.stop_node(&owner).await.expect("stop the owner");
     stranded(&cluster).await;
-    if felix_cluster::suite_runs_on_raft() {
-        assert!(
-            cluster.abandon_log(STREAM, 0).await.is_err(),
-            "a Raft shard whose owner is not declared dead cannot be abandoned",
-        );
-        felix_cluster::wait::until(
-            Duration::from_secs(30),
-            "the owner's data directory to be declared dead",
-            || async { cluster.declare_dead(&owner).await.is_ok() },
-        )
-        .await
-        .expect("declare the owner dead");
-    }
+    assert!(
+        cluster.abandon_log(STREAM, 0).await.is_err(),
+        "a shard whose owner is not declared dead cannot be abandoned",
+    );
+    felix_cluster::wait::until(
+        Duration::from_secs(30),
+        "the owner's data directory to be declared dead",
+        || async { cluster.declare_dead(&owner).await.is_ok() },
+    )
+    .await
+    .expect("declare the owner dead");
     assert_eq!(
         cluster.abandon_log(STREAM, 0).await.expect("abandon"),
         "discard"

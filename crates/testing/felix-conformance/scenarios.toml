@@ -75,6 +75,19 @@ necessarily offset 0 — a trimmed log has no offset 0 to start from, and asking
 for it is an error while `earliest` succeeds.
 """
 
+[[scenario]]
+id = "pubsub.range_ends_at_its_end"
+required = true
+title = "A subscription with an end offset stops there and says so"
+detail = """
+Subscribe to `[start, end)` of a durable stream. Every record below `end`
+arrives, nothing at or past it does, and the subscription then ends by itself
+with a signal that it reached its end. That holds for a range that is already
+in the log and for one that reaches past the tail and is filled by later
+publishes. A subscription opened without an end never reports the signal, so a
+caller can tell a finished range from a stream that closed early.
+"""
+
 # ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------

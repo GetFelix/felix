@@ -235,6 +235,20 @@ internal static unsafe partial class NativeMethods
         delegate* unmanaged[Cdecl]<nint, int, byte*, nint, void> callback,
         nint userData);
 
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int felix_client_subscribe_range(
+        nint client,
+        string tenantId,
+        string ns,
+        string stream,
+        uint shard,
+        int start,
+        ulong startOffset,
+        ulong end,
+        nint cancel,
+        delegate* unmanaged[Cdecl]<nint, int, byte*, nint, void> callback,
+        nint userData);
+
     [LibraryImport(Lib)]
     internal static partial int felix_subscription_next(
         nint subscription,

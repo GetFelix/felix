@@ -24,25 +24,33 @@ pub(super) struct Stored {
     pub(super) storage_id: felix_storage::StorageId,
 }
 
-/// Refuse a standalone start on Raft over a data root the hybrid engine
-/// wrote. A Raft member never opens such a shard directory, so the broker
-/// would come up with every shard refused. There is no hybrid-to-Raft
-/// upgrade in 0.8.
+/// Refuse a start on Raft over a durable root the hybrid engine wrote,
+/// standalone or clustered, before storage opens. A start that went on would
+/// remove the hybrid's `copy-trust` record from the root, which a rollback to
+/// 0.7 needs to know which copies it doubted.
+#[cfg(feature = "raft")]
+pub(super) fn refuse_unservable_root(
+    root: Option<&std::path::Path>,
+    engine: crate::config::ShardEngine,
+) -> Result<()> {
+    match root {
+        Some(root) if engine == crate::config::ShardEngine::Raft => refuse_hybrid_data(root),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a data root the hybrid engine wrote. A Raft member never opens
+/// such a shard directory, so the broker would come up with every shard
+/// refused. There is no hybrid-to-Raft upgrade in 0.8.
 #[cfg(feature = "raft")]
 pub(super) fn refuse_hybrid_data(root: &std::path::Path) -> Result<()> {
-    // Stream shards sit in the root itself; the hybrid's other stores each
-    // have a root of their own (`node/storage.rs`).
-    let stores = ["caches", "counters", "groups", "dead-letters"];
-    let dirs = std::iter::once(root.to_path_buf()).chain(stores.map(|store| root.join(store)));
-    for dir in dirs {
-        if let Some(found) = felix_storage::raft_copy::hybrid_log_under(&dir)? {
-            anyhow::bail!(
-                "{} holds data the hybrid engine wrote, and this standalone broker runs its \
-                 shards on Raft, which cannot open it and 0.8 does not migrate it. Point \
-                 FELIX_DURABLE_STORAGE_DIR at an empty directory",
-                found.display()
-            );
-        }
+    if let Some(found) = felix_storage::raft_copy::hybrid_data_under(root)? {
+        anyhow::bail!(
+            "{} holds data the hybrid engine wrote, and this broker runs its shards on \
+             Raft, which cannot open it and 0.8 does not migrate it. Point \
+             FELIX_DURABLE_STORAGE_DIR at an empty directory",
+            found.display()
+        );
     }
     Ok(())
 }

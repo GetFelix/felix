@@ -257,7 +257,7 @@ Tracked under [#139](https://github.com/GetFelix/felix/issues/139):
   real broker binary SIGTERM under publish and subscribe traffic and asserts a
   clean, bounded exit, no publish refused, and every acknowledged record
   delivered once and in order. For `Quorum` streams the same file also covers a
-  handoff that times out (`a_handoff_that_times_out_loses_no_acknowledged_record`),
+  handoff that times out (`a_raft_handoff_that_times_out_loses_no_quorum_record`),
   a lone broker (`a_lone_broker_that_stops_keeps_what_it_acknowledged`), and a
   leader that must ship its last record before it stops replicating
   (`a_stopping_leader_ships_its_tail_before_it_stops_replicating`).

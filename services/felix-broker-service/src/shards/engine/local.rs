@@ -9,7 +9,6 @@
 
 use felix_broker::{ConsistencyLevel, ReadBound};
 use felix_replication::engine::{CommitError, Unreadable};
-use felix_wire::internal::{ErrorCode, ForwardPublishError, InternalMessage};
 
 use crate::shards::ShardKey;
 use crate::shards::routing::IngressRouter;
@@ -146,16 +145,6 @@ impl<S: Serves + ?Sized> Local<S> {
             detail: "the lease lapsed",
         })
     }
-}
-
-/// A peer's replication request. Shards replicate over Raft, whose messages
-/// reach the group runtime on their own path, so none is answered here.
-pub(crate) fn refuse_replication(request: &InternalMessage) -> InternalMessage {
-    InternalMessage::ForwardPublishError(ForwardPublishError {
-        correlation_id: request.correlation_id(),
-        code: ErrorCode::Unavailable,
-        detail: "replica handler not configured".to_string(),
-    })
 }
 
 #[cfg(test)]

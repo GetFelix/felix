@@ -443,8 +443,11 @@ impl LaneWork {
         let broker = Arc::clone(&self.broker);
         let engine = Arc::clone(&self.engine);
         let quorum_timeout = self.quorum_timeout;
+        let ingress = self.ingress.clone();
         self.work.spawn(async move {
             let ClaimGroup { members, fences } = group;
+            // Every member entered the fence at the open generation, which
+            // is never below the first's, so the first's covers them all.
             super::direct::finish_claimed(
                 &broker,
                 &handle,
@@ -454,7 +457,11 @@ impl LaneWork {
                 generation,
                 &engine,
                 quorum_timeout,
-                |result| settle_group(members, shard.as_ref(), result),
+                |result| {
+                    let result =
+                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
+                    settle_group(members, shard.as_ref(), result);
+                },
             )
             .await;
             drop(slot);
@@ -869,13 +876,27 @@ impl LaneWork {
         // queue, a slow fsync, a suspended process -- so a lease that was
         // valid on the way in may have lapsed, and a broker that writes after
         // losing it is writing a shard someone else may lead.
-        let published = match fence::enter_or_keep(
+        let entered = match fence::enter_or_keep(
             &mut held,
             self.ingress.as_deref(),
             shard.as_ref(),
             *generation,
         ) {
+            Ok(fenced) => self
+                .engine
+                .write_in_memory(
+                    shard.as_ref(),
+                    *generation,
+                    &job.payloads,
+                    job.headers.as_deref(),
+                )
+                .await
+                .map(|()| fenced)
+                .map_err(anyhow::Error::from),
             Err(refused) => Err(refused.into()),
+        };
+        let published = match entered {
+            Err(refused) => Err(refused),
             Ok(fenced) if handle.consistency() != felix_broker::ConsistencyLevel::Quorum => {
                 // Answered before the fanout, as a durable publish is. The
                 // lane is held until the fanout is done: it is what keeps
@@ -984,15 +1005,30 @@ impl LaneWork {
             unreachable!("only idempotent publishes are written here")
         };
         // The same commit fence as a plain publish: see above.
-        let published = match fence::enter_or_keep(
+        let entered = match fence::enter_or_keep(
             &mut held,
             self.ingress.as_deref(),
             shard.as_ref(),
             *generation,
         ) {
+            Ok(fenced) if handle.is_durable() => Ok(fenced),
+            Ok(fenced) => self
+                .engine
+                .write_in_memory(
+                    shard.as_ref(),
+                    *generation,
+                    &job.payloads,
+                    job.headers.as_deref(),
+                )
+                .await
+                .map(|()| fenced)
+                .map_err(anyhow::Error::from),
+            Err(refused) => Err(refused.into()),
+        };
+        let published = match entered {
             Err(refused) => {
                 drop(lane);
-                Err(refused.into())
+                Err(refused)
             }
             Ok(fenced) => {
                 // Only the check and the claim are ordered. Once claimed the

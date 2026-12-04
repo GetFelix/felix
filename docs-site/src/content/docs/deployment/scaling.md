@@ -7,13 +7,11 @@ watch while they do. Applies to any deployment; the Kubernetes page has the
 chart-specific commands.
 
 :::note[Shards on Raft]
-On the Raft shard engine, the default on `main`, each durable shard is one
-Raft group, and the staged moves this page describes are replaced by two
-smaller steps. A balance pass names another member of the set as leader, and
-the group's leader hands its leadership over. A drain, an operator move to a
-broker outside the set, and a broker gone for `restore_after_millis` swap one
-member at a time: the leader adds the new copy as a learner, waits for it to
-catch up, and changes the voters.
+Each durable shard is one Raft group. A balance pass names another member of
+the set as leader, and the group's leader hands its leadership over. A drain,
+an operator move to a broker outside the set, and a broker gone for
+`restore_after_millis` swap one member at a time: the leader adds the new copy
+as a learner, waits for it to catch up, and changes the voters.
 
 When a shard's leader goes down, the group elects a new one, and placement
 names the member it elected once that member reports. While a broker of the
@@ -38,11 +36,15 @@ Three things, and an operator (see
   leads, per stream and in total. The broker leading the most of a stream's
   shards, when that is two or more more than another broker, hands one to the
   broker leading fewest of that stream. Once every stream is even, the same
-  rule applies to the totals, picking a shard of a stream the destination
-  leads fewer of. For the totals it prefers a stream shard and moves a cache
-  only when no stream shard can go, because every client of a cache waits
-  while it moves. Moves go one at a time by default, until every stream's
-  leaders and the totals are each within one of even. A new
+  rule applies to a broker whose total is more than one off its share,
+  picking a shard of a stream the destination leads fewer of. For the
+  totals it prefers a stream shard and moves a cache only when no stream
+  shard can go, because every client of a cache waits while it moves.
+  Moves go one at a time by default, until every stream's leaders are
+  within one of even and every total is within one of its share. A broker
+  gives leaders only down to its share and takes them only up to it, so
+  balance never moves a leader back: each move is a short outage on the
+  shard, and a count one off is not. A new
   broker registering is the usual cause: it starts with nothing and takes
   shards from whoever has the most. Balancing waits while the cluster
   recovers: see [Balancing waits during a failover](#balancing-waits-during-a-failover).
@@ -66,72 +68,46 @@ Three things, and an operator (see
   room. This is what spreads shards placed before a zone had brokers.
 
 Moves respect zones. A drain goes where the shard keeps the most zones, a
-rebalance only where it loses none, and the copies kept at the cut-over are
-the ones in zones the shard would otherwise lose. With no zones registered
+rebalance only where it loses none, and the copies kept when a member is
+swapped are the ones in zones the shard would otherwise lose. With no zones registered
 none of this changes anything. An operator's move is never refused on zone
 grounds; it reports the zones before and after instead (see
 [Moving shards](/deployment/moving-shards/)).
 
-A shard is never simply reassigned while its leader is alive, because a
-broker that has not seen the log would serve it empty. It is **moved**:
+A durable shard is never reassigned outright, because a broker that has not
+seen the log would serve it empty. Each one is a Raft group, and placement
+changes it in one of two ways:
 
-1. **Stage.** The destination joins the shard's replica set and the leader
-   ships it the log.
-2. **Fence.** Once the destination is close behind the leader, the leader is told
-   to stop serving the shard. It lets what it already accepted land, ships the
-   last records, and reports that its log has stopped growing.
-3. **Cut over.** The destination is named leader at a new generation and
-   opens the shard. A cancelled move hands the shard back
-   the same way. A broker given a shard back at any later generation, after
-   the move finished and its destination led, is promoted instead and fences
-   the replicas first, as after any failover.
-
-```mermaid
-sequenceDiagram
-    participant CP as Control plane
-    participant L as Old leader
-    participant D as Destination
-    participant C as Client
-    CP->>L: stage: destination joins the replicas
-    L->>D: ship the log
-    L->>CP: report: destination within the lag bound
-    CP->>L: fence: assignment goes draining
-    Note over L: publishes arriving now are held
-    L->>C: shard_moved (new owner, resume offset)
-    L->>D: ship the remainder
-    L->>CP: report: drained, destination level
-    CP->>D: cut over: destination leads at a new generation
-    C->>D: resubscribe at the resume offset
-    Note over C,D: held publishes are forwarded here
-```
-
-Nobody serves the shard between the fence and the cut-over. A publish sent
-then is held and forwarded rather than refused; see
-[What clients see](#what-clients-see).
+- **Another member leads.** Placement names another member of the group, and
+  the leader hands its leadership over once that member is caught up and every
+  voter answers. Publishes during the hand-over are refused as retryable and
+  nothing of them is written, so clients send them again.
+- **A copy moves to a broker outside the group.** Placement swaps one member
+  for that broker. The leader adds the new copy as a learner, waits for it to
+  catch up, and only then changes the voters, so the group never has fewer
+  voters than before. When the leader's own seat moves, it hands its
+  leadership on first.
 
 Every step is written to the control plane's store, so a control-plane restart
-or leader change resumes the move where it was. A destination that dies before
-it leads never gets the shard. Before the fence, it is dropped from the move.
-After the fence, the old leader serves again at a new generation in the pass
-after the destination stops being live (marked down, or draining), so the shard's writes stop for about as
-long as it takes to notice the broker is gone, not for the fence timeout. If the
-old leader had already reported drained, another caught-up replica may take
-the shard instead. A leader that dies mid-move is an ordinary failover.
+or leader change carries on where it was. A leader that dies mid-move is an
+ordinary failover: the group elects another member. See
+[Moving shards](/deployment/moving-shards/) and, for the details,
+[`docs/control-plane.md`](https://github.com/GetFelix/felix/blob/main/docs/control-plane.md),
+"Raft shards".
+
+An in-memory stream shard has no log to copy. Its owner releases it, and the
+control plane names the new owner once the old one reports on a heartbeat that
+it closed the shard.
 
 ### Balancing waits during a failover
 
 While a broker is down or has left, and was last heard from within
-`FELIX_SHARD_RESTORE_AFTER_MS` (five minutes when that is `0`), or while a
-restore is copying a shard back, placement starts no moves for balance. A
-balance move already staged is dropped before it fences, freeing its move
-slot. Everything that repairs the cluster goes on:
-failover gives the dead broker's shards new leaders at once, restores copy
-lost followers back, and drains and an operator's moves proceed.
-
-The brokers left are busy opening the dead broker's shards during a failover,
-and a leader fenced then can take minutes to hand over, refusing writes the
-whole time. That is worst for a cache, which every client waits on. Holding
-balance until the cluster is whole avoids it. `GET /v1/placement/plan` and
+`FELIX_SHARD_RESTORE_AFTER_MS` (five minutes when that is `0`), placement
+starts no moves for balance. Everything that repairs the cluster goes on:
+the dead broker's shards elect new leaders, lost copies are replaced, and
+drains and an operator's moves proceed. Moving leaders for balance while the
+brokers left are busy taking over the dead broker's shards would only add
+hand-overs to a cluster that is already slow. `GET /v1/placement/plan` and
 `placement plan` show the held shards as waiting for the recovery. A broker that
 never comes back holds balancing for at most that window.
 
@@ -181,7 +157,7 @@ curl -X PATCH -H "Authorization: Bearer $OPERATOR_TOKEN" \
   http://controlplane:8443/v1/nodes/broker-2
 ```
 
-Moves already staged run to completion; nothing further starts, and the
+Moves already started run to completion; nothing further starts, and the
 broker may then take shards back if it is under its share.
 
 A broker registers every time it starts, and registering makes it `live`, so
@@ -236,29 +212,11 @@ has passed, and the delete succeeds after that.
 
 ## Watching a move
 
-`GET /v1/shard-assignments` shows each shard's `state` and, during a move,
-its `successor`:
-
-| `state` | `successor` | Meaning |
-| --- | --- | --- |
-| `assigning` or `active` | absent | Nothing in progress |
-| `assigning` or `active` | set | Staged: the successor is catching up |
-| `draining` | set | Fenced: the leader is stopping, the cut-over is next |
-
-A follower on a draining broker is replaced rather than moved: the
-replacement shows as `joining`, copied in beside the follower it replaces,
-which leaves once the replacement has caught up. `move_started_at_millis`
-is when the move or replacement started, on the control plane's clock; on a
-shard with neither in progress, it marks one that timed out.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Staged: stage, takes a move slot
-    Staged --> Fenced: destination within the lag bound
-    Staged --> [*]: timed_out, abandon or cancel, frees the slot
-    Fenced --> [*]: drained and cut over, frees the slot
-    Fenced --> [*]: cancel or destination down, the old leader serves again
-```
+`GET /v1/shard-assignments` shows each shard's `leader` and replica set, so
+a durable shard's move shows as a change of either. An in-memory shard being
+released from an owner that is still up shows `state` `draining` with its
+`successor` set, until the old owner reports that it closed the shard and the
+successor is named owner.
 
 Metrics on the control plane:
 
@@ -294,40 +252,31 @@ cannot undo each other's steps. A conflict is skipped and re-planned on the
 next pass; an occasional one is normal with several instances.
 
 `felix_shard_moves_waiting` sitting above zero for longer than a couple of
-placement intervals means a successor is not catching up (run `felixctl inspect shard` on the leader), a fenced
-leader is not reporting drained (a write stuck inside its fence, or the broker
-lost its control-plane connection), or a drain is queued behind a move
-limit.
+placement intervals means a member is down, a set has not settled, a new copy
+is not voting yet (run `felixctl inspect shard` on the leader), or a drain is
+queued behind a move limit.
 
 ## What clients see
 
-Between the fence and the successor taking over, nobody serves the shard. A
-publish that arrives in that window, at the old leader or at any other broker,
-is **held**, before it is accepted, until the broker's routes show the new
-owner, and is then sent there. The client sees a slower acknowledgement rather
-than an error: the switch-over is tens of milliseconds on a local cluster. A
-publish is refused, as `shard_unavailable` with reason `moving`, only if the
-move has not cut over within `FELIX_SHARD_MOVE_HOLD_MS` (2 s) or more than
+When a durable shard's leader hands over, publishes in the hand-over are
+refused as retryable and nothing of them is written, so a client sends them
+again. A write already in flight is answered at its commit, or in a rare race
+with `leadership_lost` (outcome unknown). Publishers writing through a move see
+only those, and every acknowledged record is in the log exactly once. A new
+copy joins as a learner and counts toward no majority until it votes, so a
+`Quorum` publish waits for a majority of the voters, not for the copy.
+
+An in-memory shard has a gap while it changes owner, between its release and
+the successor taking over. A publish that arrives in that window, at the old
+owner or at any other broker, is **held**, before it is accepted, until the
+broker's routes show the new owner, and is then sent there. A publish is
+refused, as `shard_unavailable` with reason `moving`, only if the successor is
+not named within `FELIX_SHARD_MOVE_HOLD_MS` (2 s) or more than
 `FELIX_SHARD_MOVE_HOLD_MAX` publishes are already waiting; it was not written,
-and the client retries. Cache writes and counter adds are held and forwarded
-the same way. A consumer-group operation is held too and then redirected to
-the new owner; `Client`'s group calls, `group_sharded` and the Python
-and TypeScript clients follow the redirect, while the single-broker Rust
-`Connection` returns it as `NotLeaderError`.
-
-While the destination is still copying the log, it does not count toward the
-shard's quorum, so a `Quorum` publish waits for a majority of the replicas the
-stream asked for and not for the copy. Staging the destination does not fail
-a `Quorum` publish either: the leader waits for the first quorum mark of the
-new generation rather than reporting that leadership moved.
-
-Subscriptions and cache watches on the old leader are **ended** when it is
-fenced, and each is told where to resume. A write routed to the old leader before
-the fence lands there and the move waits for it; a publish arriving after the
-fence is held until the cut-over and then sent to the new owner. The readers
-are ended only once the writes already under way have landed, so each of them first receives every record the old leader committed.
-Its last frame, `shard_moved`, names the broker taking the shard and the offset
-to resume from; a client too old to ask for it sees the stream close instead.
+and the client retries. The old owner ends its subscriptions once the writes
+it already admitted are answered, and each is told where to resume. Its last
+frame, `shard_moved`, names the broker taking the shard; a client too old to
+ask for it sees the stream close instead.
 
 A `Client` subscription follows the shard: it resubscribes on the new
 owner at the larger of that offset and the last one it delivered, so on a
@@ -338,9 +287,9 @@ reports `ShardMoved`. A `Client` cache watch, sharded or not, follows
 the same way, from the offset after the last change it delivered or the old
 owner's resume point, whichever is further. A `Connection` subscription or cache
 watch ends with the same information and leaves reopening to the caller. The subscription
-on the new owner is a new one, started at that offset: the frame goes out at
-the fence, before the new owner serves the shard, so the first attempts may be
-refused and are retried.
+on the new owner is a new one, started at that offset: the frame goes out
+before the new owner serves the shard, so the first attempts may be refused
+and are retried.
 
 Every publish acknowledged before or during a move is on the new owner. The
 tests behind these claims are in `crates/testing/felix-cluster/tests/routing/rebalance.rs`,
@@ -351,28 +300,26 @@ fence and its tests are in `services/felix-broker-service/src/shards/lifecycle/f
 
 ## Tuning
 
-The fence timeout, fence lag, election hold, pending-set timeout and stuck-leader settings of the hybrid are retired; see [Retired variables](/reference/environment-variables/#retired-variables).
+The move limits, move timeouts and fence settings of 0.7 are retired; see [Retired variables](/reference/environment-variables/#retired-variables).
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `FELIX_SHARD_RESTORE_AFTER_MS` | `300000` | How long a follower's broker may be down or gone before placement copies the shard to another broker. Set it above your longest broker restart, or a rolling restart copies every shard once per broker. `0` never replaces a lost follower; a replica set short of its factor is still topped up. Also how long a down or departed broker holds balancing (five minutes when `0`). |
 | `FELIX_PLACEMENT_SETTLE_MS` | `10000` | How long after a cluster's first broker registered a new shard waits for as many live brokers as its replication factor before it is placed on fewer. Placement runs when a broker registers, so the shards go out as soon as enough brokers are live. Only a cluster younger than this waits. `0` places new shards on whatever is live. |
-| `FELIX_SHARD_MOVE_BYTES_PER_SEC` (broker) | `0` | Bytes per second a broker ships to move destinations, across every shard it leads. Applied only to a destination the quorum does not need (one still copying is left out of it), so `Quorum` publishes never wait on it, and not to the remainder after the fence. `0` is unlimited. |
-| `FELIX_SHARD_RECONCILE_INTERVAL_MS` | `5000` | How often placement runs on its own. A report a move is waiting for (the successor caught up, the leader drained) runs a pass straight away when the control-plane instance that receives it is the one running placement. |
+| `FELIX_SHARD_RECONCILE_INTERVAL_MS` | `5000` | How often placement runs on its own. A leader's report a move is waiting for (the new copy voting) runs a pass straight away when the control-plane instance that receives it is the one running placement. |
 | `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS` (broker) | `2000` | How often a broker refreshes its node catalog and runs its background passes. The catalog is also refreshed on every assignment change. Assignment changes are long-polled and reach the broker as they are written, so this does not bound a move's switch-over, except against a control plane too old to long-poll. |
 
 A drain of `n` shards at the default policy takes up to one placement
-interval per shard to start its move, plus the time to copy each log. The
-fence and the cut-over follow the reports that allow them rather than the
-interval.
+interval per shard to start its move, plus the time for each new copy to catch
+up. The voter change follows the leader's report rather than the interval.
 
 ## Troubleshooting
 
 | Symptom | Likely cause |
 | --- | --- |
-| A drain never finishes; `felix_shard_moves_waiting` is `1` | The successor is not catching up. Run `felixctl inspect shard` on the leader and look at its members' states. |
+| A drain never finishes; `felix_shard_moves_waiting` is `1` | The new copy is not catching up. Run `felixctl inspect shard` on the leader and look at its members' states. |
 | `felix_shard_moves_timed_out_total` keeps rising | An operator's leader moves are not landing: the group's leader does not hand over while a majority is not caught up. Check the shard's members with `felixctl inspect shard`. |
-| A drain never finishes; no successor is ever staged | No live broker under its share has capacity (`max_shards`). |
+| A drain never finishes; no replacement ever starts | No live broker under its share has capacity (`max_shards`). |
 | Shards moved, then moved back | The drained broker was put back to `live`, or restarted (which registers it `live`), while under its share. Drain it again. |
 | A removed broker is still listed in a shard's `replicas` | It was stopped before the drain reseated that follower. Placement replaces it once `FELIX_SHARD_RESTORE_AFTER_MS` has passed; to do it sooner, start it again, drain it, and wait for the check above to reach 0. |
 | `felix_shards_under_replicated` stays above 0 | A broker is down but not yet past the restore delay, no live broker outside the set has room (`max_shards`, region), placement is paused, or the restore is waiting for a move slot. `felixctl placement replication` shows each short shard and any copy being added. |

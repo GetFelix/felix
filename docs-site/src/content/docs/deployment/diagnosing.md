@@ -14,9 +14,8 @@ or a client set up in the first place, see the
 Three places answer most questions.
 
 `felixctl inspect shard` asks the brokers that hold a shard for their own view
-of it: whether the leader serves and why not, the fence a promoted leader waits
-on, its lease, the tail and commit mark, and each follower's position. On a
-Raft shard the leader reports each follower as `shipping` once it has answered
+of it: whether the leader serves and why not, its lease, the tail and commit
+mark, and each follower's position. On a Raft shard the leader reports each follower as `shipping` once it has answered
 lately, else `stalled`, and leaves `NEXT OFFSET` and `LAG` empty: its group
 counts log entries, not stream offsets. Each follower's own tail is still shown.
 `felixctl inspect subs` asks each broker for the subscriptions it serves: each
@@ -68,106 +67,89 @@ rides out a move or a short failover. Look further when it does not clear.
 felixctl inspect shard orders --shard 3
 ```
 
-```
-shard       acme/default/orders/3 (stream)
-generation  42, move to broker-c staged
-leader      broker-a  not serving: fencing, 0 of 2 replicas took the fence (4 attempts, next in 2s)
-lease       held, 7.1s left
-offsets     tail 1048576  committed 1048510
+**How to read it.** The `leader` line is the leader's own answer. On a durable
+shard that is its Raft group's account: the member that leads serves, and any
+other member answers `not_assigned_here` with `<broker> leads it at term N`, or
+`no leader is known at term N` when the group has none (see
+[A shard has no leader](#a-shard-has-no-leader)).
 
-REPLICA   ROLE      NEXT OFFSET  LAG  FENCE  STATE
-broker-a  leader    1048576      -    -      fencing
-broker-b  follower  -            -    no     fencing
-broker-c  learner   -            -    no     fencing
-```
-
-**How to read it.** The `leader` line is the leader's own answer. `serving`
-means it takes writes; anything else gives the reason:
+An in-memory stream shard has one owner that the control plane places, and
+serves only while the owner's lease holds. When it does not serve, the line
+gives one of these reasons:
 
 | Reason | What it means | What to do |
 | --- | --- | --- |
 | `opening` | The broker is recovering the shard's log before it serves. Clients get `not_ready`. | Wait. A large active segment takes a while to scan. If it does not finish, read the broker's log for the shard. |
 | `failed` | The log could not be opened. The detail is the error. The shard is not retried until the assignment changes. | See [A broker will not start](#a-broker-will-not-start-or-will-not-open-a-shard): the same storage errors apply. |
-| `draining` | The leader stopped serving for a move. Writes are held for the cut-over and then forwarded. | Look at the move with `felixctl placement plan`. A move that does not finish is waiting for its destination to catch up. |
+| `draining` | The owner is handing the shard to another broker. | Look at the move with `felixctl placement plan`. |
 | `lease_lapsed` | The broker could not renew its lease with the control plane, so it may no longer lead. Clients get `fenced`. | Check that the broker reaches the control plane (`FELIX_CONTROLPLANE_URL`) and that its node credential is accepted. Writes resume once the lease is renewed. |
 | `behind_generation` | The broker still serves an older generation than the assignment it holds. | Usually passes within a pass of the assignment feed. If it persists, the broker is not applying assignments: read its log. |
 | `not_assigned_here` | This broker does not lead the shard. | The detail names the leader. Inspect that broker. |
 
 If the leader line reads `unreachable`, felixctl could not reach the leader at
 the address the cluster advertises for it. Each replica's own phase and tail is
-still shown. Clients see `owner_unavailable` until the control plane notices
-the broker is gone and fails the shard over; see
-[the next section](#a-shard-lost-its-leader-and-waits-for-a-replica).
+still shown. A durable shard's group elects another leader once the old one
+stops answering. An in-memory shard answers `owner_unavailable` until the
+control plane marks its owner down and places the shard again.
 
-### Two of three replicas lost power together
+## A shard has no leader
 
-**What you see.** A shard with three replicas stays in `fencing` after a
-power loss, kernel panic or reboot took two of its machines at about the same
-time, and the control plane was down or slow meanwhile. The leader's detail
-reads like `1 of 3 attest they hold what they acknowledged, half of each
-needed`, and a replica refuses with `this broker led the shard before a crash
-that may have cost it acknowledged records`. A broker that was only killed on
-Linux keeps its storage identity and is not affected.
+**What you see.** Writes to one durable shard fail for longer than an
+election, and `felixctl inspect shard` reports `no leader is known` on every
+member it reaches.
 
-**How to read it.** A machine that lost power may have lost records it
-acknowledged, so its copy counts for nothing until a leader that is already
-serving ships it level. With two of three copies in that state, no new leader
-can show that the third copy holds everything acknowledged, and none can serve
-to vouch for the others. Felix holds the shard on purpose rather than risk
-serving a log that is short. Writes to it fail.
+**How to read it.** A Raft group elects only with a majority of its voters.
+A copy whose disk was lost, that was restored from a backup, or whose machine
+lost power under `periodic` or `none` fsync comes back under a new copy id,
+with no vote, and rejoins as a new member. One such copy at a time is safe.
+Two of three at once leave the group with one voter, and it cannot elect.
+Some acknowledged records may be gone with them
+([`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md),
+"Re-forming a group").
 
-**What to do.** If the failed machines come back and the control plane
-recovers, the shard may resolve on its own. If it does not, stop the broker
-the shard was promoted to, run
+A replication factor 1 shard whose copy a power loss rotated re-forms itself
+once the cluster has finalized
+[`raft_alone_reform`](/deployment/upgrades/#raft_alone_reform), as a new
+cluster does. Any other shard waits for an operator.
+
+**What to do.** Bring the lost brokers back with their disks if you can. If
+they are gone for good, plan a re-form from the copies that survive, read the
+plan, and apply it:
+
+```bash
+felixctl raft reform plan
+felixctl raft reform apply <plan-id>
+```
+
+A shard whose plan may lose acknowledged records is skipped unless you accept
+the loss for it. When every copy of a shard is gone,
 [`felixctl placement abandon`](/deployment/moving-shards/#abandoning-a-shards-log)
-for the shard, and start the broker again. `abandon` deletes no copy. It
-writes a fresh replica set on live brokers, each opens the copy it already
-holds, and the new leader takes the copy furthest ahead. It loses only records
-that no copy in the new set holds. Records that the power loss really cost are
-gone, but nothing else is discarded.
+gives up its log. It is refused until every broker placed in the group is
+declared dead, and every record the group held is lost. See
+[`felixctl raft`](/reference/felixctl/#felixctl-raft).
 
-## A shard lost its leader and waits for a replica
+## A shard cannot be placed
 
-**What you see.** Publishes fail with `owner_unavailable` or `not_assigned`
-for minutes, and `felixctl shard ls` still names a leader whose broker is down.
-The control plane's `felix_shards_unplaceable` gauge is above zero.
+**What you see.** The control plane's `felix_shards_unplaceable` gauge is above
+zero (the `FelixShardsUnplaceable` alert).
 
 **What to run.**
 
 ```bash
 felixctl placement plan
-felixctl inspect shard orders --shard 2
 ```
 
-**How to read it.** `plan` lists the shard as `unplaceable` with one of:
+**How to read it.** `plan` lists each such shard as `unplaceable` with the
+reason:
 
-- `the leader is gone and no replica holding this shard's log can take over`
-- `the only copy of this shard's log is on broker-1, which is not serving; waiting for it to return`
+- `no live node is available to lead this shard`
+- `every live node is at its max_shards capacity`
+- `no live node is in region <region> or in a region bridged from it`
+- `every live node this shard may use has no durable storage and holds only in-memory stream shards`
 
-The control plane promotes only a follower its leader last reported as holding
-the whole log. Promoting one that was behind would lose acknowledged records,
-so when no follower was reported caught up, the shard waits. A follower that is a learner, or a replaced copy that has not been re-admitted,
-has no vote, so a leader that restarted after a crash and gave its own copy up
-cannot name the other followers caught up unless the followers that do vote
-make up at least half of the set. The shard then waits as above and `abandon` is
-accepted. A report older
-than its freshness window counts as no report. `inspect shard` shows each
-replica's own tail and accepted generation, which tells you how far each got.
-
-**What to do.** Bring the old leader back if you can: the shard resolves on its
-own when it returns, or when a replica's report says it caught up. If the
-leader's data is gone for good,
-[`felixctl placement abandon`](/deployment/moving-shards/#abandoning-a-shards-log)
-gives up the shard's log and places it afresh:
-
-```bash
-felixctl placement abandon orders 2 --yes
-```
-
-The new leader starts from whatever it holds, usually nothing, at a new
-generation. Records only the old leader held are lost, acknowledged ones
-included. The control plane refuses with `409 not_stranded` while the leader
-is serving or a replica can take over without loss.
+**What to do.** Start or add brokers, raise `max_shards`, add a broker in the
+stream's region, or give brokers durable storage, as the reason says. The
+shard is placed on the next pass after that.
 
 ## A follower is lagging or stopped
 
@@ -238,7 +220,7 @@ felixctl inspect shard orders --shard 0
 ```
 
 **How to read it.** With three replicas a majority is the leader and one
-follower. If both followers are `stalled` or `halted`, or listed as
+follower. If both followers are `stalled`, or listed as
 `unreachable`, no majority can form, and every `Quorum` write to the shard
 times out. A `committed` mark well below `tail` that does not move is the same
 thing seen from the mark.

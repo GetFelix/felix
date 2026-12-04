@@ -22,7 +22,7 @@ use crate::api::AppState;
 use crate::api::error::{ApiError, api_internal, api_internal_message};
 use crate::auth::bearer::{Refusal, refused};
 use crate::auth::cert_binding::ExchangeBinding;
-use crate::auth::felix_token::mint_token_may_act;
+use crate::auth::felix_token::{Validity, mint_token_valid};
 use crate::auth::rbac::enforcer::build_enforcer;
 use crate::auth::rbac::permissions::effective_permissions;
 use crate::auth::refresh_token::{self, RefreshToken, RefreshTokenTake};
@@ -127,6 +127,7 @@ pub fn issue(
         revoked: false,
         narrowing: None,
         rotated: None,
+        chain_expires_at_secs: None,
     };
     (record, refresh_token::join(&token_id, &secret))
 }
@@ -288,16 +289,22 @@ pub async fn refresh_token_handler(
     // the chain can end the whole chain. It is stored in the same write that
     // spends the token presented: a write that failed in between would leave
     // the chain spent, and the client's retry would look like a replay.
-    let ttl = refresh_ttl();
     let (mut next, next_secret) = issue(
         &tenant_id,
         &found.principal_id,
         found.groups.clone(),
         Some(found.family_id.clone()),
         now,
-        ttl,
+        refresh_ttl(),
     );
     next.narrowing = found.narrowing.clone();
+    // A chain an IdP token started ends on schedule however often it
+    // refreshes; its holder can exchange a new IdP token. Other chains, node
+    // credentials among them, have no IdP to go back to and slide.
+    next.chain_expires_at_secs = found.chain_expires_at_secs;
+    if let Some(end) = found.chain_expires_at_secs {
+        next.expires_at_secs = next.expires_at_secs.min(end);
+    }
 
     // Everything that can fail runs before the spend, so an error here costs
     // the caller nothing. Re-evaluated, never carried over: a grant removed
@@ -350,13 +357,25 @@ pub async fn refresh_token_handler(
         None
     };
     crate::auth::revocation::wait_past(cutoff).await;
-    let access_ttl = crate::auth::exchange::access_token_ttl();
-    let felix_token = mint_token_may_act(
+    // The access token ends with the chain too, or a chain's end would leave
+    // one more access TTL of use.
+    let next_expires_at = next.expires_at_secs;
+    let minted_at = now_secs();
+    let validity = Validity {
+        iat: minted_at,
+        exp: minted_at
+            .saturating_add(crate::auth::exchange::access_token_ttl().as_secs() as i64)
+            .min(next_expires_at),
+    };
+    if validity.exp <= minted_at {
+        return Err(unusable());
+    }
+    let felix_token = mint_token_valid(
         &keys,
         &tenant_id,
         &found.principal_id,
         perms,
-        access_ttl,
+        validity,
         audience,
         may_act,
     )
@@ -383,10 +402,10 @@ pub async fn refresh_token_handler(
 
     Ok(Json(TokenRefreshResponse {
         felix_token,
-        expires_in: access_ttl.as_secs(),
+        expires_in: (validity.exp - minted_at) as u64,
         token_type: "Bearer".to_string(),
         refresh_token: next_secret,
-        refresh_expires_in: ttl.as_secs(),
+        refresh_expires_in: next_expires_at.saturating_sub(now).max(0) as u64,
     }))
 }
 
@@ -402,7 +421,12 @@ async fn rotate(
     now: i64,
     next: RefreshToken,
 ) -> Result<RefreshTokenTake, ApiError> {
-    let failed = |err: StoreError| api_internal("failed to rotate refresh token", &err);
+    let failed = |err: StoreError| match err {
+        // Needs every Raft member upgraded first. Nothing was spent, so the
+        // client can retry, as an exchange answering 409 can.
+        StoreError::Conflict(message) => crate::api::error::api_conflict("conflict", &message),
+        err => api_internal("failed to rotate refresh token", &err),
+    };
     let take = state
         .store
         .rotate_refresh_token(tenant_id, token_id, now, next.clone())

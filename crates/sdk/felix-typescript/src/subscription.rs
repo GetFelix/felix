@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use felix_client::ClusterSubscription;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::{Mutex, watch};
 
 use crate::errors::classify;
+use crate::feed::Feed;
 use crate::types::Event;
 
 /// A live subscription. Read it with `nextEvent`, and `close` it when done.
@@ -25,7 +25,7 @@ pub struct SubscriptionHandle {
     /// Copied from the subscription after each read. The subscription is held
     /// by the read in flight, so a getter cannot ask it directly.
     progress: Progress,
-    inner: Arc<Mutex<Option<ClusterSubscription>>>,
+    inner: Arc<Mutex<Option<Feed>>>,
     closed: watch::Sender<bool>,
 }
 
@@ -36,6 +36,7 @@ struct Progress {
     moves: AtomicU64,
     reconnects: AtomicU64,
     stream_deleted: AtomicBool,
+    reached_end: AtomicBool,
 }
 
 /// The granted capacity is a `u32`, so the sentinel cannot collide with one a
@@ -43,13 +44,15 @@ struct Progress {
 const NO_CAPACITY: u32 = u32::MAX;
 
 impl Progress {
-    fn record(&self, subscription: &ClusterSubscription) {
+    fn record(&self, subscription: &Feed) {
         self.store(
             subscription.queue_capacity(),
             subscription.moves(),
             subscription.reconnects(),
             subscription.stream_deleted(),
         );
+        self.reached_end
+            .store(subscription.reached_end(), Ordering::Relaxed);
     }
 
     fn store(&self, queue_capacity: Option<u32>, moves: u64, reconnects: u64, deleted: bool) {
@@ -75,12 +78,13 @@ impl Default for Progress {
             moves: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             stream_deleted: AtomicBool::new(false),
+            reached_end: AtomicBool::new(false),
         }
     }
 }
 
 impl SubscriptionHandle {
-    pub(crate) fn new(subscription: ClusterSubscription) -> Self {
+    pub(crate) fn new(subscription: Feed) -> Self {
         Self {
             start_offset: subscription.start_offset(),
             live_offset: subscription.live_offset(),
@@ -139,6 +143,15 @@ impl SubscriptionHandle {
     #[napi(getter)]
     pub fn stream_deleted(&self) -> bool {
         self.progress.stream_deleted.load(Ordering::Relaxed)
+    }
+
+    /// Whether a subscription opened with `end` delivered every record below
+    /// it. Check it once `nextEvent` returns `null`: `false` means it stopped
+    /// short, and a new range from the offset after the last event picks it
+    /// up.
+    #[napi(getter)]
+    pub fn reached_end(&self) -> bool {
+        self.progress.reached_end.load(Ordering::Relaxed)
     }
 
     /// The next record, or `null` once the subscription has ended.

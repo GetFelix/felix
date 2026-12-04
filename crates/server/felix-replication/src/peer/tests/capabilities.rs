@@ -1,5 +1,5 @@
-//! Capability negotiation in both directions, and the fence never reaching a
-//! peer that did not say it answers it.
+//! Capability negotiation in both directions, and retired kinds refused as
+//! they were before they were retired.
 
 use std::sync::atomic::AtomicUsize;
 
@@ -7,34 +7,23 @@ use bytes::{Bytes, BytesMut};
 use felix_storage::StorageId;
 use felix_transport::{QuicClient, QuicServer, TransportConfig};
 use felix_wire::internal::{
-    Fence, FrameEnvelope, Hello, HelloOk, InternalHeader, Kind, PeerCapabilities, ReplicaLog,
-    correlation_id_in,
+    FrameEnvelope, Hello, HelloOk, InternalHeader, Kind, PeerCapabilities, correlation_id_in,
 };
 
 use super::*;
 use crate::peer::codec::{Incoming, read_frame, write_frame};
 use crate::peer::{Incarnation, PeerIdentity};
 
-pub(super) fn fence() -> InternalMessage {
-    InternalMessage::Fence(Fence {
-        correlation_id: 0,
-        shard: shard(),
-        log: ReplicaLog::Stream,
-        election: None,
-    })
-}
-
-/// A listener as a build from before capabilities: it knows kinds up to
-/// `ReplicateCommittedRecords` and refuses the rest as unknown, which is all
-/// an older broker can do with them. Counts every frame it refused.
+/// A listener as a build from before capabilities: it knows kinds up to 26
+/// and refuses the rest as unknown, which is all an older broker can do with
+/// them.
 struct OldBroker {
     addr: SocketAddr,
-    refused: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl OldBroker {
-    const LAST_KNOWN_KIND: u16 = Kind::ReplicateCommittedRecords as u16;
+    const LAST_KNOWN_KIND: u16 = 26;
 
     async fn start(node_id: &'static str) -> Self {
         let server = QuicServer::bind(
@@ -64,11 +53,7 @@ impl OldBroker {
                 });
             }
         });
-        Self {
-            addr,
-            refused,
-            task,
-        }
+        Self { addr, task }
     }
 
     fn answer(node_id: &str, kind: u16, frame: Bytes, refused: &AtomicUsize) -> InternalMessage {
@@ -121,11 +106,10 @@ async fn read_raw(recv: &mut quinn::RecvStream) -> Option<(u16, Bytes)> {
     Some((envelope.kind, frame.freeze()))
 }
 
-/// A listener that notes what its callers offer, and whether the fence is on.
-async fn listener_noting(fence: bool) -> (Listener, KnownCapabilities) {
+/// A listener that notes what its callers offer.
+async fn listener_noting() -> (Listener, KnownCapabilities) {
     let known = KnownCapabilities::default();
-    let config = PeerTransportConfig { fence, ..config() };
-    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config)
+    let server = Listener::bind_with_retry(PEER, Arc::new(CountingHandler::default()), &config())
         .await
         .with_known_capabilities(known.clone());
     let addr = server.local_addr().expect("addr");
@@ -141,11 +125,12 @@ async fn listener_noting(fence: bool) -> (Listener, KnownCapabilities) {
     )
 }
 
-/// **Two brokers with the fence each learn the other has it.** The dialler
-/// from the answer, the listener from the offer.
+/// **Two current brokers each learn what the other offers**, and neither
+/// offers a retired bit. The dialler from the answer, the listener from the
+/// offer.
 #[tokio::test]
 async fn two_current_brokers_learn_each_others_capabilities() {
-    let (listener, noted) = listener_noting(true).await;
+    let (listener, noted) = listener_noting().await;
     let pool = pool(config());
 
     let theirs = pool
@@ -153,32 +138,18 @@ async fn two_current_brokers_learn_each_others_capabilities() {
         .await
         .expect("handshake");
 
-    let offered = PeerCapabilities::FENCE
-        .union(PeerCapabilities::TAIL_FETCH)
-        .union(PeerCapabilities::GENERATION_LABELS)
-        .union(PeerCapabilities::FORWARD_OFFSETS)
+    let offered = PeerCapabilities::FORWARD_OFFSETS
         .union(PeerCapabilities::FORWARD_INCARNATION)
-        .union(PeerCapabilities::CACHE_FENCE)
-        .union(PeerCapabilities::GROUP_FENCE)
-        .union(PeerCapabilities::RECORD_TIMES)
-        .union(PeerCapabilities::BALLOTS)
         .union(PeerCapabilities::PING)
-        .union(PeerCapabilities::HEAD_TRIM)
         .union(PeerCapabilities::RECORD_HEADERS)
         .union(PeerCapabilities::SEQUENCED_FORWARDS)
         .union(PeerCapabilities::PLAIN_SEQUENCED_FORWARDS)
-        .union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS)
-        .union(PeerCapabilities::WRITER_GENERATIONS)
-        .union(if cfg!(feature = "raft") {
-            PeerCapabilities::SWITCH_SEAL
-        } else {
-            PeerCapabilities::NONE
-        });
+        .union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS);
     assert_eq!(theirs, offered);
     assert_eq!(pool.known_capabilities().get(PEER), Some(offered));
     // A caller reads an identity whether or not it gives one, replaces
-    // streams it gets no answer on, and reads a learner's answer, a
-    // refusal's reason, a kept ballot and a Raft listener's layouts.
+    // streams it gets no answer on, and reads a refusal's reason and a Raft
+    // listener's layouts.
     assert_eq!(
         noted.get("broker-a"),
         Some(
@@ -186,13 +157,19 @@ async fn two_current_brokers_learn_each_others_capabilities() {
                 .union(PeerCapabilities::STORAGE_IDENTITY)
                 .union(PeerCapabilities::NODE_INCARNATION)
                 .union(PeerCapabilities::LANE_RENEWAL)
-                .union(PeerCapabilities::LEARNER_ACKS)
                 .union(PeerCapabilities::REFUSAL_REASONS)
-                .union(PeerCapabilities::KEPT_BALLOTS)
-                .union(PeerCapabilities::UNIFIED_FENCE)
                 .union(PeerCapabilities::RAFT_LAYOUTS)
         )
     );
+    for retired in felix_wire::internal::RETIRED_CAPABILITY_BITS {
+        let bit = PeerCapabilities::from_bits(1 << retired.bit);
+        assert!(!theirs.contains(bit), "{} is offered", retired.name);
+        assert!(
+            !noted.get("broker-a").expect("noted").contains(bit),
+            "{} is offered",
+            retired.name
+        );
+    }
 
     pool.shutdown().await;
     listener.stop().await;
@@ -500,7 +477,7 @@ async fn a_responder_without_an_identity_gives_none() {
     pool.shutdown().await;
     old.stop();
 
-    let (listener, _noted) = listener_noting(true).await;
+    let (listener, _noted) = listener_noting().await;
     let pool = super::pool(config());
     assert_eq!(
         pool.identity(PEER, listener.addr).await.expect("handshake"),
@@ -510,99 +487,12 @@ async fn a_responder_without_an_identity_gives_none() {
     listener.stop().await;
 }
 
-/// **A broker that predates the bits is greeted the old way and never sent a
-/// fence.** It refuses the capable `Hello` as an unknown kind; the pool says
-/// `Hello` again, gets on with every request it always made, and refuses to
-/// send the fence itself.
-#[tokio::test]
-async fn an_older_broker_is_never_sent_the_fence() {
-    let old = OldBroker::start(PEER).await;
-    let pool = pool(config());
-
-    assert_eq!(
-        pool.capabilities(PEER, old.addr).await.expect("handshake"),
-        PeerCapabilities::NONE
-    );
-    assert!(
-        matches!(
-            pool.request(PEER, old.addr, forward()).await,
-            Ok(InternalMessage::ForwardPublishOk(_))
-        ),
-        "the older broker must still be spoken to",
-    );
-    let refused_after_handshake = old.refused.load(Ordering::SeqCst);
-    assert_eq!(
-        refused_after_handshake, 1,
-        "only the capable Hello should have been refused"
-    );
-
-    let err = pool
-        .request(PEER, old.addr, fence())
-        .await
-        .expect_err("the fence must not be sent");
-    assert!(matches!(err, PeerError::Unsupported { .. }), "{err:?}");
-    assert_eq!(
-        old.refused.load(Ordering::SeqCst),
-        refused_after_handshake,
-        "the fence reached a broker that never said it answers it",
-    );
-
-    pool.shutdown().await;
-    old.stop();
-}
-
-/// **A broker without the seal's bit is never sent a seal message.** It
-/// would refuse the kind as unknown; the seal leader must see a copy that
-/// takes no part, before anything is sent.
-#[tokio::test]
-async fn a_broker_without_the_seal_is_never_sent_a_seal_message() {
-    use felix_wire::internal::{SealAck, SealFence};
-    let old = OldBroker::start(PEER).await;
-    let pool = pool(config());
-    assert_eq!(
-        pool.capabilities(PEER, old.addr).await.expect("handshake"),
-        PeerCapabilities::NONE
-    );
-    let refused_after_handshake = old.refused.load(Ordering::SeqCst);
-
-    let InternalMessage::Fence(fence) = fence() else {
-        unreachable!()
-    };
-    let seal_fence = InternalMessage::SealFence(SealFence {
-        fence,
-        sealer: [1; 16],
-    });
-    let seal_ack = InternalMessage::SealAck(SealAck {
-        correlation_id: 0,
-        shard: shard(),
-        sealer: [1; 16],
-        offset: 3,
-        timestamp_micros: 0,
-        payload: Bytes::new(),
-    });
-    for message in [seal_fence, seal_ack] {
-        let err = pool
-            .request(PEER, old.addr, message)
-            .await
-            .expect_err("a seal message must not be sent");
-        assert!(matches!(err, PeerError::Unsupported { .. }), "{err:?}");
-    }
-    assert_eq!(
-        old.refused.load(Ordering::SeqCst),
-        refused_after_handshake,
-        "a seal message reached a broker that never offered the seal",
-    );
-
-    pool.shutdown().await;
-    old.stop();
-}
-
 /// **An older broker dialling this one is answered as it expects** -- the
 /// original `HelloOk`, which is all it can read -- and noted as having none
 /// of the capabilities.
 #[tokio::test]
 async fn an_older_broker_dialling_in_is_answered_the_old_way() {
-    let (listener, noted) = listener_noting(true).await;
+    let (listener, noted) = listener_noting().await;
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
         crate::peer::tls::client_config(None).expect("client config"),
@@ -638,458 +528,29 @@ async fn an_older_broker_dialling_in_is_answered_the_old_way() {
     listener.stop().await;
 }
 
-/// **A broker with the fence turned off is an older broker to whoever sends
-/// one**: it offers nothing of the fence, the pool will not send it, and one
-/// sent by hand is refused as an unknown kind. Labels, forwarded offsets,
-/// record times, head trims, record headers and writer generations are not the fence's, so they are still offered.
-#[tokio::test]
-async fn a_broker_with_the_fence_off_neither_offers_nor_answers_it() {
-    let (listener, _noted) = listener_noting(false).await;
-    let pool = pool(config());
-
-    assert_eq!(
-        pool.capabilities(PEER, listener.addr)
-            .await
-            .expect("handshake"),
-        PeerCapabilities::GENERATION_LABELS
-            .union(PeerCapabilities::FORWARD_OFFSETS)
-            .union(PeerCapabilities::FORWARD_INCARNATION)
-            .union(PeerCapabilities::RECORD_TIMES)
-            .union(PeerCapabilities::PING)
-            .union(PeerCapabilities::HEAD_TRIM)
-            .union(PeerCapabilities::RECORD_HEADERS)
-            .union(PeerCapabilities::SEQUENCED_FORWARDS)
-            .union(PeerCapabilities::PLAIN_SEQUENCED_FORWARDS)
-            .union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS)
-            .union(PeerCapabilities::WRITER_GENERATIONS)
-    );
-    let err = pool
-        .request(PEER, listener.addr, fence())
-        .await
-        .expect_err("the fence must not be sent");
-    assert!(matches!(err, PeerError::Unsupported { .. }), "{err:?}");
-
-    let client = QuicClient::bind(
-        "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
-        TransportConfig::default(),
-    )
-    .expect("bind");
-    let connection = client
-        .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
-        .await
-        .expect("connect");
-    super::lanes::greet(&connection, None).await;
-    let (mut send, mut recv) = connection.open_bi().await.expect("open");
-    write_frame(&mut send, &fence()).await.expect("write");
-    let Incoming::Message(InternalMessage::ForwardPublishError(refusal)) =
-        read_frame(&mut recv).await.expect("read")
-    else {
-        panic!("expected the fence to be refused");
-    };
-    assert_eq!(refusal.code, ErrorCode::UnsupportedKind);
-
-    connection.close(0u32.into(), b"done");
-    pool.shutdown().await;
-    listener.stop().await;
-}
-
-/// Holds every forwarded publish for a long time and answers the fence at
-/// once, as a broker waiting on a quorum for the forward would.
-struct SlowForwards;
-
-#[async_trait::async_trait]
-impl PeerRequestHandler for SlowForwards {
-    async fn handle(&self, request: InternalMessage) -> InternalMessage {
-        match request {
-            InternalMessage::Fence(fence) => {
-                InternalMessage::FenceOk(felix_wire::internal::FenceOk {
-                    correlation_id: fence.correlation_id,
-                    log_end: 0,
-                    commit_offset: 0,
-                    last_generation: 0,
-                    kept_ballot: false,
-                    attestation: None,
-                })
-            }
-            other => {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                InternalMessage::ForwardPublishOk(ForwardPublishOk {
-                    correlation_id: other.correlation_id(),
-                    first_offset: 1,
-                    last_offset: 1,
-                })
-            }
-        }
-    }
-}
-
-/// **The fence does not wait behind slow requests.** A peer answers each
-/// stream's requests in order, and a forwarded `Quorum` publish can hold one
-/// for its whole timeout; a promoted leader queued behind it does not serve.
-/// The fence has a stream of its own.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_fence_is_not_queued_behind_slow_requests() {
-    let config = PeerTransportConfig {
-        request_timeout: Duration::from_secs(10),
-        ..config()
-    };
-    let listener = Listener::start_on(PEER, Arc::new(SlowForwards), config.clone()).await;
-    let pool = pool(config.clone());
-    pool.capabilities(PEER, listener.addr)
-        .await
-        .expect("handshake");
-
-    // One slow forward on every data stream, and one more behind them.
-    let mut forwards = Vec::new();
-    for _ in 0..=config.streams_per_conn {
-        let pool = Arc::clone(&pool);
-        let addr = listener.addr;
-        forwards.push(tokio::spawn(async move {
-            pool.request(PEER, addr, forward()).await
-        }));
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let started = std::time::Instant::now();
-    let answer = pool
-        .request(PEER, listener.addr, fence())
-        .await
-        .expect("fence");
-    assert!(matches!(answer, InternalMessage::FenceOk(_)), "{answer:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the fence waited {:?} behind forwarded publishes",
-        started.elapsed()
-    );
-
-    for forward in forwards {
-        let _ = forward.await;
-    }
-    pool.shutdown().await;
-    listener.stop().await;
-}
-
-/// The stream name [`SlowPromotions`] holds fences for.
-const PROMOTING: &str = "promoting";
-
-/// Holds every fence for [`PROMOTING`] until `release` has permits, as a
-/// follower slow to persist a new shard's ballot would, and answers any other
-/// fence at once.
-struct SlowPromotions {
-    release: tokio::sync::Semaphore,
-}
-
-#[async_trait::async_trait]
-impl PeerRequestHandler for SlowPromotions {
-    async fn handle(&self, request: InternalMessage) -> InternalMessage {
-        let InternalMessage::Fence(fence) = request else {
-            panic!("only fences are sent here, got {:?}", request.kind());
-        };
-        if fence.shard.stream == PROMOTING {
-            let _ = self.release.acquire().await.expect("open").forget();
-        }
-        InternalMessage::FenceOk(felix_wire::internal::FenceOk {
-            correlation_id: fence.correlation_id,
-            log_end: fence.shard.shard.into(),
-            commit_offset: 0,
-            last_generation: 0,
-            kept_ballot: false,
-            attestation: None,
-        })
-    }
-}
-
-fn fence_for(stream: &str, number: u32) -> InternalMessage {
-    InternalMessage::Fence(Fence {
-        correlation_id: 0,
-        shard: ShardRef {
-            stream: stream.to_string(),
-            shard: number,
-            ..shard()
-        },
-        log: ReplicaLog::Stream,
-        election: None,
-    })
-}
-
-/// **Past its limit a stream's control request is refused, and the stream
-/// reads on** (#1796). The listener holds at most
-/// [`server::MAX_CONTROLS_PER_STREAM`] fences, fetches and pre-votes per
-/// stream; the next one is answered `Overload` at once instead of parking the
-/// read loop, so a ping behind it is still answered.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_control_request_past_the_limit_is_refused_and_the_stream_reads_on() {
-    use felix_wire::internal::{Ping, Pong, ReplicateError};
-
-    let bound = Duration::from_secs(5);
-    let answer = async |recv: &mut quinn::RecvStream, waited_for: &str| match tokio::time::timeout(
-        bound,
-        read_frame(recv),
-    )
-    .await
-    {
-        Ok(Ok(Incoming::Message(answer))) => answer,
-        Ok(_) => panic!("the stream ended or sent an unknown kind"),
-        Err(_) => panic!("{waited_for}"),
-    };
-
-    let handler = Arc::new(SlowPromotions {
-        release: tokio::sync::Semaphore::new(0),
-    });
-    let listener = Listener::start_on(PEER, Arc::clone(&handler) as _, config()).await;
-    let client = QuicClient::bind(
-        "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
-        TransportConfig::default(),
-    )
-    .expect("bind");
-    let connection = client
-        .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
-        .await
-        .expect("connect");
-    super::lanes::greet(&connection, None).await;
-    let (mut send, mut recv) = connection.open_bi().await.expect("open");
-
-    let limit = server::MAX_CONTROLS_PER_STREAM as u64;
-    for id in 1..=limit {
-        let mut held = fence_for(PROMOTING, id as u32);
-        if let InternalMessage::Fence(fence) = &mut held {
-            fence.correlation_id = id;
-        }
-        write_frame(&mut send, &held).await.expect("write");
-    }
-    let mut refused = fence_for("other", 0);
-    if let InternalMessage::Fence(fence) = &mut refused {
-        fence.correlation_id = limit + 1;
-    }
-    write_frame(&mut send, &refused).await.expect("write");
-    write_frame(
-        &mut send,
-        &InternalMessage::Ping(Ping {
-            correlation_id: limit + 2,
-        }),
-    )
-    .await
-    .expect("write");
-
-    // Nothing is answered before both, since every fence is held.
-    let mut answered = Vec::new();
-    for _ in 0..2 {
-        answered.push(answer(&mut recv, "the stream stopped reading at the limit").await);
-    }
-    answered.sort_by_key(InternalMessage::correlation_id);
-    let InternalMessage::ReplicateError(ReplicateError {
-        correlation_id,
-        code: ErrorCode::Overload,
-        ..
-    }) = &answered[0]
-    else {
-        panic!("expected an Overload refusal, got {:?}", answered[0]);
-    };
-    assert_eq!(*correlation_id, limit + 1);
-    assert!(
-        matches!(answered[1], InternalMessage::Pong(Pong { correlation_id }) if correlation_id == limit + 2),
-        "{:?}",
-        answered[1]
-    );
-
-    // The held fences each get their answer, and free their places.
-    handler.release.add_permits(server::MAX_CONTROLS_PER_STREAM);
-    let mut ids = std::collections::BTreeSet::new();
-    for _ in 0..limit {
-        let InternalMessage::FenceOk(ok) =
-            answer(&mut recv, "a held fence was never answered").await
-        else {
-            panic!("a held fence was not answered FenceOk");
-        };
-        assert_eq!(
-            ok.log_end, ok.correlation_id,
-            "an answer went to the wrong fence"
-        );
-        ids.insert(ok.correlation_id);
-    }
-    assert_eq!(ids, (1..=limit).collect());
-    let mut after = fence_for("other", 0);
-    if let InternalMessage::Fence(fence) = &mut after {
-        fence.correlation_id = limit + 3;
-    }
-    write_frame(&mut send, &after).await.expect("write");
-    let freed = answer(&mut recv, "no answer once the places were free").await;
-    assert!(
-        matches!(freed, InternalMessage::FenceOk(ref ok) if ok.correlation_id == limit + 3),
-        "{freed:?}"
-    );
-
-    connection.close(0u32.into(), b"done");
-    listener.stop().await;
-}
-
-/// **A broker that never offered `ELECTION` refuses what needs it**, as a
-/// build that predates the kinds would, instead of reading a candidate fence
-/// as a plain one or dropping a batch's set stamp.
-#[tokio::test]
-async fn a_broker_without_election_refuses_the_election_kinds() {
-    use felix_wire::internal::{FenceElection, PreVote, ReplicaSetView, ReplicateRecords};
-
-    let (listener, _noted) = listener_noting(true).await;
-    let candidate = InternalMessage::Fence(Fence {
-        correlation_id: 1,
-        shard: shard(),
-        log: ReplicaLog::Stream,
-        election: Some(FenceElection {
-            candidate: true,
-            set: ReplicaSetView {
-                generation: 1,
-                members: Vec::new(),
-            },
-            leaving: None,
-            earlier: Vec::new(),
-        }),
-    });
-    let stamped = InternalMessage::ReplicateRecords(ReplicateRecords {
-        writers: None,
-        correlation_id: 2,
-        shard: shard(),
-        first_offset: 0,
-        checksum: 0,
-        payloads: Vec::new(),
-        marks: Vec::new(),
-        publishers: Vec::new(),
-        commit_offset: None,
-        generations: None,
-        times: None,
-        set_generation: Some(3),
-        headers: None,
-    });
-    let pre_vote = InternalMessage::PreVote(PreVote {
-        correlation_id: 3,
-        shard: shard(),
-        log: ReplicaLog::Stream,
-        last_generation: 0,
-        log_end: 0,
-        set_generation: 0,
-    });
-
-    let client = QuicClient::bind(
-        "127.0.0.1:0".parse().expect("addr"),
-        crate::peer::tls::client_config(None).expect("client config"),
-        TransportConfig::default(),
-    )
-    .expect("bind");
-    let connection = client
-        .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
-        .await
-        .expect("connect");
-    super::lanes::greet(&connection, None).await;
-    let (mut send, mut recv) = connection.open_bi().await.expect("open");
-    for request in [candidate, stamped, pre_vote] {
-        let id = request.correlation_id();
-        write_frame(&mut send, &request).await.expect("write");
-        let Incoming::Message(InternalMessage::ForwardPublishError(refusal)) =
-            read_frame(&mut recv).await.expect("read")
-        else {
-            panic!("expected {request:?} to be refused");
-        };
-        assert_eq!(refusal.code, ErrorCode::UnsupportedKind);
-        assert_eq!(refusal.correlation_id, id);
-    }
-
-    connection.close(0u32.into(), b"done");
-    listener.stop().await;
-}
-
-/// Nobody offers `ELECTION` by default, and the switch means nothing without
-/// the fence it builds on.
-#[test]
-fn election_is_offered_only_when_switched_on_with_the_fence() {
-    let default = PeerTransportConfig::default();
-    assert!(!default.election);
-    assert!(!default.capabilities().contains(PeerCapabilities::ELECTION));
-    let on = PeerTransportConfig {
-        election: true,
-        ..PeerTransportConfig::default()
-    };
-    assert!(on.capabilities().contains(PeerCapabilities::ELECTION));
-    let without_fence = PeerTransportConfig {
-        election: true,
-        fence: false,
-        ..PeerTransportConfig::default()
-    };
-    assert!(
-        !without_fence
-            .capabilities()
-            .contains(PeerCapabilities::ELECTION)
-    );
-}
-
-/// **Only a Raft build offers the seal, and only with the fence it rides
-/// on.** A peer without the bit is sent no seal message, so a hybrid-only
-/// build is never asked to promise one.
-#[test]
-fn the_seal_is_offered_by_a_raft_build_with_the_fence() {
-    for fence in [true, false] {
-        let offered = PeerTransportConfig {
-            fence,
-            ..PeerTransportConfig::default()
-        }
-        .capabilities();
-        assert_eq!(
-            offered.contains(PeerCapabilities::SWITCH_SEAL),
-            fence && cfg!(feature = "raft"),
-            "fence {fence}"
-        );
-    }
-}
-
-/// A broker offers `RECORD_HEADERS` with what a headered batch rides on, with
-/// the fence on or off: the timed layout needs the labels and the times.
-#[test]
-fn record_headers_are_offered_with_the_labels_and_times_they_ride_on() {
-    for fence in [true, false] {
-        let offered = PeerTransportConfig {
-            fence,
-            ..PeerTransportConfig::default()
-        }
-        .capabilities();
-        assert!(offered.contains(PeerCapabilities::RECORD_HEADERS));
-        // A sequenced forward is a headered one with the producer after it.
-        assert!(offered.contains(PeerCapabilities::SEQUENCED_FORWARDS));
-        assert!(offered.contains(PeerCapabilities::PLAIN_SEQUENCED_FORWARDS));
-        assert!(offered.contains(PeerCapabilities::RECORD_SEQUENCED_FORWARDS));
-        assert!(offered.contains(PeerCapabilities::GENERATION_LABELS));
-        assert!(offered.contains(PeerCapabilities::RECORD_TIMES));
-    }
-}
-
 /// **A broker offers `CLIENT_CERTS` only when it binds token subjects to
 /// client certificates**, so a forwarder wraps a forward in the client's
 /// chain only for an owner that checks it, and every other owner gets frames
 /// as before.
 #[test]
 fn client_certs_are_offered_only_by_a_broker_that_binds_subjects() {
-    for fence in [true, false] {
-        for client_certs in [true, false] {
-            let config = PeerTransportConfig {
-                fence,
-                client_certs,
-                ..PeerTransportConfig::default()
-            };
-            assert_eq!(
-                config
-                    .capabilities()
-                    .contains(PeerCapabilities::CLIENT_CERTS),
-                client_certs,
-                "fence {fence}"
-            );
-            assert_eq!(
-                config
-                    .outgoing_capabilities()
-                    .contains(PeerCapabilities::CLIENT_CERTS),
-                client_certs,
-                "fence {fence}"
-            );
-        }
+    for client_certs in [true, false] {
+        let config = PeerTransportConfig {
+            client_certs,
+            ..PeerTransportConfig::default()
+        };
+        assert_eq!(
+            config
+                .capabilities()
+                .contains(PeerCapabilities::CLIENT_CERTS),
+            client_certs
+        );
+        assert_eq!(
+            config
+                .outgoing_capabilities()
+                .contains(PeerCapabilities::CLIENT_CERTS),
+            client_certs
+        );
     }
     assert!(
         !PeerTransportConfig::default()
@@ -1098,33 +559,87 @@ fn client_certs_are_offered_only_by_a_broker_that_binds_subjects() {
     );
 }
 
-/// **A dialler offers `UNIFIED_FENCE` when the fence is on and
-/// `FELIX_UNIFIED_FENCE` is not `0`.** A listener never offers it, and the
-/// kill switch or no fence turns the dialler's offer off.
-#[test]
-fn only_a_fenced_dialler_with_the_switch_on_offers_the_unified_fence() {
-    for fence in [false, true] {
-        for election in [false, true] {
-            for unified_fence in [false, true] {
-                let config = PeerTransportConfig {
-                    fence,
-                    election,
-                    unified_fence,
-                    ..PeerTransportConfig::default()
-                };
-                assert!(
-                    !config
-                        .capabilities()
-                        .contains(PeerCapabilities::UNIFIED_FENCE)
-                );
-                assert_eq!(
-                    config
-                        .outgoing_capabilities()
-                        .contains(PeerCapabilities::UNIFIED_FENCE),
-                    fence && unified_fence,
-                    "fence {fence} election {election} unified_fence {unified_fence}"
-                );
-            }
-        }
+/// A frame of `kind` whose body is `correlation_id` and then `rest`, built by
+/// hand because this build has no type for a retired kind.
+pub(super) fn raw_frame(kind: u16, correlation_id: u64, rest: &[u8]) -> Bytes {
+    let mut body = BytesMut::new();
+    body.extend_from_slice(&correlation_id.to_be_bytes());
+    body.extend_from_slice(rest);
+    let mut frame = BytesMut::new();
+    frame.extend_from_slice(&felix_wire::internal::INTERNAL_MAGIC.to_be_bytes());
+    frame.extend_from_slice(&felix_wire::internal::INTERNAL_VERSION.to_be_bytes());
+    frame.extend_from_slice(&kind.to_be_bytes());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    frame.freeze()
+}
+
+/// **A retired kind is refused as it was before it was retired, and the
+/// stream reads on.** A replication request as `Unavailable`, an answer sent
+/// as a request as `Malformed`, an election kind as `UnsupportedKind`, each
+/// against its own correlation id, bare or inside an incarnation envelope.
+/// The handler never sees one.
+#[tokio::test]
+async fn a_retired_kind_is_refused_as_before_and_the_stream_reads_on() {
+    use quinn::SendStream;
+
+    let (listener, _noted) = listener_noting().await;
+    let client = QuicClient::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        crate::peer::tls::client_config(None).expect("client config"),
+        TransportConfig::default(),
+    )
+    .expect("bind");
+    let connection = client
+        .connect(listener.addr, crate::peer::tls::INTERNAL_SERVER_NAME)
+        .await
+        .expect("connect");
+    super::lanes::greet(&connection, None).await;
+    let (mut send, mut recv): (SendStream, _) = connection.open_bi().await.expect("open");
+
+    // The incarnation envelope: correlation id, incarnation, inner kind, then
+    // the inner body, which starts with the same correlation id.
+    let mut enveloped = Vec::new();
+    enveloped.extend_from_slice(&3u64.to_be_bytes());
+    enveloped.extend_from_slice(&29u16.to_be_bytes());
+    enveloped.extend_from_slice(&4u64.to_be_bytes());
+    enveloped.extend_from_slice(b"rest of a fence");
+    let cases = [
+        (raw_frame(7, 1, b"records"), 1, ErrorCode::Unavailable),
+        (raw_frame(30, 2, b"answer"), 2, ErrorCode::Malformed),
+        (raw_frame(43, 3, b"pre-vote"), 3, ErrorCode::UnsupportedKind),
+        (
+            raw_frame(Kind::Incarnated as u16, 4, &enveloped),
+            4,
+            ErrorCode::Unavailable,
+        ),
+    ];
+    for (frame, id, code) in cases {
+        send.write_all(&frame).await.expect("write");
+        let Incoming::Message(InternalMessage::ForwardPublishError(refusal)) =
+            read_frame(&mut recv).await.expect("read")
+        else {
+            panic!("expected kind {} to be refused", frame[7]);
+        };
+        assert_eq!((refusal.correlation_id, refusal.code), (id, code));
+        let expected =
+            felix_wire::internal::retired_kind(if frame[7] == 40 { 29 } else { frame[7].into() })
+                .expect("retired")
+                .refuse(id);
+        assert_eq!(InternalMessage::ForwardPublishError(refusal), expected);
     }
+    write_frame(
+        &mut send,
+        &InternalMessage::Ping(felix_wire::internal::Ping { correlation_id: 9 }),
+    )
+    .await
+    .expect("write");
+    let Incoming::Message(InternalMessage::Pong(pong)) = read_frame(&mut recv).await.expect("read")
+    else {
+        panic!("the stream did not read on");
+    };
+    assert_eq!(pong.correlation_id, 9);
+
+    connection.close(0u32.into(), b"done");
+    listener.stop().await;
 }

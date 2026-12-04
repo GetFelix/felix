@@ -1301,6 +1301,10 @@ What it does not say:
   is expected to run one policy. Nothing on the wire checks it.
 - `quorum` with `fsync: periodic` means a majority has the record written, not
   synced. Losing that majority to a machine crash inside the interval loses it.
+- `quorum` with `fsync: on_commit` means a majority synced the record, and
+  the leader that answers need not be one of them. If the leader's own fsync
+  fails after its followers have synced the record, the publish is acknowledged
+  and the leader's copy stops.
 - It is a view of the stream's settings, not a receipt. The ack of one publish
   can be stronger than reported (a publish this broker forwards to another
   owner is answered after the owner's write whatever `ack_at` says), never
@@ -2464,7 +2468,7 @@ client MUST act on the class it received, not on this table.
 | `draining` | `retry` | 12 | The broker is shutting down and takes no new work. | In answer to `auth` on a control stream opened while the connection drains. Connect to another broker. |
 | `internal` | `outcome_unknown` | 13 | Something failed inside the broker. | Anything not covered above. Sent as `retry` for reads and failures before any write, `fatal` for configuration the request cannot change. |
 | `storage` | `outcome_unknown` | 14 | The storage layer failed. | A durable write, a group's state, or a cache log that could not be read. A cache write forwarded to its Raft leader that did not commit in time: it may still land, so it is not retried. `retry` for reads. |
-| `stale_claim` | `retry` | 15 | The group has no record of handing this offset out. Nothing was applied; the record will be delivered again. | A `group_ack` or `group_nack` for an offset the log holds that was written after the group's in-flight state was last rebuilt and not yet handed out. Also sent as `fatal` to a `group_ack` of a dead letter, a `group_extend`, or a `group_nack` naming `attempts`, whose claim no longer stands. A client that does not know the code sees an unknown code with `retry`. |
+| `stale_claim` | `fatal` | 15 | The group has no claim on this offset for the request to settle. Nothing was applied; the record will be delivered again. | A `group_ack` or `group_nack` for an offset the log holds that was written after the group's in-flight state was last rebuilt and not yet handed out. Also a `group_ack` of a dead letter, and a `group_ack`, `group_nack` or `group_extend` whose claim no longer stands: it lapsed, or a `group_seek` voided it. Sending the request again cannot succeed, and once the record goes out again a resent ack would settle the new holder's claim. Earlier brokers sent the first case as `retry`; the Rust client and the clients built on it already treated it as `fatal`. |
 | `revoked` | `fatal` | 16 | The credential was revoked: its principal, or the actor of a delegated token, was revoked after the token was issued. Also sent when the credential expired: the token's `exp` (plus its leeway) or the client certificate's `notAfter` passed. | In answer to `auth` with such a token. Also as the last frame of an open stream when the revocation reaches the broker or the credential expires: an `error` on a control stream, which is then closed, and on the event stream of a subscription or cache watch. A token minted after the revocation may still be accepted, so a client with a token provider can authenticate again. A client that does not know the code sees an unknown code with `fatal`; a client without `FEATURE_ERROR_CODES` gets the `error` with the text `credential revoked`. |
 | `stale_width` | `retry` | 17 | The keyed batch was routed by a width the stream does not have on this broker. Nothing was written. | A keyed batch to the stream named by the client's last `publish_width` on that control stream, when the width or mapping it names differs from the broker's routing snapshot: the stream was most likely deleted and created again. Ask `stream_shards` again before retrying. Only a client that sent `publish_width` can get it. |
 | `feature_not_enabled` | `fatal` | 18 | The request needs a fleet feature that has not been finalized. `detail.reason` names it. Nothing was applied. | A `trim_before` before the fleet finalizes `head_trim`, or `raft_head_trim` for a shard on Raft (`detail.reason` = `head_trim` for both). It keeps failing until an operator finalizes the feature. Only a client that offered `FEATURE_HEAD_TRIM` can get it. Also, with `detail.reason` = `record_headers`, a publish that carries record headers to a single broker whose `FELIX_RECORD_HEADERS` switch is off, or that is forwarded to an owner that predates headers or has not yet seen the finalize, or, for a shard on Raft, before the fleet finalizes `raft_record_headers`: [what the broker does with headers](#what-the-broker-does-with-headers). |
@@ -3039,14 +3043,11 @@ negotiated `EXT_RECORD_HEADERS` gets them on its event frames, one block (or a
 zero length) per record; every other subscriber gets exactly the frame it got
 before. Consumer groups do not deliver headers.
 
-In a cluster, replication and forwarding carry the blocks, so a follower's log
-holds exactly the records the leader's does and a promoted follower delivers the
-same headers. A leader ships them to a follower that offers the `RECORD_HEADERS`
-peer capability, and the ingress broker forwards them to an owner that offers it
-([the peer protocol](internal-protocol.md#replication)). A follower from an
-older build does not offer it: the leader holds shipping at the first record with
-a block rather than send it bare, so that follower stays behind until it is
-upgraded.
+In a cluster, a shard's Raft entries carry the blocks, so every member's log
+holds exactly the records the leader's does and a new leader delivers the same
+headers. The ingress broker forwards them only to an owner that offers the
+`RECORD_HEADERS` peer capability
+([the peer protocol](internal-protocol.md#authorization-across-a-forward)).
 
 Header names that start with `felix.` are reserved for Felix's own listeners
 (the MQTT listener will use `felix.mqtt.*`). A publish that carries one is

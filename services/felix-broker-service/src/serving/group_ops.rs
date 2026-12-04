@@ -184,6 +184,7 @@ async fn poll_rechecking(
         drop(fenced);
         let claimed = claimed?;
         if !claimed.is_empty() {
+            owned.answered(publish_ctx)?;
             return Ok(claimed.into_iter().map(record).collect());
         }
         let now = Instant::now();
@@ -320,7 +321,7 @@ pub(crate) async fn manage_dead_letter(
     }
     .map_err(storage)?;
     if taken {
-        return Ok(());
+        return owned.answered(publish_ctx);
     }
     Err(not_dead_lettered(offset, group))
 }
@@ -369,6 +370,7 @@ pub(crate) async fn seek(
     let latest = read_end(broker, publish_ctx, &owned, log.as_ref()).await?;
     let offset = seek_offset(start, earliest, latest, shard)?;
     let seek = reader.seek(&key, offset, if_new).await.map_err(storage)?;
+    owned.answered(publish_ctx)?;
     Ok(seek)
 }
 
@@ -466,6 +468,7 @@ pub(crate) async fn delete(
     let key = group_key(tenant_id, namespace, stream, shard, group);
     let _fenced = owned.enter(publish_ctx, &mut admitted)?;
     let existed = reader.delete(&key).await.map_err(storage)?;
+    owned.answered(publish_ctx)?;
     Ok(existed)
 }
 
@@ -629,7 +632,7 @@ pub(crate) async fn settle(
         },
     };
     let Err(err) = settled else {
-        return Ok(());
+        return owned.answered(publish_ctx);
     };
     // Past the tracker's inherited tail, but inside the log now: written
     // after the tracker was built and not yet polled. Told apart from past
@@ -692,7 +695,7 @@ pub(crate) async fn extend(
         .extend(&key, offset, attempts, by, Instant::now())
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) => owned.answered(publish_ctx),
         // Handed out by a predecessor and not known here: not a claim this
         // broker can extend, and the record will be delivered again.
         Err(err @ felix_broker::BrokerError::GroupOffsetNotHandedOut { .. }) if offset < tail => {
@@ -734,6 +737,14 @@ impl Owned {
             ingress.fence().require_lease().map_err(ClientError::from)?;
         }
         Ok(guard)
+    }
+
+    /// Refuse to acknowledge a group write that is done if the lease lapsed
+    /// after [`Self::enter`]: a successor may already serve the group
+    /// without it.
+    fn answered(&self, publish_ctx: &PublishContext) -> Result<(), ClientError> {
+        fence::answer_lease(publish_ctx.ingress.as_deref())
+            .map_err(|err| ClientError::from_anyhow(&err.into()))
     }
 }
 

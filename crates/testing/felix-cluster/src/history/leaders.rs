@@ -42,18 +42,6 @@ pub(super) fn read_current(
 /// "not standing for election" ends the same way.
 const STOOD: &str = "standing for election: the leader";
 
-/// Every `node at generation` that stood for shard `shard` of `name`, from
-/// the broker logs. For a report on an election that never opened.
-pub(super) fn stood(cluster: &Cluster, name: &str, shard: u32) -> Vec<String> {
-    let mut stood = BTreeSet::new();
-    scan(cluster, &EVERY_RUN, parse_stood, &mut stood);
-    stood
-        .into_iter()
-        .filter(|s| s.name == name && s.shard == shard)
-        .map(|s| format!("{} at {}", s.node, s.generation))
-        .collect()
-}
-
 fn scan(
     cluster: &Cluster,
     logs: &[&str],
@@ -107,30 +95,6 @@ fn parse_marked(line: &str, node: &str, marker: &str) -> Option<Opened> {
         generation: field(&line, "generation")?.parse().ok()?,
         node: node.to_string(),
     })
-}
-
-/// The latest open of shard `shard` of `name` after generation `after` by a
-/// broker other than `killed` that stood for it at that generation. An open
-/// nobody stood for came from the control plane, by a move that landed
-/// before it went down, so it is no election.
-pub(super) fn elected<'a>(
-    opens: &'a BTreeSet<Opened>,
-    stood: &BTreeSet<Opened>,
-    name: &str,
-    shard: u32,
-    after: u64,
-    killed: &str,
-) -> Option<&'a Opened> {
-    opens
-        .iter()
-        .filter(|open| {
-            open.name == name
-                && open.shard == shard
-                && open.generation > after
-                && open.node != killed
-                && stood.contains(*open)
-        })
-        .max_by_key(|open| open.generation)
 }
 
 /// A violation for every shard and generation more than one broker opened.

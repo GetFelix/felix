@@ -125,9 +125,10 @@ pub(super) struct RaftShards {
     pub(super) engine_shards: Option<Arc<dyn shard_routing::EngineShards>>,
     /// Answers peers' Raft messages on the broker-internal listener.
     pub(super) handler: Option<Arc<dyn peer::RaftHandler>>,
-    /// The members, for [`open_raft_root`] to let open.
+    /// The members, for [`open_raft_root`] to let open and for the
+    /// in-memory shards' memory groups.
     #[cfg(feature = "raft")]
-    members: Option<Arc<crate::shards::raft::RaftShards>>,
+    pub(super) members: Option<Arc<crate::shards::raft::RaftShards>>,
 }
 
 /// Start the group runtime and hand it this broker's Raft shards. Call it
@@ -276,6 +277,7 @@ fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeCo
     }
     if let Some(threads) = settings.group_threads {
         timers.group_threads = threads;
+        timers.cache_threads = threads;
     }
     if let Some(every) = settings.cache_snapshot_every {
         timers.cache_snapshot_every = every;
@@ -698,23 +700,20 @@ pub(super) fn peer_handler(
     engine: &Arc<shard_routing::StreamEngine>,
     broker: &Arc<Broker>,
     auth: &Arc<BrokerAuth>,
-) -> peer_dispatch::BrokerPeerHandler<shard_routing::StreamEngine> {
+) -> peer_dispatch::BrokerPeerHandler {
     let advertise_addr = config
         .membership
         .as_ref()
         .map(|membership| membership.advertise_addr.clone())
         .unwrap_or_default();
-    peer_dispatch::BrokerPeerHandler::new(
-        crate::serving::forward::ForwardingHandler::new(
-            Arc::clone(broker),
-            Arc::clone(engine),
-            Arc::clone(router),
-            advertise_addr,
-            Duration::from_millis(config.publish_quorum_timeout_ms.max(1)),
-            Arc::clone(auth),
-        ),
+    peer_dispatch::BrokerPeerHandler::new(crate::serving::forward::ForwardingHandler::new(
+        Arc::clone(broker),
         Arc::clone(engine),
-    )
+        Arc::clone(router),
+        advertise_addr,
+        Duration::from_millis(config.publish_quorum_timeout_ms.max(1)),
+        Arc::clone(auth),
+    ))
 }
 
 /// The shard watch and the routing feed.
@@ -739,6 +738,10 @@ pub(super) struct ShardTaskDeps<'a, L> {
     pub(super) nodes: felix_common::random::HashMap<String, felix_router::NodeRef>,
     /// Whoever runs the durable shards: the Raft engine.
     pub(super) engine_shards: Option<Arc<dyn shard_routing::EngineShards>>,
+    /// The Raft engine's members, whose runtime runs the in-memory shards'
+    /// memory groups.
+    #[cfg(feature = "raft")]
+    pub(super) raft_members: Option<Arc<crate::shards::raft::RaftShards>>,
     pub(super) sync_shutdown: &'a CancellationToken,
 }
 
@@ -760,18 +763,37 @@ where
         fleet,
         nodes,
         engine_shards,
+        #[cfg(feature = "raft")]
+        raft_members,
         sync_shutdown,
     } = deps;
     match (cluster, link, durable_storage) {
         (Some((_, ingress, lifecycle, ownership)), Some(link), storage) => {
             let readers = shard_lifecycle::ShardReaders::new(Arc::clone(broker))
                 .with_endpoints(Arc::clone(client_endpoints));
-            let memory = Arc::new(crate::shards::memory::MemoryShards::new(
+            let memory = crate::shards::memory::MemoryShards::new(
                 ingress.local_node_id(),
                 Arc::clone(broker),
                 Arc::clone(ingress.fence()),
                 readers.clone(),
-            ));
+            );
+            #[cfg(feature = "raft")]
+            let memory = match (&raft_members, ingress.fence().lease()) {
+                (Some(members), Some(lease)) => {
+                    memory.with_groups(crate::shards::memory::MemoryGroups {
+                        runtime: members.runtime().clone(),
+                        lease: Arc::clone(lease) as Arc<dyn replication::raft::BrokerLease>,
+                    })
+                }
+                (Some(_), None) => {
+                    tracing::warn!(
+                        "Raft shards without a control-plane lease: in-memory shards run without memory groups"
+                    );
+                    memory
+                }
+                (None, _) => memory,
+            };
+            let memory = Arc::new(memory);
             ingress.set_memory(Arc::clone(&memory));
             // Ends readers on a lapsed lease, or once this broker learns it
             // was deposed.

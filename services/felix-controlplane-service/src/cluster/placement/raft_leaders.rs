@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use felix_common::random::HashMap;
 
-use super::leadership::{Leadership, Owner};
+use super::leadership::{Leadership, Owner, Shares};
 use super::moves::Moves;
 use super::rendezvous::score;
 use super::zones::{domain, unspread};
@@ -35,6 +35,43 @@ pub(super) const RAFT_REPLACEMENTS_PER_PASS: usize = 16;
 /// name goes back to the member the group elected, and either way the
 /// group's leader stops treating the name as an operator's (#3234).
 pub(super) const RAFT_OPERATOR_LEADER_MILLIS: u64 = 120_000;
+
+/// What a broker leads, as balance weighs it: the shard's stream and the
+/// cluster's total.
+#[derive(Debug, Clone, Copy)]
+struct Led {
+    stream: u32,
+    total: u32,
+}
+
+/// Whether balance may hand one leader from a broker leading `from` to one
+/// leading `to` (#3434). Every leader move is an election on the shard, so
+/// balance never hands a leader back, and settles.
+///
+/// A broker that gives a leader stays at or above its stream's floor and at
+/// or above the cluster's floor less one; one that takes a leader stays at
+/// or below its stream's ceiling and the cluster's ceiling plus one. A move
+/// for the stream needs the two two apart in the stream, and a move for the
+/// totals one broker outside that totals range, so neither can run between
+/// a broker that gave a shard and one that took it, in any order: the
+/// shard never goes back. Each move also lowers (sum of squared stream
+/// counts, sum of squared totals), compared in that order, so no layout
+/// recurs. An imbalance these rules cannot reach stays: a leader count one
+/// off is cheaper than an election. `docs/control-plane.md`, "Raft shards".
+fn balances(shares: Shares, from: Led, to: Led) -> bool {
+    let (floor, ceil) = (shares.cluster_floor, shares.cluster);
+    let stream_inside = from.stream > shares.floor && to.stream < shares.ceil;
+    if to.stream.saturating_add(2) <= from.stream {
+        return stream_inside && from.total >= floor && to.total <= ceil;
+    }
+    let outside = from.total > ceil.saturating_add(1) || to.total.saturating_add(1) < floor;
+    to.stream.saturating_add(1) == from.stream
+        && stream_inside
+        && outside
+        && from.total > floor
+        && to.total < ceil
+        && to.total.saturating_add(2) <= from.total
+}
 
 /// Whether placement treats `existing` as a shard a Raft group runs: a
 /// durable stream's shard or a cache's shard. A cache counts as durable: a
@@ -84,7 +121,9 @@ pub(super) fn on_raft(existing: &ShardAssignment, durable: bool) -> bool {
 ///   it, the stream's spread first and then the cluster's, while nothing is
 ///   recovering. With no such member, a live broker outside the set takes a
 ///   follower's seat and the lead, or an RF 1 shard starts its move there
-///   ([`balanced_outside`]).
+///   ([`balanced_outside`]). A broker gives only above its share and takes
+///   only below it, in both counts ([`balances`]), so balance never moves a
+///   leader back.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn raft_step<'a>(
     existing: &'a ShardAssignment,
@@ -97,6 +136,7 @@ pub(super) fn raft_step<'a>(
     leaving: &dyn Fn(&str) -> Option<Leaving>,
     eligible: &[&'a Node],
     load: &mut HashMap<&'a str, u32>,
+    shares: Shares,
     now: Option<u64>,
 ) -> Decision {
     if let Some(dropped) = drop_hybrid_move(existing, replication_factor) {
@@ -187,35 +227,43 @@ pub(super) fn raft_step<'a>(
     };
     let leader_live = is_live(leader);
     let to = if leader_live {
-        // Two or more apart, so moves converge instead of trading leaders.
-        let over = |count: &dyn Fn(&str) -> u32| {
-            fewest(count, &|_| true).filter(|to| count(to).saturating_add(2) <= count(leader))
+        let led = |node: &str| Led {
+            stream: leaders.of(key, node),
+            total: leaders.total(node),
         };
-        let for_stream = over(&|node| leaders.of(key, node));
-        moves.stream_wanted |= for_stream.is_some();
-        // For the totals only where the stream's own spread does not get
-        // worse, or the next pass's stream rule moves it straight back.
-        let to = for_stream.or_else(|| {
-            moves
-                .cluster_moves
-                .then(|| over(&|node| leaders.total(node)))
-                .flatten()
-                .filter(|to| leaders.of(key, to) < leaders.of(key, leader))
-        });
-        match to {
-            None => {
-                return balanced_outside(
-                    existing,
-                    replication_factor,
-                    is_serving,
-                    counted,
-                    leaders,
-                    moves,
-                    eligible,
-                    load,
-                )
-                .unwrap_or(Decision::Kept);
-            }
+        let from = led(leader);
+        // A taker one under in the stream only evens the totals, which wait
+        // until no stream wants a move of its own.
+        let takes = |to: &str| {
+            let to = led(to);
+            balances(shares, from, to)
+                && (moves.cluster_moves || to.stream.saturating_add(2) <= from.stream)
+        };
+        let chosen = members
+            .iter()
+            .copied()
+            .filter(|to| takes(to))
+            .min_by_key(|node| {
+                let n = led(node);
+                (n.stream, n.total, u64::MAX - score(key, node), *node)
+            });
+        moves.stream_wanted |= chosen.is_some_and(|to| led(to).stream + 2 <= from.stream);
+        if chosen.is_none() {
+            return balanced_outside(
+                existing,
+                replication_factor,
+                is_serving,
+                counted,
+                leaders,
+                moves,
+                eligible,
+                load,
+                shares,
+            )
+            .unwrap_or(Decision::Kept);
+        }
+        match chosen {
+            None => return Decision::Kept,
             Some(_) if moves.recovering => return Decision::Waiting(Blocked::Recovering),
             Some(to) => to,
         }
@@ -416,6 +464,7 @@ fn balanced_outside<'a>(
     moves: &mut Moves,
     eligible: &[&'a Node],
     load: &mut HashMap<&'a str, u32>,
+    shares: Shares,
 ) -> Option<Decision> {
     let key = &existing.key;
     let leader = existing.leader.as_str();
@@ -461,35 +510,33 @@ fn balanced_outside<'a>(
                 )
             })
     };
-    let under = |count: &dyn Fn(&str) -> u32, keep: &dyn Fn(&str) -> bool| {
-        let mut candidates: Vec<&'a str> = outside
-            .iter()
-            .copied()
-            .filter(|to| count(to).saturating_add(2) <= count(leader) && keep(to))
-            .collect();
-        candidates.sort_by_key(|node| (count(node), u64::MAX - score(key, node), *node));
-        candidates
-            .into_iter()
-            .find_map(|to| seat_for(to).map(|from| (to, from)))
+    let led = |node: &str| Led {
+        stream: leaders.of(key, node),
+        total: leaders.total(node),
     };
-    // An RF 1 move copies the whole log, so it serves the stream's spread
-    // only where the totals hold too. Otherwise a fresh cluster, placed
-    // even on totals, trades one shard each way between two brokers.
-    let for_stream = under(&|node| leaders.of(key, node), &|to| {
-        !single || leaders.total(to) < leaders.total(leader)
+    let from = led(leader);
+    // As within the set. An RF 1 move copies the whole log, so its taker
+    // must also lead fewer in total or be under the totals' ceiling, with
+    // none of the slack a rename gets: a fresh cluster placed even on
+    // totals starts none.
+    let mut candidates: Vec<&'a str> = outside
+        .iter()
+        .copied()
+        .filter(|to| {
+            let to = led(to);
+            balances(shares, from, to)
+                && (moves.cluster_moves || to.stream.saturating_add(2) <= from.stream)
+                && (!single || to.total < from.total || to.total < shares.cluster)
+        })
+        .collect();
+    candidates.sort_by_key(|node| {
+        let n = led(node);
+        (n.stream, n.total, u64::MAX - score(key, node), *node)
     });
-    moves.stream_wanted |= for_stream.is_some();
-    // As for a member: the totals only where the stream's spread holds.
-    let (to, from) = for_stream.or_else(|| {
-        moves
-            .cluster_moves
-            .then(|| {
-                under(&|node| leaders.total(node), &|to| {
-                    leaders.of(key, to) < leaders.of(key, leader)
-                })
-            })
-            .flatten()
-    })?;
+    let (to, from) = candidates
+        .into_iter()
+        .find_map(|to| seat_for(to).map(|from| (to, from)))?;
+    moves.stream_wanted |= leaders.of(key, to) + 2 <= leaders.of(key, leader);
     if moves.recovering || existing.nodes().any(|node| !is_serving(node)) {
         return Some(Decision::Waiting(Blocked::Recovering));
     }

@@ -348,6 +348,66 @@ export default function register(ctx) {
       }
     }));
 
+  it("a subscription with an end offset stops there and says so", () =>
+    scenario("pubsub.range_ends_at_its_end", async () => {
+      const { client, fixture } = ctx;
+      const { tenant_id: tenant, namespace, durable_stream: stream } = fixture;
+      const prefix = unique("range");
+      const payloads = Array.from({ length: 5 }, (_, i) => `${prefix}-${i}`);
+      const publish = (text) =>
+        client.publish(tenant, namespace, stream, Buffer.from(text), undefined, "per_message");
+      const readToEnd = async (subscription) => {
+        const events = [];
+        for (let i = 0; i < 1000; i += 1) {
+          const event = await subscription.nextEvent();
+          if (event === null) break;
+          events.push(event);
+        }
+        return events;
+      };
+
+      const live = await client.subscribe(tenant, namespace, stream);
+      let mine;
+      try {
+        for (const payload of payloads) await publish(payload);
+        const seen = await take(live, 50, 2_000);
+        mine = seen.filter((event) => payloads.includes(event.payload.toString()));
+        assert.equal(live.reachedEnd, false, "a subscription without an end has none to reach");
+      } finally {
+        await live.close();
+      }
+      assert.deepEqual(texts(mine), payloads);
+      const first = mine[0].offset;
+      const last = mine.at(-1).offset;
+      // Published after the range's end, so delivering it would overrun.
+      await publish(`${prefix}-past`);
+
+      // A range already in the log.
+      const history = await client.subscribe(tenant, namespace, stream, first, 0, last + 1n);
+      const replayed = await readToEnd(history);
+      assert.equal(history.reachedEnd, true, "the range ended without reaching its end");
+      assert.deepEqual(
+        replayed.map((event) => event.offset),
+        Array.from({ length: Number(last - first) + 1 }, (_, i) => first + BigInt(i)),
+      );
+
+      // A range past the tail, filled by later publishes.
+      const tail = last + 2n;
+      const ahead = await client.subscribe(tenant, namespace, stream, tail, 0, tail + 3n);
+      for (let i = 0; i < 5; i += 1) await publish(`${prefix}-later-${i}`);
+      const filled = await readToEnd(ahead);
+      assert.equal(ahead.reachedEnd, true);
+      assert.deepEqual(
+        filled.map((event) => event.offset),
+        [tail, tail + 1n, tail + 2n],
+      );
+
+      // An empty range ends at once.
+      const empty = await client.subscribe(tenant, namespace, stream, tail, 0, tail);
+      assert.deepEqual(await readToEnd(empty), []);
+      assert.equal(empty.reachedEnd, true);
+    }));
+
   it("a subscription can name its shard and reports where it began", async () => {
     const { client, fixture } = ctx;
     const { tenant_id: tenant, namespace, durable_stream: stream } = fixture;

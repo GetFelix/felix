@@ -6,7 +6,7 @@ mod spawn;
 
 pub(crate) use logs::FAILURE_LOG_LINES;
 pub(crate) use spawn::spawn_broker;
-pub use spawn::{broker_binary, built_binary, joint_fence_broker_env};
+pub use spawn::{broker_binary, built_binary};
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,12 @@ pub(crate) fn power_loss_image(data_dir: impl AsRef<Path>) -> PathBuf {
 /// Where a broker's test-only clock skew lives. See `felix_common::clock::fault`.
 pub(crate) fn clock_fault_file(data_dir: impl AsRef<Path>) -> PathBuf {
     data_dir.as_ref().join("clock-fault")
+}
+
+/// Where a broker's test-only list of withheld voter changes lives. See
+/// felix-replication's `raft/withhold.rs`.
+pub(crate) fn withhold_file(data_dir: impl AsRef<Path>) -> PathBuf {
+    data_dir.as_ref().join("raft-withhold")
 }
 
 /// Where a broker's test-only disk faults live. See `felix_storage::fault`.

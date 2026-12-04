@@ -40,6 +40,7 @@ mod lead;
 mod lease;
 mod machine;
 mod membership;
+mod memory_group;
 mod network;
 mod peer;
 mod propose;
@@ -58,6 +59,10 @@ mod tests;
 mod ticker;
 mod types;
 mod wire;
+// Test-only, like the peer partition: a release broker without the feature
+// has no way to be told to withhold a voter change.
+#[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+mod withhold;
 mod written;
 
 pub use deliver::{IdempotentPublish, RaftReads, RaftShard};
@@ -70,6 +75,7 @@ pub use engine::{
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};
+pub use memory_group::{BrokerLease, MemoryRefusal};
 pub use network::{Addressee, AgreeingPeers, RaftReply, RaftRequest, RaftTransport, Refused};
 pub use peer::{PeerAddresses, PeerTransport};
 pub use propose::{AckAt, AnswerAt, Batch, Record, Sequenced};

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{EVERY_RUN, check, elected, parse, parse_stood, scan_dir};
+use super::{EVERY_RUN, check, parse, parse_stood, scan_dir};
 use crate::history::checker::Rule;
 use crate::history::model::Opened;
 
@@ -116,27 +116,6 @@ fn a_candidacy_is_read_from_its_log_line() {
                      stream=history-1 shard=0 why=quorum answers=1";
     assert_eq!(parse_stood(held_back, "broker-2"), None);
     assert_eq!(parse_stood(COLOURED, "broker-2"), None);
-}
-
-#[test]
-fn an_open_nobody_stood_for_is_not_an_election() {
-    // broker-1 opened at 9 after a control-plane move; broker-2 won an
-    // election at 8.
-    let opens: BTreeSet<Opened> = [
-        opened("history-1", 8, "broker-2"),
-        opened("history-1", 9, "broker-1"),
-    ]
-    .into_iter()
-    .collect();
-    let stood: BTreeSet<Opened> = [opened("history-1", 8, "broker-2")].into_iter().collect();
-    assert_eq!(
-        elected(&opens, &stood, "history-1", 0, 7, "broker-0"),
-        Some(&opened("history-1", 8, "broker-2"))
-    );
-    assert_eq!(
-        elected(&opens, &BTreeSet::new(), "history-1", 0, 7, "broker-0"),
-        None
-    );
 }
 
 #[test]

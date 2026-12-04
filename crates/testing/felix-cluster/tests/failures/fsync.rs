@@ -1,9 +1,10 @@
 //! Disk faults: a broker whose fsyncs are slow or fail.
 //!
 //! The brokers here flush on every commit, so an acknowledgement is a claim
-//! that the record reached the disk. A failed flush must therefore never be
-//! acknowledged, and neither may a later flush that "succeeds" after one
-//! failed: Linux reports a writeback error once, marks the pages clean, and
+//! that the record reached the disk: the broker's own, or for a `Quorum`
+//! stream a majority of its copies'. A failed flush must therefore never be
+//! what an acknowledgement rests on, and neither may a later flush that
+//! "succeeds" after one failed: Linux reports a writeback error once, marks the pages clean, and
 //! lets the retry through with the data gone ("fsyncgate").
 //!
 //! Run with `cargo test -p felix-cluster --test failures fsync::`.
@@ -13,6 +14,11 @@ use felix_cluster::{Cluster, ClusterConfig, Fault, FsyncFault, StreamSpec};
 use serial_test::serial;
 
 const STREAM: &str = "orders";
+/// What the `Quorum` tests publish through a leader whose fsync fails.
+const LEADER_DISK_BAD: &[u8] = b"leader-disk-bad";
+/// How long the slowed copies' flushes take in the `Quorum` tests, to decide
+/// which comes first: the leader's failed fsync or its followers' fsyncs.
+const SLOW_FSYNC: Duration = Duration::from_secs(1);
 
 fn on_commit(streams: Vec<StreamSpec>) -> ClusterConfig {
     ClusterConfig {
@@ -288,29 +294,170 @@ async fn a_slow_fsync_slows_the_ack() {
     cluster.shutdown().await;
 }
 
-/// **A `Quorum` leader whose own disk fails does not acknowledge.** The
-/// followers may hold the record durably, but the leader has just learned
-/// its log cannot be trusted, and the acknowledgement is its to give.
-#[serial]
-#[tokio::test]
-async fn a_quorum_leader_with_a_failed_fsync_does_not_ack() {
-    let cluster = Cluster::start(on_commit(vec![StreamSpec::quorum(STREAM, 1, 3)]))
+/// Which flush finishes first when a `Quorum` leader's fsync fails.
+#[derive(Clone, Copy)]
+enum First {
+    /// The leader's failed fsync, with its followers' flushes slowed.
+    LeaderFails,
+    /// The followers' fsyncs, with the leader's failing flush slowed.
+    FollowersSync,
+}
+
+/// Publish through a `Quorum` leader whose every fsync fails, with `first`
+/// deciding the race, and check what the engine promises either way:
+///
+/// - the leader's copy stops, and stays closed while its disk fails;
+/// - an acknowledged record was fsynced by a majority of the group without
+///   the leader, so with the old leader gone the new one holds it at the
+///   acknowledged offset, and still does after both followers restart.
+///
+/// Returns the publish's outcome for the caller to check which way it went.
+async fn publish_through_a_failing_quorum_leader(first: First) -> anyhow::Result<Option<u64>> {
+    let mut cluster = Cluster::start(on_commit(vec![StreamSpec::quorum(STREAM, 1, 3)]))
         .await
         .expect("start");
-    let leader = cluster.owner(STREAM).await.expect("owner");
+    let leader = cluster
+        .serving_leader(STREAM, Duration::from_secs(30))
+        .await
+        .expect("serving leader");
+    let followers: Vec<String> = cluster
+        .node_ids()
+        .into_iter()
+        .filter(|id| *id != leader)
+        .collect();
+    cluster
+        .publish_via(&leader, STREAM, b"before".to_vec())
+        .await
+        .expect("publish on healthy disks");
+    // The fault is process-wide. Let that publish's batched log marks land
+    // first, so the leader's next flush is the one for the publish below.
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let fault = Fault::Fsync {
+    let slowed = match first {
+        First::LeaderFails => followers.clone(),
+        First::FollowersSync => vec![leader.clone()],
+    };
+    for node in &slowed {
+        let delay = Fault::Fsync {
+            node: node.clone(),
+            fault: FsyncFault::Delay(SLOW_FSYNC),
+        };
+        cluster.inject(&delay).await.expect("inject the delay");
+    }
+    let fail = Fault::Fsync {
         node: leader.clone(),
         fault: FsyncFault::Fail,
     };
-    cluster.inject(&fault).await.expect("inject");
-    assert!(
+    cluster.inject(&fail).await.expect("inject the failure");
+    let published = cluster
+        .publish_via_at(&leader, STREAM, LEADER_DISK_BAD.to_vec())
+        .await;
+
+    assert_copy_stopped(&cluster, &leader).await;
+    if let Ok(at) = &published {
+        let at = at.expect("a durable stream's ack names its offset");
         cluster
-            .publish_via(&leader, STREAM, b"leader-disk-bad".to_vec())
+            .stop_node(&leader)
             .await
-            .is_err(),
-        "a Quorum leader acknowledged a record its own fsync failed on",
-    );
-    cluster.heal(&fault).await.expect("heal");
+            .expect("stop the old leader");
+        let new_leader = cluster
+            .serving_leader(STREAM, Duration::from_secs(60))
+            .await
+            .expect("a leader among the followers");
+        assert_ne!(new_leader, leader, "the stopped broker still leads");
+        assert_held_at(&cluster, &new_leader, at).await;
+
+        for node in &followers {
+            cluster.stop_node(node).await.expect("stop a follower");
+        }
+        for node in &followers {
+            cluster
+                .restart_node(node)
+                .await
+                .expect("restart a follower");
+        }
+        cluster.place_shards().await;
+        let new_leader = cluster
+            .serving_leader(STREAM, Duration::from_secs(60))
+            .await
+            .expect("a leader after the restart");
+        assert_held_at(&cluster, &new_leader, at).await;
+    }
+    cluster.heal_all().await.expect("heal");
     cluster.shutdown().await;
+    published
+}
+
+/// The copy of `node`, whose disk fails, stops on the storage error and stays
+/// closed: its disk still fails, so it cannot open again, and a closed copy
+/// serves nothing from its own log. A request for the shard on `node` is at
+/// most forwarded to a leader elsewhere.
+async fn assert_copy_stopped(cluster: &Cluster, node: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let member = cluster.raft_member(node, STREAM).await;
+        if member
+            .as_ref()
+            .is_some_and(|member| member.role == "stopped" && member.stopped.is_some())
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{node}'s copy did not stop after its fsync failed: {member:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `node` replays the record acknowledged at offset `at`, and it is the
+/// record that was published.
+async fn assert_held_at(cluster: &Cluster, node: &str, at: u64) {
+    let events = cluster
+        .whole_replay_on(
+            node,
+            STREAM,
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("replay on {node}: {err:#}"));
+    let held = events.iter().find(|event| event.offset == Some(at));
+    assert!(
+        held.is_some_and(|event| &event.payload[..] == LEADER_DISK_BAD),
+        "the record acknowledged at offset {at} is not there on {node}; held {:?}",
+        felix_cluster::replay::payloads(&events),
+    );
+}
+
+/// **A `Quorum` leader whose fsync fails before any follower syncs does not
+/// acknowledge.** Its followers' flushes are slow, so its own copy stops
+/// before a majority holds the record. The publisher is told an error or an
+/// unknown outcome. The record may still commit under the next leader, which
+/// is why the outcome is unknown rather than refused.
+#[serial]
+#[tokio::test]
+async fn a_quorum_leader_whose_fsync_fails_first_does_not_ack() {
+    let published = publish_through_a_failing_quorum_leader(First::LeaderFails).await;
+    assert!(
+        published.is_err(),
+        "a Quorum leader acknowledged a record no copy had synced: {published:?}",
+    );
+}
+
+/// **A `Quorum` record the followers synced is acknowledged though the
+/// leader's own fsync failed, and it survives the leader.** A `Quorum` ack
+/// means a majority fsynced the record, and two followers are a majority
+/// without the leader. The leader's failing flush is slowed so the followers
+/// win the race, and the record must then be on the new leader at its
+/// acknowledged offset, across a restart of both followers.
+#[serial]
+#[tokio::test]
+async fn a_quorum_ack_after_the_leaders_fsync_failed_is_held_by_the_followers() {
+    let published = publish_through_a_failing_quorum_leader(First::FollowersSync).await;
+    assert!(
+        published.is_ok(),
+        "the followers synced the record before the leader's fsync failed, \
+         so it should have committed: {published:?}",
+    );
 }

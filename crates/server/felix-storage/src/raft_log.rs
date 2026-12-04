@@ -37,15 +37,16 @@ pub(crate) mod adopted;
 mod codec;
 pub mod entry_frame;
 mod flush_queue;
-pub mod frame_log;
-mod frame_store;
-pub(crate) mod held;
-mod hide;
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "memory groups, not built yet, open it")
+    allow(dead_code, reason = "used once Raft groups open on frame logs")
 )]
-pub(crate) mod memory;
+pub(crate) mod frame_copy;
+pub mod frame_log;
+pub(crate) mod frame_store;
+pub(crate) mod held;
+mod hide;
+pub mod memory;
 pub(crate) mod purged;
 mod reader;
 mod removal;

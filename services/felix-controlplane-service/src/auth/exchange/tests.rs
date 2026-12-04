@@ -701,7 +701,9 @@ async fn a_delegating_gateway_gets_a_connection_only_token() {
             }),
         )
     };
-    let Json(refreshed) = refresh(minted.refresh_token).await.expect("refreshed");
+    let Json(refreshed) = refresh(minted.refresh_token.clone().expect("refresh token"))
+        .await
+        .expect("refreshed");
     let claims = crate::auth::felix_token::verify_token(&keys, "t1", &refreshed.felix_token, 0)
         .expect("verify");
     assert!(claims.perms.is_empty(), "{:?}", claims.perms);
@@ -834,7 +836,11 @@ async fn exchange_issued_at(
         &TokenExchangeRequest::default(),
         BROKER_AUDIENCE,
         None,
-        Some(issued_at),
+        Some(&Assertion {
+            issued_at,
+            expires_at: crate::auth::refresh::now_secs() + 3600,
+            refresh_ttl_cap: None,
+        }),
     )
     .await
 }
@@ -1086,15 +1092,18 @@ impl SingleUseIdp {
 
     fn token(&self, jti: &str) -> String {
         let now = chrono::Utc::now().timestamp();
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-        header.kid = Some("k1".to_string());
-        let claims = json!({
+        self.sign(&json!({
             "iss": Self::ISSUER, "sub": "machine", "aud": "felix",
             "iat": now, "exp": now + 60, "jti": jti,
-        });
+        }))
+    }
+
+    fn sign(&self, claims: &serde_json::Value) -> String {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some("k1".to_string());
         jsonwebtoken::encode(
             &header,
-            &claims,
+            claims,
             &jsonwebtoken::EncodingKey::from_ec_der(&self.pkcs8),
         )
         .expect("token")
@@ -1147,4 +1156,196 @@ async fn a_single_use_token_exchanges_once_across_replicas() {
     exchange_with(&second, &idp.token("b"))
         .await
         .expect("another jti");
+}
+
+/// An issuer like [`SingleUseIdp`]'s, without single use, whose refresh
+/// setting is `refresh_ttl_seconds`; and a store where its `machine` may read.
+async fn lifetime_idp(refresh_ttl_seconds: Option<u64>) -> (SingleUseIdp, AppState) {
+    let mut idp = SingleUseIdp::new();
+    idp.cfg.single_use_jti = false;
+    idp.cfg.max_token_lifetime_seconds = None;
+    idp.cfg.refresh_ttl_seconds = refresh_ttl_seconds;
+    let (store, _keys) = crate::test_support::one_shard_cluster().await;
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    store
+        .add_rbac_policy("t1", reader_grant(&principal.principal_id))
+        .await
+        .expect("policy");
+    store
+        .upsert_idp_issuer("t1", idp.cfg.clone())
+        .await
+        .expect("issuer");
+    (idp, crate::test_support::app_state_ready(store))
+}
+
+/// A `machine` token from [`SingleUseIdp::ISSUER`] that expires in `lifetime`
+/// seconds, with `extra` claims added.
+fn id_token(idp: &SingleUseIdp, lifetime: i64, extra: serde_json::Value) -> (String, i64) {
+    let now = chrono::Utc::now().timestamp();
+    let mut claims = json!({
+        "iss": SingleUseIdp::ISSUER, "sub": "machine", "aud": "felix",
+        "iat": now, "exp": now + lifetime,
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        claims[key] = value.clone();
+    }
+    (idp.sign(&claims), now + lifetime)
+}
+
+async fn exchange_full(
+    state: &AppState,
+    token: &str,
+) -> Result<TokenExchangeResponse, axum::http::StatusCode> {
+    exchange_token(
+        Path("t1".to_string()),
+        State(state.clone()),
+        bearer_header(token),
+        None,
+        None,
+    )
+    .await
+    .map(|Json(response)| response)
+    .map_err(|err| err.status)
+}
+
+/// The `exp` of a minted Felix token, read without checking its signature.
+fn felix_exp(token: &str) -> i64 {
+    let payload = token.split('.').nth(1).expect("payload");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("base64");
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).expect("claims");
+    claims["exp"].as_i64().expect("exp")
+}
+
+/// **An exchanged token never outlives the IdP token** (#3600). A 60-second
+/// IdP token used to become a 900-second Felix token.
+#[tokio::test]
+async fn the_access_token_expires_with_the_id_token() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, id_exp) = id_token(&idp, 60, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert!(felix_exp(&minted.felix_token) <= id_exp);
+    assert!(minted.expires_in <= 60, "expires_in {}", minted.expires_in);
+}
+
+/// An IdP token that outlives the access TTL leaves it as it was.
+#[tokio::test]
+async fn a_long_id_token_keeps_the_access_ttl() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, _) = id_token(&idp, 7200, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert_eq!(minted.expires_in, access_token_ttl().as_secs());
+    assert_eq!(
+        minted.refresh_expires_in,
+        Some(crate::auth::refresh::refresh_ttl().as_secs())
+    );
+}
+
+/// **An issuer with `refresh_ttl_seconds: 0` gets no refresh token**, and
+/// the response leaves both refresh fields out.
+#[tokio::test]
+async fn an_issuer_refresh_ttl_of_zero_issues_no_refresh_token() {
+    let (idp, state) = lifetime_idp(Some(0)).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert!(minted.refresh_token.is_none());
+    let body = serde_json::to_value(&minted).expect("json");
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    assert!(body.get("refresh_expires_in").is_none(), "{body}");
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    let chains = state
+        .store
+        .revoke_refresh_tokens_for_principal("t1", &principal.principal_id)
+        .await
+        .expect("count");
+    assert_eq!(chains, 0);
+}
+
+/// The issuer's setting shortens the chain.
+#[tokio::test]
+async fn an_issuer_refresh_ttl_shortens_the_chain() {
+    let (idp, state) = lifetime_idp(Some(600)).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let minted = exchange_full(&state, &token).await.expect("exchange");
+    assert_eq!(minted.refresh_expires_in, Some(600));
+}
+
+/// **The `felix_refresh_ttl` claim shortens the chain and cannot extend
+/// it**, past either the issuer's setting or the global default.
+#[tokio::test]
+async fn the_refresh_claim_only_shortens() {
+    let global = crate::auth::refresh::refresh_ttl().as_secs();
+    for (setting, claim, expected) in [
+        (None, 120, Some(120)),
+        (Some(600), 120, Some(120)),
+        (Some(600), 6000, Some(600)),
+        (None, global + 1000, Some(global)),
+        (Some(600), 0, None),
+    ] {
+        let (idp, state) = lifetime_idp(setting).await;
+        let (token, _) = id_token(&idp, 60, json!({ "felix_refresh_ttl": claim }));
+        let minted = exchange_full(&state, &token).await.expect("exchange");
+        assert_eq!(
+            minted.refresh_expires_in, expected,
+            "setting {setting:?}, claim {claim}"
+        );
+        assert_eq!(minted.refresh_token.is_some(), expected.is_some());
+    }
+}
+
+/// **A malformed `felix_refresh_ttl` is refused**, not ignored: ignoring it
+/// would grant the longer default the issuer meant to shorten.
+#[tokio::test]
+async fn a_malformed_refresh_claim_is_refused() {
+    let (idp, state) = lifetime_idp(None).await;
+    for claim in [json!(-1), json!("60"), json!(1.5), json!(null), json!(true)] {
+        let (token, _) = id_token(&idp, 60, json!({ "felix_refresh_ttl": claim }));
+        assert_eq!(
+            exchange_full(&state, &token).await.err(),
+            Some(axum::http::StatusCode::UNAUTHORIZED),
+            "claim {claim}"
+        );
+    }
+}
+
+/// The record behind a refresh token from an exchange answer.
+async fn chain_of(
+    state: &AppState,
+    minted: &TokenExchangeResponse,
+) -> crate::auth::refresh_token::RefreshToken {
+    let presented = minted.refresh_token.as_deref().expect("refresh token");
+    let (token_id, _) = crate::auth::refresh_token::split(presented).expect("token");
+    state
+        .store
+        .peek_refresh_token("t1", token_id)
+        .await
+        .expect("peek")
+        .expect("stored")
+}
+
+/// **Only a chain an IdP token started has a fixed end.** A token minted
+/// for a principal with no IdP token behind it, as the bootstrap listener
+/// does for a node credential, starts a chain that slides as before.
+#[tokio::test]
+async fn only_an_exchanged_chain_has_a_fixed_end() {
+    let (idp, state) = lifetime_idp(None).await;
+    let (token, _) = id_token(&idp, 60, json!({}));
+    let exchanged = exchange_full(&state, &token).await.expect("exchange");
+    let record = chain_of(&state, &exchanged).await;
+    assert_eq!(record.chain_expires_at_secs, Some(record.expires_at_secs));
+
+    let principal = crate::auth::principal::from_claims(SingleUseIdp::ISSUER, "machine", vec![]);
+    let minted = mint_for_principal(
+        &state,
+        "t1",
+        &principal.principal_id,
+        &[],
+        &TokenExchangeRequest::default(),
+        BROKER_AUDIENCE,
+        None,
+    )
+    .await
+    .expect("mint");
+    assert_eq!(chain_of(&state, &minted).await.chain_expires_at_secs, None);
 }
