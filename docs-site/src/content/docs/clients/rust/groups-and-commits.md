@@ -164,6 +164,39 @@ same calls, and `ShardedGroup` has `extend`, `nack_after` and `dead_letter`. The
 bindings wrap all of them: `group_poll` takes a `visibility` in place of `group_poll_with`'s options, and
 `group_sharded` returns the `ShardedGroup`.
 
+### How a group holds its claims
+
+Each group has one setting per shard, `claims`, which says whether a claim
+outlives a change of leader. With `GroupClaims::Durable` every claim and
+extension is written to the shard's log before the poll or extension is
+answered, so the next leader holds it and two consumers never work one record.
+With `GroupClaims::Leader` claims are the leader's memory: a poll costs no log
+write, and after a failover the records the old leader had handed out are
+delivered again. The broker still writes every claim today, so a group set to
+`Leader` behaves as `Durable`.
+
+Pick `Durable` when two workers on one record would cost you, such as long jobs
+kept alive by `group_extend`. Configuring needs `group.manage`:
+
+```rust
+use felix_client::GroupClaims;
+
+let claims = client
+    .group_configure("acme", "prod", "jobs", 0, "fulfilment", GroupClaims::Durable)
+    .await?;
+assert_eq!(claims, GroupClaims::Durable);
+
+let info = client
+    .group_describe("acme", "prod", "jobs", 0, "fulfilment")
+    .await?;
+println!("claims are {:?}", info.claims);
+```
+
+The setting is kept by name: a seek or a delete leaves it, and only another
+`group_configure` changes it. Configuring the setting a group already has
+writes nothing, so it is safe on every start. `Client` has the same call, and
+`group_configure_stream` sets every shard of a stream.
+
 ### What a group needs
 
 - The broker needs durable storage. A group's position lives in a log, so a

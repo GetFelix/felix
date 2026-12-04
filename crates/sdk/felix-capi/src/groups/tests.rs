@@ -150,6 +150,7 @@ fn info_rows_say_whether_there_is_a_cursor() {
             in_flight: 2,
             owed: 1,
             dead_letters: 4,
+            claims: felix_client::GroupClaims::Durable,
         })
         .row()
     };

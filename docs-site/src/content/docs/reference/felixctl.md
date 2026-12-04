@@ -544,7 +544,7 @@ felixctl group create orders billing --shard 2 --from 1500
 
 ### `felixctl group describe`
 
-Show, for each shard, the offset GROUP has finished up to, the shard's tail, the lag between them, records handed out and not settled, records owed again, and dead letters. In-flight and owed counts are the leader's memory and start from zero after a leader change.
+Show, for each shard, the offset GROUP has finished up to, the shard's tail, the lag between them, records handed out and not settled, records owed again, dead letters, and how the group holds its claims. In-flight and owed counts are the leader's memory and start from zero after a leader change.
 
 ```text
 felixctl group describe [OPTIONS] <STREAM> <GROUP>
@@ -591,6 +591,31 @@ Examples:
 felixctl group seek orders billing latest
 felixctl group seek orders billing earliest --yes
 felixctl group seek orders billing 1500 --shard 2
+```
+
+### `felixctl group configure`
+
+Set how GROUP holds its claims on every shard, or on --shard. `durable` writes each claim and extension to the shard's log before answering, so a new leader keeps them and two consumers never hold one record. `leader` keeps them in the leader's memory, which saves a write on every poll; after a leader change the records it had handed out are delivered again. This broker still writes every claim, so a group set to `leader` behaves as `durable` for now. The setting stays through a seek or a delete. Needs the group.manage permission.
+
+```text
+felixctl group configure [OPTIONS] --claims <MODE> <STREAM> <GROUP>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `STREAM` | yes | Stream the group reads |
+| `GROUP` | yes | Group name |
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--shard` | `<N>` | - | Only this shard [default: every shard] |
+| `--claims` | `<MODE>` | - | How the group holds its claims. One of `durable`, `leader`. |
+
+Examples:
+
+```bash
+felixctl group configure orders billing --claims durable
+felixctl group configure orders billing --claims leader --shard 2
 ```
 
 ### `felixctl group rm`

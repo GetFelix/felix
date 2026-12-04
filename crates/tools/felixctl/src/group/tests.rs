@@ -23,6 +23,7 @@ fn info(committed: Option<u64>) -> GroupInfo {
         in_flight: 2,
         owed: 1,
         dead_letters: 3,
+        claims: GroupClaims::Durable,
     }
 }
 
@@ -183,14 +184,15 @@ fn describe_shows_lag_and_an_unset_cursor() {
     assert!(
         lines[1]
             .split_whitespace()
-            .eq(["0", "12", "20", "8", "2", "1", "3"])
+            .eq(["0", "12", "20", "8", "2", "1", "3", "durable"])
     );
     assert!(
         lines[2]
             .split_whitespace()
-            .eq(["1", "-", "20", "20", "2", "1", "3"])
+            .eq(["1", "-", "20", "20", "2", "1", "3", "durable"])
     );
     assert_eq!(info_json(1, &info(None))["committed"], Value::Null);
+    assert_eq!(info_json(1, &info(None))["claims"], "durable");
 }
 
 #[test]
@@ -198,4 +200,49 @@ fn settle_names_its_json_field() {
     assert_eq!(Settle::Ack.verb(), "acked");
     assert_eq!(Settle::NackAfter(Duration::from_secs(1)).verb(), "nacked");
     assert_eq!(Settle::DeadLetter.verb(), "dead_lettered");
+}
+
+#[test]
+fn configure_takes_a_claims_mode() {
+    match group(&[
+        "group",
+        "configure",
+        "orders",
+        "billing",
+        "--claims",
+        "durable",
+        "--shard",
+        "2",
+    ]) {
+        GroupCommand::Configure { target, claims } => {
+            assert_eq!(target.shard, Some(2));
+            assert_eq!(GroupClaims::from(claims), GroupClaims::Durable);
+        }
+        other => panic!("not configure: {other:?}"),
+    }
+    match group(&[
+        "group",
+        "configure",
+        "orders",
+        "billing",
+        "--claims",
+        "leader",
+    ]) {
+        GroupCommand::Configure { claims, .. } => {
+            assert_eq!(GroupClaims::from(claims), GroupClaims::Leader)
+        }
+        other => panic!("not configure: {other:?}"),
+    }
+    assert!(parse(&["group", "configure", "orders", "billing"]).is_err());
+    assert!(
+        parse(&[
+            "group",
+            "configure",
+            "orders",
+            "billing",
+            "--claims",
+            "sometimes"
+        ])
+        .is_err()
+    );
 }

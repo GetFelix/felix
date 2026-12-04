@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use felix_wire::{ErrorCode, RetryClass, StartPosition};
+use felix_wire::{ErrorCode, GroupClaims, RetryClass, StartPosition};
 
 use super::{Client, MAX_REDIRECTS, ShardKey, expired};
 use crate::BrokerError;
@@ -395,6 +395,27 @@ impl Client {
         .await
     }
 
+    /// [`Connection::group_configure`], on whichever broker leads the shard.
+    pub async fn group_configure(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+        group: &str,
+        claims: GroupClaims,
+    ) -> Result<GroupClaims> {
+        self.on_group_shard(
+            shard_key(tenant_id, namespace, stream, shard),
+            |client| async move {
+                client
+                    .group_configure(tenant_id, namespace, stream, shard, group, claims)
+                    .await
+            },
+        )
+        .await
+    }
+
     /// [`Client::group_seek`] on every shard of `stream`, in shard
     /// order. Returns each shard's position, indexed by shard.
     ///
@@ -538,6 +559,39 @@ impl Client {
                 .with_context(|| format!("delete {group} on shard {shard} of {stream}"))?;
         }
         Ok(existed)
+    }
+
+    /// [`Client::group_configure`] on every shard of `stream`, in shard
+    /// order. Safe to repeat after a failure partway: a shard already set
+    /// writes nothing.
+    pub async fn group_configure_stream(
+        self: &Arc<Self>,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        group: &str,
+        claims: GroupClaims,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let shards = self
+            .shard_count_since(started, tenant_id, namespace, stream)
+            .await?;
+        for shard in 0..shards {
+            self.before_next_shard(started, shard)?;
+            self.on_group_shard_since(
+                started,
+                false,
+                shard_key(tenant_id, namespace, stream, shard),
+                |client| async move {
+                    client
+                        .group_configure(tenant_id, namespace, stream, shard, group, claims)
+                        .await
+                },
+            )
+            .await
+            .with_context(|| format!("configure {group} on shard {shard} of {stream}"))?;
+        }
+        Ok(())
     }
 
     /// The shards a stream-wide seek covers, refusing an offset that would

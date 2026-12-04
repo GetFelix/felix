@@ -933,9 +933,11 @@ from the list; `group_redrive` puts it back in play.
 { "type": "group_position", "offset": 118, "moved": true, "request_id": 6 }
 { "type": "group_describe", "...": "scope", "request_id": 7 }
 { "type": "group_info", "committed": 118, "tail": 130, "in_flight": 4, "owed": 1,
-  "dead_letters": 0, "request_id": 7 }
+  "dead_letters": 0, "claims": "durable", "request_id": 7 }
 { "type": "group_delete", "...": "scope", "request_id": 8 }
 { "type": "group_deleted", "existed": true, "request_id": 8 }
+{ "type": "group_configure", "...": "scope", "claims": "durable", "request_id": 9 }
+{ "type": "group_configured", "claims": "durable", "request_id": 9 }
 ```
 
 Sent only to a broker that advertised `FEATURE_GROUP_ADMIN`.
@@ -953,7 +955,14 @@ kept; those at or above it are cleared and delivered again.
 leader. `group_delete` removes the cursor and dead letters; the next poll
 starts the group afresh.
 
-Seek and delete need `group.manage`, describe needs `group.consume`.
+`group_configure` sets how the group holds its claims on the shard. With
+`durable` each claim and extension is written to the shard's log before the
+answer, so a new leader keeps it. With `leader` claims are the leader's memory,
+and a new leader hands out again what the old one had handed out. The broker
+still writes every claim, so `leader` behaves as `durable` for now. A seek or
+a delete leaves the setting as it is, and `group_info` reports it as `claims`.
+
+Seek, delete and configure need `group.manage`, describe needs `group.consume`.
 
 **Example**:
 

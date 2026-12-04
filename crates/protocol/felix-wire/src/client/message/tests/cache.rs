@@ -518,6 +518,7 @@ fn group_admin_messages_round_trip() {
             in_flight: 2,
             owed: 1,
             dead_letters: 0,
+            claims: crate::GroupClaims::Durable,
             request_id: 2,
         },
         Message::GroupDelete {
@@ -531,6 +532,19 @@ fn group_admin_messages_round_trip() {
         Message::GroupDeleted {
             existed: false,
             request_id: 3,
+        },
+        Message::GroupConfigure {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            stream: "jobs".to_string(),
+            shard: 2,
+            group: "g".to_string(),
+            claims: crate::GroupClaims::Leader,
+            request_id: 4,
+        },
+        Message::GroupConfigured {
+            claims: crate::GroupClaims::Durable,
+            request_id: 4,
         },
     ] {
         let decoded = Message::decode(message.encode().expect("encode")).expect("decode");
@@ -561,10 +575,55 @@ fn group_admin_defaults_are_left_out() {
         in_flight: 0,
         owed: 0,
         dead_letters: 0,
+        claims: crate::GroupClaims::Leader,
         request_id: 2,
     };
     let json = String::from_utf8(info.encode().expect("encode").payload.to_vec()).expect("utf8");
     assert!(!json.contains("committed"), "{json}");
+}
+
+/// The claims setting is spelled out on the wire, and a request without one
+/// is refused rather than read as either value.
+#[test]
+fn group_configure_spells_the_setting() {
+    let configure = Message::GroupConfigure {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "jobs".to_string(),
+        shard: 0,
+        group: "g".to_string(),
+        claims: crate::GroupClaims::Durable,
+        request_id: 1,
+    };
+    let json =
+        String::from_utf8(configure.encode().expect("encode").payload.to_vec()).expect("utf8");
+    assert!(json.contains(r#""type":"group_configure""#), "{json}");
+    assert!(json.contains(r#""claims":"durable""#), "{json}");
+
+    let answer = Message::GroupConfigured {
+        claims: crate::GroupClaims::Leader,
+        request_id: 1,
+    };
+    let json = serde_json::to_string(&answer).expect("json");
+    assert_eq!(
+        json,
+        r#"{"type":"group_configured","claims":"leader","request_id":1}"#
+    );
+
+    let info = r#"{"type":"group_info","tail":3,"in_flight":0,"owed":0,"dead_letters":0,"claims":"durable","request_id":2}"#;
+    match serde_json::from_str::<Message>(info).expect("decode") {
+        Message::GroupInfo { claims, .. } => assert_eq!(claims, crate::GroupClaims::Durable),
+        other => panic!("not group_info: {other:?}"),
+    }
+    for missing in [
+        r#"{"type":"group_configure","tenant_id":"t1","namespace":"ns","stream":"jobs","shard":0,"group":"g","request_id":1}"#,
+        r#"{"type":"group_configure","tenant_id":"t1","namespace":"ns","stream":"jobs","shard":0,"group":"g","claims":"sometimes","request_id":1}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Message>(missing).is_err(),
+            "decoded {missing}"
+        );
+    }
 }
 
 #[test]
