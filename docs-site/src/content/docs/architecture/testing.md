@@ -167,55 +167,49 @@ Detail, including how to read a violation and how to add a fault:
 
 A real cluster finds bugs slowly. A failover takes seconds of wall time, and a
 fault that has to land between two particular messages can take hundreds of
-runs to hit. `crates/testing/felix-sim` runs the whole cluster in one test
-process instead: three to five real brokers and a control plane, with the
-network, the clocks and the faults under the test's control. It runs on tokio's
-virtual time, so waiting costs nothing, and the faults, the clients'
+runs to hit. `crates/testing/felix-sim` runs the members of several Raft shard
+groups in one test process instead: three or five members, each with the real
+group runtime, Raft engine and broker core, joined by simulated links. It runs
+on tokio's virtual time, so waiting costs nothing, and the faults, the clients'
 operations and the retry jitter are all drawn from one number, the seed.
 
 ```mermaid
 flowchart LR
     seed([seed]) --> nemesis["Nemesis"]
     seed --> clients["Clients"]
-    nemesis -->|faults| cluster["Brokers and control plane in one process, virtual clock"]
+    nemesis -->|faults| cluster["Raft members in one process, virtual clock"]
     clients --> cluster
-    cluster --> history["History and broker state"]
-    history --> checkers["History checker and cluster checkers"]
+    cluster --> history["History and member state"]
+    history --> checkers["History checker and group checks"]
 ```
 
-The brokers are the real shard, replication and election code. Their peer
-traffic goes through an in-memory network that can partition a link, drop its
-messages in one direction or delay them. The control plane is the real router
-called in the same process, and it can be slow, paused or down. A broker can be
-crashed and restarted, which reopens its data directory, or frozen, which cuts
-it off from every peer and from the control plane while it keeps running. Each
-broker's data directory lives in an in-memory filesystem that keeps a second,
-durable copy of every file and directory, so it can rebuild what a power loss
-would have left, with unsynced pages lost, torn or zeroed. A crash is a
-process crash, half of them kills that leave the run state unclean so the
-restart runs the unclean-start handling. With power loss on
-(`FELIX_SIM_POWER_LOSS=1`), brokers fsync on commit and those kills become
-power cuts that land inside an append, and the run fails unless recovery
-repairs the torn tail. `FELIX_SIM_POWER_LOSS=relaxed` cuts the power under
-brokers that do not sync first, so acknowledged bytes are really lost and the
-restart takes a new storage id; `FELIX_SIM_MAJORITY_CUT=1` cuts several
-brokers at once and `FELIX_SIM_WIPE=1` empties shard or data directories. A
-checker holds each to what it may lose: nothing acknowledged under
-sync-on-commit, and under a relaxed mode or a wipe only records that no disk
-holds any more and that at least two disks lost. At the end of the run every
-acknowledged record no fault took must still be on some disk.
+The links can isolate a member, split off a minority, or cut one direction of
+one link, and every seed isolates a shard's leader once early so leadership
+moves. The default run has no control plane and no restarts. The disk modes
+(`FELIX_SIM_WIPE=1`, `FELIX_SIM_RESTORE=1`) stop a member, empty or put back a
+shard directory or its whole data root, start it again, and play the control
+plane that makes the new copy a voter. The power modes
+(`FELIX_SIM_POWER_LOSS=1` or `relaxed`, alone or with
+`FELIX_SIM_MAJORITY_CUT=1`) cut a member's power inside a log append, and the
+run fails unless recovery repairs the torn tail. Each data directory lives in
+an in-memory filesystem that can rebuild what a power loss would have left.
+`FELIX_SIM_CLOCKS=bounded` runs each member's timers at its own rate.
 
-A run lasts 120 seconds of virtual time. Faults go in for the first 90, then
-everything heals and the cluster has 60 seconds to serve every shard again.
-Then the clients stop, a last read takes each shard, and the checkers run. The
-history checker above judges the clients' history with `exact_tails` on. The
-simulator's reads end at the real tail of the log, never at wherever a dropped
-delivery stopped, so a read that missed a record can be told from a record that
-did not exist yet, and the rule 12 to 19 cycles can use anti-dependency edges.
-Cluster checkers, each named after an invariant in the TLA+ model, also look at
-the brokers: one leader per generation, at most one broker serving a shard at a
-time, every acknowledged append held by the leader, and every shard served
-again after the heal.
+Faults go in for a virtual minute, then everything heals and each shard has 30
+seconds to acknowledge a write again. Then the clients stop, a last read takes
+each shard from its leader, and the checkers run. The history checker above
+judges the clients' history with `exact_tails` on. A simulator read first
+passes the read barrier the broker runs before a replay, then reads up to the
+member's read bound, so it ends at the real tail of the log and never at
+wherever a dropped delivery stopped. A read that missed a record can then be
+told from a record that did not exist yet, and the rule 12 to 19 cycles can use
+anti-dependency edges. A deposed leader fails the barrier, so its reads are not
+recorded. One test has a deposed leader skip the barrier and expects the
+checker to report its read as stale. Group checks, each named after an invariant in the TLA+ model,
+also look at the members: one leader per term, at most one member passing the
+lease check at a time, every acknowledged write held by a majority, a shard
+opened only in a term Raft elected that member in, and every shard served again
+after the heal.
 
 Run a batch of seeds, or replay one:
 

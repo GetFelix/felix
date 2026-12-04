@@ -416,6 +416,11 @@ impl RaftShards {
         self.routes_unanswered.store(true, Ordering::Release);
     }
 
+    /// The runtime this broker's members and memory groups run on.
+    pub(crate) fn runtime(&self) -> &GroupRuntime {
+        &self.runtime
+    }
+
     /// The Raft engine, when this broker holds a member of `shard`.
     pub(crate) fn engine_for(&self, shard: &ShardKey) -> Option<&RaftEngine> {
         self.runtime.holds(shard).then_some(&self.engine)

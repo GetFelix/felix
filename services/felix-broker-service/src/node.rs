@@ -837,6 +837,8 @@ where
         fleet: &fleet,
         nodes: view.as_ref().map(from_view::nodes).unwrap_or_default(),
         engine_shards: raft_shards.engine_shards.clone(),
+        #[cfg(feature = "raft")]
+        raft_members: raft_shards.members.clone(),
         sync_shutdown: &sync_shutdown,
     });
 

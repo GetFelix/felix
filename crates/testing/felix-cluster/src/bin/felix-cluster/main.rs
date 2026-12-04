@@ -63,7 +63,7 @@ fn print_help() {
         "\
 felix-cluster — a local multi-node Felix cluster
 
-  up [--nodes N] [--stream NAME] [--shards N] [--replication-factor N] [--census SECS]
+  up [--nodes N] [--stream NAME] [--shards N] [--replication-factor N] [--in-memory] [--census SECS]
                                   start a cluster and hold it until Ctrl-C
   status [--nodes N]              start, print membership and ownership, exit
   smoke [--nodes N]               publish through a non-owner, receive from the owner
