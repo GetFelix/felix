@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796344158744,
+  "lastUpdate": 1796347179895,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100848,6 +100848,72 @@ window.BENCHMARK_DATA = {
             "range": "674.32",
             "unit": "us",
             "extra": "trials: 5\nmedian: 562.00\nmean: 823.60\nstdev: 674.32\ncv: 81.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0bf4628f2c526e49b2dcc4679b82b5509e9823d5",
+          "message": "test(cluster): check the Quorum commit contract when the leader's fsync fails (#3614)\n\nA Quorum publish under OnCommit is answered at its commit, and the commit\ncounts the copies that fsynced the entry. Two followers that sync a record\nbefore the leader's own fsync fails commit it without the leader, so the\nack is correct and the leader's copy stops. The old test asserted that the\nleader's own flush has to succeed, which the engine never promised. It\nfailed when the followers won that race.\n\nReplace it with two tests, each fixing the race with a slow fsync on one\nside. With the followers slowed, the leader's copy stops first and the\npublish fails. With the leader's failing flush slowed, the followers commit\nfirst and the publish is acked, and the new leader holds the record at its\nacked offset, also after both followers restart. Both check that the\nleader's copy stops and stays closed while its disk fails. The docs now\nstate the same contract.\n\nRefs #3381\n\nSpec-Unaffected: test and docs now match the commit contract",
+          "timestamp": "2026-12-04T01:00:08Z",
+          "tree_id": "a4f8e32fb520018b66dc9113d14439de225b9c02",
+          "url": "https://github.com/GetFelix/felix/commit/0bf4628f2c526e49b2dcc4679b82b5509e9823d5"
+        },
+        "date": 1796347150051,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 63.60\nstdev: 1.14\ncv: 1.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "3.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 116.20\nstdev: 3.27\ncv: 2.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 145,
+            "range": "426.69",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 375.20\nstdev: 426.69\ncv: 113.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.40\nstdev: 1.14\ncv: 1.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 180,
+            "range": "12.54",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 180.00\nmean: 179.40\nstdev: 12.54\ncv: 6.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 286,
+            "range": "212.42",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 286.00\nmean: 358.80\nstdev: 212.42\ncv: 59.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
