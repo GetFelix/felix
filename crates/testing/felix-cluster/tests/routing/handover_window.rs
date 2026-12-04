@@ -458,7 +458,8 @@ impl Answers {
     /// refusal. `got` is the whole log in offset order.
     fn assert_log(&self, got: &[Vec<u8>]) {
         let mut copies = std::collections::HashMap::<&[u8], usize>::new();
-        for payload in got {
+        // The harness writes its own startup probes; they are nobody's publish.
+        for payload in got.iter().filter(|p| p.as_slice() != b"harness-probe") {
             *copies.entry(payload.as_slice()).or_default() += 1;
         }
         let count = |payload: &[u8]| copies.get(payload).copied().unwrap_or(0);
