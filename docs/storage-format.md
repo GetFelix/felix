@@ -981,7 +981,10 @@ named `<first index, 20 digits>.frames` with the index beside it as
   `felix_storage_raft_log_roll_fallback_total` the rolls that found no
   spare. Truncation, purges and resets take a
   seal lock before the log's, and the flush holds it only for the rename,
-  never across the directory sync.
+  never across the directory sync. Building a spare syncs the directory
+  too. A failure there poisons the log, and the seal does not raise the
+  durable bound while a spare build is in progress (see
+  `docs/durable-storage.md`, fsyncgate).
 - **The open settles provisional files before it lists segments.** It
   first removes a newest live segment whose creation never finished (see
   below), so a restart that crashed while creating its segment does not

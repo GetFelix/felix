@@ -782,6 +782,33 @@ Four properties:
    one used up the kernel's error.
    A roll started by `roll_now` runs in its own task, so a caller that gives
    up cannot leave the roll slot taken or a failed roll unrecorded.
+   A background roll seals the retired segment on its own thread, and until
+   that seal is done every flush syncs the segment too. The seal's sync can
+   take the error while the flush's sync passes. So once its own syncs are
+   done, a flush waits until no seal sync is running, by which point any
+   failure is recorded, before it reports a durable bound. The inline sync
+   of a pending seal is counted the same way.
+
+   A frame log (the Raft log of a stream or cache group) runs one sync at a
+   time. The sync's blocking task holds that turn until it returns, so a
+   caller that stops waiting cannot let a second sync start beside the
+   first. Otherwise the second sync could pass on a file whose error the
+   first took, and raise the durable bound before the first poisoned the
+   log. Under fsync on commit that bound is what lets Raft count the member
+   toward a commit. Building a spare segment syncs the directory, as a
+   seal's rename does. A failed sync there poisons the log, and a seal
+   that synced the directory waits for any spare build in progress before
+   it raises the bound.
+
+   > `a_flush_waits_for_a_failed_seal_to_poison_the_log` (in
+   > `disk_log/tests/rollover.rs`) holds a failed background seal before it
+   > records the failure, and checks that no `OnCommit` append is
+   > acknowledged meanwhile.
+   > `a_dropped_flush_keeps_its_turn_until_its_sync_returns` and
+   > `a_seal_waits_for_a_spare_whose_directory_sync_failed` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`, built with the `sim`
+   > feature) fail one fsync on the simulator's filesystem while another
+   > sync of the same file is in flight.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.

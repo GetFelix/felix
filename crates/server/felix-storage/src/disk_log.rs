@@ -1642,10 +1642,13 @@ impl DiskLog {
             roll_state: AtomicU8::new(RollState::Idle as u8),
             failure: Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
+            seal_syncs: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             fail_seal: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             hold_next_seal: Mutex::new(None),
+            #[cfg(test)]
+            hold_seal_failure: Mutex::new(None),
             #[cfg(test)]
             hold_next_extension: Mutex::new(None),
             #[cfg(test)]
@@ -2617,9 +2620,20 @@ struct LogInner {
     /// flush is refused, so a stale handle cannot touch the files another log
     /// may now own.
     closed: std::sync::atomic::AtomicBool,
+    /// Syncs of a retired segment outside the flush path, each counted from
+    /// before its fsync until a failure is recorded. Linux reports a
+    /// writeback error to one fsync of a file, so a flush's sync of the same
+    /// segment can pass while one of these fails: a flush waits for none to
+    /// be running before it reports a durable bound.
+    seal_syncs: tokio::sync::watch::Sender<usize>,
     /// Forces the next seal to fail, so the failure path can be tested.
     #[cfg(test)]
     fail_seal: std::sync::atomic::AtomicBool,
+    /// Stops a background seal that failed before it records the failure,
+    /// until the sender is used or dropped. Taking it is the sign it got
+    /// there.
+    #[cfg(test)]
+    hold_seal_failure: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Stops the next background seal before it flushes the retired segment,
     /// until the sender is used or dropped. Taking it is the sign it got there.
     #[cfg(test)]

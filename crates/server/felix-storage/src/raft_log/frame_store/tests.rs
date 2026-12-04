@@ -4,6 +4,8 @@
 
 #[cfg(feature = "sim")]
 mod crash_points;
+#[cfg(feature = "sim")]
+mod dropped_flush;
 mod seal;
 
 use std::path::Path;

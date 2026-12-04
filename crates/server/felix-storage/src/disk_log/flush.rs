@@ -188,6 +188,12 @@ impl LogInner {
             metrics::gauge!(metrics_names::UNSYNCED_BYTES)
                 .set(segments.active().unsynced_bytes() as f64);
         }
+        // A seal's sync of the retired segment may have taken the error this
+        // flush's sync of it did not see, and not recorded it yet.
+        if *self.seal_syncs.borrow() > 0 {
+            let mut seals = self.seal_syncs.subscribe();
+            let _ = seals.wait_for(|running| *running == 0).await;
+        }
         // Rechecked after the flush, not only before it. A rollover can fail
         // while this flush is in flight, and `durable_upto` spans the retired
         // segment as well as the active one -- reporting it would acknowledge
