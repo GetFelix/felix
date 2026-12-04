@@ -719,8 +719,13 @@ poll or a `group_seek`. One that offered `FEATURE_LEADER_CLAIMS` creates a
 `leader` group. Any other client, such as one built before the setting existed
 or a wire client of your own that does not offer the bit, creates a `durable`
 group, so it keeps the claims it was built for: the setting is written in the
-same proposal as the group's creation, before anything is handed out. A group
-that exists keeps its setting whichever client uses it. A client without the
+same proposal as the group's creation, before anything is handed out. Only
+a stored setting counts, and it outlives a delete: a group that was set with
+`group_configure`, or created `durable`, and is deleted and created again
+keeps that setting whichever client creates it. A `leader` group created by a
+client with the bit stores nothing, so after a delete the next creator's
+default applies. A group that exists keeps its setting whichever client uses
+it. A client without the
 bit that polls a `leader` group gets leader-held claims: a change of leader
 hands out again what it holds, and its first delivery's attempt count can
 start again at 1. A group no client has created yet describes as `leader`.
