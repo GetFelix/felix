@@ -298,7 +298,7 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 **Cell 16, consumer groups.** On Raft each poll that hands out records writes a claim
 entry and each ack that moves the cursor writes an advance entry, and each entry costs a
 majority round trip (#2756). v0.7.3 kept cursors in a separate log. A trial enqueues 300 records per
-poll batch (3,000 to 60,000) plus a tenth as warmup, creates the group, and drains it. A
+poll batch (3,000 to 60,000) plus a tenth as warmup, then drains them through a new group. A
 cycle is one poll and the acks of everything it returned, 64 acks in flight; poll-to-ack
 is the time from sending the poll to the last ack's answer. The trial fails unless every
 record was acked and nothing is left in flight, and its log prints a `group check` line

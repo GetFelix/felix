@@ -43,8 +43,8 @@
 #                          the delivered rate and p50/p99 are publish-to-delivery, so a
 #                          backlog the engine drains slowly shows up in p99.
 #   QUEUE_TOTAL=N          runs felix-loadgen's queue scenario instead: enqueue N records
-#                          plus a tenth as warmup (acked, batches of 64), create the group,
-#                          then drain it with <batch>-record polls, acking every record.
+#                          plus a tenth as warmup (acked, batches of 64), then drain them
+#                          through a new group with <batch>-record polls, acking every record.
 #                          msg_s is records acked per second after the warmup and p50/p99
 #                          are poll to ack: from sending a poll to the answer of the last
 #                          ack of what it returned. On Raft each poll and cursor-moving ack

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use felix_client::Client;
-use felix_wire::{AckMode, StartPosition};
+use felix_wire::AckMode;
 use tokio::task::JoinSet;
 
 use super::connect::cluster;
@@ -70,10 +70,9 @@ pub(crate) async fn queue(
     let expected = (common.warmup + common.total) as u64;
     let client = Arc::new(cluster(common).await?);
 
+    // The group does not exist yet. The first poll creates it at offset 0,
+    // which needs only group.consume.
     enqueue(common, &client, stream, options, expected, epoch).await?;
-    for shard in 0..options.shards {
-        create_group(common, &client, stream, shard).await?;
-    }
 
     let drain = Arc::new(Drain {
         expected,
@@ -231,7 +230,7 @@ async fn consume(
     let mut idle = 0;
     while drain.acked.load(Ordering::Relaxed) < drain.expected {
         let began = Instant::now();
-        let records = client
+        let records = match client
             .group_poll_wait(
                 &scope.tenant,
                 &scope.namespace,
@@ -242,7 +241,18 @@ async fn consume(
                 POLL_WAIT,
             )
             .await
-            .with_context(|| format!("group poll on shard {}", scope.shard))?;
+        {
+            Ok(records) => records,
+            // A leader without its first committed mark refuses a new group's
+            // first poll; it is not a cycle.
+            Err(err) if is_retriable_transient(&err) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(err) => {
+                return Err(err.context(format!("group poll on shard {}", scope.shard)));
+            }
+        };
         if records.is_empty() {
             idle += 1;
             if idle >= IDLE_POLLS {
@@ -440,31 +450,6 @@ async fn enqueue(
         joined.context("queue publisher panicked")??;
     }
     Ok(())
-}
-
-/// Create the group at the start of the shard, so the drain's first poll is
-/// an ordinary one. A leader that is not ready yet is waited for.
-async fn create_group(common: &Common, client: &Client, stream: &str, shard: u32) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match client
-            .group_create(
-                &common.tenant,
-                &common.namespace,
-                stream,
-                shard,
-                GROUP,
-                StartPosition::Earliest,
-            )
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(err) if is_retriable_transient(&err) && Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(err) => return Err(err.context(format!("create {GROUP} on shard {shard}"))),
-        }
-    }
 }
 
 #[cfg(test)]

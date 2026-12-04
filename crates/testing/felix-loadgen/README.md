@@ -49,8 +49,8 @@ felix-loadgen --brokers 10.0.0.4:5000,10.0.0.5:5000 \
 
 ### Draining a consumer group
 
-`queue` publishes `--warmup` plus `--total` records (acked, `--batch` a batch), creates
-the group `perf-cg` at the start of every shard, then drains it. `--consumers` consumers
+`queue` publishes `--warmup` plus `--total` records (acked, `--batch` a batch), then
+drains them through the group `perf-cg`, which the first poll creates at offset 0. `--consumers` consumers
 on each of `--shards` shards (default 1 and 1) each poll up to `--poll-batch` records
 (default 512) through a cluster client and ack every record, 64 acks in flight. A poll
 plus the acks of what it returned is one cycle. The JSON reports `acked_throughput_msg_s`
