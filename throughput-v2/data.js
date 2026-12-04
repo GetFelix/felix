@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796376402999,
+  "lastUpdate": 1796378032207,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -79872,6 +79872,58 @@ window.BENCHMARK_DATA = {
             "range": "43822.82",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1633502.28\nmean: 1626829.05\nstdev: 43822.82\ncv: 2.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dcbc96352eaf7164609d55d31b9037513c200e81",
+          "message": "test(conformance): hand out a partitioned leader only once it serves the stream (#3630) (#3633)\n\n/partition now requires the owner's own member to report leading, held\nsteady across the write probe, and /heal waits for the quorum stream's\nleader after a partition.\n\nSpec-Unaffected: test fixture only",
+          "timestamp": "2026-12-04T09:44:17Z",
+          "tree_id": "aee0fa9f6b40979e9d6cea8ac63a6ab197e48753",
+          "url": "https://github.com/GetFelix/felix/commit/dcbc96352eaf7164609d55d31b9037513c200e81"
+        },
+        "date": 1796378031437,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 495851.51,
+            "range": "18711.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495851.51\nmean: 491295.16\nstdev: 18711.33\ncv: 3.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 495851.51,
+            "range": "18711.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495851.51\nmean: 491295.16\nstdev: 18711.33\ncv: 3.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 117981.48,
+            "range": "1437.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 117981.48\nmean: 118473.42\nstdev: 1437.13\ncv: 1.21%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1179814.78,
+            "range": "14371.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1179814.78\nmean: 1184734.15\nstdev: 14371.32\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
