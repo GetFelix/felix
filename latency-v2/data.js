@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796356698254,
+  "lastUpdate": 1796361200674,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101112,6 +101112,72 @@ window.BENCHMARK_DATA = {
             "range": "791.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 518.00\nmean: 942.40\nstdev: 791.15\ncv: 83.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4164990ee4d84da9d34b7f344c15d8d09d384b7c",
+          "message": "fix(groups): a retried ack of a redriven record waits for the first ack to apply (#3621)\n\n* fix(groups): a retried ack that writes nothing waits for the first ack's entry (#3620)\n\nA retry of an ack of a redriven record below the cursor found the\ntracker settled by the first attempt and proposed nothing, so it was\nanswered OK after a term check while the first ack's FinishRedrive was\nstill in flight. A leader change before that entry committed restored\nthe redrive and handed the record out again. An ack that writes nothing\nnow waits for this leader's own entries in flight and answers only if\nthe fold kept them.\n\nSpec-Unaffected: FelixRaftGroups' Ack already waits on the leader's pending entries; the code now matches it\n\n* fix(groups): stale_claim is fatal on every path; test the lapsed no-op ack\n\nA retried ack whose first entry the fold dropped answers GroupClaimLapsed,\nnever OK; the new test fails with the registry check removed.\n\nstale_claim's default class becomes fatal. An ack or nack for an offset\nthe group never handed out was sent as retry, although resending it cannot\nsucceed and, once the record goes out again, would settle the new\nholder's claim. GroupClaimLapsed already sent fatal and every client\nalready treated the code as fatal; the docs now say so.\n\nSpec-Unaffected: error class on the wire and a test; no modelled step changes",
+          "timestamp": "2026-12-04T04:50:26Z",
+          "tree_id": "59c5494686f1007b1fadc08907081d5f4ba8aeb9",
+          "url": "https://github.com/GetFelix/felix/commit/4164990ee4d84da9d34b7f344c15d8d09d384b7c"
+        },
+        "date": 1796361174541,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.40\nstdev: 1.14\ncv: 1.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 93,
+            "range": "5.63",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 93.00\nmean: 94.20\nstdev: 5.63\ncv: 5.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 123,
+            "range": "220.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 220.40\nstdev: 220.70\ncv: 100.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.80\nstdev: 1.64\ncv: 2.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 175,
+            "range": "10.40",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 175.00\nmean: 179.80\nstdev: 10.40\ncv: 5.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 284,
+            "range": "1001.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 284.00\nmean: 931.40\nstdev: 1001.30\ncv: 107.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
