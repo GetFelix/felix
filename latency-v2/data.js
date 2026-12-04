@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796408450554,
+  "lastUpdate": 1796412413150,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102366,6 +102366,72 @@ window.BENCHMARK_DATA = {
             "range": "223.79",
             "unit": "us",
             "extra": "trials: 5\nmedian: 358.00\nmean: 458.00\nstdev: 223.79\ncv: 48.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "42c9874be39e79415ec0e078c2cd57082e6d1422",
+          "message": "perf(groups): a poll on a current tracker takes no read-index round (#2756) (#3661)\n\n* perf(groups): a poll on a current tracker takes no read-index round (#2756)\n\nA consumer-group poll on a Raft shard paid a read-index round before it\ndecided anything, then a commit for its claim entry. The claim entry is\nproposed bound to the tracker's term and answered once applied, so it\nalready proves the term, as an ack's entries do since #3455. A poll on a\ntracker current in the term this member serves now skips the round. In\nits place it waits, with no network round, until this member has applied\nevery write it committed or acknowledged in the term\n(`RaftEngine::applied_own_term`), so a poll still hands out every record\nacknowledged before it (#3146). A poll that would hand nothing out\nwrites nothing to prove the term, so it is taken again with the read\nindex before it answers empty. A hydrate still takes the round.\n\nSuch a poll now meets a deposed leader at its claim write rather than at\nthe read index. A claim that may still commit is answered with the\nretryable codes the read index gave, as an ack is: the consumer was told\nnothing, so the claim only holds its records until it lapses.\n\nSpec-Unaffected: FelixRaftGroups.tla has no read index and no client error classes; the poll's entries and its answer after their apply are unchanged\n\n* fix(groups): a poll skips the read index only when it wrote an entry bound to the term (#2756)\n\nA poll that returns records without writing an entry has nothing proving\nthe term, so it takes the read index like an empty poll.\n\nSpec-Unaffected: read-index placement on the poll path, no change to the TLA model's actions or invariants",
+          "timestamp": "2026-12-04T11:20:05-08:00",
+          "tree_id": "5c6d783af77468dc19c5dce8055a310af8022514",
+          "url": "https://github.com/GetFelix/felix/commit/42c9874be39e79415ec0e078c2cd57082e6d1422"
+        },
+        "date": 1796412399984,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 63.60\nstdev: 0.55\ncv: 0.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 89,
+            "range": "81.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 125.80\nstdev: 81.21\ncv: 64.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 119,
+            "range": "194.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 119.00\nmean: 218.20\nstdev: 194.95\ncv: 89.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 82.00\nstdev: 1.00\ncv: 1.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 184,
+            "range": "12.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 189.20\nstdev: 12.76\ncv: 6.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 291,
+            "range": "641.31",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 291.00\nmean: 712.80\nstdev: 641.31\ncv: 89.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
