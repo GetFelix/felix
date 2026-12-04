@@ -486,21 +486,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .propose_settled(key, &mut guard, offset, Settled::Acked)
             .await?;
         let Some(pending) = pending else {
-            // Answered from the applied cursor alone, with no entry of this
-            // term to prove the term still stands: a deposed leader would
-            // answer from a table a successor may have moved back.
-            if read == Read::Skipped {
-                self.confirm_held(key, &guard, deadline).await?;
-            }
-            // Nothing new to write may mean an earlier ack of this record
-            // settled the tracker and its entry has not applied yet (#3620).
-            // Answered only once it has, and only if the fold kept it.
-            self.own_applied(key, fresh.term, deadline).await?;
-            let held = guard.as_ref().expect("current hydrates");
-            if !self.kept(key, &fresh.groups, held.cre, held.term) {
-                return Err(BrokerError::GroupClaimLapsed { offset });
-            }
-            return Ok(());
+            return self
+                .answer_unwritten(key, &fresh, &guard, read, offset, deadline)
+                .await;
         };
         drop(guard);
         if self.applied_kept(key, &pending, deadline).await? {
@@ -509,6 +497,41 @@ impl<C: GroupConsensus> RaftGroups<C> {
             // The next operation's `locked` finds the tracker gone and drops it.
             Err(BrokerError::GroupClaimLapsed { offset })
         }
+    }
+
+    /// Answer an ack of `offset` that had nothing new to write.
+    async fn answer_unwritten(
+        &self,
+        key: &GroupKey,
+        fresh: &FreshGroups,
+        guard: &OwnedMutexGuard<Option<Tracked>>,
+        read: Read,
+        offset: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        // Answered from the applied cursor alone, with no entry of this
+        // term to prove the term still stands: a deposed leader would
+        // answer from a table a successor may have moved back.
+        if read == Read::Skipped {
+            self.confirm_held(key, guard, deadline).await?;
+        }
+        // Nothing new to write may mean an earlier ack of this record
+        // settled the tracker and its entry has not applied yet (#3620).
+        // Answered only once it has, and only if the fold kept it.
+        let waited = self.own_applied(key, fresh.term, deadline).await?;
+        let held = guard.as_ref().expect("current hydrates");
+        // The table stands in for a registry a deposition cleared only once
+        // this term's last entry is known applied. Without that wait the
+        // earlier ack's entry may have been cut, and the table never saw it.
+        let kept = if waited {
+            self.kept(key, &fresh.groups, held.cre, held.term)
+        } else {
+            fresh.groups.read().tracker(&key.group) == Some(held.cre)
+        };
+        if !kept {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
+        Ok(())
     }
 
     /// See [`GroupReader::inherit_below`](super::GroupReader::inherit_below).
@@ -1215,8 +1238,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
         Ok(fresh)
     }
 
-    /// This leader's last proposed entry of `term` applied.
-    async fn own_applied(&self, key: &GroupKey, term: u64, deadline: Instant) -> Result<()> {
+    /// This leader's last proposed entry of `term` applied. True when there
+    /// was one to wait for.
+    async fn own_applied(&self, key: &GroupKey, term: u64, deadline: Instant) -> Result<bool> {
         let last = self.last_proposed.lock().get(&shard_id(key)).copied();
         // An older term's entry is either committed, and so under the read
         // index, or never will be from here.
@@ -1224,8 +1248,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
             && last.term == term
         {
             self.consensus.applied(key, last, deadline).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The group's slot locked, the shard ready, and a tracker kept only if
