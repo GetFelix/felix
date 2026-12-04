@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340478434,
+  "lastUpdate": 1796344158744,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -100782,6 +100782,72 @@ window.BENCHMARK_DATA = {
             "range": "579.17",
             "unit": "us",
             "extra": "trials: 5\nmedian: 488.00\nmean: 706.00\nstdev: 579.17\ncv: 82.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9b375118536636bca51dffe5f0ba5cc3eb4ba74c",
+          "message": "storage(raft): give the frame log a durable mark so a reordered power cut is a torn tail (#3591) (#3593)\n\nThe frame log opened its newest segment with `unsynced_from: None`, so a\npower cut that dropped one unsynced page and kept a later one read as\ninterior corruption (FrameChecksum) and refused the open.\n\n`frames.mark` now records how far the newest segment was synced, in the\nlayout of `durable.mark`. It is written after each sync returns (no sync\nof its own), rewritten and synced at open, and moved back and synced by a\ntruncation before it returns. A sync point taken before a rewind does not\nrecord its mark after it. The open repairs damage at or past the mark in\nthe newest segment; damage before it, or in a sealed segment, stays fatal.\n\nSpec-Unaffected: recovery-side repair rule for the frame log's storage; no TLA-modelled Raft or commit behaviour changes.",
+          "timestamp": "2026-12-04T00:22:30Z",
+          "tree_id": "c5ae1d8610c11c30eea144912177b7cd5de82773",
+          "url": "https://github.com/GetFelix/felix/commit/9b375118536636bca51dffe5f0ba5cc3eb4ba74c"
+        },
+        "date": 1796344144154,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 61,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 61.00\nmean: 60.60\nstdev: 0.55\ncv: 0.90%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 106,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 106.00\nmean: 106.40\nstdev: 1.14\ncv: 1.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 129,
+            "range": "5.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 129.00\nmean: 131.20\nstdev: 5.85\ncv: 4.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 77,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 77.00\nmean: 77.20\nstdev: 0.45\ncv: 0.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 175,
+            "range": "13.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 175.00\nmean: 179.20\nstdev: 13.59\ncv: 7.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 562,
+            "range": "674.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 562.00\nmean: 823.60\nstdev: 674.32\ncv: 81.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
