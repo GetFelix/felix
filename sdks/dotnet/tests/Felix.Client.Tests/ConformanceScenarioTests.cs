@@ -195,6 +195,66 @@ public class ConformanceScenarioTests
     }
 
     [FixtureFact]
+    [Scenario("pubsub.range_ends_at_its_end")]
+    public async Task ASubscriptionWithAnEndOffsetStopsThereAndSaysSo()
+    {
+        var f = Fixture.Load();
+        await using var client = await f.ConnectAsync();
+        var run = Run();
+        var offsets = new long[5];
+        for (var i = 0; i < offsets.Length; i++)
+        {
+            offsets[i] = (await client.PublishAsync(f.Tenant, f.Namespace, f.Stream, Bytes($"cs-{run}-range{i}")))!.Value;
+        }
+
+        // Past the range's end, so delivering it would overrun.
+        var past = (await client.PublishAsync(f.Tenant, f.Namespace, f.Stream, Bytes($"cs-{run}-past")))!.Value;
+        var (first, last) = ((ulong)offsets[0], (ulong)offsets[^1]);
+
+        async Task<List<long?>> ReadToEnd(FelixSubscription sub)
+        {
+            var seen = new List<long?>();
+            await foreach (var ev in sub.WithCancellation(new CancellationTokenSource(Wait).Token))
+            {
+                seen.Add(ev.Offset);
+            }
+
+            return seen;
+        }
+
+        static List<long?> Span(ulong from, ulong to) =>
+            Enumerable.Range(0, (int)(to - from)).Select(i => (long?)((long)from + i)).ToList();
+
+        // A range already in the log.
+        await using (var sub = await client.SubscribeRangeAsync(f.Tenant, f.Namespace, f.Stream, 0, StartPosition.FromOffset(first), last + 1))
+        {
+            Assert.Equal(CloseReason.Open, sub.CloseReason);
+            Assert.Equal(Span(first, last + 1), await ReadToEnd(sub));
+            Assert.Equal(CloseReason.ReachedEnd, sub.CloseReason);
+        }
+
+        // A range past the tail, filled by later publishes.
+        var tail = (ulong)past + 1;
+        await using (var sub = await client.SubscribeRangeAsync(f.Tenant, f.Namespace, f.Stream, 0, StartPosition.FromOffset(tail), tail + 3))
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                await client.PublishAsync(f.Tenant, f.Namespace, f.Stream, Bytes($"cs-{run}-later{i}"));
+            }
+
+            Assert.Equal(Span(tail, tail + 3), await ReadToEnd(sub));
+            Assert.Equal(CloseReason.ReachedEnd, sub.CloseReason);
+        }
+
+        // An empty range ends at once.
+        await using (var sub = await client.SubscribeRangeAsync(f.Tenant, f.Namespace, f.Stream, 0, StartPosition.FromOffset(tail), tail))
+        {
+            Assert.Empty(await ReadToEnd(sub));
+            Assert.Equal(CloseReason.ReachedEnd, sub.CloseReason);
+        }
+    }
+
+    [FixtureFact]
     [Scenario("client.subscription_ends_cleanly")]
     public async Task AReadPendingWhenTheSubscriptionIsFreedEndsRatherThanHangs()
     {
