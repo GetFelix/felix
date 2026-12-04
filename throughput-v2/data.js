@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796387253831,
+  "lastUpdate": 1796389290113,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80028,6 +80028,58 @@ window.BENCHMARK_DATA = {
             "range": "10354.82",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 825179.83\nmean: 821932.25\nstdev: 10354.82\ncv: 1.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e750e896f2fd399c378279c2adfc5c33b4f0e35",
+          "message": "wire: remove the rest of what only a pre-0.8 peer could reach (#3362) (#3644)\n\n* wire: remove the rest of what only a pre-0.8 peer could reach (#3362)\n\nDrops TrimError and its Python, TypeScript, C API and felixctl mappings,\nand the request-order mode of AckOrder that only a client without\nanswer-on-completion could use.\n\nSpec-Unaffected: client error types and broker ack ordering for plain publishes; no replicated state or TLA action changes\n\n* wire: tighten the #3362 follow-up after review\n\nSpec-Unaffected: tests, docs and a changelog note only",
+          "timestamp": "2026-12-04T12:55:59Z",
+          "tree_id": "23f5dbed7cf76c53d454e69fad6a5272b10c2353",
+          "url": "https://github.com/GetFelix/felix/commit/5e750e896f2fd399c378279c2adfc5c33b4f0e35"
+        },
+        "date": 1796389289346,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 500767.18,
+            "range": "54483.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 500767.18\nmean: 491040.42\nstdev: 54483.70\ncv: 11.10%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 500767.18,
+            "range": "54483.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 500767.18\nmean: 491040.42\nstdev: 54483.70\ncv: 11.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 119702.29,
+            "range": "532.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 119702.29\nmean: 119980.65\nstdev: 532.31\ncv: 0.44%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1197022.95,
+            "range": "5323.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1197022.95\nmean: 1199806.53\nstdev: 5323.13\ncv: 0.44%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
