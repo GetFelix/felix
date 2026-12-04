@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796415972135,
+  "lastUpdate": 1796420353581,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102498,6 +102498,72 @@ window.BENCHMARK_DATA = {
             "range": "161.78",
             "unit": "us",
             "extra": "trials: 5\nmedian: 272.00\nmean: 349.40\nstdev: 161.78\ncv: 46.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b89815914c9967a6b9d2fd976dc71130c6d6f57b",
+          "message": "feat(groups): hold a group's claims on the Raft leader, so a poll is not a commit (#3360) (#3638)\n\n* feat(groups): hold a group's claims on the Raft leader, so a poll is not a commit (#3360)\n\nA `leader` group, the default, keeps claims in the tracker with the\nvisibility as a lease. A first delivery writes nothing; a redelivery\nwrites an Attempts entry before the poll answers, and a hydrate seeds\neach record's count from the larger of its claim and that entry. An\nextension moves the lease and writes nothing. A `durable` group writes\nclaims and extensions as before. RaftGroups::configure switches the\nsetting, flushing standing claims and unheld counts before a switch to\ndurable.\n\nA tracker holding claims is no longer dropped mid-term: a refused\nproposal keeps it, an ack is planned before it settles so a refusal\nleaves the tracker as it was, seek and delete keep it unless their write\napplied, and the fold untracks a group when its seek or delete applies.\nevict_idle keeps a leader group's tracker while it counts a delivery,\nand ShardGroups::reset asserts no tracker serves from the table.\n\nA seeded record is owed, so its hand-out checks the attempt bound, and\nthe new-record path skips counted records. That also stops a restored\ndurable claim at its bound being handed out once more after it lapses.\n\nSpec: FelixRaftGroups (#3360 spec branch)\n\n* test(cluster): a leader-held claim is redelivered when its Raft leader dies (#3360)\n\nReplaces the durable-claim survival test, which needs group_configure\non the wire to set a group durable.\n\nSpec: FelixRaftGroups (#3360 spec branch)\n\n* docs(groups): leader-held claims on Raft shards (#3360)\n\nSpec-Unaffected: docs and changelog only\n\n* fix(groups): a retried ack that writes nothing waits for the first ack's entry (#3620)\n\nA retry of an ack of a redriven record below the cursor found the\ntracker settled by the first attempt and proposed nothing, so it was\nanswered OK after a term check while the first ack's FinishRedrive was\nstill in flight. A leader change before that entry committed restored\nthe redrive and handed the record out again. An ack that writes nothing\nnow waits for this leader's own entries in flight and answers only if\nthe fold kept them.\n\nSpec-Unaffected: FelixRaftGroups' Ack already waits on the leader's pending entries; the code now matches it\n(cherry picked from commit 338de23c016e0e1e0d0b172010cfa6e69b9cab91)\n\n* fix(groups): a deposition clears the tracker registry; a snapshot install never panics (#3360)\n\nThe reset debug_assert fired on a legitimate state: a deposed leader\nwhose registry still named its trackers installing a purge snapshot.\nRegistry entries now carry the term they serve in. RaftGroups::step_down\ntakes the deposed term and ends it in the shard's registry through\nGroupConsensus::folded, keeping a later term's entries. ShardGroups::reset\nforgets trackers without asserting: openraft installs only on a\nfollower, so they belong to a term this member no longer leads.\n\nSpec: FelixRaftGroups (#3360 spec branch)\n\n* docs(groups): a planned transfer keeps claims only with PR 6; registry cleared on deposition (#3360)\n\nSpec-Unaffected: docs only\n\n* fix(groups): stale_claim is fatal on every path; test the lapsed no-op ack\n\nA retried ack whose first entry the fold dropped answers GroupClaimLapsed,\nnever OK, under both claims settings; the new test fails with the registry\ncheck removed. The fake can now defer an injected entry's apply, so the\nretry still holds a current tracker when it reaches that check.\n\nstale_claim's default class becomes fatal. An ack or nack for an offset\nthe group never handed out was sent as retry, although resending it cannot\nsucceed and, once the record goes out again, would settle the new\nholder's claim. GroupClaimLapsed already sent fatal and every client\nalready treated the code as fatal; the docs now say so.\n\nSpec-Unaffected: error class on the wire and a test; no modelled step changes\n\n* test(groups): a poll and an extension wait for a switch to durable (#3360)\n\nWhile a leader -> durable Configure and its flush are proposed and not\napplied, a concurrent poll and extension on the group wait for the slot,\nthen write their claims. Releasing the slot before the propose makes both\nanswer early from leader memory, and the test fails. The fake can now\nblock only waits for entries not yet applied.\n\nThe design doc notes that the settings map grows per configured name and\nthat a delete keeps the setting on purpose.\n\nSpec-Unaffected: a test and a design-doc note; no behaviour changes\n\n* fix(groups): refuse a stale ack of a redriven record (#3360)\n\nAn ack of a redriven record that nobody was handed since the redrive came\nfrom a consumer that held it before it was dead-lettered. RaftGroups::ack\ntook it, since the offset is below what was handed out, and wrote\nFinishRedrive, so the redrive ended with no delivery. It is now refused\nwith GroupClaimLapsed (stale_claim) and writes nothing; the record is\ndelivered again. \"Delivered since the redrive\" is a claim in flight or a\ncount, which a dead letter and a redrive both clear.\n\nThis is the spec's RefuseStaleRedrive: FelixRaftGroups.cfg runs with it\nTRUE, and FelixRaftGroupsStaleAckFinishesRedrive (FALSE) fails\nRedriveDelivered. a_stale_ack_of_a_redriven_record_is_refused fails with\nthe check removed (the stale ack is answered OK).\n\nSpec-Unaffected: the code now matches FelixRaftGroups' RefuseStaleRedrive\n\n* fix(groups): an ack that applies after a deposition is answered OK (#3360)\n\nA deposition clears the tracker registry. An ack proposed just before a\nplanned move commits under the successor and applies here, yet\napplied_kept read the cleared registry and answered GroupClaimLapsed\n(stale_claim, \"delivered again\"). The record was settled, so it never\ncame back: the hand-over cluster test drained forever waiting for the\ntwo acks it counted as in doubt.\n\nOnce the term is over, the table's token decides: the fold drops an\nentry only when the group's token differs, and a token never returns.\n\nSpec: FelixRaftGroups (Answer: an ack is answered once its entries applied)\n\n* test(groups): leader-change tests cover both claims settings (#3360)\n\nThe three shard tests that expect claims to survive a leader change test\na durable guarantee, so their group is configured durable. Each gains a\nleader-setting counterpart that checks what the design promises there:\na leader change redelivers the claims to the group as first deliveries,\nhands each out once in the new term, skips nothing, and takes the old\nholder's late acks.\n\nSpec-Unaffected: tests only\n\n* fix(groups): a retried ack takes the table's word only after its term's wait (#3360)\n\nAn ack with nothing to write answered from the table whenever its term\nhad ended. If the term moved on between the retry's read index and its\nwait, own_applied skipped the wait: the first ack's entry could have been\ncut, the table's token was unchanged, and the retry answered OK for a\nrecord a later leader hands out again.\n\nown_applied now says whether it waited on an entry of the term. The\ntable stands in for a cleared registry only when it did; otherwise the\nretry is answered lapsed. The no-write tail moves into answer_unwritten\nso a test can drive the preemption step by step.\n\nSpec: FelixRaftGroups (AckedStaysSettled; Answer waits on the ack's entries)\n\n* feat(groups): a new group's claims setting comes from the client that creates it (#3360)\n\nDecided: a client keeps the claims it was built for. A client that offers\nthe new extended feature bit FEATURE_LEADER_CLAIMS (0x200, not in the 0.8\nbaseline) creates `leader` groups; the Rust client and the bindings built\non it offer it, and the broker advertises it. A group created by any other\nclient, by its first poll or a group_seek, is `durable`.\n\nThe setting is chosen in group_ops from the session's negotiated\nfeatures and recorded in the shard's log: a Configure goes in the same\nproposal as the group's creation (the first hand-out's Advance, or the\nSeek), ahead of it, so every member folds the group with that setting and\nthe first poll writes its claim before it answers. A group that exists\nkeeps its setting whichever client polls or seeks it. `leader` needs no\nentry, since a group with no setting is `leader` on every member.\n\nSpec-Unaffected: the creation-time setting is a Configure that commits\nwith the group's creation, before anything is handed out, so the group\nbehaves as one whose setting starts there; FelixRaftGroups already models\nboth starting settings through ClaimsDurable and the configure action.\n\n* docs(protocol): a stored claims setting outlives a delete, whoever recreates the group (#3360)\n\nSpec-Unaffected: documentation only.\n\n* docs(groups): refresh a line citation after the merge",
+          "timestamp": "2026-12-04T13:29:35-08:00",
+          "tree_id": "7d9d14548879df51c21b5ab539c8e77cb6aa9a31",
+          "url": "https://github.com/GetFelix/felix/commit/b89815914c9967a6b9d2fd976dc71130c6d6f57b"
+        },
+        "date": 1796420314853,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 142,
+            "range": "2.61",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 142.60\nstdev: 2.61\ncv: 1.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 202,
+            "range": "5.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 202.00\nmean: 201.00\nstdev: 5.10\ncv: 2.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 258,
+            "range": "280.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 258.00\nmean: 452.00\nstdev: 280.24\ncv: 62.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "1.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 183.40\nstdev: 1.34\ncv: 0.73%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 383,
+            "range": "14.72",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 383.00\nmean: 387.40\nstdev: 14.72\ncv: 3.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1452,
+            "range": "814.72",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1452.00\nmean: 1332.80\nstdev: 814.72\ncv: 61.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
