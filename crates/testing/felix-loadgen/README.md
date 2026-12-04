@@ -47,6 +47,28 @@ felix-loadgen --brokers 10.0.0.4:5000,10.0.0.5:5000 \
     --scenario pubsub --fanout 10 --payload-bytes 256 --total 20000
 ```
 
+### Draining a consumer group
+
+`queue` publishes `--warmup` plus `--total` records (acked, `--batch` a batch), then
+drains them through the group `perf-cg`, which the first poll creates at offset 0. `--consumers` consumers
+on each of `--shards` shards (default 1 and 1) each poll up to `--poll-batch` records
+(default 512) through a cluster client and ack every record, 64 acks in flight. A poll
+plus the acks of what it returned is one cycle. The JSON reports `acked_throughput_msg_s`
+(records acked after the warmup, per second) and `poll_ack_latency_us` (one sample per
+cycle, from sending the poll to the last ack's answer), beside the older
+`drain_throughput_msg_s` and enqueue-to-delivery `delivery_latency_us`. `acked`,
+`ack_failures`, `redeliveries`, and each shard's `group_committed` and `group_tail` from
+`group_describe` show whether the drain finished. Only records this run published count
+toward `acked`: an offset handed out that holds none is counted in `foreign_records`, a
+record handed out again at another offset in `duplicate_records`, and the first of each is
+printed to stderr. The `felix-cluster` harness writes `harness-probe` records at startup, which
+show up as foreign records.
+
+```text
+felix-loadgen ... --scenario queue --stream perf --shards 2 --consumers 2 \
+    --poll-batch 100 --batch 64 --total 40000
+```
+
 ### Ingest against a cluster
 
 Like every Felix client, `ingest` is a cluster client by default: the generator

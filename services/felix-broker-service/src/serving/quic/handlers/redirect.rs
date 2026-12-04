@@ -54,6 +54,11 @@ pub(crate) fn redirect_for(
         kind,
     };
 
+    // An in-memory shard the engine serves here takes a new reader only
+    // while its group does: refused with the lease's reason once it lapsed.
+    if let Some(reads) = ingress.and_then(|ingress| ingress.engine_memory_reads(&key)) {
+        return memory_read_refusal(reads, &key);
+    }
     // A member that follows its group's leader serves readers from its log.
     if ingress.is_some_and(|ingress| ingress.engine_serves_reads(&key)) {
         return None;
@@ -141,6 +146,9 @@ pub(crate) fn stopped_serving(
     key: &crate::shards::ShardKey,
 ) -> Option<Message> {
     let ingress = ingress?;
+    if let Some(reads) = ingress.engine_memory_reads(key) {
+        return memory_read_refusal(reads, key);
+    }
     // Another engine's shard is served here only while its route is local.
     // A reader registered before the term ended was ended with it; one that
     // registered after sees the route already gone.
@@ -162,6 +170,27 @@ pub(crate) fn stopped_serving(
         crate::shards::routing::Dispatch::Local { .. } => read_refusal(fence),
         // The routes trail the fence, which already answered for a release.
         _ => None,
+    }
+}
+
+/// Why a new reader of an in-memory shard the engine serves here is
+/// refused, if it is: the answers a fenced shard gives, so a client sees no
+/// difference.
+fn memory_read_refusal(
+    reads: Result<u64, felix_replication::raft::MemoryRefusal>,
+    key: &crate::shards::ShardKey,
+) -> Option<Message> {
+    match reads {
+        Ok(_) => None,
+        Err(felix_replication::raft::MemoryRefusal::LeaseLapsed) => {
+            use crate::cluster::lease::metrics;
+            metrics::record_refusal(metrics::BOUNDARY_READ);
+            Some(
+                ClientError::from(crate::shards::lifecycle::fence::Fenced::LeaseLapsed)
+                    .into_message(),
+            )
+        }
+        Err(_) => Some(moved_away(key)),
     }
 }
 

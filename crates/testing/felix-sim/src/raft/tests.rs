@@ -282,7 +282,9 @@ fn work_on_real_threads_is_a_finding() {
 
 /// Logs whose flushes keep nothing answer writes that a power cut takes.
 /// `raft-power-loss` must catch that: the cut member comes back without
-/// records it had flushed, or with a hole recovery refuses to read past.
+/// records it had flushed, with a hole recovery refuses to read past, or
+/// below its log mark, so it has to rotate its copy in a run that answered
+/// only synced writes.
 #[test]
 fn ignored_flushes_are_caught_by_power_loss() {
     for seed in [1, 2, 3] {
@@ -296,6 +298,7 @@ fn ignored_flushes_are_caught_by_power_loss() {
         let caught = outcome.findings.iter().any(|f| {
             f.contains("in a power cut, which it had flushed")
                 || (f.contains("did not start again") && f.contains("Corruption"))
+                || f.contains("after a power cut of a run that answered only synced writes")
         });
         assert!(caught, "seed {seed}: {}", outcome.first_failure());
     }

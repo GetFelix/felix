@@ -281,7 +281,7 @@ async fn the_writer_answers_a_pipelining_stream_in_request_order() -> Result<()>
     let order = Arc::new(AckOrder::new());
     order.enable();
     for id in 1..=4 {
-        order.register(id, false, None);
+        order.register(id, true, None);
     }
     let (out_ack_tx, out_ack_rx) = mpsc::channel(8);
     let (ack_throttle_tx, _ack_throttle_rx) = watch::channel(false);
@@ -309,12 +309,12 @@ async fn the_writer_answers_a_pipelining_stream_in_request_order() -> Result<()>
 /// ones behind it forever.
 #[tokio::test]
 async fn a_lost_answer_closes_a_pipelining_stream() -> Result<()> {
-    let (connection, _reader) = answers_as_read().await?;
+    let (connection, reader) = answers_as_read().await?;
     let (send, _recv) = connection.open_bi().await?;
     let order = Arc::new(AckOrder::new());
     order.enable();
-    order.register(1, false, None);
-    order.register(2, false, None);
+    order.register(1, true, None);
+    order.register(2, true, None);
     let (out_ack_tx, out_ack_rx) = mpsc::channel(8);
     let (ack_throttle_tx, _ack_throttle_rx) = watch::channel(false);
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -334,19 +334,20 @@ async fn a_lost_answer_closes_a_pipelining_stream() -> Result<()> {
         .await
         .context("the stalled stream was never closed")??;
     timeout(Duration::from_secs(5), writer).await??;
+    // Answer 2 was held behind the lost 1 and never written.
+    assert!(reader.await??.is_empty());
     Ok(())
 }
 
-/// **A lost plain answer closes a stream that answers on completion.** It
+/// **A lost plain answer closes the stream.** It
 /// holds no other answer back, but it keeps its window slot for good, and
 /// enough of them would stop the stream's reads with the client still waiting.
 #[tokio::test]
-async fn a_lost_answer_closes_a_stream_that_answers_on_completion() -> Result<()> {
+async fn a_lost_plain_answer_closes_the_stream() -> Result<()> {
     let (connection, _reader) = answers_as_read().await?;
     let (send, _recv) = connection.open_bi().await?;
     let order = Arc::new(AckOrder::new());
     order.enable();
-    order.answer_on_completion();
     order.register(1, false, None);
     order.register(2, false, None);
     let (out_ack_tx, out_ack_rx) = mpsc::channel(8);

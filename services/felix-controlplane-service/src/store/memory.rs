@@ -860,7 +860,19 @@ impl ControlPlaneStore for InMemoryStore {
         &self,
         feature: &str,
     ) -> StoreResult<std::collections::BTreeSet<String>> {
+        #[cfg(test)]
+        Faults::take(&self.faults.fleet_finalizes)?;
         nodes::finalize_fleet_feature(self, feature).await
+    }
+
+    async fn every_member_current(&self) -> bool {
+        #[cfg(test)]
+        return !self
+            .faults
+            .member_behind
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        true
     }
 
     async fn get_node(&self, node_id: &str) -> StoreResult<Node> {
@@ -1756,6 +1768,9 @@ pub(crate) struct Faults {
     pub(crate) shard_reads: std::sync::atomic::AtomicU32,
     /// Counts reads of revocation cutoffs, not a failure.
     pub(crate) cutoff_reads: std::sync::atomic::AtomicU32,
+    pub(crate) fleet_finalizes: std::sync::atomic::AtomicU32,
+    /// Answer as a Raft group with a member below this build would.
+    pub(crate) member_behind: std::sync::atomic::AtomicBool,
     /// Once set, the next shard write says it has read its stream or cache,
     /// then waits to be resumed (or 300 ms) before it writes.
     pub(crate) shard_write_pause: std::sync::Mutex<Option<ShardWritePause>>,

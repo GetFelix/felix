@@ -26,7 +26,7 @@
 
 use felix_client::{
     AckLost, AuthError, BrokerError, CommitError, NotLeaderError, PublishRefusalReason,
-    PublishRefused, RecordHeadersError, SubscribeCursorError, SubscriptionLost, TrimError,
+    PublishRefused, RecordHeadersError, SubscribeCursorError, SubscriptionLost,
 };
 use felix_wire::{CursorErrorReason, RetryClass};
 use napi::{Error, Status};
@@ -56,11 +56,8 @@ pub(crate) const KIND_OUTCOME_UNKNOWN: &str = "FELIX_OUTCOME_UNKNOWN";
 pub(crate) const KIND_GENERIC: &str = "FELIX_ERROR";
 /// A bad argument to this binding, rather than a failure of the call.
 pub(crate) const KIND_INVALID: &str = "FELIX_INVALID";
-pub(crate) const KIND_COMMIT: &str = "FELIX_COMMIT";
 pub(crate) const KIND_NOT_ON_OWNING_SHARD: &str = "FELIX_NOT_ON_OWNING_SHARD";
 pub(crate) const KIND_EVENT_COUNT: &str = "FELIX_EVENT_COUNT";
-/// A head trim was refused before it was sent: the broker does not support them.
-pub(crate) const KIND_TRIM: &str = "FELIX_TRIM";
 /// The broker would not append an idempotent publish, and said why.
 pub(crate) const KIND_PUBLISH_REFUSED: &str = "FELIX_PUBLISH_REFUSED";
 
@@ -101,15 +98,11 @@ pub(crate) fn encode(err: &anyhow::Error) -> String {
                 let meta = serde_json::json!({ "count": count });
                 format!("{KIND_EVENT_COUNT} {meta}\n{text}")
             }
-            _ => format!("{KIND_COMMIT}{KIND_SEPARATOR}{text}"),
         };
     }
     // Nothing was sent, and no retry changes it.
     if err.chain().any(|e| e.is::<RecordHeadersError>()) {
         return format!("{KIND_INVALID}{KIND_SEPARATOR}{text}");
-    }
-    if err.chain().any(|e| e.is::<TrimError>()) {
-        return format!("{KIND_TRIM}{KIND_SEPARATOR}{text}");
     }
     if let Some(refused) = err.chain().find_map(|e| e.downcast_ref::<PublishRefused>()) {
         return format!(
