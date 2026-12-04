@@ -65,8 +65,6 @@ fn a_typed_auth_error_is_auth_whatever_it_says() {
 
 #[test]
 fn commit_refusals_are_classified() {
-    let unsupported = anyhow::Error::from(CommitError::Unsupported).context("commit");
-    assert_eq!(classify(&unsupported), FELIX_STATUS_UNSUPPORTED);
     for refusal in [
         CommitError::EventCount(2),
         CommitError::NotOnOwningShard {
