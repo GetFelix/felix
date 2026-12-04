@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796407857887,
+  "lastUpdate": 1796408455780,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80548,6 +80548,58 @@ window.BENCHMARK_DATA = {
             "range": "8640.16",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1316887.86\nmean: 1320230.22\nstdev: 8640.16\ncv: 0.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0837b3c1e8a455c650a894a5701a5639ffacc002",
+          "message": "fix(broker,client): an oversized frame is refused with a typed error naming the limit (#1624) (#3628)\n\n* feat(wire): ErrorDetail carries limit_bytes, with the frame_too_large reason (#1624)\n\n* fix(broker): refuse an oversized frame on an authenticated control stream with a typed error (#1624)\n\n* fix(client): an oversized publish or request is a typed BrokerError naming the limit (#1624)\n\n* docs(errors): frame_too_large and limit_bytes; Python and Node.js show the limit (#1624)\n\n* chore: record that the frame size refusal leaves the model alone\n\nSpec-Unaffected: refusing an oversized frame with a typed error changes only codec limits and error reporting on the control stream; the lease, quorum mark, reports, promotion and handoff are untouched.",
+          "timestamp": "2026-12-04T18:12:08Z",
+          "tree_id": "4eb83d44adfb3c0e6d35dea478f6f258c02eb809",
+          "url": "https://github.com/GetFelix/felix/commit/0837b3c1e8a455c650a894a5701a5639ffacc002"
+        },
+        "date": 1796408454895,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 520960.81,
+            "range": "53761.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 520960.81\nmean: 530603.87\nstdev: 53761.06\ncv: 10.13%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 520960.81,
+            "range": "53761.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 520960.81\nmean: 530603.87\nstdev: 53761.06\ncv: 10.13%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126731.88,
+            "range": "1168.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126731.88\nmean: 127008.67\nstdev: 1168.63\ncv: 0.92%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1267318.85,
+            "range": "11686.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1267318.85\nmean: 1270086.74\nstdev: 11686.34\ncv: 0.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
