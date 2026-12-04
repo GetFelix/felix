@@ -9,6 +9,10 @@
 # brokers served it as memory groups and a baseline's did not; a trial that cannot show
 # it fails instead of reporting.
 #
+# A queue cell (QUEUE_TOTAL set) drains a durable stream through one consumer group
+# instead: <batch> is the poll batch, and the trial fails unless every record was acked
+# and the group was left with nothing in flight.
+#
 # <bin dir> holds felix-cluster, felix-loadgen and the side's felix-broker, which
 # the cluster finds next to its own executable. The gate gives each side its own
 # harness and load generator (see gate-perf.yml for why).
@@ -38,6 +42,17 @@
 #                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
 #                          the delivered rate and p50/p99 are publish-to-delivery, so a
 #                          backlog the engine drains slowly shows up in p99.
+#   QUEUE_TOTAL=N          runs felix-loadgen's queue scenario instead: enqueue N records
+#                          plus a tenth as warmup (acked, batches of 64), then drain them
+#                          through a new group with <batch>-record polls, acking every record.
+#                          msg_s is records acked per second after the warmup and p50/p99
+#                          are poll to ack: from sending a poll to the answer of the last
+#                          ack of what it returned. On Raft each poll and cursor-moving ack
+#                          is a Raft entry. <secs> is ignored. The consumers always follow
+#                          shard leaders, so CLUSTER does not apply.
+#   QUEUE_CONSUMERS=N      queue: consumers on each shard, each its own connection (default 1).
+#   QUEUE_SHARDS=N         queue: the stream's shard count (default 1); records are dealt
+#                          over the shards in turn.
 set -euo pipefail
 
 bin=${1:?bin dir}; side=${2:?side}; cell=${3:?cell}; rf=${4:?replication factor}
@@ -60,6 +75,16 @@ if [ -n "${IN_FLIGHT:-}" ]; then
   [[ "$IN_FLIGHT" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "IN_FLIGHT must be a number" >&2; exit 2; }
   in_flight=$IN_FLIGHT; publishers=1
 fi
+queue_total=${QUEUE_TOTAL:-}
+queue_consumers=${QUEUE_CONSUMERS:-1}
+queue_shards=${QUEUE_SHARDS:-1}
+if [ -n "$queue_total" ]; then
+  [ -z "${FANOUT_TOTAL:-}" ] || { echo "QUEUE_TOTAL and FANOUT_TOTAL pick different scenarios" >&2; exit 2; }
+  [[ "$queue_total" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "QUEUE_TOTAL must be a number" >&2; exit 2; }
+  [[ "$queue_consumers" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "QUEUE_CONSUMERS must be a number" >&2; exit 2; }
+  [[ "$queue_shards" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "QUEUE_SHARDS must be a number" >&2; exit 2; }
+  [ "$rf" != mem ] || { echo "a queue cell runs on a durable stream, not mem" >&2; exit 2; }
+fi
 engine=${ENGINE:-}
 case "$engine" in ''|raft|hybrid) ;; *) echo "ENGINE must be raft or hybrid" >&2; exit 2 ;; esac
 [ -z "$engine" ] || export FELIX_SHARD_ENGINE=$engine
@@ -68,7 +93,7 @@ case "$cluster_mode" in on|off) ;; *) echo "CLUSTER must be on or off" >&2; exit
 # Checked before anything starts. A loadgen from before the flag rejects it, so ask the
 # binary instead of assuming; current builds list --cluster as a no-op (it is their default).
 use_cluster=false
-if [ -z "${FANOUT_TOTAL:-}" ] && [ "$cluster_mode" = on ]; then
+if [ -z "${FANOUT_TOTAL:-}" ] && [ -z "$queue_total" ] && [ "$cluster_mode" = on ]; then
   "$(dirname "$0")/loadgen-supports-cluster.sh" "$bin/felix-loadgen" \
     || { echo "::error::$side's felix-loadgen has no --cluster, so $cell cannot publish to shard leaders" >&2; exit 2; }
   use_cluster=true
@@ -90,6 +115,7 @@ nodes=3
 [ "$rf" = 1 ] && nodes=1
 stream=(--stream perf --replication-factor "$rf")
 [ "$rf" = mem ] && stream=(--stream perf --replication-factor 1 --in-memory)
+[ -z "$queue_total" ] || stream+=(--shards "$queue_shards")
 env ${broker_env[@]+"${broker_env[@]}"} "$bin/felix-cluster" up --nodes "$nodes" "${stream[@]}" >"$work/up.log" 2>&1 &
 cluster_pid=$!
 for _ in $(seq 1 240); do
@@ -109,7 +135,14 @@ session=$work/felix-cluster.json
 brokers=$(jq -r '[.nodes[].client_addr] | join(",")' "$session")
 # Let placement and the first leases settle before measuring.
 sleep 5
-if [ -n "${FANOUT_TOTAL:-}" ]; then
+send_batch=$batch
+if [ -n "$queue_total" ]; then
+  # <batch> is the poll batch; the enqueue, which is not timed, sends 64 a batch.
+  send_batch=64
+  load=(--scenario queue --poll-batch "$batch" --consumers "$queue_consumers" --shards "$queue_shards"
+        --warmup $((queue_total / 10)) --total "$queue_total")
+  echo "loadgen mode: $side $cell round $round queue: poll batch $batch, $queue_consumers consumer(s) on each of $queue_shards shard(s), $queue_total records, consumers follow shard leaders"
+elif [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
 else
   load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
@@ -120,7 +153,7 @@ echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat 
 "$bin/felix-loadgen" --brokers "$brokers" \
   --tenant "$(jq -r .tenant_id "$session")" --namespace "$(jq -r .namespace "$session")" \
   --token "$(jq -r .client_token "$session")" \
-  --stream perf --payload-bytes "$payload" --batch "$batch" "${load[@]}" \
+  --stream perf --payload-bytes "$payload" --batch "$send_batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
 
@@ -165,7 +198,36 @@ if [ "$use_cluster" = true ]; then
     echo "::warning::$side $cell round $round: cluster mode forwarded $fwd of $acked acked sends (${share}%), see #3474" >&2
   fi
 fi
-if [ -n "${FANOUT_TOTAL:-}" ]; then
+if [ -n "$queue_total" ]; then
+  # The group must have finished every record on a durable stream, or the trial did
+  # not measure a full drain. The log tail past the records counts the shard's own
+  # entries: on Raft that includes the group's claim and advance entries.
+  grep -q '^stream perf: .*durable: true$' "$work/up.log" \
+    || { echo "::error::$side $cell round $round: the harness did not create perf as a durable stream" >&2; exit 1; }
+  read -r published acked in_flight undone tail_sum fails foreign dups <<<"$(jq -r '[.published, .acked, .group_in_flight,
+      ([.group_committed[] | select(. == null)] | length), (.group_tail | add), .ack_failures,
+      .foreign_records, .duplicate_records] | @tsv' <<<"$line")"
+  [[ "$published $acked $in_flight $undone $tail_sum $fails $foreign $dups" =~ ^[0-9]+( [0-9]+){7}$ ]] \
+    || { echo "::error::$side $cell round $round: the loadgen's queue row lacks the group fields" >&2; exit 1; }
+  echo "group check: $side $cell round $round: engine ${engine:-release default}, durable stream, $queue_shards shard(s), acked $acked of $published records, $in_flight in flight, ack failures $fails, $foreign handed out that were not published, $dups handed out twice, log tail $tail_sum for $published records ($((tail_sum - published)) other entries)"
+  if [ "$acked" -ne "$published" ] || [ "$in_flight" -ne 0 ] || [ "$undone" -ne 0 ]; then
+    echo "::error::$side $cell round $round: the group did not finish the drain (acked $acked of $published, $in_flight in flight, $undone shard(s) without a cursor)" >&2
+    exit 1
+  fi
+  # Offsets holding no record of this run do not count. The harness's own probe records
+  # are among them, so they are only reported. A record handed out twice is a finding.
+  if [ "$dups" -gt 0 ]; then
+    echo "::warning::$side $cell round $round: the group handed out $dups records a second time at another offset" >&2
+    grep -E '^queue: shard .* again' "$work/loadgen.err" | head -1 >&2 || true
+  fi
+  jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
+    '{side: $side, cell: $cell, round: $round, engine: $engine,
+      msg_s: .acked_throughput_msg_s, p50_us: .poll_ack_latency_us.p50, p99_us: .poll_ack_latency_us.p99,
+      poll_batch: .poll_batch, consumers: .consumers, shards: .shards, acked: .acked,
+      published: .published, polls: .polls, redeliveries: .redeliveries, ack_failures: .ack_failures,
+      foreign_records: .foreign_records, duplicate_records: .duplicate_records,
+      group_tail: .group_tail, drain_msg_s: .drain_throughput_msg_s}' <<<"$line" >>"$results"
+elif [ -n "${FANOUT_TOTAL:-}" ]; then
   jq -c --arg side "$side" --arg cell "$cell" --argjson round "$round" --arg engine "$engine" \
     '{side: $side, cell: $cell, round: $round, engine: $engine,
       msg_s: .delivered_throughput_msg_s, publish_msg_s: .publish_throughput_msg_s,
