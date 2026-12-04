@@ -1383,6 +1383,15 @@ async fn an_ack_that_writes_nothing_takes_a_read_index() {
     );
 }
 
+/// A poll that skipped the read index and wrote no entry has nothing proving
+/// the term, whatever records it returned.
+#[test]
+fn a_poll_without_an_entry_needs_a_read_index() {
+    assert!(needs_read_index(Read::Skipped, false));
+    assert!(!needs_read_index(Read::Skipped, true));
+    assert!(!needs_read_index(Read::Index, false));
+}
+
 /// A deposed leader whose tracker still looks current skips the read index,
 /// but the entries its ack writes are bound to the old term and refused, so
 /// the ack fails and the table takes nothing.

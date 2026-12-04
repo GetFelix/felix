@@ -77,12 +77,13 @@ to prove the term, so it takes the read index before it answers. It also
 waits for this leader's own entries in flight, and answers only if the fold
 kept them: a retry finds the record settled by its first attempt, whose entry
 (a redrive's finish, say) may not have applied yet (#3620). A poll that
-hands records out skips the round on the same terms, since the claim entry
-it answers on proves the term. In place of the round it waits for this
+writes an entry bound to the term skips the round on the same terms, since
+that entry proves the term; one that hands records out without writing one
+takes the round. In place of the round it waits for this
 member to apply every write the leader committed or acknowledged before
 it, so it still hands out every record acknowledged before it (#3146). A
-poll that would hand nothing out writes nothing, so it is taken again with
-the read index before it answers empty (`RaftGroups::poll_below`). An
+poll that wrote no entry is taken again with the read index before it
+answers (`RaftGroups::poll_below`). An
 extension and every other operation keep the round: they answer from the
 table.
 
