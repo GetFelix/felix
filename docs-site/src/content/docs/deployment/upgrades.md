@@ -727,6 +727,14 @@ If it changes `FORMAT_VERSION`, back up first and do not plan to roll back.
 If it adds a fleet feature, the feature stays off after step 2 until you
 finalize it. See the runbook above.
 
+`raft_memory_shards` also needs every control-plane member on the new build,
+so finish step 1 everywhere first. A finalize is refused while a Raft member
+is older. A broker that moves an in-memory shard onto a memory group keeps it
+closed until the control plane names it owner at a new generation, and an
+older member ignores the broker's report of it. With the Postgres backend the
+control plane cannot see its other instances' builds, so upgrade all of them
+before you finalize.
+
 ## Control plane metadata in 0.8
 
 0.8 does not upgrade a 0.7 control plane's metadata. There is no in-place

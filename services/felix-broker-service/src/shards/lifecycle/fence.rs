@@ -283,6 +283,18 @@ pub fn enter(
 ) -> Result<Option<FenceGuard>, Fenced> {
     match (ingress, key) {
         (None, _) => Ok(None),
+        // The engine's memory group is the gate: it reads the lease and the
+        // generation itself. Refused here only with the reason the fence
+        // would give, so a client sees the same answer.
+        (Some(ingress), Some(key)) if let Some(reads) = ingress.engine_memory_reads(key) => {
+            match reads {
+                Ok(_) => Ok(None),
+                Err(felix_replication::raft::MemoryRefusal::LeaseLapsed) => {
+                    Err(Fenced::LeaseLapsed)
+                }
+                Err(_) => Err(Fenced::NotServing),
+            }
+        }
         (Some(ingress), Some(key)) => ingress.fence().admit(key, generation).map(Some),
         (Some(_), None) => Err(Fenced::NotServing),
     }

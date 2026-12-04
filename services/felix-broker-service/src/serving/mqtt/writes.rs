@@ -419,18 +419,21 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             (Dispatch::Unavailable(_), _) if on_raft => return Sent::Leaderless,
             (Dispatch::Unavailable(_), _) => return Sent::Refused(Refusal::NotOwner),
         };
-        if !handle.is_durable()
-            && let Err(err) = self
+        // Held through the fanout and asked before the answer, when the Raft
+        // engine serves the shard in memory.
+        let mut turn = None;
+        if !handle.is_durable() {
+            match self
                 .engine
                 .write_in_memory(Some(key), generation, payloads, Some(headers))
                 .await
-        {
-            return match err {
-                CommitError::NotAppended { .. } => Sent::Refused(Refusal::NotOwner),
+            {
+                Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
+                Err(CommitError::NotAppended { .. }) => return Sent::Refused(Refusal::NotOwner),
                 // In the memory group but not acknowledged: the same sequence
                 // sent again is settled by whoever owns the shard then.
-                _ => Sent::Unanswered("memory_group_unanswered"),
-            };
+                Err(_) => return Sent::Unanswered("memory_group_unanswered"),
+            }
         }
 
         let claimed = match self
@@ -479,6 +482,14 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     _ => Sent::Unanswered("leadership_lost"),
                 };
             }
+        }
+        // On the engine the group's answer check covers both reads below:
+        // its lease, and a close that began since the write came in.
+        if let Some(turn) = turn {
+            return match turn.answer_lease(ingress) {
+                Ok(()) => Sent::Written,
+                Err(_) => Sent::Unanswered("memory_group_unanswered"),
+            };
         }
         // Closed and reported since this write came in: a successor may be
         // answering for the shard now.

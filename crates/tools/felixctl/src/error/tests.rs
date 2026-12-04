@@ -33,12 +33,6 @@ fn a_broker_refusal_is_a_server_error() {
 }
 
 #[test]
-fn a_trim_the_client_would_not_send_is_a_server_error() {
-    let err = anyhow::Error::new(felix_client::TrimError::Unsupported).context("stream trim");
-    assert_eq!(exit_for(&err), Exit::Server);
-}
-
-#[test]
 fn anything_else_is_a_plain_failure() {
     let err = anyhow::anyhow!("something broke");
     assert_eq!(exit_for(&err), Exit::Failure);

@@ -87,9 +87,6 @@ pub enum CommitError {
     /// version, and a record has one offset.
     #[error("a commit carries exactly one event (publish or enqueue); this one has {0}")]
     EventCount(usize),
-    /// The broker does not serve commits.
-    #[error("this broker does not support atomic commits")]
-    Unsupported,
 }
 
 /// A commit the broker has made durable (on a `Quorum` stream, on a

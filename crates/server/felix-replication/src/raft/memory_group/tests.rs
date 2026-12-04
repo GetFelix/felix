@@ -584,3 +584,81 @@ async fn a_move_during_a_direct_write_is_not_acknowledged() {
     assert!(matches!(after, Err(CommitError::NotAppended { .. })));
     runtime.shutdown().await;
 }
+
+/// **An ordered write holds the group's order until its fanout is done**, so
+/// the next write is appended only after it: subscribers fanned out under the
+/// order see writes in log order, however the writers race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordered_write_holds_the_next_until_its_fanout_is_done() {
+    let (runtime, _lease, _) = open(1).await;
+    let first = runtime
+        .write_memory_in_order(&shard(), 0, records(1))
+        .await
+        .expect("first");
+    let second = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.write_memory_in_order(&shard(), 0, records(1)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !second.is_finished(),
+        "a second write was appended while the first still held the order",
+    );
+    let first_index = first.point().index;
+    drop(first);
+    let second = second.await.expect("joined").expect("second");
+    assert_eq!(second.point().index, first_index + 1);
+    runtime.shutdown().await;
+}
+
+/// **An ordered write is not acknowledged once the group begins to close**,
+/// and the close waits for its fanout before the group is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_waits_for_an_ordered_write_and_refuses_its_answer() {
+    let (runtime, _lease, _) = open(1).await;
+    let written = runtime
+        .write_memory_in_order(&shard(), 0, records(1))
+        .await
+        .expect("written");
+    written.answer().expect("answerable before the close");
+    let closing = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.close(&shard()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        matches!(written.answer(), Err(CommitError::LeadershipLost { .. })),
+        "a write was answerable after its group began to close",
+    );
+    assert!(
+        !closing.is_finished(),
+        "the close finished while a write was still fanning out",
+    );
+    drop(written);
+    assert!(closing.await.expect("joined"));
+    assert_eq!(runtime.memory_generation(&shard()), None);
+    runtime.shutdown().await;
+}
+
+/// **An ordered write reads the lease at admission and at the answer**, as
+/// a plain one does.
+#[tokio::test]
+async fn an_ordered_write_reads_the_lease_at_admission_and_answer() {
+    let (runtime, lease, _) = open(1).await;
+    let written = runtime
+        .write_memory_in_order(&shard(), 0, records(1))
+        .await
+        .expect("under the lease");
+    lease.lapse();
+    assert!(matches!(
+        written.answer(),
+        Err(CommitError::LeadershipLost { .. })
+    ));
+    drop(written);
+    assert!(matches!(
+        runtime.write_memory_in_order(&shard(), 0, records(1)).await,
+        Err(CommitError::NotAppended { .. })
+    ));
+    lease.hold();
+    runtime.shutdown().await;
+}

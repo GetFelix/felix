@@ -750,7 +750,7 @@ StateValue state = await client.GetStateAsync(
   Pass `shard:` to commit to a named shard instead of the one the entity key hashes to, and read the
   state back with `GetStateAsync(..., shard:)`, which takes no entity key.
 - A commit with no event, two events or two streams fails with `InvalidArgument` before anything is
-  sent. A broker that does not serve commits fails with `Unsupported`. A commit is a write: cancelled
+  sent. A commit is a write: cancelled
   after it may have been sent it fails with `OutcomeUnknown`, and is not sent again.
 - `GetStateAsync` returns a `StateValue` with `Value`, `Version` (the offset of the commit that wrote it)
   and `AsOf` (the last commit the answer reflects). A key never written or deleted has a null `Value`,
@@ -785,10 +785,6 @@ try
     next = trim.Offset is { } landed ? landed + 1 : next;
     Console.WriteLine($"the next write expects offset {next}");
 }
-catch (FelixException e) when (e.Status == FelixStatus.Unsupported)
-{
-    Console.WriteLine("this broker cannot trim; keeping the history");
-}
 catch (FelixException e) when (e.OutcomeUnknown)
 {
     // The broker stopped waiting. The trim may have landed.
@@ -806,7 +802,6 @@ Every other refusal is a `FelixException` whose `Status` says what to do next:
 
 | Status | Meaning | Retry |
 | --- | --- | --- |
-| `Unsupported` | the broker did not advertise head trims; nothing was sent | never |
 | `Error` | the fleet has not finalized head trims (`feature_not_enabled`), the stream holds atomic commits, `before` is past `expectedOffset`, or the stream is not durable; the message names which | not until fixed |
 | `Auth` | the token lacks `stream.trim` | never |
 | `OutcomeUnknown` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |

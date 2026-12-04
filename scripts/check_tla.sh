@@ -316,6 +316,33 @@ expectations=(
   "FelixRaftGroupsNoRefreshOnDrop violates TrackerHeard"
   "FelixRaftGroupsAckAheadInMemory violates AckedStaysSettled"
   "FelixRaftGroupsTwoChanges pass"
+  "FelixRaftGroupsLeaderClaimsThreeEntries pass"
+  "FelixRaftGroupsAckRetry pass"
+  "FelixRaftGroupsDurableClaims pass"
+  "FelixRaftGroupsDurableClaimsTwoChanges pass"
+  "FelixRaftGroupsSwitchToLeader pass"
+  "FelixRaftGroupsSwitchToDurable pass"
+  "FelixRaftGroupsHandOverAttempts pass"
+  "FelixRaftGroupsLeaderClaimsTwoChanges pass"
+  "FelixRaftGroupsLeaderClaimsTwoChangesSmall pass"
+  "FelixRaftGroupsLeaderClaimsRounds pass"
+  "FelixRaftGroupsDurableClaimsRounds pass"
+  "FelixRaftGroupsReachSecondRound violates NeverSecondRound"
+  "FelixRaftGroupsTransferOpsSmall pass"
+  "FelixRaftGroupsHandOver violates DeliveriesBounded"
+  "FelixRaftGroupsDropTrackerInTerm violates OneHolderPerTerm"
+  "FelixRaftGroupsNoUntrackOnSeek violates OneHolderPerTerm"
+  "FelixRaftGroupsAnswerBeforeClaim violates DurableExclusive"
+  "FelixRaftGroupsAttemptsFromEntriesOnly violates AttemptsKept"
+  "FelixRaftGroupsFlushBeforeDrain violates DeliveriesBounded"
+  "FelixRaftGroupsUnfenceInMemory violates DeliveriesBounded"
+  "FelixRaftGroupsSwitchClaimsOnly violates DeliveriesBounded"
+  "FelixRaftGroupsTransferOpsTwoChanges pass"
+  "FelixRaftGroupsTransferOpsTwoChangesRefusals pass"
+  "FelixRaftGroupsAckRefusedSettled violates AckedStaysSettled"
+  "FelixRaftGroupsAckDeadLetter violates AckedStaysSettled"
+  "FelixRaftGroupsDurableFirstCountLost violates DeliveriesBounded"
+  "FelixRaftGroupsStaleAckFinishesRedrive violates RedriveDelivered"
   "FelixRaftStreamPurgeSmall pass"
   "FelixRaftStreamPurgeLearnerSmall pass"
   "FelixRaftStreamPurgeLearnerReformSmall pass"
@@ -959,6 +986,13 @@ fi
 # 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
+# FelixRaftGroupsTransferOps is not registered: it ran six hours on a CI
+# runner (run 47060477205, 263M distinct states, queue still growing) with
+# no violation. FelixRaftGroupsTransferOpsSmall reaches the same steps.
+# FelixRaftGroupsLeaderClaims is not registered: it did not finish in three
+# hours on a CI runner (run 47207121536, at least 186M distinct states at
+# depth 23, 64M queued) with no violation. The nightly exhaustive job in
+# tla-walk.yml runs it; LeaderClaimsThreeEntries is its bounded twin here.
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
 # ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
 # OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
@@ -1152,6 +1186,14 @@ weights=(
   "FelixRaftSleepWake 9"
   "FelixRaftGroups 7"
   "FelixRaftGroupsTwoChanges 20"
+  "FelixRaftGroupsLeaderClaimsThreeEntries 4"
+  "FelixRaftGroupsLeaderClaimsTwoChanges 38"
+  "FelixRaftGroupsTransferOpsTwoChanges 3"
+  "FelixRaftGroupsTransferOpsTwoChangesRefusals 52"
+  "FelixRaftGroupsAckRefusedSettled 1"
+  "FelixRaftGroupsAckDeadLetter 1"
+  "FelixRaftGroupsDurableFirstCountLost 1"
+  "FelixRaftGroupsStaleAckFinishesRedrive 1"
   "FelixRaftReplace 70"
 )
 
@@ -1562,7 +1604,12 @@ for entry in "${selected[@]}"; do
     pass)
       if [ "$clean" -ne 1 ] || grep -q "is violated" <<<"$output"; then
         echo "   FAIL: expected no violation"
-        echo "$output" | tail -80
+        # The whole trace: the start of a counterexample is what explains it.
+        if grep -q "^Error: The behavior up to this point is:" <<<"$output"; then
+          echo "$output" | sed -n '/^Error: The behavior up to this point is:/,$p' | head -n 4000
+        else
+          echo "$output" | tail -80
+        fi
         failed=1
       fi
       ;;

@@ -43,6 +43,7 @@ pub(crate) mod copy_id;
 mod fleet_wait;
 pub(crate) mod floor;
 mod groups;
+pub(crate) mod memory;
 pub(crate) mod reform_survey;
 mod restart;
 pub(crate) use restart::StoppedCopy;
@@ -102,6 +103,9 @@ pub(crate) struct RaftShards {
     /// Set when a member's log failed to close: its last sync may not have
     /// run, so the broker must not record a clean stop.
     close_failed: std::sync::atomic::AtomicBool,
+    /// The in-memory stream shards this engine serves, once the fleet has
+    /// finalized `raft_memory_shards`.
+    memory: memory::EngineMemory,
     /// Every Raft shard in the feed: the broker its placement names as
     /// leader and the voters its leader last reported. Where a request goes
     /// while no member here knows the leader.
@@ -331,8 +335,15 @@ impl RaftShards {
         if let Some(hub) = broker.cache_watches() {
             runtime.report_cache_changes(Arc::clone(hub) as Arc<dyn felix_storage::CacheObserver>);
         }
+        let memory = memory::EngineMemory::new(
+            local.clone(),
+            Arc::clone(&broker),
+            runtime.clone(),
+            Arc::clone(&fleet),
+        );
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),
+            memory,
             engine: RaftEngine::new(runtime.clone()),
             broker,
             runtime,
@@ -419,6 +430,11 @@ impl RaftShards {
     /// The runtime this broker's members and memory groups run on.
     pub(crate) fn runtime(&self) -> &GroupRuntime {
         &self.runtime
+    }
+
+    /// The in-memory stream shards this engine serves.
+    pub(crate) fn memory(&self) -> &memory::EngineMemory {
+        &self.memory
     }
 
     /// The Raft engine, when this broker holds a member of `shard`.
@@ -2179,6 +2195,9 @@ impl EngineShards for RaftShards {
         key: &ShardKey,
         nodes: &dyn Fn(&str) -> Option<SocketAddr>,
     ) -> Option<Dispatch> {
+        if let Some(dispatch) = self.memory.dispatch(key) {
+            return Some(dispatch);
+        }
         let dispatch = match self.followed(key) {
             Followed::ByPlacement => self.dispatch_without_member(key, nodes)?,
             Followed::Leads(term) => Dispatch::Local { generation: term },
@@ -2284,7 +2303,39 @@ impl EngineShards for RaftShards {
         if let Some(wake) = self.leading.wake.get() {
             lease.wake_on_head(Arc::clone(wake));
         }
+        self.memory
+            .follow_lease(Arc::clone(&lease) as Arc<dyn felix_replication::raft::BrokerLease>);
         let _ = self.leading.lease.set(lease);
+    }
+
+    fn runs_memory(&self) -> Option<bool> {
+        self.memory.decide()
+    }
+
+    fn memory_superseded(&self, served: &HashMap<ShardKey, u64>) {
+        self.memory.supersede(served);
+    }
+
+    fn serve_memory<'a>(
+        &'a self,
+        assignments: &'a HashMap<ShardKey, ShardAssignment>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.memory.apply(assignments))
+    }
+
+    fn memory_reads(
+        &self,
+        key: &ShardKey,
+    ) -> Option<Result<u64, felix_replication::raft::MemoryRefusal>> {
+        self.memory.reads(key)
+    }
+
+    fn memory_servable(&self) -> Vec<(ShardKey, u64)> {
+        self.memory.servable()
+    }
+
+    fn released_memory(&self) -> Vec<(ShardKey, u64)> {
+        self.memory.released()
     }
 
     /// Tells each member that leads the target the view carries, or that it

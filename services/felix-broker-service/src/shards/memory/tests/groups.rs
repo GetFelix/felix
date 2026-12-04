@@ -62,7 +62,7 @@ async fn served_through(
 
 async fn apply(memory: &MemoryShards, of: &[ShardAssignment]) {
     let mut fed = assignments(of);
-    let taken = memory.take(&mut fed);
+    let taken = memory.take(&mut fed, true);
     memory.apply(&taken).await;
 }
 
@@ -75,6 +75,7 @@ async fn write(engine: &StreamEngine, generation: u64) -> Result<(), CommitError
             None,
         )
         .await
+        .map(drop)
 }
 
 fn record() -> Vec<Record> {

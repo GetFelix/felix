@@ -137,7 +137,6 @@ from ._felix import (
     StateValue,
     StreamDeleted,
     SubscriptionHandle,
-    TrimError,
     VersionedValue,
     __version__,
 )
@@ -232,6 +231,5 @@ __all__ = [
     "NotOnOwningShardError",
     "EventCountError",
     "PublishRefusedError",
-    "TrimError",
     "__version__",
 ]

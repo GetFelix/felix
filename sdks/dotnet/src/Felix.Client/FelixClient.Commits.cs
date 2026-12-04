@@ -13,7 +13,7 @@ public sealed partial class FelixClient
     /// <param name="shard">Commits to this shard rather than the one <paramref name="entityKey"/> routes to.</param>
     /// <remarks>
     /// The library refuses a commit with no event, two events or two streams as <see cref="FelixStatus.InvalidArgument"/>
-    /// before anything is sent. A broker that does not serve commits fails with <see cref="FelixStatus.Unsupported"/>.
+    /// before anything is sent.
     /// Cancelled after it may have been sent, the call fails with <see cref="FelixStatus.OutcomeUnknown"/>.
     /// </remarks>
     public unsafe Task<long> CommitAsync(
@@ -139,8 +139,7 @@ public sealed partial class FelixClient
     /// <param name="headers">Kept with the trim and handed back to a reader refused below its floor. Null for none.</param>
     /// <remarks>
     /// Needs the <c>stream.trim</c> permission (<see cref="FelixStatus.Auth"/> without it) and a durable stream without
-    /// atomic commits. A broker that does not support head trims fails with <see cref="FelixStatus.Unsupported"/>, sending
-    /// nothing; one whose fleet has not finalized them fails with <see cref="FelixStatus.Error"/>. A trim cancelled after it may
+    /// atomic commits. A broker whose fleet has not finalized head trims fails with <see cref="FelixStatus.Error"/>. A trim cancelled after it may
     /// have been sent, or one the broker stopped waiting for, fails with <see cref="FelixStatus.OutcomeUnknown"/>:
     /// it may have landed, and sending it again then answers with the current tail.
     /// </remarks>
