@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796390202217,
+  "lastUpdate": 1796390558601,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -101838,6 +101838,72 @@ window.BENCHMARK_DATA = {
             "range": "573.13",
             "unit": "us",
             "extra": "trials: 5\nmedian: 699.00\nmean: 876.20\nstdev: 573.13\ncv: 65.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6d30161f8fd3ff1bfc045fa464055aea67605deb",
+          "message": "spec(raft): model leader-held group claims (#3360) (#3635)\n\n* spec(groups): leader-held claims with a visibility lease (#3360)\n\nFelixRaftGroups gains claims, behind a Claims constant so the existing\nconfigurations check what they did. A hand-out is a claim with a lease\nthat lapses. The group's setting decides how it is held: leader keeps it\nin the tracker and writes only an attempts entry for a redelivery;\ndurable writes a claim entry per hand-out. A poll is answered once its\nentries and the incarnation's creation advance have applied. A new\nleader restores every table claim for a full lease and seeds counts from\nthe larger of the claim and the attempts entry. A record at its bound is\ndead-lettered. A planned transfer fences, drains, writes the standing\nclaims and transfers, serving as durable if the fence times out. A\nrefused proposal keeps the tracker, and apply drops it when a seek or\ndelete answered unsettled lands.\n\nNew properties: OneHolderPerTerm, DurableExclusive, AttemptsKept and\nDeliveriesBounded. Each knob the design lists has a configuration that\nmust violate its property. FelixRaftGroupsHandOver is the hand-over as\nthe design states it and violates DeliveriesBounded: a record whose first\ndelivery lapsed before the fence has no claim to write, so the next\nleader delivers it as attempt 1 again and the transfer is not counted.\nFelixRaftGroupsHandOverAttempts writes those counts too and passes.\n\n* spec(groups): a poll holds the group's slot until it is answered\n\nTLC found two polls of one record in flight at once, their claim entries\nlanding out of order so the older count overwrote the newer\n(AttemptsKept, FelixRaftGroupsSwitchToLeader). The code serves a poll\nunder the group's slot lock and answers it only once its write applied,\nso the model now runs no other poll, seek, delete, redrive or switch of\nthe group while a poll of the term waits, and the hand-over writes its\nclaims only once those polls are done.\n\nFelixRaftSessions names a durable claim and a redelivery's count as group\ncommits; a leader-held first delivery is a read.\n\n* spec(groups): a change of leader counts a first delivery in flight\n\nTLC found DeliveriesBounded failing in FelixRaftGroupsLeaderClaims: a\nseek's own tracker handed a record out, the change of leader committed\nthe seek, and the change restarted the counts instead of counting the\nfirst delivery still being answered. The tracker's own seek restarted\nthe counts when it was placed, as Commit already assumes, so a change now\nrestarts them only for a delete or another incarnation's seek, and then\ncounts C.\n\nThe passing claims configurations ran in seconds, so their scopes grow:\nfour or five entries, both seek targets, two records, and two changes of\nleader for the durable and hand-over ones. Each twin keeps its base's\nscope.\n\n* spec(groups): settled records drop their polls; a transfer waits for every proposal\n\nTwo model gaps TLC found at the wider scopes:\n\n- A poll from an earlier term answered after its record was dead-lettered\n  and redriven counted as a delivery of the redriven record\n  (AttemptsKept in FelixRaftGroupsLeaderClaims and DurableClaims). A\n  settle or redrive now drops the record's waiting polls with its claims.\n- A transfer completed while an ack's advance was still unproposed, so\n  the ack was lost and its record delivered again\n  (DeliveriesBounded in FelixRaftGroupsHandOverAttempts). The hand-over\n  takes every slot lock and waits for what came before it, so the\n  transfer is asked for only once nothing is left to propose.\n\n* spec(groups): a redriven record's entries stay distinct from its last round's\n\nA poll waits for its own proposal. Matching by value let a second round's\nattempts entry count as applied because the first round's equal entry was.\n\n* spec(groups): README rows for the claims configurations; weigh LeaderClaims\n\n* spec(groups): late acks, seeks and deletes void on apply, a switch holds the slot, hand-over writes counts\n\nAck is enabled for any unsettled record and waits for the slot, as the code\naccepts any offset below what was handed out. A seek or delete voids claims\nand counts when it applies, so a change of leader that cuts it keeps them.\nThe leader reads its setting from the applied table and a switch holds the\ngroup's slot until its configure applies. The hand-over writes the counts of\nrecords delivered and no longer held (#3542); the design says so too. A\nrefused poll gives its attempt back. New configurations reach two unplanned\nchanges under leader, a second round after a redrive, and a transfer with\nretries, a seek and a switch.\n\n* spec(groups): AttemptsKept compares deliveries of the tracker's own incarnation\n\nA seek's tracker serves before the seek applies, and the deliveries seen\nuntil then belong to the incarnation it replaces.\n\n* spec(groups): a switch to durable writes the counts of records no longer held\n\nTransferOpsSmall found it: a first delivery under leader lapses, the group\nis switched to durable, which writes the standing claims only, and the\ndurable leader's hand-over writes nothing, so after a planned transfer the\nrecord goes out as attempt 1 again. The switch now writes an Attempts entry\nfor delivered records no longer held; FelixRaftGroupsSwitchClaimsOnly keeps\nthe old rule as the failing twin. A finish clears counts only below the\ncursor, as the code does. Acks are modelled for delivered records only,\nwhich keeps the state spaces in reach. The design gives the hand-over's\nsize bound (#3542).\n\n* spec(groups): README rows, weights and registration for the claims configurations\n\nLeaderClaimsTwoChanges passes in 38 minutes and is registered with its\nweight. TransferOps ran six hours with no violation and is listed as\nunregistered; TransferOpsSmall reaches the same steps.\n\n* spec(groups): roll back a refused settle, refuse a stale ack of a redrive, match the fold\n\nA refused ack no longer leaves the tracker settled with nothing durable\n(RefuseAck, RollbackSettle). An ack of a redriven record not delivered\nsince the redrive is refused (RefuseStaleRedrive, RedriveDelivered).\nClaims and counts never create a group and are kept only while the\nrecord is in play, as the code's fold does, and a poll's claim follows\nits creation advance. DeliveriesBounded counts C only while the committed\ntable lacks the latest count, so it is 0 for durable groups. New configs:\nTransferOpsTwoChanges, its refusals variant, and three twins.\n\n* docs(groups): plainer wording for the refused-settle and stale-ack rules\n\n* docs(groups): a refused settle restores the tracker exactly\n\n* spec(groups): state counts and weights for the new configurations\n\n* tla: print the whole trace when a configuration that should pass fails\n\n* spec(groups): an ack of a dead letter is refused; acks by offset with redrives (#3595)\n\nAckRefusesDead: the twin FelixRaftGroupsAckDeadLetter answers such an ack\nOK with nothing written and violates AckedStaysSettled.\n\n* spec(groups): model only the duplicate ack that names a dead letter (#3595)\n\n* spec(groups): state the reduction for duplicate acks and the test that covers the refusal\n\n* spec(groups): state counts after #3595\n\n* spec(groups): check LeaderClaims at three entries on pull requests, the full scope nightly\n\nLeaderClaims grew past three hours once a retried ack can re-propose what\nthe table lacks, as the broker's propose_settled does. The retry stays\nmodelled. Pull requests check LeaderClaimsThreeEntries, which keeps every\nrule and the refusal, and LeaderClaimsThreeEntriesNoRollback shows that\nscope still reaches a retry answered OK before the first ack is durable.\nThe full LeaderClaims moves to the nightly exhaustive job.\n\n* spec(groups): bound ack retries instead of the log for LeaderClaimsThreeEntries\n\nLeaderClaimsThreeEntries ran past 40 minutes with retries unbounded. One\nretry already reaches a retry answered OK before the first ack is\ndurable; more repeat that interleaving with further ack entries the fold\napplies idempotently. MaxAckRetries is 1 where refusals are modelled and\n2 in the full LeaderClaims. LeaderClaimsThreeEntriesNoRollback still has\nto violate AckedStaysSettled under the bound.\n\n* spec(groups): check the retried ack at four entries, where its trace fits\n\nLeaderClaimsThreeEntriesNoRollback found no violation: a retry answered OK\nbefore the first ack is durable needs a redrive of a record below the\ncursor, four entries. AckRefusedSettled still violates at depth 19 under\nthe one-retry bound, so AckRetry, its passing side at the same scope,\ntakes the twin's place. Weights and counts from run 47245715939.",
+          "timestamp": "2026-12-04T13:15:52Z",
+          "tree_id": "d2070fc187ad341b445c41d1c68687294d194163",
+          "url": "https://github.com/GetFelix/felix/commit/6d30161f8fd3ff1bfc045fa464055aea67605deb"
+        },
+        "date": 1796390526390,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 90,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 90.40\nstdev: 0.55\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 124,
+            "range": "2.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 124.40\nstdev: 2.88\ncv: 2.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 169,
+            "range": "24.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 169.00\nmean: 176.20\nstdev: 24.28\ncv: 13.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "11.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 128.80\nstdev: 11.90\ncv: 9.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 255,
+            "range": "689.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 255.00\nmean: 562.80\nstdev: 689.96\ncv: 122.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 692,
+            "range": "1164.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 692.00\nmean: 1426.60\nstdev: 1164.59\ncv: 81.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
