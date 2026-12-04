@@ -40,8 +40,6 @@ pub(crate) struct PublishWorker {
     /// The broker on this stream answered `EXT_RECORD_HEADERS`. One that did
     /// not would refuse the extended frame and close the stream.
     pub(crate) takes_record_headers: bool,
-    /// The broker on this stream answered `EXT_PUBLISH_SHARD`.
-    pub(crate) takes_named_shard: bool,
 }
 
 pub(crate) enum PublishRequest {

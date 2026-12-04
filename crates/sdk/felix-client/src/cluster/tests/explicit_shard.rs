@@ -50,8 +50,6 @@ async fn a_named_shard_goes_to_its_owner() -> Result<()> {
     let (server_config, cert) = build_server_config()?;
     let a = StubBroker::start_with(server_config.clone(), ok)?;
     let b = StubBroker::start_with(server_config, ok)?;
-    a.honour_named_shards();
-    b.honour_named_shards();
     a.set_cache_owners(owners_of(&a, &b));
     let cluster =
         Client::connect_with_policy(&[a.addr], "localhost", default_config(cert)?, policy())
@@ -105,8 +103,6 @@ async fn a_commit_to_a_named_shard_follows_the_leader() -> Result<()> {
         addr: Some(leader_addr.clone()),
         generation: 1,
     })?;
-    entry.honour_named_shards();
-    leader.honour_named_shards();
     let cluster =
         Client::connect_with_policy(&[entry.addr], "localhost", default_config(cert)?, policy())
             .await?;

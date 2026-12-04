@@ -1094,9 +1094,8 @@ Sent only to a broker that advertised `FEATURE_EXPLICIT_SHARD`. An older broker
 ignores the unknown field and routes by the key, so the record lands on some
 other shard and nothing says so. Absent, every frame is byte-identical to the
 one sent before the field existed. A binary publish names its shard with
-`EXT_PUBLISH_SHARD`, which a broker always serves, so a client that offered it
-needs no feature bit; one that did not get it in `server_flags_ext` sends
-nothing.
+`EXT_PUBLISH_SHARD`, which is in the broker baseline, so it needs no feature
+bit.
 
 ### StateValue (server -> client)
 ```
@@ -2193,12 +2192,19 @@ features `INSPECT`, `STREAM_DELETED`, `PUBLISH_WIDTH`, `EXPLICIT_SHARD`,
 something a broker may not have (a cluster, durable storage, a publish window, a
 lease key) are not in it, and a client still checks each of those.
 
+The broker baseline also has one extension bit, `EXT_PUBLISH_SHARD`. A 0.8
+client offers it on every stream, and a 0.8 broker answers it in
+`server_flags_ext` to every client that offers it. It is not in the client
+baseline: a client that never names a shard costs the broker nothing.
+`EXT_RECORD_HEADERS` is in neither, since a client asks for it only when its
+application wants it and a broker answers it only when it reads headers.
+
 A broker that gets an `auth` missing any baseline bit, or carrying no
 `client_flags` at all, answers `error` with code `below_baseline` and closes the
 stream. It does this before it checks the credential, so a client that is both
 below the baseline and unauthorised hears about the baseline. The `message`
-names the missing bits. A client that gets an `auth_ok` missing a broker baseline bit, or a
-plain `ok`, refuses the connection the same way.
+names the missing bits. A client that gets an `auth_ok` missing a broker baseline bit,
+`EXT_PUBLISH_SHARD` included, or a plain `ok`, refuses the connection the same way.
 
 `ORIGINAL_V1_FLAGS` is `0x0001 | 0x0002 | 0x0004`, the bits that existed before
 negotiation. It stays frozen, and no longer stands for anything a peer can send: a
@@ -2214,6 +2220,8 @@ What the baseline removed:
 - The plain `ok` in answer to `auth`. A broker only sends `auth_ok`.
 - The JSON `publish` and `publish_batch` messages. Every publish goes out as its
   binary frame.
+- The client's check that a broker answered `EXT_PUBLISH_SHARD` before it
+  sends a named-shard publish. A broker that does not is refused at `auth_ok`.
 - Per-bit stripping on the broker: error codes, `detail`, retry classes, publish
   ack offsets and trim headers are always sent, and a binary ack always carries
   its code, detail and offset.

@@ -25,8 +25,9 @@ pub mod routing;
 pub use client::ack_durability::{AckCopies, AckDurability, AckFsync, AckPoint};
 pub use client::baseline::{
     BROKER_BASELINE_FEATURES, BROKER_BASELINE_FEATURES_HI, BROKER_BASELINE_FLAGS,
-    CLIENT_BASELINE_FEATURES, CLIENT_BASELINE_FEATURES_HI, CLIENT_BASELINE_FLAGS, baseline_auth,
-    baseline_auth_ok, broker_missing_baseline, client_missing_baseline,
+    BROKER_BASELINE_FLAGS_EXT, CLIENT_BASELINE_FEATURES, CLIENT_BASELINE_FEATURES_HI,
+    CLIENT_BASELINE_FLAGS, baseline_auth, baseline_auth_ok, broker_missing_baseline,
+    client_missing_baseline,
 };
 pub use client::binary;
 pub use client::error_code::{

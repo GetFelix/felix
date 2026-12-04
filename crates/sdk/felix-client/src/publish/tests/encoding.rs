@@ -23,7 +23,6 @@ async fn unacked_publish_goes_out_as_a_binary_frame() {
                 server_flags: felix_wire::KNOWN_FLAGS,
                 publish_window: 0,
                 takes_record_headers: false,
-                takes_named_shard: false,
             }]),
             PublishSharding::RoundRobin,
         )),
@@ -89,7 +88,6 @@ async fn publish_batch_binary_appends_bench_ts_when_enabled() -> Result<()> {
                     server_flags: felix_wire::KNOWN_FLAGS,
                     publish_window: 0,
                     takes_record_headers: false,
-                    takes_named_shard: false,
                 }]),
                 PublishSharding::RoundRobin,
                 Arc::new(PublishAdmission::new(

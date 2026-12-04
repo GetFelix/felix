@@ -458,10 +458,8 @@ const offset = await client.publishOnShard("t1", "default", "orders", 2, [
 The batch is one frame and the call resolves to the first record's offset, or
 `null` as `publish` does. Arguments are `(tenantId, namespace, stream, shard,
 payloads, ack?)`. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that answered the
-`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
-not, it rejects without sending anything. Like `publish`, it is not idempotent: a failure that may have applied
-is reported, not re-sent.
+`invalid_request` and nothing is written. Like `publish`, it is not idempotent:
+a failure that may have applied is reported, not re-sent.
 
 ### Batches
 
