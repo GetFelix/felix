@@ -486,3 +486,60 @@ async fn a_start_that_fails_after_storage_opened_lets_go_once_stopped() -> Resul
     tokio::time::timeout(Duration::from_secs(10), again).await???;
     Ok(())
 }
+
+/// **A clustered broker on a data directory the hybrid engine wrote stops at
+/// start**, before it waits on the control plane or opens storage. Its
+/// `copy-trust` record is left byte for byte, so a rollback to 0.7 still
+/// knows which copies it doubted.
+#[cfg(feature = "raft")]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_clustered_start_on_a_hybrid_root_is_refused_and_keeps_copy_trust() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    // A shard directory with a segment and no copy file is the hybrid's.
+    let shard = data.path().join("t-n-s-0123456789abcdef");
+    std::fs::create_dir_all(&shard)?;
+    std::fs::write(shard.join("00000000000000000000.log"), b"x")?;
+    let record = b"copy_trust\nunkept all\n";
+    for name in ["copy-trust", "copy-trust-kept"] {
+        std::fs::write(data.path().join(name), record)?;
+    }
+    let _g1 = EnvGuard::set("FELIX_BROKER_METRICS_BIND", &free_tcp().to_string());
+    let _g2 = EnvGuard::set("FELIX_QUIC_BIND", "127.0.0.1:0");
+    let _g3 = EnvGuard::unset("FELIX_CP_URL");
+    // Nothing listens here: a start that got past the refusal would wait.
+    let _g4 = EnvGuard::set("FELIX_CONTROLPLANE_URL", "http://127.0.0.1:1");
+    let _g5 = EnvGuard::set("FELIX_NODE_ID", "broker-a");
+    let _g6 = EnvGuard::set("FELIX_NODE_ADVERTISE_ADDR", &free_udp().to_string());
+    let _g7 = EnvGuard::set("FELIX_NODE_TOKEN", "a-node-token");
+    let _g8 = EnvGuard::set(
+        "FELIX_DURABLE_STORAGE_DIR",
+        data.path().to_str().expect("utf-8"),
+    );
+    let _g9 = EnvGuard::set("FELIX_INTERNAL_ALLOW_UNAUTHENTICATED", "true");
+    let _g10 = EnvGuard::set("FELIX_INTERNAL_BIND", &free_udp().to_string());
+
+    let started = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_with_shutdown(std::future::pending::<()>()),
+    )
+    .await
+    .expect("the start was not refused");
+    let err = format!(
+        "{:#}",
+        started.expect_err("a broker started on a hybrid root")
+    );
+    assert!(err.contains("an empty directory"), "{err}");
+    assert!(err.contains(&shard.display().to_string()), "{err}");
+    for name in ["copy-trust", "copy-trust-kept"] {
+        assert_eq!(std::fs::read(data.path().join(name))?, record, "{name}");
+    }
+    assert!(
+        !data
+            .path()
+            .join(felix_storage::storage_identity::FILE_NAME)
+            .exists(),
+        "storage was opened on a hybrid root"
+    );
+    Ok(())
+}
