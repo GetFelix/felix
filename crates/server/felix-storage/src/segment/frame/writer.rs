@@ -13,7 +13,8 @@ use crate::log::Offset;
 use crate::segment::format::INDEX_HEADER_LEN;
 use crate::segment::frame::index::{FRAME_INDEX_ENTRY_LEN, FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::scan::FrameScan;
-use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, Frame, FrameSegmentHeader, encode_frame};
+use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, WriteFrame};
+use crate::segment::reservation::{Extension, Reservation};
 use crate::{Result, StorageError};
 
 /// The writer of one segment of batch frames.
@@ -39,6 +40,11 @@ pub struct FrameWriter {
     last_generation: Option<u64>,
     poisoned: Option<String>,
     staging: Vec<u8>,
+    /// Blocks reserved ahead of the frames, grown as they fill, as a record
+    /// segment's are. An append only notes an extension that comes due; the
+    /// caller applies it off the append path (see [`Self::take_extensions`]).
+    reservation: Reservation,
+    extensions: Vec<Extension>,
 }
 
 /// A segment file made ahead of a roll: preallocated, with no header yet.
@@ -46,6 +52,7 @@ pub struct FrameWriter {
 #[derive(Debug)]
 pub struct BlankSegment {
     path: PathBuf,
+    reserved: u64,
     file: File,
 }
 
@@ -66,6 +73,7 @@ impl BlankSegment {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            reserved: reserve_bytes,
             file,
         })
     }
@@ -107,9 +115,13 @@ impl FrameWriter {
             .truncate(true)
             .open(index_path)?;
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
+        let file = std::sync::Arc::new(file);
+        let claimed = FRAME_SEGMENT_HEADER_LEN + reserve_bytes;
         Ok(Self {
             path: path.to_path_buf(),
-            file: std::sync::Arc::new(file),
+            reservation: Reservation::new(std::sync::Arc::clone(&file), claimed, claimed),
+            extensions: Vec::new(),
+            file,
             index_file,
             header,
             index,
@@ -142,9 +154,13 @@ impl FrameWriter {
             .truncate(true)
             .open(index_path)?;
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
+        let file = std::sync::Arc::new(blank.file);
+        let claimed = FRAME_SEGMENT_HEADER_LEN + blank.reserved;
         Ok(Self {
             path: blank.path,
-            file: std::sync::Arc::new(blank.file),
+            reservation: Reservation::new(std::sync::Arc::clone(&file), claimed, claimed),
+            extensions: Vec::new(),
+            file,
             index_file,
             index: FrameIndex::new(&header),
             header,
@@ -175,9 +191,10 @@ impl FrameWriter {
         let index_file = OpenOptions::new().write(true).open(index_path)?;
         let index_end =
             INDEX_HEADER_LEN + scan.index.entries().len() as u64 * FRAME_INDEX_ENTRY_LEN;
+        let file = std::sync::Arc::new(file);
         Ok(Self {
             path: path.to_path_buf(),
-            file: std::sync::Arc::new(file),
+            file: std::sync::Arc::clone(&file),
             index_file,
             header: scan.header,
             index: scan.index,
@@ -191,7 +208,42 @@ impl FrameWriter {
             last_generation: scan.last_generation,
             poisoned: None,
             staging: Vec::new(),
+            // Whatever the file had reserved is unknown: count from the
+            // frames, so the first append past them reserves ahead again.
+            reservation: Reservation::new(
+                std::sync::Arc::clone(&file),
+                scan.valid_bytes,
+                scan.valid_bytes,
+            ),
+            extensions: Vec::new(),
         })
+    }
+
+    /// Grow the reservation toward `limit` bytes after the header as frames
+    /// fill it, doubling it each time they pass half.
+    #[cfg(feature = "raft")]
+    pub(crate) fn reserve_up_to(mut self, limit: u64) -> Self {
+        let claimed = self.reservation.claimed();
+        self.reservation = Reservation::new(
+            std::sync::Arc::clone(&self.file),
+            (FRAME_SEGMENT_HEADER_LEN + limit).max(claimed),
+            claimed,
+        );
+        self
+    }
+
+    /// The reservation steps that came due since the last call, for the
+    /// caller to apply off the append path. A failed one only means later
+    /// writes allocate as they go.
+    #[cfg(feature = "raft")]
+    pub(crate) fn take_extensions(&mut self) -> Vec<Extension> {
+        std::mem::take(&mut self.extensions)
+    }
+
+    /// Bytes reserved after the header, applied or handed out.
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.reservation.claimed() - FRAME_SEGMENT_HEADER_LEN
     }
 
     pub fn path(&self) -> &Path {
@@ -235,36 +287,44 @@ impl FrameWriter {
     /// Write `frames` after the last one, in one write. Not durable until
     /// [`Self::sync`]. A frame that does not follow the one before it is
     /// refused before anything is written.
-    pub fn append(&mut self, frames: &[Frame]) -> Result<()> {
+    pub fn append<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
+        for frame in frames {
+            frame.check().map_err(StorageError::Unsupported)?;
+        }
+        self.append_checked(frames)
+    }
+
+    /// [`Self::append`] of frames the caller has run [`WriteFrame::check`]
+    /// on, which is not run again.
+    pub(crate) fn append_checked<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
         self.check_usable()?;
         let (mut index, mut offset, mut generation) =
             (self.next_index, self.next_offset, self.last_generation);
         for frame in frames {
-            frame.check().map_err(StorageError::Unsupported)?;
-            if frame.index != index {
+            if frame.index() != index {
                 return Err(StorageError::Unsupported(
                     "frame index does not follow the log",
                 ));
             }
-            if frame.base_offset < offset {
+            if frame.base_offset() < offset {
                 return Err(StorageError::Unsupported(
                     "frame starts below the end of the frame before it",
                 ));
             }
-            if generation.is_some_and(|last| frame.generation < last) {
+            if generation.is_some_and(|last| frame.generation() < last) {
                 return Err(StorageError::Unsupported("frame generation fell"));
             }
             index += 1;
-            offset = frame.end_offset().ok_or(StorageError::Unsupported(
-                "frame offsets run past the largest offset",
-            ))?;
-            generation = Some(frame.generation);
+            offset = frame.end_offset().ok_or_else(|| {
+                StorageError::Unsupported("frame offsets run past the largest offset")
+            })?;
+            generation = Some(frame.generation());
         }
         self.staging.clear();
         let mut positions = Vec::with_capacity(frames.len());
         for frame in frames {
             let at = self.size + self.staging.len() as u64;
-            positions.push((at, encode_frame(&mut self.staging, frame)));
+            positions.push((at, frame.encode(&mut self.staging)));
         }
         if let Err(err) = write_frames(&self.file, &self.staging, self.size) {
             // Some of the bytes may have landed. Cut them back off, so the
@@ -284,10 +344,13 @@ impl FrameWriter {
             return Err(err.into());
         }
         self.size += self.staging.len() as u64;
+        if let Some(extension) = self.reservation.due(self.size) {
+            self.extensions.push(extension);
+        }
         for (frame, (position, len)) in frames.iter().zip(positions) {
             let entry = FrameIndexEntry {
-                index: frame.index,
-                base_offset: frame.base_offset,
+                index: frame.index(),
+                base_offset: frame.base_offset(),
                 position,
             };
             if let Some(entry) = self.spacing.observe(entry, len) {
@@ -302,7 +365,7 @@ impl FrameWriter {
     /// Make every written frame durable. A failure poisons the writer.
     pub fn sync(&mut self) -> Result<()> {
         self.check_usable()?;
-        if let Err(err) = sync_data(&self.file) {
+        if let Err(err) = crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file) {
             self.poisoned = Some(format!("frame sync failed: {err}"));
             return Err(StorageError::SyncFailed(err.to_string()));
         }

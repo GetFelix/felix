@@ -55,7 +55,7 @@ pub(crate) fn kept_logs(dir: &Path, index_spacing_bytes: u64) -> io::Result<Vec<
 pub(crate) fn read_kept(path: &Path, index_spacing_bytes: u64) -> io::Result<KeptLog> {
     let label = path.display().to_string();
     let held = held::read(path, &label, index_spacing_bytes)?;
-    let (saved, generation) = crate::disk_log::saved_commit(path).map_err(io::Error::other)?;
+    let (saved, generation) = super::commit_id::load(path)?;
     let tail = held.last.map_or(0, |last| last + 1);
     // openraft saves a commit behind the call, so a relaxed copy's saved
     // commit can name an entry its last sync never covered.

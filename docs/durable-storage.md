@@ -459,10 +459,9 @@ graph LR
 Rules that recovery depends on:
 
 - Offsets are contiguous **within** a segment and **across** the boundary. A gap
-  is corruption, not a shrug. The one exception is the gap a Raft re-form
-  leaves above a voter's base, which the segment after it names in its header
-  (`docs/storage-format.md`, "Gap segments"). Reads step over it like a
-  skipped offset.
+  is corruption, not a shrug. A Raft group's log is a frame log, which keeps
+  a re-form's jump in its epoch file (`docs/storage-format.md`, "A Raft log of
+  frames").
 - A batch is never split across segments. Rollover is decided before the write,
   from the projected size, so one append is always one `write` call.
 - A record larger than `segment_size_bytes` gets a segment to itself rather than
@@ -991,17 +990,17 @@ is read, so recovery never cuts it as a torn tail.
 
 ### Batch frames
 
-A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
-"Batch frames"). The format, its scan and a log of frame segments
-(`docs/storage-format.md`, "A Raft log of frames") are built, and so is a
-frame store the Raft log can run on, with its own group commit: one sync
+Every stream and cache Raft group stores each entry as one batch frame
+(`docs/storage-format.md`, "Batch frames"), in a log of frame segments
+(`docs/storage-format.md`, "A Raft log of frames"). Only the control plane's
+metadata log is still a record log. The frame store has its own group commit: one sync
 answers every append waiting when it starts, and an append counts as durable
 only once a sync that began after its write has returned. The fsync runs
 without the log's lock, so appends and reads go on during it, and it counts
 only what was written before it began, or nothing if a truncation came in
 between.
 A frame write the disk refuses is cut back off and tried again, as a record
-write is. No group opens on it yet.
+write is.
 
 A frame store's segment roll syncs nothing under the log's lock. openraft's
 core awaits every append, and an inline `fdatasync` of the retired segment
@@ -1035,6 +1034,16 @@ behind and the last sync: it reads as a torn tail, as it does for records. A cop
 fsync) can lose its last frames to a power cut. The scan drops them whole,
 and the Raft layer's reservations keep their offsets from being given out
 again (`docs/raft-batch-entries-design.md`).
+
+**Upgrading from 0.8.0-preview.2.** That release and older ones kept a Raft
+shard's log in record segments, with its commit in a `replica` file. This
+release reads a Raft shard's log only from frame segments, and there is no
+in-place upgrade. A broker refuses to open a Raft copy directory that holds
+record segments or a `replica` file, and names the directory, instead of
+opening it as an empty log. The copy file, the vote and the purged id would
+survive such an open, and the records would not. To upgrade, start this
+release on empty data directories. Copy out anything you need with the
+release that wrote the data first.
 
 ### What is validated at startup
 

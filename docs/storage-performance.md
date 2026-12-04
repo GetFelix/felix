@@ -80,6 +80,8 @@ on a blocking thread after the append that earned it, so no append waits on it.
 It is best effort: one that fails, for example on a full disk, is logged and
 counted in `felix_storage_segment_reserve_failed_total`, and later writes
 allocate their own blocks.
+A Raft log's frame segments, and the spare made ahead of each roll, reserve
+the same way.
 
 ### 6. Sparse indexes
 

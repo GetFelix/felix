@@ -4,6 +4,10 @@
 
 #[cfg(feature = "sim")]
 mod crash_points;
+mod head;
+mod producers;
+mod purge;
+mod reads;
 mod seal;
 
 use std::path::Path;
@@ -279,6 +283,36 @@ async fn a_truncation_below_the_first_index_is_refused() {
     assert_eq!(store.tail_now(), 3);
 }
 
+/// **A truncation below the commit is refused**, as a record log refuses
+/// it, and the log keeps every entry. A cut at the commit is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncation_below_the_commit_is_refused() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 6).await;
+    RaftStore::save_committed(&store, 3, 1)
+        .await
+        .expect("commit");
+
+    let err = store
+        .truncate(2)
+        .await
+        .expect_err("a truncation below the commit was taken");
+    assert!(
+        matches!(
+            err,
+            StorageError::BelowCommit {
+                offset: 2,
+                commit: 4
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(store.tail_now(), 6);
+    store.truncate(4).await.expect("a truncation at the commit");
+    assert_eq!(store.tail_now(), 4);
+}
+
 /// **A roll during an fsync does not let the bound pass what was synced.**
 /// The held fsync covers the old active segment; frames appended after it
 /// roll into new segments no fsync of theirs has covered yet.
@@ -450,6 +484,145 @@ async fn a_poisoned_store_fails_its_waiters() {
     assert!(store.synced_now(1).expect("stopped").is_err());
 }
 
+/// **A poisoned frame log forgets the boot,** as a record log's poison does: a
+/// crash after it may have lost entries the log acknowledged, so the next
+/// start must not keep the storage id.
+#[test]
+fn a_poisoned_store_forgets_the_boot() {
+    let root = tempdir().expect("root");
+    let begun = crate::run_state::begin(
+        root.path(),
+        true,
+        None,
+        Some(crate::run_state::BootId::from_bytes([1; 16])),
+        || false,
+        || [7; 16],
+    )
+    .expect("begin");
+    crate::run_state::watch_poison(root.path());
+    let store = open_store(&root.path().join("shard"), FsyncMode::None);
+    store.poison("test".to_owned());
+    assert_eq!(
+        crate::run_state::read(root.path(), begun.id).expect("read"),
+        crate::run_state::LastRun::Crashed {
+            relaxed: true,
+            boot: None
+        }
+    );
+}
+
+/// **A saved commit at or below the purged id survives a reopen.** A
+/// re-form start saves the commit there for the vouch rule (#2640); held as
+/// 0, the next save would write a lower one over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_at_the_purged_id_is_kept_at_open() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(
+        &mut raft,
+        &[
+            blank(1, 0),
+            normal(1, 1, "a"),
+            normal(1, 2, "b"),
+            normal(1, 3, "c"),
+        ],
+    )
+    .await;
+    raft.save_committed(Some(log_id(1, 2)))
+        .await
+        .expect("committed");
+    raft.frame_store().commit_written().await;
+    raft.purge(log_id(1, 2)).await.expect("purge");
+    let saved = saved_committed(dir.path()).expect("saved");
+    assert_eq!(saved.0, 3);
+    raft.frame_store().crash_for_tests();
+    drop(raft);
+
+    let mut raft = open_frames(&dir);
+    assert_eq!(raft.frame_store().committed(), saved);
+    assert_eq!(
+        raft.read_committed().await.expect("committed"),
+        Some(log_id(1, 2)),
+        "read back as the purged id"
+    );
+    raft.save_committed(Some(log_id(1, 1)))
+        .await
+        .expect("committed");
+    assert_eq!(saved_committed(dir.path()).expect("saved"), saved);
+}
+
+/// A commit the interval held back is written once it passes and at close,
+/// so a group that goes quiet leaves the file at its last commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_held_back_by_the_interval_is_written_later_and_at_close() {
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let entries: Vec<_> = (0..6).map(|index| normal(1, index, "x")).collect();
+    append_flushed(&mut raft, &entries).await;
+    raft.save_committed(Some(log_id(1, 1)))
+        .await
+        .expect("first");
+    raft.frame_store().commit_written().await;
+    raft.save_committed(Some(log_id(1, 3)))
+        .await
+        .expect("second");
+    // The second came inside the interval, so only the first is on disk.
+    assert_eq!(saved_committed(dir.path()).expect("saved").0, 2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while saved_committed(dir.path()).expect("saved").0 < 4 {
+        assert!(tokio::time::Instant::now() < deadline, "never written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    raft.save_committed(Some(log_id(1, 5)))
+        .await
+        .expect("third");
+    assert_eq!(saved_committed(dir.path()).expect("saved").0, 4);
+    raft.frame_store().close().await.expect("close");
+    assert_eq!(
+        saved_committed(dir.path()).expect("saved").0,
+        6,
+        "the close writes the last commit"
+    );
+}
+
+/// **`save_committed` never waits on the commit file's write.** openraft
+/// awaits it before it applies, so a leader whose disk is slow or failing
+/// would otherwise hold back, or stop before answering, an entry its
+/// followers already hold. The write is held here by the fence, which every
+/// change to the directory takes; it lands once that goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_save_returns_while_its_write_is_held() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let holder = std::thread::spawn({
+        let inner = Arc::clone(&store.inner);
+        move || {
+            let _fence = inner.fence.write();
+            held.0.send(()).expect("held");
+            let _ = release.1.recv();
+        }
+    });
+    held.1.recv().expect("the fence is held");
+    let saved = tokio::time::timeout(
+        Duration::from_secs(2),
+        RaftStore::save_committed(&store, 4, 1),
+    )
+    .await;
+    drop(release.0);
+    holder.join().expect("holder");
+    saved
+        .expect("the save waited on the commit file's write")
+        .expect("save");
+    assert_eq!(RaftStore::committed(&store), (5, 1));
+    assert!(
+        until(|| saved_committed(dir.path()).is_ok_and(|saved| saved == (5, 1))).await,
+        "the commit was never written"
+    );
+}
+
 /// The vote and the commit id come back after a reopen, and a commit id
 /// above what the log kept is lowered to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -465,6 +638,8 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
     raft.save_committed(Some(log_id(1, 2)))
         .await
         .expect("committed");
+    raft.frame_store().commit_written().await;
+    raft.frame_store().crash_for_tests();
     drop(raft);
 
     let mut raft = open_frames(&dir);
@@ -483,15 +658,98 @@ async fn the_vote_and_commit_id_survive_a_reopen() {
         .await
         .expect_err("another leader in a committed term");
 
-    raft.truncate_after(Some(log_id(1, 0))).await.expect("cut");
+    // A cut below the commit is refused, so the file is what names an id
+    // past the log, as a crash that took the tail after it was saved would.
+    raft.frame_store().crash_for_tests();
     drop(raft);
+    let (offset, generation) = saved_committed(dir.path()).expect("saved");
+    store_committed(dir.path(), offset + 5, generation).expect("store");
     let mut raft = open_frames(&dir);
     assert_eq!(
         raft.read_committed().await.expect("committed"),
-        Some(log_id(1, 0)),
+        Some(log_id(1, 2)),
         "lowered to the log's end"
     );
-    assert_eq!(all(&raft).await.expect("read").len(), 1);
+    assert_eq!(all(&raft).await.expect("read").len(), 3);
+}
+
+/// **A small append that fits the active segment is written on the
+/// caller's thread**, as a record log writes one. A large one, or one that
+/// finds the log's lock taken, goes to the blocking pool and still lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let inline = || store.inner.inline_appends.load(Ordering::Relaxed);
+
+    put(&store, 0, 4).await;
+    assert_eq!(inline(), 1, "a small append is written inline");
+
+    let large = vec![AppendRecord {
+        payload: bytes::Bytes::from(vec![b'x'; 200 << 10]),
+        timestamp_micros: 0,
+        mark: RecordMark::None,
+        publisher: None,
+        headers: None,
+    }];
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(4, large, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+    assert_eq!(inline(), 1, "a large append goes to the pool");
+
+    let held = store.inner.log.read();
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { put(&store, 5, 1).await }
+    });
+    // Blocks this worker, not the one the append runs on.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !waiting.is_finished(),
+        "the append waits for the lock on the pool"
+    );
+    drop(held);
+    tokio::time::timeout(BOUND, waiting)
+        .await
+        .expect("the append lands once the lock is free")
+        .expect("task");
+    assert_eq!(
+        inline(),
+        1,
+        "an append that finds the lock taken goes to the pool"
+    );
+    assert_eq!(store.inner.log.read().next_index(), 6);
+
+    // The producers table is held through an fsync by a snapshot install,
+    // so an inline append that finds it taken goes to the pool as well.
+    let held = store.inner.producers.lock();
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { put(&store, 6, 1).await }
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !waiting.is_finished(),
+        "the append waits for the producers on the pool"
+    );
+    drop(held);
+    tokio::time::timeout(BOUND, waiting)
+        .await
+        .expect("the append lands once the producers are free")
+        .expect("task");
+    assert_eq!(
+        inline(),
+        1,
+        "an append that finds the producers taken goes to the pool"
+    );
+    assert_eq!(store.inner.log.read().next_index(), 7);
 }
 
 /// **A close waits for a write already past its check.** Once the close
@@ -561,5 +819,221 @@ async fn nothing_reaches_the_directory_after_a_close() {
     assert!(
         at_close.len() < before.len(),
         "the purge removed nothing: {before:?}"
+    );
+}
+
+/// What a flush records, by metric name: histogram samples and counter
+/// totals.
+#[derive(Default)]
+struct Flushes(std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<f64>>>>);
+
+struct Sample(
+    String,
+    std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<f64>>>>,
+);
+
+impl metrics::HistogramFn for Sample {
+    fn record(&self, value: f64) {
+        self.1.lock().entry(self.0.clone()).or_default().push(value);
+    }
+}
+
+impl metrics::CounterFn for Sample {
+    fn increment(&self, value: u64) {
+        self.1
+            .lock()
+            .entry(self.0.clone())
+            .or_default()
+            .push(value as f64);
+    }
+
+    fn absolute(&self, _: u64) {}
+}
+
+impl metrics::Recorder for Flushes {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let sample = Sample(key.name().to_string(), std::sync::Arc::clone(&self.0));
+        metrics::Counter::from_arc(std::sync::Arc::new(sample))
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        let sample = Sample(key.name().to_string(), std::sync::Arc::clone(&self.0));
+        metrics::Histogram::from_arc(std::sync::Arc::new(sample))
+    }
+}
+
+/// **A flush is counted as a record log counts one**, so a broker on frame
+/// logs reports its device flushes and the group-commit fan-in.
+#[test]
+fn a_flush_records_the_storage_flush_metrics() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(put(&store, 0, 3));
+    let flushes = Flushes::default();
+    metrics::with_local_recorder(&flushes, || store.inner.sync_now().expect("sync"));
+    let seen = flushes.0.lock();
+    assert_eq!(seen.get(crate::metrics_names::SYNC_TOTAL), Some(&vec![1.0]));
+    assert_eq!(
+        seen.get(crate::metrics_names::SYNC_BATCH_APPENDS),
+        Some(&vec![3.0]),
+        "the fan-in counts the records the flush covered"
+    );
+    assert!(seen.contains_key(crate::metrics_names::SYNC_DURATION_SECONDS));
+    drop(seen);
+
+    // Two appends before the next flush: it counts both, and only them.
+    // A new leader's blank is an entry but holds no record.
+    runtime.block_on(put(&store, 3, 2));
+    let blank = AppendRecord {
+        payload: bytes::Bytes::new(),
+        timestamp_micros: 0,
+        mark: RecordMark::GenerationStart,
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = runtime
+        .block_on(store.append_pending_at_timed(5, vec![blank], writers, None))
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+    runtime.block_on(put(&store, 6, 1));
+    metrics::with_local_recorder(&flushes, || store.inner.sync_now().expect("sync"));
+    assert_eq!(
+        flushes
+            .0
+            .lock()
+            .get(crate::metrics_names::SYNC_BATCH_APPENDS),
+        Some(&vec![3.0, 3.0])
+    );
+}
+
+/// **A new segment and its spare start with a small reservation**, not a
+/// whole segment's blocks, which hundreds of shards on one disk would run
+/// out of.
+#[test]
+fn a_new_segment_reserves_a_megabyte_at_most() {
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 256 << 20;
+    config.frames.preallocate = true;
+    let dir = tempdir().expect("dir");
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
+    let log = store.inner.log.read();
+    assert_eq!(log.active().reserved_bytes(), 1 << 20);
+}
+
+/// **A poisoned log still serves reads**, as a record log does, so a
+/// member stopped by a failed flush can still be read for what it holds.
+/// A closed one refuses them.
+#[tokio::test]
+async fn a_poisoned_log_serves_reads_and_a_closed_one_refuses_them() {
+    use crate::log::AppendOnlyLog;
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 3).await;
+    store.inner.poison("a test".to_string());
+    let range = ReadRange {
+        start: 0,
+        max_bytes: 1 << 20,
+    };
+    let page = AppendOnlyLog::read_range(&store, range.clone())
+        .await
+        .expect("a poisoned log reads");
+    assert_eq!(page.records.len(), 3);
+    store
+        .close()
+        .await
+        .expect_err("a poisoned close reports the poison");
+    AppendOnlyLog::read_range(&store, range)
+        .await
+        .expect_err("a closed log refuses reads");
+}
+
+/// **An append never reserves blocks itself.** It holds the log's write
+/// lock, which reads and the flusher wait on, so the reservation it brings
+/// due is made on the blocking pool after it, and the segment's reserved
+/// blocks still grow as it fills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 64 << 20;
+    config.frames.preallocate = true;
+    let dir = tempdir().expect("dir");
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
+    let writers = || {
+        WrittenBy::Writers(vec![crate::log::Epoch {
+            generation: 1,
+            start_offset: 0,
+        }])
+    };
+    let before = store.inner.log.read().active().reserved_bytes();
+    let reserved = crate::io::PREALLOCATIONS.with(std::cell::Cell::get);
+    // The spare `open` builds and any reservation take the log's write lock
+    // on the pool, which turns an inline append away. Both run under
+    // `spare_build`, so holding it keeps them out until the appends finish.
+    let pool = store.inner.spare_build.lock();
+    // On this thread, without an await, so the count is this thread's.
+    for index in 0..12 {
+        let record = AppendRecord {
+            payload: bytes::Bytes::from(vec![b'x'; 100 << 10]),
+            timestamp_micros: 0,
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        };
+        let step = store
+            .inner
+            .append_inline(index, vec![record], writers())
+            .map_err(|_| "not inline")
+            .expect("inline");
+        assert!(matches!(step, Ok(AppendStep::Done(..))));
+    }
+    assert_eq!(
+        crate::io::PREALLOCATIONS.with(std::cell::Cell::get),
+        reserved,
+        "an append reserved blocks on its own thread"
+    );
+    assert!(store.inner.log.read().active().reserved_bytes() > before);
+    drop(pool);
+    apply_extensions(&store.inner);
+    assert!(
+        until(|| store.inner.extensions_applied.load(Ordering::Relaxed) > 0).await,
+        "the pool made the reservation"
     );
 }

@@ -38,8 +38,8 @@ use felix_replication::raft::{
     RuntimeConfig,
 };
 use felix_replication::{ShardKey, ShardKind};
-use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
+use felix_storage::raft_log::{FrameStore, FrameStoreConfig};
 
 const BROKERS: [&str; 3] = ["a", "b", "c"];
 
@@ -175,7 +175,12 @@ async fn storm() {
         for (broker, runtime) in BROKERS.iter().zip(&runtimes) {
             let dir = root.path().join(broker).join(n.to_string());
             std::fs::create_dir_all(&dir).expect("dir");
-            let log = DiskLog::open(dir, format!("t/ns/orders/{n}"), config.clone()).expect("log");
+            let log = FrameStore::open(
+                &dir,
+                &format!("t/ns/orders/{n}"),
+                FrameStoreConfig::from(&config),
+            )
+            .expect("log");
             runtime
                 .open(GroupId::new(shard(n), 0), 1, log)
                 .await

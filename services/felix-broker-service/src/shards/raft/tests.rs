@@ -2443,7 +2443,8 @@ async fn an_open_member_holds_its_log_directory() {
         ..storage.config().clone()
     };
 
-    let second = DiskLog::open(&dir, label.clone(), config.clone());
+    let frames = felix_storage::raft_log::FrameStoreConfig::from(&config);
+    let second = felix_storage::raft_log::FrameStore::open(&dir, &label, frames);
     assert!(
         matches!(second, Err(felix_storage::StorageError::Io(ref err))
             if err.kind() == std::io::ErrorKind::ResourceBusy),
@@ -2451,7 +2452,8 @@ async fn an_open_member_holds_its_log_directory() {
     );
 
     EngineShards::shutdown(&*shards).await;
-    let reopened = DiskLog::open(&dir, label, config).expect("open after the member closed");
+    let reopened = felix_storage::raft_log::FrameStore::open(&dir, &label, frames)
+        .expect("open after the member closed");
     reopened.close().await.expect("close");
 }
 
@@ -3476,7 +3478,10 @@ async fn a_quorum_stream_is_not_answered_without_a_majority() {
 }
 
 /// The logs of every member but `leader`, to hold their flushes.
-async fn follower_logs(members: &[Member], leader: usize) -> Vec<felix_storage::DiskLog> {
+async fn follower_logs(
+    members: &[Member],
+    leader: usize,
+) -> Vec<felix_storage::raft_log::FrameStore> {
     let orders = key("orders", 0);
     let mut logs = Vec::new();
     for (at, member) in members.iter().enumerate() {
@@ -3606,8 +3611,9 @@ async fn periodic_quorum_commits_share_the_periodic_fsync() {
     for member in &members {
         logs.push(member.shards.log_of(&orders).await.expect("open"));
     }
-    let flushes =
-        |logs: &[felix_storage::DiskLog]| logs.iter().map(|log| log.flushes()).sum::<u64>();
+    let flushes = |logs: &[felix_storage::raft_log::FrameStore]| {
+        logs.iter().map(|log| log.flushes()).sum::<u64>()
+    };
     let before = flushes(&logs);
     let durable: Vec<_> = logs.iter().map(|log| log.durable_offset()).collect();
     for _ in 0..COMMITS {

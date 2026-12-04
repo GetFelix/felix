@@ -37,7 +37,12 @@ async fn the_raft_write_path_syncs_nothing_on_the_runtime_thread() {
             .open_copy(SHARD, &root.shard_dir(), "t/ns/orders/0", config())
             .await
             .expect("open copy");
-        let mut log = RaftLog::<Types, Codec>::new(opened.log.clone(), Codec).expect("a Raft log");
+        let mut log = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+            opened.log.clone(),
+            Codec,
+            crate::raft_log::TailBudget::process(),
+        )
+        .expect("a Raft log");
         log.mark_with(opened.marks.clone(), mode).expect("marks");
         let before = syncs_here();
 
@@ -63,6 +68,6 @@ async fn the_raft_write_path_syncs_nothing_on_the_runtime_thread() {
 
         let on_runtime = syncs_here() - before;
         assert_eq!(on_runtime, 0, "{mode:?}: {on_runtime} syncs on the runtime");
-        log.disk_log().close().await.expect("close");
+        log.frame_store().close().await.expect("close");
     }
 }
