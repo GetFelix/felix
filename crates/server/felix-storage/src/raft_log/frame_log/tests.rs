@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::{TempDir, tempdir};
 
@@ -93,13 +93,13 @@ fn segment_files(dir: &Path) -> Vec<u64> {
     segment_firsts(dir).expect("list")
 }
 
-/// Drop the last `bytes` of a segment, as a write a crash did not finish.
-fn cut_segment(dir: &Path, first: u64, bytes: u64) {
-    let path = segment_path(dir, first);
-    let len = std::fs::metadata(&path).expect("meta").len();
+/// Drop the last `bytes` of a segment file, as a write a crash did not
+/// finish.
+fn cut_file(path: &Path, bytes: u64) {
+    let len = std::fs::metadata(path).expect("meta").len();
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .open(&path)
+        .open(path)
         .expect("open");
     file.set_len(len - bytes).expect("cut");
 }
@@ -112,6 +112,39 @@ fn filled(dir: &Path, to: u64) -> FrameLog {
     let mut log = open(dir, None).expect("open");
     append(&mut log, &history(1, to)).expect("append");
     log
+}
+
+/// Append `entries` as a frame store does, so a roll leaves its seal
+/// pending, one at a time until one does. Returns the new segment's first
+/// index.
+fn roll_pending(log: &mut FrameLog, entries: &[TestEntry]) -> u64 {
+    for entry in entries {
+        let frame =
+            frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), 7).expect("frame");
+        assert_eq!(
+            log.append_until_sealed(std::slice::from_ref(&frame))
+                .expect("append"),
+            Wrote::All
+        );
+        if log.sealing().is_some() {
+            return log.next_index() - 1;
+        }
+    }
+    panic!("no roll in {} entries", entries.len());
+}
+
+fn provisional_files(dir: &std::path::Path) -> Vec<String> {
+    crate::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("pending-"))
+        .collect()
 }
 
 #[test]
@@ -415,9 +448,11 @@ fn a_torn_last_entry_is_dropped_whole_and_its_offsets_derived_again() {
     // Written after the sync, and cut short by a crash before the next.
     let cut = normal(9, 19, "a record that is cut");
     append(&mut log, &[cut]).expect("append");
+    // It began a segment whose seal is pending, so under a provisional name.
+    assert!(log.sealing().is_some());
+    let path = log.active.path().to_path_buf();
     drop(log);
-    let last = *segment_files(dir.path()).last().expect("segment");
-    cut_segment(dir.path(), last, 3);
+    cut_file(&path, 3);
 
     let mut log = open(dir.path(), None).expect("reopen");
     assert_eq!((log.next_index(), log.next_offset()), (19, 19));
@@ -447,6 +482,64 @@ fn a_torn_tail_in_a_sealed_segment_fails_the_open() {
         let err = open(dir.path(), None).expect_err("sealed segments are synced whole");
         assert!(matches!(err, StorageError::Corruption(_)), "{err}");
     }
+}
+
+/// Entries wide enough that a hundred of them span several 4 KiB pages,
+/// written in term `term`.
+fn wide(from: u64, to: u64, term: u64) -> Vec<TestEntry> {
+    (from..=to)
+        .map(|index| normal(term, index, &format!("{index}:{}", "w".repeat(300))))
+        .collect()
+}
+
+fn open_wide(dir: &Path, segment_bytes: u64) -> Result<FrameLog> {
+    let config = FrameLogConfig {
+        segment_bytes,
+        ..config()
+    };
+    FrameLog::open(dir, LABEL, config, START, None, &[])
+}
+
+/// A log synced through entry 20 with entries to 40 written after, in one
+/// segment, and where its synced bytes end.
+fn synced_then_written(dir: &Path) -> (PathBuf, u64) {
+    let mut log = open_wide(dir, 1 << 20).expect("open");
+    append(&mut log, &wide(1, 20, 1)).expect("append");
+    log.sync().expect("sync");
+    let synced = log.active.size_bytes();
+    append(&mut log, &wide(21, 40, 1)).expect("unsynced");
+    drop(log);
+    (segment_path(dir, 1), synced)
+}
+
+#[test]
+fn a_lost_page_past_the_durable_mark_is_a_torn_tail_with_frames_after_it() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    // A page the device never got, with whole frames after it.
+    let lost = synced as usize + 100;
+    bytes[lost..lost + 4096].fill(0);
+    assert!(bytes[lost + 4096..].iter().any(|byte| *byte != 0));
+    std::fs::write(&path, &bytes).expect("lose a page");
+
+    let log = open_wide(dir.path(), 1 << 20).expect("a torn tail, not rot");
+    let held = log.next_index() - 1;
+    assert!((20..40).contains(&held), "{held}");
+    assert_eq!(entries(&log, 1, held + 1), wide(1, held, 1));
+}
+
+#[test]
+fn rot_before_the_durable_mark_fails_the_open() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    let at = synced as usize - 100;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+
+    let err = open_wide(dir.path(), 1 << 20).expect_err("synced bytes rotted");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
 }
 
 #[test]
@@ -626,6 +719,94 @@ fn a_sync_covers_what_was_appended_before_it() {
     assert_eq!(log.synced(), Some(20));
     log.truncate_after(Some(10)).expect("truncate");
     assert_eq!(log.synced(), Some(10));
+}
+
+/// The provisional segment a roll left, as a path.
+fn provisional_segment(dir: &Path) -> std::path::PathBuf {
+    let names: Vec<String> = provisional_files(dir)
+        .into_iter()
+        .filter(|name| parse_provisional_file_name(name).is_some_and(|(_, segment)| segment))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    dir.join(&names[0])
+}
+
+/// **A process crash keeps a provisional segment that follows the newest.**
+/// The seal never finished, but the page cache holds N whole.
+#[test]
+fn a_crash_with_a_seal_pending_keeps_the_new_segment() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1);
+    assert_eq!(entries(&log, 1, last + 1), history(1, last));
+}
+
+/// **A provisional segment the open cannot read stays, and the open fails.**
+/// Taking it for headerless would remove the entries it holds.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_provisional_segment_fails_the_open_and_stays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+    let pending = provisional_segment(dir.path());
+    let mode = |mode| {
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    mode(0o000);
+    if std::fs::read(&pending).is_ok() {
+        // Root reads it anyway: there is no read error to test.
+        mode(0o644);
+        return;
+    }
+
+    let refused = open(dir.path(), None);
+    assert!(pending.exists(), "the open removed what it could not read");
+    assert!(refused.is_err(), "the open went on without the segment");
+    mode(0o644);
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1);
+}
+
+/// **A provisional file removed after the listing is no error.** A closed
+/// store's spare build removes its file once it finishes, which can be
+/// while the next open settles the directory.
+#[test]
+fn a_provisional_file_gone_before_its_read_is_skipped() {
+    let dir = new_dir();
+    let gone = dir.path().join(provisional_file_name(7));
+    assert!(matches!(provisional_header(&gone), Ok(None)));
+}
+
+/// **A crash inside a restart's segment create leaves the old log whole.**
+/// The provisional segment is judged against the newest segment that holds
+/// frames, not the headerless one the restart was creating.
+#[test]
+fn a_crash_creating_a_restart_segment_keeps_a_pending_seal() {
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    let last = roll_pending(&mut log, &history(4, 40));
+    drop(log);
+    // `restart_at` crashed in `create_segment`, the header half written.
+    unfinished_segment(
+        dir.path(),
+        last + 100,
+        &segment_header(last + 100, last + 100)[..10],
+    );
+
+    let log = open(dir.path(), None).expect("reopen");
+    assert_eq!(log.next_index(), last + 1, "the pending segment was lost");
+    assert_eq!(entries(&log, 1, last + 1), history(1, last));
 }
 
 #[cfg(feature = "sim")]

@@ -84,10 +84,11 @@ confirmed when stream shards on Raft (#2233) lands.
 
 | Path | Lines | Fate | Why |
 | --- | --- | --- | --- |
-| `disk_log/ballot.rs` (file `ballot`) | 488 | Deleted | Whom a replica answered at a generation. Raft's vote file replaces it |
-| `disk_log/replica_state.rs` (file `replica`) | 141 | Deleted | The promised generation and commit offset |
-| `disk_log/set.rs` (file `replica-set`) | 821 | Deleted | The kept set and the pending set |
-| `run_state/copy_trust.rs` (file `copy-trust`) | 566 | Deleted | Vouching. A copy id per shard directory replaces it |
+| `disk_log/ballot.rs` (file `ballot`) | 488 | Kept, hybrid calls deleted (done) | Raft's vote lives in it (`DiskLog::save_vote`, `VoteFile`). PR 7 deleted the calls only the hybrid made |
+| `disk_log/replica_state.rs` (file `replica`) | 141 | Kept | Raft's commit offset lives in it |
+| `disk_log/set.rs` (file `replica-set`) | 821 | Deleted (done) | The kept set and the pending set. An open removes the file unread |
+| `disk_log/switch/seal.rs` (file `switch-seal`) | 644 | Deleted (done) | The hybrid side of the switch seal. The member start from a recorded base stays. An open removes the file unread |
+| `run_state/copy_trust.rs` (file `copy-trust`) | 566 | Deleted (done) | Vouching. The storage id rotation and the Raft mark log moved to `run_state/rotation.rs`. A start removes `copy-trust` and `copy-trust-kept` unread |
 | `storage_identity.rs`, `run_state.rs`, `run_state/witness.rs`, `run_state/boot.rs` | | Kept | The storage id, the unclean-stop mark and the run witness feed the restore check in front of Raft |
 | `disk_log/durable_mark.rs` | | Kept | Torn-tail repair after power loss |
 | Segment format 9 | | Kept | The generation field is the Raft term |
@@ -175,27 +176,33 @@ exists for the hybrid, and `ORIGINAL_V1_FLAGS` is not touched. The
 `shard_unavailable` reason `fenced` keep their values and meanings.
 
 **Internal protocol.** `crates/protocol/felix-wire/src/internal/`. Kinds are
-numbered in `header.rs` and peer capability bits in `fence.rs`.
+numbered in `header.rs` and peer capability bits in `capabilities.rs`. PR 7
+retired them as below; `retired.rs` lists the retired numbers.
 
 | What | Numbers | Fate |
 | --- | --- | --- |
-| Replication, fence and election kinds and their answers | 7 to 10, 14 to 21, 24 to 26, 29 to 33, 36, 37, 41 to 44, 47 to 50, 53 to 56 | Retired |
-| Forwarding, hello, ping and incarnation kinds | 1 to 6, 11 to 13, 22, 23, 27, 28, 34, 35, 38 to 40, 51, 52 | Kept |
-| `LeaseForwardCacheOp`, `LeaseForwardCacheOk` | 45, 46 | Decided with cache shards on Raft (#2238) |
-| Capability bits `FENCE`, `TAIL_FETCH`, `GENERATION_LABELS`, `CACHE_FENCE`, `BALLOTS`, `GROUP_FENCE`, `ELECTION`, `LEARNER_ACKS`, `KEPT_SETS`, `KEPT_BALLOTS`, `UNIFIED_FENCE`, `WRITER_GENERATIONS` | bits 0, 1, 2, 4, 6, 8, 9, 15, 16, 20, 21, 22 | Retired |
-| `RECORD_TIMES`, `HEAD_TRIM`, `RECORD_HEADERS` | bits 5, 14, 17 | Retired if the Raft messages carry these unconditionally, which they should |
-| Transport bits | 3, 7, 10 to 13, 18, 19 | Kept |
+| Replication, fence and election kinds and their answers | 7, 8, 10, 14 to 21, 24 to 26, 29 to 33, 36, 37, 41 to 44, 47 to 50, 53 to 56 | Retired (done) |
+| `ReplicateError` | 9 | Kept: the listener answers a Raft message it sheds or times out with it |
+| Seal kinds and the `FromCopy` envelope | 59 to 63 | Retired (done) |
+| Forwarding, hello, ping and incarnation kinds | 1 to 6, 11 to 13, 22, 23, 27, 28, 34, 35, 38 to 40, 51, 52, 64 to 66 | Kept |
+| Raft kinds | 57, 58 | Kept |
+| `LeaseForwardCacheOp`, `LeaseForwardCacheOk` | 45, 46 | Kept: a forwarded lease cache op on a Raft shard uses them |
+| Capability bits `FENCE`, `TAIL_FETCH`, `GENERATION_LABELS`, `CACHE_FENCE`, `BALLOTS`, `GROUP_FENCE`, `ELECTION`, `LEARNER_ACKS`, `KEPT_SETS`, `KEPT_BALLOTS`, `UNIFIED_FENCE`, `WRITER_GENERATIONS`, `SWITCH_SEAL` | bits 0, 1, 2, 4, 6, 8, 9, 15, 16, 20, 21, 22, 24 | Retired (done) |
+| `RECORD_TIMES`, `HEAD_TRIM` | bits 5, 14 | Retired (done): only replication batches used them |
+| `RECORD_HEADERS` | bit 17 | Kept: forward kinds 51 and 52 need it |
+| Transport and Raft bits | 3, 7, 10 to 13, 18, 19, 23, 25 to 30 | Kept |
 
 The rule for a retired number is the client protocol's rule for a
-negotiated bit: it is never used again. Today that rule is not written down
-for internal kinds or capability bits, and deleting an enum variant makes
-its number look free. So the retired numbers stay in the source as a
-reserved list, with a test that no live kind or bit uses one. A 0.8.0
-broker that receives a retired kind answers `UnsupportedKind`, as it does
-for any kind it does not know. `INTERNAL_VERSION` does not change, because
-no header or surviving body changes. `SetStamped` (42) is in the retired row
-because it only wraps records kinds and is sent only to a peer that offered
-`ELECTION`.
+negotiated bit: it is never used again. `docs/internal-protocol.md`,
+"Retired numbers", writes it down, and the retired numbers stay in the
+source as a reserved list, with a test that no live kind or bit uses one. A
+broker that receives a retired kind answers it as a broker did before the
+kind was retired: `Unavailable` for a request the engine refused,
+`UnsupportedKind` for an election kind, `Malformed` for an answer sent as a
+request. The peer sees the same frame it saw before, never a misparse.
+`INTERNAL_VERSION` does not change, because no header or surviving body
+changes. `SetStamped` (42) is in the retired row because it only wraps
+records kinds and is sent only to a peer that offered `ELECTION`.
 
 ### Metrics
 
@@ -465,10 +472,11 @@ Each has an issue and blocks what is named.
    `felix-sim/src/raft/opens.rs`, which replaces `adopted-matches-opened`.
 5. **No test starts from a released version's data.** Not needed: there is
    no upgrade from 0.7 ("Upgrade").
-6. **Retired internal numbers can be reused by accident.** Part of PR 7.
-7. **Hybrid files in a data directory.** A fresh 0.8 cluster never writes
-   `replica`, `ballot`, `replica-set` or `copy-trust`, so 0.8.0 does not
-   read or clean them. Part of PR 7.
+6. **Retired internal numbers can be reused by accident.** Closed by PR 7.
+7. **Hybrid files in a data directory.** Closed by PR 7. A broker never
+   writes `replica-set`, `switch-seal` or `copy-trust`, and removes them
+   unread when it opens a directory that has them. `replica` and `ballot`
+   stay: Raft keeps its commit offset and vote in them.
 8. **No invariants page exists.** See "Complexity budget". Part of PR 9.
 
 ## Upgrade
@@ -562,7 +570,7 @@ Each is safe to merge alone. All are tracked under #2167.
 | 4 (#2260, done) | Delete the hybrid in `felix-replication` and the broker service, with its metrics and tests | 3 | Deletes only code nothing runs |
 | 5 (#2261) | The engine trait, the write fence and the shard lifecycle in their final shape | 4 | A refactor with no behaviour change. Simulator seeds and the history run pass unchanged |
 | 6 (#2262) | Control plane: no assigned leader, no generation bump, no reports, adoption, suspicion or seat fences, for durable shards. Routes removed | 3, #3066 | Removes code a Raft cluster never reaches once in-memory shards are placed on their own (#3066) |
-| 7 (#2263) | Leftovers on the wire and on disk: retired kinds and capability bits with the reserved list and its test, the code that writes the three replica files and `copy-trust` | 4, 6 | Nothing refers to them. Formats on the wire and on disk are unchanged for what remains |
+| 7 (#2263, done) | Leftovers on the wire and on disk: retired kinds and capability bits with the reserved list and its test, the code that writes `replica-set`, `switch-seal` and `copy-trust` | 4, 6 | Nothing refers to them. Formats on the wire and on disk are unchanged for what remains |
 | 8 (#2264) | Specs: delete the `FelixShard` family and its configs, re-point the spec pairing check, rewrite `docs/formal/README.md` | 4, 6, Gap 3 | Models only. Every invariant has a row in the hand-off table |
 | 9 (#2265) | Tests and docs: hybrid cluster tests, seeds, harness setup, workflow inputs; hybrid pages removed; the invariants page; the size report | 4 to 8 | Tests and docs only |
 
@@ -579,7 +587,7 @@ so the Raft engine (`raft/`) is included.
 | --- | --- | --- | --- | --- |
 | `felix-replication/src`, non-test lines | 27,265 | about 21,000 in 19 files, plus the hybrid half of 3 more | Under 12,000 in the crate, transport included | 51,351 before, 27,267 after: 24,084 removed (98 files) |
 | `felix-replication/src`, test lines | 46,844 | most of it | Reported | 79,853 before, 35,048 after: 44,805 removed |
-| `felix-storage` hybrid state | 2,016 in 4 files | all | 0 | Not yet: PR 7 |
+| `felix-storage` hybrid state | 2,016 in 4 files | all | 0 | Done in PR 7: `set.rs`, `switch/seal.rs` and `copy_trust.rs` deleted (2,150 lines), the hybrid calls in `ballot.rs` cut. `ballot` and `replica` stay for Raft |
 | Broker service: confirmed reads, promotion gate | 312 in 2 files | all | 0 | Done: both deleted |
 | Broker service: control-plane lease | 470 in 1 file | none | 470, for in-memory shards | Kept |
 | Broker service: lifecycle and fence | 3,281 | reported | Under half, including the lease gate and reader watch in-memory shards keep | Service `src` 65,744 non-test and 82,021 test lines before, 63,399 and 76,369 after (11 files gone). PR 5 cuts the lifecycle and fence from 3,090 to 2,631 lines |
@@ -587,7 +595,7 @@ so the Raft engine (`raft/`) is included.
 | Hybrid cluster tests | about 7,800 lines, 16 files | all, some ported | Reported | Not yet: PR 9. They build without the hybrid and skip on Raft |
 | Environment variables | 11 hybrid | 11 | 0 | Done in PR 3. `FELIX_REPLICATION_REBUILD_*` and `FELIX_SHARD_MOVE_BYTES_PER_SEC` are retired in PR 4: read by nothing, listed in `RETIRED_VARS` |
 | Fleet features an operator must finalize for replication | 6 | 6 | 0 | Not yet: PR 6 |
-| Internal message kinds | 56 | 34 | 20 to 22, plus Raft's own behind one capability | Not yet: PR 7 |
+| Internal message kinds | 56 | 34 | 20 to 22, plus Raft's own behind one capability | Done in PR 7: 66 numbered before, 28 live after, 38 retired; 15 capability bits retired |
 | `docs/replication-design.md` | 5,873 lines | replaced | Under 1,000 | 18 lines in PR 4, pointing at the v0.7.0 page. The one-engine page is track 7 |
 
 The numbers after the last pull request go in the gate write-up and in the
@@ -613,7 +621,9 @@ Each has a recommendation.
 2. **Do `RECORD_TIMES`, `HEAD_TRIM` and `RECORD_HEADERS` stay as peer
    capabilities?** Recommended: no. Raft messages carry record times,
    trims and headers unconditionally, because every Raft peer is new
-   enough. The three bits are retired with the rest.
+   enough. Decided in PR 7: `RECORD_TIMES` and `HEAD_TRIM` are retired.
+   `RECORD_HEADERS` stays, because forwards with headers (kinds 51 and 52)
+   still go only to an owner that offers it.
 
 3. **Is a removed environment variable an error?** Recommended: no. It is
    reported by name as retired and ignored. Refusing to start over

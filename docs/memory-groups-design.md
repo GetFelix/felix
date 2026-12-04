@@ -113,7 +113,7 @@ owner's `MemoryShards` closes it and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/lifecycle/fence.rs:169` `check_lease`). The lease is bound to the
-fence at startup (`felix-broker-service/src/node.rs:271` `bind_lease`). On a
+fence at startup (`felix-broker-service/src/node.rs:263` `bind_lease`). On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard `MemoryShards` serves
 (`shards/lifecycle.rs:981` `watch_leadership`). Publishes are also shed at

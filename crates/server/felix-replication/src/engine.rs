@@ -14,7 +14,6 @@ pub(crate) use host::Host;
 pub use host::WriteFence;
 
 use crate::ShardKey;
-use felix_wire::internal::{InternalMessage, PeerCapabilities};
 
 /// Why the engine cannot say a write is committed. Unless the variant says
 /// otherwise the leader may have written it, so the client is told the
@@ -141,17 +140,6 @@ pub trait Engine: Send + Sync {
 
     /// The control plane placed `shard` on `placement`. Safe to repeat.
     fn placement_changed(&self, shard: &ShardKey, placement: &Placement);
-
-    /// Answer a peer's replication request, follower side: a batch to store,
-    /// a bootstrap or rebuild, a fence, a fetch or a pre-vote. `from` is the
-    /// peer's node id when it named itself, `caller` what it advertised.
-    /// Anything else is refused as malformed.
-    fn handle(
-        &self,
-        from: Option<&str>,
-        caller: PeerCapabilities,
-        request: InternalMessage,
-    ) -> impl Future<Output = InternalMessage> + Send;
 }
 
 #[cfg(test)]

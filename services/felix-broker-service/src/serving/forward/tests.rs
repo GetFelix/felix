@@ -44,7 +44,7 @@ impl ScriptedOwner {
 
     /// The same owner, as a build from before `FORWARD_OFFSETS`.
     fn predating_offsets(mut self) -> Self {
-        self.offered = Some(PeerCapabilities::GENERATION_LABELS);
+        self.offered = Some(PeerCapabilities::PING);
         self
     }
 

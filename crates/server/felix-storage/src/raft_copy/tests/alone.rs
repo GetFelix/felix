@@ -265,7 +265,7 @@ async fn without_a_relaxed_crash_nothing_is_re_formed() {
 #[tokio::test]
 async fn an_operator_rotation_after_the_crash_voids_the_evidence() {
     let (root, dir) = crashed(3).await;
-    crate::run_state::copy_trust::rotate_storage_id(root.path(), [77; 16]).expect("rotate");
+    crate::run_state::rotation::rotate_storage_id(root.path(), [77; 16]).expect("rotate");
     root.witness_current_id();
     let copies = root.open();
     assert_eq!(reform(&copies, &dir).await.expect("run"), Aloned::NotOwed);

@@ -14,11 +14,14 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-# The variable's name, and the refusal the partition check returns
-# (felix-replication's peer/pool.rs).
+# The variables' names, the refusal the partition check returns
+# (felix-replication's peer/pool.rs), and the error a withheld Raft append
+# returns (raft/network.rs).
 markers=(
   "FELIX_PEER_PARTITION_FILE"
   "partitioned from this broker (fault injection)"
+  "FELIX_RAFT_WITHHOLD_FILE"
+  "a voter change withheld from this member (fault injection)"
 )
 
 status=0

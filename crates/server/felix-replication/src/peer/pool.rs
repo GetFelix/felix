@@ -47,7 +47,7 @@ use tokio::time::Instant;
 use crate::peer::identity::PeerIdentity;
 use anyhow::{Context, Result};
 use felix_transport::QuicClient;
-use felix_wire::internal::{InternalMessage, PeerCapabilities, ReplicaLog};
+use felix_wire::internal::{InternalMessage, PeerCapabilities};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -858,34 +858,7 @@ pub fn request_timeout(config: &PeerTransportConfig, message: &InternalMessage) 
 
 /// The capability a peer must have said it has before `message` goes to it.
 pub fn required_capability(message: &InternalMessage) -> Option<PeerCapabilities> {
-    match (message_capability(message), message.required_capability()) {
-        (Some(base), Some(wire)) => Some(base.union(wire)),
-        (base, wire) => base.or(wire),
-    }
-}
-
-fn message_capability(message: &InternalMessage) -> Option<PeerCapabilities> {
-    let (base, log) = match message {
-        // The envelope changes nothing about what the request inside needs.
-        InternalMessage::FromCopy(stamped) => return message_capability(&stamped.message),
-        InternalMessage::ClientCertified(certified) => {
-            return message_capability(&certified.message);
-        }
-        InternalMessage::Fence(fence) => (PeerCapabilities::FENCE, fence.log),
-        InternalMessage::ReplicateFetch(fetch) => (PeerCapabilities::TAIL_FETCH, fetch.log),
-        // An older follower refuses the mark and its replication stops there.
-        InternalMessage::ReplicateMarkedRecords(batch) if batch.holds_trim() => {
-            return Some(PeerCapabilities::HEAD_TRIM);
-        }
-        _ => return None,
-    };
-    Some(match log {
-        ReplicaLog::Counters => base.union(PeerCapabilities::CACHE_FENCE),
-        ReplicaLog::GroupCursors | ReplicaLog::GroupDeadLetters => {
-            base.union(PeerCapabilities::GROUP_FENCE)
-        }
-        ReplicaLog::Stream | ReplicaLog::Cache => base,
-    })
+    message.required_capability()
 }
 
 #[cfg(test)]

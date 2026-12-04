@@ -736,5 +736,29 @@ pub(crate) fn parse_frame_segment_file_name(name: &str) -> Option<u64> {
     name.strip_suffix(FRAME_SEGMENT_SUFFIX)?.parse().ok()
 }
 
+/// A provisional frame segment's name starts with this, then its number: a
+/// segment made ahead of a roll, or one whose predecessor is not yet
+/// synced. [`parse_frame_segment_file_name`] does not take these names.
+#[cfg(any(feature = "raft", feature = "sim"))]
+pub(crate) const PROVISIONAL_PREFIX: &str = "pending-";
+
+/// The name of provisional frame segment `number`.
+#[cfg(feature = "raft")]
+pub(crate) fn provisional_file_name(number: u64) -> String {
+    format!("{PROVISIONAL_PREFIX}{number:020}{FRAME_SEGMENT_SUFFIX}")
+}
+
+/// The number a provisional file's name holds, and whether it is a segment
+/// rather than something beside one, such as its index.
+#[cfg(any(feature = "raft", feature = "sim"))]
+pub(crate) fn parse_provisional_file_name(name: &str) -> Option<(u64, bool)> {
+    let rest = name.strip_prefix(PROVISIONAL_PREFIX)?;
+    let (number, suffix) = rest.split_once('.')?;
+    Some((
+        number.parse().ok()?,
+        format!(".{suffix}") == FRAME_SEGMENT_SUFFIX,
+    ))
+}
+
 #[cfg(test)]
 mod tests;

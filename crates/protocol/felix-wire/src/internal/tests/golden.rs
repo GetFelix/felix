@@ -64,41 +64,6 @@ fn not_leader_matches_its_golden_vector() {
 }
 
 #[test]
-fn replicate_records_matches_its_golden_vector() {
-    let encoded = replicate().encode().expect("encode");
-    let expected: Vec<u8> = [
-        // header: magic "FLXI", version 1, kind 7, length
-        &[0x46, 0x4C, 0x58, 0x49][..],
-        &[0x00, 0x01][..],
-        &[0x00, 0x07][..],
-        &[0x00, 0x00, 0x00, 0x49][..],
-        // correlation_id 42
-        &[0, 0, 0, 0, 0, 0, 0, 42][..],
-        // "t1", "ns", "orders"
-        &[0, 0, 0, 2][..],
-        b"t1",
-        &[0, 0, 0, 2][..],
-        b"ns",
-        &[0, 0, 0, 6][..],
-        b"orders",
-        // shard 3, generation 7
-        &[0, 0, 0, 3][..],
-        &[0, 0, 0, 0, 0, 0, 0, 7][..],
-        // first_offset 100, checksum 0x01020304
-        &[0, 0, 0, 0, 0, 0, 0, 100][..],
-        &[0, 0, 0, 0, 0x01, 0x02, 0x03, 0x04][..],
-        // two payloads
-        &[0, 0, 0, 2][..],
-        &[0, 0, 0, 1][..],
-        b"a",
-        &[0, 0, 0, 2][..],
-        b"bb",
-    ]
-    .concat();
-    assert_eq!(encoded.as_ref(), expected.as_slice());
-}
-
-#[test]
 fn ping_and_pong_match_their_golden_vectors() {
     for (message, kind) in [
         (InternalMessage::Ping(Ping { correlation_id: 9 }), 38u8),

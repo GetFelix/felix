@@ -196,7 +196,8 @@ fn holds_something(dir: &Path, index_spacing_bytes: u64) -> io::Result<Option<&'
         } else if !(identity.contains(&path)
             || engine_marker::is_marker(dir, &path)
             || name.ends_with(".index")
-            || name == durable_mark::mark_file_name())
+            || name == durable_mark::mark_file_name()
+            || name == crate::raft_log::frame_log::MARK_FILE_NAME)
         {
             return Ok(Some("it holds a vote, a reservation or log state"));
         }

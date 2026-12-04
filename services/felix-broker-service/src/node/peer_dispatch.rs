@@ -1,28 +1,17 @@
-//! Routing a peer request to the half of this broker that answers it.
-//!
-//! Two halves (a forwarding handler and the replication engine), because a
-//! broker plays two roles at once and they are not the same role for the same
-//! shard: it is the leader of some shards and a follower of others. A forwarded publish is a request to *order* a record, and only a
-//! leader may answer it; a replication batch is a request to *store* one
-//! already ordered, and only a follower should. Keeping them apart is what
-//! stops either check standing in for the other.
-use std::sync::Arc;
-
+//! Answering the requests a peer sends this broker outside Raft: forwarded
+//! publishes and cache operations. Raft messages reach the group runtime on
+//! their own path, and the listener refuses retired kinds before they get
+//! here.
 use async_trait::async_trait;
-use felix_wire::internal::{
-    ErrorCode, ForwardCacheError, ForwardPublishError, InternalMessage, PeerCapabilities,
-};
+use felix_wire::internal::{ErrorCode, ForwardCacheError, ForwardPublishError, InternalMessage};
 use tokio_util::sync::CancellationToken;
 
 use crate::serving::forward::owner::ForwardingHandler;
-use felix_replication::engine::Engine;
 use felix_replication::peer::server::PeerRequestHandler;
 
-/// Answers every request a peer may send this broker.
-pub(crate) struct BrokerPeerHandler<E> {
+/// Answers every forwarded request a peer may send this broker.
+pub(crate) struct BrokerPeerHandler {
     forwarding: ForwardingHandler,
-    /// Answers the replication requests; the rest are forwarded writes.
-    engine: Arc<E>,
     /// Until cancelled, a forwarded client request is refused as
     /// `Unavailable`, which the forwarder retries. Set only on a broker that
     /// started from its control-plane view: it serves no client until it has
@@ -30,18 +19,12 @@ pub(crate) struct BrokerPeerHandler<E> {
     clients: Option<CancellationToken>,
 }
 
-impl<E> BrokerPeerHandler<E> {
-    pub(crate) fn new(forwarding: ForwardingHandler, engine: Arc<E>) -> Self {
+impl BrokerPeerHandler {
+    pub(crate) fn new(forwarding: ForwardingHandler) -> Self {
         Self {
             forwarding,
-            engine,
             clients: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn engine(&self) -> &Arc<E> {
-        &self.engine
     }
 
     #[cfg(test)]
@@ -67,21 +50,8 @@ impl<E> BrokerPeerHandler<E> {
 const NOT_REGISTERED: &str = "this broker has not registered with the control plane yet";
 
 #[async_trait]
-impl<E: Engine + 'static> PeerRequestHandler for BrokerPeerHandler<E> {
+impl PeerRequestHandler for BrokerPeerHandler {
     async fn handle(&self, request: InternalMessage) -> InternalMessage {
-        self.handle_from(None, PeerCapabilities::NONE, request)
-            .await
-    }
-
-    async fn handle_from(
-        &self,
-        peer: Option<Arc<str>>,
-        caller: PeerCapabilities,
-        request: InternalMessage,
-    ) -> InternalMessage {
-        // The replica's ballot names a leader by this; forwarding does not
-        // care who asked.
-        let sender = peer.as_deref();
         match request {
             request if request.is_forward_request() && self.refusing_clients() => {
                 not_registered(&request)
@@ -94,24 +64,6 @@ impl<E: Engine + 'static> PeerRequestHandler for BrokerPeerHandler<E> {
             InternalMessage::ClientCertified(certified) => {
                 self.forwarding.apply_certified(certified).await
             }
-            request @ (InternalMessage::ReplicateRecords(_)
-            | InternalMessage::ReplicateMarkedRecords(_)
-            | InternalMessage::ReplicateCacheRecords(_)
-            | InternalMessage::ReplicateGroupRecords(_)
-            | InternalMessage::ReplicateDeadLetterRecords(_)
-            | InternalMessage::ReplicateCounterRecords(_)
-            | InternalMessage::ReplicateBootstrap(_)
-            | InternalMessage::ReplicateCacheBootstrap(_)
-            | InternalMessage::ReplicateGroupBootstrap(_)
-            | InternalMessage::ReplicateDeadLetterBootstrap(_)
-            | InternalMessage::ReplicateCounterBootstrap(_)
-            | InternalMessage::ReplicateRebuild(_)
-            | InternalMessage::Fence(_)
-            | InternalMessage::ReplicateFetch(_)
-            | InternalMessage::PreVote(_)
-            | InternalMessage::SealFence(_)
-            | InternalMessage::SealAck(_)
-            | InternalMessage::FromCopy(_)) => self.engine.handle(sender, caller, request).await,
             // Responses have no business arriving as requests, and a broker that
             // answered one would be inventing a request that was never made.
             other => InternalMessage::ForwardPublishError(ForwardPublishError {

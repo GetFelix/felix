@@ -13,7 +13,8 @@
 //! every file and that directory are synced, so a power cut leaves the
 //! destination complete or absent. The source is a closed store
 //! ([`ClosedFrameLog`]): a log written during the copy could be read part
-//! old and part new. A close stops every clone of the store.
+//! old and part new. A close stops every clone of the store and waits for
+//! a write already under way, such as a purge's segment removal.
 
 use std::io;
 use std::path::{Path, PathBuf};
