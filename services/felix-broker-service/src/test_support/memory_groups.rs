@@ -34,6 +34,7 @@ pub(crate) struct EngineServed {
     pub(crate) lease: Arc<crate::cluster::lease::LeaseState>,
     pub(crate) ingress: Arc<crate::shards::routing::IngressRouter>,
     pub(crate) engine: Arc<StreamEngine>,
+    pub(crate) fleet: Arc<felix_common::fleet::FleetGate>,
     _root: tempfile::TempDir,
 }
 
@@ -78,7 +79,7 @@ pub(crate) async fn engine_served(finalized: bool) -> EngineServed {
         Arc::clone(&broker),
         runtime.clone(),
         LOCAL.to_string(),
-        fleet,
+        Arc::clone(&fleet),
     );
     let lease = Arc::new(crate::cluster::lease::LeaseState::on_tokio_clock(
         std::time::Duration::from_secs(4),
@@ -103,6 +104,7 @@ pub(crate) async fn engine_served(finalized: bool) -> EngineServed {
         lease,
         ingress,
         engine,
+        fleet,
         _root: root,
     }
 }

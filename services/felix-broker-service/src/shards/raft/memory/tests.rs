@@ -147,3 +147,125 @@ async fn the_same_owner_carries_on_and_a_move_closes_the_group() {
     assert_eq!(served.runtime.memory_generation(&ticks()), None);
     assert_eq!(served.shards.memory_servable(), Vec::new());
 }
+
+/// **A write that reaches a shard the engine has just stopped serving is
+/// refused, not written to the closing group outside its order.** Between
+/// the shard leaving the served set and its group stopping, the group is
+/// still open; a plain write there would be answered after the release was
+/// reported.
+#[tokio::test]
+async fn a_write_between_unserving_and_the_close_is_refused() {
+    let served = engine_served(true).await;
+    served.feed(&[ticks_on(LOCAL, 5)]).await;
+    served.shards.memory().unserve_for_test(&ticks());
+    assert_eq!(served.runtime.memory_generation(&ticks()), Some(5));
+    let written = served
+        .engine
+        .write_in_memory(
+            Some(&ticks()),
+            5,
+            &[bytes::Bytes::from_static(b"tick")],
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            written,
+            Err(felix_replication::engine::CommitError::NotAppended { .. })
+        ),
+        "a write went into a closing group outside its order: {:?}",
+        written.map(|turn| turn.on_engine()),
+    );
+}
+
+/// The routing feed over `served`'s engine and a `shards::memory` on the
+/// same runtime, as a Raft broker runs them, with `ticks` assigned here at
+/// generation 5.
+fn spawn_feed_over(
+    served: &crate::test_support::memory_groups::EngineServed,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> std::sync::Arc<crate::shards::memory::MemoryShards> {
+    use std::sync::Arc;
+    let lifecycle = crate::shards::lifecycle::ShardLifecycle::new(LOCAL);
+    let memory = Arc::new(
+        crate::shards::memory::MemoryShards::new(
+            LOCAL,
+            Arc::clone(&served.broker),
+            Arc::clone(served.ingress.fence()),
+            crate::shards::lifecycle::ShardReaders::new(Arc::clone(&served.broker)),
+        )
+        .with_groups(crate::shards::memory::MemoryGroups {
+            runtime: served.runtime.clone(),
+            lease: Arc::clone(&served.lease) as Arc<dyn felix_replication::raft::BrokerLease>,
+        }),
+    );
+    served.ingress.set_memory(Arc::clone(&memory));
+    let _feed = crate::shards::routing::spawn_feed(
+        crate::shards::routing::FeedState {
+            client_endpoints: None,
+            ownership: Arc::new(tokio::sync::RwLock::new({
+                let mut ownership = crate::shards::watch::ShardOwnership::default();
+                ownership.reset(vec![ticks_on(LOCAL, 5)]);
+                ownership
+            })),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(lifecycle)),
+            store: Arc::new(crate::shards::lifecycle::EphemeralShardStore::default()),
+            ingress: Arc::clone(&served.ingress),
+            assignments_changed: Arc::default(),
+            routes_changed: Arc::default(),
+            joint_fence: None,
+            nodes: felix_common::random::HashMap::default(),
+            engine_shards: Some(Arc::clone(&served.shards) as Arc<dyn EngineShards>),
+            memory: Some(Arc::clone(&memory)),
+        },
+        None::<
+            crate::shards::routing::CatalogSource<
+                felix_replication::controlplane_link::HttpControlPlaneLink,
+            >,
+        >,
+        Duration::from_millis(20),
+        shutdown.clone(),
+    );
+    memory
+}
+
+/// Wait up to two seconds for `done`.
+async fn until(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    done()
+}
+
+/// **The routing feed hands the in-memory shards to the engine when the
+/// fleet finalizes `raft_memory_shards`, and back to `shards::memory` if it
+/// is ever turned off again.** Each side closes what it held before the
+/// other opens, so the shard is served the whole way by exactly one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_feed_hands_in_memory_shards_over_both_ways() {
+    let served = engine_served(false).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let memory = spawn_feed_over(&served, &shutdown);
+    let by_memory = || memory.servable().contains_key(&ticks());
+    let by_engine = || served.ingress.engine_memory_reads(&ticks()) == Some(Ok(5));
+
+    assert!(until(by_memory).await, "shards::memory never served it");
+    assert!(!by_engine());
+
+    let feature = felix_common::fleet::RAFT_MEMORY_SHARDS.name();
+    served.fleet.restart([feature]);
+    assert!(until(by_engine).await, "the engine never took it over");
+    assert!(!by_memory(), "both paths serve the shard");
+
+    served.fleet.restart(std::iter::empty::<&str>());
+    assert!(
+        until(|| by_memory() && !by_engine()).await,
+        "turned off again, the engine kept its group: engine {:?}, memory {}",
+        served.ingress.engine_memory_reads(&ticks()),
+        by_memory(),
+    );
+    shutdown.cancel();
+}

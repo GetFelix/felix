@@ -153,7 +153,7 @@ learner that replicates without a vote before it becomes a voter. A follower
 too far behind to catch up from the log gets a snapshot (`raft/install.rs`).
 The broker learns of a change through the routing feed, so
 `Engine::placement_changed` has nothing left to do on `StreamEngine`
-(`services/felix-broker-service/src/shards/engine.rs:1002` `placement_changed`).
+(`services/felix-broker-service/src/shards/engine.rs:1011` `placement_changed`).
 
 ### 5. Read bound
 

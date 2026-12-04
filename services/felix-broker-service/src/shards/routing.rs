@@ -1195,7 +1195,14 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                         memory.apply(&HashMap::default()).await;
                         engine.serve_memory(&in_memory).await;
                     }
-                    None => memory.apply(&in_memory).await,
+                    // The engine closes whatever it still serves first, in
+                    // case the fleet turned the feature off again.
+                    None => {
+                        if let Some(engine) = &engine_shards {
+                            engine.serve_memory(&HashMap::default()).await;
+                        }
+                        memory.apply(&in_memory).await;
+                    }
                 }
                 // Routed like any other shard, so every broker forwards to
                 // the owner.

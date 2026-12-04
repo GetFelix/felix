@@ -16,6 +16,7 @@
 //! `docs/memory-groups-design.md`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use felix_broker::Broker;
 use felix_common::fleet::{self, FleetGate};
@@ -39,6 +40,10 @@ pub(crate) struct EngineMemory {
     /// that was cut off.
     lease: std::sync::OnceLock<Arc<dyn BrokerLease>>,
     readers: std::sync::OnceLock<ShardReaders>,
+    /// The feed's last decision, from [`Self::decide`]. While it holds, a
+    /// write to a shard this engine does not serve is refused, even if a
+    /// group for it is still open here: that group is closing.
+    runs: AtomicBool,
     served: parking_lot::Mutex<HashMap<ShardKey, Served>>,
     /// Shards released from this broker and closed here, by the release's
     /// generation. The heartbeat reports them.
@@ -59,6 +64,7 @@ impl EngineMemory {
             fleet,
             lease: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
+            runs: AtomicBool::new(false),
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
         }
@@ -80,7 +86,14 @@ impl EngineMemory {
     /// so a broker that predates the switch never serves beside one that
     /// made it.
     pub(super) fn decide(&self) -> bool {
-        self.lease.get().is_some() && self.fleet.supports(fleet::RAFT_MEMORY_SHARDS)
+        let runs = self.lease.get().is_some() && self.fleet.supports(fleet::RAFT_MEMORY_SHARDS);
+        self.runs.store(runs, Ordering::Release);
+        runs
+    }
+
+    /// Whether the engine serves in-memory shards as of the last pass.
+    pub(crate) fn runs(&self) -> bool {
+        self.runs.load(Ordering::Acquire)
     }
 
     /// The shards serving here and the generation each serves at.
@@ -299,6 +312,13 @@ impl EngineMemory {
             generation = served.generation,
             "in-memory shard closed",
         );
+    }
+
+    /// Take `key` out of the served set without closing its group: the
+    /// moment in a close between the two.
+    #[cfg(test)]
+    pub(crate) fn unserve_for_test(&self, key: &ShardKey) {
+        self.served.lock().remove(key);
     }
 
     fn readers(&self) -> &ShardReaders {

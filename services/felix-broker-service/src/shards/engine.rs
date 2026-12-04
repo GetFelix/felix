@@ -474,6 +474,15 @@ impl StreamEngine {
                     .await?;
                 return Ok(MemoryTurn { write: Some(write) });
             }
+            // The engine serves in-memory shards, but not this one any more:
+            // its group is closing, and a write that slipped in would bypass
+            // the order and the close's wait. Nothing is appended.
+            if raft.memory().runs() {
+                return Err(CommitError::NotAppended {
+                    what: "write",
+                    detail: "the shard's memory group is closing",
+                });
+            }
             raft.runtime()
                 .write_memory(shard, generation, records)
                 .await?;
