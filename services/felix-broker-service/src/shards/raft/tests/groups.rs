@@ -109,14 +109,12 @@ async fn a_leader_change_mid_claim_skips_nothing_and_clears_the_old_trackers() {
     leader_change_mid_claim(ClaimsSetting::Durable, true).await;
 }
 
-/// **A leader change mid-claim redelivers a `leader` group's claims and
-/// skips nothing.** Until the hand-over writes them, a planned move loses
-/// leader-held claims as a crash does: the new leader owes the records to
-/// the whole group, each as a first delivery again, and hands each out
-/// once. The old holder's late acks are still taken.
+/// **A planned move mid-claim keeps a `leader` group's claims.** The old
+/// leader fences the shard and writes its standing claims before it
+/// transfers, so the new leader holds them as it would a `durable` group's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_change_mid_claim_redelivers_leader_held_claims() {
-    leader_change_mid_claim(ClaimsSetting::Leader, false).await;
+async fn a_planned_move_mid_claim_keeps_leader_held_claims() {
+    leader_change_mid_claim(ClaimsSetting::Leader, true).await;
 }
 
 /// `kept`: whether the new leader still holds the claims.
@@ -218,12 +216,12 @@ async fn a_member_that_leads_again_owes_what_it_claimed_before() {
     member_that_leads_again(ClaimsSetting::Durable, true).await;
 }
 
-/// **A member that leads again owes a `leader` group's old claims to the
-/// group.** Its old term's tracker is gone and nothing was written, so each
-/// record goes out once more as a first delivery, to whoever polls first.
+/// **A member that leads again after two planned moves still holds a
+/// `leader` group's claims.** Each hand-over wrote them, so they stand
+/// against others and the holder can reclaim them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_that_leads_again_owes_its_leader_held_claims_to_the_group() {
-    member_that_leads_again(ClaimsSetting::Leader, false).await;
+async fn a_member_that_leads_again_after_planned_moves_keeps_leader_held_claims() {
+    member_that_leads_again(ClaimsSetting::Leader, true).await;
 }
 
 /// `kept`: whether the claims survive the two leader changes.

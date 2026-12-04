@@ -84,6 +84,17 @@ impl Leadership {
         *self.lead.borrow()
     }
 
+    /// Ask the host to hand over what it holds in memory for `term` before
+    /// a planned transfer. `None` without a host.
+    pub(crate) fn handing_over(
+        &self,
+        term: u64,
+        deadline: std::time::Instant,
+    ) -> Option<crate::engine::HandOver> {
+        let host = self.host.as_ref()?;
+        Some(host.handing_over(&self.shard, term, deadline))
+    }
+
     /// Wakes on every change of this member's hold on its shard.
     pub(crate) fn changes(&self) -> watch::Receiver<Lead> {
         self.lead.subscribe()

@@ -122,7 +122,7 @@ takes what the older held when it first reclaims.
 
 On a Raft shard, the default on `main`, a claim is held by the shard's leader.
 A poll writes nothing to the shard's log for a first delivery, so it waits for
-a read index and no commit. When the leader changes, every record claimed and not yet
+a read index and no commit. When the leader fails, every record claimed and not yet
 acknowledged is handed out again at once, possibly while its old holder is
 still working on it, so a consumer has to be idempotent. The old holder can
 no longer extend its claim, and `reclaim` gets nothing back. Within one
@@ -130,6 +130,13 @@ leader's term a record still has one holder while its claim stands. A group
 set to `durable` (`group_configure`, or `felixctl group configure --claims
 durable`) writes every claim to the log instead, so the next leader keeps them;
 each poll then waits for a commit.
+
+A planned leadership transfer (placement moving a leader, a drain) keeps
+claims. Before it hands the shard on, the leader writes every standing claim
+and attempt count to the log, so the next leader keeps the claims, their
+holders can extend them or take them back with `reclaim`, and no count goes
+back. Group requests on that shard are answered "not leader" while it does,
+and a client retries them on the new leader.
 
 A new group's setting comes from the client that creates it. The Rust client
 and the bindings built on it offer `FEATURE_LEADER_CLAIMS`, so their new groups
@@ -142,7 +149,7 @@ group.
 Attempt counts mostly survive. A record handed out again is answered only
 once its count is in the shard's log, so the next leader counts on from it
 and the attempt bound holds. Only a first delivery goes unrecorded: after a
-change of leader such a record reports attempt 1 again. Every acknowledgement is written too,
+leader failure such a record reports attempt 1 again. Every acknowledgement is written too,
 including one ahead of the group's position, and answered only once it is in
 the log, so a record whose ack was answered is never delivered again, whoever
 leads. Plain nacks are not written, so a new leader delivers those records
