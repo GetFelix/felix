@@ -1493,3 +1493,33 @@ fn an_unsettled_ack_is_retryable() {
         assert_eq!(acked, ClientError::from_broker(&stalled, "m"));
     }
 }
+
+/// A shard that does not run Raft has no group table to keep a claims
+/// setting in, so a configure is refused as a fatal `invalid_request`
+/// rather than answered with a setting nothing keeps.
+#[tokio::test]
+async fn a_configure_off_raft_is_refused() {
+    let leader = Leader::start().await;
+    let publish_ctx = context(&leader);
+    for stream in [DURABLE, leader::EPHEMERAL] {
+        let refused = configure(
+            &leader.broker,
+            &publish_ctx,
+            None,
+            TENANT,
+            NAMESPACE,
+            stream,
+            0,
+            GROUP,
+            felix_broker::ClaimsSetting::Durable,
+        )
+        .await
+        .expect_err("configured a group off Raft");
+        assert_eq!(
+            refused.code(),
+            &felix_wire::ErrorCode::InvalidRequest,
+            "{stream}"
+        );
+        assert_eq!(refused.retry(), felix_wire::RetryClass::Fatal, "{stream}");
+    }
+}

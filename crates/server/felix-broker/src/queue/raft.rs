@@ -730,6 +730,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
         // Under the slot lock, so no poll runs between the read and the
         // apply under a setting that is not yet the table's.
         let (fresh, guard) = self.locked(key, deadline).await?;
+        // Once claims can be leader-held, a switch to `durable` must first
+        // write the standing claims, or a new leader would hand them out
+        // again. Today every claim is already in the table.
         let current = fresh.groups.read().table().setting(&key.group);
         let written = if current == Some(claims) {
             Ok(())

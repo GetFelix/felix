@@ -265,9 +265,10 @@ pub const FEATURE_GROUP_PUBLISHER: u32 = 0x0080_0000;
 ///
 /// Advertised by a *broker*, with `FEATURE_CONSUMER_GROUP`. A bit of its own
 /// for the reason the dead-letter bit is: a broker that predates these
-/// requests has no arm for them. `group_configure` joined it before 0.8
-/// shipped, as part of the 0.8 baseline, so no released broker advertises
-/// the bit without serving it.
+/// requests has no arm for them. `group_configure` joined the bit in 0.8,
+/// so a 0.7 broker advertises it without serving that request. A 0.8 client
+/// never reaches one: it refuses every 0.7 broker at the baseline check,
+/// since 0.7.3 lacks `FEATURE_ACK_DURABILITY` and `FEATURE_SUBSCRIBE_END`.
 pub const FEATURE_GROUP_ADMIN: u32 = 0x0100_0000;
 
 /// The broker answers `cache_put_if` and `cache_delete_if`, and puts a
