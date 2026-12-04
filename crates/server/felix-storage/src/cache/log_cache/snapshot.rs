@@ -72,10 +72,16 @@ impl CacheShard {
             }
             index_snapshot::install(&self.dir).map_err(StorageError::Io)?;
         }
-        // A failed sync here or of the file needs no poison, unlike the log's:
-        // each try writes a new file, and a snapshot a crash lost or left
-        // stale costs a full replay, never a wrong read.
-        crate::io::sync_dir(&self.dir).map_err(StorageError::Io)?;
+        // A failed sync of the file needs no poison: each try writes a new
+        // file, and a snapshot a crash lost or left stale costs a full
+        // replay, never a wrong read. The directory is the log's too, and its
+        // failed sync may have taken an error the log's own syncs needed.
+        if let Err(err) = crate::io::sync_dir(&self.dir) {
+            log.poison(format!(
+                "a sync of the cache snapshot's directory failed ({err})"
+            ));
+            return Err(StorageError::Io(err));
+        }
         Ok(true)
     }
 

@@ -114,6 +114,8 @@ pub fn process_died(root: &Path) {
 /// locks on its directories.
 fn gone(root: &Path) {
     crate::disk_log::dir_lock::release_under(root);
+    // A reboot: no failed sync this process saw under `root` stands.
+    crate::io::dir_syncs::forget_under(root);
 }
 
 /// The segments, as paths below `root`, whose torn tails recovery has

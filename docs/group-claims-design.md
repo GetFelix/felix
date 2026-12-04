@@ -315,11 +315,13 @@ engine closes the term before it returns, so the tracker ends with the term.
 `AckedStaysSettled` without it.
 
 **A stale ack does not finish a redrive.** An ack of a redriven record
-that this tracker has not handed out since the redrive is refused as
-`group_claim_lapsed` and writes nothing. `main` takes any offset below what
-was handed out, so an ack from a consumer that held the record before it
-was dead-lettered writes `FinishRedrive` and undoes the redrive with no
-delivery. If the previous leader did redeliver the record, refusing that
+that has not been handed out since the redrive is refused as
+`group_claim_lapsed` and writes nothing (`queue/raft.rs:428` `delivered_since_redrive`). It comes from a consumer
+that held the record before it was dead-lettered, and taking it would write
+`FinishRedrive` and end the redrive with no delivery. "Handed out since"
+means a claim in flight or a count; a dead letter and a redrive both clear
+the count. `main` already refuses it for durable claims. If the previous
+leader did redeliver the record without writing it, refusing that
 consumer's ack costs one more delivery, which at-least-once allows.
 `RefuseStaleRedrive` in the model; `FelixRaftGroupsStaleAckFinishesRedrive`
 fails `RedriveDelivered` without it.

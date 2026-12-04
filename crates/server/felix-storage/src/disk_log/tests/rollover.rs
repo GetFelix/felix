@@ -82,6 +82,77 @@ async fn a_failed_seal_stops_the_log_instead_of_acknowledging() {
     );
 }
 
+/// **A flush waits for a background seal's failed sync to be recorded.**
+/// Linux reports a writeback error to one fsync of a file, so the flush's
+/// own sync of the retired segment can pass while the seal's sync of it
+/// failed. Until the seal has poisoned the log, no `OnCommit` append may be
+/// acknowledged on that flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_waits_for_a_failed_seal_to_poison_the_log() {
+    let dir = tempdir().expect("dir");
+    let config = LogConfig {
+        rollover_threshold_percent: 60,
+        max_overshoot_percent: 200,
+        ..config(FsyncMode::OnCommit)
+    };
+    let log = Arc::new(DiskLog::open(dir.path(), "t/ns/s/0", config).expect("open"));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    *log.inner.hold_seal_failure.lock() = Some(held);
+    log.inner
+        .fail_seal
+        .store(true, std::sync::atomic::Ordering::Release);
+    let parked = || log.inner.hold_seal_failure.lock().is_none();
+    let append = |n: usize| {
+        let log = Arc::clone(&log);
+        tokio::spawn(async move { log.append(&records(&[&format!("value-{n:03}")])).await })
+    };
+
+    // Append until the background seal fails. An append whose flush
+    // overlaps it is left waiting.
+    let mut waiting = None;
+    for n in 0..200 {
+        if parked() {
+            break;
+        }
+        let mut next = append(n);
+        match tokio::time::timeout(Duration::from_millis(500), &mut next).await {
+            Ok(done) => {
+                done.expect("task").expect("append before the seal failed");
+            }
+            Err(_) => {
+                waiting = Some(next);
+                break;
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !parked() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the seal never failed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The seal failed and has not recorded it. This append's flush syncs
+    // the retired segment and the active one, and both pass.
+    let mut late = waiting.unwrap_or_else(|| append(1000));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut late).await;
+    drop(release);
+    if let Ok(done) = early {
+        let done = done.expect("task");
+        assert!(
+            done.is_err(),
+            "acknowledged before the failed seal was recorded: {done:?}"
+        );
+    }
+    let done = tokio::time::timeout(Duration::from_secs(10), late)
+        .await
+        .expect("the append finished once the seal recorded its failure")
+        .expect("task");
+    assert!(done.is_err(), "acknowledged on a poisoned log: {done:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_across_a_rollover_stay_contiguous() {
     let dir = tempdir().expect("dir");

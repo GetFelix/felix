@@ -40,6 +40,7 @@ async fn voted_copy(copies: &CopyRoot, dir: &Path) -> u64 {
         .expect("flush");
     opened.log.save_vote(2, "1", true).await.expect("vote");
     opened.marks.vote(vote(2, "1", true)).await.expect("mark");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
     opened.copy
@@ -604,6 +605,7 @@ async fn a_started_copy_that_loses_a_marked_append_rotates() {
         .expect("flush");
     copies.mark_log().mark_batched().await.expect("batch");
     assert_eq!(root.marks_on_disk().expect("marks").log, Some(point(2, 10)));
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
 
