@@ -811,6 +811,12 @@ impl FrameLog {
     }
 
     /// The first index of the active segment.
+    /// The active segment's reservation steps that came due, to apply off
+    /// the append path.
+    pub(crate) fn take_extensions(&mut self) -> Vec<crate::segment::reservation::Extension> {
+        self.active.take_extensions()
+    }
+
     #[cfg(test)]
     pub(crate) fn active(&self) -> &FrameWriter {
         &self.active

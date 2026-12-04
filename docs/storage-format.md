@@ -935,6 +935,15 @@ control plane's metadata log still stores entries as records (see
   reopen agree on what is a jump. The segment header carries no flag for
   it, since the epoch file records the jump, and a Raft log of frames has
   no gap segments.
+- **A segment reserves its blocks as it fills.** A new segment and a spare
+  reserve 1 MiB past the header, or a sixteenth of the segment size if
+  that is smaller, as a record segment does. Each time the frames pass half
+  of the reservation it doubles, up to the segment size. The append only
+  notes the step; it runs on a blocking thread after the append, so an
+  append never waits on an `fallocate` while it holds the log. A step that
+  has not run yet, or failed, only means a write allocates its own blocks.
+  Reserving never moves the file size, so a scan still finds the valid
+  bytes ending at EOF.
 - **A segment gets its live name only after the one before it is synced.**
   A roll syncs nothing. The new segment starts as `pending-<n>.frames`, a
   blank file made and preallocated ahead of time (or created at the roll

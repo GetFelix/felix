@@ -46,7 +46,7 @@ use crate::log::{
 };
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
-use crate::segment::frame::{FrameRef, WriteFrame};
+use crate::segment::frame::{FrameKind, FrameRef, WriteFrame};
 use crate::{Result, StorageError, metrics_names};
 
 /// The most records one client read returns: a record log's default.
@@ -158,6 +158,16 @@ struct Inner {
     /// a close returns. A build stopped by a test holds this but not the
     /// fence, so it can hold off a close but never a poison.
     spare_build: parking_lot::Mutex<()>,
+    /// Reservation steps an append left for [`apply_extensions`], which
+    /// runs them on the blocking pool so no append waits on an fallocate.
+    extensions: parking_lot::Mutex<Vec<crate::segment::reservation::Extension>>,
+    extension_due: AtomicBool,
+    /// Records appended, and those a flush has covered: the group-commit
+    /// fan-in counts records, as a record log's does.
+    records_written: AtomicU64,
+    records_flushed: AtomicU64,
+    #[cfg(test)]
+    extensions_applied: AtomicU64,
     failed: parking_lot::Mutex<Option<String>>,
     closed: AtomicBool,
     /// Fails the next sync, for a test.
@@ -365,6 +375,12 @@ impl FrameStore {
             fence: parking_lot::RwLock::new(()),
             sealed: watch::Sender::new(0),
             spare_build: parking_lot::Mutex::new(()),
+            extensions: parking_lot::Mutex::new(Vec::new()),
+            extension_due: AtomicBool::new(false),
+            records_written: AtomicU64::new(0),
+            records_flushed: AtomicU64::new(0),
+            #[cfg(test)]
+            extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             fail_next_sync: AtomicBool::new(false),
@@ -512,7 +528,10 @@ impl FrameStore {
             inner.check_usable()?;
             let mut committed = inner.committed.lock();
             if committed.on_disk != (point, below) {
-                store_committed(&inner.dir, point, below)?;
+                inner.poison_on_sync_failure(
+                    "the commit file",
+                    store_committed(&inner.dir, point, below),
+                )?;
                 committed.on_disk = (point, below);
             }
             committed.offset = point;
@@ -1031,6 +1050,23 @@ impl Inner {
         });
     }
 
+    /// Count the records in frames just written, for the group-commit
+    /// fan-in. Blanks, membership changes, trims and group writes hold none.
+    fn note_records(&self, kinds: impl Iterator<Item = FrameKind>) {
+        let records = kinds.filter(|kind| kind.holds_records()).count() as u64;
+        self.records_written.fetch_add(records, Ordering::Release);
+    }
+
+    /// Keep the reservation steps the last write left, for
+    /// [`apply_extensions`] to run once the append is done.
+    fn note_extensions(&self, log: &mut FrameLog) {
+        let due = log.take_extensions();
+        if !due.is_empty() {
+            self.extensions.lock().extend(due);
+            self.extension_due.store(true, Ordering::Release);
+        }
+    }
+
     /// Lower the durable bound to the log's end after a cut.
     fn cut(&self, log: &FrameLog) {
         self.moved(log);
@@ -1154,6 +1190,11 @@ impl Inner {
                 return Err((error, false));
             }
         };
+        let done = match wrote {
+            Wrote::All => frames.len(),
+            Wrote::Until { frames: done, .. } => done,
+        };
+        self.note_records(frames[..done].iter().map(|frame| frame.kind));
         // The frames a pending seal held back, owned, since the wait for it
         // outlives this borrow of the records.
         let rest = match wrote {
@@ -1194,6 +1235,7 @@ impl Inner {
             self.head_pending.store(true, Ordering::Release);
         }
         self.moved(log);
+        self.note_extensions(log);
         Ok(Written {
             rest,
             holds_trim,
@@ -1223,7 +1265,13 @@ impl Inner {
             }
             let sealing = log.sealing();
             let wrote = log.append_until_sealed(&rest)?;
+            let done = match wrote {
+                Wrote::All => rest.len(),
+                Wrote::Until { frames: done, .. } => done,
+            };
+            self.note_records(rest[..done].iter().map(|frame| frame.kind));
             self.moved(&log);
+            self.note_extensions(&mut log);
             let written = Written {
                 rest: match wrote {
                     Wrote::All => None,
@@ -1256,10 +1304,16 @@ impl Inner {
     /// `docs/storage-format.md`, "A Raft log of frames".
     fn sync_now(&self) -> Result<bool> {
         self.check_usable()?;
-        let (point, through, cuts) = {
+        let (point, through, cuts, written) = {
             let log = self.log.read();
             let point = self.poison_on("a sync", log.sync_point())?;
-            (point, log.next_index(), self.cuts.load(Ordering::Acquire))
+            let written = self.records_written.load(Ordering::Acquire);
+            (
+                point,
+                log.next_index(),
+                self.cuts.load(Ordering::Acquire),
+                written,
+            )
         };
         #[cfg(test)]
         self.hold_fsync();
@@ -1329,14 +1383,15 @@ impl Inner {
                 self.moved(&log);
             }
             log.synced_by(&point);
-            let mut covered = 0;
             self.durable.send_if_modified(|durable| {
-                covered = through.saturating_sub(durable.through);
+                let raised = through > durable.through;
                 durable.through = durable.through.max(through);
-                covered > 0
+                raised
             });
-            // The group-commit fan-in, as a record log counts it: entries
-            // this flush made durable, when appends wait for it.
+            // The group-commit fan-in, as a record log counts it: records
+            // this flush covered, when appends wait for it.
+            let covered =
+                written.saturating_sub(self.records_flushed.fetch_max(written, Ordering::AcqRel));
             if covered > 0 && self.config.fsync_mode == FsyncMode::OnCommit {
                 metrics::histogram!(metrics_names::SYNC_BATCH_APPENDS).record(covered as f64);
             }
@@ -1897,6 +1952,9 @@ impl RaftStore for FrameStore {
             }
         };
         loop {
+            if self.inner.extension_due.load(Ordering::Acquire) {
+                apply_extensions(&self.inner);
+            }
             match step? {
                 AppendStep::Stale => return Ok(None),
                 AppendStep::Done(pending, records, rolled) => {
@@ -2296,6 +2354,38 @@ fn build_spare(inner: &Arc<Inner>) {
         };
         if let Some(unused) = unused {
             inner.remove_spare(&unused);
+        }
+    }));
+}
+
+/// Reserve the blocks appends left due, on the blocking pool, so an append
+/// writes into reserved blocks without ever waiting on an fallocate. One
+/// that has not run yet only means a write allocates as it goes. A close
+/// waits for one in flight through `spare_build`, and none runs after.
+fn apply_extensions(inner: &Arc<Inner>) {
+    if !inner.extension_due.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let due = std::mem::take(&mut *inner.extensions.lock());
+    if due.is_empty() {
+        return;
+    }
+    let inner = Arc::downgrade(inner);
+    drop(felix_common::blocking::spawn(move || {
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let _build = inner.spare_build.lock();
+        if inner.check_usable().is_err() {
+            return;
+        }
+        for extension in due {
+            if let Err(err) = extension.apply() {
+                metrics::counter!(metrics_names::SEGMENT_RESERVE_FAILED_TOTAL).increment(1);
+                tracing::warn!(log = %inner.label, %err, "could not reserve ahead of a frame segment's writes");
+            }
+            #[cfg(test)]
+            inner.extensions_applied.fetch_add(1, Ordering::Relaxed);
         }
     }));
 }

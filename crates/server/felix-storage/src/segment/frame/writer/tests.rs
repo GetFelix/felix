@@ -32,7 +32,8 @@ fn a_new_segment_reserves_blocks_without_growing_the_file() {
 
 /// **A segment reserves a little at first and more as it fills**, as a
 /// record segment does, so a broker with many quiet shards does not hold a
-/// whole segment of blocks for each.
+/// whole segment of blocks for each. The append only hands each step out;
+/// the caller applies it off the append path.
 #[test]
 fn a_reservation_doubles_as_the_frames_pass_half_of_it() {
     let dir = tempdir().expect("dir");
@@ -45,20 +46,25 @@ fn a_reservation_doubles_as_the_frames_pass_half_of_it() {
     )
     .expect("create")
     .reserve_up_to(1024);
-    assert_eq!(writer.reserved, 64);
+    assert_eq!(writer.reserved_bytes(), 64);
     let mut index = 1;
-    while writer.reserved < 1024 {
-        let before = writer.reserved;
+    let mut steps = 0;
+    while writer.reserved_bytes() < 1024 {
+        let before = writer.reserved_bytes();
         writer.append(&[data(index, index - 1, 1)]).expect("append");
         index += 1;
-        let written = writer.size_bytes() - FRAME_SEGMENT_HEADER_LEN;
-        if written > before / 2 {
-            assert!(writer.reserved > before, "{written} of {before} reserved");
+        let handed = writer.take_extensions();
+        if writer.reserved_bytes() > before {
+            assert_eq!(handed.len(), 1, "one step per growth");
+            assert!(writer.reserved_bytes() >= 2 * before.min(1024 / 2));
+            steps += 1;
         } else {
-            assert_eq!(writer.reserved, before);
+            assert!(handed.is_empty());
         }
+        assert!(index < 1000, "the reservation stopped growing");
     }
-    assert_eq!(writer.reserved, 1024, "never past the limit");
+    assert!(steps >= 2, "grew in steps, not at once");
+    assert_eq!(writer.reserved_bytes(), 1024, "never past the limit");
 }
 
 #[test]

@@ -837,9 +837,39 @@ fn a_flush_records_the_storage_flush_metrics() {
     assert_eq!(
         seen.get(crate::metrics_names::SYNC_BATCH_APPENDS),
         Some(&vec![3.0]),
-        "the fan-in counts the entries the flush made durable"
+        "the fan-in counts the records the flush covered"
     );
     assert!(seen.contains_key(crate::metrics_names::SYNC_DURATION_SECONDS));
+    drop(seen);
+
+    // Two appends before the next flush: it counts both, and only them.
+    // A new leader's blank is an entry but holds no record.
+    runtime.block_on(put(&store, 3, 2));
+    let blank = AppendRecord {
+        payload: bytes::Bytes::new(),
+        timestamp_micros: 0,
+        mark: RecordMark::GenerationStart,
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = runtime
+        .block_on(store.append_pending_at_timed(5, vec![blank], writers, None))
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some());
+    runtime.block_on(put(&store, 6, 1));
+    metrics::with_local_recorder(&flushes, || store.inner.sync_now().expect("sync"));
+    assert_eq!(
+        flushes
+            .0
+            .lock()
+            .get(crate::metrics_names::SYNC_BATCH_APPENDS),
+        Some(&vec![3.0, 3.0])
+    );
 }
 
 /// **A new segment and its spare start with a small reservation**, not a
@@ -881,4 +911,52 @@ async fn a_poisoned_log_serves_reads_and_a_closed_one_refuses_them() {
     AppendOnlyLog::read_range(&store, range)
         .await
         .expect_err("a closed log refuses reads");
+}
+
+/// **An append never reserves blocks itself.** It holds the log's write
+/// lock, which reads and the flusher wait on, so the reservation it brings
+/// due is made on the blocking pool after it, and the segment's reserved
+/// blocks still grow as it fills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 64 << 20;
+    config.frames.preallocate = true;
+    let dir = tempdir().expect("dir");
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
+    let writers = || {
+        WrittenBy::Writers(vec![crate::log::Epoch {
+            generation: 1,
+            start_offset: 0,
+        }])
+    };
+    let before = store.inner.log.read().active().reserved_bytes();
+    let reserved = crate::io::PREALLOCATIONS.with(std::cell::Cell::get);
+    // On this thread, without an await, so the count is this thread's.
+    for index in 0..12 {
+        let record = AppendRecord {
+            payload: bytes::Bytes::from(vec![b'x'; 100 << 10]),
+            timestamp_micros: 0,
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        };
+        let step = store
+            .inner
+            .append_inline(index, vec![record], writers())
+            .map_err(|_| "not inline")
+            .expect("inline");
+        assert!(matches!(step, Ok(AppendStep::Done(..))));
+    }
+    assert_eq!(
+        crate::io::PREALLOCATIONS.with(std::cell::Cell::get),
+        reserved,
+        "an append reserved blocks on its own thread"
+    );
+    assert!(store.inner.log.read().active().reserved_bytes() > before);
+    apply_extensions(&store.inner);
+    assert!(
+        until(|| store.inner.extensions_applied.load(Ordering::Relaxed) > 0).await,
+        "the pool made the reservation"
+    );
 }

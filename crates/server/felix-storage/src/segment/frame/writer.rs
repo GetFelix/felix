@@ -14,6 +14,7 @@ use crate::segment::format::INDEX_HEADER_LEN;
 use crate::segment::frame::index::{FRAME_INDEX_ENTRY_LEN, FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::scan::FrameScan;
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, WriteFrame};
+use crate::segment::reservation::{Extension, Reservation};
 use crate::{Result, StorageError};
 
 /// The writer of one segment of batch frames.
@@ -39,10 +40,11 @@ pub struct FrameWriter {
     last_generation: Option<u64>,
     poisoned: Option<String>,
     staging: Vec<u8>,
-    /// Bytes reserved after the header, grown toward `reserve_limit` as
-    /// frames fill them, as a record segment's reservation grows.
-    reserved: u64,
-    reserve_limit: u64,
+    /// Blocks reserved ahead of the frames, grown as they fill, as a record
+    /// segment's are. An append only notes an extension that comes due; the
+    /// caller applies it off the append path (see [`Self::take_extensions`]).
+    reservation: Reservation,
+    extensions: Vec<Extension>,
 }
 
 /// A segment file made ahead of a roll: preallocated, with no header yet.
@@ -113,9 +115,13 @@ impl FrameWriter {
             .truncate(true)
             .open(index_path)?;
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
+        let file = std::sync::Arc::new(file);
+        let claimed = FRAME_SEGMENT_HEADER_LEN + reserve_bytes;
         Ok(Self {
             path: path.to_path_buf(),
-            file: std::sync::Arc::new(file),
+            reservation: Reservation::new(std::sync::Arc::clone(&file), claimed, claimed),
+            extensions: Vec::new(),
+            file,
             index_file,
             header,
             index,
@@ -129,8 +135,6 @@ impl FrameWriter {
             last_generation: None,
             poisoned: None,
             staging: Vec::new(),
-            reserved: reserve_bytes,
-            reserve_limit: reserve_bytes,
         })
     }
 
@@ -150,9 +154,13 @@ impl FrameWriter {
             .truncate(true)
             .open(index_path)?;
         write_at(&index_file, &FrameIndex::file_header(&header), 0)?;
+        let file = std::sync::Arc::new(blank.file);
+        let claimed = FRAME_SEGMENT_HEADER_LEN + blank.reserved;
         Ok(Self {
             path: blank.path,
-            file: std::sync::Arc::new(blank.file),
+            reservation: Reservation::new(std::sync::Arc::clone(&file), claimed, claimed),
+            extensions: Vec::new(),
+            file,
             index_file,
             index: FrameIndex::new(&header),
             header,
@@ -166,8 +174,6 @@ impl FrameWriter {
             last_generation: None,
             poisoned: None,
             staging: Vec::new(),
-            reserved: blank.reserved,
-            reserve_limit: blank.reserved,
         })
     }
 
@@ -185,9 +191,10 @@ impl FrameWriter {
         let index_file = OpenOptions::new().write(true).open(index_path)?;
         let index_end =
             INDEX_HEADER_LEN + scan.index.entries().len() as u64 * FRAME_INDEX_ENTRY_LEN;
+        let file = std::sync::Arc::new(file);
         Ok(Self {
             path: path.to_path_buf(),
-            file: std::sync::Arc::new(file),
+            file: std::sync::Arc::clone(&file),
             index_file,
             header: scan.header,
             index: scan.index,
@@ -203,8 +210,12 @@ impl FrameWriter {
             staging: Vec::new(),
             // Whatever the file had reserved is unknown: count from the
             // frames, so the first append past them reserves ahead again.
-            reserved: scan.valid_bytes.saturating_sub(FRAME_SEGMENT_HEADER_LEN),
-            reserve_limit: 0,
+            reservation: Reservation::new(
+                std::sync::Arc::clone(&file),
+                scan.valid_bytes,
+                scan.valid_bytes,
+            ),
+            extensions: Vec::new(),
         })
     }
 
@@ -212,33 +223,27 @@ impl FrameWriter {
     /// fill it, doubling it each time they pass half.
     #[cfg(feature = "raft")]
     pub(crate) fn reserve_up_to(mut self, limit: u64) -> Self {
-        self.reserve_limit = limit;
+        let claimed = self.reservation.claimed();
+        self.reservation = Reservation::new(
+            std::sync::Arc::clone(&self.file),
+            (FRAME_SEGMENT_HEADER_LEN + limit).max(claimed),
+            claimed,
+        );
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn reserved_bytes(&self) -> u64 {
-        self.reserved
+    /// The reservation steps that came due since the last call, for the
+    /// caller to apply off the append path. A failed one only means later
+    /// writes allocate as they go.
+    #[cfg(feature = "raft")]
+    pub(crate) fn take_extensions(&mut self) -> Vec<Extension> {
+        std::mem::take(&mut self.extensions)
     }
 
-    /// Reserve more once the frames pass half of what is reserved. Best
-    /// effort: one that fails only means later writes allocate as they go.
-    fn extend_reservation(&mut self) {
-        let written = self.size.saturating_sub(FRAME_SEGMENT_HEADER_LEN);
-        if self.reserved >= self.reserve_limit || written <= self.reserved / 2 {
-            return;
-        }
-        let to = self
-            .reserved
-            .max(written)
-            .saturating_mul(2)
-            .min(self.reserve_limit);
-        let _ = preallocate(
-            &self.file,
-            FRAME_SEGMENT_HEADER_LEN + self.reserved,
-            to - self.reserved,
-        );
-        self.reserved = to;
+    /// Bytes reserved after the header, applied or handed out.
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.reservation.claimed() - FRAME_SEGMENT_HEADER_LEN
     }
 
     pub fn path(&self) -> &Path {
@@ -339,7 +344,9 @@ impl FrameWriter {
             return Err(err.into());
         }
         self.size += self.staging.len() as u64;
-        self.extend_reservation();
+        if let Some(extension) = self.reservation.due(self.size) {
+            self.extensions.push(extension);
+        }
         for (frame, (position, len)) in frames.iter().zip(positions) {
             let entry = FrameIndexEntry {
                 index: frame.index(),

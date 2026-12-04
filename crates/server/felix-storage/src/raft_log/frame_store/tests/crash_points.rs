@@ -756,3 +756,22 @@ async fn a_roll_returns_without_waiting_on_a_slow_sync() {
     sim_fs::slow_flushes(&sim.0, None, None).expect("fast");
     store.close().await.expect("close");
 }
+
+/// **A restore whose commit flush fails poisons the log**, as every other
+/// commit flush does: the file may hold the old point, the new one or
+/// neither, and a retry could pass for pages the kernel dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_whose_commit_flush_fails_poisons_the_log() {
+    let sim = Sim::new("restore-commit", 0);
+    let store = open_store_unrolled(&sim.0.join("shard"), FsyncMode::OnCommit);
+    super::put(&store, 0, 4).await;
+    store.sync().await.expect("sync");
+    spare_ready(&store).await;
+    sim_fs::fail_flush(&sim.0, 0).expect("fail");
+    store
+        .restore_to(2, None, None)
+        .await
+        .expect_err("the commit flush failed");
+    assert!(sim_fs::flush_failed(&sim.0).expect("failed"));
+    assert!(store.is_poisoned(), "a failed commit flush poisons the log");
+}
