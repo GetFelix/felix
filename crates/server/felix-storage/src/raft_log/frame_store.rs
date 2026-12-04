@@ -124,8 +124,10 @@ struct Inner {
     cuts: AtomicU64,
     durable: watch::Sender<Durable>,
     /// Taken by each sync, so waiters that arrive during one are covered by
-    /// the next instead of each starting its own.
-    sync_turn: tokio::sync::Mutex<()>,
+    /// the next instead of each starting its own. The blocking sync owns it
+    /// until it returns, so a caller that stops waiting cannot let a second
+    /// sync start beside one still running: see [`FrameStore::sync_holding`].
+    sync_turn: Arc<tokio::sync::Mutex<()>>,
     /// Taken by each purge's trim until its segments are unlinked, and by a
     /// close, so trims unlink in the order asked and none after the
     /// directory is handed on.
@@ -185,6 +187,8 @@ struct Inner {
     progress: OnceLock<Box<dyn Fn() + Send + Sync>>,
     vote: parking_lot::Mutex<VoteFile>,
     committed: parking_lot::Mutex<Committed>,
+    /// Holds `dir` tracked while this log is open: see `io::sync_dir`.
+    _tracked: crate::io::TrackedDir,
     /// Held across each write of the commit file, so the last one to land
     /// is of the newest id. `committed` is never held across one: every
     /// `save_committed` and read takes it.
@@ -244,6 +248,10 @@ pub(crate) enum SealStep {
     DirSynced,
     /// The active segment was synced by a flush that captured no seal.
     Synced,
+    /// The sync of the active segment failed; the log is not yet poisoned.
+    SyncFailed,
+    /// A spare's directory sync failed; the log is not yet poisoned.
+    SpareSyncFailed,
     /// A spare segment was made and not yet handed to the log.
     SpareMade,
     /// A truncation or an epoch start holds its locks and has checked the
@@ -341,6 +349,9 @@ impl FrameStore {
                 dir.display()
             ))));
         }
+        // Keeps a failure an earlier open here saw: nothing in this open
+        // rewrites what it may have dropped, as a record log's does.
+        let tracked = crate::io::track_dir_syncs(dir, true);
         let purged = purged::load(dir)?.map(|purged| purged.index);
         let epochs = epochs(dir)?;
         let start = purged.map_or(0, |purged| purged.saturating_add(1));
@@ -373,7 +384,7 @@ impl FrameStore {
                 through: tail,
                 stopped: false,
             }),
-            sync_turn: tokio::sync::Mutex::new(()),
+            sync_turn: Arc::new(tokio::sync::Mutex::new(())),
             trims: Arc::default(),
             seal: parking_lot::Mutex::new(()),
             syncing: parking_lot::RwLock::new(()),
@@ -395,6 +406,7 @@ impl FrameStore {
             dir_lock: parking_lot::Mutex::new(Some(lock)),
             progress: OnceLock::new(),
             vote: parking_lot::Mutex::new(vote),
+            _tracked: tracked,
             committed: parking_lot::Mutex::new(Committed {
                 offset: committed.0,
                 generation: committed.1,
@@ -457,8 +469,8 @@ impl FrameStore {
         // A seal whose new segment holds no entry yet is owed no durable
         // bound, so the sync above may have left it.
         if synced.is_ok() && self.inner.log.read().sealing().is_some() {
-            let _turn = self.inner.sync_turn.lock().await;
-            synced = self.blocking(Inner::sync_now).await.map(drop);
+            let turn = Arc::clone(&self.inner.sync_turn).lock_owned().await;
+            synced = self.sync_holding(turn).await.0.map(|_| ());
         }
         // A trim still unlinking finishes first, so no unlink lands in the
         // directory once it is handed on.
@@ -1368,10 +1380,8 @@ impl Inner {
             return self.poison_on("a seal", Err(StorageError::SyncFailed(err.to_string())));
         }
         // Covers only the retired segment, the one the live-name rule needs.
-        // A flush whose caller went away can still take the new segment's
-        // one-time EIO while this one's sync passes and raises `durable`, so
-        // a power cut can lose acknowledged entries: the overlapping-flush
-        // case `sync_turn` prevents except after a dropped future (#3578).
+        // No other flush syncs the active one meanwhile: `sync_turn` stays
+        // with a sync whose caller went away.
         drop(syncing);
         #[cfg(test)]
         if point.seal().is_some() {
@@ -1389,6 +1399,8 @@ impl Inner {
         } else {
             point.sync()
         } {
+            #[cfg(test)]
+            self.park(SealStep::SyncFailed);
             metrics::counter!(metrics_names::SYNC_FAILURES_TOTAL).increment(1);
             return self.poison_on("a sync", Err(StorageError::SyncFailed(err.to_string())));
         }
@@ -1704,7 +1716,7 @@ impl FrameStore {
         if let Some(done) = self.inner.synced_now(target) {
             return done;
         }
-        let _turn = self.inner.sync_turn.lock().await;
+        let mut turn = Arc::clone(&self.inner.sync_turn).lock_owned().await;
         loop {
             // A sync that held the turn while this waited may have covered
             // it, and a sync that spanned a cut raised nothing.
@@ -1717,9 +1729,30 @@ impl FrameStore {
                     self.inner.label
                 ))));
             }
-            if self.blocking(Inner::sync_now).await? {
+            let (synced, kept) = self.sync_holding(turn).await;
+            if synced? {
                 build_spare(&self.inner);
             }
+            turn = kept.ok_or_else(|| {
+                StorageError::Io(io::Error::other("a sync's blocking task was lost"))
+            })?;
+        }
+    }
+
+    /// Run [`Inner::sync_now`] on a blocking thread that holds `turn` until
+    /// the sync returns, then hand the turn back. A caller that stops waiting
+    /// leaves the sync running, and Linux reports a writeback error to one
+    /// fsync of a file: a second sync started beside it could pass and raise
+    /// the durable bound before the first poisons the log. The turn is
+    /// `None` only if the task was lost.
+    async fn sync_holding(
+        &self,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> (Result<bool>, Option<tokio::sync::OwnedMutexGuard<()>>) {
+        let inner = Arc::clone(&self.inner);
+        match felix_common::blocking::spawn(move || (inner.sync_now(), turn)).await {
+            Ok((synced, turn)) => (synced, Some(turn)),
+            Err(err) => (Err(StorageError::Io(io::Error::other(err))), None),
         }
     }
 
@@ -2390,10 +2423,17 @@ fn build_spare(inner: &Arc<Inner>) {
             // A failed directory flush puts the directory's other entries in
             // doubt too, so it stops the log; anything else only costs the
             // spare.
-            Ok(_fence) => inner
-                .poison_on_sync_failure("a spare segment", BlankSegment::create(&path, reserve, true))
-                .inspect_err(|err| tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment"))
-                .ok(),
+            Ok(_fence) => {
+                let built = BlankSegment::create(&path, reserve, true);
+                #[cfg(test)]
+                if built.as_ref().is_err_and(StorageError::is_sync_failure) {
+                    inner.park(SealStep::SpareSyncFailed);
+                }
+                inner
+                    .poison_on_sync_failure("a spare segment", built)
+                    .inspect_err(|err| tracing::warn!(path = %path.display(), %err, "could not make a spare frame segment"))
+                    .ok()
+            }
             Err(_) => None,
         };
         // Outside the fence, so a held build never holds off a poison.
