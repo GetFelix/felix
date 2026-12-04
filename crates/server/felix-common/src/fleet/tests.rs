@@ -268,6 +268,8 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         | "record_headers"
         // Off, a Raft log fsyncs before openraft counts an entry.
         | "raft_written_commit"
+        // Off, in-memory shards are served by `shards::memory`, as before.
+        | "raft_memory_shards"
         // Off, a broker does not stand or re-send kept sets.
         | "replica_election" => Off::FailsClosed,
         // Read by the control plane, which refuses an abandon until it is

@@ -96,6 +96,41 @@ pub(crate) struct MemoryGroup {
     /// Set first by a close, so a write admitted before it is refused at its
     /// answer.
     stopped: AtomicBool,
+    /// Held by an ordered write from before its append until its fanout is
+    /// done, so subscribers see the group's writes in log order.
+    order: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// An ordered write that is in the group's log: committed and applied.
+/// Holds the group's write order until dropped, so the next write is
+/// appended only once this one's fanout is done.
+pub struct MemoryWrite {
+    group: Arc<MemoryGroup>,
+    point: LogPoint,
+    _order: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl MemoryWrite {
+    /// The write's last entry.
+    pub fn point(&self) -> LogPoint {
+        self.point
+    }
+
+    /// Whether the write may be acknowledged now: the broker's lease holds
+    /// and the group has not begun to close. Call it right before the answer
+    /// goes out. A refusal means the write is in the log, so the outcome is
+    /// unknown.
+    pub fn answer(&self) -> Result<(), CommitError> {
+        self.group.answer()
+    }
+}
+
+impl std::fmt::Debug for MemoryWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryWrite")
+            .field("point", &self.point)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryGroup {
@@ -145,6 +180,7 @@ impl MemoryGroup {
             machine,
             lease,
             stopped: AtomicBool::new(false),
+            order: Arc::default(),
         })
     }
 
@@ -199,6 +235,42 @@ impl MemoryGroup {
             term: written.leader_id.term,
             index: written.index,
         })
+    }
+
+    /// [`Self::write`], holding the group's write order from before the
+    /// append until the returned [`MemoryWrite`] drops, and without the
+    /// answer check: the caller fans the write out under the order, then asks
+    /// [`MemoryWrite::answer`] right before it acknowledges.
+    pub(crate) async fn write_in_order(
+        self: Arc<Self>,
+        generation: u64,
+        records: Vec<Record>,
+    ) -> Result<MemoryWrite, CommitError> {
+        if records.is_empty() {
+            return Err(not_appended("it held no record"));
+        }
+        // Taken before the admission check, so a close that begins while
+        // this waits is seen and nothing is appended.
+        let order = Arc::clone(&self.order).lock_owned().await;
+        self.admit(generation)?;
+        let written = self
+            .log
+            .append_direct(records.into_iter().map(payload))
+            .map_err(|_| not_appended("the memory group's log is not held for its writes"))?;
+        Ok(MemoryWrite {
+            point: LogPoint {
+                term: written.leader_id.term,
+                index: written.index,
+            },
+            group: self,
+            _order: order,
+        })
+    }
+
+    /// Wait until no ordered write holds the group's order: every write
+    /// appended so far has finished its fanout.
+    pub(crate) async fn quiesce(&self) {
+        drop(self.order.lock().await);
     }
 
     /// Stop admitting and answering. A write already admitted is refused at

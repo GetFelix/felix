@@ -61,7 +61,8 @@ pub(crate) struct MemoryGroups {
 /// The applied entries a memory group's log keeps. Nothing reads them back:
 /// subscribers read the stream's ring, and its records share their buffers.
 #[cfg(feature = "raft")]
-const GROUP_KEEPS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).expect("nonzero");
+pub(super) const GROUP_KEEPS: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(64).expect("nonzero");
 
 impl MemoryShards {
     pub(crate) fn new(
@@ -116,9 +117,13 @@ impl MemoryShards {
     /// Take every stream shard out of `assignments`. Called with what the
     /// Raft engine left, which is only shards of streams registered in
     /// memory, so no durable shard reaches the hybrid lifecycle either.
+    ///
+    /// With `serves` false the Raft engine serves them, so the fence is
+    /// told of none of them.
     pub(crate) fn take(
         &self,
         assignments: &mut HashMap<ShardKey, ShardAssignment>,
+        serves: bool,
     ) -> HashMap<ShardKey, ShardAssignment> {
         let keys: Vec<ShardKey> = assignments
             .keys()
@@ -128,11 +133,14 @@ impl MemoryShards {
         let mut taken = HashMap::default();
         for key in keys {
             if let Some(assignment) = assignments.remove(&key) {
-                self.fence.serve_in_memory(&key);
+                if serves {
+                    self.fence.serve_in_memory(&key);
+                }
                 taken.insert(key, assignment);
             }
         }
-        self.fence.retain_in_memory(|key| taken.contains_key(key));
+        self.fence
+            .retain_in_memory(|key| serves && taken.contains_key(key));
         taken
     }
 
@@ -422,16 +430,16 @@ impl MemoryShards {
 
 /// What one shard serves at here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Served {
-    generation: u64,
-    incarnation: u64,
+pub(super) struct Served {
+    pub(super) generation: u64,
+    pub(super) incarnation: u64,
 }
 
 impl Served {
     /// Whether `next` is the generation right after this one, for the same
     /// stream. Every placement write bumps the generation by one, so no other
     /// broker can have owned the shard in between.
-    fn continues_to(self, next: Served) -> bool {
+    pub(super) fn continues_to(self, next: Served) -> bool {
         self.incarnation == next.incarnation && next.generation == self.generation + 1
     }
 }
@@ -440,13 +448,13 @@ impl Served {
 /// names a successor and waits for this broker to report the shard closed
 /// before it places it there. `docs/memory-groups-design.md`, "Moving a live
 /// owner's shard".
-fn is_release(assignment: &ShardAssignment, local: &str) -> bool {
+pub(super) fn is_release(assignment: &ShardAssignment, local: &str) -> bool {
     assignment.leader == local && assignment.is_draining() && assignment.successor.is_some()
 }
 
 /// Where a reader of a shard this broker stops serving resumes, by the
 /// assignment that stopped it.
-fn handoff(assignment: &ShardAssignment, local: &str) -> felix_broker::ShardHandoff {
+pub(super) fn handoff(assignment: &ShardAssignment, local: &str) -> felix_broker::ShardHandoff {
     let node_id = if assignment.leader == local {
         assignment.successor.clone()
     } else {

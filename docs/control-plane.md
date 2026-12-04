@@ -1849,6 +1849,12 @@ unavailable, never served twice. A write refused at its answer after the
 wait may already have reached the old owner's subscribers. The design is
 "Moving a live owner's shard" in `docs/memory-groups-design.md`.
 
+A broker also lists a shard it closed to move it onto a memory group, at the
+generation it served. That report matches a current assignment of the
+broker, not a release, and `place_released` names the same broker owner
+again at the next generation, so the new, empty group never reuses the old
+one's generation ("The switch, as built" in `docs/memory-groups-design.md`).
+
 > Pinned by `cluster/placement/tests/in_memory.rs`,
 > `a_draining_owner_is_released_before_its_successor_is_named` among them,
 > `api/nodes/reports/tests.rs`, `a_reported_release_names_the_successor`,
