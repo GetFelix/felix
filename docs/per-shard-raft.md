@@ -6179,9 +6179,10 @@ runs). The tests hold it under 2 s.
 
 A consumer-group call on the new leader confirms its term with a read-index
 round, like any read ("Reads"). Placement names the destination before its
-group hands leadership over, and the transfer waits out rule 5's `led_min`
-when the old leader's term is younger, so until then a call pinned to the
-destination is redirected. Once the destination leads, the call lands
+group hands leadership over. Past a group's first term, the transfer waits
+until the old leader has led its term for `led_min` (10 s) and the
+destination has been caught up for `settle` (5 s), so until then a call
+pinned to the destination is redirected. Once the destination leads, the call lands
 without a `ProposalsStalled` refusal (in 7 to 28 ms on CI). That refusal
 comes only when no majority answers heartbeats for a read's whole bound,
 which means the leader is cut off.

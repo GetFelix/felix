@@ -31,7 +31,8 @@ const WINDOW_BOUND: Duration = Duration::from_secs(2);
 const GROUP_CALL_BOUND: Duration = Duration::from_secs(2);
 
 /// The longest from placement naming the destination to its group leading.
-/// The transfer waits out the old leader's `led_min` (10 s) first.
+/// The transfer first waits until the old leader has led its term for
+/// `led_min` (10 s) and the destination has been caught up for `settle` (5 s).
 const LEAD_BOUND: Duration = Duration::from_secs(30);
 
 /// Four brokers and one `Quorum` shard at RF 3, fsynced on commit, so each
@@ -80,11 +81,14 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
         .expect("a broker outside the set");
 
     // The group has state before the move: some records claimed and acked.
+    let mut seeded = Vec::new();
     for i in 0..10 {
+        let payload = format!("seed-{i}").into_bytes();
         cluster
-            .publish_via(&owner, STREAM, format!("seed-{i}").into_bytes())
+            .publish_via(&owner, STREAM, payload.clone())
             .await
             .expect("seed publish");
+        seeded.push(payload);
     }
     let claimed = cluster
         .group_poll_records_via(&owner, STREAM, 0, GROUP, 5)
@@ -98,6 +102,7 @@ async fn a_planned_move_keeps_the_hand_over_window_bounded() {
     }
 
     let log = Log::default();
+    log.0.lock().await.acknowledged.extend(seeded);
     let stop = AtomicBool::new(false);
     let mover = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -285,8 +290,8 @@ async fn a_graceful_shutdown_keeps_the_hand_over_window_bounded() {
 /// A group call on the move's destination, from when placement names it.
 struct GroupCall {
     /// From placement naming the destination to its first answer that is
-    /// not a redirect: the group's own hand-over, paced by the transfer
-    /// rules (a leader keeps its term for `led_min` first).
+    /// not a redirect: the group's own hand-over, paced by `led_min` and
+    /// `settle`.
     led_after: Duration,
     /// From that answer to the first ack that landed.
     landed_after: Duration,
@@ -444,15 +449,20 @@ impl Answers {
         }
     }
 
-    /// No acknowledged record lost, none stored twice, each outcome-unknown
-    /// record there at most once, and no final refusal. `got` is the whole
-    /// log in offset order.
+    /// Enough acknowledged to prove anything, and [`Self::assert_log`].
     fn assert_contract(&self, got: &[Vec<u8>]) {
         assert!(
             self.acknowledged.len() > 50,
             "too little was acknowledged to prove anything: {}",
             self.acknowledged.len()
         );
+        self.assert_log(got);
+    }
+
+    /// No acknowledged record lost, none stored twice, nothing stored that
+    /// was neither acknowledged nor answered outcome-unknown, and no final
+    /// refusal. `got` is the whole log in offset order.
+    fn assert_log(&self, got: &[Vec<u8>]) {
         let mut copies = std::collections::HashMap::<&[u8], usize>::new();
         for payload in got {
             *copies.entry(payload.as_slice()).or_default() += 1;
@@ -478,6 +488,21 @@ impl Answers {
         assert!(
             twice.is_empty(),
             "records stored twice (acknowledged, retried or outcome unknown): {twice:?}"
+        );
+        let owed: std::collections::HashSet<&[u8]> = self
+            .acknowledged
+            .iter()
+            .chain(&self.unknown)
+            .map(Vec::as_slice)
+            .collect();
+        let stray: Vec<String> = copies
+            .keys()
+            .filter(|payload| !owed.contains(*payload))
+            .map(|payload| String::from_utf8_lossy(payload).into_owned())
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "records stored that nobody was owed (a refusal that was applied): {stray:?}"
         );
         assert!(
             self.refused.is_empty(),
@@ -663,4 +688,28 @@ async fn read_whole_log(cluster: &Cluster, node_id: &str) -> Vec<Vec<u8>> {
         &format!("{node_id}'s replay"),
     );
     events.iter().map(|e| e.payload.to_vec()).collect()
+}
+
+/// The log check refuses a record that was neither acknowledged nor
+/// answered outcome-unknown: a write refused as retryable that was applied
+/// anyway, or one written twice under another payload.
+#[test]
+#[should_panic(expected = "nobody was owed")]
+fn a_record_nobody_was_owed_fails_the_log_check() {
+    let answers = Answers {
+        acknowledged: vec![b"acked".to_vec()],
+        unknown: vec![b"in-doubt".to_vec()],
+        ..Default::default()
+    };
+    answers.assert_log(&[b"acked".to_vec(), b"stray".to_vec()]);
+}
+
+#[test]
+fn acknowledged_and_outcome_unknown_records_pass_the_log_check() {
+    let answers = Answers {
+        acknowledged: vec![b"acked".to_vec()],
+        unknown: vec![b"in-doubt".to_vec(), b"not-applied".to_vec()],
+        ..Default::default()
+    };
+    answers.assert_log(&[b"acked".to_vec(), b"in-doubt".to_vec()]);
 }
