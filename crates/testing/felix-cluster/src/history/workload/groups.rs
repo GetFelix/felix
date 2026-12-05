@@ -27,8 +27,9 @@ const GROUP: &str = "history-group";
 /// How long a claim stands, short enough that claims lapse inside a run.
 const VISIBILITY: Duration = Duration::from_secs(3);
 
-/// How far a leader's clock may lag the history's over one claim: the time
-/// between a client starting a poll and the broker taking its claim.
+/// Spare margin on the safe side for rule 26. The brokers share one monotonic
+/// clock and a restored durable claim gets its full visibility back, so the
+/// rule needs none of it.
 const CLOCK_SLACK: Duration = Duration::from_millis(500);
 
 /// Records one poll takes.

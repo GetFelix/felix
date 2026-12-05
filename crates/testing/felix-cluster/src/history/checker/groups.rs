@@ -287,6 +287,18 @@ fn one_holder(history: &History, name: &GroupName, terms: &ClaimTerms, out: &mut
     let mut resets: Vec<u64> = Vec::new();
     for op in &ops {
         match &op.action {
+            // An extension keeps the claim, and a refused nack (a stale
+            // claim, say) gave nothing back. An ack names only the offset,
+            // so even a refused one may have finished it.
+            GroupAction::Settle {
+                settle: Settle::Extend,
+                ..
+            } => {}
+            GroupAction::Settle {
+                settle: Settle::Nack,
+                outcome: GroupOutcome::Fail,
+                ..
+            } => {}
             GroupAction::Settle { offset, .. } => {
                 settles.entry(*offset).or_default().push(op.invoke)
             }

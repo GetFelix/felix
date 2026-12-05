@@ -365,3 +365,37 @@ fn a_delivery_that_names_no_term_is_never_a_same_term_pair() {
     let ops = vec![none(10, 11), none(40, 41)];
     assert_eq!(rules(&held(ops, false)), vec![]);
 }
+
+fn nack_with(invoke: u64, complete: u64, offset: u64, outcome: GroupOutcome) -> GroupOp {
+    op(
+        invoke,
+        complete,
+        GroupAction::Settle {
+            offset,
+            settle: Settle::Nack,
+            outcome,
+        },
+    )
+}
+
+#[test]
+fn a_refused_nack_or_an_extension_does_not_end_a_claim_window() {
+    // A late nack from a stale holder was refused, and an extension keeps the
+    // claim: neither hides the second hand-out in the same term.
+    for ended in [
+        nack_with(20, 22, 0, GroupOutcome::Fail),
+        op(
+            20,
+            22,
+            GroupAction::Settle {
+                offset: 0,
+                settle: Settle::Extend,
+                outcome: GroupOutcome::Ok,
+            },
+        ),
+    ] {
+        let ops = vec![poll_in(3, 10, 11, 0), ended, poll_in(3, 40, 41, 0)];
+        let found = check(&held(ops, false));
+        assert!(found.has(Rule::GroupOneHolderPerTerm), "{found}");
+    }
+}
