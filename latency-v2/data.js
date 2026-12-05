@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796426323423,
+  "lastUpdate": 1796451264575,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102630,6 +102630,72 @@ window.BENCHMARK_DATA = {
             "range": "498.37",
             "unit": "us",
             "extra": "trials: 5\nmedian: 676.00\nmean: 849.80\nstdev: 498.37\ncv: 58.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c9579ee45cf2028d97b1800ce08b25762cfa340",
+          "message": "raft: refuse a conditional write before it is appended (#3498, #3535) (#3555)\n\n* design: refuse a Raft conditional publish before it is appended (#3498)\n\nSpec-Unaffected: design document only\n\n* design(#3498): record the decisions, the batching cost and the leader id type\n\nSpec-Unaffected: design document only\n\n* design(#3498): a refusal keeps the ring, never times out as unknown, and the model's mismatch check bites\n\nSpec-Unaffected: design document only\n\n* spec(raft): a conditional publish refused before it is appended, in FelixRaftCond (#3498)\n\nAdds RaftCore's last-log-id precondition (Pre), a backstop switch, the\nrefusal answer after the checked log commits, RefusedNeverAppended and\nMismatchCommitted, two broken twins (a merged write, an early answer) and a\nwitness that a refusal is answered.\n\n* spec(raft): the precondition refuses only real misses, and expect_leader is checked across a term change (#3498)\n\nThe propose queue now keeps each write's admission term across a change of\nterm. RefusedOnlyOnMismatch, a witness that a conditional publish is\nanswered ok, and two twins: a check that never matches and one without\nexpect_leader, both violating RefusedOnlyOnMismatch.\n\n* spec(raft): three terms for the stale-term twin, and three-term precondition configs (#3498)\n\nA member that led term 1 leads again only after another term, so the stale\ntwin needs MaxTerm 3 to reach a write admitted at term 1.\n\n* spec(raft): plainer comments on the precondition configs (#3498)\n\n* spec(raft): smaller three-term precondition configs, each with a stale-term twin at its size (#3498)\n\n* spec(raft): measured weights for the precondition configs (#3498)\n\n* spec(raft): measured weights for the three-term precondition configs (#3498)\n\n* raft: refuse a conditional write before it is appended (#3498, #3535)\n\nThe propose task sends each conditional publish, commit and head trim as a\nwrite of its own with WriteOption::expect_last_log_id(term, expected - 1)\nbeside expect_leader(term). openraft checks both in the step that appends,\nso a refused write appends nothing and takes no offset. A mismatch is\nanswered offset_mismatch once the entry the log ended at commits in that\nterm, else NotAppended (also at the deadline). The broker holds a refusal\nas HeldBatch::refused, which keeps the replay ring. blank_at stays as a\nbackstop; felix_broker_raft_conditional_backstop_blanks_total counts it.\n\nDocs: per-shard-raft, protocol, semantics, docs-site pages and metrics,\nfelix-client ConditionalWrite::Refused (#3535), changelog fragment.\n\nSpec-Unaffected: implements FelixRaftCondPrecondition; the model is #3553.\n\n* raft: refusal docs say nothing is appended; a test that fires the backstop (#3498)\n\n* docs: refresh line citations in the precondition design (#3498)\n\n* test: a refused conditional write takes no offset in cluster and service tests (#3498)\n\n* docs: cite the term check, not the method, for a conditional write's term\n\nSpec-Unaffected: doc citation only",
+          "timestamp": "2026-12-05T06:06:56Z",
+          "tree_id": "b0edcf22678e0d76399513411ca0ca57c640214c",
+          "url": "https://github.com/GetFelix/felix/commit/1c9579ee45cf2028d97b1800ce08b25762cfa340"
+        },
+        "date": 1796451236139,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 61,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 61.00\nmean: 61.00\nstdev: 0.71\ncv: 1.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 109,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 109.00\nmean: 109.60\nstdev: 1.82\ncv: 1.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 132,
+            "range": "3.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 132.00\nmean: 130.60\nstdev: 3.91\ncv: 3.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 77,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 77.00\nmean: 76.60\nstdev: 0.55\ncv: 0.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 167,
+            "range": "6.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 167.00\nmean: 168.00\nstdev: 6.78\ncv: 4.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 286,
+            "range": "81.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 286.00\nmean: 305.00\nstdev: 81.23\ncv: 26.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
