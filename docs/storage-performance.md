@@ -346,26 +346,37 @@ and it has no Raft core to hold up: its stalls showed up as a p99 of about
 A frame log under `Periodic` or `OnCommit` now keeps the bytes written and
 not yet synced near what the disk takes:
 
-- At 16 MiB unsynced an append starts a flush on the blocking pool and goes
-  on, so writeback runs while a segment fills.
-- At 64 MiB unsynced an append waits up to 100 ms for a flush to bring the
-  backlog down. That paces the writes to the disk.
+- Every 16 MiB written an append starts writeback and goes on. On Linux this
+  is `sync_file_range(SYNC_FILE_RANGE_WRITE)` on the blocking pool: it forces
+  no journal commit or device flush and takes no sync turn, so it does not
+  compete with the syncs acknowledgements wait on, and it moves no durable
+  bound. Elsewhere it falls back to a flush. Either way the disk works while
+  a segment fills.
+- Past the pace size an append waits up to 100 ms for a flush to bring the
+  backlog down. The pace size is about 250 ms of the rate the log's syncs
+  measured (syncs of 1 MiB or more, averaged), between 32 MiB and 1 GiB, and
+  64 MiB before the first measurement. A fast disk is then never paced, and
+  a slow one's syncs stay short. `felix_storage_raft_log_pace_bytes` shows it.
 - An append at the seal's ceiling waits up to 100 ms for the seal, then
   writes on into the active segment.
 
 Every wait is bounded, so the core runs between appends even when the disk
-stays behind. Each flush is an ordinary sync through the log's sync turn, so
-it raises the durable bound as any other. `felix_storage_raft_log_paced_total`
+stays behind. Only syncs raise the durable bound. `felix_storage_raft_log_paced_total`
 counts the appends that waited on the backlog, and
 `felix_storage_raft_log_ceiling_passed_total` those that wrote past the
 ceiling. On a disk that keeps up neither moves, and with small records a
-periodic sync comes before 16 MiB build up, so nothing changes there.
+periodic sync comes before 16 MiB build up, so no writeback starts.
 
 `a_seal_held_at_the_ceiling_leaves_the_leader_answering`
 (`felix-replication`, `raft/tests/core_stall.rs`) holds the leader's flushes
 for 3 s while writes fill segments of 64 KiB. Without the bounded wait the
 core answers nothing for 3 s; with it, the longest gap is about 200 ms. The
 writeback and pacing tests are in `raft_log/frame_store/tests/writeback.rs`.
+`a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix` and
+`a_process_crash_past_the_ceiling_keeps_every_written_entry`
+(`raft_log/frame_store/tests/crash_points.rs`) cut the power, or kill the
+process, with the active segment past the ceiling and its predecessor
+unsynced.
 
 ## Where the time goes
 

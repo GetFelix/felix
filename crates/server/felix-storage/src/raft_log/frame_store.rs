@@ -11,10 +11,11 @@
 //! [`RaftStore::sync`] does, and the flush a segment roll asks for.
 //!
 //! Under `Periodic` and `OnCommit` the bytes written and not yet synced are
-//! kept bounded: past [`WRITEBACK_BYTES`] an append starts a flush, and
-//! past [`PACE_BYTES`] it waits a little for one. Otherwise a disk slower
-//! than the writes builds a backlog that one fsync, such as a seal's, then
-//! takes seconds to write out, while openraft's core awaits the append.
+//! kept bounded: past [`WRITEBACK_BYTES`] an append starts writeback, and
+//! past the pace size (about [`PACE_WINDOW`] of the measured sync rate) it
+//! waits a little for a flush. Otherwise a disk slower than the writes
+//! builds a backlog that one fsync, such as a seal's, then takes seconds to
+//! write out, while openraft's core awaits the append.
 //!
 //! The vote is kept in a ballot file, with [`DiskLog::save_vote`]'s rules,
 //! and the commit id in `raft-committed`, written at most once per
@@ -61,19 +62,30 @@ const MAX_RECORDS_PER_READ: usize = 10_000;
 /// The file the commit id is kept in.
 pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 
-/// The most an append waits, at the ceiling for a seal or over
-/// [`PACE_BYTES`] for a flush, before it writes on. openraft's core awaits
+/// The most an append waits, at the ceiling for a seal or over the pace
+/// size for a flush, before it writes on. openraft's core awaits
 /// the append, and holds the leader's heartbeats and its answers to votes
 /// while it does, so the wait stays well under a heartbeat.
 const APPEND_WAIT: Duration = Duration::from_millis(100);
 
-/// Unsynced bytes at which an append starts a flush, so writeback keeps up
-/// as a segment fills instead of waiting for the next periodic sync.
+/// Bytes written since the last writeback at which an append starts the
+/// next, so the disk works while a segment fills instead of at the sync.
 const WRITEBACK_BYTES: u64 = 16 << 20;
 
 /// Unsynced bytes at which an append waits, up to [`APPEND_WAIT`], for a
-/// flush to bring them down. This paces the writes to the disk.
+/// flush to bring them down: about this long's worth of the rate syncs
+/// have measured. A fast disk then never waits, and a slow one's syncs stay
+/// short.
+const PACE_WINDOW: Duration = Duration::from_millis(250);
+
+/// The pace size before any sync has measured the disk, and its bounds.
 const PACE_BYTES: u64 = 64 << 20;
+const PACE_FLOOR: u64 = 32 << 20;
+const PACE_CAP: u64 = 1 << 30;
+
+/// The least a sync must cover for its rate to count: a small sync's time
+/// is mostly the flush's fixed cost.
+const PACE_SAMPLE_BYTES: u64 = 1 << 20;
 
 /// How a [`FrameStore`] lays out and syncs its log.
 #[derive(Debug, Clone, Copy)]
@@ -192,11 +204,16 @@ struct Inner {
     /// Frame bytes appended since the open. A sync notes how far it covered
     /// in [`Durable::bytes`], and the difference is the unsynced backlog.
     bytes_written: AtomicU64,
-    /// A writeback flush is on its way.
+    /// A writeback is on its way.
     writeback_asked: AtomicBool,
-    /// [`WRITEBACK_BYTES`] and [`PACE_BYTES`], which a test may lower.
+    /// [`Inner::bytes_written`] when the last writeback started.
+    written_back: AtomicU64,
+    /// [`WRITEBACK_BYTES`], which a test may lower.
     writeback_bytes: AtomicU64,
+    /// The pace size measured from the syncs, and a size a test fixed
+    /// instead (0 when none).
     pace_bytes: AtomicU64,
+    pace_fixed: AtomicU64,
     #[cfg(test)]
     extensions_applied: AtomicU64,
     failed: parking_lot::Mutex<Option<String>>,
@@ -238,6 +255,9 @@ struct Inner {
     /// Appends that waited on the backlog.
     #[cfg(test)]
     paced: AtomicU64,
+    /// Writebacks started, by either path.
+    #[cfg(test)]
+    writebacks: AtomicU64,
     /// Stops fsyncs just before they start, for a test.
     #[cfg(test)]
     fsync_gate: (parking_lot::Mutex<FsyncGate>, parking_lot::Condvar),
@@ -431,8 +451,10 @@ impl FrameStore {
             records_flushed: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             writeback_asked: AtomicBool::new(false),
+            written_back: AtomicU64::new(0),
             writeback_bytes: AtomicU64::new(WRITEBACK_BYTES),
             pace_bytes: AtomicU64::new(PACE_BYTES),
+            pace_fixed: AtomicU64::new(0),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
@@ -463,6 +485,8 @@ impl FrameStore {
             inline_appends: AtomicU64::new(0),
             #[cfg(test)]
             paced: AtomicU64::new(0),
+            #[cfg(test)]
+            writebacks: AtomicU64::new(0),
             #[cfg(test)]
             fsync_gate: Default::default(),
             #[cfg(test)]
@@ -836,7 +860,7 @@ impl FrameStore {
         inner
             .writeback_bytes
             .store(writeback_bytes, Ordering::Relaxed);
-        inner.pace_bytes.store(pace_bytes, Ordering::Relaxed);
+        inner.pace_fixed.store(pace_bytes, Ordering::Relaxed);
     }
 
     /// Hold every sync of this log until the guard is dropped. Writes still
@@ -1166,10 +1190,32 @@ impl Inner {
             .saturating_sub(self.durable.borrow().bytes)
     }
 
-    /// Whether appends start flushes and wait on the backlog. Not under
+    /// Whether appends start writeback and wait on the backlog. Not under
     /// `None`, which syncs only when asked.
     fn paces(&self) -> bool {
         self.config.fsync_mode != FsyncMode::None
+    }
+
+    /// The backlog at which an append waits for a flush.
+    fn pace_bytes(&self) -> u64 {
+        match self.pace_fixed.load(Ordering::Relaxed) {
+            0 => self.pace_bytes.load(Ordering::Relaxed),
+            fixed => fixed,
+        }
+    }
+
+    /// Fold a sync that covered `covered` bytes in `took` into the pace
+    /// size, averaged over the last few syncs.
+    fn measure_pace(&self, covered: u64, took: Duration) {
+        if covered < PACE_SAMPLE_BYTES || took.is_zero() {
+            return;
+        }
+        let rate = covered as f64 / took.as_secs_f64();
+        let sample = ((rate * PACE_WINDOW.as_secs_f64()) as u64).clamp(PACE_FLOOR, PACE_CAP);
+        let old = self.pace_bytes.load(Ordering::Relaxed);
+        let size = (old.saturating_mul(3).saturating_add(sample) / 4).clamp(PACE_FLOOR, PACE_CAP);
+        self.pace_bytes.store(size, Ordering::Relaxed);
+        metrics::gauge!(metrics_names::RAFT_LOG_PACE_BYTES).set(size as f64);
     }
 
     /// Keep the reservation steps the last write left, for
@@ -1510,12 +1556,15 @@ impl Inner {
                 self.moved(&log);
             }
             log.synced_by(&point);
+            let mut covered = 0;
             self.durable.send_if_modified(|durable| {
                 let raised = through > durable.through || bytes > durable.bytes;
+                covered = bytes.saturating_sub(durable.bytes);
                 durable.through = durable.through.max(through);
                 durable.bytes = durable.bytes.max(bytes);
                 raised
             });
+            self.measure_pace(covered, started.elapsed());
             // The group-commit fan-in, as a record log counts it: records
             // this flush covered, when appends wait for it.
             let covered =
@@ -1845,33 +1894,61 @@ impl FrameStore {
         });
     }
 
-    /// Start a flush once the unsynced backlog reaches the writeback size,
-    /// unless one is on its way. Off the append path: the append does not
-    /// wait for it.
+    /// Start writeback once the writeback size has been written since the
+    /// last one and since the last sync, unless one is on its way. Off the
+    /// append path: the append does not wait for it.
+    ///
+    /// On Linux this only starts the kernel's writeback of the segments
+    /// (`sync_file_range`). It is not a sync: it takes no sync turn, forces
+    /// no journal commit, and moves neither the durable bound nor any sync
+    /// point, so it never competes with the syncs acknowledgements wait on.
+    /// Elsewhere it falls back to a flush.
     fn write_back(&self) {
         let inner = &self.inner;
-        if !inner.paces()
-            || inner.backlog() < inner.writeback_bytes.load(Ordering::Relaxed)
+        if !inner.paces() {
+            return;
+        }
+        let written = inner.bytes_written.load(Ordering::Acquire);
+        let since = inner
+            .written_back
+            .load(Ordering::Acquire)
+            .max(inner.durable.borrow().bytes);
+        if written.saturating_sub(since) < inner.writeback_bytes.load(Ordering::Relaxed)
             || inner.writeback_asked.swap(true, Ordering::AcqRel)
         {
             return;
         }
+        let point = match inner.log.read().sync_point() {
+            Ok(point) => point,
+            Err(_) => {
+                inner.writeback_asked.store(false, Ordering::Release);
+                return;
+            }
+        };
+        inner.written_back.fetch_max(written, Ordering::AcqRel);
+        #[cfg(test)]
+        inner.writebacks.fetch_add(1, Ordering::Relaxed);
         let store = self.clone();
         tokio::spawn(async move {
-            let _ = store.sync_through(store.tail_now()).await;
+            let started = felix_common::blocking::spawn(move || point.start_writeback())
+                .await
+                .unwrap_or(false);
+            if !started {
+                let _ = store.sync_through(store.tail_now()).await;
+            }
             store.inner.writeback_asked.store(false, Ordering::Release);
         });
     }
 
-    /// Before an append: start a flush if the backlog calls for one, and
-    /// while it is over [`PACE_BYTES`], wait up to [`APPEND_WAIT`] for a
+    /// Before an append: start writeback if the backlog calls for it, and
+    /// while it is over the pace size, wait up to [`APPEND_WAIT`] for a
     /// flush to bring it down. The wait is bounded because the core awaits
     /// the append; under a disk that stays behind, appends still go on, one
     /// per wait.
     async fn pace(&self) {
         self.write_back();
         let inner = &self.inner;
-        let pace = inner.pace_bytes.load(Ordering::Relaxed);
+        let pace = inner.pace_bytes();
         if !inner.paces() || inner.backlog() < pace {
             return;
         }
@@ -2005,11 +2082,23 @@ impl FrameStore {
         self.inner.log.read().sealing()
     }
 
-    /// How many seals were begun.
     pub(crate) fn paced(&self) -> u64 {
         self.inner.paced.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn writebacks(&self) -> u64 {
+        self.inner.writebacks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn pace_bytes(&self) -> u64 {
+        self.inner.pace_bytes()
+    }
+
+    pub(crate) fn measure_pace(&self, covered: u64, took: Duration) {
+        self.inner.measure_pace(covered, took);
+    }
+
+    /// How many seals were begun.
     pub(crate) fn seals(&self) -> u64 {
         self.inner.log.read().seals()
     }

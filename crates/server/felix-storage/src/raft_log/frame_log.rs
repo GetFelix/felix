@@ -121,6 +121,18 @@ impl SyncPoint {
         crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file)
     }
 
+    /// Start writeback of the active segment, and of the segment a pending
+    /// seal retired, without waiting for it ([`crate::io::start_writeback`]).
+    /// Not a sync: nothing here may count as durable. False where the
+    /// platform cannot.
+    pub fn start_writeback(&self) -> bool {
+        let sealed = match &self.seal {
+            Some((_, file)) => crate::io::start_writeback(file),
+            None => true,
+        };
+        crate::io::start_writeback(&self.file) && sealed
+    }
+
     /// The pending seal this point captured, if any.
     pub fn seal(&self) -> Option<u64> {
         self.seal.as_ref().map(|(seal, _)| *seal)

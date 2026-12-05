@@ -712,6 +712,107 @@ fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
     runtime.shutdown_background();
 }
 
+/// Fill the active segment past the ceiling while its predecessor's seal is
+/// held unsynced: roll, then append three batches of ten, each of which
+/// waits at the ceiling and writes on. Returns how many entries are
+/// written, the held sync turn, and the appends' flush callbacks.
+async fn past_the_ceiling<'a>(
+    raft: &mut Raft,
+    store: &'a FrameStore,
+    written: &[TestEntry],
+) -> (
+    usize,
+    tokio::sync::MutexGuard<'a, ()>,
+    Vec<std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>>,
+) {
+    append_flushed(raft, &written[..2]).await;
+    spare_ready(store).await;
+    let turn = store.hold_syncs().await;
+    let mut appended = 2 + roll_to(raft, &written[2..], Stop::Rolled).await;
+    store.release_fsyncs();
+    let seals = store.seals();
+    let mut waiting = Vec::new();
+    for _ in 0..3 {
+        waiting.push(
+            append(raft, &written[appended..appended + 10])
+                .await
+                .expect("append"),
+        );
+        appended += 10;
+    }
+    assert_eq!(
+        store.seals(),
+        seals,
+        "a second roll while the seal was held"
+    );
+    assert!(store.sealing().is_some(), "the seal finished");
+    (appended, turn, waiting)
+}
+
+/// **A power cut with the active segment past the ceiling and its
+/// predecessor unsynced keeps what was promised** (#3666). The cut tears an
+/// append into the provisional segment. The open settles it, cuts the torn
+/// tail and keeps a prefix no shorter than the durable bound, which under
+/// `OnCommit` is everything acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix() {
+    for mode in &MODES[..2] {
+        for seed in 0..SEEDS {
+            let at = format!("{mode:?} seed {seed}");
+            let sim = Sim::new(&format!("past-{}", mode == &MODES[0]), seed);
+            let mut raft = sim.open_in(*mode);
+            let store = raft.frame_store().clone();
+            let _release = Releasing(store.clone());
+            let written = history(0..120);
+            let (appended, turn, waiting) = past_the_ceiling(&mut raft, &store, &written).await;
+            let durable = store.durable_through() as usize;
+            let landed = arm(&sim, seed);
+            let torn = append(&mut raft, &written[appended..appended + 10])
+                .await
+                .expect("append");
+            store.poison("cut".to_owned());
+            store.crash_for_tests();
+            drop(turn);
+            release(&store);
+            drop((raft, store, waiting, torn));
+            reboot_short(&sim, &landed, &at);
+
+            settled(&sim, &at).await;
+            let kept = recover(&sim, durable, &written[..appended + 10], &at).await;
+            assert!(
+                kept < appended + 10,
+                "{at}: the torn append came back whole"
+            );
+        }
+    }
+}
+
+/// **A process crash with the active segment past the ceiling loses no
+/// written entry** (#3666). Under written commit those entries count once
+/// written, so the open must keep the provisional segment however far past
+/// the ceiling it grew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_crash_past_the_ceiling_keeps_every_written_entry() {
+    let sim = Sim::new("died-past", 0);
+    let mut raft = sim.open_written(MODES[1]);
+    let store = raft.frame_store().clone();
+    let _release = Releasing(store.clone());
+    let written = history(0..120);
+    let (appended, turn, waiting) = past_the_ceiling(&mut raft, &store, &written).await;
+    sim_fs::process_died(&sim.0);
+    // The dead process's seal stays held while the new one opens.
+    let dead = Dead(store.clone());
+    let reopened = sim.open_written(MODES[1]);
+    assert_eq!(
+        all(&reopened).await.expect("read"),
+        written[..appended],
+        "a written entry was lost"
+    );
+    drop(dead);
+    drop(turn);
+    drop((raft, store, waiting, reopened));
+}
+
 /// **A roll syncs nothing on the append path** (#3452). With every file
 /// sync taking 3 s, an append that rolls returns at once, and reads go on
 /// while the flush seals the old segment. The core awaits both.

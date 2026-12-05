@@ -212,13 +212,15 @@ logs therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs
 being written rather than the number open. See [Periodic timers](#periodic-timers)
 for how the schedules run.
 
-A Raft group's frame log under `Periodic` or `OnCommit` also flushes as soon
-as 16 MiB are written and not yet synced, and an append that finds 64 MiB
-waits up to 100 ms for that flush before it writes. This keeps one fsync, a
-seal's included, from having seconds of writes to push out on a slow disk,
-while openraft's core waits on the append (#3666). It flushes earlier than
-the table says, never later, so what an acknowledgement means does not
-change. A frame log under `None` flushes only when asked, as before. See
+A Raft group's frame log under `Periodic` or `OnCommit` also starts the
+kernel's writeback every 16 MiB written (`sync_file_range` on Linux, a
+flush elsewhere), and an append that finds about 250 ms of the measured
+sync rate written and not yet synced waits up to 100 ms for a flush. This
+keeps one fsync, a seal's included, from having seconds of writes to push
+out on a slow disk, while openraft's core waits on the append (#3666).
+Writeback is not a sync: it moves no durable bound, so what an
+acknowledgement means does not change. A frame log under `None` does
+neither. See
 `docs/storage-performance.md`, "A Raft log keeps its unsynced backlog small".
 
 `None` is not "no durability": the data survives a *process* crash, because the

@@ -18,24 +18,81 @@ fn open_quiet(dir: &Path) -> FrameStore {
     )
 }
 
-/// **Writeback starts with the backlog, not the timer.** Once the bytes
-/// written and not synced pass the writeback size, an append starts a
-/// flush that covers them, and the append does not wait for it.
+/// **Writeback starts with the backlog, not the timer.** Once the writeback
+/// size is written past the last writeback and the last sync, an append
+/// starts writeback and does not wait for it. On Linux that is
+/// `sync_file_range`, which is not a sync: the durable bound stays where it
+/// was. Elsewhere it falls back to a flush, which raises it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_backlog_past_the_writeback_size_starts_a_flush() {
+async fn a_backlog_past_the_writeback_size_starts_writeback() {
     let dir = tempdir().expect("dir");
     let store = open_quiet(dir.path());
     store.set_writeback_for_tests(4 * 1024, u64::MAX);
     put(&store, 0, 1).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(store.syncs(), 0, "a flush under the writeback size");
+    assert_eq!(store.writebacks(), 0, "writeback under the writeback size");
 
     put(&store, 1, 200).await;
-    assert!(
-        until(|| store.durable_offset() == 201).await,
-        "no flush covered a backlog past the writeback size (syncs {})",
-        store.syncs()
+    assert_eq!(
+        store.writebacks(),
+        1,
+        "no writeback past the writeback size"
     );
+    if cfg!(target_os = "linux") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            (store.syncs(), store.durable_offset()),
+            (0, 0),
+            "writeback counted as a sync"
+        );
+    } else {
+        assert!(
+            until(|| store.durable_offset() == 201).await,
+            "the fallback flush never covered the backlog"
+        );
+    }
+    // Until another writeback size is written, no other starts.
+    put(&store, 201, 1).await;
+    assert_eq!(store.writebacks(), 1);
+    store.close().await.expect("close");
+}
+
+/// **The pace size follows the measured sync rate.** About 250 ms of it,
+/// averaged over a few syncs, and kept between its floor and cap, so a
+/// fast disk is never paced and a slow one's syncs stay short. Small syncs
+/// do not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pace_size_follows_the_sync_rate() {
+    let dir = tempdir().expect("dir");
+    let store = open_quiet(dir.path());
+    assert_eq!(store.pace_bytes(), PACE_BYTES);
+    store.measure_pace(PACE_SAMPLE_BYTES - 1, Duration::from_millis(1));
+    assert_eq!(store.pace_bytes(), PACE_BYTES, "a small sync counted");
+
+    // 8 GiB/s: a quarter second is past the cap.
+    for _ in 0..64 {
+        store.measure_pace(8 << 30, Duration::from_secs(1));
+    }
+    assert!(
+        store.pace_bytes() > PACE_CAP - (1 << 20),
+        "{}",
+        store.pace_bytes()
+    );
+    // 40 MiB/s: a quarter second is under the floor.
+    for _ in 0..64 {
+        store.measure_pace(40 << 20, Duration::from_secs(1));
+    }
+    assert!(
+        store.pace_bytes() < PACE_FLOOR + (1 << 20),
+        "{}",
+        store.pace_bytes()
+    );
+    // 400 MiB/s: about 100 MiB.
+    for _ in 0..64 {
+        store.measure_pace(400 << 20, Duration::from_secs(1));
+    }
+    let size = store.pace_bytes();
+    assert!((95 << 20..=105 << 20).contains(&size), "{size}");
     store.close().await.expect("close");
 }
 
