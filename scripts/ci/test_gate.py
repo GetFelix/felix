@@ -460,12 +460,15 @@ class Workflow(unittest.TestCase):
 
         def fill(text):
             def one(match):
+                def value(term):
+                    term = term.strip()
+                    return term.strip("'") if term.startswith("'") else str(values[term])
+
                 for part in match.group(1).split("||"):
-                    part = part.strip()
-                    if part.startswith("'"):
-                        return part.strip("'")
-                    if values[part] != "":
-                        return str(values[part])
+                    # `a && 'b'` is 'b' when `a` is truthy, as Actions reads it.
+                    terms = part.split("&&")
+                    if all(value(term) not in ("", "false") for term in terms):
+                        return value(terms[-1])
                 return ""
             return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, text)
 
@@ -480,7 +483,7 @@ class Workflow(unittest.TestCase):
     def test_the_run_step_drives_both_sides_in_cluster_mode(self):
         values = {"inputs.seconds": "1", "inputs.baseline_ref": "v0.7.3", "inputs.baseline_engine": "",
                   "inputs.in_flight": "", "inputs.cluster": "on", "inputs.engine": "raft",
-                  "inputs.rounds": "1", "inputs.parallel": "false",
+                  "inputs.rounds": "1", "inputs.parallel": "false", "inputs.capture": "false",
                   "matrix.specs": "c:3:1024:64", "needs.plan.outputs.targets": "1",
                   "needs.plan.outputs.head_env": ""}
         with tempfile.TemporaryDirectory() as tmp:
