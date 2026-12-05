@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796451264575,
+  "lastUpdate": 1796462208580,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102696,6 +102696,72 @@ window.BENCHMARK_DATA = {
             "range": "81.23",
             "unit": "us",
             "extra": "trials: 5\nmedian: 286.00\nmean: 305.00\nstdev: 81.23\ncv: 26.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0cabb240624301d562c2a9948fff896198719773",
+          "message": "test(groups): group workload in felix-sim and checker rules G1, G2 (part 5 of #3360) (#3667)\n\n* test(groups): consumer group workload in felix-sim and group rules 23 and 24 in the history checker (#3640)\n\nSpec-Unaffected: test harness and checker only; no modelled path changes.\n\n* docs: changelog fragment for the group sim workload (#3640)\n\nSpec-Unaffected: changelog only.\n\n* test(sim): make the stale group leader twin reach a deposed leader's polls (#3640)\n\nThe twin never fired: the cut-off leader was polled rarely, its claims\nlapsed, and a redelivery has to write, so it served nothing. The stale run\nnow polls one record at a time, leaves no lapsed claims, and asks the\ncut-off leader once its successor serves the group. Seed 3 reports rule 24.\nThe clean run covers three seeds in both claim settings.\n\nSpec-Unaffected: test and simulator workload only\n\n* test(sim): the stale group twin tries seeds, since unit tests do not replay a seed (#3640)\n\nWithout tokio_unstable the runtime's select order is random, so one seed\nreports the stale poll only some of the time. The twin takes the first of\nsixteen seeds that does.\n\nSpec-Unaffected: test only",
+          "timestamp": "2026-12-05T09:10:34Z",
+          "tree_id": "4a9aec48475ab386cfc4324f00eb06eb6aaa7856",
+          "url": "https://github.com/GetFelix/felix/commit/0cabb240624301d562c2a9948fff896198719773"
+        },
+        "date": 1796462194702,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 63.60\nstdev: 0.55\ncv: 0.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 88,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.60\nstdev: 1.82\ncv: 2.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 116,
+            "range": "283.40",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 116.00\nmean: 319.80\nstdev: 283.40\ncv: 88.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 81.20\nstdev: 0.45\ncv: 0.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 171,
+            "range": "29.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 171.00\nmean: 184.60\nstdev: 29.85\ncv: 16.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 247,
+            "range": "984.50",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 247.00\nmean: 831.20\nstdev: 984.50\ncv: 118.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
