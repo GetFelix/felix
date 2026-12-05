@@ -1241,6 +1241,90 @@ async fn out_of_order_acks_commit_together() {
     assert_eq!(acked, vec![1, 2]);
 }
 
+/// Acks that wait for the slot together are one proposal, not one each, and
+/// the cursor still moves over exactly the records that were acked.
+#[tokio::test]
+async fn acks_waiting_for_the_slot_are_written_together() {
+    let fx = fixture(5);
+    publish(&fx.log, 4).await;
+    assert_eq!(fx.poll(G, 4).await.expect("poll"), vec![0, 1, 2, 3]);
+    let k = key(G);
+    let cell = Arc::clone(&fx.groups.slots.lock().slots.get(&k).expect("slot").cell);
+    let held = cell.lock_owned().await;
+    let before = fx.fake().state.lock().next_index;
+    let waiting = || {
+        fx.groups
+            .slots
+            .lock()
+            .slots
+            .get(&k)
+            .map_or(0, |slot| slot.acks.lock().len())
+    };
+    let release = async {
+        while waiting() < 4 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+    };
+    let ((three, zero, two, one), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                fx.groups.ack(&k, 3, later()),
+                fx.groups.ack(&k, 0, later()),
+                fx.groups.ack(&k, 2, later()),
+                fx.groups.ack(&k, 1, later()),
+            )
+        },
+        release,
+    );
+    for answer in [three, zero, two, one] {
+        answer.expect("ack");
+    }
+    let written = fx.fake().state.lock().next_index - before;
+    assert_eq!(written, 1, "each ack wrote its own entry");
+    assert_eq!(fx.cursor(G), Some(4));
+}
+
+/// A refused ack in a batch is its own answer: the others still write.
+#[tokio::test]
+async fn a_refused_ack_does_not_take_the_batch_with_it() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let k = key(G);
+    let cell = Arc::clone(&fx.groups.slots.lock().slots.get(&k).expect("slot").cell);
+    let held = cell.lock_owned().await;
+    let waiting = || {
+        fx.groups
+            .slots
+            .lock()
+            .slots
+            .get(&k)
+            .map_or(0, |slot| slot.acks.lock().len())
+    };
+    let release = async {
+        while waiting() < 3 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+    };
+    let ((zero, never, one), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                fx.groups.ack(&k, 0, later()),
+                // Never handed out.
+                fx.groups.ack(&k, 2, later()),
+                fx.groups.ack(&k, 1, later()),
+            )
+        },
+        release,
+    );
+    zero.expect("ack 0");
+    one.expect("ack 1");
+    never.expect_err("ack of a record nobody was given");
+    assert_eq!(fx.cursor(G), Some(2));
+}
+
 /// Acks waiting outside the slot are cut by a new leader: neither is
 /// answered OK, and the table holds neither.
 #[tokio::test]
