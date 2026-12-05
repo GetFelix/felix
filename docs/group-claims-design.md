@@ -2,7 +2,7 @@
 
 Status: the format (PR 2), `group_configure` on the wire (PR 3),
 leader-held polls and extensions (PR 4) and the planned-transfer hand-over
-(PR 6) are built. The history checker and simulation (PR 5) are not. Tracks
+(PR 6) are built, and so are the simulation and history checks (PR 5). Tracks
 [#3360](https://github.com/GetFelix/felix/issues/3360). Lands in the same
 window as [#3359](https://github.com/GetFelix/felix/issues/3359) (a Raft entry
 is a record batch), before format v9 freezes. The design decisions are listed

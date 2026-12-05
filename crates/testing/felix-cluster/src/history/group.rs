@@ -15,6 +15,23 @@ pub struct GroupHistory {
     /// Per group, what the run's drain left. A group with no entry was not
     /// drained, so the no-loss rule skips it.
     pub drained: BTreeMap<GroupName, Drained>,
+    /// Per group, how its claims were held. A group with no entry has its
+    /// claim windows left unjudged.
+    pub claims: BTreeMap<GroupName, ClaimTerms>,
+}
+
+/// How a group's claims were held, which is what bounds a delivery's claim
+/// window for the one-holder rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimTerms {
+    /// Claims written to the log, so no leader change hands a record out
+    /// while a claim on it stands. Otherwise they are leader memory.
+    pub durable: bool,
+    /// How long a claim stands, in the history's clock units.
+    pub visibility: u64,
+    /// How far a leader's clock may run behind the history's clock over one
+    /// claim, in the same units. Only the `durable` rule allows for it.
+    pub slack: u64,
 }
 
 /// A group of a list.
@@ -70,6 +87,8 @@ pub struct Delivered {
     pub offset: u64,
     /// How many times the broker said it had handed this record out.
     pub attempts: u32,
+    /// The term the broker served the poll in, when it said.
+    pub term: Option<u64>,
 }
 
 /// What a client did with a record it held.

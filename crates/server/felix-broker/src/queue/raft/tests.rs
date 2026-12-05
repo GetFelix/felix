@@ -297,6 +297,24 @@ impl Fixture {
         Ok(claimed.iter().map(|c| c.offset).collect())
     }
 
+    /// The records a default poll claims, with what each carries.
+    async fn claim(&self, max: usize) -> Vec<Claimed> {
+        self.groups
+            .poll_below(
+                &key(G),
+                &self.log,
+                || Ok(u64::MAX),
+                max,
+                Instant::now(),
+                None,
+                None,
+                DEFAULT_CLAIMS,
+                later(),
+            )
+            .await
+            .expect("poll")
+    }
+
     /// Poll for a client whose new groups get `new_claims`.
     async fn poll_creating(
         &self,
@@ -381,6 +399,22 @@ impl Fixture {
             .group(group)
             .map(|s| s.cursor)
     }
+}
+
+/// Each claim names the term the poll was served in, which is how the
+/// history checker tells two holders of one record in one term from two in
+/// different terms.
+#[tokio::test]
+async fn a_claim_carries_the_term_it_was_served_in() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let first = fx.claim(1).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].term, Some(TERM));
+    fx.fake().new_term();
+    let second = fx.claim(1).await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].term, Some(TERM + 1));
 }
 
 /// M1: a run of records that are not data is settled in the tracker alone,

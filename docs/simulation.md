@@ -410,7 +410,7 @@ sometimes another member, and ack most records, nack some, extend some and
 let a few lapse, while the usual faults move the leader. After the heal and
 once the writers stop, each group is polled through its leader and acked
 until nothing is owed or in flight, and the run records its dead letters. The
-history checker's rules 23 and 24 then judge the polls and settles
+history checker's rules 23 to 26 then judge the polls and settles
 ([history checker](history-checker.md)). A run without the variable draws what
 it did before groups.
 
@@ -428,10 +428,15 @@ records the no-regress rule could judge (`regress_coverage`), and a run that
 judged too few counts as having checked too little.
 `RaftSimConfig::stale_group_leader` serves polls from a
 member's applied state with no read index, which hands a deposed leader's
-stale records out again; a test shows rule 24 reports it. That run polls one
+stale records out again; a test shows rule 24 reports it.
+That run polls one
 record at a time and asks the cut-off leader once its successor serves the
 group, since a deposed leader can only hand out first deliveries (a redelivery
 writes, and cannot commit).
+`RaftSimConfig::forget_claims_mid_term` drops a leader's trackers while its
+term lasts. A `leader` group then hands records out again in the same term,
+which rule 25 reports; a `durable` group keeps its claims in the log and
+passes.
 
 ## The nightly sweep
 

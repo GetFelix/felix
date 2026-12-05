@@ -86,8 +86,10 @@ before B was invoked" means the same thing to every client.
 | 22 | No reused offsets | One offset of a list is held as two records by any two observations: the final read, a read from any broker, an event delivered to any subscriber, or the offset a `Quorum` append was acknowledged at |
 | 23 | Groups lose nothing (G1) | A consumer group the run drained was never handed, and did not dead-letter, an acknowledged append of its list (records retention removed are excused) |
 | 24 | Groups do not regress (G2) | A group hands out a record again after the ack of it and of every record below it was answered, and no seek or redrive came between |
+| 25 | One holder per term (G3) | A group hands one record to two clients while the first claim stood, and both polls were served in the same term |
+| 26 | Durable claims are exclusive (G4) | As 25 for a `durable` group, in any terms, allowing for the leader's clock slack |
 
-Rules 23 and 24 read the group operations of the history: every answered
+Rules 23 to 26 read the group operations of the history: every answered
 poll with the offsets it handed out, every ack, nack and extension with its
 outcome, and per drained group its dead letters. A record's own ack counts
 only when it was answered ok. G2 judges a delivery only of such a record. An
@@ -95,10 +97,26 @@ ack that timed out may have been written, so for the records above it G2 treats
 it as possibly acked and the chain of lower acks runs on through it; it never
 makes its own record judged. `regress_coverage` counts how many records the
 chain reached and how many of those G2 judged, so a run that checked little is
-visible. Group rules judge `Quorum` lists with a
+visible. Rules 23 and 24 judge `Quorum` lists with a
 final read, since the final read says which offset holds which value.
-`felix-sim` runs the group workload (`FELIX_SIM_GROUPS`, see
-[simulation](simulation.md)); the cluster campaign does not yet.
+
+Rules 25 and 26 need no list. Each delivery carries the term the broker
+served the poll in (the optional `term` of a group record, which clients
+ignore), and a claim window: it began no later than the poll's answer, and it
+stood at least the visibility timeout from the poll's start. The window ends
+early, never late, when a settle of that offset or a seek began first, so the
+rules only report claims that certainly stood together. A `leader` group may
+hand a record out again in a later term, since its claims are leader memory,
+so rule 25 reports only a pair in one term; a tracker dropped mid-term is what
+it catches. A `durable` group's claims are in the log, so rule 26 reports any
+overlapping pair, with the window's end pulled in by the leader's clock slack.
+
+The same operations come from two places. `felix-sim` runs the group workload
+(`FELIX_SIM_GROUPS`, see [simulation](simulation.md)), and the cluster
+campaign runs two group clients per list (`Campaign::with_groups`) beside the
+publishers, with the group drained after the heal. Both settings run in
+`tests/history`: `leader_held_group_claims_stay_single_holder_across_faults`
+and `durable_group_claims_stay_single_holder_across_faults`.
 
 Rule 8 leans on the order of the three looks. Every commit event the first
 read saw was committed before the state was read, so the state must be at

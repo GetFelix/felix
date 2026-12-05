@@ -406,6 +406,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                             skipped_before: held.tracker.skipped_before(offset),
                             publisher: record.publisher,
                             timestamp_micros: record.timestamp_micros,
+                            term: Some(fresh.term),
                         });
                     }
                     // A group, generation or trim record: nobody's work. Settled in

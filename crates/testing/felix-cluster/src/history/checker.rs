@@ -123,6 +123,12 @@ pub enum Rule {
     ///     of every record below it was answered, with no seek or redrive
     ///     between (G2).
     GroupNoRegress,
+    /// 25. A consumer group handed one record to two holders in one term
+    ///     while the first claim stood (G3).
+    GroupOneHolderPerTerm,
+    /// 26. A `durable` consumer group handed one record to two holders while
+    ///     the first claim stood, in any terms (G4).
+    GroupDurableExclusive,
     /// The final read has a hole, so the lost-write rule cannot be trusted.
     IncompleteFinalRead,
     /// The history itself is malformed: the recorder is wrong, not the broker.
@@ -217,6 +223,8 @@ impl Rule {
             Rule::OffsetReuse => "22 offset-reuse",
             Rule::GroupNoLoss => "23 group-no-loss",
             Rule::GroupNoRegress => "24 group-no-regress",
+            Rule::GroupOneHolderPerTerm => "25 group-one-holder-per-term",
+            Rule::GroupDurableExclusive => "26 group-durable-exclusive",
             Rule::IncompleteFinalRead => "incomplete-final-read",
             Rule::MalformedHistory => "malformed-history",
         }

@@ -1,15 +1,21 @@
-//! Rules 23 and 24: what a consumer group handed its consumers.
+//! Rules 23 to 26: what a consumer group handed its consumers.
 //!
 //! G1 (no loss): once the run drained a group, every acknowledged append of
 //! its list was delivered to it or dead-lettered, unless retention removed it.
 //! G2 (no regress): a record is not delivered again after its ack and every
 //! lower record's ack were answered, unless a seek or a redrive came between.
 //!
-//! Both read offsets, which a list's final read ties to the appended values.
+//! G3 (one holder per term): two deliveries of one offset with overlapping
+//! claim windows carry different terms.
+//! G4 (`durable` groups only): no two deliveries of one offset have
+//! overlapping claim windows, allowing for the leader's clock slack.
+//!
+//! G1 and G2 read offsets, which a list's final read ties to the appended
+//! values. G3 and G4 read the terms the broker named and need no list.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::super::group::{GroupAction, GroupName, GroupOutcome, Settle};
+use super::super::group::{ClaimTerms, GroupAction, GroupName, GroupOp, GroupOutcome, Settle};
 use super::super::model::{Action, AppendOutcome, Consistency, History, millis};
 use super::{Rule, Violation, malformed};
 
@@ -44,6 +50,9 @@ pub(super) fn check(history: &History, out: &mut Vec<Violation>) {
         };
         no_loss(history, name, &data, &acknowledged, out);
         no_regress(history, name, &data, out);
+    }
+    for (name, terms) in &history.groups.claims {
+        one_holder(history, name, terms, out);
     }
 }
 
@@ -249,6 +258,105 @@ fn no_regress(history: &History, name: &GroupName, data: &[(u64, u64)], out: &mu
                     millis(since)
                 ),
             });
+        }
+    }
+}
+
+/// One record handed out, and the span over which its claim certainly stood.
+struct Held<'a> {
+    op: &'a GroupOp,
+    term: Option<u64>,
+    /// The claim began no later than the poll's answer, and stood at least a
+    /// visibility timeout from the poll's start, unless a settle or a reset
+    /// began first. An extension would only lengthen it, so it is not used.
+    from: u64,
+    to: u64,
+}
+
+/// G3 and G4: deliveries of one offset whose claims stood together.
+fn one_holder(history: &History, name: &GroupName, terms: &ClaimTerms, out: &mut Vec<Violation>) {
+    let ops: Vec<&GroupOp> = history
+        .groups
+        .ops
+        .iter()
+        .filter(|op| &op.group == name)
+        .collect();
+    // When each offset was settled, and the group seeked or redriven, by the
+    // start of the operation, in order.
+    let mut settles: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut resets: Vec<u64> = Vec::new();
+    for op in &ops {
+        match &op.action {
+            GroupAction::Settle { offset, .. } => {
+                settles.entry(*offset).or_default().push(op.invoke)
+            }
+            GroupAction::Reset { .. } => resets.push(op.invoke),
+            GroupAction::Poll { .. } => {}
+        }
+    }
+    settles.values_mut().for_each(|times| times.sort_unstable());
+    resets.sort_unstable();
+    let mut by_offset: BTreeMap<u64, Vec<Held>> = BTreeMap::new();
+    for op in &ops {
+        let GroupAction::Poll { delivered } = &op.action else {
+            continue;
+        };
+        for delivery in delivered {
+            // The earliest thing that may have released or voided the claim.
+            let released = [
+                settles.get(&delivery.offset).map(Vec::as_slice),
+                Some(resets.as_slice()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|times| times.get(times.partition_point(|&at| at <= op.invoke)))
+            .copied()
+            .min();
+            // Only a durable claim is judged across leaders, whose clocks
+            // differ, so only its end is pulled in by the slack.
+            let slack = if terms.durable { terms.slack } else { 0 };
+            let lapses = (op.invoke + terms.visibility).saturating_sub(slack);
+            by_offset.entry(delivery.offset).or_default().push(Held {
+                op,
+                term: delivery.term,
+                from: op.complete,
+                to: released.map_or(lapses, |at| at.min(lapses)),
+            });
+        }
+    }
+    let mut reported = BTreeSet::new();
+    for (offset, held) in &by_offset {
+        for (i, a) in held.iter().enumerate() {
+            for b in &held[i + 1..] {
+                if !(a.from < b.to && b.from < a.to) {
+                    continue;
+                }
+                let same_term = a.term.is_some() && a.term == b.term;
+                let rule = match (same_term, terms.durable) {
+                    (true, _) => Rule::GroupOneHolderPerTerm,
+                    (false, true) => Rule::GroupDurableExclusive,
+                    (false, false) => continue,
+                };
+                if !reported.insert((*offset, rule)) {
+                    continue;
+                }
+                out.push(Violation {
+                    rule,
+                    list: name.list.clone(),
+                    ops: vec![],
+                    explanation: format!(
+                        "group {} handed offset {offset} to client {} (polled at {}) and to client \
+                         {} (polled at {}) while the first claim stood, in term {} and term {}",
+                        name.group,
+                        a.op.process,
+                        millis(a.op.invoke),
+                        b.op.process,
+                        millis(b.op.invoke),
+                        a.term.map_or("?".into(), |t| t.to_string()),
+                        b.term.map_or("?".into(), |t| t.to_string()),
+                    ),
+                });
+            }
         }
     }
 }

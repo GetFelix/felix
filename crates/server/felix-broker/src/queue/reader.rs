@@ -427,6 +427,7 @@ impl GroupReader {
                             skipped_before,
                             publisher: record.publisher,
                             timestamp_micros: record.timestamp_micros,
+                            term: None,
                         })
                     }
                     // The offset is below the tail and yet holds nothing. Give
@@ -1276,6 +1277,8 @@ pub struct Claimed {
     pub publisher: Option<bytes::Bytes>,
     /// When the record was appended, in microseconds since the Unix epoch.
     pub timestamp_micros: u64,
+    /// The term of leading the shard this poll was served in, on a Raft shard.
+    pub term: Option<u64>,
 }
 
 #[cfg(test)]
