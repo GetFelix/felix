@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796462212179,
+  "lastUpdate": 1796463133686,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80912,6 +80912,58 @@ window.BENCHMARK_DATA = {
             "range": "41312.34",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1676377.29\nmean: 1672559.77\nstdev: 41312.34\ncv: 2.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5bc4031d8e4d56e7342ab975844002c8c420c036",
+          "message": "fix(groups): a restored claim is not a delivery since a redrive (#3653) (#3668)\n\n* fix(groups): a restored claim is not a delivery since a redrive (#3653)\n\nA poll of a redriven record can give up waiting for its Claim after\nappending it: it unclaims the record and the consumer gets an error, but\nthe entry still commits. The next leader restored that claim and counted\nit as a delivery since the redrive, so an ack from before the dead letter\npassed and wrote FinishRedrive with no delivery. The tracker now counts\nonly its own hand-outs: a count above the one it was rebuilt with from\nthe table. Leader memory only; the apply path is unchanged.\n\nMemory groups (GroupReader::ack) took the same stale ack with no check.\nThey now refuse it with GroupClaimLapsed too.\n\nThe spec models a poll that gives up after its entries are appended\n(GiveUpPoll, bounded by MaxGiveUps), checks RedriveDelivered against\nhistory only, and gates the rule with CountOwnDeliveries.\nFelixRaftGroupsRestoredClaimDelivers (FALSE) is expected to fail\nRedriveDelivered; FelixRaftGroupsPollGivesUp (TRUE) to pass.\n\nTests, each failing with its fix reverted:\na_restored_claim_whose_poll_gave_up_is_not_a_delivery (queue/raft) and\na_stale_ack_of_a_redriven_record_is_refused (queue/reader).\n\nSpec-Affected: FelixRaftGroups gains GiveUpPoll and CountOwnDeliveries; RedriveDelivered reads history only\n\n* spec(groups): give the restored-claim configs room for the dead letter's advance (#3653)\n\nThe claim after a redrive waits for the advance the dead letter decided,\nso the trace needs six entries; at five TLC found no violation.\n\nSpec-Affected: FelixRaftGroupsRestoredClaimDelivers and FelixRaftGroupsPollGivesUp run with MaxLog = 6\n\n* spec(groups): cover a retry and the leader-held setting after a give-up; docs name the reclaim case (#3653)\n\nFelixRaftGroupsPollGivesUpRetry (durable, two attempts, seven entries)\nreaches a redelivery above the rebuilt count and its ack.\nFelixRaftGroupsPollGivesUpLeader gives up a leader-held retry whose\nattempts entry commits. The docs say a claim handed back on reconnect is\nnot a new delivery, and word the rule for memory groups too.\n\nSpec-Affected: two passing FelixRaftGroups configs, FelixRaftGroupsPollGivesUpRetry and FelixRaftGroupsPollGivesUpLeader\n\n* spec(groups): a poll after a give-up waits for its own entry, not an equal one (#3653)\n\nFelixRaftGroupsPollGivesUpRetry failed AttemptsKept on a model artifact:\nafter a give-up the next poll wrote a claim equal to the given-up one,\nwas answered by that entry's apply, and its own copy landed after a later\nretry's claim, lowering the table's count. The code waits for its own\nproposal's index. Hand-out entries now carry the give-up count, as they\ncarry the redrive round.\n\nSpec-Affected: FelixRaftGroups claim and attempts entries carry g, the give-ups so far",
+          "timestamp": "2026-12-05T09:25:15Z",
+          "tree_id": "d2edf3f075f7dc3c1edae85cd00305cc6592ab92",
+          "url": "https://github.com/GetFelix/felix/commit/5bc4031d8e4d56e7342ab975844002c8c420c036"
+        },
+        "date": 1796463133026,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 431258.46,
+            "range": "25475.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 431258.46\nmean: 427708.84\nstdev: 25475.67\ncv: 5.96%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 431258.46,
+            "range": "25475.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 431258.46\nmean: 427708.84\nstdev: 25475.67\ncv: 5.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 99982.42,
+            "range": "3626.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 99982.42\nmean: 99663.09\nstdev: 3626.99\ncv: 3.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 999824.16,
+            "range": "36269.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 999824.16\nmean: 996630.85\nstdev: 36269.96\ncv: 3.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
