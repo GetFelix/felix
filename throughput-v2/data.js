@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796426327277,
+  "lastUpdate": 1796451268364,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80808,6 +80808,58 @@ window.BENCHMARK_DATA = {
             "range": "6207.77",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 831765.06\nmean: 831175.30\nstdev: 6207.77\ncv: 0.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c9579ee45cf2028d97b1800ce08b25762cfa340",
+          "message": "raft: refuse a conditional write before it is appended (#3498, #3535) (#3555)\n\n* design: refuse a Raft conditional publish before it is appended (#3498)\n\nSpec-Unaffected: design document only\n\n* design(#3498): record the decisions, the batching cost and the leader id type\n\nSpec-Unaffected: design document only\n\n* design(#3498): a refusal keeps the ring, never times out as unknown, and the model's mismatch check bites\n\nSpec-Unaffected: design document only\n\n* spec(raft): a conditional publish refused before it is appended, in FelixRaftCond (#3498)\n\nAdds RaftCore's last-log-id precondition (Pre), a backstop switch, the\nrefusal answer after the checked log commits, RefusedNeverAppended and\nMismatchCommitted, two broken twins (a merged write, an early answer) and a\nwitness that a refusal is answered.\n\n* spec(raft): the precondition refuses only real misses, and expect_leader is checked across a term change (#3498)\n\nThe propose queue now keeps each write's admission term across a change of\nterm. RefusedOnlyOnMismatch, a witness that a conditional publish is\nanswered ok, and two twins: a check that never matches and one without\nexpect_leader, both violating RefusedOnlyOnMismatch.\n\n* spec(raft): three terms for the stale-term twin, and three-term precondition configs (#3498)\n\nA member that led term 1 leads again only after another term, so the stale\ntwin needs MaxTerm 3 to reach a write admitted at term 1.\n\n* spec(raft): plainer comments on the precondition configs (#3498)\n\n* spec(raft): smaller three-term precondition configs, each with a stale-term twin at its size (#3498)\n\n* spec(raft): measured weights for the precondition configs (#3498)\n\n* spec(raft): measured weights for the three-term precondition configs (#3498)\n\n* raft: refuse a conditional write before it is appended (#3498, #3535)\n\nThe propose task sends each conditional publish, commit and head trim as a\nwrite of its own with WriteOption::expect_last_log_id(term, expected - 1)\nbeside expect_leader(term). openraft checks both in the step that appends,\nso a refused write appends nothing and takes no offset. A mismatch is\nanswered offset_mismatch once the entry the log ended at commits in that\nterm, else NotAppended (also at the deadline). The broker holds a refusal\nas HeldBatch::refused, which keeps the replay ring. blank_at stays as a\nbackstop; felix_broker_raft_conditional_backstop_blanks_total counts it.\n\nDocs: per-shard-raft, protocol, semantics, docs-site pages and metrics,\nfelix-client ConditionalWrite::Refused (#3535), changelog fragment.\n\nSpec-Unaffected: implements FelixRaftCondPrecondition; the model is #3553.\n\n* raft: refusal docs say nothing is appended; a test that fires the backstop (#3498)\n\n* docs: refresh line citations in the precondition design (#3498)\n\n* test: a refused conditional write takes no offset in cluster and service tests (#3498)\n\n* docs: cite the term check, not the method, for a conditional write's term\n\nSpec-Unaffected: doc citation only",
+          "timestamp": "2026-12-05T06:06:56Z",
+          "tree_id": "b0edcf22678e0d76399513411ca0ca57c640214c",
+          "url": "https://github.com/GetFelix/felix/commit/1c9579ee45cf2028d97b1800ce08b25762cfa340"
+        },
+        "date": 1796451267594,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 544028.76,
+            "range": "31532.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544028.76\nmean: 534183.61\nstdev: 31532.26\ncv: 5.90%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 544028.76,
+            "range": "31532.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544028.76\nmean: 534183.61\nstdev: 31532.26\ncv: 5.90%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129849.51,
+            "range": "2549.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129849.51\nmean: 129561.32\nstdev: 2549.56\ncv: 1.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1298495.08,
+            "range": "25495.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1298495.08\nmean: 1295613.16\nstdev: 25495.61\ncv: 1.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
