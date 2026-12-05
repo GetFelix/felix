@@ -273,7 +273,7 @@ async fn a_truncation_below_the_first_index_is_refused() {
         err.to_string().contains("below the log's first index"),
         "{err}"
     );
-    assert_eq!(store.tail_now(), 5);
+    assert_eq!(store.tail_index_now(), 5);
     assert_eq!(
         store.inner.log.read().last_held().map(|last| last.index),
         Some(4)
@@ -282,7 +282,34 @@ async fn a_truncation_below_the_first_index_is_refused() {
         .truncate(3)
         .await
         .expect("a truncation at the first index");
-    assert_eq!(store.tail_now(), 3);
+    assert_eq!(store.tail_index_now(), 3);
+}
+
+/// **Each position has an index form and an offset form.** The offset
+/// forms come from the frames themselves, so they follow the log through
+/// appends, a commit, a sync, a purge and a reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn positions_are_reported_as_indexes_and_as_offsets() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 6).await;
+    store.sync().await.expect("sync");
+    RaftStore::save_committed(&store, 3, 1)
+        .await
+        .expect("commit");
+    // Every entry takes one offset, so each pair is equal.
+    assert_eq!(RaftStore::tail_index_now(&store), 6);
+    assert_eq!(RaftStore::tail_offset_now(&store), 6);
+    assert_eq!(store.committed_next_index(), 4);
+    assert_eq!(store.committed_offset(), 4);
+    assert_eq!(store.durable_next_index(), 6);
+    assert_eq!(store.durable_offset(), 6);
+    assert_eq!(RaftStore::next_offset_after(&store, 2), 3);
+    assert_eq!(RaftStore::next_offset_after(&store, 5), 6);
+
+    store.trim_before(2).await.expect("purge");
+    assert_eq!(RaftStore::base_index(&store), 0);
+    assert_eq!(RaftStore::base_offset(&store), 0);
 }
 
 /// **A truncation below the commit is refused**, as a record log refuses
@@ -310,9 +337,9 @@ async fn a_truncation_below_the_commit_is_refused() {
         ),
         "{err}"
     );
-    assert_eq!(store.tail_now(), 6);
+    assert_eq!(store.tail_index_now(), 6);
     store.truncate(4).await.expect("a truncation at the commit");
-    assert_eq!(store.tail_now(), 4);
+    assert_eq!(store.tail_index_now(), 4);
 }
 
 /// **A roll during an fsync does not let the bound pass what was synced.**

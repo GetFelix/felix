@@ -135,5 +135,5 @@ async fn a_stream_write_or_cut_is_refused() {
     put(&store, 0, 2).await;
     assert!(AppendOnlyLog::append(&store, &[]).await.is_err());
     assert!(AppendOnlyLog::truncate(&store, 1).await.is_err());
-    assert_eq!(store.tail_now(), 2);
+    assert_eq!(store.tail_index_now(), 2);
 }

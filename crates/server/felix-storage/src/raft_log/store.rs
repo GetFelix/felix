@@ -22,8 +22,10 @@ pub(crate) type Appended<P> = std::result::Result<Option<(P, Vec<AppendRecord>)>
 
 /// A log of records that a Raft log can live in.
 ///
-/// Positions are record offsets, which equal Raft indexes. An append is
-/// readable when it returns and durable once a flush covers it, and a
+/// An entry has an index and a record offset, kept apart in every call:
+/// methods named `index` count entries, those named `offset` count records.
+/// They are equal while every entry holds one record, and the offset forms
+/// assert it where a later change breaks it. An append is readable when it returns and durable once a flush covers it, and a
 /// flush always covers a prefix of the log.
 pub trait RaftStore: Clone + Send + Sync + 'static {
     /// An append that was written and not yet known to be durable.
@@ -36,11 +38,21 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     fn fsync_mode(&self) -> FsyncMode;
     fn segment_size_bytes(&self) -> u64;
 
-    /// Where the oldest segment starts.
+    /// The index the oldest segment starts at.
+    fn base_index(&self) -> u64;
+    /// The offset the oldest segment starts at. Equal to
+    /// [`Self::base_index`] while every entry takes one offset.
     fn base_offset(&self) -> Offset;
-    /// The offset the next record gets.
-    fn tail_now(&self) -> Offset;
+    /// The index the next entry gets.
+    fn tail_index_now(&self) -> u64;
+    fn tail_index(&self) -> impl Future<Output = Result<u64>> + Send;
+    /// The offset the next record gets. Equal to [`Self::tail_index_now`]
+    /// while every entry takes one offset.
+    fn tail_offset_now(&self) -> Offset;
     fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send;
+    /// The offset after the entry at `index`, which the log holds and has
+    /// not cut. Equal to `index + 1` while every entry takes one offset.
+    fn next_offset_after(&self, index: u64) -> Offset;
     /// Counts cuts and restarts: a read that sees it change may have joined
     /// records from before one to records from after it.
     fn cuts(&self) -> u64;
@@ -86,11 +98,17 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
 
     /// Remove every record at `offset` and after, durably.
     fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send;
-    /// Drop every record and start again at `base`.
-    fn reset_to(&self, base: Offset) -> impl Future<Output = Result<()>> + Send;
-    /// Keep every record and continue at `first`, past the tail: a re-form
-    /// epoch's start.
-    fn open_gap(&self, first: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// Drop every record and start again at entry `index`, whose first
+    /// record has offset `offset`.
+    fn reset_to(&self, index: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// Keep every record and continue at entry `first_index`, whose first
+    /// record has offset `first_offset`, past the tail: a re-form epoch's
+    /// start.
+    fn open_gap(
+        &self,
+        first_index: u64,
+        first_offset: Offset,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Remove segments wholly below `before`.
     fn trim_before(&self, before: Offset) -> impl Future<Output = Result<()>> + Send;
 
@@ -136,16 +154,34 @@ impl RaftStore for DiskLog {
         self.config().segment_size_bytes
     }
 
+    // A record log is one record per entry at offset = index: only the
+    // control plane's metadata log, which never separates the two.
+    fn base_index(&self) -> u64 {
+        DiskLog::base_offset(self)
+    }
+
     fn base_offset(&self) -> Offset {
         DiskLog::base_offset(self)
     }
 
-    fn tail_now(&self) -> Offset {
+    fn tail_index_now(&self) -> u64 {
+        DiskLog::tail_now(self)
+    }
+
+    fn tail_index(&self) -> impl Future<Output = Result<u64>> + Send {
+        AppendOnlyLog::tail_offset(self)
+    }
+
+    fn tail_offset_now(&self) -> Offset {
         DiskLog::tail_now(self)
     }
 
     fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send {
         AppendOnlyLog::tail_offset(self)
+    }
+
+    fn next_offset_after(&self, index: u64) -> Offset {
+        index + 1
     }
 
     fn cuts(&self) -> u64 {
@@ -221,13 +257,14 @@ impl RaftStore for DiskLog {
         AppendOnlyLog::truncate(self, offset)
     }
 
-    fn reset_to(&self, base: Offset) -> impl Future<Output = Result<()>> + Send {
-        DiskLog::reset_to(self, base)
+    fn reset_to(&self, index: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+        debug_assert_eq!(offset, index, "a record log's offset is its index");
+        DiskLog::reset_to(self, index)
     }
 
     /// Refused: a record log is only the control plane's metadata log,
     /// which never re-forms. Re-formed groups live in frame stores.
-    async fn open_gap(&self, _first: Offset) -> Result<()> {
+    async fn open_gap(&self, _first_index: u64, _first_offset: Offset) -> Result<()> {
         Err(crate::StorageError::Unsupported(
             "a record log takes no re-form gap",
         ))

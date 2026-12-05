@@ -89,7 +89,7 @@ where
             let cuts = log.cuts();
             let shown = self.shared.first_index();
             let first = if below_purged {
-                log.base_offset()
+                log.base_index()
             } else {
                 shown
             };
@@ -120,7 +120,7 @@ where
                 }
                 // Memory holds the log's newest entries, so past them
                 // there is nothing for the segments to add.
-                if !whole || next >= log.tail_now() {
+                if !whole || next >= log.tail_index_now() {
                     return Ok(entries);
                 }
             }

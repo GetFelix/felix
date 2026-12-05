@@ -16,15 +16,25 @@ use tokio::sync::oneshot;
 use super::LogPoint;
 #[cfg(doc)]
 use super::{EntryCodec, LogPositions};
+use crate::log::Offset;
 
 /// Rides on a proposed command, in memory only. See
 /// [`EntryCodec::written_token`].
 ///
 /// A clone is the same token, and it resolves once.
 #[derive(Clone)]
-pub struct WrittenToken(Arc<parking_lot::Mutex<Option<oneshot::Sender<LogPoint>>>>);
+pub struct WrittenToken(Arc<parking_lot::Mutex<Option<oneshot::Sender<WrittenPoint>>>>);
 
-/// Resolves to the index and term a token's entry was written at.
+/// Where a token's entry was written: its log point, and the offset after
+/// the entry's last record, which is the next entry's base offset. Equal to
+/// `point.index + 1` while every entry takes one offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrittenPoint {
+    pub point: LogPoint,
+    pub next_offset: Offset,
+}
+
+/// Resolves to the index, term and next offset a token's entry was written at.
 ///
 /// Written is not flushed and not committed: a power cut can take the
 /// entry, and a later leader can cut it and give the index to another
@@ -35,7 +45,7 @@ pub struct WrittenToken(Arc<parking_lot::Mutex<Option<oneshot::Sender<LogPoint>>
 /// dropped before it reached the log, or its append failed. An append that
 /// fails part way may have written it all the same, so `None` is an unknown
 /// outcome, not a promise that the entry is absent.
-pub struct WrittenAt(oneshot::Receiver<LogPoint>);
+pub struct WrittenAt(oneshot::Receiver<WrittenPoint>);
 
 impl WrittenToken {
     /// A token, and the future its append resolves.
@@ -47,7 +57,7 @@ impl WrittenToken {
         )
     }
 
-    pub(super) fn resolve(&self, at: LogPoint) {
+    pub(super) fn resolve(&self, at: WrittenPoint) {
         if let Some(sender) = self.0.lock().take() {
             // The proposer may have stopped waiting.
             let _ = sender.send(at);
@@ -62,7 +72,7 @@ impl fmt::Debug for WrittenToken {
 }
 
 impl Future for WrittenAt {
-    type Output = Option<LogPoint>;
+    type Output = Option<WrittenPoint>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.0).poll(cx).map(Result::ok)
