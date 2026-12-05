@@ -1462,11 +1462,13 @@ impl ShardStore for DurableShardStore {
         // broker reaches; opening a stream log here would create an empty
         // directory nothing reads.
         if key.kind == ShardKind::Cache {
+            mm::record_durable_open("cache");
             return self.open_cache(key, generation, incarnation).await;
         }
         if self.in_memory_stream(key).await {
             return Ok(());
         }
+        mm::record_durable_open("stream");
         // Recovery happens here: validating the tail and rebuilding indexes is
         // exactly the cost the `Opening` phase is holding writes back for.
         let log = self.open_stream_log(key, incarnation).await?;

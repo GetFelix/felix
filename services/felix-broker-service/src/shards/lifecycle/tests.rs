@@ -2,6 +2,7 @@
 use super::*;
 
 mod cache_incarnation;
+mod durable_opens;
 mod held_open;
 mod in_memory;
 mod off_runtime;

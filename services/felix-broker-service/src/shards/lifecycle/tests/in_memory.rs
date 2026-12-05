@@ -41,7 +41,10 @@ async fn empty_broker(dir: &std::path::Path) -> std::sync::Arc<felix_broker::Bro
 
 /// [`empty_broker`] with `orders` registered on two shards. Registering
 /// opens a durable stream's shard 0 and leaves shard 1 to its placement.
-async fn broker(dir: &std::path::Path, durable: bool) -> std::sync::Arc<felix_broker::Broker> {
+pub(super) async fn broker(
+    dir: &std::path::Path,
+    durable: bool,
+) -> std::sync::Arc<felix_broker::Broker> {
     let broker = empty_broker(dir).await;
     broker
         .register_stream(
@@ -63,7 +66,7 @@ fn storage(broker: &felix_broker::Broker) -> std::sync::Arc<felix_broker::Durabl
     std::sync::Arc::new(broker.durable_storage().expect("storage").clone())
 }
 
-fn store(broker: &std::sync::Arc<felix_broker::Broker>) -> DurableShardStore {
+pub(super) fn store(broker: &std::sync::Arc<felix_broker::Broker>) -> DurableShardStore {
     DurableShardStore::new(storage(broker))
         .with_ballots("broker-a")
         .with_generation_starts(GenerationStarts {

@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use felix_cluster::{Cluster, ClusterConfig, Fault, StreamSpec};
+use felix_cluster::{CacheSpec, Cluster, ClusterConfig, Fault, StreamSpec};
 use felix_wire::{AckMode, ErrorCode, RetryClass};
 use serial_test::serial;
 
@@ -4143,6 +4143,49 @@ async fn a_raft_move_cut_short_by_kills_keeps_what_was_acknowledged() {
         )
         .await;
         assert_eq!(stopped, 0.0, "{node} stopped a group");
+    }
+    cluster.shutdown().await;
+}
+
+/// **Raft takes every durable shard, so the lifecycle never opens one.** A
+/// durable stream, a cache and an in-memory stream run side by side. The
+/// lifecycle's own durable open path (`DurableShardStore::open`) is what
+/// #3362 proposes to remove, and this is the evidence it is unreachable: its
+/// counter stays at zero on every broker while the shards serve.
+#[tokio::test]
+#[serial]
+async fn the_lifecycle_opens_no_durable_shard_on_raft() {
+    if !opted_in() {
+        return;
+    }
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![
+            StreamSpec::quorum(STREAM, 1, 3),
+            StreamSpec::new("scratch", 1).in_memory(),
+        ],
+        caches: vec![CacheSpec::quorum("sessions", 1, 3)],
+        broker_env: vec![engine("raft")],
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    let nodes = cluster.node_ids();
+    leader_among(&cluster, &nodes).await;
+    cluster
+        .wait_for_every_cache_member_level("sessions", ELECTED_WITHIN)
+        .await
+        .expect("the cache's group forms");
+
+    for node in &nodes {
+        let opens = cluster
+            .metric(node, "felix_broker_shard_lifecycle_durable_opens_total")
+            .await
+            .expect("scrape");
+        assert!(
+            opens.is_none_or(|opens| opens == 0.0),
+            "{node}: the lifecycle opened a durable shard on Raft ({opens:?})"
+        );
     }
     cluster.shutdown().await;
 }

@@ -17,6 +17,11 @@ pub const STALE_EVENTS_TOTAL: &str = "felix_broker_shard_stale_events_total";
 /// believes is placed here is not being served.
 pub const OPEN_FAILURES_TOTAL: &str = "felix_broker_shard_open_failures_total";
 
+/// Opens of a durable stream or cache shard by the lifecycle's own store.
+/// Raft takes every durable shard, so this stays at zero in a cluster; it
+/// exists to show that before the open path is removed (#3362).
+pub const DURABLE_OPENS_TOTAL: &str = "felix_broker_shard_lifecycle_durable_opens_total";
+
 /// Seconds from this broker first seeing itself named as a shard's
 /// destination to serving it: the whole move, copy included.
 pub const MOVE_SECONDS: &str = "felix_broker_shard_move_seconds";
@@ -45,6 +50,10 @@ const ALL_PHASES: [Phase; 6] = [
 
 pub fn record_transition(from: Phase, to: Phase) {
     metrics::counter!(TRANSITIONS_TOTAL, "from" => from.label(), "to" => to.label()).increment(1);
+}
+
+pub fn record_durable_open(kind: &'static str) {
+    metrics::counter!(DURABLE_OPENS_TOTAL, "kind" => kind).increment(1);
 }
 
 pub fn record_stale_event() {

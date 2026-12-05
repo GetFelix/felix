@@ -1,0 +1,1 @@
+- `felix_broker_shard_lifecycle_durable_opens_total{kind}` counts durable shards opened by the shard lifecycle's own store. Raft takes every durable shard, so it stays at zero; it is the evidence for removing that open path (#3362).
