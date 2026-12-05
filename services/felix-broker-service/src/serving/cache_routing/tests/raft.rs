@@ -212,7 +212,6 @@ async fn a_raft_cache_write_at_another_term_is_refused() {
         None,
         0,
         term + 1,
-        None,
     )
     .await
     .expect_err("written at a term it was not routed at");
@@ -406,7 +405,6 @@ async fn a_cache_write_before_its_member_opens_is_refused() {
         None,
         0,
         0,
-        None,
     )
     .await
     .expect_err("a put went to the hybrid's store");

@@ -159,7 +159,7 @@ struct Owner {
 }
 
 impl Owner {
-    async fn new(node_id: &str, generation: u64, servable: bool) -> Self {
+    async fn new(node_id: &str, generation: u64) -> Self {
         let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
         broker.register_tenant(TENANT).await.expect("tenant");
         broker
@@ -176,19 +176,19 @@ impl Owner {
             "us-west-2",
             RegionRouter::new("us-west-2".to_string()),
         ));
-        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router), Arc::default()));
+        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
         let owner = Self {
             broker,
             ingress,
             router,
         };
-        owner.assign(node_id, generation, servable, &[]);
+        owner.assign(node_id, generation, &[]);
         owner
     }
 
-    /// Point the router at `leader` for this shard, and say whether this broker
-    /// has the shard open.
-    fn assign(&self, leader: &str, generation: u64, servable: bool, nodes: &[(&str, SocketAddr)]) {
+    /// Point the router at `leader` for this shard. No engine runs it here, so
+    /// this broker never serves it.
+    fn assign(&self, leader: &str, generation: u64, nodes: &[(&str, SocketAddr)]) {
         let assignments: HashMap<ShardKey, ShardAssignment> = [(
             shard_key(),
             ShardAssignment {
@@ -221,17 +221,6 @@ impl Owner {
         let nodes = catalog(nodes);
         self.router
             .publish(routing_table_from(&assignments, &nodes), &nodes);
-        // What the shard lifecycle does when it activates or leaves a shard.
-        if servable {
-            self.ingress.fence().open(&shard_key(), generation);
-        } else {
-            self.ingress.fence().close(&shard_key());
-        }
-        self.ingress.publish_servable(if servable {
-            [(shard_key(), generation)].into_iter().collect()
-        } else {
-            Default::default()
-        });
     }
 
     fn handler(&self, advertise_addr: &str) -> Arc<ForwardingHandler> {
@@ -298,7 +287,7 @@ fn target(addr: SocketAddr, generation: u64) -> ForwardTarget {
 /// owner and acknowledged back through the ingress broker.
 #[tokio::test]
 async fn a_forwarded_publish_is_written_by_the_owner() {
-    let owner = Owner::new(OWNER, 1, true).await;
+    let owner = Owner::new(OWNER, 1).await;
     // Subscribed before the forward, so a delivery proves the owner applied it
     // rather than merely answering.
     let mut subscription = owner
@@ -340,7 +329,7 @@ async fn a_forwarded_publish_is_written_by_the_owner() {
 /// The owner must refuse: it may already have lost the shard.
 #[tokio::test]
 async fn an_owner_behind_the_requester_refuses_rather_than_writing() {
-    let owner = Owner::new(OWNER, 1, true).await;
+    let owner = Owner::new(OWNER, 1).await;
     let mut subscription = owner
         .broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
@@ -380,7 +369,7 @@ async fn an_owner_behind_the_requester_refuses_rather_than_writing() {
 /// The shard moved. The owner answers with where it went rather than writing.
 #[tokio::test]
 async fn a_broker_that_no_longer_owns_the_shard_redirects() {
-    let owner = Owner::new(OWNER, 1, true).await;
+    let owner = Owner::new(OWNER, 1).await;
     let listener = Listener::start(OWNER, owner.handler("10.0.0.5:7000"));
     let pool = pool();
 
@@ -388,7 +377,6 @@ async fn a_broker_that_no_longer_owns_the_shard_redirects() {
     owner.assign(
         "broker-c",
         2,
-        false,
         &[("broker-c", "127.0.0.1:9".parse().expect("addr"))],
     );
 
@@ -627,7 +615,7 @@ async fn a_lost_answer_is_reported_as_indeterminate_and_never_retried() {
         }
     }
 
-    let owner = Owner::new(OWNER, 1, true).await;
+    let owner = Owner::new(OWNER, 1).await;
     let mut subscription = owner
         .broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
@@ -717,7 +705,7 @@ async fn an_unreachable_owner_fails_without_sending() {
 /// acknowledge a write against a log it has not recovered.
 #[tokio::test]
 async fn an_owner_that_has_not_opened_the_shard_refuses() {
-    let owner = Owner::new(OWNER, 1, false).await;
+    let owner = Owner::new(OWNER, 1).await;
     let listener = Listener::start(OWNER, owner.handler("10.0.0.5:7000"));
     let pool = pool();
 
@@ -748,7 +736,7 @@ async fn an_owner_that_has_not_opened_the_shard_refuses() {
 /// all -- sends.
 #[tokio::test]
 async fn a_forward_the_client_was_not_entitled_to_is_refused_by_the_owner() {
-    let owner = Owner::new(OWNER, 1, true).await;
+    let owner = Owner::new(OWNER, 1).await;
     let mut subscription = owner
         .broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)

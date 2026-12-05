@@ -31,7 +31,7 @@ fn leading_both_shards() -> Arc<IngressRouter> {
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let ingress = Arc::new(IngressRouter::new(Arc::clone(&router), Arc::default()));
+    let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
     let assignments: std::collections::HashMap<ShardKey, ShardAssignment> = (0..2)
         .map(|shard| {
             (
@@ -65,10 +65,6 @@ fn leading_both_shards() -> Arc<IngressRouter> {
         .collect();
     let nodes = std::collections::HashMap::new();
     router.publish(routing_table_from(&assignments, &nodes), &nodes);
-    for shard in 0..2 {
-        ingress.fence().open(&shard_key(shard), 1);
-    }
-    ingress.publish_servable((0..2).map(|shard| (shard_key(shard), 1)).collect());
     ingress
 }
 

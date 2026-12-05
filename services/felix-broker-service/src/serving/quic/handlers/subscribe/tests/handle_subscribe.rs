@@ -937,29 +937,6 @@ async fn assert_refused(
     Ok(())
 }
 
-/// **A subscribe that lands after a shard's readers were ended is refused.**
-/// The lifecycle closes the fence and ends the readers before this broker's
-/// routes catch up, so for a moment the routes still admit a subscribe. One
-/// registered then was never ended: it sat on a broker that no longer
-/// receives the shard's writes and delivered nothing more.
-#[tokio::test]
-async fn a_subscribe_after_the_readers_were_ended_is_refused() -> Result<()> {
-    use crate::test_support::leader::{self, Leader};
-
-    let mut fixture = Leader::start().await;
-    let key = leader::stream_key(leader::DURABLE);
-    fixture.fence_move(&key);
-    fixture
-        .broker
-        .end_subscriptions(leader::TENANT, leader::NAMESPACE, leader::DURABLE, 0, None)
-        .await;
-    // The window: the routes still say the shard is served here.
-    assert!(admitted(&fixture));
-
-    let answer = subscribe_after_admission(&fixture).await?;
-    assert_refused(&fixture, answer, "stopped being served here").await
-}
-
 /// **A lease lapse between admission and registration still reaches the
 /// subscriber.** The lapse ends the readers registered at that moment, once.
 /// A subscribe admitted while the lease held but registered after that ending

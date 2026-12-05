@@ -2,7 +2,7 @@
 //!
 //! A cache read treats an expired entry as absent, but a watch only hears
 //! about what reaches the log. The shard's leader therefore writes the
-//! delete, through the same fence a client's write takes, and replication
+//! delete, and replication
 //! carries it to the followers like any other record.
 
 use std::sync::Arc;
@@ -13,8 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use felix_storage::StorageApi;
 
-use crate::shards::lifecycle::fence::FenceGuard;
-use crate::shards::routing::{Dispatch, IngressRouter};
+use crate::shards::routing::IngressRouter;
 use crate::shards::{ShardKey, ShardKind};
 
 /// How often due entries are looked for. A watcher hears of an expiry at most
@@ -43,7 +42,13 @@ pub(super) async fn run(
 }
 
 /// One pass over the cache shards open here.
+///
+/// A cluster member writes none: its cache shards are Raft groups, whose
+/// leader expires them.
 pub(crate) async fn expire_once(broker: &Broker, ingress: Option<&IngressRouter>) {
+    if ingress.is_some() {
+        return;
+    }
     let cache = broker.cache();
     for (tenant_id, namespace, name, shard) in cache.open_shards() {
         let key = ShardKey {
@@ -53,37 +58,12 @@ pub(crate) async fn expire_once(broker: &Broker, ingress: Option<&IngressRouter>
             shard,
             kind: ShardKind::Cache,
         };
-        // A follower's copy is written by its leader, and a write here would
-        // be one the leader never made.
-        let Dispatch::Local { generation } = ingress
-            .map_or(Dispatch::Local { generation: 0 }, |ingress| {
-                ingress.dispatch(&key)
-            })
-        else {
-            continue;
-        };
-        let fenced = match ingress {
-            Some(ingress) => match ingress.admit(&key, generation) {
-                Ok(guard) => Some((ingress, guard)),
-                Err(_) => continue,
-            },
-            None => None,
-        };
-        let still_leading = || {
-            fenced
-                .as_ref()
-                .is_none_or(|(ingress, guard)| still_leads(ingress, guard))
-        };
-        expire_shard(cache, &key, &still_leading).await;
+        expire_shard(cache, &key).await;
     }
 }
 
-/// Write one shard's due deletes while `still_leading` holds.
-async fn expire_shard(
-    cache: &(dyn StorageApi + Send),
-    key: &ShardKey,
-    still_leading: &(dyn Fn() -> bool + Send + Sync),
-) {
+/// Write one shard's due deletes.
+async fn expire_shard(cache: &(dyn StorageApi + Send), key: &ShardKey) {
     if let Err(err) = cache
         .expire_due(
             &key.tenant_id,
@@ -91,7 +71,7 @@ async fn expire_shard(
             &key.stream,
             key.shard,
             PER_SHARD,
-            still_leading,
+            &|| true,
         )
         .await
     {
@@ -102,13 +82,6 @@ async fn expire_shard(
             "could not write the deletes for expired cache entries",
         );
     }
-}
-
-/// Checked before each delete, not once per pass: a pass can write up to
-/// [`PER_SHARD`] records, and each must be one a client write would still be
-/// let through for. A closed fence or a lapsed lease ends the pass.
-fn still_leads(ingress: &IngressRouter, guard: &FenceGuard) -> bool {
-    guard.still_open() && ingress.require_lease().is_ok()
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
-//! A cluster member leading one shard of each kind, with its write fence open
-//! and the shards in the servable set, as the old shard lifecycle left them.
+//! A broker with one shard of each kind registered, and an ingress router
+//! whose routes name it the leader of all of them.
 //!
-//! [`Leader::fence_move`] closes it the way a move does, and leaves the
-//! servable set the ingress router reads untouched. That is the window every
-//! write-fence test is about: admission still says the shard is served here,
-//! and only the fence can refuse the write.
+//! No engine has taken the shards, so the router answers `NotReady` for each:
+//! a cluster member serves a shard only through the Raft engine. A test that
+//! needs to write through the broker's own paths builds its context with no
+//! router, as a single-node broker has.
 
 use felix_common::random::HashMap;
 use std::sync::Arc;
@@ -16,9 +16,8 @@ use felix_storage::LogCache;
 use felix_storage::log::{FsyncMode, LogConfig};
 use tempfile::TempDir;
 
-use crate::shards::lifecycle::fence::ShardFence;
 use crate::shards::routing::hold::MoveHold;
-use crate::shards::routing::{IngressRouter, ServableShards, routing_table_from};
+use crate::shards::routing::{IngressRouter, routing_table_from};
 use crate::shards::watch::ShardAssignment;
 use crate::shards::{ShardKey, ShardKind};
 
@@ -43,11 +42,6 @@ pub(crate) const SUCCESSOR: &str = "broker-b";
 pub(crate) struct Leader {
     pub(crate) broker: Arc<Broker>,
     pub(crate) ingress: Arc<IngressRouter>,
-    pub(crate) router: Arc<ShardRouter>,
-    fence: Arc<ShardFence>,
-    servable: ServableShards,
-    assignments: HashMap<ShardKey, ShardAssignment>,
-    nodes: HashMap<String, NodeRef>,
     _dir: TempDir,
 }
 
@@ -166,27 +160,11 @@ impl Leader {
         ));
         router.publish(routing_table_from(&assignments, &nodes), &nodes);
 
-        let fence = Arc::new(ShardFence::default());
-        let servable: ServableShards = assignments
-            .keys()
-            .map(|key| {
-                fence.open(key, GENERATION);
-                (key.clone(), GENERATION)
-            })
-            .collect();
-        let ingress = Arc::new(
-            IngressRouter::new(Arc::clone(&router), Arc::clone(&fence)).with_move_hold(hold),
-        );
-        ingress.publish_servable(servable.clone());
+        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)).with_move_hold(hold));
 
         Self {
             broker: Arc::new(broker),
             ingress,
-            router,
-            fence,
-            servable,
-            assignments,
-            nodes,
             _dir: dir,
         }
     }
@@ -210,47 +188,6 @@ impl Leader {
         self.ingress.bind_lease(Arc::clone(&lease));
         lease
     }
-
-    /// What a move does to the old leader: the same generation, now draining.
-    pub(crate) fn fence_move(&mut self, key: &ShardKey) {
-        self.fence.close(key);
-    }
-
-    /// What the rest of a move does here: the view catches up with the
-    /// fence, then names [`SUCCESSOR`] the leader at the next generation.
-    pub(crate) fn cut_over(&mut self, key: &ShardKey) {
-        let moved = ShardAssignment {
-            leader: SUCCESSOR.to_string(),
-            generation: GENERATION + 1,
-            ..assignment(key, "active")
-        };
-        self.servable.remove(key);
-        self.assignments.insert(key.clone(), moved);
-        self.ingress.publish(
-            routing_table_from(&self.assignments, &self.nodes),
-            &self.nodes,
-            self.servable.clone(),
-        );
-    }
-}
-
-/// An ingress router over `router` with every one of `assignments` open in its
-/// fence and in the servable set, at the generation each names.
-pub(crate) fn serving<'a>(
-    router: Arc<ShardRouter>,
-    assignments: impl IntoIterator<Item = &'a ShardAssignment>,
-) -> IngressRouter {
-    let fence = Arc::new(ShardFence::default());
-    let servable: ServableShards = assignments
-        .into_iter()
-        .map(|assignment| {
-            fence.open(&assignment.key, assignment.generation);
-            (assignment.key.clone(), assignment.generation)
-        })
-        .collect();
-    let ingress = IngressRouter::new(router, fence);
-    ingress.publish_servable(servable);
-    ingress
 }
 
 pub(crate) fn stream_key(stream: &str) -> ShardKey {

@@ -211,15 +211,10 @@ pub(crate) async fn handle_publish_batch_message(
                 &credential,
             ),
             Some((producer_id, sequence, reuse)) => match route {
-                PublishRoute::Local {
-                    handle,
-                    generation,
-                    fenced,
-                } => Ok(PublishTarget::Idempotent {
+                PublishRoute::Local { handle, generation } => Ok(PublishTarget::Idempotent {
                     handle,
                     shard: local_shard_key(publish_ctx, &tenant_id, &namespace, &stream, shard),
                     generation,
-                    fenced,
                     producer_id,
                     sequence,
                     reuse,
@@ -388,7 +383,6 @@ pub(crate) async fn handle_publish_batch_message(
                 response,
                 acked_on_enqueue: ack_mode != felix_wire::AckMode::None && !commit_ack,
                 admission_permit: None,
-                fenced: None,
                 publisher: publisher.clone(),
             },
             if ack_mode == felix_wire::AckMode::None {

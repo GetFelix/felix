@@ -216,17 +216,13 @@ impl ForwardingHandler {
                 detail.to_string(),
             );
         }
-        // `None` when the Raft engine serves the shard in memory: its group
-        // is the gate then.
-        let fenced = match fence::enter(Some(&self.ingress), Some(&key), publish.shard.generation) {
-            Ok(fenced) => fenced,
-            Err(refused) => {
-                return self
-                    .fenced(correlation_id, &key, &publish.shard, refused)
-                    .await
-                    .into_publish_answer(correlation_id);
-            }
-        };
+        // The Raft engine's memory group is the gate for an in-memory shard.
+        if let Err(refused) = fence::enter(Some(&self.ingress), Some(&key)) {
+            return self
+                .fenced(correlation_id, &key, &publish.shard, refused)
+                .await
+                .into_publish_answer(correlation_id);
+        }
         // Held through the fanout and asked before the answer, when the Raft
         // engine serves the shard in memory.
         let mut turn = None;
@@ -243,7 +239,6 @@ impl ForwardingHandler {
             {
                 Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
                 Err(err) => {
-                    drop(fenced);
                     metrics::record_served(metrics::OUTCOME_REFUSED);
                     return match err {
                         // Nothing written: refused as the fence refuses.
@@ -275,7 +270,6 @@ impl ForwardingHandler {
                     .await
             }
         };
-        drop(fenced);
         match published {
             Ok(outcome) => {
                 // The same wait the direct publish path makes. A forwarded
@@ -655,19 +649,12 @@ impl ForwardingHandler {
 
         let cache = self.broker.cache();
         let writes = matches!(op.op, CacheOpKind::Put | CacheOpKind::Delete);
-        let fenced = if writes {
-            match self.ingress.admit(&key, op.shard.generation) {
-                Ok(fenced) => Some(fenced),
-                Err(refused) => {
-                    return self
-                        .fenced(correlation_id, &key, &op.shard, refused)
-                        .await
-                        .into_cache_answer(correlation_id);
-                }
-            }
-        } else {
-            None
-        };
+        if writes && let Err(refused) = fence::enter(Some(&self.ingress), Some(&key)) {
+            return self
+                .fenced(correlation_id, &key, &op.shard, refused)
+                .await
+                .into_cache_answer(correlation_id);
+        }
         let answered = match (op.op, op.condition) {
             (CacheOpKind::Put, None) => {
                 let ttl = (op.ttl_ms > 0).then(|| std::time::Duration::from_millis(op.ttl_ms));
@@ -773,7 +760,6 @@ impl ForwardingHandler {
                 });
             }
         };
-        drop(fenced);
         // Refused by the store: never answered as a success.
         let (value, outcome) = match answered {
             Ok(answered) => answered,
@@ -1153,15 +1139,12 @@ impl ForwardingHandler {
                         });
                     }
                 };
-                let _fenced = match self.ingress.admit(key, op.shard.generation) {
-                    Ok(fenced) => fenced,
-                    Err(refused) => {
-                        return self
-                            .fenced(correlation_id, key, &op.shard, refused)
-                            .await
-                            .into_cache_answer(correlation_id);
-                    }
-                };
+                if let Err(refused) = fence::enter(Some(&self.ingress), Some(key)) {
+                    return self
+                        .fenced(correlation_id, key, &op.shard, refused)
+                        .await
+                        .into_cache_answer(correlation_id);
+                }
                 let added = counters
                     .add(
                         &key.tenant_id,
@@ -1172,7 +1155,6 @@ impl ForwardingHandler {
                         delta,
                     )
                     .await;
-                drop(_fenced);
                 match added {
                     Ok(_) if let Err(err) = self.ingress.answer_lease() => {
                         Err((ErrorCode::LeadershipLost, err.to_string()))

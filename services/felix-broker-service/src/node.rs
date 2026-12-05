@@ -616,7 +616,6 @@ where
             Arc::clone(&halted_replicas),
             crate::observability::backup::BackupOffsets {
                 node_id: config.membership.as_ref().map(|m| m.node_id.clone()),
-                broker: Arc::clone(&broker),
                 ingress: ingress_router.clone(),
             },
             async move { metrics_shutdown.cancelled().await },

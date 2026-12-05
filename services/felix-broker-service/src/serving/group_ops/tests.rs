@@ -49,7 +49,6 @@ async fn claimed_one() -> (Leader, PublishContext) {
     let claimed = poll(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -77,44 +76,6 @@ async fn committed(leader: &Leader) -> Option<u64> {
         .expect("committed")
 }
 
-#[tokio::test]
-async fn an_ack_after_the_fence_is_refused() {
-    let (mut leader, publish_ctx) = claimed_one().await;
-    leader.fence_move(&leader::stream_key(DURABLE));
-
-    for finish in [
-        Settle::Ack,
-        Settle::Nack {
-            delay: Duration::ZERO,
-            attempts: None,
-        },
-        Settle::Nack {
-            delay: Duration::from_secs(5),
-            attempts: None,
-        },
-        Settle::DeadLetter,
-    ] {
-        assert!(
-            settle(
-                &leader.broker,
-                &publish_ctx,
-                None,
-                TENANT,
-                NAMESPACE,
-                DURABLE,
-                0,
-                GROUP,
-                0,
-                finish,
-            )
-            .await
-            .is_err(),
-            "a settle ({finish:?}) landed after the fence closed"
-        );
-    }
-    assert_eq!(committed(&leader).await, None, "the cursor moved");
-}
-
 /// Group acks commit to the shard like a publish does, so a broker whose
 /// lease lapsed refuses them rather than moving a cursor a new leader owns.
 #[tokio::test]
@@ -138,7 +99,6 @@ async fn an_ack_after_the_lease_lapses_is_refused() {
         let refused = settle(
             &leader.broker,
             &publish_ctx,
-            None,
             TENANT,
             NAMESPACE,
             DURABLE,
@@ -161,7 +121,6 @@ async fn an_ack_after_the_lease_lapses_is_refused() {
     settle(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -187,7 +146,6 @@ async fn an_ack_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
     let unknown = settle(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -218,7 +176,6 @@ async fn a_claim_from_before_the_move_is_still_settled() {
     settle(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -278,7 +235,6 @@ async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
             let refused = settle(
                 &leader.broker,
                 &publish_ctx,
-                None,
                 TENANT,
                 NAMESPACE,
                 DURABLE,
@@ -331,7 +287,6 @@ async fn a_settle_for_a_generation_start_is_refused() {
     let claimed = poll(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -393,7 +348,6 @@ async fn a_settle_for_any_record_of_a_batch_is_taken() {
     let claimed = poll(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -462,7 +416,6 @@ async fn settle_each_twice(
         extend(
             broker,
             publish_ctx,
-            None,
             tenant,
             namespace,
             stream,
@@ -478,7 +431,6 @@ async fn settle_each_twice(
             settle(
                 broker,
                 publish_ctx,
-                None,
                 tenant,
                 namespace,
                 stream,
@@ -518,7 +470,6 @@ async fn assert_refused_as_never_handed_out(
         let refused = settle(
             broker,
             publish_ctx,
-            None,
             tenant,
             namespace,
             stream,
@@ -541,7 +492,6 @@ async fn assert_refused_as_never_handed_out(
     let refused = extend(
         broker,
         publish_ctx,
-        None,
         tenant,
         namespace,
         stream,
@@ -560,129 +510,6 @@ async fn assert_refused_as_never_handed_out(
     );
 }
 
-#[tokio::test]
-async fn a_poll_after_the_fence_is_refused() {
-    let (mut leader, publish_ctx) = claimed_one().await;
-    leader.fence_move(&leader::stream_key(DURABLE));
-
-    assert!(
-        poll(
-            &leader.broker,
-            &publish_ctx,
-            None,
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            GROUP,
-            1,
-            Duration::ZERO,
-            None,
-            None,
-            felix_broker::ClaimsSetting::Leader,
-        )
-        .await
-        .is_err(),
-        "a poll claimed a record after the fence closed"
-    );
-}
-
-#[tokio::test]
-async fn a_dead_letter_change_after_the_fence_is_refused() {
-    let (mut leader, publish_ctx) = claimed_one().await;
-    let broker = Arc::clone(&leader.broker);
-    let reader = broker.group_reader().expect("groups");
-    let key = group_key(TENANT, NAMESPACE, DURABLE, 0, GROUP);
-    reader
-        .dead_letters()
-        .record(&key, 0)
-        .await
-        .expect("dead-letter");
-    leader.fence_move(&leader::stream_key(DURABLE));
-
-    for redrive in [true, false] {
-        let refused = manage_dead_letter(
-            &leader.broker,
-            &publish_ctx,
-            None,
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            GROUP,
-            0,
-            redrive,
-        )
-        .await;
-        assert!(
-            refused.is_err(),
-            "a dead-letter change (redrive: {redrive}) landed after the fence closed"
-        );
-    }
-    assert_eq!(
-        reader.dead_lettered(&key).await.expect("list"),
-        vec![0],
-        "the dead letter was touched"
-    );
-}
-
-/// A poll waiting for work when the shard stops serving here answers empty
-/// rather than with an error: it claimed nothing, and the consumer's next poll
-/// is held until the move cuts over.
-#[tokio::test]
-async fn a_waiting_poll_that_loses_its_shard_answers_empty() {
-    let (mut leader, publish_ctx) = claimed_one().await;
-    // Take the other record, so the next poll has to wait.
-    let second = poll(
-        &leader.broker,
-        &publish_ctx,
-        None,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        1,
-        Duration::ZERO,
-        None,
-        None,
-        felix_broker::ClaimsSetting::Leader,
-    )
-    .await
-    .expect("poll");
-    assert_eq!(second.len(), 1);
-
-    let waiting = tokio::spawn({
-        let broker = Arc::clone(&leader.broker);
-        let publish_ctx = publish_ctx.clone();
-        async move {
-            poll(
-                &broker,
-                &publish_ctx,
-                None,
-                TENANT,
-                NAMESPACE,
-                DURABLE,
-                0,
-                GROUP,
-                1,
-                Duration::from_secs(5),
-                None,
-                None,
-                felix_broker::ClaimsSetting::Leader,
-            )
-            .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    leader.fence_move(&leader::stream_key(DURABLE));
-    let answered = tokio::time::timeout(Duration::from_secs(2), waiting)
-        .await
-        .expect("the poll kept waiting on a shard it lost")
-        .expect("poll task");
-    assert_eq!(answered.expect("an empty answer, not an error"), Vec::new());
-}
-
 /// Longer than any test waits, so a poll that answers was woken rather than
 /// finding the work on a recheck.
 const NEVER: Duration = Duration::from_secs(3600);
@@ -698,7 +525,6 @@ fn waiting_poll(
         poll_rechecking(
             &broker,
             &publish_ctx,
-            None,
             TENANT,
             NAMESPACE,
             DURABLE,
@@ -758,7 +584,6 @@ async fn a_waiting_poll_is_woken_by_a_hand_back() {
     let rest = poll(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -779,7 +604,6 @@ async fn a_waiting_poll_is_woken_by_a_hand_back() {
     settle(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -813,7 +637,6 @@ async fn a_poll_at_the_cap_is_woken_by_an_ack() {
     settle(
         &leader.broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -857,7 +680,6 @@ async fn a_restarted_member_reclaims_what_it_held() {
             poll(
                 &broker,
                 &publish_ctx,
-                None,
                 TENANT,
                 NAMESPACE,
                 DURABLE,
@@ -891,7 +713,6 @@ async fn seek_to(
     seek(
         &leader.broker,
         publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         DURABLE,
@@ -902,37 +723,6 @@ async fn seek_to(
         felix_broker::ClaimsSetting::Leader,
     )
     .await
-}
-
-/// A seek or a delete writes group state, so the fence refuses it like an
-/// ack.
-#[tokio::test]
-async fn a_seek_or_delete_after_the_fence_is_refused() {
-    let (mut leader, publish_ctx) = claimed_one().await;
-    leader.fence_move(&leader::stream_key(DURABLE));
-
-    assert!(
-        seek_to(&leader, &publish_ctx, StartPosition::Latest, false)
-            .await
-            .is_err(),
-        "a seek landed after the fence closed"
-    );
-    assert!(
-        delete(
-            &leader.broker,
-            &publish_ctx,
-            None,
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            GROUP,
-        )
-        .await
-        .is_err(),
-        "a delete landed after the fence closed"
-    );
-    assert_eq!(committed(&leader).await, None, "the cursor moved");
 }
 
 /// `earliest` and `latest` are the ends of what the shard holds, and an
@@ -1027,7 +817,6 @@ async fn group_operations_on_an_in_memory_stream_open_no_log() {
     let claimed = poll(
         broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         leader::EPHEMERAL,
@@ -1050,7 +839,6 @@ async fn group_operations_on_an_in_memory_stream_open_no_log() {
     let landed = seek(
         broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         leader::EPHEMERAL,
@@ -1075,7 +863,6 @@ async fn group_operations_on_an_in_memory_stream_open_no_log() {
     settle(
         broker,
         &publish_ctx,
-        None,
         TENANT,
         NAMESPACE,
         leader::EPHEMERAL,
@@ -1090,7 +877,6 @@ async fn group_operations_on_an_in_memory_stream_open_no_log() {
         delete(
             broker,
             &publish_ctx,
-            None,
             TENANT,
             NAMESPACE,
             leader::EPHEMERAL,
@@ -1168,7 +954,6 @@ async fn a_waiting_raft_poll_is_woken_by_a_commit() {
             poll_rechecking(
                 &broker,
                 &publish_ctx,
-                None,
                 "t1",
                 "ns",
                 "orders",
@@ -1220,7 +1005,6 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
         poll(
             &broker,
             &publish_ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -1256,7 +1040,6 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
         settle(
             &broker,
             &publish_ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -1326,7 +1109,6 @@ async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
         let more = poll(
             &broker,
             &publish_ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -1403,7 +1185,6 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
         let claimed = poll(
             &broker,
             &publish_ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -1421,7 +1202,6 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
         settle(
             &broker,
             &publish_ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -1448,7 +1228,6 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
     let placed = seek(
         &broker,
         &publish_ctx,
-        None,
         "t1",
         "ns",
         "orders",
@@ -1548,7 +1327,6 @@ async fn a_configure_off_raft_is_refused() {
         let refused = configure(
             &leader.broker,
             &publish_ctx,
-            None,
             TENANT,
             NAMESPACE,
             stream,

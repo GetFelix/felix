@@ -19,7 +19,7 @@ async fn a_connections_context_keeps_the_cluster_view() {
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    context.ingress = Some(Arc::new(IngressRouter::new(router, Arc::default())));
+    context.ingress = Some(Arc::new(IngressRouter::new(router)));
 
     let derived = context.for_connection(&crate::config::BrokerConfig::default());
     assert!(
@@ -207,13 +207,7 @@ pub(super) fn ingress_with_routing(
         crate::shards::routing::routing_table_from(&assignments, &nodes),
         &nodes,
     );
-    // Every shard is led and served here.
-    let ingress = crate::shards::routing::IngressRouter::new(router, Arc::default());
-    for key in assignments.keys() {
-        ingress.fence().open(key, 1);
-    }
-    ingress.publish_servable(assignments.keys().map(|key| (key.clone(), 1)).collect());
-    ingress
+    crate::shards::routing::IngressRouter::new(router)
 }
 
 /// A publish lands on the shard the stream's own mapping picks, which is the

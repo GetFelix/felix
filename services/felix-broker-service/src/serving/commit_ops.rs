@@ -18,7 +18,7 @@ use felix_wire::StateChange;
 
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
-use crate::shards::lifecycle::fence::{self, FenceGuard};
+use crate::shards::lifecycle::fence;
 use crate::shards::routing::{Dispatch, RaftRefusal, dispatch, dispatch_write};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -142,8 +142,7 @@ async fn commit_on_raft(
         )
         .into());
     }
-    let (dispatched, _) =
-        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
+    let dispatched = dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
     let term = owned(dispatched, key)?;
     let handle = broker
         .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
@@ -239,7 +238,7 @@ async fn publish_at_on_raft(
     publisher: Option<Bytes>,
     expected_offset: u64,
 ) -> Result<u64, NotWritten> {
-    let (dispatched, _) =
+    let dispatched =
         dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, shard).await;
     let term = owned(dispatched, shard)?;
     let handle = broker
@@ -281,10 +280,7 @@ async fn publish_at_on_raft(
 ///
 /// Not forwarded and not queued, like a conditional publish. The trim
 /// waits for its own commit (on a `Quorum` stream, the committed mark) before
-/// it answers, so there is no separate quorum wait here. The fence guard
-/// covers only the checks and the record taking its place in the log; the
-/// waits run after it drops, as `leader_write` does for the quorum wait, so a
-/// drain is not held up by a quorum that has stalled.
+/// it answers, so there is no separate quorum wait here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn trim_at(
     broker: &Broker,
@@ -301,28 +297,19 @@ pub(crate) async fn trim_at(
     if publish_ctx.engine.on_raft(&key) {
         return trim_at_on_raft(broker, publish_ctx, &key, before, expected_offset, headers).await;
     }
-    let (dispatched, mut fenced) =
+    let dispatched =
         dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key).await;
-    let generation = owned(dispatched, &key)?;
+    owned(dispatched, &key)?;
     let handle = broker
         .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
         .await
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
-    let guard: Option<FenceGuard> = fence::enter_or_keep(
-        &mut fenced,
-        publish_ctx.ingress.as_deref(),
-        Some(&key),
-        generation,
-    )
-    .map_err(ClientError::from)?;
-    // The record is in the log before the guard drops, and its floor applies
-    // only at commit, so the 30 s waits need not hold up a shard drain.
+    fence::enter(publish_ctx.ingress.as_deref(), Some(&key)).map_err(ClientError::from)?;
     let step = broker
         .claim_trim(&handle, before, expected_offset, headers)
         .await
         // The broker's own text: the handler puts the context in front.
         .map_err(|err| NotWritten::from_broker(&err, &err.to_string()))?;
-    drop(guard);
     let trimmed = broker
         .finish_trim(&handle, step)
         .await
@@ -342,8 +329,7 @@ async fn trim_at_on_raft(
     expected_offset: u64,
     headers: Bytes,
 ) -> Result<TrimOutcome, NotWritten> {
-    let (dispatched, _) =
-        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
+    let dispatched = dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
     let term = owned(dispatched, key)?;
     let handle = broker
         .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
@@ -395,8 +381,7 @@ fn raft_trim_failed(failed: TrimFailed<CommitError>, expected_offset: u64) -> No
     NotWritten::from_broker(&err, &err.to_string())
 }
 
-/// Make `write` on the shard `key` names, if this broker leads it, inside the
-/// shard's write fence, and wait for the quorum its stream asks for. Returns
+/// Make `write` on the shard `key` names, if this broker leads it, and wait for the quorum its stream asks for. Returns
 /// the write's first offset.
 async fn leader_write<W, F>(
     broker: &Broker,
@@ -415,24 +400,16 @@ where
         .engine
         .refuse_on_raft(key, what)
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
-    let (dispatched, mut fenced) =
-        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
+    let dispatched = dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, key).await;
     let generation = owned(dispatched, key)?;
     let handle = broker
         .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
         .await
         .map_err(|err| ClientError::from_broker(&err, context))?;
-    let guard: Option<FenceGuard> = fence::enter_or_keep(
-        &mut fenced,
-        publish_ctx.ingress.as_deref(),
-        Some(key),
-        generation,
-    )
-    .map_err(ClientError::from)?;
+    fence::enter(publish_ctx.ingress.as_deref(), Some(key)).map_err(ClientError::from)?;
     let outcome = write(handle.clone())
         .await
         .map_err(|err| NotWritten::from_broker(&err, context))?;
-    drop(guard);
     let Some((offset, _)) = outcome.offsets else {
         return Err(ClientError::internal("a write reported no offset").into());
     };

@@ -6,7 +6,7 @@ use felix_storage::log::{FsyncMode, LogConfig};
 
 use super::*;
 use crate::serving::quic::handlers::publish::direct::{
-    DirectPublishError, LocalTarget, Resolution, publish_direct, resolve_publish,
+    LocalTarget, Resolution, publish_direct, resolve_publish,
 };
 use crate::shards::routing::StreamEngine;
 
@@ -62,7 +62,7 @@ async fn local(broker: &Broker, ingress: &IngressRouter) -> LocalTarget {
 async fn a_leader_with_an_open_fence_publishes() {
     let dir = tempfile::tempdir().expect("dir");
     let broker = durable_broker(dir.path(), ConsistencyLevel::Leader).await;
-    let ingress = ingress_for("broker-a", true);
+    let ingress = ingress_for("broker-a");
     let payloads = [Bytes::from_static(b"a"), Bytes::from_static(b"b")];
 
     let mut first = Vec::new();
@@ -89,7 +89,7 @@ async fn a_leader_with_an_open_fence_publishes() {
 async fn a_shard_owned_elsewhere_resolves_to_its_owner() {
     let dir = tempfile::tempdir().expect("dir");
     let broker = durable_broker(dir.path(), ConsistencyLevel::Leader).await;
-    let ingress = ingress_for("broker-b", false);
+    let ingress = ingress_for("broker-b");
     match resolve_publish(
         &broker,
         Some(&ingress),
@@ -105,38 +105,4 @@ async fn a_shard_owned_elsewhere_resolves_to_its_owner() {
         Ok(Resolution::Forward(owner)) => assert_eq!(owner.node_id, "broker-b"),
         _ => panic!("expected a forward to the owner"),
     }
-}
-
-/// The fence closing between resolve and claim is a refusal that wrote
-/// nothing.
-#[tokio::test]
-async fn a_closed_fence_is_not_written() {
-    let dir = tempfile::tempdir().expect("dir");
-    let broker = durable_broker(dir.path(), ConsistencyLevel::Leader).await;
-    let open = ingress_for("broker-a", true);
-    let mut target = local(&broker, &open).await;
-    // Admission's guard would carry the write through; drop it so the claim
-    // has to enter the fence itself, as a write that waited in a queue does.
-    target.fenced = None;
-    let closed = ingress_for("broker-a", false);
-    let log = broker
-        .durable_storage()
-        .expect("durable")
-        .open_stream("t1", "ns", "stream", 0)
-        .expect("log");
-    let before = log.flushes();
-
-    let err = publish_direct(
-        &broker,
-        Some(&closed),
-        &StreamEngine::default(),
-        target,
-        &[Bytes::from_static(b"a")],
-        None,
-        Duration::from_secs(1),
-    )
-    .await
-    .expect_err("fenced");
-    assert!(matches!(err, DirectPublishError::NotWritten(_)), "{err:?}");
-    assert_eq!(log.flushes(), before, "a refused publish must not append");
 }

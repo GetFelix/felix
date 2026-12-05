@@ -26,7 +26,7 @@ use tokio::sync::futures::OwnedNotified;
 use crate::serving::commit_ops;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
-use crate::shards::lifecycle::fence::{self, FenceGuard};
+use crate::shards::lifecycle::fence;
 use crate::shards::routing::{Dispatch, Reason, dispatch};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -55,9 +55,6 @@ pub(crate) fn new_claims(peer_features_hi: u32) -> felix_broker::ClaimsSetting {
 pub(crate) async fn poll(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    // The operation's place in the shard's write fence, taken when it was
-    // admitted.
-    admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -72,7 +69,6 @@ pub(crate) async fn poll(
     poll_rechecking(
         broker,
         publish_ctx,
-        admitted,
         tenant_id,
         namespace,
         stream,
@@ -93,7 +89,6 @@ pub(crate) async fn poll(
 async fn poll_rechecking(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    mut admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -167,14 +162,14 @@ async fn poll_rechecking(
         let mut on_change = armed(changed.as_ref());
         // A poll writes: it records what it hands out, and dead-letters what
         // has run out of attempts.
-        let fenced = match owned.enter(publish_ctx, &mut admitted) {
-            Ok(fenced) => fenced,
+        match owned.enter(publish_ctx) {
+            Ok(()) => {}
             // The shard stopped serving here while this poll waited. Nothing
             // was claimed, and the consumer's next poll is held until the
             // move cuts over and then sent to the new owner.
             Err(_) if !first => return Ok(Vec::new()),
             Err(refused) => return Err(refused),
-        };
+        }
         // Read each round: the mark moves while a poll waits.
         let committed = match committed_bound(broker, publish_ctx, &owned).await {
             Ok(committed) => committed,
@@ -198,7 +193,6 @@ async fn poll_rechecking(
             // Nothing to hand out: an in-memory stream keeps no records.
             None => Ok(Vec::new()),
         };
-        drop(fenced);
         let claimed = claimed?;
         if !claimed.is_empty() {
             owned.answered(publish_ctx)?;
@@ -298,9 +292,6 @@ pub(crate) async fn dead_letters(
 pub(crate) async fn manage_dead_letter(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    // The operation's place in the shard's write fence, taken when it was
-    // admitted.
-    mut admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -330,7 +321,7 @@ pub(crate) async fn manage_dead_letter(
     let (reader, _log, owned) =
         reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
-    let _fenced = owned.enter(publish_ctx, &mut admitted)?;
+    owned.enter(publish_ctx)?;
     let taken = if redrive {
         reader.redrive(&key, offset).await
     } else {
@@ -355,7 +346,6 @@ fn not_dead_lettered(offset: u64, group: &str) -> ClientError {
 pub(crate) async fn seek(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    mut admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -385,7 +375,7 @@ pub(crate) async fn seek(
     let (reader, log, owned) =
         reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
-    let _fenced = owned.enter(publish_ctx, &mut admitted)?;
+    owned.enter(publish_ctx)?;
     let earliest = log.as_ref().map_or(0, |log| log.readable_base());
     let latest = read_end(broker, publish_ctx, &owned, log.as_ref()).await?;
     let offset = seek_offset(start, earliest, latest, shard)?;
@@ -461,7 +451,6 @@ pub(crate) async fn describe(
 pub(crate) async fn delete(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    mut admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -486,7 +475,7 @@ pub(crate) async fn delete(
     let (reader, _log, owned) =
         reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
-    let _fenced = owned.enter(publish_ctx, &mut admitted)?;
+    owned.enter(publish_ctx)?;
     let existed = reader.delete(&key).await.map_err(storage)?;
     owned.answered(publish_ctx)?;
     Ok(existed)
@@ -499,7 +488,6 @@ pub(crate) async fn delete(
 pub(crate) async fn configure(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -524,7 +512,6 @@ pub(crate) async fn configure(
     }
     // The setting lives in a Raft shard's group table. Without one, claims
     // are this broker's memory and there is nowhere to keep the setting.
-    drop(admitted);
     reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     Err(ClientError::invalid(format!(
         "shard {shard} of {stream} does not run Raft, so its groups hold claims in memory and take no claims setting"
@@ -594,9 +581,6 @@ pub(crate) enum Settle {
 pub(crate) async fn settle(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    // The operation's place in the shard's write fence, taken when it was
-    // admitted.
-    mut admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -623,7 +607,7 @@ pub(crate) async fn settle(
     let (reader, log, owned) =
         reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
     let key = group_key(tenant_id, namespace, stream, shard, group);
-    let _fenced = owned.enter(publish_ctx, &mut admitted)?;
+    owned.enter(publish_ctx)?;
     // A claim handed out before the shard moved here is still the consumer's
     // to settle.
     let tail = tail_of(log.as_ref()).await?;
@@ -673,7 +657,6 @@ pub(crate) async fn settle(
 pub(crate) async fn extend(
     broker: &Broker,
     publish_ctx: &PublishContext,
-    mut admitted: Option<FenceGuard>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -704,7 +687,7 @@ pub(crate) async fn extend(
     // Claims are leader memory, so this writes nothing durable. It is still
     // fenced: an extension landing after the shard moved would be lost
     // without the consumer hearing of it.
-    let _fenced = owned.enter(publish_ctx, &mut admitted)?;
+    owned.enter(publish_ctx)?;
     let tail = tail_of(log.as_ref()).await?;
     let claimed = reader
         .inherit_below(&key, tail, offset)
@@ -732,31 +715,20 @@ pub(crate) async fn extend(
 /// A shard this broker led when a group operation was admitted.
 struct Owned {
     key: ShardKey,
-    generation: u64,
 }
 
 impl Owned {
-    /// Enter the shard's write fence, right before a group write, or keep the
-    /// place `admitted` took. Group state moves with the shard, so a write
-    /// landing after the shard stopped serving here would be left behind.
-    fn enter(
-        &self,
-        publish_ctx: &PublishContext,
-        admitted: &mut Option<FenceGuard>,
-    ) -> Result<Option<FenceGuard>, ClientError> {
-        let guard = fence::enter_or_keep(
-            admitted,
-            publish_ctx.ingress.as_deref(),
-            Some(&self.key),
-            self.generation,
-        )
-        .map_err(ClientError::from)?;
+    /// Check the shard is still served here, right before a group write.
+    /// Group state moves with the shard, so a write landing after the shard
+    /// stopped serving here would be left behind.
+    fn enter(&self, publish_ctx: &PublishContext) -> Result<(), ClientError> {
+        fence::enter(publish_ctx.ingress.as_deref(), Some(&self.key)).map_err(ClientError::from)?;
         // Group state is acknowledged on this broker alone, so it needs the
         // lease.
         if let Some(ingress) = publish_ctx.ingress.as_deref() {
             ingress.require_lease().map_err(ClientError::from)?;
         }
-        Ok(guard)
+        Ok(())
     }
 
     /// Refuse to acknowledge a group write that is done if the lease lapsed
@@ -788,7 +760,7 @@ fn owned_here(
         .refuse_on_raft(&key, "consumer groups")
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
     match dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key) {
-        Dispatch::Local { generation } => Ok(Owned { key, generation }),
+        Dispatch::Local { .. } => Ok(Owned { key }),
         Dispatch::Forward { node_id, .. } => Err(ClientError::new(
             felix_wire::ErrorCode::NotLeader,
             format!("shard {shard} of {stream} is served by {node_id}"),

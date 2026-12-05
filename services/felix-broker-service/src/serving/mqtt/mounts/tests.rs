@@ -79,7 +79,7 @@ fn four_shard_ingress(routing: felix_wire::routing::ShardRouting) -> Arc<Ingress
         RegionRouter::new("us-west-2".to_string()),
     ));
     router.publish(routing_table_from(&owned, &nodes), &nodes);
-    Arc::new(IngressRouter::new(router, Arc::default()))
+    Arc::new(IngressRouter::new(router))
 }
 
 #[tokio::test]

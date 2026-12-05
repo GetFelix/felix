@@ -113,8 +113,6 @@ async fn a_forward_to_an_engine_served_in_memory_shard_lands_in_its_group() {
         |engine| {
             let ingress = engine.serving().expect("a cluster engine");
             ingress.bind_lease(Arc::clone(&lease));
-            // Only the engine serves it: the fence refuses every write.
-            ingress.fence().close(&key);
             ingress.set_engine_shards(Arc::clone(&shards) as Arc<dyn EngineShards>);
             engine.set_raft(Arc::clone(&shards));
         },
