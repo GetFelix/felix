@@ -696,6 +696,12 @@ impl FrameLog {
     }
 
     /// The most the active segment holds while a seal is pending.
+    /// How far past a segment the active one may grow while a seal is
+    /// pending.
+    pub(crate) fn overshoot_bytes(&self) -> u64 {
+        self.overshoot.bytes(self.config.segment_bytes)
+    }
+
     fn ceiling(&self) -> u64 {
         let segment = self.config.segment_bytes;
         segment.saturating_add(self.overshoot.bytes(segment))

@@ -312,3 +312,84 @@ async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
     assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
     cluster.stop().await;
 }
+
+/// #3666: a follower's core never waits on a pending seal. With one
+/// follower's flushes held, the writes it is sent fill segments past their
+/// ceiling, and its core keeps answering at once: it writes past the
+/// ceiling instead of waiting, as a leader does only after a brief wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_core_never_waits_on_a_pending_seal() {
+    const SEGMENT: u64 = 64 * 1024;
+    const PAYLOAD: usize = 4 * 1024;
+    let mut cluster = Cluster::new(true);
+    cluster.segment_bytes = Some(SEGMENT);
+    cluster.form_relaxed(0, &BROKERS).await;
+    let leader = cluster.elected(0).await;
+    let follower = BROKERS
+        .iter()
+        .copied()
+        .find(|broker| leader.broker.to_string() != *broker)
+        .expect("a follower");
+    let raft = |broker: &str| {
+        cluster
+            .runtime(broker)
+            .group(&shard(0))
+            .expect("group")
+            .raft()
+            .clone()
+    };
+    let (leading, following) = (raft(&leader.broker), raft(follower));
+    let log = cluster.logs[&(follower.to_string(), 0)].clone();
+    use openraft::async_runtime::watch::WatchReceiver;
+    let last = || {
+        following
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0)
+    };
+    let before = last();
+
+    hold_flushes_a_while(log.clone()).await;
+    let writing = Arc::new(AtomicBool::new(true));
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let (raft, writing) = (leading.clone(), writing.clone());
+            tokio::spawn(async move {
+                while writing.load(Ordering::Relaxed) {
+                    let written = raft.client_write(Command {
+                        timestamp_micros: 1_700_000_000,
+                        payload: Bytes::from(vec![7u8; PAYLOAD]),
+                        producer: None,
+                        expected: None,
+                        trim: None,
+                        commit: false,
+                        group: false,
+                        publisher: None,
+                        headers: None,
+                        written: None,
+                        cond: None,
+                    });
+                    let _ = tokio::time::timeout(PATIENCE, written).await;
+                }
+            })
+        })
+        .collect();
+    let longest = longest_answer(&following, SLOW_FLUSH).await;
+    writing.store(false, Ordering::Relaxed);
+    for writer in writers {
+        writer.await.expect("writer");
+    }
+    let written = (last() - before) * PAYLOAD as u64;
+    eprintln!("held follower seal: longest core answer {longest:?}, {written} bytes written");
+    assert!(
+        written > 3 * SEGMENT,
+        "the follower never passed the ceiling ({written} bytes)"
+    );
+    assert!(
+        longest < Duration::from_millis(60),
+        "the follower's core answered nothing for {longest:?} while a seal was held"
+    );
+    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
+    cluster.stop().await;
+}

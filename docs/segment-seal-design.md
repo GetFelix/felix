@@ -295,18 +295,21 @@ append or a truncate on the same log while this one is outstanding, so
 the split is invisible to it. A failure in the second half is handled as a
 partial append today: the log is poisoned.
 
-The wait is bounded at 100 ms (#3666). openraft's core awaits the append,
-so a wait as long as the seal's flush, about 7 s on `rf3-64k-b1` when the
-disk fell behind, held back the leader's heartbeats and cost it the
-leadership. If the seal is still pending when the wait ends, the second
+The wait is bounded at 100 ms, and only a leader waits (#3666). openraft's
+core awaits the append, so a wait as long as the seal's flush, about 7 s
+on `rf3-64k-b1` when the disk fell behind, held back the leader's
+heartbeats and cost it the leadership. A follower's core waiting the same
+way stops answering the leader, so a follower does not wait at all: the
+group tells its log whether it leads (`FrameStore::set_leading`). If the
+seal is still pending when the wait ends, or at once on a follower, the second
 half writes every remaining frame into the active segment, past the
 ceiling (`FrameLog::append_past_ceiling`), and counts in
 `felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
 second time while a seal is pending, so the live-name rule and the
-recovery rule are unchanged. Each later append at the ceiling waits again,
-which slows the writes until the seal lands. This wait is a backstop: a
-leader paces its writes to its disk before they reach openraft once its log
-is a segment ahead of its last sync, so the active segment stays short of
+recovery rule are unchanged. Each later leader append at the ceiling waits
+again, which slows the writes until the seal lands. This wait is a
+backstop: a leader paces its writes to its disk before they reach openraft
+once half the overshoot is unsynced, so the active segment stays short of
 the ceiling, and the store starts writeback every 16 MiB written, so the
 seal's flush has less left to do. See `docs/storage-performance.md`, "A
 Raft leader paces its writes to its disk, off the Raft core".

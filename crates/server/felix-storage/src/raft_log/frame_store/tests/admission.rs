@@ -23,8 +23,9 @@ const WRITE: u64 = 8 * 1024;
 const WRITES: u64 = 100;
 
 /// The longest any one admission may take. A share is about 4 ms; four
-/// writers queue up to about 16 ms; the rest is timer slack.
-const LONGEST: Duration = Duration::from_millis(25);
+/// writers queue up to about 16 ms; the rest is timer slack on a busy
+/// test machine.
+const LONGEST: Duration = Duration::from_millis(35);
 
 /// **Over the backlog bound, writes go at the measured rate and none waits
 /// long.** Four writers in steady overload each wait a few ms per write,

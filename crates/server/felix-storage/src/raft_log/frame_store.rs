@@ -60,15 +60,11 @@ const MAX_RECORDS_PER_READ: usize = 10_000;
 /// The file the commit id is kept in.
 pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 
-/// The most an append waits at the ceiling for a seal before it writes on.
-/// openraft's core awaits the append, and holds the leader's heartbeats and
-/// its answers to votes while it does, so the wait stays well under a
-/// heartbeat.
+/// The most a leader's append waits at the ceiling for a seal before it
+/// writes on. openraft's core awaits the append, and holds the leader's
+/// heartbeats and its answers to votes while it does, so the wait stays
+/// well under a heartbeat. A follower does not wait at all.
 const APPEND_WAIT: Duration = Duration::from_millis(100);
-
-/// The most one admission waits in one go, so a rate measured wrong cannot
-/// hold a write long. The rest of its share carries to the next.
-const ADMIT_WAIT: Duration = Duration::from_millis(50);
 
 /// The least a sync must cover for the rate it shows to count: a small
 /// sync's time is mostly the flush's fixed cost.
@@ -210,8 +206,10 @@ struct Inner {
     /// averaged; 0 until measured. Taken between sync completions, so a
     /// disk that is behind shows its own rate.
     sync_rate: AtomicU64,
-    /// When the last sync that raised the bound finished.
-    synced_at: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// Whether this log's member leads its group, as the group last said.
+    /// Only a leader's append waits at the ceiling. True until told, for a
+    /// log no group runs.
+    leading: AtomicBool,
     /// When the next admitted write may go, while pacing.
     admit_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// The backlog at which pacing starts, fixed by a test (0 when not).
@@ -455,7 +453,7 @@ impl FrameStore {
             written_back: AtomicU64::new(0),
             writeback_bytes: AtomicU64::new(WRITEBACK_BYTES),
             sync_rate: AtomicU64::new(0),
-            synced_at: parking_lot::Mutex::new(None),
+            leading: AtomicBool::new(true),
             admit_at: parking_lot::Mutex::new(None),
             admit_backlog_fixed: AtomicU64::new(0),
             #[cfg(test)]
@@ -860,7 +858,7 @@ impl FrameStore {
     }
 
     /// Wait, before a leader proposes `bytes` more, while its log is ahead of
-    /// the disk: more than a segment's worth is unsynced. Each write then
+    /// the disk: more than half the ceiling's overshoot is unsynced. Each write then
     /// waits its share, `bytes` over the rate syncs measured, so writes go
     /// at the disk's pace and each pays a little instead of a few paying a
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
@@ -871,6 +869,13 @@ impl FrameStore {
         }
         metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS).record(wait.as_secs_f64());
         tokio::time::sleep(wait).await;
+    }
+
+    /// Say whether this log's member leads its group. Only a leader's
+    /// append waits at the ceiling for a pending seal; a follower's writes
+    /// past it at once, since openraft's core awaits every append.
+    pub fn set_leading(&self, leading: bool) {
+        self.inner.leading.store(leading, Ordering::Release);
     }
 
     /// The rate syncs have measured, in bytes a second; 0 until measured.
@@ -1260,13 +1265,11 @@ impl Inner {
         f64::from_bits(self.sync_rate.load(Ordering::Relaxed))
     }
 
-    /// Fold a sync that made `covered` more bytes durable into the rate.
-    fn note_synced(&self, covered: u64) {
-        let now = std::time::Instant::now();
-        let Some(since) = self.synced_at.lock().replace(now) else {
-            return;
-        };
-        let took = now.duration_since(since).as_secs_f64();
+    /// Fold a sync that made `covered` more bytes durable in `took` into
+    /// the rate. Timed over the sync alone, so a disk that keeps up shows
+    /// what it can take rather than what it was given.
+    fn note_synced(&self, covered: u64, took: Duration) {
+        let took = took.as_secs_f64();
         if covered < RATE_SAMPLE_BYTES || took <= 0.0 {
             return;
         }
@@ -1290,14 +1293,16 @@ impl Inner {
             .saturating_sub(self.durable.borrow().bytes)
     }
 
-    /// How long a write of `bytes` should wait before it goes to the log,
-    /// and the debt it leaves. Zero while the backlog is under its bound.
+    /// How long a write of `bytes` should wait before it goes to the log.
+    /// Zero while the backlog is under its bound. Each write reserves its
+    /// share after the last one's, so concurrent writes are spread evenly.
     fn admission(&self, bytes: u64) -> Duration {
         let rate = self.sync_rate();
         let bound = match self.admit_backlog_fixed.load(Ordering::Relaxed) {
-            // One segment unsynced: the active one is then still short of
-            // its ceiling when the seal behind it lands.
-            0 => self.config.frames.segment_bytes,
+            // Half the ceiling's overshoot unsynced: a seal then has about
+            // that much to flush, and the active segment grows about as
+            // much meanwhile, so it stays short of the ceiling.
+            0 => self.log.read().overshoot_bytes() / 2,
             fixed => fixed,
         };
         let now = tokio::time::Instant::now();
@@ -1308,7 +1313,7 @@ impl Inner {
         }
         let next = at.map_or(now, |at| at.max(now)) + Duration::from_secs_f64(bytes as f64 / rate);
         *at = Some(next);
-        next.saturating_duration_since(now).min(ADMIT_WAIT)
+        next.saturating_duration_since(now)
     }
 
     /// Keep the reservation steps the last write left, for
@@ -1657,7 +1662,7 @@ impl Inner {
                 durable.bytes = durable.bytes.max(bytes);
                 raised
             });
-            self.note_synced(covered);
+            self.note_synced(covered, started.elapsed());
             // The group-commit fan-in, as a record log counts it: records
             // this flush covered, when appends wait for it.
             let covered =
@@ -2352,17 +2357,26 @@ impl RaftStore for FrameStore {
                     records,
                     holds_trim,
                 } => {
-                    // At the ceiling. The wait holds no lock and no blocking
-                    // worker: the flush that settles the seal needs both. It
-                    // is bounded, since the core awaits this append; a seal
-                    // still pending after it lets the segment grow on.
+                    // At the ceiling. The core awaits this append, so only a
+                    // leader waits, briefly, as a backstop to its pacing; a
+                    // follower writes on at once. The wait holds no lock and
+                    // no blocking worker: the flush that settles the seal
+                    // needs both. A seal still pending lets the segment grow.
                     self.request_flush();
-                    let began = tokio::time::Instant::now();
-                    let settled = tokio::time::timeout(APPEND_WAIT, self.wait_settled(seal))
-                        .await
-                        .is_ok();
-                    metrics::histogram!(metrics_names::RAFT_LOG_CEILING_WAIT_SECONDS)
-                        .record(began.elapsed().as_secs_f64());
+                    let settled = if self.inner.leading.load(Ordering::Acquire) {
+                        let began = tokio::time::Instant::now();
+                        let settled = tokio::time::timeout(APPEND_WAIT, self.wait_settled(seal))
+                            .await
+                            .is_ok();
+                        metrics::histogram!(metrics_names::RAFT_LOG_CEILING_WAIT_SECONDS)
+                            .record(began.elapsed().as_secs_f64());
+                        settled
+                    } else {
+                        // Polled once: settled already, or not waited for.
+                        tokio::time::timeout(Duration::ZERO, self.wait_settled(seal))
+                            .await
+                            .is_ok()
+                    };
                     if !settled {
                         metrics::counter!(metrics_names::RAFT_LOG_CEILING_PASSED_TOTAL)
                             .increment(1);

@@ -657,26 +657,52 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
     }
 }
 
-/// **The ceiling waits a little, without a lock or a blocking worker, and
-/// then lets the segment grow** (#3666). openraft's core awaits the append,
-/// so an append that waited for the seal as long as a slow fsync takes
-/// would hold back the leader's heartbeats and lose it the leadership. With
-/// one blocking thread and every flush held back, an append past the
-/// ceiling waits about [`APPEND_WAIT`], syncs nothing itself, and writes on
-/// into the active segment with no second roll. The seal then finishes as
-/// usual, and the log reads back whole.
+/// **A leader's append at the ceiling waits a little, without a lock or a
+/// blocking worker, and then lets the segment grow** (#3666). openraft's
+/// core awaits the append, so an append that waited for the seal as long as
+/// a slow fsync takes would hold back the leader's heartbeats and lose it
+/// the leadership. With one blocking thread and every flush held back, an
+/// append past the ceiling waits about [`APPEND_WAIT`], syncs nothing
+/// itself, and writes on into the active segment with no second roll. The
+/// seal then finishes as usual, and the log reads back whole.
 #[test]
 fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
+    let waited = at_the_ceiling("ceiling", true);
+    assert!(
+        waited >= APPEND_WAIT / 2,
+        "the append did not wait at the ceiling ({waited:?})"
+    );
+}
+
+/// **A follower's append at the ceiling does not wait on the seal at all.**
+/// Its core awaits the append too, and a follower's core that waits on the
+/// disk stops answering the leader and its votes. The append writes on past
+/// the ceiling at once, as the leader's does after its wait.
+#[test]
+fn a_follower_append_at_the_ceiling_writes_on_at_once() {
+    let waited = at_the_ceiling("ceiling-follower", false);
+    assert!(
+        waited < APPEND_WAIT / 4,
+        "a follower's append waited {waited:?} on a pending seal"
+    );
+}
+
+/// Roll with the seal's sync held, append past the ceiling on a log that
+/// leads (or not), and return how long that append took. Checks it synced
+/// nothing and rolled no second time, and that the log reads back whole
+/// once the seal lands.
+fn at_the_ceiling(name: &str, leading: bool) -> Duration {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
         .enable_all()
         .build()
         .expect("runtime");
-    runtime.block_on(async {
-        let sim = Sim::new("ceiling", 0);
+    let waited = runtime.block_on(async {
+        let sim = Sim::new(name, 0);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
+        store.set_leading(leading);
         let _release = Releasing(store.clone());
         let written = history(0..80);
         append_flushed(&mut raft, &written[..2]).await;
@@ -695,10 +721,6 @@ fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
                 .expect("append"),
         );
         let waited = asked.elapsed();
-        assert!(
-            waited >= APPEND_WAIT / 2,
-            "the append did not wait at the ceiling ({waited:?})"
-        );
         assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
         assert_eq!((store.seals(), store.sealing()), (seals, sealing));
         assert_eq!(store.tail_index_now(), appended as u64 + 10);
@@ -708,8 +730,10 @@ fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
         append_flushed(&mut raft, &written[more..more + 10]).await;
         assert_eq!(all(&raft).await.expect("read"), written[..more + 10]);
         release(&store);
+        waited
     });
     runtime.shutdown_background();
+    waited
 }
 
 /// Fill the active segment past the ceiling while its predecessor's seal is
