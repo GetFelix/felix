@@ -42,6 +42,9 @@
 #                          FANOUT subscribers (default 4) and <secs> is ignored. msg_s is
 #                          the delivered rate and p50/p99 are publish-to-delivery, so a
 #                          backlog the engine drains slowly shows up in p99.
+#   FANOUT_RATE=N          with FANOUT_TOTAL: publish N records/s instead of as fast as the
+#                          client allows. Unpaced, the publisher runs ahead of the subscribers
+#                          by however much faster the broker ingests, so p99 reads backlog.
 #   QUEUE_TOTAL=N          runs felix-loadgen's queue scenario instead: enqueue N records
 #                          plus a tenth as warmup (acked, batches of 64), then drain them
 #                          through a new group with <batch>-record polls, acking every record.
@@ -144,6 +147,10 @@ if [ -n "$queue_total" ]; then
   echo "loadgen mode: $side $cell round $round queue: poll batch $batch, $queue_consumers consumer(s) on each of $queue_shards shard(s), $queue_total records, consumers follow shard leaders"
 elif [ -n "${FANOUT_TOTAL:-}" ]; then
   load=(--scenario pubsub --fanout "${FANOUT:-4}" --warmup 2000 --total "$FANOUT_TOTAL")
+  if [ -n "${FANOUT_RATE:-}" ]; then
+    [[ "$FANOUT_RATE" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "FANOUT_RATE must be a number" >&2; exit 2; }
+    load+=(--rate "$FANOUT_RATE")
+  fi
 else
   load=(--scenario ingest --in-flight "$in_flight" --concurrency "$publishers" --duration-secs "$secs")
   [ "$use_cluster" = true ] && load+=(--cluster)
