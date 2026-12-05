@@ -1,0 +1,1 @@
+- The ingest loadgen retries a publish the broker refused because the shard is still opening, for up to 10 s, instead of counting it as a failed send (#3666). Its JSON gains `failed_send_reasons` and `first_failed_send_ms`, and the perf gate's results.jsonl carries both.
