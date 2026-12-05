@@ -55,8 +55,7 @@ FelixRaftReformBatchKeptOldKeptNoEarlier  past three hours on a CI runner, no vi
 FelixRaftReformKeptPurge  runs past four hours on a CI runner (172M distinct states to depth 19, no violation, dispatch 46336875614); KeptPurgeSmall is its bounded twin
 FelixRaftGroupsTransferOps  runs past a CI runner's six hours (263M distinct, run 47060477205); TransferOpsSmall is its bounded twin
 FelixRaftReplaceDrift  runs past a CI runner's six hours (710M distinct, 264M queued, run 47000830385)
-FelixRaftPlacementSameIdGhostTwoTerms  two-term scope of SameIdGhost; state count and run time not measured yet, no result to register
-FelixRaftPlacementSameIdGhostUnrecordedTwoTerms  two-term scope of SameIdGhostUnrecorded; state count and run time not measured yet, no result to register
-FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms  two-term scope of SameIdGhostRetiredOnly; not measured yet, and its expected violation is not shown at two terms
-FelixRaftPlacementSameIdGhost  past a CI runner's six hours (run 47456588769, 65.8M distinct, 10.5M queued); a box run checks it
-FelixRaftPlacementSameIdGhostUnrecorded  past a CI runner's six hours (run 47456588769, 86M distinct, 40M queued); a box run checks it
+FelixRaftPlacementSameIdGhostUnrecordedTwoTerms  unfinished at seven hours on a 4-worker box (58.1M distinct, 21M queued, no violation); needs a longer run
+FelixRaftPlacementSameIdGhostRetiredOnly  three-term scope of RetiredOnlyTwoTerms; no violation at 9M distinct after 27 minutes on a CI runner (run 47491559427), which overran the shard; the two-term scope shows the violation
+FelixRaftPlacementSameIdGhost  unfinished at seven hours on a 4-worker box (97.2M distinct, 12.8M queued, no violation; CI run 47456588769 reached 65.8M); needs a longer run
+FelixRaftPlacementSameIdGhostUnrecorded  unfinished at seven hours on a 4-worker box (144M distinct, 65.8M queued, no violation; CI run 47456588769 reached 86M); needs a longer run

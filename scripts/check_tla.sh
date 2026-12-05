@@ -482,7 +482,8 @@ expectations=(
   "FelixRaftPlacementSameIdCounted violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostUnchecked violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostClaimCounts violates AckedSurvive"
-  "FelixRaftPlacementSameIdGhostRetiredOnly violates AckedSurvive"
+  "FelixRaftPlacementSameIdGhostTwoTerms pass"
+  "FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms violates AckedSurvive"
   "FelixRaftPlacementSameIdFive violates OneLeaderPerTerm"
   "FelixRaftPlacementTwoWipesFloor pass"
   "FelixRaftPlacementTwoWipesFloorVotersOnly violates AckedHeldSurvive"
@@ -989,11 +990,15 @@ fi
 # 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
-# FelixRaftPlacementSameIdGhost and FelixRaftPlacementSameIdGhostUnrecorded
-# (expected to pass) are not registered: on a hosted runner neither finished
-# in six hours (run 47456588769, at least 65.8M and 86M distinct states, queues
-# of 10.5M and 40M and growing). A box run checks them. Their violating twins
-# (Unchecked, ClaimCounts, RetiredOnly) finish quickly and are registered.
+# FelixRaftPlacementSameIdGhost, SameIdGhostUnrecorded, SameIdGhostUnrecordedTwoTerms
+# (expected to pass) and SameIdGhostRetiredOnly (violates AckedSurvive) are not
+# registered: none finished on a hosted runner (run 47456588769, six hours, at
+# least 65.8M and 86M distinct states for the first two; run 47491559427, no
+# violation at 9M distinct in 27 minutes for RetiredOnly). A box run on 4
+# workers got 97.2M, 144M and 58.1M distinct at seven hours with no outcome.
+# The two-term scopes SameIdGhostTwoTerms (pass, 3.2M distinct, 44 minutes on 2
+# workers) and SameIdGhostRetiredOnlyTwoTerms (violates AckedSurvive at depth 19,
+# 6.7M distinct, 48 minutes) are what CI checks; each gets a job of its own.
 # FelixRaftGroupsTransferOps is not registered: it ran six hours on a CI
 # runner (run 47060477205, 263M distinct states, queue still growing) with
 # no violation. FelixRaftGroupsTransferOpsSmall reaches the same steps.
@@ -1069,7 +1074,9 @@ weights=(
   "FelixRaftPlacementStaleWipe 27"
   "FelixRaftPlacementStaleWipeNoVersion 60"
   "FelixRaftPlacementTransferMove 51"
-  "FelixRaftPlacementRewindSpareCommitted 57"
+  "FelixRaftPlacementRewindSpareCommitted 114"
+  "FelixRaftPlacementSameIdGhostTwoTerms 44"
+  "FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms 48"
   "FelixRaftPlacementDirectTermsNoBarrier 19"
   "FelixRaftPlacementPlacedTargetNoWrite 108"
   "FelixRaftPlacementStaleWipeTwoTerms 150"
