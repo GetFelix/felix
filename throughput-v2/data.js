@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796505222196,
+  "lastUpdate": 1796508367836,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81224,6 +81224,58 @@ window.BENCHMARK_DATA = {
             "range": "16567.90",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1268343.72\nmean: 1260971.37\nstdev: 16567.90\ncv: 1.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c0c2087b80ba065781403675c2453600a60483d5",
+          "message": "storage(raft): index and offset kept apart in the store seam (Refs #3359 step 4a, storage) (#3678)\n\n* storage(raft): keep entry index and record offset apart in the store seam (#3359 step 4a, storage)\n\nThe written token carries the next offset, RaftStore takes index and offset\nseparately for reset_to and open_gap, and base/tail/committed/durable have\nan index form and an offset form read from the frames. No values change:\nevery entry still takes one offset, and the offset forms assert it where\n4b breaks it.\n\nSpec-Unaffected: no model or wire change; offsets still equal indexes.\n\n* storage(raft): offset forms of the positions read no disk and take no log lock\n\nSpec-Unaffected: no model or wire change.\n\n* docs: RaftStore citation follows its line\n\nSpec-Unaffected: docs only.",
+          "timestamp": "2026-12-05T21:59:16Z",
+          "tree_id": "7fba364354b5bc385d5e2619a4bfa4117f6ef4f4",
+          "url": "https://github.com/GetFelix/felix/commit/c0c2087b80ba065781403675c2453600a60483d5"
+        },
+        "date": 1796508367245,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 635151.3,
+            "range": "71482.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 635151.30\nmean: 684527.20\nstdev: 71482.34\ncv: 10.44%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 635151.3,
+            "range": "71482.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 635151.30\nmean: 684527.20\nstdev: 71482.34\ncv: 10.44%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 166836.88,
+            "range": "12305.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 166836.88\nmean: 160764.01\nstdev: 12305.02\ncv: 7.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1668368.82,
+            "range": "123050.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1668368.82\nmean: 1607640.09\nstdev: 123050.22\ncv: 7.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
