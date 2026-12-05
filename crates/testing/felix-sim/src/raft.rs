@@ -107,7 +107,9 @@ pub struct RaftSimConfig {
     /// With `groups`: a member serves its group polls from what it has
     /// applied, with no read index, so a deposed leader that has not heard
     /// of the new term still hands records out. The group rules must report
-    /// it. Only the test that shows they do turns this on.
+    /// it. The group clients then poll one record at a time and ask a
+    /// cut-off leader once its successor serves the group. Only the test
+    /// that shows the rules catch it turns this on.
     pub stale_group_leader: bool,
     /// Seeds the runtime's `select!` order with this instead of the seed,
     /// under `--cfg tokio_unstable`. Replays an interleaving that a loaded
@@ -1151,6 +1153,21 @@ impl Sim {
             })
             .max()
             .map(|(_, member)| member)
+    }
+
+    /// A member that still leads `shard` in an older term than `leader`.
+    fn deposed(&self, shard: u32) -> Option<usize> {
+        let key = key(shard);
+        let leader = self.leader(shard)?;
+        (0..self.members.len()).find(|&member| {
+            let at = self.at(member);
+            member != leader
+                && at
+                    .runtime
+                    .status(&key)
+                    .is_some_and(|s| s.role == Role::Leader)
+                && at.engine.open_term(&key).is_some()
+        })
     }
 
     /// Each member's role, term and whether it has `shard` open, for a

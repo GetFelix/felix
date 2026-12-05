@@ -453,38 +453,33 @@ fn a_deposed_leaders_group_poll_without_a_read_index_is_reported() {
         nemesis: Duration::from_secs(20),
         ..RaftSimConfig::default()
     };
-    let outcome = run_seed(1, config);
-    println!("{outcome}");
+    // Seed 3's early leader change leaves a successor serving the group
+    // while the cut-off leader is still asked.
+    let outcome = run_seed(3, config);
     assert!(
         outcome.report.has(Rule::GroupNoRegress),
         "the stale group poll was not reported\n{outcome}"
     );
+    assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
 }
 
-/// Without the stale knob the same run passes both group rules, in both
+/// Without the stale knob the same seeds pass both group rules, in both
 /// claim settings.
 #[test]
 fn a_group_run_passes_the_group_rules() {
     use felix_cluster::history::checker::Rule;
     for claims in [ClaimsSetting::Leader, ClaimsSetting::Durable] {
-        let config = RaftSimConfig {
-            groups: Some(claims),
-            nemesis: Duration::from_secs(20),
-            ..RaftSimConfig::default()
-        };
-        let outcome = run_seed(1, config);
-        println!("{outcome}");
-        assert!(
-            !outcome.report.has(Rule::GroupNoLoss),
-            "{claims:?}\n{outcome}"
-        );
-        assert!(
-            !outcome.report.has(Rule::GroupNoRegress),
-            "{claims:?}\n{outcome}"
-        );
-        assert!(
-            outcome.history.groups.drained.len() == 2,
-            "{claims:?}\n{outcome}"
-        );
+        for seed in [1, 3, 5] {
+            let config = RaftSimConfig {
+                groups: Some(claims),
+                nemesis: Duration::from_secs(20),
+                ..RaftSimConfig::default()
+            };
+            let outcome = run_seed(seed, config);
+            let at = format!("{claims:?} seed {seed}\n{outcome}");
+            assert!(!outcome.report.has(Rule::GroupNoLoss), "{at}");
+            assert!(!outcome.report.has(Rule::GroupNoRegress), "{at}");
+            assert!(outcome.history.groups.drained.len() == 2, "{at}");
+        }
     }
 }

@@ -103,6 +103,9 @@ impl GroupConsensus for GroupsOnRaft {
         if self.serving(&shard)? != term {
             return Err(BrokerError::StateNotReadable(NotReadable::Refused));
         }
+        if self.stale {
+            return Ok(());
+        }
         within(deadline, self.engine.applied_own_term(&shard, term)).await
     }
 
@@ -226,13 +229,25 @@ impl Sim {
     ) {
         let process = self.next_process.fetch_add(1, Ordering::Relaxed);
         while !stop.is_cancelled() {
-            tokio::time::sleep(rng.between(Duration::from_millis(20), Duration::from_millis(150)))
-                .await;
-            let member = match self.leader(shard) {
-                Some(leader) if !rng.percent(15) => leader,
-                _ => rng.below(self.members.len() as u64) as usize,
+            let pause = if self.stale_groups {
+                (Duration::from_millis(300), Duration::from_millis(900))
+            } else {
+                (Duration::from_millis(20), Duration::from_millis(150))
             };
-            let Some(claimed) = self.group_poll(process, member, shard, POLL_MAX).await else {
+            tokio::time::sleep(rng.between(pause.0, pause.1)).await;
+            let member = if self.stale_groups {
+                match self.stale_target(shard, &mut rng) {
+                    Some(member) => member,
+                    None => continue,
+                }
+            } else {
+                match self.leader(shard) {
+                    Some(leader) if !rng.percent(15) => leader,
+                    _ => rng.below(self.members.len() as u64) as usize,
+                }
+            };
+            let max = if self.stale_groups { 1 } else { POLL_MAX };
+            let Some(claimed) = self.group_poll(process, member, shard, max).await else {
                 continue;
             };
             for record in claimed {
@@ -252,10 +267,31 @@ impl Sim {
                         self.group_extend(process, at, shard, &record).await;
                         self.group_ack(process, at, shard, record.offset).await;
                     }
+                    // A lapsed claim at the cut-off leader would make its next
+                    // poll a redelivery, which has to write and so cannot be
+                    // served stale. The stale run leaves none.
+                    _ if self.stale_groups => {
+                        self.group_ack(process, at, shard, record.offset).await;
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    /// Where a client of the stale run polls. It leaves a leader that is cut
+    /// off alone until a successor serves the group, then asks the cut-off
+    /// leader about half the time, as a client that never heard of the
+    /// change would, so a stale answer lands after the successor's acks.
+    /// Polls are one record at a time and slow, so records are left that the
+    /// cut-off leader has not handed out when it is cut off.
+    fn stale_target(&self, shard: u32, rng: &mut Rng) -> Option<usize> {
+        let leader = self.leader(shard)?;
+        if let Some(deposed) = self.deposed(shard) {
+            return Some(if rng.percent(50) { deposed } else { leader });
+        }
+        let cut_off = self.links.is_cut_off(leader, self.members.len());
+        (!cut_off).then_some(leader)
     }
 
     /// Poll `member`, and record what it handed out. `None` when it refused.
