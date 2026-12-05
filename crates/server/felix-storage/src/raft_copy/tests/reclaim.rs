@@ -85,7 +85,7 @@ async fn pass(root: &Root, current: &CurrentCopy) -> KeptReport {
 /// Commit through `index`, written by `generation`, and wait for the save.
 async fn commit(log: &FrameStore, index: u64, generation: u64) {
     log.save_committed(index, generation).await.expect("commit");
-    while log.saved_committed_offset() < index + 1 {
+    while log.saved_committed_next_index() < index + 1 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }

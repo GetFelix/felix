@@ -695,7 +695,7 @@ fn an_append_at_the_ceiling_waits_for_the_seal_off_the_blocking_pool() {
                 .expect("the append finished once the seal ran")
                 .expect("append"),
         );
-        assert_eq!(store.tail_now(), appended as u64 + 10);
+        assert_eq!(store.tail_index_now(), appended as u64 + 10);
         release(&store);
     });
     runtime.shutdown_background();

@@ -20,8 +20,8 @@ use super::codec::record_from_entry;
 use super::purged::Purged;
 use super::slow::WriteTimes;
 use super::{
-    EntryCodec, LogPoint, LogReader, LogTypes, RaftLog, VoteTimer, generation_of, invalid, log_id,
-    term_at, term_of_generation,
+    EntryCodec, LogPoint, LogReader, LogTypes, RaftLog, VoteTimer, WrittenPoint, generation_of,
+    invalid, log_id, term_at, term_of_generation,
 };
 #[cfg(any(doc, test))]
 use crate::DiskLog;
@@ -62,7 +62,7 @@ where
         let mut timing = self.shared.vote_timer.get().map(|timer| Timing {
             ticket: timer.began(),
             timer: Arc::clone(timer),
-            began: std::time::Instant::now(),
+            began: tokio::time::Instant::now().into_std(),
             done: false,
         });
         self.shared
@@ -82,9 +82,16 @@ where
         }
         if let Some(timing) = &mut timing {
             timing.done = true;
-            timing
-                .timer
-                .ended(timing.ticket, Some(timing.began.elapsed()));
+            timing.timer.ended(
+                timing.ticket,
+                // Tokio's clock, so a simulation's paused time governs the
+                // election pacing this feeds.
+                Some(
+                    tokio::time::Instant::now()
+                        .into_std()
+                        .saturating_duration_since(timing.began),
+                ),
+            );
         }
         Ok(())
     }
@@ -239,10 +246,10 @@ where
         let tail = match shared.hides() {
             Some(snapshots) => {
                 shared.admit(snapshots, first).await?;
-                log.tail_now()
+                log.tail_index_now()
             }
             None => {
-                let tail = log.tail_now();
+                let tail = log.tail_index_now();
                 let purged = shared.bounds.lock().on_disk;
                 // No entry above the purged id: the log restarts where this
                 // append begins. That is right after the purged id when
@@ -255,6 +262,10 @@ where
                         )));
                     }
                     if first > tail {
+                        // The offset of the entry at `first`: its index
+                        // while a new epoch starts its offsets at its first
+                        // index.
+                        let first_offset: Offset = first;
                         // A re-formed voter's base ends at the tail and its
                         // epoch starts at `first`: the offsets between are the
                         // re-form's gap, so the base stays readable below it.
@@ -264,9 +275,11 @@ where
                         // over records: no snapshot below the first index
                         // carries a stream's base, so that would drop it.
                         match reform_gap(log.dir(), tail, first).await? {
-                            GapCheck::Gap => log.open_gap(first).await.map_err(io_error)?,
+                            GapCheck::Gap => {
+                                log.open_gap(first, first_offset).await.map_err(io_error)?
+                            }
                             GapCheck::Other(Some(first_index))
-                                if first <= first_index && log.base_offset() < tail =>
+                                if first <= first_index && log.base_index() < tail =>
                             {
                                 return Err(invalid(format!(
                                     "{}: the epoch's first append at {first} finds the log \
@@ -274,7 +287,9 @@ where
                                     log.label()
                                 )));
                             }
-                            GapCheck::Other(_) => log.reset_to(first).await.map_err(io_error)?,
+                            GapCheck::Other(_) => {
+                                log.reset_to(first, first_offset).await.map_err(io_error)?
+                            }
                         }
                     }
                 }
@@ -340,8 +355,11 @@ where
         crate::hops::mark(crate::hops::Stage::Written);
         // After the position, so a proposer woken here finds it moved. A
         // write that failed returned above and dropped its tokens unresolved.
-        for (token, at) in tokens {
-            token.resolve(at);
+        for (token, point) in tokens {
+            token.resolve(WrittenPoint {
+                point,
+                next_offset: log.next_offset_after(point.index),
+            });
         }
 
         // A flush covers a prefix of the log, so the last batch's wait
@@ -469,7 +487,7 @@ where
         // After a purge past the log's end the first index is above the
         // tail, and there is nothing to cut. `SegmentSet::truncate` agrees,
         // but only after the fence and a blocking hop.
-        if keep >= log.tail_now() {
+        if keep >= log.tail_index_now() {
             return Ok(());
         }
         // A flush still waiting on entries this cuts would never reach them
@@ -520,7 +538,7 @@ where
         // inside the log unlinks only sealed segments below its id, and a
         // flush still due on one of those syncs its open handle, so it does
         // not wait behind the log's fsync (#3263).
-        if index.saturating_add(1) >= log.tail_now() || shared.hides().is_some() {
+        if index.saturating_add(1) >= log.tail_index_now() || shared.hides().is_some() {
             shared.drain_flushes().await?;
         }
         let term = **log_id.committed_leader_id();
@@ -561,11 +579,11 @@ where
         }
         // An id more than one below the log's base would record a purge with
         // missing entries between it and the first one held.
-        if index.saturating_add(1) < log.base_offset() {
+        if index.saturating_add(1) < log.base_index() {
             return Err(invalid(format!(
                 "{}: asked to purge through index {index}, below the log's base {}",
                 log.label(),
-                log.base_offset()
+                log.base_index()
             )));
         }
         shared.check_held(purged).await?;
@@ -573,9 +591,9 @@ where
         // snapshot at the gap's end, and openraft purges through it. The
         // base stays below the purged id, as on a re-formed voter: the
         // stream still serves it, and the epoch's first append opens the gap.
-        let tail = log.tail_now();
+        let tail = log.tail_index_now();
         if index.saturating_add(1) >= tail
-            && log.base_offset() < tail
+            && log.base_index() < tail
             && matches!(
                 reform_gap(log.dir(), tail, index.saturating_add(1)).await?,
                 GapCheck::Gap
@@ -598,10 +616,10 @@ where
     /// this, and so does a log directory that was emptied.
     pub async fn is_blank(&self) -> io::Result<bool> {
         let log = &self.shared.log;
-        let tail = log.tail_offset().await.map_err(io_error)?;
+        let tail = log.tail_index().await.map_err(io_error)?;
         Ok(matches!(log.accepted_vote(), (0, None, _))
             && self.shared.bounds.lock().on_disk.is_none()
-            && tail == log.base_offset())
+            && tail == log.base_index())
     }
 }
 

@@ -4,13 +4,15 @@
 //! elected (`docs/hybrid-retirement.md`, "Gaps", 4).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use felix_replication::ShardKey;
-use felix_replication::engine::WriteFence;
+use felix_replication::engine::{HandOver, WriteFence};
 use parking_lot::Mutex;
 
-use super::{Sim, key, list, name};
+use super::groups::Leads;
+use super::{GroupFence, Sim, key, list, name};
 
 /// One open the engine reported: `member` leads `shard` at `term` and may
 /// take writes.
@@ -28,6 +30,10 @@ pub(super) struct Opens {
     /// Opens that too few members held an entry of the term for, when the
     /// engine reported them.
     early: Mutex<Vec<String>>,
+    step_downs: AtomicUsize,
+    hand_overs: AtomicUsize,
+    flushed: AtomicUsize,
+    flush_failed: AtomicUsize,
     /// Set once the run has started. Opens before it are judged only at the
     /// end.
     sim: OnceLock<Weak<Sim>>,
@@ -74,14 +80,39 @@ impl Opens {
         }
     }
 
+    /// A hand-over's flush of leader-held claims ended, written or not.
+    pub(super) fn flushed(&self, written: bool) {
+        let count = if written {
+            &self.flushed
+        } else {
+            &self.flush_failed
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn group_fence(&self) -> GroupFence {
+        GroupFence {
+            step_downs: self.step_downs.load(Ordering::Relaxed),
+            hand_overs: self.hand_overs.load(Ordering::Relaxed),
+            hand_over_flushes: self.flushed.load(Ordering::Relaxed),
+            hand_over_flush_failures: self.flush_failed.load(Ordering::Relaxed),
+            deposed_polls: 0,
+        }
+    }
+
     pub(super) fn early(&self) -> Vec<String> {
         self.early.lock().clone()
     }
 
     /// What member `member` reports to, for each of its starts.
-    pub(super) fn reporter(self: &Arc<Self>, member: usize) -> Arc<Reporter> {
+    pub(super) fn reporter(
+        self: &Arc<Self>,
+        member: usize,
+        leads: Option<Arc<Leads>>,
+    ) -> Arc<Reporter> {
         Arc::new(Reporter {
             member,
+            leads,
             opens: self.clone(),
         })
     }
@@ -101,6 +132,8 @@ impl Opens {
 /// are `opened` and `deposed`, and only `opened` is checked.
 pub(super) struct Reporter {
     member: usize,
+    /// The member's group fence, in a run with groups.
+    leads: Option<Arc<Leads>>,
     opens: Arc<Opens>,
 }
 
@@ -122,6 +155,27 @@ impl WriteFence for Reporter {
         };
         self.opens.opens.lock().push(open);
         self.opens.held_when_opened(open);
+        if let Some(leads) = &self.leads {
+            leads.opened(key, term);
+        }
+    }
+
+    fn deposed(&self, key: &ShardKey, term: u64) {
+        if let Some(leads) = &self.leads
+            && leads.step_down(key, term)
+        {
+            self.opens.step_downs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn handing_over(&self, key: &ShardKey, term: u64, deadline: std::time::Instant) -> HandOver {
+        match &self.leads {
+            Some(leads) => {
+                self.opens.hand_overs.fetch_add(1, Ordering::Relaxed);
+                leads.handing_over(key, term, deadline)
+            }
+            None => Box::pin(async { Box::new(()) as Box<dyn Send> }),
+        }
     }
 }
 

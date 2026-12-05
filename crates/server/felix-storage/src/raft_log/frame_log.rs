@@ -471,6 +471,14 @@ impl FrameLog {
             .map_or(self.active.header().first_index, |s| s.header.first_index)
     }
 
+    /// The base offset of the oldest segment's first entry: the offset
+    /// form of [`Self::oldest_index`].
+    pub fn oldest_offset(&self) -> Offset {
+        self.sealed
+            .first()
+            .map_or(self.active.header().base_offset, |s| s.header.base_offset)
+    }
+
     /// The last entry on disk, at or below the purged id too.
     pub fn last_held(&self) -> Option<LastEntry> {
         self.last

@@ -192,6 +192,45 @@ class GateTest(unittest.TestCase):
         code, _ = self.run_quietly(ipm_gate.update, runs, None, [1, 1, 2, 3, 4])
         self.assertEqual(code, 1)
 
+    def with_b1_tolerance(self):
+        ipm_gate.BASELINE.write_text(BASELINE + "\n[aarch64.tolerance_pct]\nb1 = 5.0\n")
+
+    def test_a_cell_with_its_own_tolerance_passes_between_the_two_bounds(self):
+        self.with_b1_tolerance()
+        code, out = self.run_quietly(ipm_gate.check, result(300000 * 1.04), False)
+        self.assertEqual(code, 0)
+        self.assertIn("b1 +5.0%", out)
+
+    def test_a_cell_with_its_own_tolerance_fails_over_it(self):
+        self.with_b1_tolerance()
+        code, out = self.run_quietly(ipm_gate.check, result(300000 * 1.06), False)
+        self.assertEqual(code, 1)
+        self.assertIn("tolerance 5.0%", out)
+
+    def test_a_gain_inside_the_cells_own_tolerance_passes(self):
+        self.with_b1_tolerance()
+        code, _ = self.run_quietly(ipm_gate.check, result(300000 * 0.96), False)
+        self.assertEqual(code, 0)
+
+    def test_other_cells_keep_the_default_tolerance(self):
+        self.with_b1_tolerance()
+        code, out = self.run_quietly(ipm_gate.check, result(300000, b64=9000 * 1.04, idle=9000 * 1.04), False)
+        self.assertEqual(code, 1)
+        self.assertIn("tolerance 3.0%", out)
+
+    def test_update_keeps_a_cells_own_tolerance(self):
+        self.with_b1_tolerance()
+        runs = [result(300000, commit="new") for _ in range(5)]
+        code, _ = self.run_quietly(ipm_gate.update, runs, "new", None)
+        self.assertEqual(code, 0)
+        written = tomllib.loads(ipm_gate.BASELINE.read_text())
+        self.assertEqual(written["aarch64"]["tolerance_pct"], {"b1": 5.0})
+
+    def test_the_committed_baseline_loosens_only_aarch64_b1(self):
+        committed = tomllib.loads(self.old.read_text())
+        own = {arch: sec.get("tolerance_pct") for arch, sec in committed.items() if isinstance(sec, dict)}
+        self.assertEqual(own, {"x86_64": None, "aarch64": {"b1": 5.0}})
+
 
 if __name__ == "__main__":
     unittest.main()

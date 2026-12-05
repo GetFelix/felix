@@ -142,13 +142,13 @@ async fn a_reset_keeps_refusing_the_cut_batches_below_it() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     held_and_cut(&store).await;
-    store.reset_to(100).await.expect("reset");
+    store.reset_to(100, 100).await.expect("reset");
     assert_eq!(store.producer_sequence(9, 1), ProducerSequence::Expired);
     store.close().await.expect("close");
 
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     assert_eq!(store.producer_sequence(9, 1), ProducerSequence::Expired);
-    assert_eq!(store.tail_now(), 100);
+    assert_eq!(store.tail_index_now(), 100);
 }
 
 /// **A snapshot's carried cuts are refused by a copy that installs it.**
@@ -164,7 +164,7 @@ async fn an_installed_snapshot_carries_its_cuts() {
     copy.remember_forgotten_cuts(5, cuts.clone())
         .await
         .expect("remember");
-    copy.reset_to(5).await.expect("reset");
+    copy.reset_to(5, 5).await.expect("reset");
     assert_eq!(copy.producer_sequence(9, 1), ProducerSequence::Expired);
     assert_eq!(copy.forgotten_cuts_from(5).await.expect("cuts"), cuts);
 }

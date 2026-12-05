@@ -158,7 +158,7 @@ class PairedRule(unittest.TestCase):
     def test_queue_cells_judge_acked_rate_and_poll_to_ack_p99_at_any_poll_batch(self):
         for cell in ("queue-p1", "queue-p100", "queue-p1-b1"):
             self.assertEqual([v["metric"] for v in gate_perf.judge({cell: {}})], ["msg_s", "p99_us"], cell)
-        self.assertEqual(one(ratios(6, 0.96, cell="queue-p1"))["status"], "fail")
+        self.assertEqual(one(ratios(6, 0.96, cell="queue-p100"))["status"], "fail")
         self.assertEqual(one(ratios(6, 1.0, cell="queue-p1000"))["status"], "pass")
         self.assertEqual(p99(ratios(6, 1.11, "p99_us", cell="queue-p100"))["status"], "fail")
         # A/A: a steady baseline keeps the pass, an unsteady one voids it.
@@ -166,6 +166,25 @@ class PairedRule(unittest.TestCase):
         self.assertEqual(one(steady, require_aa=True)["status"], "pass")
         noisy = ratios(6, 1.0, cell="queue-p100", aa=[90.0, 110.0] * 3)
         self.assertEqual(one(noisy, require_aa=True)["status"], "void")
+
+    def test_queue_p1_is_reported_but_never_gates(self):
+        v = one(ratios(6, 0.5, cell="queue-p1"))
+        self.assertEqual(v["status"], "fail")
+        self.assertTrue(v["informational"])
+        self.assertIn("informational (fail)", gate_perf.render([v]))
+        for cell in ("queue-p100", "queue-p1000"):
+            self.assertFalse(one(ratios(6, 0.5, cell=cell))["informational"], cell)
+        with tempfile.TemporaryDirectory() as d:
+            def run(cell):
+                path = os.path.join(d, cell + ".json")
+                with open(path, "w") as f:
+                    for side, rows in ratios(6, 0.5, cell=cell)[cell].items():
+                        for r in rows:
+                            f.write(json.dumps({**r, "cell": cell, "side": side}) + "\n")
+                return gate_perf.main(["compare", path])
+            self.assertEqual(run("queue-p1"), 0)
+            self.assertEqual(run("queue-p100"), 1)
+            self.assertEqual(run("queue-p1000"), 1)
 
     def test_failover_uses_0_95_turned_over(self):
         data = ratios(6, 1.0, "outage_max_ms", cell="failover-x")

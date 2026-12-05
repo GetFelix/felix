@@ -9,7 +9,7 @@ use openraft::type_config::TypeConfigExt;
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::raft_log::{LogPoint, LogPositions, WrittenAt, WrittenToken};
+use crate::raft_log::{LogPoint, LogPositions, WrittenAt, WrittenPoint, WrittenToken};
 
 /// A command shaped like a shard's: what is stored, and a token that is not.
 #[derive(Debug, Serialize, Deserialize)]
@@ -129,6 +129,15 @@ fn at(term: u64, index: u64) -> Option<LogPoint> {
     Some(LogPoint { term, index })
 }
 
+/// What a token resolves to: an entry takes one offset until a later
+/// change, so the next offset follows the index.
+fn written_at(term: u64, index: u64) -> Option<WrittenPoint> {
+    Some(WrittenPoint {
+        point: LogPoint { term, index },
+        next_offset: index + 1,
+    })
+}
+
 /// With the flush held, each token already has its own entry's index and
 /// term and the log's written position has moved, while the callback and
 /// the flushed position wait for the fsync.
@@ -147,8 +156,8 @@ async fn a_token_resolves_once_written_and_before_the_flush() {
         .await
         .expect("append");
 
-    assert_eq!(first_at.now_or_never(), Some(at(1, 1)));
-    assert_eq!(last_at.now_or_never(), Some(at(1, 3)));
+    assert_eq!(first_at.now_or_never(), Some(written_at(1, 1)));
+    assert_eq!(last_at.now_or_never(), Some(written_at(1, 3)));
     let waiting = LogPositions {
         written: at(1, 3),
         flushed: at(1, 0),
@@ -187,8 +196,8 @@ async fn a_token_on_an_append_of_several_batches_resolves_with_its_own_index() {
         "the append must span batches"
     );
     append_flushed(&mut raft, vec![plain(2, 10, "after")]).await;
-    assert_eq!(early_at.await, at(2, 8));
-    assert_eq!(last_at.await, at(2, 9));
+    assert_eq!(early_at.await, written_at(2, 8));
+    assert_eq!(last_at.await, written_at(2, 9));
 }
 
 /// A token whose append failed, or whose command never reached the log,
@@ -215,7 +224,7 @@ async fn a_failed_append_resolves_no_token_as_written() {
     flushed.await.expect_err("the flush failed");
     assert_eq!(
         unflushed_at.await,
-        at(1, 1),
+        written_at(1, 1),
         "written, though never flushed"
     );
     let (refused, refused_at) = proposed(1, 2, "refused");
@@ -271,7 +280,7 @@ async fn a_token_is_never_stored() {
         r#"{"body":"a"}"#
     );
     append_flushed(&mut raft, vec![entry]).await;
-    assert_eq!(written.await, at(1, 0));
+    assert_eq!(written.await, written_at(1, 0));
 
     let read = raft.reader().try_get_log_entries(..).await.expect("read");
     let [EntryPayload::Normal(command)] = [&read[0].payload] else {
@@ -308,7 +317,11 @@ async fn a_cut_after_written_and_before_the_flush_can_take_the_entry() {
         let held = log.hold_flushes().await;
         let (entry, written) = proposed(1, 4, &"w".repeat(600));
         let mut flushed = append(&mut raft, vec![entry]).await.expect("append");
-        assert_eq!(written.now_or_never(), Some(at(1, 4)), "seed {seed}");
+        assert_eq!(
+            written.now_or_never(),
+            Some(written_at(1, 4)),
+            "seed {seed}"
+        );
         assert!(flushed.as_mut().now_or_never().is_none(), "seed {seed}");
         sim_fs::crash(&sim.0, seed).expect("crash");
         // The process died with the cut: nothing after it counts.

@@ -498,6 +498,11 @@ impl InlineWrites {
     }
 
     pub(crate) fn note_write(&self, took: std::time::Duration) {
+        // Under a simulator a write's wall time says how loaded the host is,
+        // and pausing inline writes on it would change a seed's schedule.
+        if felix_common::blocking::on_runtime() {
+            return;
+        }
         if took > SLOW_APPEND_WRITE {
             let until = since_start()
                 .saturating_add(u64::try_from(INLINE_PAUSE.as_nanos()).unwrap_or(u64::MAX));

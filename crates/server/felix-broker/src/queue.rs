@@ -14,6 +14,12 @@
 //! On a Raft stream shard a group's writes are entries in the shard's own
 //! log instead ([`GroupEntry`]).
 
+/// The current instant, read from tokio's clock so a simulation's paused
+/// virtual time governs claim expiry. Outside one it is the system clock.
+pub(crate) fn now() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 mod cursors;
 mod dead_letters;
 mod entry;
