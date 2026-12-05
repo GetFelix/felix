@@ -261,7 +261,7 @@ async fn a_lapse_ends_the_readers_of_an_engine_served_shard() {
     let shutdown = tokio_util::sync::CancellationToken::new();
     tokio::spawn(
         crate::shards::lifecycle::ShardReaders::new(Arc::clone(&served.broker)).watch_leadership(
-            Arc::clone(served.ingress.fence()),
+            served.ingress.lease().cloned(),
             Arc::new(tokio::sync::Mutex::new(
                 crate::shards::lifecycle::ShardLifecycle::new(LOCAL),
             )),

@@ -443,7 +443,7 @@ mod fence {
     async fn a_cache_put_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
         let leader = Leader::start().await;
         let lease = leader.hold_lease();
-        leader.ingress.fence().lapse_lease_at_answer();
+        leader.ingress.lapse_lease_at_answer();
 
         let unknown = cache_op(&leader, put_request(Bytes::from_static(b"v1"), None))
             .await

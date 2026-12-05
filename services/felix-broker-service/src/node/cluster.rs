@@ -778,7 +778,7 @@ where
             // Ends readers on a lapsed lease, or once this broker learns it
             // was deposed.
             tokio::spawn(readers.clone().watch_leadership(
-                Arc::clone(ingress.fence()),
+                ingress.lease().cloned(),
                 Arc::clone(lifecycle),
                 engine_shards.clone(),
                 sync_shutdown.clone(),
@@ -801,7 +801,7 @@ where
             let assignments_changed = Arc::new(tokio::sync::Notify::new());
             if let Some(engine_shards) = &engine_shards {
                 engine_shards.wake_with(Arc::clone(&assignments_changed));
-                if let Some(lease) = ingress.fence().lease() {
+                if let Some(lease) = ingress.lease() {
                     engine_shards.follow_lease(Arc::clone(lease));
                 }
             }
@@ -813,7 +813,7 @@ where
                 Arc::clone(ownership),
                 Arc::clone(&assignments_changed),
                 Duration::from_millis(config.controlplane_sync_interval_ms),
-                ingress.fence().lease().cloned(),
+                ingress.lease().cloned(),
                 true,
                 sync_shutdown.clone(),
             ));

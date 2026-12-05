@@ -980,12 +980,12 @@ impl ShardReaders {
     /// back (`redirect_for`).
     pub(crate) async fn watch_leadership(
         self,
-        fence: Arc<fence::ShardFence>,
+        lease: Option<Arc<crate::cluster::lease::LeaseState>>,
         lifecycle: Arc<tokio::sync::Mutex<ShardLifecycle>>,
         engine: Option<Arc<dyn crate::shards::routing::EngineShards>>,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
-        let Some(lease) = fence.lease().cloned() else {
+        let Some(lease) = lease else {
             return;
         };
         loop {

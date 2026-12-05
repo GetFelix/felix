@@ -1143,7 +1143,7 @@ mod feed {
         let lease = Arc::new(crate::cluster::lease::LeaseState::new(Duration::from_secs(
             60,
         )));
-        state.ingress.fence().bind_lease(Arc::clone(&lease));
+        state.ingress.bind_lease(Arc::clone(&lease));
         lease.follow_routes();
         let ownership = Arc::clone(&state.ownership);
         let changed = Arc::clone(&state.assignments_changed);

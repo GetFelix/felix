@@ -26,8 +26,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use felix_replication::controlplane_link::ControlPlaneLink;
+use felix_replication::engine::CommitError;
 use felix_router::{Resolution, ShardRouter, Unavailable};
 
+use crate::cluster::lease::LeaseState;
+use crate::cluster::lease::metrics as lease_metrics;
 use crate::shards::lifecycle::Phase;
 use crate::shards::lifecycle::fence::{FenceGuard, Fenced, ShardFence};
 use crate::shards::routing::hold::MoveHold;
@@ -160,6 +163,9 @@ pub struct IngressRouter {
     router: Arc<ShardRouter>,
     view: ArcSwap<View>,
     fence: Arc<ShardFence>,
+    /// The broker's control-plane lease, once membership has one. Unset only
+    /// where there is no control plane to grant one.
+    lease: std::sync::OnceLock<Arc<LeaseState>>,
     hold: MoveHold,
     /// Routes for the shards the hybrid does not run. They never reach the
     /// view, so they are asked for first.
@@ -169,6 +175,9 @@ pub struct IngressRouter {
     /// the hook runs, so a hook must not call `publish` itself.
     #[cfg(test)]
     before_publish: std::sync::Mutex<Option<PublishHook>>,
+    /// Tests only: see [`Self::lapse_lease_at_answer`].
+    #[cfg(test)]
+    lapse_at_answer: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -196,11 +205,81 @@ impl IngressRouter {
             router,
             view,
             fence,
+            lease: std::sync::OnceLock::new(),
             hold: MoveHold::disabled(),
             engine_shards: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            lapse_at_answer: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Gate every write on `lease`. Called once, at startup, before any shard
+    /// is served; a second call is ignored.
+    pub fn bind_lease(&self, lease: Arc<LeaseState>) {
+        let _ = self.lease.set(lease);
+    }
+
+    /// The lease bound with [`Self::bind_lease`], if any.
+    pub fn lease(&self) -> Option<&Arc<LeaseState>> {
+        self.lease.get()
+    }
+
+    /// Whether the lease, if one is bound, is valid right now against the
+    /// clock, not the cached admission flag: a write can sit in a queue, or
+    /// the process can be suspended, for longer than the lease had left.
+    pub fn lease_valid(&self) -> bool {
+        self.lease.get().is_none_or(|lease| lease.is_valid_now())
+    }
+
+    /// Refuse unless the lease is valid, whatever the shard's writes need.
+    /// Group state is acknowledged on the leader alone, so a deposed leader
+    /// taking it without the lease would lose it at the failover.
+    pub fn require_lease(&self) -> Result<(), Fenced> {
+        if self.lease_valid() {
+            return Ok(());
+        }
+        lease_metrics::record_refusal(lease_metrics::BOUNDARY_COMMIT);
+        Err(Fenced::LeaseLapsed)
+    }
+
+    /// Enter the shard's write fence for a write admitted at `generation`,
+    /// then check the lease; see [`ShardFence::admit`].
+    pub(crate) fn admit(&self, key: &ShardKey, generation: u64) -> Result<FenceGuard, Fenced> {
+        let guard = self.fence.admit(key, generation)?;
+        self.require_lease()?;
+        Ok(guard)
+    }
+
+    /// Refuse to acknowledge a write once the lease has lapsed, read against
+    /// the clock. The write may already be in the log, so the refusal
+    /// reports its outcome as unknown.
+    pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
+        #[cfg(test)]
+        if self
+            .lapse_at_answer
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(lease) = self.lease.get()
+        {
+            lease.surrender();
+        }
+        if self.lease_valid() {
+            return Ok(());
+        }
+        lease_metrics::record_refusal(lease_metrics::BOUNDARY_ACK);
+        Err(CommitError::LeadershipLost {
+            what: "write",
+            detail: "this broker's control-plane lease lapsed",
+        })
+    }
+
+    /// Surrender the bound lease when the next answer reads it, so a test
+    /// can lapse it after a write is done and before it is answered.
+    #[cfg(test)]
+    pub(crate) fn lapse_lease_at_answer(&self) {
+        self.lapse_at_answer
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Route the shards `engine_shards` runs by what it says. Only the first
@@ -524,7 +603,7 @@ impl IngressRouter {
             let view = self.view.load();
             let dispatch = self.dispatch_in(&view, key);
             let moving = match &dispatch {
-                Dispatch::Local { generation } => match self.fence.admit(key, *generation) {
+                Dispatch::Local { generation } => match self.admit(key, *generation) {
                     Ok(fenced) => {
                         return (
                             settled(held, dispatch),
@@ -1198,7 +1277,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
             crate::shards::watch::metrics::set_catalog_nodes(catalog.nodes.len());
             // After the publish, so a lease held back for the routes serves
             // only on routes at least as new as the renewal.
-            if let (Some(lease), Some(as_of)) = (ingress.fence().lease(), as_of) {
+            if let (Some(lease), Some(as_of)) = (ingress.lease(), as_of) {
                 lease.routes_current(as_of, checkpoint);
             }
             if woken {

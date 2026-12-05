@@ -133,7 +133,7 @@ impl BackupOffsets {
         // leader's own durability, which the acknowledged tail is.
         let bound = |kind: LogKind| match kind {
             LogKind::Cache | LogKind::Counters if quorum_cache => {
-                if ingress.fence().lease_valid() {
+                if ingress.lease_valid() {
                     ReadBound::Settling
                 } else {
                     ReadBound::Refused

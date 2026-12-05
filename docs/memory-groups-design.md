@@ -59,7 +59,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1008` `durable_rf`,
 `shards/raft.rs:1034` `Durable`), and `take` skips it
 (`shards/raft.rs:1676` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1171` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1216` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -77,8 +77,8 @@ owner if one is known (`shards/raft/memory.rs:255` `close`,
 ### Writing
 
 A publish to an in-memory shard is dispatched by the routes and the servable
-set (`shards/routing.rs:507` `dispatch_write_by`), takes its place in the
-fence (`shards/lifecycle/fence.rs:144` `admit`), and is written by
+set (`shards/routing.rs:586` `dispatch_write_by`), takes its place in the
+fence (`shards/lifecycle/fence.rs:108` `admit`), and is written by
 `publish_in_memory` (`publish/worker.rs:858` `publish_in_memory`). It enters
 the fence again at its claim, which is where the lease is read from the clock
 (`publish/worker.rs:878` `enter_or_keep`). It is answered once it is in
@@ -113,15 +113,16 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/lifecycle/fence.rs:170` `check_lease`). The lease is bound to the
-fence at startup (`felix-broker-service/src/node.rs:263` `bind_lease`). On a
+(`shards/routing.rs:239` `require_lease`). The lease is bound to the
+ingress router at startup (`felix-broker-service/src/node.rs:263` `bind_lease`),
+not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
 (`shards/lifecycle.rs:981` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
 (`publish/route.rs:142-144` `looks_valid`), or wait when it is about to run
 out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
-lapse (`handlers/redirect.rs:199` `lease_valid`).
+lapse (`handlers/redirect.rs:198` `lease_valid`).
 
 The control plane places an in-memory shard with its own step: one owner from
 `choose`, kept while live, placed again in the same pass otherwise
@@ -135,7 +136,7 @@ one is seeded from the restore incarnation and the change sequence
 
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
-| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:513` `engine_dispatch`) | Deleted |
+| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:315` `engine_dispatch`) | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:145-146` `reader_and_log`, `serving/group_ops.rs:757` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2361` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards and the lifecycle's active shards | Deleted |
@@ -143,7 +144,7 @@ one is seeded from the restore incarnation and the change sequence
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
 The routing feed also keeps the servable set and the move hold for these
-shards (`shards/routing.rs:679` `store`).
+shards (`shards/routing.rs:408` `store`).
 
 ### What in-memory streams guarantee now
 
@@ -341,7 +342,7 @@ assignment's generation beside it: its dispatch answers
 `Dispatch::Local { generation }` with the generation, not the term, a handoff
 names the generation, and a forwarded write carrying a different nonzero
 generation is refused, as the fence refuses one today
-(`shards/lifecycle/fence.rs:151` `open_at`). The generation is the same
+(`shards/lifecycle/fence.rs:115` `open_at`). The generation is the same
 monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
@@ -373,7 +374,7 @@ admission into `propose` (next to the term check) and the answer
 (`raft/group.rs:2722` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
-(`handlers/redirect.rs:199` `lease_valid`). A lapsed memory group would still
+(`handlers/redirect.rs:198` `lease_valid`). A lapsed memory group would still
 answer `Leads` and so `Local` (`shards/raft.rs:2197` `Leads`) and report that
 it serves reads while it hears its own leader
 (`shards/raft.rs:2228-2229` `serves_reads`), so a new subscribe would be

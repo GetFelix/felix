@@ -1,5 +1,6 @@
 //! The fence on its own: who gets in, and when a closed shard is quiet.
 use super::*;
+use crate::cluster::lease::LeaseState;
 use crate::shards::ShardKind;
 use crate::shards::routing::IngressRouter;
 
@@ -89,39 +90,49 @@ async fn quiesce_waits_for_the_last_write_in_flight() {
         .expect("task");
 }
 
-/// The fence is the lease's commit gate: every write path enters it, so a
-/// lapsed lease must refuse at the fence, not only where a path asked.
+/// Every write path enters through the ingress router, so a lapsed lease must
+/// refuse there, not only where a path asked.
 #[tokio::test]
 async fn a_lapsed_lease_refuses_every_write_until_it_is_renewed() {
-    let fence = ShardFence::default();
+    let fence = Arc::new(ShardFence::default());
     let stream = key(ShardKind::Stream);
     fence.open(&stream, 1);
     let lease = Arc::new(LeaseState::new(std::time::Duration::from_secs(60)));
-    fence.bind_lease(Arc::clone(&lease));
+    let fence_ingress = IngressRouter::new(
+        Arc::new(felix_router::ShardRouter::new(
+            "broker-a",
+            "us-west-2",
+            felix_router::RegionRouter::new("us-west-2".to_string()),
+        )),
+        Arc::clone(&fence),
+    );
+    fence_ingress.bind_lease(Arc::clone(&lease));
 
     assert_eq!(
-        fence.admit(&stream, 1).err(),
+        fence_ingress.admit(&stream, 1).err(),
         Some(Fenced::LeaseLapsed),
         "a lease never granted"
     );
     lease.renew();
-    let inside = fence.admit(&stream, 1).expect("leased and open");
+    let _inside = fence_ingress.admit(&stream, 1).expect("leased and open");
 
     lease.surrender();
-    assert_eq!(fence.admit(&stream, 1).err(), Some(Fenced::LeaseLapsed));
     assert_eq!(
-        fence.recheck(&inside),
+        fence_ingress.admit(&stream, 1).err(),
+        Some(Fenced::LeaseLapsed)
+    );
+    assert_eq!(
+        fence_ingress.require_lease(),
         Err(Fenced::LeaseLapsed),
         "a write admitted before the lapse must not commit after it"
     );
+    lease.renew();
     assert_eq!(
-        fence.admit(&stream, 2).err(),
+        fence_ingress.admit(&stream, 2).err(),
         Some(Fenced::NotServing),
         "the generation is checked too"
     );
-
-    lease.renew();
-    assert!(fence.admit(&stream, 1).is_ok(), "renewed");
+    assert!(fence_ingress.admit(&stream, 1).is_ok(), "renewed");
 }
 
 /// A write that took its place in the fence at admission keeps it through the
@@ -133,7 +144,6 @@ async fn a_held_place_is_rechecked_against_the_lease_at_the_claim() {
     fence.open(&stream, 1);
     let lease = Arc::new(LeaseState::new(std::time::Duration::from_secs(60)));
     lease.renew();
-    fence.bind_lease(Arc::clone(&lease));
     let ingress = IngressRouter::new(
         Arc::new(felix_router::ShardRouter::new(
             "broker-a",
@@ -142,6 +152,7 @@ async fn a_held_place_is_rechecked_against_the_lease_at_the_claim() {
         )),
         Arc::clone(&fence),
     );
+    ingress.bind_lease(Arc::clone(&lease));
 
     let mut held = Some(fence.admit(&stream, 1).expect("admitted"));
     lease.surrender();
@@ -161,7 +172,6 @@ async fn a_lease_that_lapses_between_the_claim_and_the_answer_leaves_the_outcome
     fence.open(&stream, 1);
     let lease = Arc::new(LeaseState::new(std::time::Duration::from_secs(60)));
     lease.renew();
-    fence.bind_lease(Arc::clone(&lease));
     let ingress = IngressRouter::new(
         Arc::new(felix_router::ShardRouter::new(
             "broker-a",
@@ -170,6 +180,7 @@ async fn a_lease_that_lapses_between_the_claim_and_the_answer_leaves_the_outcome
         )),
         Arc::clone(&fence),
     );
+    ingress.bind_lease(Arc::clone(&lease));
 
     let mut held = None;
     let claimed = enter_or_keep(&mut held, Some(&ingress), Some(&stream), 1).expect("leased");
@@ -193,7 +204,7 @@ async fn a_lease_that_lapses_between_the_claim_and_the_answer_leaves_the_outcome
         "a client hears that the outcome is unknown"
     );
     assert_eq!(
-        fence.answer_lease().err(),
+        ingress.answer_lease().err(),
         Some(CommitError::LeadershipLost {
             what: "write",
             detail: "this broker's control-plane lease lapsed",

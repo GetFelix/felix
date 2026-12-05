@@ -203,7 +203,7 @@ impl Leader {
             3600,
         )));
         lease.renew();
-        self.ingress.fence().bind_lease(Arc::clone(&lease));
+        self.ingress.bind_lease(Arc::clone(&lease));
         lease
     }
 

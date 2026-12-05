@@ -257,10 +257,10 @@ where
         .membership
         .as_ref()
         .map(|_| Arc::new(membership::initial_lease()));
-    // Every write path enters the shard fence, so that is where the lease is
-    // enforced; see `shards::lifecycle::fence`.
+    // Every write path asks the ingress router, so that is where the lease is
+    // enforced; see `IngressRouter::require_lease`.
     if let (Some(ingress), Some(lease)) = (&ingress_router, &lease) {
-        ingress.fence().bind_lease(Arc::clone(lease));
+        ingress.bind_lease(Arc::clone(lease));
     }
     // What replication has stopped for. Read by the admin listing, because the
     // metric is a bare count: a label per shard is a label per stream per

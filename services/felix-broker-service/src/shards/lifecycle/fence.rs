@@ -12,24 +12,16 @@
 //! [`ShardLifecycle`](super::ShardLifecycle) is the only thing that opens and
 //! closes it: open while the shard is `Active` at a generation, closed in
 //! every other phase.
-//!
-//! The fence is also the commit gate for the lease. Every write path already
-//! has to enter it -- publishes, forwarded writes, cache puts, counter adds,
-//! group acks -- so checking the lease here, against the clock, is what makes
-//! a lapsed lease refuse all of them rather than whichever paths remembered to
-//! ask. See "Leases" in `docs/replication-design.md`.
 
 use felix_common::random::HashMap;
 use felix_replication::engine::CommitError;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
 use super::Phase;
-use crate::cluster::lease::LeaseState;
-use crate::cluster::lease::metrics as lease_metrics;
 use crate::shards::ShardKey;
 use crate::shards::routing::IngressRouter;
 
@@ -41,9 +33,6 @@ const CLOSED: u64 = u64::MAX;
 #[derive(Debug, Default)]
 pub struct ShardFence {
     gates: RwLock<HashMap<ShardKey, Arc<Gate>>>,
-    /// The broker's lease, once membership has one. Unset only where there is
-    /// no control plane to grant one (unit tests of the fence on its own).
-    lease: OnceLock<Arc<LeaseState>>,
     /// Each shard's lifecycle phase, mirrored as the lifecycle sets it, for an
     /// operator's `shard_inspect`. Here because the lifecycle sets the phase
     /// and the fence together, and a read must not take the lifecycle's lock.
@@ -51,30 +40,9 @@ pub struct ShardFence {
     /// Woken on every new routing view and every recorded open error, for
     /// writes held while their shard moves or opens.
     changed: Notify,
-    /// Tests only: see [`Self::lapse_lease_at_answer`].
-    #[cfg(test)]
-    lapse_at_answer: std::sync::atomic::AtomicBool,
 }
 
 impl ShardFence {
-    /// Gate every write on `lease` as well as on the generation. Called once,
-    /// at startup, before any shard is opened; a second call is ignored.
-    pub fn bind_lease(&self, lease: Arc<LeaseState>) {
-        let _ = self.lease.set(lease);
-    }
-
-    /// The lease bound with [`Self::bind_lease`], if any.
-    pub fn lease(&self) -> Option<&Arc<LeaseState>> {
-        self.lease.get()
-    }
-
-    /// Whether the lease, if one is bound, is valid right now against the
-    /// clock. The same check a write makes when it enters, for callers that
-    /// must re-check before acknowledging.
-    pub fn lease_valid(&self) -> bool {
-        self.lease.get().is_none_or(|lease| lease.is_valid_now())
-    }
-
     /// Mirror the phase the lifecycle just set for `key`.
     pub(crate) fn record_phase(&self, key: &ShardKey, phase: Phase, generation: u64) {
         self.phases.write().insert(
@@ -137,10 +105,6 @@ impl ShardFence {
     }
 
     /// [`Self::enter`], with the refusal and its reason as an error.
-    ///
-    /// The lease is read from the clock here, not from the cached admission
-    /// flag: a write can sit in a queue, or the process can be suspended,
-    /// for longer than the lease had left when the write was admitted.
     pub fn admit(&self, key: &ShardKey, generation: u64) -> Result<FenceGuard, Fenced> {
         let gate = Arc::clone(self.gates.read().get(key).ok_or(Fenced::NotServing)?);
         // Counted before the check. A close that lands between the two then
@@ -151,59 +115,7 @@ impl ShardFence {
         if guard.gate.open_at.load(SeqCst) != generation {
             return Err(Fenced::NotServing);
         }
-        self.check_lease()?;
         Ok(guard)
-    }
-
-    /// Refuse a write that already holds its place in the fence if the lease
-    /// lapsed since it entered. The generation is not re-checked: a write in
-    /// the fence is one a close waits for, which is what makes it safe to
-    /// finish.
-    pub fn recheck(&self, _held: &FenceGuard) -> Result<(), Fenced> {
-        self.check_lease()
-    }
-
-    /// Refuse unless the lease is valid, whatever the shard's writes need.
-    /// Group state is acknowledged on the leader alone, so a deposed leader
-    /// taking it without the lease would lose it at the failover.
-    pub fn require_lease(&self) -> Result<(), Fenced> {
-        self.check_lease()
-    }
-
-    fn check_lease(&self) -> Result<(), Fenced> {
-        if self.lease_valid() {
-            Ok(())
-        } else {
-            lease_metrics::record_refusal(lease_metrics::BOUNDARY_COMMIT);
-            Err(Fenced::LeaseLapsed)
-        }
-    }
-
-    /// Refuse to acknowledge a write once the lease has lapsed, read against
-    /// the clock. The write may already be in the log, so the refusal
-    /// reports its outcome as unknown.
-    pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
-        #[cfg(test)]
-        if self.lapse_at_answer.load(SeqCst)
-            && let Some(lease) = self.lease.get()
-        {
-            lease.surrender();
-        }
-        if self.lease_valid() {
-            return Ok(());
-        }
-        lease_metrics::record_refusal(lease_metrics::BOUNDARY_ACK);
-        Err(CommitError::LeadershipLost {
-            what: "write",
-            detail: "this broker's control-plane lease lapsed",
-        })
-    }
-
-    /// Surrender the bound lease when the next answer reads it, so a test
-    /// can lapse it after a write is done and before it is answered.
-    #[cfg(test)]
-    pub(crate) fn lapse_lease_at_answer(&self) {
-        self.lapse_at_answer.store(true, SeqCst);
     }
 
     /// Whether `key` is closed with no write in flight, so its log cannot grow
@@ -259,13 +171,13 @@ pub fn enter(
                 Err(_) => Err(Fenced::NotServing),
             }
         }
-        (Some(ingress), Some(key)) => ingress.fence().admit(key, generation).map(Some),
+        (Some(ingress), Some(key)) => ingress.admit(key, generation).map(Some),
         (Some(_), None) => Err(Fenced::NotServing),
     }
 }
 
 /// Refuse a successful `result` for a write if the lease lapsed since the
-/// claim (see [`ShardFence::answer_lease`]). Called right before the answer
+/// claim (see [`IngressRouter::answer_lease`]). Called right before the answer
 /// goes out. Nothing to check on a single-node broker.
 pub fn answer<T, E: From<Fenced> + From<CommitError>>(
     ingress: Option<&IngressRouter>,
@@ -275,19 +187,18 @@ pub fn answer<T, E: From<Fenced> + From<CommitError>>(
     let (Some(ingress), Some(_), Ok(_)) = (ingress, key, &result) else {
         return result;
     };
-    let fence = ingress.fence();
     // The claim checked the lease, but the write can take any time to become
     // durable. A broker that lost the lease meanwhile may already have been
     // replaced, and the new owner's history does not hold this write.
-    fence.answer_lease()?;
+    ingress.answer_lease()?;
     result
 }
 
-/// [`ShardFence::answer_lease`] for a write about to be acknowledged, on a
+/// [`IngressRouter::answer_lease`] for a write about to be acknowledged, on a
 /// path that has no abandon mark to read. Nothing to check on a single-node
 /// broker.
 pub(crate) fn answer_lease(ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
-    ingress.map_or(Ok(()), |ingress| ingress.fence().answer_lease())
+    ingress.map_or(Ok(()), IngressRouter::answer_lease)
 }
 
 /// [`enter`], for a write that may already hold a guard from admission.
@@ -302,7 +213,7 @@ pub fn enter_or_keep(
             // Admission may have been a queue ago. The lease has to hold at
             // the claim, not just when the write came in.
             if let Some(ingress) = ingress {
-                ingress.fence().recheck(&guard)?;
+                ingress.require_lease()?;
             }
             Ok(Some(guard))
         }
