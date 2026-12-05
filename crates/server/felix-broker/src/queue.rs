@@ -20,6 +20,7 @@ mod entry;
 mod raft;
 mod reader;
 mod table;
+mod timing;
 mod tracker;
 
 pub use cursors::ConsumerGroups;

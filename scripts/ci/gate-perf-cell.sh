@@ -102,6 +102,11 @@ cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
   fi
+  # Stage summaries a head broker prints when FELIX_QUEUE_STAGE_TIMING is set.
+  if [ -n "${UP_LOG_DIR:-}" ]; then
+    find "$work" -type f -name broker.log -exec grep -H '^QSTAGE ' {} + 2>/dev/null \
+      | sed "s|^$work/||" > "$UP_LOG_DIR/$side-$cell-r$round.stages.txt" || true
+  fi
   if [ -n "$cluster_pid" ]; then
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
@@ -226,6 +231,8 @@ if [ -n "$queue_total" ]; then
     '{side: $side, cell: $cell, round: $round, engine: $engine,
       msg_s: .acked_throughput_msg_s, p50_us: .poll_ack_latency_us.p50, p99_us: .poll_ack_latency_us.p99,
       poll_batch: .poll_batch, consumers: .consumers, shards: .shards, acked: .acked,
+      poll_phase_p99_us: .poll_phase_us.p99, ack_phase_p99_us: .ack_phase_us.p99,
+      poll_phase_p50_us: .poll_phase_us.p50, ack_phase_p50_us: .ack_phase_us.p50,
       published: .published, polls: .polls, redeliveries: .redeliveries, ack_failures: .ack_failures,
       foreign_records: .foreign_records, duplicate_records: .duplicate_records,
       group_tail: .group_tail, drain_msg_s: .drain_throughput_msg_s}' <<<"$line" >>"$results"
