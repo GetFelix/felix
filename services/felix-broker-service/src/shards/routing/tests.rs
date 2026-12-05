@@ -529,11 +529,15 @@ mod feed {
             kind: crate::shards::ShardKind::Cache,
             ..key(0)
         };
-        let (mut state, _router) = state(&[ShardAssignment {
-            key: cache.clone(),
-            ..assignment(0, "broker-a", 1)
-        }]);
-        state.engine_shards = Some(Arc::new(TakesShardOne::default()) as Arc<dyn EngineShards>);
+        let (mut state, _router) = state(&[
+            ShardAssignment {
+                key: cache.clone(),
+                ..assignment(0, "broker-a", 1)
+            },
+            assignment(1, "broker-a", 1),
+        ]);
+        let engine = Arc::new(TakesShardOne::default());
+        state.engine_shards = Some(Arc::clone(&engine) as Arc<dyn EngineShards>);
         let ingress = Arc::clone(&state.ingress);
         let shutdown = CancellationToken::new();
 
@@ -548,6 +552,20 @@ mod feed {
         })
         .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let route = ingress.route(&cache).expect("routed");
+        assert_eq!(route.leader.node_id, "broker-a");
+        let taken: Vec<ShardKey> = engine
+            .taken
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|assignment| assignment.key.clone())
+            .collect();
+        assert_eq!(taken, vec![key(1)], "the engine took shard 1");
+        assert!(
+            ingress.route(&key(1)).is_none(),
+            "a taken shard is not routed"
+        );
         assert_eq!(
             ingress.dispatch(&cache),
             Dispatch::Unavailable(Reason::NotReady),
