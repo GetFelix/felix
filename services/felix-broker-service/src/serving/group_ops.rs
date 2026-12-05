@@ -36,6 +36,17 @@ use crate::shards::{ShardKey, ShardKind};
 /// This covers what does not signal, such as the shard moving away mid-wait.
 const WAIT_RECHECK: Duration = Duration::from_millis(100);
 
+/// The claims setting a group created by this client is given: `leader` only
+/// for a client that offered `FEATURE_LEADER_CLAIMS`. Any other client
+/// predates leader-held claims and keeps the durable ones it was built for.
+pub(crate) fn new_claims(peer_features_hi: u32) -> felix_broker::ClaimsSetting {
+    if felix_wire::supports_feature(peer_features_hi, felix_wire::FEATURE_LEADER_CLAIMS) {
+        felix_broker::ClaimsSetting::Leader
+    } else {
+        felix_broker::ClaimsSetting::Durable
+    }
+}
+
 /// Take up to `max_records` for a group, waiting up to `wait` for work.
 ///
 /// The wait happens on a stream of the client's own, so holding it open blocks
@@ -56,6 +67,7 @@ pub(crate) async fn poll(
     wait: Duration,
     consumer: Option<&felix_broker::GroupConsumer>,
     visibility: Option<Duration>,
+    new_claims: felix_broker::ClaimsSetting,
 ) -> Result<Vec<GroupRecord>, ClientError> {
     poll_rechecking(
         broker,
@@ -71,6 +83,7 @@ pub(crate) async fn poll(
         WAIT_RECHECK,
         consumer,
         visibility,
+        new_claims,
     )
     .await
 }
@@ -91,7 +104,10 @@ async fn poll_rechecking(
     recheck: Duration,
     consumer: Option<&felix_broker::GroupConsumer>,
     visibility: Option<Duration>,
+    new_claims: felix_broker::ClaimsSetting,
 ) -> Result<Vec<GroupRecord>, ClientError> {
+    #[cfg(not(feature = "raft"))]
+    let _ = new_claims;
     #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
@@ -122,6 +138,7 @@ async fn poll_rechecking(
                 recheck,
                 consumer,
                 visibility,
+                new_claims,
             )
             .await;
     }
@@ -346,7 +363,10 @@ pub(crate) async fn seek(
     group: &str,
     start: StartPosition,
     if_new: bool,
+    new_claims: felix_broker::ClaimsSetting,
 ) -> Result<felix_broker::Seek, ClientError> {
+    #[cfg(not(feature = "raft"))]
+    let _ = new_claims;
     #[cfg(feature = "raft")]
     if let Some(on_raft) = raft::on_raft(
         broker,
@@ -360,7 +380,7 @@ pub(crate) async fn seek(
     )
     .await?
     {
-        return on_raft.seek(publish_ctx, start, if_new).await;
+        return on_raft.seek(publish_ctx, start, if_new, new_claims).await;
     }
     let (reader, log, owned) =
         reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
@@ -470,6 +490,46 @@ pub(crate) async fn delete(
     let existed = reader.delete(&key).await.map_err(storage)?;
     owned.answered(publish_ctx)?;
     Ok(existed)
+}
+
+/// Set how a group holds its claims on one shard. Returns the setting now
+/// in force.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "raft"), allow(unused_variables))]
+pub(crate) async fn configure(
+    broker: &Broker,
+    publish_ctx: &PublishContext,
+    admitted: Option<FenceGuard>,
+    tenant_id: &str,
+    namespace: &str,
+    stream: &str,
+    shard: u32,
+    group: &str,
+    claims: felix_broker::ClaimsSetting,
+) -> Result<felix_broker::ClaimsSetting, ClientError> {
+    #[cfg(feature = "raft")]
+    if let Some(on_raft) = raft::on_raft(
+        broker,
+        publish_ctx,
+        tenant_id,
+        namespace,
+        stream,
+        shard,
+        group,
+        true,
+    )
+    .await?
+    {
+        return on_raft.configure(claims).await;
+    }
+    // The setting lives in a Raft shard's group table. Without one, claims
+    // are this broker's memory and there is nowhere to keep the setting.
+    drop(admitted);
+    reader_and_log(broker, publish_ctx, tenant_id, namespace, stream, shard).await?;
+    Err(ClientError::invalid(format!(
+        "shard {shard} of {stream} does not run Raft, so its groups hold claims in memory and take no claims setting"
+    ))
+    .with_retry(felix_wire::RetryClass::Fatal))
 }
 
 /// The end of what a group may be handed on this shard: the tail, held to

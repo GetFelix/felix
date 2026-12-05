@@ -140,6 +140,7 @@ pub(super) async fn group_poll(
         // Zero is the broker's own, as for a client that predates the field.
         (visibility_ms > 0)
             .then(|| Duration::from_millis(visibility_ms.min(config.group_max_visibility_ms))),
+        crate::serving::group_ops::new_claims(session.peer_features_hi),
     )
     .await;
     let records = match polled {
@@ -721,9 +722,12 @@ pub(super) enum GroupAdmin {
     },
     Describe,
     Delete,
+    Configure {
+        claims: felix_wire::GroupClaims,
+    },
 }
 
-/// `group_seek`, `group_describe` and `group_delete`.
+/// `group_seek`, `group_describe`, `group_delete` and `group_configure`.
 pub(super) async fn group_admin(
     cx: &Ctx<'_>,
     session: &mut Session,
@@ -757,10 +761,12 @@ pub(super) async fn group_admin(
         group,
     } = target;
     // Reading where a group stands is a consumer's business, like listing
-    // its dead letters; moving or deleting it is an operator's.
+    // its dead letters; moving, deleting or configuring it is an operator's.
     let action = match request {
         GroupAdmin::Describe => Action::GroupConsume,
-        GroupAdmin::Seek { .. } | GroupAdmin::Delete => Action::GroupManage,
+        GroupAdmin::Seek { .. } | GroupAdmin::Delete | GroupAdmin::Configure { .. } => {
+            Action::GroupManage
+        }
     };
     if !authorize_group(
         session.auth_ctx.as_ref(),
@@ -803,6 +809,7 @@ pub(super) async fn group_admin(
             &group,
             start,
             if_new,
+            crate::serving::group_ops::new_claims(session.peer_features_hi),
         )
         .await
         .map(|seek| Message::GroupPosition {
@@ -830,6 +837,7 @@ pub(super) async fn group_admin(
                 in_flight: snapshot.in_flight,
                 owed: snapshot.owed,
                 dead_letters: snapshot.dead_letters,
+                claims: wire_claims(snapshot.claims),
                 request_id,
             })
             .map_err(|reason| reason.prefixed("group describe not served"))
@@ -850,6 +858,26 @@ pub(super) async fn group_admin(
             request_id,
         })
         .map_err(|reason| reason.prefixed("group delete not served")),
+        GroupAdmin::Configure { claims } => crate::serving::group_ops::configure(
+            broker,
+            publish_ctx,
+            admitted,
+            &tenant_id,
+            &namespace,
+            &stream,
+            shard,
+            &group,
+            match claims {
+                felix_wire::GroupClaims::Leader => felix_broker::ClaimsSetting::Leader,
+                felix_wire::GroupClaims::Durable => felix_broker::ClaimsSetting::Durable,
+            },
+        )
+        .await
+        .map(|claims| Message::GroupConfigured {
+            claims: wire_claims(claims),
+            request_id,
+        })
+        .map_err(|reason| reason.prefixed("group configure not served")),
     };
     respond
         .send(answer.unwrap_or_else(|reason| reason.into_message()))
@@ -893,6 +921,13 @@ async fn group_admit(
     ) {
         Some(answer @ Message::NotLeader { .. }) => Err(answer),
         _ => Ok(None),
+    }
+}
+
+fn wire_claims(claims: felix_broker::ClaimsSetting) -> felix_wire::GroupClaims {
+    match claims {
+        felix_broker::ClaimsSetting::Leader => felix_wire::GroupClaims::Leader,
+        felix_broker::ClaimsSetting::Durable => felix_wire::GroupClaims::Durable,
     }
 }
 

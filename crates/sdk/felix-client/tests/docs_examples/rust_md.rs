@@ -721,7 +721,28 @@ mod creating_moving_and_deleting_a_group_2 {
     }
 }
 
-/// rust/groups-and-commits.md line 188: "Atomic commits", block 1.
+/// rust/groups-and-commits.md line 181: "How a group holds its claims", block 1.
+mod how_a_group_holds_its_claims_1 {
+    #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
+    use super::prelude::*;
+
+    async fn example(client: &Arc<Client>) -> Result<()> {
+        use felix_client::GroupClaims;
+
+        let claims = client
+            .group_configure("acme", "prod", "jobs", 0, "fulfilment", GroupClaims::Durable)
+            .await?;
+        assert_eq!(claims, GroupClaims::Durable);
+
+        let info = client
+            .group_describe("acme", "prod", "jobs", 0, "fulfilment")
+            .await?;
+        println!("claims are {:?}", info.claims);
+        Ok(())
+    }
+}
+
+/// rust/groups-and-commits.md line 221: "Atomic commits", block 1.
 mod atomic_commits_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -761,7 +782,7 @@ mod atomic_commits_1 {
     }
 }
 
-/// rust/groups-and-commits.md line 226: "Atomic commits", block 2.
+/// rust/groups-and-commits.md line 259: "Atomic commits", block 2.
 mod atomic_commits_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -787,7 +808,7 @@ mod atomic_commits_2 {
     }
 }
 
-/// rust/groups-and-commits.md line 255: "Atomic commits", block 3.
+/// rust/groups-and-commits.md line 288: "Atomic commits", block 3.
 mod atomic_commits_3 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -807,7 +828,7 @@ mod atomic_commits_3 {
     }
 }
 
-/// rust/groups-and-commits.md line 284: "Trimming a shard's head", block 1.
+/// rust/groups-and-commits.md line 317: "Trimming a shard's head", block 1.
 mod trimming_a_shard_s_head_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

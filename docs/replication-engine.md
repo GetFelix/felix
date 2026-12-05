@@ -80,8 +80,8 @@ out through another:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
-| `engine::WriteFence` | `engine/host.rs:12` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
-| `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:893` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
+| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
+| `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:954` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
 holds the Raft group runtime and answers the broker's `ReadBounds` trait
@@ -132,7 +132,7 @@ writes wait on the same commit index (`raft/cache.rs`).
 Raft elects the leader, and a term takes the place of the control plane's
 generation. A new leader opens when its blank entry commits. A follower
 refuses a stale leader's messages by term. The engine tells the broker
-through `WriteFence` callbacks (`engine/host.rs:12` `WriteFence`): `opened`, `deposed`
+through `WriteFence` callbacks (`engine/host.rs:24` `WriteFence`): `opened`, `deposed`
 and `quiesced`.
 
 A leader acknowledges on its own log only under a lease that a majority's
@@ -167,7 +167,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
 `confirm_read`, `raft/read_rounds.rs`). `Engine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:352` `read_bound`,
-`serving/group_ops.rs:275` `confirm_read_leader` and `:435` `confirm_read_leader`, `serving/commit_ops.rs:494` `confirm_read_leader`,
+`serving/group_ops.rs:292` `confirm_read_leader` and `:455` `confirm_read_leader`, `serving/commit_ops.rs:494` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -196,16 +196,18 @@ in-memory shard's answer still checks the lease.
 [`per-shard-raft.md`](per-shard-raft.md), "The engine interface", has the
 trait as it is now.
 
-`WriteFence` has three methods:
+`WriteFence` has four methods:
 
 | Method | Meaning |
 | --- | --- |
 | `quiesced(shard)` | The write fence is closed with no write inside |
 | `opened(shard, generation)` | This broker leads the shard and may take writes. The default does nothing |
 | `deposed(shard, generation)` | A newer leader exists: stop taking writes. The default does nothing |
+| `handing_over(shard, generation, deadline)` | A planned transfer is about to close the term: write what is held only in memory (a consumer group's leader-held claims) while the shard is open. The guard it returns is dropped once the term is closed. The default does nothing |
 
-The crate's own `EngineHost` trait (`engine/host.rs:28` `EngineHost`) is the
-two-callback view the engine uses, and `Host` adapts a `WriteFence` to it.
+The crate's own `EngineHost` trait (`engine/host.rs:49` `EngineHost`) is the
+view the engine uses (`opened`, `deposed` and `handing_over`), and `Host`
+adapts a `WriteFence` to it.
 
 ## Per-shard Raft behind the same traits
 
@@ -1145,7 +1147,7 @@ skip the record the way they skip a generation-start record.
 
 **Performance.** The skip is one check of the record's mark, made on records
 already decoded for the read. That check sits at several read sites:
-`crates/server/felix-broker/src/durable.rs:773` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:409` `is_data`,
+`crates/server/felix-broker/src/durable.rs:773` `is_data`, `crates/server/felix-broker/src/queue/reader.rs:410` `is_data`,
 and in the Kafka layer at `felix-kafka/src/records.rs:44` `is_data` and
 `api/list_offsets.rs:139` `is_data`. One predicate on `RecordMark` (in
 `crates/server/felix-storage/src/log.rs`) replaces those checks, so a new kind

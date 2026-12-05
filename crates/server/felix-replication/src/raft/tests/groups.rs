@@ -2,7 +2,7 @@
 //! entries into the same table, keeps it across a restart, and takes it
 //! from a snapshot it installs.
 
-use felix_broker::{CreatedBy, CreationToken, GroupEntry, GroupOp, GroupTable};
+use felix_broker::{ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp, GroupTable};
 use openraft::entry::RaftEntry;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{EntryOf, LogIdOf};
@@ -26,10 +26,18 @@ fn entry(group: &str, op: GroupOp) -> GroupEntry {
     }
 }
 
-/// Writes of two groups: `a` advances with a dead letter behind it and one
-/// redriven, `b` is created and deleted, `c` is created by a seek.
+/// Writes of four groups: `z` is configured `durable` and never created,
+/// `a` advances with a dead letter behind it and one redriven, an attempt
+/// count above its cursor and a `leader` setting, `b` is created and
+/// deleted, `c` is created by a seek.
 fn writes() -> Vec<GroupEntry> {
     vec![
+        entry(
+            "z",
+            GroupOp::Configure {
+                claims: ClaimsSetting::Durable,
+            },
+        ),
         entry("a", GroupOp::Advance { cre: CRE, to: 2 }),
         entry(
             "a",
@@ -48,9 +56,22 @@ fn writes() -> Vec<GroupEntry> {
         entry("a", GroupOp::Advance { cre: CRE, to: 5 }),
         entry(
             "a",
+            GroupOp::Attempts {
+                cre: CRE,
+                records: vec![(6, 2)],
+            },
+        ),
+        entry(
+            "a",
             GroupOp::Redrive {
                 cre: CRE,
                 offset: 2,
+            },
+        ),
+        entry(
+            "a",
+            GroupOp::Configure {
+                claims: ClaimsSetting::Leader,
             },
         ),
         entry("b", GroupOp::Advance { cre: CRE, to: 1 }),
@@ -195,11 +216,13 @@ fn full_fold(writes: &[GroupEntry]) -> GroupTable {
 /// **A member that installs a snapshot taken above group entries holds the
 /// table a member that applied every entry holds.** It has no entry below
 /// the snapshot to fold, so the table comes from the snapshot, and the
-/// entries above it fold on top.
+/// entries above it fold on top. The snapshot is built over a configure and
+/// an attempts entry, so it carries settings and counts (`AttemptsKept`
+/// and `DurableExclusive` hold across an install).
 #[tokio::test]
 async fn an_installed_snapshot_carries_the_group_table() {
     let writes = writes();
-    let (below, above) = writes.split_at(5);
+    let (below, above) = writes.split_at(6);
     let sender_dir = tempdir().expect("dir");
     let (mut sender, sender_groups) = stream_machine(sender_dir.path()).await;
     sender.apply(group_entries(1, below)).await.expect("apply");
@@ -228,6 +251,16 @@ async fn an_installed_snapshot_carries_the_group_table() {
             .expect("apply");
     }
     let full = full_fold(&writes);
+    assert_eq!(full.setting("z"), Some(ClaimsSetting::Durable));
+    assert_eq!(full.setting("a"), Some(ClaimsSetting::Leader));
+    assert_eq!(
+        full.group("a")
+            .expect("a")
+            .attempts
+            .iter()
+            .collect::<Vec<_>>(),
+        [(&6, &2)]
+    );
     assert_eq!(receiver_groups.read().table(), &full);
     assert_eq!(sender_groups.read().table(), &full);
 
@@ -235,6 +268,38 @@ async fn an_installed_snapshot_carries_the_group_table() {
     drop(receiver);
     let (_, reopened) = stream_machine(receiver_dir.path()).await;
     assert_eq!(reopened.read().table(), &full_fold(below));
+}
+
+/// **A deposed leader that still names trackers installs a stream
+/// snapshot.** A partitioned leader can come back below the purge floor
+/// before its deposition is handled, so its registry still names the old
+/// term's trackers. The install replaces the table and forgets them; it
+/// must not stop the member.
+#[tokio::test]
+async fn a_deposed_member_with_tracked_groups_installs_a_stream_snapshot() {
+    let writes = writes();
+    let sender_dir = tempdir().expect("dir");
+    let (mut sender, _) = stream_machine(sender_dir.path()).await;
+    sender
+        .apply(group_entries(1, &writes))
+        .await
+        .expect("apply");
+    let built = sender
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build");
+
+    let receiver_dir = tempdir().expect("dir");
+    let (mut receiver, receiver_groups) = stream_machine(receiver_dir.path()).await;
+    receiver_groups.write().track("a", CRE, 1);
+    receiver
+        .install_snapshot(&built.meta, built.snapshot)
+        .await
+        .expect("install");
+    assert_eq!(receiver_groups.read().tracker("a"), None);
+    assert_eq!(receiver_groups.read().table(), &full_fold(&writes));
 }
 
 /// **A group entry this build cannot read stops the member** rather than

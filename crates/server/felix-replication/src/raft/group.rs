@@ -104,7 +104,8 @@ pub(crate) struct Group {
     root: Option<MarkLog>,
     /// The brokers on which this group's member refused this one's calls.
     refusals: Arc<Refusals>,
-    /// One past the newest term a failed write already stepped down from.
+    /// One past the newest term given up by a failed write stepping down or
+    /// by a planned transfer, so a term is handed on once.
     stepped_down: AtomicU64,
     /// What the log holds written and flushed, as the adapter reports it.
     positions: tokio::sync::watch::Receiver<LogPositions>,
@@ -2641,11 +2642,51 @@ impl Group {
         self.leadership.transfer_starting(leads)
     }
 
-    /// Hand this member's leadership to `to`. The lease is given up and
-    /// the shard closed before openraft is asked. Returns the term given
-    /// up, or `None` if this member leads none, and then nothing is asked.
+    /// [`Self::transfer_starting_in`] for a planned transfer. While the
+    /// shard is still open, the host first writes what it holds only in
+    /// memory for the term (a consumer group's leader-held claims), giving
+    /// up after `within`. Its guard is dropped once the term is closed, so
+    /// nothing the host serves between the hand-over and the close goes
+    /// unwritten. `None`, and nothing for the caller to ask, if the term
+    /// was already given up by [`Self::step_down_in`]. See
+    /// `docs/group-claims-design.md`, "Leader change".
+    pub(super) async fn hand_over_and_close(
+        &self,
+        only: Option<u64>,
+        within: Duration,
+    ) -> Option<u64> {
+        let term = only.or(self.leadership.lead().term);
+        let handing = term.and_then(|term| {
+            self.leadership
+                .handing_over(term, std::time::Instant::now() + within)
+        });
+        let guard = match handing {
+            Some(handing) => Some(handing.await),
+            None => None,
+        };
+        // Taken as `step_down_in` takes it: a flush whose outcome is unknown
+        // steps down and asks a successor itself, and a write failing after
+        // this transfer must not ask another. Either way one ask per term.
+        if let Some(term) = term
+            && self
+                .stepped_down
+                .fetch_max(term + 1, std::sync::atomic::Ordering::AcqRel)
+                > term
+        {
+            return None;
+        }
+        let closed = self.transfer_starting_in(only).await;
+        drop(guard);
+        closed
+    }
+
+    /// Hand this member's leadership to `to`. The host hands over the
+    /// term, then the lease is given up and the shard closed before
+    /// openraft is asked. Returns the term given up, or `None` if this
+    /// member leads none, and then nothing is asked.
     pub(crate) async fn transfer(&self, to: MemberId) -> Option<u64> {
-        let term = self.transfer_starting().await?;
+        let within = Duration::from_millis(self.pace.timers.election_min);
+        let term = self.hand_over_and_close(None, within).await?;
         // A core that has stopped has nothing to hand over.
         let _ = self.raft.trigger().transfer_leader(to).await;
         Some(term)

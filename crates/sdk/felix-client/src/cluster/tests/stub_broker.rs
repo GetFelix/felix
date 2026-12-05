@@ -704,6 +704,16 @@ async fn serve_stream(
                 };
                 write_message(&mut *send.lock().await, answer).await?;
             }
+            Message::GroupConfigure {
+                claims, request_id, ..
+            } => {
+                seen.group_requests.fetch_add(1, Ordering::SeqCst);
+                let answer = match script(request_id) {
+                    error @ Message::Error { .. } => error,
+                    _ => Message::GroupConfigured { claims, request_id },
+                };
+                write_message(&mut *send.lock().await, answer).await?;
+            }
             Message::GroupDelete { request_id, .. } => {
                 seen.group_requests.fetch_add(1, Ordering::SeqCst);
                 let answer = match script(request_id) {

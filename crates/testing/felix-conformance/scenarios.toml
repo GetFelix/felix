@@ -716,6 +716,17 @@ cursor and nothing in flight.
 """
 
 [[scenario]]
+id = "queue.group_configure_sets_claims"
+required = false
+title = "A group's claims setting is set, reported, and kept through a delete"
+detail = """
+Configuring a group's claims as durable or leader answers with the setting now
+in force, and describing the group reports it. Deleting the group or seeking it
+leaves the setting as it was. Optional because a binding may ship group
+administration before the claims setting.
+"""
+
+[[scenario]]
 id = "queue.group_extend_keeps_a_claim"
 required = false
 title = "A claim can be extended, and the answer says how long it stands"

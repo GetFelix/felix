@@ -6,11 +6,12 @@ use std::time::Instant;
 
 use felix_broker::{
     BrokerError, FreshGroups, GroupConsensus, GroupEntry, GroupKey, NotReadable, Proposed,
-    RaftGroups,
+    RaftGroups, ShardGroups,
 };
 use felix_common::random::HashMap;
 use felix_replication::engine::{CommitError, Written};
 use felix_replication::raft::{GroupWriteError, RaftEngine};
+use parking_lot::RwLock;
 
 use super::Lead;
 use crate::shards::{ShardKey, ShardKind};
@@ -63,6 +64,10 @@ impl GroupConsensus for OnRaft {
         let term = self.serving(&shard).ok()?;
         let groups = self.engine.groups(&shard)?;
         Some(FreshGroups { term, groups })
+    }
+
+    fn folded(&self, key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
+        self.engine.groups(&shard_of(key))
     }
 
     async fn caught_up(

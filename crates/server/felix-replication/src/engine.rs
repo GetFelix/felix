@@ -11,7 +11,7 @@ mod host;
 pub(crate) use host::EngineHost;
 #[cfg(feature = "raft")]
 pub(crate) use host::Host;
-pub use host::WriteFence;
+pub use host::{HandOver, WriteFence};
 
 use crate::ShardKey;
 

@@ -2709,9 +2709,10 @@ impl WriteFence for Leading {
             // waits for this one's subscribers to be ended.
             *self.ending.lock().entry(key.clone()).or_default() += 1;
         }
-        // Claims are this leader's memory. A successor starts without them
-        // and hands the records out again once they lapse.
-        self.groups.step_down(&groups::any_group_of(key));
+        // A `leader` group's claims are this leader's memory: a successor
+        // hands those records out again at once. A `durable` group's are in
+        // the table, and the successor holds them until they lapse.
+        self.groups.step_down(&groups::any_group_of(key), term);
         // The deposed term's subscribers are ended: a batch it was handed
         // may settle as a gap, which they would see as a drop. Ended after
         // the term is gone, on a task, so a reader that registers before
@@ -2744,6 +2745,35 @@ impl WriteFence for Leading {
                 }
             }
         });
+    }
+
+    fn handing_over(
+        &self,
+        key: &ShardKey,
+        term: u64,
+        deadline: std::time::Instant,
+    ) -> felix_replication::engine::HandOver {
+        let (groups, key) = (Arc::clone(&self.groups), key.clone());
+        Box::pin(async move {
+            if key.kind == ShardKind::Cache {
+                return Box::new(()) as Box<dyn Send>;
+            }
+            let (fenced, flushed) = groups
+                .hand_over(&groups::any_group_of(&key), term, deadline)
+                .await;
+            // The transfer goes ahead: claims the flush missed are
+            // redelivered, as after a crash.
+            if let Err(err) = flushed {
+                tracing::warn!(
+                    stream = %key.stream,
+                    shard = key.shard,
+                    term,
+                    %err,
+                    "a planned transfer could not write its groups' leader-held claims"
+                );
+            }
+            Box::new(fenced) as Box<dyn Send>
+        })
     }
 }
 

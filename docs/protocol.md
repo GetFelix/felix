@@ -535,11 +535,18 @@ acknowledged to commit, with `wait_ms` 0 too. It hands out nothing above the
 commit. If that wait takes longer than an election timeout the poll is refused
 with a retryable error instead of answered without them.
 
-On a Raft stream shard a poll's claims (offsets, attempts, the member, the
-visibility) are a group entry in the shard's log, applied before the poll is
-answered, so the next leader holds them. It records them as held on a
-connection older than any of its own, so a member's first `reclaim` there takes
-them back.
+On a Raft stream shard a group's claims are held by the shard's leader, with
+the visibility as a lease, and a poll writes nothing to the log for a first
+delivery. A record handed out again is answered only once its attempt count
+is a group entry, so the next leader counts on from it. A change of leader
+hands every claimed, unacknowledged record out again, possibly while its old
+holder still works on it, and a first delivery's count can start again at 1.
+A group set to `durable` writes its claims (offsets, attempts, the member,
+the visibility) as a group entry, applied before the poll is answered, so the
+next leader holds them. It records them as held on a connection older than
+any of its own, so a member's first `reclaim` there takes them back. See
+[GroupConfigure](#groupconfigure) for the setting and the default a new group
+gets.
 
 Both fields are optional and left out when unused, so an older broker reads the
 request it always did. Only a broker that advertised `FEATURE_GROUP_CONSUMER`
@@ -647,7 +654,9 @@ A seek voids every claim standing when it lands. The group's in-flight state is
 replaced, and the new state takes no settle from a claim made before it: an ack
 or nack for an offset at or above the new position is refused with
 `stale_claim`, and the record is delivered again from there. One below it is a
-duplicate and is taken. A seek keeps the group's dead letters below the new
+duplicate and is taken, except a dead letter: an ack of a record on the
+group's dead-letter list is refused with `stale_claim` (`fatal`) and the letter
+stays listed, so a redrive can deliver it again. A seek keeps the group's dead letters below the new
 position; those at or above it are cleared and delivered again from there, and
 one that fails again is dead-lettered again.
 
@@ -672,7 +681,7 @@ leader would otherwise answer from state its successor has moved past.
 { "type": "group_position", "offset": <number>, "moved": <bool>, "request_id": <number> }
 { "type": "group_info", "committed": <number>?, "tail": <number>,
   "in_flight": <number>, "owed": <number>, "dead_letters": <number>,
-  "request_id": <number> }
+  "claims": "leader" | "durable", "request_id": <number> }
 { "type": "group_deleted", "existed": <bool>, "request_id": <number> }
 ```
 
@@ -682,6 +691,66 @@ cursor, `tail` is the shard's committed tail, so `tail - committed` is how far
 behind the group is, and `owed` counts records owed again after a nack or a
 lapsed claim. `owed` is the leader's memory, and starts again from zero when the shard
 changes leader. `in_flight` starts from the claims the new leader rebuilt.
+`claims` is how the group holds its claims on the shard (see
+[GroupConfigure](#groupconfigure)); a group that was never configured reports
+`leader`. On a shard that does not run Raft it is always `leader`.
+
+### GroupConfigure
+```
+{ "type": "group_configure", "tenant_id": "...", "namespace": "...", "stream": "...",
+  "shard": <number>, "group": "<string>", "claims": "leader" | "durable",
+  "request_id": <number> }
+```
+
+Sets how a group holds its claims on one shard. Sent only to a broker that
+advertised `FEATURE_GROUP_ADMIN`, and only to the shard's leader; a stream with
+several shards needs one request per shard, as for `group_delete`. There is no
+broker-wide default to change, because the shard's leader decides how a claim
+is held and two leaders of one shard must agree.
+
+- `durable`: every claim and extension is a group entry in the shard's log,
+  applied before the poll or extension is answered, so the next leader holds
+  it and two consumers never hold one record.
+- `leader`: claims are the leader's memory, held for the visibility timeout. A
+  new leader hands out again what the old one had handed out.
+
+A new group's setting depends on the client that creates it, by its first
+poll or a `group_seek`. One that offered `FEATURE_LEADER_CLAIMS` creates a
+`leader` group. Any other client, such as one built before the setting existed
+or a wire client of your own that does not offer the bit, creates a `durable`
+group, so it keeps the claims it was built for: the setting is written in the
+same proposal as the group's creation, before anything is handed out. Only
+a stored setting counts, and it outlives a delete: a group that was set with
+`group_configure`, or created `durable`, and is deleted and created again
+keeps that setting whichever client creates it. A `leader` group created by a
+client with the bit stores nothing, so after a delete the next creator's
+default applies. A group that exists keeps its setting whichever client uses
+it. A client without the
+bit that polls a `leader` group gets leader-held claims: a change of leader
+hands out again what it holds, and its first delivery's attempt count can
+start again at 1. A group no client has created yet describes as `leader`.
+
+A switch from `leader` to
+`durable` writes the claims the leader holds, in the same proposal as the
+setting, so from the answer on the next leader holds those claims too.
+
+The setting is a group entry in the shard's Raft log and is answered with
+`group_configured` once it has applied. It is kept by name, apart from the
+group's cursor and claims: a `group_seek` or a `group_delete` leaves it, and a
+group deleted and polled again keeps it. Only another `group_configure` changes
+it. Sending the setting the group already has writes nothing. `claims` is
+required; a request without it, or with any other value, is not decoded.
+
+Needs `group.manage`, as `group_seek` does. A shard that does not run Raft has
+no group table to keep the setting in, and refuses the request with
+`invalid_request` (`fatal`).
+
+### GroupConfigured (server -> client)
+```
+{ "type": "group_configured", "claims": "leader" | "durable", "request_id": <number> }
+```
+
+`claims` is the setting now in force.
 
 ### GroupAck / GroupNack
 ```
@@ -752,8 +821,10 @@ that lost a record could extend the claim of whoever holds it now, and keep it
 from the group should that consumer die. A record nacked with a delay is not a
 claim and cannot be extended either.
 
-On a Raft stream shard an extension is a group entry like a poll's claims, and
-the next leader holds the record for the whole extension again from when it
+On a Raft stream shard an extension moves the leader's lease and writes
+nothing; the next leader answers an extension of an old claim
+`stale_claim`. On a `durable` group it is a group entry like a poll's claims, and the
+next leader holds the record for the whole extension again from when it
 takes over. A
 group's in-flight state is not evicted while a claim stands, however long.
 
@@ -2270,7 +2341,7 @@ Features are advertised in the same handshake, in an optional field:
 | `0x20_0000` | `FEATURE_SUBSCRIPTION_LAGGED` | The client reads `subscription_lagged`, and the broker ends a durable-stream subscription at its first queue drop with it |
 | `0x40_0000` | `FEATURE_GROUP_SKIPPED` | Offered by a client that reads `skipped_before` on a `GroupRecord`. Advertised by a broker with consumer groups. The field is sent only to a client that offered it |
 | `0x80_0000` | `FEATURE_GROUP_PUBLISHER` | Offered by a client that reads `publisher` on a `GroupRecord`. Advertised by a broker with consumer groups. The field is sent only to a client that offered it. See [Event batch publisher](#event-batch-publisher) |
-| `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe` and `group_delete`. See [GroupSeek](#groupseek--groupdescribe--groupdelete) |
+| `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe`, `group_delete` and `group_configure`. See [GroupSeek](#groupseek--groupdescribe--groupdelete) and [GroupConfigure](#groupconfigure) |
 | `0x200_0000` | `FEATURE_CACHE_CONDITIONAL` | The broker accepts `cache_put_if` and `cache_delete_if`. Offered by a client that reads `version` on a `cache_value`; the field is sent only to a client that offered it. See [CachePutIf](#cacheputif) |
 | `0x400_0000` | `FEATURE_RECORD_TIMESTAMPS` | The broker answers `offset_for_time`. Offered by a client that reads `timestamp_micros` on a `GroupRecord`; the field is sent only to a client that offered it. See [Event batch timestamps](#event-batch-timestamps) |
 | `0x800_0000` | `FEATURE_GROUP_CLAIM_CONTROL` | The broker serves `group_extend` and `group_dead_letter`, and honours `delay_ms` and `attempts` on `group_nack` and `visibility_ms` on `group_poll`. See [GroupExtend](#groupextend--groupextended) |
@@ -2291,6 +2362,7 @@ Bits in the extended word (see [Extended feature word](#extended-feature-word)):
 | `0x40` | `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` | Offered by a client with `FEATURE_PUBLISH_PIPELINE`, answered by a broker that grants it a window: plain acked publishes are answered as they complete, and only idempotent ones keep request order. See [answers on completion](#answers-on-completion) |
 | `0x80` | `FEATURE_SUBSCRIBE_END` | The broker honours `end` on `subscribe` and finishes such a subscription with `subscription_ended`. See [Subscribe](#subscribe) |
 | `0x100` | `FEATURE_ACK_DURABILITY` | Offered by a client and advertised by a broker: `stream_shards_view` says what an acknowledged publish to the stream means. See [AckDurability](#ackdurability) |
+| `0x200` | `FEATURE_LEADER_CLAIMS` | Offered by a client and advertised by a broker: a consumer group this client creates on a Raft shard holds `leader` claims. A group created by a client without it is `durable`. Not in the 0.8 baseline. See [GroupConfigure](#groupconfigure) |
 
 Features are advertised in **both** directions. A client offers its own in the
 `auth` it already sends:
@@ -2381,7 +2453,8 @@ ignores.
 `FEATURE_STREAM_DELETED` the second, `FEATURE_PUBLISH_WIDTH` the third,
 `FEATURE_EXPLICIT_SHARD` the fourth, `FEATURE_HEAD_TRIM` the fifth,
 `FEATURE_LEASE_TOKEN` the sixth, `FEATURE_PUBLISH_ANSWER_ON_COMPLETION` the
-seventh, `FEATURE_SUBSCRIBE_END` the eighth and `FEATURE_ACK_DURABILITY` the ninth. The Rust constants are
+seventh, `FEATURE_SUBSCRIBE_END` the eighth, `FEATURE_ACK_DURABILITY` the ninth
+and `FEATURE_LEADER_CLAIMS` the tenth. The Rust constants are
 `FEATURE_EXTENDED` and `KNOWN_FEATURES_HI` in `felix-wire`, with
 `offer_features`, `answer_features` and `peer_features_hi` applying the rules
 above.
@@ -2434,7 +2507,7 @@ client MUST act on the class it received, not on this table.
 | `draining` | `retry` | 12 | The broker is shutting down and takes no new work. | In answer to `auth` on a control stream opened while the connection drains. Connect to another broker. |
 | `internal` | `outcome_unknown` | 13 | Something failed inside the broker. | Anything not covered above. Sent as `retry` for reads and failures before any write, `fatal` for configuration the request cannot change. |
 | `storage` | `outcome_unknown` | 14 | The storage layer failed. | A durable write, a group's state, or a cache log that could not be read. A cache write forwarded to its Raft leader that did not commit in time: it may still land, so it is not retried. `retry` for reads. |
-| `stale_claim` | `fatal` | 15 | The group has no claim on this offset for the request to settle. Nothing was applied; the record will be delivered again. | A `group_ack` or `group_nack` for an offset the log holds that was written after the group's in-flight state was last rebuilt and not yet handed out. Also a `group_ack`, `group_nack` or `group_extend` whose claim no longer stands: it lapsed, or a `group_seek` voided it. Also, on a Raft shard, a `group_ack` of a redriven record that nobody was handed since the redrive. Sending the request again cannot succeed, and once the record goes out again a resent ack would settle the new holder's claim. Earlier brokers sent the first case as `retry`; the Rust client and the clients built on it already treated it as `fatal`. |
+| `stale_claim` | `fatal` | 15 | The group has no claim on this offset for the request to settle. Nothing was applied; the record will be delivered again. | A `group_ack` or `group_nack` for an offset the log holds that was written after the group's in-flight state was last rebuilt and not yet handed out. Also a `group_ack` of a dead letter, and a `group_ack`, `group_nack` or `group_extend` whose claim no longer stands: it lapsed, or a `group_seek` voided it. Also, on a Raft shard, a `group_ack` of a redriven record that nobody was handed since the redrive. Sending the request again cannot succeed, and once the record goes out again a resent ack would settle the new holder's claim. Earlier brokers sent the first case as `retry`; the Rust client and the clients built on it already treated it as `fatal`. |
 | `revoked` | `fatal` | 16 | The credential was revoked: its principal, or the actor of a delegated token, was revoked after the token was issued. Also sent when the credential expired: the token's `exp` (plus its leeway) or the client certificate's `notAfter` passed. | In answer to `auth` with such a token. Also as the last frame of an open stream when the revocation reaches the broker or the credential expires: an `error` on a control stream, which is then closed, and on the event stream of a subscription or cache watch. A token minted after the revocation may still be accepted, so a client with a token provider can authenticate again. A client that does not know the code sees an unknown code with `fatal`; a client without `FEATURE_ERROR_CODES` gets the `error` with the text `credential revoked`. |
 | `stale_width` | `retry` | 17 | The keyed batch was routed by a width the stream does not have on this broker. Nothing was written. | A keyed batch to the stream named by the client's last `publish_width` on that control stream, when the width or mapping it names differs from the broker's routing snapshot: the stream was most likely deleted and created again. Ask `stream_shards` again before retrying. Only a client that sent `publish_width` can get it. |
 | `feature_not_enabled` | `fatal` | 18 | The request needs a fleet feature that has not been finalized. `detail.reason` names it. Nothing was applied. | A `trim_before` before the fleet finalizes `head_trim`, or `raft_head_trim` for a shard on Raft (`detail.reason` = `head_trim` for both). It keeps failing until an operator finalizes the feature. Only a client that offered `FEATURE_HEAD_TRIM` can get it. Also, with `detail.reason` = `record_headers`, a publish that carries record headers to a single broker whose `FELIX_RECORD_HEADERS` switch is off, or that is forwarded to an owner that predates headers or has not yet seen the finalize, or, for a shard on Raft, before the fleet finalizes `raft_record_headers`: [what the broker does with headers](#what-the-broker-does-with-headers). |
@@ -2486,7 +2559,7 @@ A subscribe for a shard the broker does not own is answered with `not_leader`,
 naming the broker that does. So is every consumer-group request (`group_poll`,
 `group_ack`, `group_nack`, `group_dead_letters`, `group_discard`,
 `group_redrive`, `group_seek`, `group_describe`, `group_delete`,
-`group_extend` and `group_dead_letter`), since only
+`group_configure`, `group_extend` and `group_dead_letter`), since only
 the shard's leader holds its groups. Each group
 request has a stream of its own, so the answer needs no `request_id`: it answers
 the one request on that stream.

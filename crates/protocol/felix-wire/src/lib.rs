@@ -41,13 +41,13 @@ pub use client::features::{
     FEATURE_EXPLICIT_SHARD, FEATURE_EXTENDED, FEATURE_GROUP_ADMIN, FEATURE_GROUP_CLAIM_CONTROL,
     FEATURE_GROUP_CONSUMER, FEATURE_GROUP_DEAD_LETTERS, FEATURE_GROUP_PUBLISHER,
     FEATURE_GROUP_SKIPPED, FEATURE_HEAD_TRIM, FEATURE_IDEMPOTENT_PRODUCER, FEATURE_INSPECT,
-    FEATURE_LEASE_TOKEN, FEATURE_PUBLISH_ANSWER_ON_COMPLETION, FEATURE_PUBLISH_CONDITIONAL,
-    FEATURE_PUBLISH_PIPELINE, FEATURE_PUBLISH_WIDTH, FEATURE_RECORD_TIMESTAMPS, FEATURE_REDIRECT,
-    FEATURE_SEQUENCE_REUSED, FEATURE_SHARD_MOVED, FEATURE_SHARD_OWNERS, FEATURE_STREAM_DELETED,
-    FEATURE_STREAM_PUBLISH_WINDOW, FEATURE_STREAM_READ, FEATURE_STREAM_SHARDS,
-    FEATURE_SUBSCRIBE_END, FEATURE_SUBSCRIBE_QUEUE, FEATURE_SUBSCRIPTION_LAGGED, FEATURE_TOPOLOGY,
-    FEATURE_UNSUPPORTED, KNOWN_FEATURES, KNOWN_FEATURES_HI, answer_features, offer_features,
-    peer_features_hi, supports_feature,
+    FEATURE_LEADER_CLAIMS, FEATURE_LEASE_TOKEN, FEATURE_PUBLISH_ANSWER_ON_COMPLETION,
+    FEATURE_PUBLISH_CONDITIONAL, FEATURE_PUBLISH_PIPELINE, FEATURE_PUBLISH_WIDTH,
+    FEATURE_RECORD_TIMESTAMPS, FEATURE_REDIRECT, FEATURE_SEQUENCE_REUSED, FEATURE_SHARD_MOVED,
+    FEATURE_SHARD_OWNERS, FEATURE_STREAM_DELETED, FEATURE_STREAM_PUBLISH_WINDOW,
+    FEATURE_STREAM_READ, FEATURE_STREAM_SHARDS, FEATURE_SUBSCRIBE_END, FEATURE_SUBSCRIBE_QUEUE,
+    FEATURE_SUBSCRIPTION_LAGGED, FEATURE_TOPOLOGY, FEATURE_UNSUPPORTED, KNOWN_FEATURES,
+    KNOWN_FEATURES_HI, answer_features, offer_features, peer_features_hi, supports_feature,
 };
 pub use client::flags::{
     EXT_PUBLISH_SHARD, EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
@@ -60,11 +60,11 @@ pub use client::flags::{
 };
 pub use client::frame::{CLIENT_ALPN, Frame, FrameHeader, MAGIC, VERSION};
 pub use client::message::{
-    AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupRecord, InspectedAssignment,
-    InspectedFence, InspectedLease, InspectedRaft, InspectedReplica, InspectedStop,
-    InspectedSubscription, LeaseToken, Message, PublishRefusalReason, ShardInspection, ShardKind,
-    ShardOwner, StartPosition, StateChange, StreamRecord, SubscriptionCursor, SubscriptionFilter,
-    UnknownRequest,
+    AckMode, BrokerEndpoint, CacheCondition, CursorErrorReason, GroupClaims, GroupRecord,
+    InspectedAssignment, InspectedFence, InspectedLease, InspectedRaft, InspectedReplica,
+    InspectedStop, InspectedSubscription, LeaseToken, Message, PublishRefusalReason,
+    ShardInspection, ShardKind, ShardOwner, StartPosition, StateChange, StreamRecord,
+    SubscriptionCursor, SubscriptionFilter, UnknownRequest,
 };
 pub use client::record_headers::{RESERVED_HEADER_PREFIX, RecordHeaders};
 pub use error::{Error, Result};

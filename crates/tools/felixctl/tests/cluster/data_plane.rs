@@ -435,6 +435,26 @@ async fn groups_and_counters_against_a_cluster() {
         .await
         .ok();
     assert!(run.stdout.starts_with("SHARD"), "{}", run.stdout);
+    assert_eq!(shard0["claims"], "leader", "{}", run.stdout);
+
+    // The claims setting is set on every shard and stays through a seek.
+    let args = op(&[
+        "group",
+        "configure",
+        "jobs",
+        "billing",
+        "--claims",
+        "durable",
+        "--json",
+    ]);
+    let run = env.felixctl(&cluster, &strs(&args)).await.ok();
+    let shards = run.json()["shards"].as_array().cloned().unwrap_or_default();
+    assert!(!shards.is_empty(), "{}", run.stdout);
+    assert!(
+        shards.iter().all(|shard| shard["claims"] == "durable"),
+        "{}",
+        run.stdout
+    );
 
     // Back to the start replays finished records, so it needs --yes.
     let args = op(&[
@@ -446,6 +466,19 @@ async fn groups_and_counters_against_a_cluster() {
         "group", "seek", "jobs", "billing", "earliest", "--shard", "0", "--yes",
     ]);
     env.felixctl(&cluster, &strs(&args)).await.ok();
+    let run = env
+        .felixctl(
+            &cluster,
+            &["group", "describe", "jobs", "billing", "--json"],
+        )
+        .await
+        .ok();
+    assert_eq!(
+        run.json()["shards"][0]["claims"],
+        "durable",
+        "{}",
+        run.stdout
+    );
     // An offset means nothing across two shards.
     let args = op(&["group", "seek", "jobs", "billing", "0", "--yes"]);
     assert_eq!(env.felixctl(&cluster, &strs(&args)).await.code, 2);

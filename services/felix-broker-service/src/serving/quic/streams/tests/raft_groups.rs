@@ -63,6 +63,110 @@ fn ok(message: &Message) {
     );
 }
 
+/// A one-node Raft broker serving `t1/ns/orders` shard 0, before the fleet
+/// finalizes `raft_consumer_groups`.
+struct RaftShard {
+    _root: tempfile::TempDir,
+    broker: Arc<Broker>,
+    shards: Arc<crate::shards::raft::RaftShards>,
+    gate: Arc<FleetGate>,
+    config: BrokerConfig,
+    cluster: ClusterContext,
+}
+
+impl RaftShard {
+    async fn start() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let broker = fixture::broker_at(
+            root.path(),
+            1,
+            fixture::INCARNATION,
+            felix_broker::ConsistencyLevel::Quorum,
+            felix_storage::log::FsyncMode::None,
+        )
+        .await;
+        let shards = fixture::shards(&broker);
+        let orders = fixture::key("orders", 0);
+        let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+        fixture::take_formed(&shards, assigned).await;
+        fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+        let gate = Arc::new(FleetGate::new([RAFT_CONSUMER_GROUPS.name()]));
+        let engine = Arc::new(
+            StreamEngine::new(Some(fixture::ingress(&shards))).with_fleet(Arc::clone(&gate)),
+        );
+        engine.set_raft(Arc::clone(&shards));
+        Ok(Self {
+            _root: root,
+            broker,
+            shards,
+            gate,
+            config: BrokerConfig::default(),
+            cluster: ClusterContext {
+                engine,
+                ..ClusterContext::default()
+            },
+        })
+    }
+
+    /// One request on a connection of its own, and its answer.
+    async fn answer(&self, auth: &AuthFixture, request: Result<Option<Frame>>) -> Message {
+        self.answer_offering(auth, 0, request).await
+    }
+
+    /// [`Self::answer`] from a client offering `features_hi` on top of the
+    /// baseline.
+    async fn answer_offering(
+        &self,
+        auth: &AuthFixture,
+        features_hi: u32,
+        request: Result<Option<Frame>>,
+    ) -> Message {
+        let mut hello = auth_message(auth);
+        if let Message::Auth {
+            client_features_hi: Some(hi),
+            ..
+        } = &mut hello
+        {
+            *hi |= features_hi;
+        }
+        let frames = vec![Ok(Some(frame_from_message(hello))), request];
+        let (_, messages) = run_control_loop_on(
+            Arc::clone(&self.broker),
+            Arc::clone(&auth.auth),
+            frames,
+            self.config.clone(),
+            crate::serving::quic::handlers::publish::build_publish_context(
+                Arc::clone(&self.broker),
+                &self.config,
+                self.cluster.clone(),
+            ),
+        )
+        .await
+        .expect("ran");
+        messages
+            .into_iter()
+            .rev()
+            .find_map(|message| match message {
+                Outgoing::Message(message) => Some(message),
+                _ => None,
+            })
+            .expect("answered")
+    }
+
+    async fn stop(self) {
+        EngineShards::shutdown(&*self.shards).await;
+    }
+}
+
+fn group_perms(manage: bool) -> Vec<String> {
+    let mut perms = default_perms();
+    perms.push("group.consume:stream:t1/*/*".to_string());
+    if manage {
+        perms.push("group.manage:stream:t1/*/*".to_string());
+    }
+    perms
+}
+
 /// **Every group operation on a Raft shard is answered as on the hybrid,
 /// once the fleet serves groups on Raft.** Before `raft_consumer_groups`
 /// is finalized each is refused by name: an older member would refuse the
@@ -70,59 +174,11 @@ fn ok(message: &Message) {
 /// describe and delete each go through the shard's log.
 #[tokio::test]
 async fn group_operations_on_a_raft_shard_are_answered_as_on_the_hybrid() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let broker = fixture::broker_at(
-        root.path(),
-        1,
-        fixture::INCARNATION,
-        felix_broker::ConsistencyLevel::Quorum,
-        felix_storage::log::FsyncMode::None,
-    )
-    .await;
-    let shards = fixture::shards(&broker);
-    let orders = fixture::key("orders", 0);
-    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
-    fixture::take_formed(&shards, assigned).await;
-    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
-    let gate = Arc::new(FleetGate::new([RAFT_CONSUMER_GROUPS.name()]));
-    let engine =
-        Arc::new(StreamEngine::new(Some(fixture::ingress(&shards))).with_fleet(Arc::clone(&gate)));
-    engine.set_raft(Arc::clone(&shards));
-    let config = BrokerConfig::default();
-    let cluster = ClusterContext {
-        engine,
-        ..ClusterContext::default()
-    };
-    let mut perms = default_perms();
-    perms.push("group.consume:stream:t1/*/*".to_string());
-    perms.push("group.manage:stream:t1/*/*".to_string());
-    let auth = auth_fixture("t1", perms);
+    let shard = RaftShard::start().await?;
+    let gate = Arc::clone(&shard.gate);
+    let auth = auth_fixture("t1", group_perms(true));
     // One request per run, so its answer is the last message.
-    let run = |request: Result<Option<Frame>>| {
-        let frames = vec![Ok(Some(frame_from_message(auth_message(&auth)))), request];
-        let run = run_control_loop_on(
-            Arc::clone(&broker),
-            Arc::clone(&auth.auth),
-            frames,
-            config.clone(),
-            crate::serving::quic::handlers::publish::build_publish_context(
-                Arc::clone(&broker),
-                &config,
-                cluster.clone(),
-            ),
-        );
-        async move {
-            let (_, messages) = run.await.expect("ran");
-            messages
-                .into_iter()
-                .rev()
-                .find_map(|message| match message {
-                    Outgoing::Message(message) => Some(message),
-                    _ => None,
-                })
-                .expect("answered")
-        }
-    };
+    let run = |request: Result<Option<Frame>>| shard.answer(&auth, request);
 
     let refused = run(poll(10)).await;
     assert!(
@@ -186,6 +242,199 @@ async fn group_operations_on_a_raft_shard_are_answered_as_on_the_hybrid() -> Res
             other => panic!("not deleted: {other:?}"),
         }
     }
-    EngineShards::shutdown(&*shards).await;
+    shard.stop().await;
+    Ok(())
+}
+
+/// **Configuring a group's claims takes `group.manage`.** A principal that
+/// may only consume is refused; one that may manage gets the setting back
+/// once it applied, describe reports it, and a delete keeps it.
+#[tokio::test]
+async fn a_claims_setting_needs_group_manage_and_outlives_a_delete() -> Result<()> {
+    let shard = RaftShard::start().await?;
+    shard.gate.observe([RAFT_CONSUMER_GROUPS.name()]);
+    let consumer = auth_fixture("t1", group_perms(false));
+    let operator = auth_fixture("t1", group_perms(true));
+    let configure = |claims| group!(GroupConfigure { claims: claims });
+    let claims_of = |message: Message| match message {
+        Message::GroupInfo { claims, .. } => claims,
+        other => panic!("not described: {other:?}"),
+    };
+
+    match shard
+        .answer(&consumer, configure(felix_wire::GroupClaims::Durable))
+        .await
+    {
+        Message::Error { code, .. } => assert_eq!(code, Some(felix_wire::ErrorCode::Forbidden)),
+        other => panic!("a consume-only principal configured the group: {other:?}"),
+    }
+    // Never configured: claims are held by the leader.
+    assert_eq!(
+        claims_of(shard.answer(&consumer, group!(GroupDescribe {})).await),
+        felix_wire::GroupClaims::Leader
+    );
+
+    match shard
+        .answer(&operator, configure(felix_wire::GroupClaims::Durable))
+        .await
+    {
+        Message::GroupConfigured { claims, .. } => {
+            assert_eq!(claims, felix_wire::GroupClaims::Durable)
+        }
+        other => panic!("not configured: {other:?}"),
+    }
+    assert_eq!(
+        claims_of(shard.answer(&consumer, group!(GroupDescribe {})).await),
+        felix_wire::GroupClaims::Durable
+    );
+    match shard.answer(&operator, group!(GroupDelete {})).await {
+        Message::GroupDeleted { .. } => {}
+        other => panic!("not deleted: {other:?}"),
+    }
+    assert_eq!(
+        claims_of(shard.answer(&consumer, group!(GroupDescribe {})).await),
+        felix_wire::GroupClaims::Durable,
+        "a delete reset the setting"
+    );
+    shard.stop().await;
+    Ok(())
+}
+
+fn claims_of(message: Message) -> felix_wire::GroupClaims {
+    match message {
+        Message::GroupInfo { claims, .. } => claims,
+        other => panic!("not described: {other:?}"),
+    }
+}
+
+/// Publish `n` records to shard 0 and return the first one's offset.
+async fn publish_records(shard: &RaftShard, auth: &AuthFixture, n: u64) -> u64 {
+    let tail = match shard.answer(auth, publish_if(1, b"far", 1_000_000)).await {
+        Message::PublishRefused {
+            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
+            ..
+        } => tail,
+        other => panic!("not refused with the tail: {other:?}"),
+    };
+    for at in 0..n {
+        ok(&shard.answer(auth, publish_if(1, b"r", tail + at)).await);
+    }
+    tail
+}
+
+/// A poll of `group` for one record.
+fn poll_group(group: &str) -> Result<Option<Frame>> {
+    frame(Message::GroupPoll {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+        shard: 0,
+        group: group.to_string(),
+        request_id: 1,
+        max_records: 1,
+        wait_ms: 0,
+        consumer: None,
+        reclaim: false,
+        visibility_ms: 0,
+    })
+}
+
+/// A seek of `group` to `offset`.
+fn seek_group(group: &str, offset: u64) -> Result<Option<Frame>> {
+    frame(Message::GroupSeek {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+        shard: 0,
+        group: group.to_string(),
+        request_id: 1,
+        start: StartPosition::Offset(offset),
+        if_new: false,
+    })
+}
+
+fn describe_group(group: &str) -> Result<Option<Frame>> {
+    frame(Message::GroupDescribe {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+        shard: 0,
+        group: group.to_string(),
+        request_id: 1,
+    })
+}
+
+/// **A group created by a client that did not offer `FEATURE_LEADER_CLAIMS`
+/// holds durable claims**, whether its first poll or a `group_seek` created
+/// it. Such a client predates leader-held claims, so it keeps what it was
+/// built for. One that offered the bit gets `leader`.
+#[tokio::test]
+async fn a_new_group_holds_the_claims_its_creator_negotiated() -> Result<()> {
+    let shard = RaftShard::start().await?;
+    shard.gate.observe([RAFT_CONSUMER_GROUPS.name()]);
+    let auth = auth_fixture("t1", group_perms(true));
+    let first = publish_records(&shard, &auth, 1).await;
+    let leader_claims = felix_wire::FEATURE_LEADER_CLAIMS;
+    let (on, by) = (&shard, &auth);
+    let claims =
+        |group: &'static str| async move { claims_of(on.answer(by, describe_group(group)).await) };
+
+    assert_eq!(
+        offsets(&shard.answer(&auth, poll_group("old_poll")).await),
+        [first]
+    );
+    assert_eq!(claims("old_poll").await, felix_wire::GroupClaims::Durable);
+    let polled = shard
+        .answer_offering(&auth, leader_claims, poll_group("new_poll"))
+        .await;
+    assert_eq!(offsets(&polled), [first]);
+    assert_eq!(claims("new_poll").await, felix_wire::GroupClaims::Leader);
+
+    ok(&shard.answer(&auth, seek_group("old_seek", first)).await);
+    assert_eq!(claims("old_seek").await, felix_wire::GroupClaims::Durable);
+    ok(&shard
+        .answer_offering(&auth, leader_claims, seek_group("new_seek", first))
+        .await);
+    assert_eq!(claims("new_seek").await, felix_wire::GroupClaims::Leader);
+    shard.stop().await;
+    Ok(())
+}
+
+/// **A group that exists keeps its setting whichever client polls or seeks
+/// it.** A client without `FEATURE_LEADER_CLAIMS` on a `leader` group gets
+/// leader-held claims: a poll is not a commit, and a change of leader hands
+/// out again what it held.
+#[tokio::test]
+async fn an_existing_leader_group_stays_leader_for_any_client() -> Result<()> {
+    let shard = RaftShard::start().await?;
+    shard.gate.observe([RAFT_CONSUMER_GROUPS.name()]);
+    let auth = auth_fixture("t1", group_perms(true));
+    let first = publish_records(&shard, &auth, 3).await;
+    let leader_claims = felix_wire::FEATURE_LEADER_CLAIMS;
+    let describe = || shard.answer(&auth, group!(GroupDescribe {}));
+
+    assert_eq!(
+        offsets(&shard.answer_offering(&auth, leader_claims, poll(1)).await),
+        [first]
+    );
+    assert_eq!(claims_of(describe().await), felix_wire::GroupClaims::Leader);
+
+    assert_eq!(offsets(&shard.answer(&auth, poll(1)).await), [first + 1]);
+    assert_eq!(claims_of(describe().await), felix_wire::GroupClaims::Leader);
+    ok(&shard
+        .answer(
+            &auth,
+            group!(GroupSeek {
+                start: StartPosition::Offset(first),
+                if_new: false
+            }),
+        )
+        .await);
+    assert_eq!(
+        claims_of(describe().await),
+        felix_wire::GroupClaims::Leader,
+        "a seek by a client without the bit changed the setting"
+    );
+    shard.stop().await;
     Ok(())
 }

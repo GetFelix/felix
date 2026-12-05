@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Notify, OnceCell, OwnedMutexGuard};
 
 use super::cursors::{ConsumerGroups, DeadLetterMark};
 use super::dead_letters::DeadLetters;
+use super::entry::ClaimsSetting;
 use super::tracker::{GroupConsumer, GroupTracker};
 use crate::error::{BrokerError, Result};
 
@@ -469,6 +470,12 @@ impl GroupReader {
     pub async fn ack(&self, key: &GroupKey, offset: u64) -> Result<()> {
         let (held, locked) = self.current(key).await?;
         check_handed_out(&locked, offset)?;
+        // A dead letter is not settled by an ack, as on Raft (#3595). Only an
+        // ack of no standing claim can name one, so only those read the list.
+        // Under the tracker lock, as a redrive is.
+        if !locked.holds_claim(offset) && self.dead_letters.list(key).await?.contains(&offset) {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
         drop(locked);
         self.settle(key, &held, offset).await
     }
@@ -798,6 +805,8 @@ impl GroupReader {
             in_flight: in_flight as u64,
             owed: owed as u64,
             dead_letters: dead_letters as u64,
+            // Claims here are this broker's memory alone.
+            claims: ClaimsSetting::Leader,
         })
     }
 
@@ -1239,6 +1248,8 @@ pub struct GroupSnapshot {
     pub owed: u64,
     /// Records the group gave up on.
     pub dead_letters: u64,
+    /// How the group's claims are held on this shard.
+    pub claims: ClaimsSetting,
 }
 
 /// One record handed to a consumer, with the offset it must acknowledge.
