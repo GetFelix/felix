@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796463129493,
+  "lastUpdate": 1796492254033,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -102828,6 +102828,72 @@ window.BENCHMARK_DATA = {
             "range": "151.91",
             "unit": "us",
             "extra": "trials: 5\nmedian: 430.00\nmean: 514.00\nstdev: 151.91\ncv: 29.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "95401c3f3d91ce344b2ea0b63d0498f8dd8ef713",
+          "message": "controlplane(raft): member incarnations, so a wiped or stale member cannot vote on promises it lost (#3596)\n\n* docs(controlplane): design note for member incarnations in the metadata Raft voter record (#2911)\n\nA stale process of a wiped member's old incarnation can still vote and\nacknowledge appends as that member, so a committed control-plane write\ncan be lost. This note gives the safety statement, a proposed\n(id, incarnation) design, and the three decisions it needs before code.\n\nSpec-Unaffected: design note only, no code or behaviour change\n\n* docs(controlplane): full paths in the incarnation note's citations (#2911)\n\nSpec-Unaffected: docs only\n\n* spec(raft): a stale process beside its successor, and member incarnations (#2911)\n\nFelixRaftPlacement gains a stale-process actor (Ghosts): a whole wipe may\nleave the old process running under the same member id with its old log,\nterm and vote. IncCheck adds the member incarnation: requests name the\ntarget incarnation, a receiver refuses a retired sender, and the wiped\nmember claims its slot through one SetNodes entry from a leader at or\nabove its floor, answering no leader until that entry commits.\nClaimCounts drops the last rule. The passing SameId configurations now\nrun with IncCheck on.\n\n* feat(controlplane): member incarnations in the metadata Raft membership (#2911)\n\nA control-plane Raft member was named by its id alone, so after a volume\nwipe an old process of the member that was still running, with a valid\ncertificate, voted and acknowledged appends as that member from its own\nhistory. A leader could commit a write on it that a later leader, elected\non the new process's vote, cut.\n\nEach data directory now gets an incarnation (<data dir>/raft-incarnation),\nand the membership records which one speaks for each member (MemberNode\nreplaces BasicNode). Every Raft RPC names the target incarnation and its\nsender's; a process of another incarnation answers 503, and a sender the\nmembership retired is refused. A wiped member claims its slot from a\nleader at or above its floor, which writes one SetNodes entry with the\nsame voters, and the member answers no leader until that entry commits. A\nvoting member whose slot records none records its own. FELIX_RAFT_TLS_REVOKED\nis unchanged and remains the control for a stolen key.\n\n* tla: register the stale-process configurations and their expected violations (#2911)\n\nSameIdGhostUnchecked and SameIdGhostClaimCounts drop a rule to show it is\nload-bearing, so TLC must find AckedSurvive violated there.\n\n* fix(controlplane): refuse a stale incarnation whose slot was never recorded (#2911)\n\nA member refused only retired sender incarnations, but a slot claimed\nwhile it recorded none retires nothing, so the old process kept winning\nvotes. A member now refuses any sender incarnation other than the one it\nrecords, unless the sender names a higher claim count: that is a claim it\nhas not applied yet, and it must still follow the new process. The slot\nkeeps a claim count, and the sender header carries the count its own\nincarnation was recorded at.\n\nA record claim (a voting member filling an empty slot) no longer replaces\nan incarnation, so an old process whose view is empty cannot take the slot\nback. Only a wiped member's claim replaces one.\n\nNothing is recorded while any voter answers 404 on GET claim: an older\nbuild drops incarnations when it re-replicates the membership. Once\nanything is recorded, a Raft RPC without a sender header is refused.\n\nThe model gets unrecorded slots (Unrecorded), the record step, a\nreplication stream still addressing the previous membership, and a\nRetiredOnly twin that loses a committed write.\n\n* docs(controlplane): evidence lines for the stale-process twins, changelog for the claim count (#2911)\n\nSpec-Unaffected: docs only\n\n* tla: scope the stale-process configurations with DirectScope (#2911)\n\nWithout it they pass 40M states at depth 20 and do not finish in a CI job.\n\n* WIP tla: stale-stream replication only to receivers the latest membership does not address; two-term ghost scopes to measure\n\n* tla: list the two-term ghost scopes as unregistered until they are measured\n\nSpec-Unaffected: only the registry list changes; no spec or cfg edits\n\n* fix(controlplane): a claim writes its slot only over the membership it read\n\ntake_claim built the slot from the membership it read before the term's\nbarrier, then proposed SetNodes with no precondition. A claim for the same\nslot that committed in between was silently overwritten: the old process\ncould take back a slot the new one had claimed without retiring it.\n\nThe claim is now split into plan_claim (read and check) and record_claim,\nwhich proposes with Precondition::LastMembershipLogId set to the log id of\nthe membership it read. Any membership entry since fails the precondition\nand the claimant is answered Retry, so it asks again and re-reads.\n\nNo other membership read-modify-write exists in the control plane:\nadd_learner and change_membership(voters) let openraft apply the edit to\nits own current membership.\n\nSpec-Unaffected: Claim and RecordInc in FelixRaftPlacement.tla already read Cfg(i) and append in one atomic step; the precondition makes the code match that step.\n\n* tla: leave the two SameIdGhost passes to a box run\n\nNeither finished in six hours on a hosted runner (run 47456588769) and each\nheld a PR shard until its hour ran out. The violating twins stay registered.\n\nSpec-Unaffected: no spec or cfg edits; only which configurations a hosted run checks\n\n* tla: drop the conflict markers left by the main merge\n\nSpec-Unaffected: comment-only fix in scripts/check_tla.sh\n\n* tla: give the ghost twins job-sized scopes and record the box results\n\nSameIdGhostRetiredOnly ran 27 minutes past the rest of its shard with no\nviolation (9M distinct), which timed the shard out. Its two-term scope\nshows the same AckedSurvive violation (6.7M distinct, depth 19, 48 min on\n2 workers), so that is registered and runs in a job of its own; the\nthree-term one moves to the unregistered list. SameIdGhostTwoTerms passes\n(3.2M distinct, 44 min) and is registered the same way. RewindSpareCommitted\ntook 114 minutes in this PR's CI against 57 on main, because the\nincarnation changes deepened the spec; its weight is now 114 so its job\nlimit fits. The three unfinished ghost configs carry the 7 h box numbers.\nREADME rows added for the ghost configs.\n\nSpec-Unaffected: the model is unchanged, only registration, weights and notes.",
+          "timestamp": "2026-12-05T17:30:25Z",
+          "tree_id": "bae792f8cf4b945f448909cd2b931f1ba585a3a1",
+          "url": "https://github.com/GetFelix/felix/commit/95401c3f3d91ce344b2ea0b63d0498f8dd8ef713"
+        },
+        "date": 1796492237189,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 87.60\nstdev: 0.55\ncv: 0.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 119,
+            "range": "3.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 119.00\nmean: 120.60\nstdev: 3.21\ncv: 2.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 159,
+            "range": "1044.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 159.00\nmean: 751.20\nstdev: 1044.00\ncv: 138.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "7.19",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 123.20\nstdev: 7.19\ncv: 5.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 242,
+            "range": "135.02",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 242.00\nmean: 299.60\nstdev: 135.02\ncv: 45.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 325,
+            "range": "402.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 325.00\nmean: 511.40\nstdev: 402.57\ncv: 78.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
