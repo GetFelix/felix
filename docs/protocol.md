@@ -771,11 +771,14 @@ first saw, since a claim made before it could be any of those. An offset
 written after that and not yet handed out is refused with `stale_claim`
 (`retry`): nothing was applied and the record will be delivered. An offset below the group's position is a harmless
 duplicate and answered `ok`, with one exception: an ack of a redriven record
-that the serving leader has not handed out since the redrive is refused with
-`stale_claim`. It comes from a consumer that held the record before it was
-dead-lettered, so nothing is applied and the record is delivered again. A claim
-a new leader restored from its predecessor does not count, since the poll that
-wrote it may have failed before answering.
+is refused with `stale_claim` unless the broker serving the group (the shard's
+leader, or the broker holding a memory group) has handed it out as a new
+delivery since the redrive. It comes from a consumer that held the record
+before it was dead-lettered, so nothing is applied and the record is delivered
+again. A claim a new leader restored from its predecessor does not count, since
+the poll that wrote it may have failed before answering, and neither does that
+claim handed back to its holder on reconnect: the ack is refused and the record
+is delivered again once the claim lapses.
 
 `group_nack` takes an optional `delay_ms`: the record is owed again only that
 many milliseconds from now, rather than at once, so a consumer can back off a

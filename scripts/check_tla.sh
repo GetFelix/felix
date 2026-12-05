@@ -345,6 +345,8 @@ expectations=(
   "FelixRaftGroupsStaleAckFinishesRedrive violates RedriveDelivered"
   "FelixRaftGroupsRestoredClaimDelivers violates RedriveDelivered"
   "FelixRaftGroupsPollGivesUp pass"
+  "FelixRaftGroupsPollGivesUpRetry pass"
+  "FelixRaftGroupsPollGivesUpLeader pass"
   "FelixRaftStreamPurgeSmall pass"
   "FelixRaftStreamPurgeLearnerSmall pass"
   "FelixRaftStreamPurgeLearnerReformSmall pass"
