@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796451268364,
+  "lastUpdate": 1796462212179,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -80860,6 +80860,58 @@ window.BENCHMARK_DATA = {
             "range": "25495.61",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1298495.08\nmean: 1295613.16\nstdev: 25495.61\ncv: 1.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0cabb240624301d562c2a9948fff896198719773",
+          "message": "test(groups): group workload in felix-sim and checker rules G1, G2 (part 5 of #3360) (#3667)\n\n* test(groups): consumer group workload in felix-sim and group rules 23 and 24 in the history checker (#3640)\n\nSpec-Unaffected: test harness and checker only; no modelled path changes.\n\n* docs: changelog fragment for the group sim workload (#3640)\n\nSpec-Unaffected: changelog only.\n\n* test(sim): make the stale group leader twin reach a deposed leader's polls (#3640)\n\nThe twin never fired: the cut-off leader was polled rarely, its claims\nlapsed, and a redelivery has to write, so it served nothing. The stale run\nnow polls one record at a time, leaves no lapsed claims, and asks the\ncut-off leader once its successor serves the group. Seed 3 reports rule 24.\nThe clean run covers three seeds in both claim settings.\n\nSpec-Unaffected: test and simulator workload only\n\n* test(sim): the stale group twin tries seeds, since unit tests do not replay a seed (#3640)\n\nWithout tokio_unstable the runtime's select order is random, so one seed\nreports the stale poll only some of the time. The twin takes the first of\nsixteen seeds that does.\n\nSpec-Unaffected: test only",
+          "timestamp": "2026-12-05T09:10:34Z",
+          "tree_id": "4a9aec48475ab386cfc4324f00eb06eb6aaa7856",
+          "url": "https://github.com/GetFelix/felix/commit/0cabb240624301d562c2a9948fff896198719773"
+        },
+        "date": 1796462211438,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 711511.72,
+            "range": "41092.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 711511.72\nmean: 698577.51\nstdev: 41092.56\ncv: 5.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 711511.72,
+            "range": "41092.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 711511.72\nmean: 698577.51\nstdev: 41092.56\ncv: 5.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 167637.73,
+            "range": "4131.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 167637.73\nmean: 167255.97\nstdev: 4131.23\ncv: 2.47%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1676377.29,
+            "range": "41312.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1676377.29\nmean: 1672559.77\nstdev: 41312.34\ncv: 2.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
