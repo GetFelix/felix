@@ -39,6 +39,7 @@ mod handle;
 mod health;
 mod hold;
 mod http;
+mod incarnation;
 mod join;
 mod leader;
 mod member;
@@ -53,6 +54,7 @@ mod wire;
 
 pub use handle::RaftHandle;
 pub use health::Replaying;
+pub use incarnation::{INCARNATION_HEADER, RecordedIncarnation, TARGET_INCARNATION_HEADER};
 pub use leader::{AskLeaderError, LeaderService, NotLeader};
 pub use member::RaftMember;
 pub(crate) use peer::parse_fingerprints;
@@ -329,9 +331,7 @@ impl LeadershipGate {
 #[cfg(test)]
 pub(crate) async fn seed_unsaved_commands(dir: &std::path::Path, commands: Vec<Vec<u8>>) {
     use types::{Entry, EntryPayload, Membership, Vote, test_log_id};
-    let node = openraft::impls::BasicNode {
-        addr: "127.0.0.1:1".to_string(),
-    };
+    let node = types::MemberNode::at("127.0.0.1:1".to_string());
     let membership = Membership::new(
         vec![std::collections::BTreeSet::from([1])],
         BTreeMap::from([(1, node)]),

@@ -224,3 +224,38 @@ fn a_group_on_an_undeclared_list_is_malformed() {
     history.groups.ops[0].group.list = "b".into();
     assert!(check(&history).has(Rule::MalformedHistory));
 }
+
+#[test]
+fn a_lower_ack_that_timed_out_still_lets_a_regress_of_the_record_above_it_be_judged() {
+    // The ack of 0 timed out, but it may have committed: 1 and 2 were acked,
+    // so a delivery of 2 after that is a regress.
+    let mut ops = delivered_in_order();
+    ops[1] = ack(12, 13, 0, GroupOutcome::Info);
+    ops.push(poll(20, 21, &[2]));
+    let found = check(&history(ops, drained()));
+    assert!(found.has(Rule::GroupNoRegress), "{found}");
+}
+
+#[test]
+fn a_record_whose_own_ack_timed_out_is_never_judged() {
+    // 1's ack timed out: it may not have committed, so its redelivery is legal.
+    let mut ops = delivered_in_order();
+    ops[2] = ack(12, 14, 1, GroupOutcome::Info);
+    ops.push(poll(20, 21, &[1]));
+    assert_eq!(rules(&history(ops, drained())), vec![]);
+}
+
+#[test]
+fn the_coverage_counts_the_chain_and_the_records_it_judges() {
+    use super::super::regress_coverage;
+    let covered = regress_coverage(&history(delivered_in_order(), drained()));
+    assert_eq!(covered.records, 3);
+    assert_eq!(covered.chained, 3);
+    assert_eq!(covered.judged, 3);
+    // 0's ack timed out and 1's was refused: the chain stops at 1.
+    let mut ops = delivered_in_order();
+    ops[1] = ack(12, 13, 0, GroupOutcome::Info);
+    ops[2] = ack(12, 14, 1, GroupOutcome::Fail);
+    let covered = regress_coverage(&history(ops, drained()));
+    assert_eq!((covered.chained, covered.judged), (1, 0));
+}

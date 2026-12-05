@@ -78,6 +78,12 @@ struct Tally {
     /// Records in sends that failed outright (a dead broker, a refusal that
     /// is not retried). They may or may not have landed.
     failed_sends: usize,
+    /// Records in `failed_sends`, by [`failure_kind`], so a nonzero count says
+    /// what failed.
+    failed_reasons: BTreeMap<String, usize>,
+    /// When the first send failed, to tell a start-of-trial refusal from one
+    /// mid-run.
+    first_failed: Option<Instant>,
     /// Times a publisher replaced a broken connection, or the cluster client
     /// reported that it did.
     reconnects: u64,
@@ -290,7 +296,7 @@ pub(crate) async fn ingest(
                             last_success = Instant::now();
                         }
                         Some(Err(err)) => {
-                            tally.failed_sends += this;
+                            tally.failed(this, &err);
                             let failed = failure(&err, conn.generation);
                             conn.recover(
                                 &failed,
@@ -413,6 +419,8 @@ pub(crate) async fn ingest(
         retries,
         retry_reasons,
         failed_sends,
+        failed_reasons,
+        first_failed,
         reconnects,
         per_shard,
         acked_sends,
@@ -433,6 +441,9 @@ pub(crate) async fn ingest(
         common,
         "ingest: publishers = {publishers}, in_flight = {in_flight}, cluster = {use_cluster}, published = {published} in {secs:.1} s, {msg_s:.0} msg/s, {mb_s:.1} MB/s, publish_retries = {retries}, cut_off = {cut_off}, failed_sends = {failed_sends}, reconnects = {reconnects}, finish = {finish_ms:.0} ms"
     );
+    if !failed_reasons.is_empty() {
+        report!(common, "  failed sends by kind: {failed_reasons:?}");
+    }
     match acked_msg_s {
         Some(rate) => report!(common, "  acked = {acked} ({rate:.0} msg/s)"),
         None => report!(
@@ -480,6 +491,9 @@ pub(crate) async fn ingest(
         "publish_retries": retries,
         "publish_retry_reasons": retry_reasons,
         "failed_sends": failed_sends,
+        "failed_send_reasons": failed_reasons,
+        "first_failed_send_ms": first_failed
+            .map(|at| at.saturating_duration_since(started).as_secs_f64() * 1000.0),
         "reconnects": reconnects,
         "per_shard_acked": per_shard_acked,
         "acked_sends": acked_sends,
@@ -621,7 +635,7 @@ fn settle(tally: &mut Tally, done: Done, last_success: &mut Instant) -> Result<(
             Ok(())
         }
         Err(err) => {
-            tally.failed_sends += done.records;
+            tally.failed(done.records, &err);
             Err(failure(&err, done.generation))
         }
     }
@@ -768,6 +782,7 @@ async fn send(
 ) -> Result<Sent> {
     let mut retries = 0u64;
     let mut reasons = BTreeMap::new();
+    let opening = Instant::now();
     loop {
         let payloads: Vec<Vec<u8>> = std::iter::repeat_with(|| {
             let mut body = template.to_vec();
@@ -851,7 +866,49 @@ async fn send(
                 *reasons.entry(retry_reason(&err)).or_default() += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // A shard still opening refused before it applied anything, so
+            // sending again cannot duplicate. Bounded: a shard that stays
+            // closed is a failure to report, not to wait out.
+            Err(err) if is_still_opening(&err) && opening.elapsed() < OPENING_RETRY_BUDGET => {
+                retries += 1;
+                *reasons.entry(retry_reason(&err)).or_default() += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             Err(err) => return Err(err.context("ingest publish")),
+        }
+    }
+}
+
+/// How long `send` keeps retrying a refusal that says the shard is still
+/// opening.
+const OPENING_RETRY_BUDGET: Duration = Duration::from_secs(10);
+
+/// The broker's refusal of a publish to a shard it is still opening. A client
+/// without error codes gets only the text, so it matches too. It is raised
+/// before the publish is applied.
+fn is_still_opening(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<felix_client::BrokerError>() {
+        Some(broker) => {
+            broker.code == felix_wire::ErrorCode::ShardUnavailable
+                && broker.reason() == Some(felix_wire::shard_unavailable_reason::NOT_READY)
+        }
+        None => format!("{err:#}").contains("still opening the shard"),
+    }
+}
+
+/// What a failed send was, short enough to group: a broker's code and reason,
+/// or the first words of an error the client raised itself.
+fn failure_kind(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<felix_client::BrokerError>() {
+        Some(broker) => match broker.reason() {
+            Some(reason) => format!("{:?}/{reason}", broker.code),
+            None => format!("{:?}", broker.code),
+        },
+        None if is_still_opening(err) => "untyped/not_ready".to_string(),
+        None => {
+            let text = format!("{err:#}");
+            let head: String = text.chars().take(80).collect();
+            format!("other: {head}")
         }
     }
 }
@@ -866,6 +923,12 @@ fn retry_reason(err: &anyhow::Error) -> String {
 }
 
 impl Tally {
+    fn failed(&mut self, records: usize, err: &anyhow::Error) {
+        self.failed_sends += records;
+        *self.failed_reasons.entry(failure_kind(err)).or_default() += records;
+        self.first_failed.get_or_insert_with(Instant::now);
+    }
+
     fn add_retries(&mut self, sent: Sent) {
         self.retries += sent.retries;
         for (reason, n) in sent.reasons {
@@ -892,6 +955,13 @@ impl Tally {
             *self.retry_reasons.entry(reason).or_default() += n;
         }
         self.failed_sends += other.failed_sends;
+        for (kind, n) in other.failed_reasons {
+            *self.failed_reasons.entry(kind).or_default() += n;
+        }
+        self.first_failed = match (self.first_failed, other.first_failed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.reconnects += other.reconnects;
         for (shard, n) in other.per_shard {
             *self.per_shard.entry(shard).or_default() += n;

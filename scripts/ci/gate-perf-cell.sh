@@ -241,5 +241,6 @@ else
     '{side: $side, cell: $cell, round: $round, engine: $engine, cluster: $cluster,
       forwarded_sends: .forwarded_sends, acked_sends: .acked_sends,
       msg_s: (.acked_throughput_msg_s // .throughput_msg_s),
-      p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends}' <<<"$line" >>"$results"
+      p50_us: .batch_ack_latency_us.p50, p99_us: .batch_ack_latency_us.p99, failed_sends: .failed_sends,
+      failed_send_reasons: .failed_send_reasons, first_failed_send_ms: .first_failed_send_ms}' <<<"$line" >>"$results"
 fi

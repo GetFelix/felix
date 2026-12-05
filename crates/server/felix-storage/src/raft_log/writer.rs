@@ -62,7 +62,7 @@ where
         let mut timing = self.shared.vote_timer.get().map(|timer| Timing {
             ticket: timer.began(),
             timer: Arc::clone(timer),
-            began: std::time::Instant::now(),
+            began: tokio::time::Instant::now().into_std(),
             done: false,
         });
         self.shared
@@ -82,9 +82,16 @@ where
         }
         if let Some(timing) = &mut timing {
             timing.done = true;
-            timing
-                .timer
-                .ended(timing.ticket, Some(timing.began.elapsed()));
+            timing.timer.ended(
+                timing.ticket,
+                // Tokio's clock, so a simulation's paused time governs the
+                // election pacing this feeds.
+                Some(
+                    tokio::time::Instant::now()
+                        .into_std()
+                        .saturating_duration_since(timing.began),
+                ),
+            );
         }
         Ok(())
     }
