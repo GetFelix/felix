@@ -1,0 +1,1 @@
+{"side":"baseline","engine":"default","shards":250,"replication_factor":3,"nodes":3,"up_secs":7,"avail_secs":6,"balanced_secs":6,"census":{"total":250,"serving":250,"placed":250,"sweep_ms_max":110},"settle_secs":60,"settled":true,"window_secs":60,"rss_kb_start":[56292,56040,56092],"rss_kb":[58188,57516,57308],"cpu_percent":[10.800,10.100,10.800],"killed":null}

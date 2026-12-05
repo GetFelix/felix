@@ -240,7 +240,7 @@ time.
 
 ## Against the last release
 
-The gate also asks that no cell regresses against the last release (v0.7.2). Add the release
+The gate also asks that no cell regresses against the last release (v0.7.3). Add the release
 as a third side:
 
 ```bash
@@ -256,10 +256,13 @@ SIDES="baseline hybrid raft" ROUNDS=6 task perf:raft-parity
 - The baseline side starts the release's own control plane and broker, with the same settings
   as the other sides except the engine variable, which v0.7.2 does not read (it has the hybrid
   engine only). The harness checks that the broker has no engine variable and no Raft marker.
-- Every side uses the current `felix-loadgen`. The v0.7.2 loadgen has no `mqtt-publish`,
-  `mqtt-subscribe`, `resume` or failover kill-file scenario, and one client for all sides is the
-  fairer comparison. `build.sh` copies it into `bin-baseline`, and `run.sh` refuses to start
-  if the two copies differ.
+- The baseline drives its own broker with its own `felix-loadgen`, built from the tag: a current
+  client refuses a broker that does not advertise the 0.8 baseline, so v0.7.3 cannot be driven
+  by it. That loadgen has no `mqtt-publish`, `mqtt-subscribe`, `resume`, `--rate`, `--direct` or
+  failover kill-file scenario, so name those cells in `BASELINE_NA` (`rf3-mqtt rf3-mqtt-lat
+  rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-failover`); they run on Raft only and are recorded
+  as n/a against the release. `node.sh` picks the baseline's loadgen when `--environment` names the
+  baseline side.
 - The sides rotate their starting order by round; use `ROUNDS` as a multiple of 6.
 - A cell the release cannot run goes in `BASELINE_NA="cell ..."`. It is recorded as `na`,
   leaves no cluster behind, and is left out of the baseline gate. Nothing is listed by default:
@@ -295,3 +298,41 @@ numbers. Run the matrix before the default switch and again on every release can
 
 On GCP the boxes are shared build machines, not release hardware, so read the ratios and not the
 absolute numbers. To check the gate arithmetic itself, `task perf:raft-parity:test`.
+
+## Result: main against v0.7.3, 2026-12-05
+
+Main (95401c3f3) against the v0.7.3 release, four paired rounds on three c2d-standard-16
+machines (pd-ssd, us-central1-a). The full report, the raw JSON, the conditions and the groups
+ladder are in `scripts/perf/raft-parity/results/2026-12-05-gcp-c2d16-v0.7.3/`. Ratios are Raft's
+standing, above 1 is better.
+
+| cell | verdict | numbers |
+|---|---|---|
+| RF 3 on_commit, batch 1 latency | pass | p50 1.75, p99 1.97, p999 1.99 |
+| RF 3 on_commit, throughput | pass | 1.12, ack p99 1.03 |
+| RF 3 Quorum periodic, batch 1 latency | fail | p50 1.11, p99 0.28 (2.6 ms against 0.74 ms), p999 0.82 |
+| RF 3 Quorum periodic, throughput | fail | 0.79, ack p99 0.097 (70 ms against 6.9 ms) |
+| RF 3 Leader periodic, batch 1 latency | pass | p50 1.02, p99 1.01, p999 0.99 |
+| RF 3 Leader periodic, throughput | fail | 0.87, ack p99 0.68 |
+| RF 3 Kafka produce, Kafka tail | pass | 4.5 and 1.0 |
+| RF 3 fanout | fail | delivered throughput 1.91, delivery p99 0.46 |
+| single node, on_commit | pass | latency 0.93 to 0.98, throughput 1.16 |
+| single node, Quorum and Leader periodic | fail | throughput 0.85 to 0.89, batch 1 p50 0.91 to 0.94 |
+
+Failover, MQTT, resume and follower tail cannot run against v0.7.3 (its loadgen lacks the
+scenarios), so they ran on Raft only. `rf3-mqtt-tail` did not measure on Raft in any round, and
+`rf3-idle-tput` did not measure on v0.7.3 in any round (no publish succeeded for 30 s with 2,000
+idle groups beside it). The periodic-fsync RF 3 batched cells are a repeatable gap in all four
+rounds, not noise; their root cause is not measured here.
+
+Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size):
+
+| members per broker | Raft RSS MB | Raft idle CPU | v0.7.3 RSS MB | v0.7.3 idle CPU |
+|---|---|---|---|---|
+| 250 | 135 | 3.0% | 56 | 10.6% |
+| 1,000 | 302 | 12.3% | 126 | 45.3% |
+| 4,000 | 836 | 63.7% | 609 | 187.3% |
+| 5,000 (idle only) | 982 | 85.6% | not run | not run |
+
+Raft's resident memory fits about 98 MB plus 0.18 MB per member over 100 to 5,000. With one
+broker killed under load at 4,000 members the survivors peaked at 993 MB.
