@@ -103,6 +103,9 @@ if [ -z "${FANOUT_TOTAL:-}" ] && [ -z "$queue_total" ] && [ "$cluster_mode" = on
   use_cluster=true
 fi
 cleanup() {
+  [ -z "${scraper_pid:-}" ] || { kill "$scraper_pid" 2>/dev/null || true; wait "$scraper_pid" 2>/dev/null || true; }
+  # Before the cluster stops: its teardown removes the brokers' logs and data.
+  capture_keep
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
   fi
@@ -110,8 +113,6 @@ cleanup() {
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
   fi
-  [ -z "${scraper_pid:-}" ] || { kill "$scraper_pid" 2>/dev/null || true; wait "$scraper_pid" 2>/dev/null || true; }
-  capture_keep
   rm -rf "$work"
 }
 # Copies what the capture needs out of $work, win or lose. A failure here never changes the exit status.
