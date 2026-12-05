@@ -203,6 +203,38 @@ enum AckVerdict {
     Written(Pending),
     /// Not decided here. Ask again, so its own answer or error is its own.
     Again,
+    /// The proposal that held it failed and may still commit.
+    Unsettled,
+}
+
+/// A queued ack leaves the queue when its future is dropped, unless a
+/// holder of the slot took it first.
+struct Waiting<'a> {
+    queue: &'a AckQueue,
+    id: u64,
+}
+
+impl Waiting<'_> {
+    /// Take the ack back out. False when a holder already took it.
+    fn withdraw(&self) -> bool {
+        let mut queue = self.queue.lock();
+        let before = queue.len();
+        queue.retain(|queued| queued.id != self.id);
+        queue.len() < before
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+fn ack_unsettled(offset: u64) -> BrokerError {
+    BrokerError::WriteUnsettled {
+        timed_out: false,
+        detail: format!("the ack of offset {offset} was taken into a write that failed"),
+    }
 }
 
 /// A group's tracker and the incarnation it serves.
@@ -555,12 +587,23 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 offset,
                 verdict,
             });
+            let waiting = Waiting { queue: &queue, id };
             let taken = self.current_with(key, Await::Own, deadline).await;
             let (fresh, mut guard, read) = match taken {
                 Ok(taken) => taken,
                 Err(err) => {
-                    queue.lock().retain(|queued| queued.id != id);
-                    return Err(err);
+                    if waiting.withdraw() {
+                        return Err(err);
+                    }
+                    // A holder took it, so it may have been written: answer
+                    // what became of that, never a definite refusal.
+                    return match answer.try_recv() {
+                        Ok(AckVerdict::Written(pending)) => {
+                            self.acked(key, &pending, offset, deadline).await
+                        }
+                        Ok(AckVerdict::Again) => Err(err),
+                        _ => Err(ack_unsettled(offset)),
+                    };
                 }
             };
             // An earlier holder of the slot may have written it already.
@@ -569,6 +612,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                     drop(guard);
                     return self.acked(key, &pending, offset, deadline).await;
                 }
+                Ok(AckVerdict::Unsettled) => return Err(ack_unsettled(offset)),
                 Ok(AckVerdict::Again) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     continue;
                 }
@@ -718,7 +762,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let pending = match self.propose_held(key, guard, ops).await {
             Ok(pending) => pending,
             Err(err) => {
-                again(others);
+                // One that may still commit is unknown to every ack in it.
+                let unsettled = matches!(err, BrokerError::WriteUnsettled { .. });
+                for other in others {
+                    let _ = other.verdict.send(if unsettled {
+                        AckVerdict::Unsettled
+                    } else {
+                        AckVerdict::Again
+                    });
+                }
                 return Err(err);
             }
         };
@@ -1894,8 +1946,6 @@ fn millis_up(duration: Duration) -> u64 {
         .max(1)
 }
 
-/// Whether a poll's answer needs a read index. Skipping one is safe only
-/// when the poll wrote an entry bound to the term, whatever it returned.
 /// What acking `offsets` (sorted, distinct) writes: the redrives they finish,
 /// each ack the cursor's advance does not cover, and the advance.
 fn ack_ops(held: &Tracked, cursor: u64, offsets: &[u64]) -> Vec<GroupOp> {
@@ -1918,6 +1968,8 @@ fn ack_ops(held: &Tracked, cursor: u64, offsets: &[u64]) -> Vec<GroupOp> {
     ops
 }
 
+/// Whether a poll's answer needs a read index. Skipping one is safe only
+/// when the poll wrote an entry bound to the term, whatever it returned.
 fn needs_read_index(read: Read, wrote: bool) -> bool {
     read == Read::Skipped && !wrote
 }
