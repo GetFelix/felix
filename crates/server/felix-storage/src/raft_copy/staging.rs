@@ -74,7 +74,10 @@ impl<S: StagingStore> Staging<S> {
     /// Empty the log and start again at `floor`, for a pull whose voters'
     /// floor rose under it.
     pub async fn restart(&mut self, floor: u64) -> io::Result<()> {
-        self.log.reset_to(floor).await.map_err(io::Error::other)?;
+        self.log
+            .reset_to(floor, floor)
+            .await
+            .map_err(io::Error::other)?;
         self.next = floor;
         Ok(())
     }

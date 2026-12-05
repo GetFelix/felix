@@ -127,7 +127,7 @@ async fn a_kept_commit_inside_the_log_stands() {
     let entries: Vec<_> = (0..6).map(|index| normal(1, index, "x")).collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(1, 3))).await.expect("save");
-    while raft.frame_store().saved_committed_offset() < 4 {
+    while raft.frame_store().saved_committed_next_index() < 4 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     raft.frame_store().close().await.expect("close");

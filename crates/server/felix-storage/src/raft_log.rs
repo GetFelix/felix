@@ -75,7 +75,7 @@ pub use snapshot::{
     SnapshotData, SnapshotId, SnapshotStore, StagedSnapshot, StoredReader, StoredSnapshot,
 };
 pub use tail_cache::TailBudget;
-pub use written::{WrittenAt, WrittenToken};
+pub use written::{WrittenAt, WrittenPoint, WrittenToken};
 
 use std::io;
 use std::ops::Deref;
@@ -407,13 +407,13 @@ where
         if adopted && purged.is_some() {
             adopted::remove(log.dir())?;
         }
-        let shown_from = (adopted && purged.is_none()).then(|| log.tail_now());
+        let shown_from = (adopted && purged.is_none()).then(|| log.tail_index_now());
         let mut reserved = reserved::load(log.dir())?;
         // Raft counts every entry it finds at start as flushed, so the
         // reservation covers them before the log is handed over, in every
         // fsync mode. A copy written by a build that reserved only under
         // written commit can hold entries above it.
-        let tail = log.tail_now();
+        let tail = log.tail_index_now();
         if tail > 0 && reserved.is_none_or(|reserved| reserved < tail - 1) {
             let next = (tail - 1).saturating_add(reserved::STEP);
             // A blocking synced write, like the loads above: this
@@ -677,8 +677,8 @@ pub(crate) async fn last_point(log: &impl RaftStore) -> io::Result<Option<LogPoi
         return Ok(None);
     }
     let first = match purged {
-        Some(purged) => log.base_offset().max(purged.index + 1),
-        None => log.base_offset(),
+        Some(purged) => log.base_index().max(purged.index + 1),
+        None => log.base_index(),
     };
     match log.last_writer().await.map_err(io::Error::other)? {
         Some((last, writer)) if last >= first => Ok(Some(LogPoint {
@@ -743,7 +743,7 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// purged, and never below an adopted base's end. Records below it are
     /// never read as entries.
     fn first_index(&self) -> Offset {
-        let base = self.log.base_offset();
+        let base = self.log.base_index();
         let bounds = self.bounds.lock();
         let first = match bounds.purged() {
             Some(purged) => base.max(purged.index + 1),

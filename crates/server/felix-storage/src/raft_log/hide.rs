@@ -90,7 +90,7 @@ where
             return Ok(());
         };
         let on_disk = shared.bounds.lock().on_disk;
-        let tail = shared.log.tail_offset().await.map_err(io_error)?;
+        let tail = shared.log.tail_index().await.map_err(io_error)?;
         if tail > stored.index + 1 || on_disk.is_some_and(|purged| purged.index >= stored.index) {
             return Ok(());
         }
@@ -112,7 +112,7 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// Where the entries on disk start: one past the id in `raft-purged`,
     /// whatever is hidden.
     fn first_on_disk(&self) -> Offset {
-        let base = self.log.base_offset();
+        let base = self.log.base_index();
         match self.bounds.lock().on_disk {
             Some(purged) => base.max(purged.index + 1),
             None => base,
@@ -122,7 +122,7 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// Fails when the log holds an entry at `id`'s index with another term.
     pub(super) async fn check_held(&self, id: Purged) -> io::Result<()> {
         let log = &self.log;
-        let tail = log.tail_offset().await.map_err(io_error)?;
+        let tail = log.tail_index().await.map_err(io_error)?;
         if id.index < self.first_on_disk() || id.index >= tail {
             return Ok(());
         }
@@ -145,9 +145,12 @@ impl<K, S: RaftStore> Shared<K, S> {
     pub(super) async fn remove_through(&self, purged: Purged, behind: bool) -> io::Result<()> {
         self.store_purged(purged).await?;
         let log = &self.log;
-        let first: Offset = purged.index + 1;
-        if first >= log.tail_offset().await.map_err(io_error)? {
-            log.reset_to(first).await.map_err(io_error)
+        let first = purged.index + 1;
+        // The offset after the purged entry: its index plus one while every
+        // entry takes one offset.
+        let first_offset: Offset = first;
+        if first >= log.tail_index().await.map_err(io_error)? {
+            log.reset_to(first, first_offset).await.map_err(io_error)
         } else {
             if behind {
                 self.removals.behind(log, first);
@@ -250,7 +253,7 @@ impl<K, S: RaftStore> Shared<K, S> {
         first: Offset,
     ) -> io::Result<()> {
         let log = &self.log;
-        let tail = log.tail_now();
+        let tail = log.tail_index_now();
         if self.bounds.lock().hidden.is_none() && first == tail && tail > self.first_on_disk() {
             return Ok(());
         }
@@ -259,7 +262,7 @@ impl<K, S: RaftStore> Shared<K, S> {
         // find gone. openraft sends one write at a time, so no append is
         // queued behind this one.
         self.drain_flushes().await?;
-        let tail = log.tail_offset().await.map_err(io_error)?;
+        let tail = log.tail_index().await.map_err(io_error)?;
         let bounds = *self.bounds.lock();
         let covered = stored(snapshots)?;
         // Decided before anything is removed, so a refusal changes nothing.
@@ -278,8 +281,11 @@ impl<K, S: RaftStore> Shared<K, S> {
             self.check_held(purge).await?;
             self.remove_through(purge, false).await?;
         }
-        if first > log.tail_offset().await.map_err(io_error)? {
-            log.reset_to(first).await.map_err(io_error)?;
+        if first > log.tail_index().await.map_err(io_error)? {
+            // The offset of the entry at `first`, which an append starts at:
+            // its index while every entry takes one offset.
+            let first_offset: Offset = first;
+            log.reset_to(first, first_offset).await.map_err(io_error)?;
         }
         Ok(())
     }
