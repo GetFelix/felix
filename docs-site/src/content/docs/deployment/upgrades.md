@@ -5,8 +5,9 @@ description: What happens when two versions of Felix meet on the client protocol
 
 Two versions of Felix can meet in five places. This page says what happens on
 a mismatch in each. What changed in each release is in the
-[release notes](/release-notes/), and the line in development has an
-[upgrade page](/release-notes/upgrading-to-0-7/).
+[release notes](/release-notes/). There is no upgrade from 0.7 to 0.8: a 0.8
+cluster starts on empty data directories, and
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/) says what to do.
 
 ## The five compatibility surfaces
 
@@ -33,6 +34,12 @@ payload layout and ignoring one means confidently misparsing the body.
 **So clients and brokers upgrade independently, in either order.** A new client
 against an old broker loses the features the old broker did not advertise, and
 nothing else.
+
+An old client against a new broker keeps the behaviour it was built for. For
+example, a consumer group created on a Raft shard by a client that does not
+offer `FEATURE_LEADER_CLAIMS` holds `durable` claims, and only a client that
+offers it creates `leader` groups. A group that exists keeps its setting
+whichever client polls it (see [Queues](/features/queues/)).
 
 `VERSION` (1) exists for a change negotiation cannot express, such as a
 header change. Bumping it would break every client at once, and nothing has
@@ -87,45 +94,15 @@ the control plane, either upgrade the brokers before the control plane, or stop
 an older broker rather than drain it: once it is marked down its shards are
 placed elsewhere at once.
 
-**Storage identities during a roll.** A broker now registers the identity of
-its data directory, and its replica reports name the identity each follower
-was counted under. Placement never promotes a follower whose two identities
-differ, and keeps a dead leader's last report believed past the usual window
-for one whose identities match. The control plane also stamps each report
-with the leader that made it and the incarnation of every node it names, and
-counts a follower without an identity only from a fresh report taken since it
-last registered. Until every instance runs this release, a registration or report
-written through an older instance carries neither identity nor stamp: that
-follower is judged by the report's age alone, as on the previous release,
-until a current instance takes the broker's next registration or the leader's
-next report. A Raft control plane stores identities once every member is at
-metadata level 12, and the stamps at level 13; until then a follower reads as
-unverified and a report as unstamped. A broker on the previous release
-registers without an identity, so its followers count only through the stamp.
-So until both the control plane and the brokers are rolled, a follower that
-lost its disk can still be promoted: before the control plane, on what was
-reported before it restarted, and before the brokers, on what a leader that
-cannot see its identity reports after. Even with the control plane rolled, a
-follower whose registration lost its identity (through an older instance, or
-from an older broker) can be counted on what its leader reports from the old
-connection after the restart, until the leader redials it: at most QUIC's
-idle timeout after a crash ([#1281](https://github.com/GetFelix/felix/issues/1281)).
-Avoid wiping or replacing a broker's disk until the roll is done. A leader that
-dies while placement is slow can leave its shard unplaceable, as before.
-
 **Clean stops and crashes.** A broker now records in
 `<FELIX_DURABLE_STORAGE_DIR>/run-state` whether it stopped cleanly. Under
 `FELIX_DURABLE_FSYNC_MODE` `periodic` (the default) or `none`, one that
 crashed, or whose SIGTERM drain ran past `FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS`,
-starts under a new storage id, and its leaders copy each shard it follows
-again. The first start on this release finds no record and keeps its id
+starts under a new storage id. The first start on this release finds no record and keeps its id
 unless startup would repair a torn tail, so a roll of brokers stopped with
-SIGTERM changes no id. A leader that crashes that way gives up the shards it
-led instead of reopening them with the shorter log, and the control plane
-promotes a follower for each, or names it again when every follower holds
-less than it kept ([#1295](https://github.com/GetFelix/felix/issues/1295)). Give the drain time
-to finish during a roll; a broker killed partway through costs one copy per
-shard it follows, and a failover per shard it leads. A downgrade and
+SIGTERM changes no id. Give the drain time to finish during a roll: each copy
+on a broker killed partway through rejoins its Raft group as a new member, and
+the leader has to send it the shard again. A downgrade and
 upgrade again keeps whatever the newer release last recorded, so a crash on
 the older release in between is not detected.
 
@@ -178,8 +155,9 @@ was down during the finalize too.
 older release has nothing to roll back to, so its first broker registration
 finalizes every feature its brokers report, in order, except
 `publisher_principal`, which stays an opt-in because it grows every record by
-its publisher's id. `joint_fence` and `replica_election` belong to the retired 0.7.0 replica election and cannot be finalized (see [Failover without the control
-plane](/deployment/failover-without-control-plane/#fleet-features)). The control plane treats a cluster as new when no shard
+its publisher's id. `joint_fence` and `replica_election` belonged to the 0.7
+replica election, which is gone with the 0.7 replication protocol: no broker
+reports them, so neither can be finalized. The control plane treats a cluster as new when no shard
 of a stream or cache was ever placed on a broker, the control plane was never
 restored from a backup, and no broker has registered twice. Streams and
 caches created before the first broker registers, as a seed job does, still
@@ -365,9 +343,8 @@ is deleted again after the finalize.
   `docs/metadata-raft-design.md`.
 - **Under Raft, deletes keep shard state until every member is at metadata
   version 10.** Before that, deleting a namespace or tenant keeps its streams'
-  and caches' shard assignments and replica reports, and deleting a stream or
-  cache keeps its replica reports, as the older release does, so every member
-  holds the same state. From then on a delete takes both.
+  and caches' shard assignments, as the older release does, so every member
+  holds the same state. From then on a delete takes them.
 - Every broker must report it. A broker that predates it would keep a new
   stream's records in the directory a deleted stream of that name used.
 - Nothing moves on disk. Existing streams keep incarnation 0 and their
@@ -427,17 +404,12 @@ has no request that trims.
 
 - It is the one-way step. The finalize cannot be undone. Take a backup
   first.
-- Replication carries it. A trim ships with a mark of its own, and a
-  follower that predates the feature would refuse the batch and stop
-  replicating there. A leader also sends a batch holding a trim only to a
-  follower that offered `HEAD_TRIM` in its handshake, and holds the others at
-  the trim.
+- On Raft a trim is an entry of its own kind, so it also needs
+  [`raft_head_trim`](#raft_head_trim).
 - A single broker allows trims from the start: it has no followers.
   A data directory that trimmed as a single broker joins a cluster only once
-  that cluster has finalized `head_trim`. A log that has trimmed holds
-  records an older follower or leader cannot read, and a promoted older
-  leader's fetch of it fails to decode, which stalls that shard's failover.
-  So the first trim writes a `head-trimmed` marker in the data directory,
+  that cluster has finalized `head_trim`, since a log that has trimmed holds
+  records an older broker cannot read. So the first trim writes a `head-trimmed` marker in the data directory,
   before the trim record, and a broker holding it that registers with a
   fleet that has not finalized `head_trim` deregisters and stops with an
   error saying so. Finalize `head_trim` first, then start it.
@@ -512,11 +484,10 @@ anyway is refused as invalid (`unsupported frame flags`) and nothing is stored.
 
 - It is the one-way step. The finalize cannot be undone. Take a backup
   first.
-- Replication carries it. A batch holding a block goes only to a follower
-  that offered `RECORD_HEADERS` in its handshake. A follower that did not is
-  held at the first such record rather than sent it bare. The
-  finalize needs every broker to report the feature, so no follower is held
-  once it is done.
+- On Raft the record is an entry of its own kind, so it also needs
+  [`raft_record_headers`](#raft_record_headers). A forward that carries keys
+  or headers goes only to a broker that offered `RECORD_HEADERS` in its
+  handshake.
 - MQTT forwards need the owner to be on a build that offers
   `SEQUENCED_FORWARDS` too. During a rolling upgrade, an MQTT message that
   reaches an upgraded broker for a shard an older broker owns is refused
@@ -529,8 +500,8 @@ anyway is refused as invalid (`unsupported frame flags`) and nothing is stored.
 - A single broker accepts headers from the start, unless
   `FELIX_RECORD_HEADERS=false`. A data directory that stored a record with
   headers joins a cluster only once that cluster has finalized
-  `record_headers`: an older follower would be held at the record, and an
-  older leader promoted over it could not read it. So the first such record
+  `record_headers`, since an older broker cannot read the record. So the
+  first such record
   writes a `record-headers` marker in the data directory, before the record,
   and a broker holding it that registers with a fleet that has not finalized
   `record_headers` deregisters and stops with an error saying so. Finalize
@@ -657,13 +628,6 @@ Two things soften it, and neither is a rollback path:
   short, or fails its checksum reads as empty rather than failing, which costs
   automatic divergence repair and never a record.
 
-Shard state files beside the segments are not versioned with them. The
-`ballot` file a replica keeps from this release on, naming the leader it
-accepted its generation from, is new: an older build ignores it and opens the
-shard as before, so rolling back is safe. Rolling forward again, the first
-leader to reach a replica at its accepted generation is recorded as the one it
-accepted.
-
 **So before an upgrade that changes `FORMAT_VERSION`: take a backup, and treat
 the rollout as one-way.**
 
@@ -742,10 +706,10 @@ keeps retrying in each case and never starts without the check.
 The same record holds the cluster's **shard engine**, the engine that
 replicates durable stream shards: `raft`. It is the only engine
 a broker or control plane runs. `FELIX_SHARD_ENGINE` is retired: unset or
-`raft` start, and `hybrid` is refused with "FELIX_SHARD_ENGINE=hybrid is
-refused". A group formed by an older control plane that recorded `hybrid` is not
-migrated; there is no upgrade from the hybrid, so start a new cluster with a
-new control-plane store and empty broker data directories.
+`raft` start, and `hybrid`, the replication protocol 0.7 used, is refused with
+"FELIX_SHARD_ENGINE=hybrid is refused". A group formed by an older control
+plane that recorded `hybrid` is not migrated. Start a new cluster with a new
+control-plane store and empty broker data directories.
 
 ## Upgrade order
 
@@ -769,6 +733,13 @@ If it changes `FORMAT_VERSION`, back up first and do not plan to roll back.
 If it adds a fleet feature, the feature stays off after step 2 until you
 finalize it. See the runbook above.
 
+`raft_memory_shards` turns nothing on. A broker serves in-memory stream
+shards on the Raft engine whether or not the fleet finalized it, because it
+has no other way to serve them, and reports it only so that a fleet that
+finalized it still admits the broker. A broker restarted onto a new build
+starts its in-memory shards empty and ends their subscriptions, as every
+restart does.
+
 ## Control plane metadata in 0.8
 
 0.8 does not upgrade a 0.7 control plane's metadata. There is no in-place
@@ -791,12 +762,10 @@ one group.
 namespaces, streams, caches, consumer checkpoints, signing keys (so every
 issued token stops working) and shard assignments. The brokers' data does
 not carry over either, since the new group knows nothing of the old streams
-and caches. Wipe the brokers too. A broker with `FELIX_NODE_TOKEN` set
-refuses to start on its 0.7 data directory: the directory holds data but names
-no group id, and the new group recorded its id on an empty catalog (see
-[A recreated control plane](#a-recreated-control-plane)). A broker without a
-node token only logs a warning and starts on the old data, so do not rely on
-the refusal.
+and caches. Wipe the brokers too. A 0.8 broker refuses to start on a 0.7 data
+directory that holds a log, with or without a control plane; see
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/#what-08-does-with-a-07-data-directory)
+for exactly what it checks.
 
 **How to move a cluster to 0.8.**
 
@@ -807,6 +776,9 @@ the refusal.
    new cluster.
 4. Start every broker on 0.8 with an empty data directory.
 5. Recreate tenants, namespaces, streams and caches, and issue new tokens.
+
+[Upgrading to 0.8](/release-notes/upgrading-to-0-8/) has the same steps with
+commands.
 
 **Going back.** Stop everything and start 0.7 on the directories kept in
 step 2. Do not start 0.7 on a directory 0.8 wrote: 0.7 does not recognise
@@ -826,24 +798,6 @@ step 2. Do not start 0.7 on a directory 0.8 wrote: 0.7 does not recognise
 | Control plane 0.7 to 0.8 (Raft) | Only to the 0.7 data directories kept before the move; see [Control plane metadata in 0.8](#control-plane-metadata-in-08) |
 | `INTERNAL_VERSION` | Cutover again, in both directions |
 | `FORMAT_VERSION` | **Not possible.** Restore from backup |
-
-A broker rolled back from 0.7 can refuse a shard's replica set file. In the
-short window before a 0.7 broker reads whether `joint_fence` is finalized, it
-keeps older replica sets in that file, and an older build fails to open a log
-whose file has them. Start the broker on 0.7 again and roll it back once the
-shard's next replica set is written; a broker that knows `joint_fence` is off
-drops the older sets at that write.
-
-Rolling a broker back below 0.7 and forward again can leave it doubting every
-copy it holds. 0.7 keeps `copy-trust` in the data directory, stamped with the
-directory's storage id. If the older build gave the directory a new id while
-it ran (after a machine crash, for example), the next 0.7 start finds a stamp
-that does not match and treats every copy as untrusted, possibly short, and
-led here before a crash. Each copy clears once its shard's leader ships to it.
-Until then an older broker's failover fence to that copy is refused, so a
-shard whose leader is down at that moment fails over only on its other
-copies. Roll forward while the shards' leaders are up, and let each broker
-catch up on its shards before you move to the next one.
 
 ## What this does not cover
 

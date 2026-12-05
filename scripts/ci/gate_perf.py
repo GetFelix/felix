@@ -10,6 +10,9 @@ RESULTS has one JSON object per trial:
 
   {"side": "baseline" | "head" | "baseline_aa", "cell": "rf3-1k", "round": 1,
    "msg_s": 12345.0, "p50_us": 400.0, "p99_us": 900.0}   throughput cell
+  {"side": ..., "cell": "queue-p100", "round": 1, "msg_s": 9000.0,
+   "p50_us": 4000.0, "p99_us": 9000.0}                      consumer-group drain:
+                                                            acked/s and poll to ack
   {"side": ..., "cell": "failover-<variant>", "round": 1, "outage_max_ms": 2100.0}
   {"side": ..., "cell": "move-<variant>", "round": 1, "pause_max_ms": 800.0}
 
@@ -127,6 +130,9 @@ def cell_metrics(cell, mode):
         return [("outage_max_ms", TURNED_OVER_95)]
     if cell.startswith("move"):
         return [("pause_max_ms", TURNED_OVER_95)]
+    if cell.startswith("queue"):
+        # A drain at any poll batch: records acked per second and poll-to-ack p99.
+        return [("msg_s", THROUGHPUT), ("p99_us", P99)]
     if cell.endswith("-b1"):
         # Batch 1: request latency only, no throughput.
         p50 = (0.90, True, 0.10) if mode == "engine" else TURNED_OVER_97

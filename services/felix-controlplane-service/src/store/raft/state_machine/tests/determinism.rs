@@ -119,6 +119,7 @@ async fn a_restored_machine_has_the_leaders_refresh_tokens() {
             may_act: None,
         }),
         rotated: None,
+        chain_expires_at_secs: None,
     };
     let leader = machine();
     for command in [

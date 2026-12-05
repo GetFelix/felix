@@ -419,6 +419,22 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             (Dispatch::Unavailable(_), _) if on_raft => return Sent::Leaderless,
             (Dispatch::Unavailable(_), _) => return Sent::Refused(Refusal::NotOwner),
         };
+        // Held through the fanout and asked before the answer, when the Raft
+        // engine serves the shard in memory.
+        let mut turn = None;
+        if !handle.is_durable() {
+            match self
+                .engine
+                .write_in_memory(Some(key), generation, payloads, Some(headers))
+                .await
+            {
+                Ok(written) => turn = Some(written).filter(|turn| turn.on_engine()),
+                Err(CommitError::NotAppended { .. }) => return Sent::Refused(Refusal::NotOwner),
+                // In the memory group but not acknowledged: the same sequence
+                // sent again is settled by whoever owns the shard then.
+                Err(_) => return Sent::Unanswered("memory_group_unanswered"),
+            }
+        }
 
         let claimed = match self
             .broker
@@ -467,10 +483,13 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 };
             }
         }
-        // Closed and reported since this write came in: a successor may be
-        // answering for the shard now.
-        if ingress.is_some_and(|ingress| !ingress.fence().answerable(key, generation)) {
-            return Sent::Refused(Refusal::NotOwner);
+        // On the engine the group's answer check covers both reads below:
+        // its lease, and a close that began since the write came in.
+        if let Some(turn) = turn {
+            return match turn.answer_lease(ingress) {
+                Ok(()) => Sent::Written,
+                Err(_) => Sent::Unanswered("memory_group_unanswered"),
+            };
         }
         // The lease lapsed after the claim: a successor may already own the
         // shard without this batch. Sent again under its sequence, it settles.

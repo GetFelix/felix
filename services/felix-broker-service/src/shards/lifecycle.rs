@@ -969,8 +969,8 @@ impl ShardReaders {
     }
 
     /// End the readers of the shards this broker may no longer serve, until
-    /// `shutdown`: those [`ShardLifecycle::active`] holds and those `memory`
-    /// serves.
+    /// `shutdown`: those [`ShardLifecycle::active`] holds and those `engine`
+    /// serves in memory.
     ///
     /// A lapsed lease means another broker may lead these shards by now, so a
     /// reader here could be following a log the new leader has moved past.
@@ -982,7 +982,7 @@ impl ShardReaders {
         self,
         fence: Arc<fence::ShardFence>,
         lifecycle: Arc<tokio::sync::Mutex<ShardLifecycle>>,
-        memory: Option<Arc<crate::shards::memory::MemoryShards>>,
+        engine: Option<Arc<dyn crate::shards::routing::EngineShards>>,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
         let Some(lease) = fence.lease().cloned() else {
@@ -999,8 +999,8 @@ impl ShardReaders {
                             .filter_map(|key| Some((key.clone(), lifecycle.generation(key)?)))
                             .collect()
                     };
-                    if let Some(memory) = &memory {
-                        led.extend(memory.servable());
+                    if let Some(engine) = &engine {
+                        led.extend(engine.memory_servable());
                     }
                     led.sort();
                     for (key, generation) in led {

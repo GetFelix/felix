@@ -22,8 +22,16 @@ fn start_kinds_map_and_unknown_is_refused() {
 
 #[test]
 fn a_deleted_stream_is_told_from_one_that_ended() {
-    assert_eq!(close_reason(true), FELIX_CLOSE_STREAM_DELETED);
-    assert_eq!(close_reason(false), FELIX_CLOSE_ENDED);
+    assert_eq!(close_reason(true, false), FELIX_CLOSE_STREAM_DELETED);
+    assert_eq!(close_reason(false, false), FELIX_CLOSE_ENDED);
+}
+
+#[test]
+fn a_range_that_reached_its_end_is_told_from_one_that_stopped_short() {
+    assert_eq!(close_reason(false, true), FELIX_CLOSE_REACHED_END);
+    assert_eq!(close_reason(false, false), FELIX_CLOSE_ENDED);
+    // A delete ends a range before its bound, and says so.
+    assert_eq!(close_reason(true, false), FELIX_CLOSE_STREAM_DELETED);
 }
 
 #[test]

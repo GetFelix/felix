@@ -41,7 +41,7 @@ The class is the default the broker sends. `Number` is the `u16` a binary publis
 | `leadership_lost` | 8 | `outcome_unknown` | Leadership moved after the leader wrote the batch and before a majority held it. | A write to a `Quorum` stream or cache during a failover or move. | As for `quorum_timeout`. |
 | `unacknowledged` | 9 | `outcome_unknown` | The broker stopped waiting for the write's outcome. | A forwarded batch whose answer never came, a commit that outlasted the ack wait, a publish whose shard log was reset while it waited behind earlier publishes, or a head trim that waited 30 seconds to commit (`detail.reason` `trim_timed_out`). | As for `quorum_timeout`. The publish case reached no reader. A timed-out trim may still land, and a retry with the same expected offset is then refused with `offset_mismatch`: read the shard to tell. |
 | `overloaded` | 10 | `retry_after` | The broker is shedding load. | A full ingress queue or ack path, a full disk under durable storage, a full per-tenant publish queue, or a tenant over its quota. See [overloaded reasons](#overloaded-reasons). | Back off and retry. Sent as `outcome_unknown` when the batch was already queued before the broker ran out of room to track its ack. |
-| `limit_exceeded` | 11 | `fatal` | The request exceeds a configured limit. | Too many subscriptions on one connection, or a payload over the size limit. | Reduce the request or raise the limit. It will keep failing. |
+| `limit_exceeded` | 11 | `fatal` | The request exceeds a configured limit. | Too many subscriptions on one connection, a full cache shard (`detail.reason` `cache_full`), or a frame over the frame limit (`detail.reason` `frame_too_large`, with the limit in `detail.limit_bytes`; the stream the frame came on is closed). | Reduce the request or raise the limit. It will keep failing. For a frame, send less than `detail.limit_bytes` in one request or raise `FELIX_MAX_FRAME_BYTES`. |
 | `draining` | 12 | `retry` | The broker is shutting down and takes no new work. | A new control stream opened while the connection drains. | Connect to another broker. |
 | `internal` | 13 | `outcome_unknown` | Something failed inside the broker. | Anything not covered by another code. Sent as `retry` for reads and failures before any write, and `fatal` for configuration the request cannot change. | Follow the class sent. Report a persistent one with the broker log. |
 | `storage` | 14 | `outcome_unknown` | The storage layer failed. | A durable write, a group's state or a cache log could not be written or read. Sent as `retry` for reads. | Follow the class sent. Check the broker's disk and the `felix_storage_*` [metrics](/reference/metrics/#storage). |
@@ -155,8 +155,7 @@ A few errors come from the client rather than the broker and have no code:
 | Subscription connection dropped | `SubscriptionLost` | `ConnectionError` | `ConnectionError` | `FELIX_STATUS_CONNECTION` |
 | Subscription fell behind and records were dropped | `SubscriptionLagged` | `SubscriptionLagged` | Rust client only | Rust client only | Rust client only |
 | Idempotent publish refused (a conditional publish returns its refusal as a result) | `PublishRefused` | `PublishRefusedError` with `reason` | `PublishRefusedError` with `reason` (`FELIX_PUBLISH_REFUSED` kind) | No typed case: the status is read from the refusal's message as for an error without a code, so it is `FELIX_STATUS_ERROR` unless the message names a class (for example "not leader" reads as `FELIX_STATUS_CONNECTION`). C# surfaces that status in `FelixException.Status` and has no refusal reason |
-| Commit refused before sending | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `FELIX_COMMIT`, `FELIX_NOT_ON_OWNING_SHARD`, `FELIX_EVENT_COUNT` kinds | `FELIX_STATUS_UNSUPPORTED` or `FELIX_STATUS_INVALID_ARGUMENT` |
-| Head trim refused before sending (the broker did not advertise `FEATURE_HEAD_TRIM`) | `TrimError::Unsupported` | `TrimError` | `TrimError` (`FELIX_TRIM` kind) | `FELIX_STATUS_UNSUPPORTED` |
+| Commit refused before sending | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `FELIX_COMMIT`, `FELIX_NOT_ON_OWNING_SHARD`, `FELIX_EVENT_COUNT` kinds | `FELIX_STATUS_INVALID_ARGUMENT` |
 | Bad argument to the client | none | `ValueError` | `InvalidArgumentError` | `FELIX_STATUS_INVALID_ARGUMENT` |
 
 ### Rust
@@ -191,4 +190,4 @@ The C ABI reports a status per call, not the broker's code, so several codes sha
 | `FELIX_STATUS_SHARD_UNAVAILABLE` | 25 | `shard_unavailable` and `not_leader`. |
 | `FELIX_STATUS_OVERLOADED` | 26 | `overloaded`. |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | 27 | Any code sent with the `outcome_unknown` class. |
-| `FELIX_STATUS_UNSUPPORTED` | 28 | The broker does not advertise atomic commits. |
+| `FELIX_STATUS_UNSUPPORTED` | 28 | The broker did not advertise a feature the call needs, such as head trims or record headers. |

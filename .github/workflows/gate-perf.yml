@@ -3,6 +3,10 @@ name: Gate - performance A/B
 # Release A/B of docs/release-gate.md, section 3: the last v0.7.x release against
 # this commit, on one runner. Cells 1 and 2: RF 1 on one broker and RF 3 on
 # three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99.
+# The mem cells are an in-memory stream on three brokers (docs/memory-groups-design.md,
+# "The perf gate"); they run only when named. The queue cells drain an RF 3 stream
+# through one consumer group, where each poll and each cursor-moving ack is a Raft
+# entry on the head; queue-p100 runs by default, queue-p1 and queue-p1000 when named.
 #
 # Both sides run in this job, alternate trial by trial, and the side that goes
 # first flips each round, so runner drift lands on both. A third trial per round
@@ -18,16 +22,11 @@ name: Gate - performance A/B
 # parallel gives each cell its own job. Pairing never crosses jobs: every cell's
 # rounds, ratios and A/A come from the one runner that measured it.
 #
-# The hybrid was removed, so `raft` is the only engine and it always runs.
+# The head runs on Raft, the only shard engine.
 
 on:
   workflow_dispatch:
     inputs:
-      engine:
-        description: "Replication engine under test"
-        type: choice
-        options: [raft]
-        default: raft
       baseline_ref:
         description: "Baseline tag or commit (the last v0.7.x release)"
         type: string
@@ -37,7 +36,7 @@ on:
         type: string
         default: "30"
       cells:
-        description: "Cells to run, comma-separated (empty runs all 8, e.g. rf3-1k,rf3-1k-b1)"
+        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group)"
         type: string
         default: ""
       rounds:
@@ -67,7 +66,6 @@ on:
         default: "on"
   workflow_call:
     inputs:
-      engine: { type: string, default: raft }
       baseline_ref: { type: string, default: "v0.7.3" }
       seconds: { type: string, default: "30" }
       cells: { type: string, default: "" }
@@ -101,7 +99,6 @@ jobs:
       - name: Plan
         id: plan
         env:
-          ENGINE: ${{ inputs.engine }}
           BASELINE: ${{ inputs.baseline_ref }}
           SECONDS_PER_TRIAL: ${{ inputs.seconds }}
           CELLS: ${{ inputs.cells }}
@@ -118,17 +115,19 @@ jobs:
             ""|raft) ;;
             *) echo "baseline_engine must be empty or raft"; exit 1 ;;
           esac
-          case "$ENGINE" in
-            raft) echo "run=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "engine must be raft: the hybrid engine was removed"; exit 1 ;;
-          esac
+          echo "run=true" >> "$GITHUB_OUTPUT"
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
           [[ "$SECONDS_PER_TRIAL" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "seconds must be a number"; exit 1; }
           # The one cell table. name:replication factor:payload bytes:batch.
-          # RF 1 is one broker.
+          # RF 1 is one broker. mem is an in-memory stream on three brokers.
+          # A queue cell's batch is its poll batch.
           table="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
-                 rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1"
-          # Empty means every cell. A name outside the table is an error.
+                 rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1
+                 mem-1k:mem:1024:64 mem-64k:mem:65536:64 mem-1k-b1:mem:1024:1
+                 queue-p1:3:1024:1 queue-p100:3:1024:100 queue-p1000:3:1024:1000"
+          # Cells that run only when named.
+          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 "
+          # Empty means every other cell. A name outside the table is an error.
           want=${CELLS// /}
           if [ -n "$want" ]; then
             IFS=, read -ra names <<<"$want"
@@ -139,7 +138,7 @@ jobs:
           specs=; cells=
           for spec in $table; do
             name=${spec%%:*}
-            if [ -z "$want" ] || [[ ",$want," == *",$name,"* ]]; then
+            if { [ -z "$want" ] && [[ "$named_only" != *" $name "* ]]; } || [[ ",$want," == *",$name,"* ]]; then
               specs="$specs $spec"; cells="$cells,$name"
             fi
           done
@@ -235,6 +234,10 @@ jobs:
           if ! grep -q -- '--replication-factor' /tmp/felix-gate-baseline/crates/testing/felix-cluster/src/bin/felix-cluster/lifecycle.rs; then
             git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-up-flags.patch"
           fi
+          # The in-memory cells need --in-memory on the baseline's harness too.
+          scripts/ci/gate-baseline-in-memory.sh /tmp/felix-gate-baseline
+          # The queue cells need the head's queue scenario in the baseline's loadgen.
+          scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline
           (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
             cargo build --locked --release -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
@@ -298,13 +301,18 @@ jobs:
               if [ $((round % 2)) -eq 1 ]; then sides="baseline head baseline_aa"; else sides="baseline_aa head baseline"; fi
               for cell in $active; do
                 IFS=: read -r name rf payload batch <<<"$cell"
+                # A queue cell drains 300 records per poll batch, 3,000 to 60,000.
+                queue_total=
+                if [[ "$name" == queue-* ]]; then
+                  queue_total=$((batch * 300)); [ "$queue_total" -ge 3000 ] || queue_total=3000; [ "$queue_total" -le 60000 ] || queue_total=60000
+                fi
                 for side in $sides; do
                   dir=/tmp/felix-gate/${side%_aa}
                   # Head's brokers run Raft. The baseline's own harness starts
                   # its brokers on its release default unless baseline_engine
                   # names one (a Raft-only baseline refuses an empty engine).
                   if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi
-                  BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
+                  QUEUE_TOTAL=$queue_total BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
                     "$SECONDS_PER_TRIAL" "$round" "$results" \
                     || echo "::warning::$side $name round $round failed"
                 done
@@ -410,7 +418,7 @@ jobs:
 
       - name: Write the result
         env:
-          ENGINE: ${{ inputs.engine }}
+          ENGINE: raft
           RUN: ${{ needs.plan.outputs.run }}
           CELLS: ${{ needs.plan.outputs.cells }}
           ROUNDS: ${{ inputs.rounds }}
@@ -443,7 +451,7 @@ jobs:
             if [ "$CLUSTER" = on ]; then echo "Ingest publishes straight to each shard's leader, as a real client does."; else echo "**Cluster mode is off: ingest runs through plain connections and is forwarded through non-owners.**"; fi
             echo
             if [ "$ROUNDS" = ladder ]; then rounds_text="6 rounds and more where a cell is undecided"; else rounds_text="$ROUNDS rounds, no escalation"; fi
-            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Head broker env: ${HEAD_ENV:-none}. Loadgen in flight: ${IN_FLIGHT:-default (4 publishers, 8 batches each)}${IN_FLIGHT:+ in total}. Each cell in its own job: ${PARALLEL:-false}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
+            echo "RF 1 on one broker and RF 3 on three, 1 KiB and 64 KiB, batch 64 for throughput and batch 1 for p50 and p99. A queue cell drains an RF 3 stream through one consumer group at the poll batch its name gives, judged on records acked per second and poll-to-ack p99. Cells run: ${CELLS//,/, }. $SECONDS_PER_TRIAL s per trial, $rounds_text, baseline engine: ${BASELINE_ENGINE:-release default}. Head broker env: ${HEAD_ENV:-none}. Loadgen in flight: ${IN_FLIGHT:-default (4 publishers, 8 batches each)}${IN_FLIGHT:+ in total}. Each cell in its own job: ${PARALLEL:-false}. Paired rule: the median of the per-round candidate/baseline ratios with its exact interval. Throughput passes when the lower end is above 0.97, p99 when the upper end is under 1.10, p50 turned over like throughput at 0.97. A cell with a void A/A check fails."
             echo
             if [ -f verdict/table.md ]; then cat verdict/table.md; else echo "No table."; fi
           } > "$out/section.md"
@@ -451,6 +459,6 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: gate-result-perf-${{ inputs.engine }}
+          name: gate-result-perf-raft
           path: gate-perf
           retention-days: 30

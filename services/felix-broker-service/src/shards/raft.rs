@@ -28,9 +28,9 @@ use felix_replication::engine::WriteFence;
 use felix_replication::raft::{
     GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
 };
-use felix_storage::DiskLog;
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::raft_copy::{CopyRoot, EpochBase, holds_log_without_copy};
+use felix_storage::raft_log::FrameStore;
 use futures::StreamExt;
 
 use super::routing::{Dispatch, EngineShards, Reason, Taken};
@@ -43,6 +43,7 @@ pub(crate) mod copy_id;
 mod fleet_wait;
 pub(crate) mod floor;
 mod groups;
+pub(crate) mod memory;
 pub(crate) mod reform_survey;
 mod restart;
 pub(crate) use restart::StoppedCopy;
@@ -102,6 +103,8 @@ pub(crate) struct RaftShards {
     /// Set when a member's log failed to close: its last sync may not have
     /// run, so the broker must not record a clean stop.
     close_failed: std::sync::atomic::AtomicBool,
+    /// The in-memory stream shards this engine serves.
+    memory: memory::EngineMemory,
     /// Every Raft shard in the feed: the broker its placement names as
     /// leader and the voters its leader last reported. Where a request goes
     /// while no member here knows the leader.
@@ -287,7 +290,7 @@ struct Member {
     incarnation: u64,
     /// The copy id the member votes under, synced before the member opened.
     copy: u64,
-    log: DiskLog,
+    log: FrameStore,
     follow: Option<tokio::task::JoinHandle<()>>,
     /// The leader's retention timer (`retention`), run on every member so
     /// a member that wins a term enforces it at once.
@@ -331,8 +334,10 @@ impl RaftShards {
         if let Some(hub) = broker.cache_watches() {
             runtime.report_cache_changes(Arc::clone(hub) as Arc<dyn felix_storage::CacheObserver>);
         }
+        let memory = memory::EngineMemory::new(local.clone(), Arc::clone(&broker), runtime.clone());
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),
+            memory,
             engine: RaftEngine::new(runtime.clone()),
             broker,
             runtime,
@@ -414,6 +419,16 @@ impl RaftShards {
     /// would rejoin a group whose delete the control plane counted as done.
     pub(crate) fn hold_for_routes(&self) {
         self.routes_unanswered.store(true, Ordering::Release);
+    }
+
+    /// The runtime this broker's members and memory groups run on.
+    pub(crate) fn runtime(&self) -> &GroupRuntime {
+        &self.runtime
+    }
+
+    /// The in-memory stream shards this engine serves.
+    pub(crate) fn memory(&self) -> &memory::EngineMemory {
+        &self.memory
     }
 
     /// The Raft engine, when this broker holds a member of `shard`.
@@ -932,7 +947,7 @@ impl RaftShards {
                 &key.namespace,
                 &key.stream,
                 key.shard,
-                StreamLog::from_log(member.log.clone()),
+                StreamLog::from_frames(member.log.clone()),
             )
             .await
             .context("open the stream on the member's log");
@@ -1378,7 +1393,7 @@ impl RaftShards {
     }
 
     #[cfg(test)]
-    pub(crate) async fn log_of(&self, shard: &ShardKey) -> Option<DiskLog> {
+    pub(crate) async fn log_of(&self, shard: &ShardKey) -> Option<FrameStore> {
         self.open
             .lock()
             .await
@@ -1763,7 +1778,7 @@ impl EngineShards for RaftShards {
                         voter,
                         member.log.dir().to_path_buf(),
                         member.incarnation,
-                        member.log.config().index_spacing_bytes,
+                        member.log.config().frames.index_spacing_bytes,
                     ))
                 })
                 .collect();
@@ -2174,6 +2189,9 @@ impl EngineShards for RaftShards {
         key: &ShardKey,
         nodes: &dyn Fn(&str) -> Option<SocketAddr>,
     ) -> Option<Dispatch> {
+        if let Some(dispatch) = self.memory.dispatch(key) {
+            return Some(dispatch);
+        }
         let dispatch = match self.followed(key) {
             Followed::ByPlacement => self.dispatch_without_member(key, nodes)?,
             Followed::Leads(term) => Dispatch::Local { generation: term },
@@ -2279,7 +2297,31 @@ impl EngineShards for RaftShards {
         if let Some(wake) = self.leading.wake.get() {
             lease.wake_on_head(Arc::clone(wake));
         }
+        self.memory
+            .follow_lease(Arc::clone(&lease) as Arc<dyn felix_replication::raft::BrokerLease>);
         let _ = self.leading.lease.set(lease);
+    }
+
+    fn serve_memory<'a>(
+        &'a self,
+        assignments: &'a HashMap<ShardKey, ShardAssignment>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.memory.apply(assignments))
+    }
+
+    fn memory_reads(
+        &self,
+        key: &ShardKey,
+    ) -> Option<Result<u64, felix_replication::raft::MemoryRefusal>> {
+        self.memory.reads(key)
+    }
+
+    fn memory_servable(&self) -> Vec<(ShardKey, u64)> {
+        self.memory.servable()
+    }
+
+    fn released_memory(&self) -> Vec<(ShardKey, u64)> {
+        self.memory.released()
     }
 
     /// Tells each member that leads the target the view carries, or that it
@@ -2667,9 +2709,10 @@ impl WriteFence for Leading {
             // waits for this one's subscribers to be ended.
             *self.ending.lock().entry(key.clone()).or_default() += 1;
         }
-        // Claims are this leader's memory. A successor starts without them
-        // and hands the records out again once they lapse.
-        self.groups.step_down(&groups::any_group_of(key));
+        // A `leader` group's claims are this leader's memory: a successor
+        // hands those records out again at once. A `durable` group's are in
+        // the table, and the successor holds them until they lapse.
+        self.groups.step_down(&groups::any_group_of(key), term);
         // The deposed term's subscribers are ended: a batch it was handed
         // may settle as a gap, which they would see as a drop. Ended after
         // the term is gone, on a task, so a reader that registers before
@@ -2702,6 +2745,35 @@ impl WriteFence for Leading {
                 }
             }
         });
+    }
+
+    fn handing_over(
+        &self,
+        key: &ShardKey,
+        term: u64,
+        deadline: std::time::Instant,
+    ) -> felix_replication::engine::HandOver {
+        let (groups, key) = (Arc::clone(&self.groups), key.clone());
+        Box::pin(async move {
+            if key.kind == ShardKind::Cache {
+                return Box::new(()) as Box<dyn Send>;
+            }
+            let (fenced, flushed) = groups
+                .hand_over(&groups::any_group_of(&key), term, deadline)
+                .await;
+            // The transfer goes ahead: claims the flush missed are
+            // redelivered, as after a crash.
+            if let Err(err) = flushed {
+                tracing::warn!(
+                    stream = %key.stream,
+                    shard = key.shard,
+                    term,
+                    %err,
+                    "a planned transfer could not write its groups' leader-held claims"
+                );
+            }
+            Box::new(fenced) as Box<dyn Send>
+        })
     }
 }
 

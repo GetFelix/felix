@@ -36,6 +36,7 @@ fn a_coded_error_round_trips() {
         detail: Some(ErrorDetail {
             reason: Some("not_ready".to_string()),
             retry_after_ms: None,
+            limit_bytes: None,
         }),
     };
     let decoded = Message::decode(message.encode().expect("encode")).expect("decode");
@@ -136,5 +137,35 @@ fn every_code_has_a_default_retry_class() {
     );
     assert_eq!(ErrorCode::Forbidden.default_retry(), RetryClass::Fatal);
     assert_eq!(ErrorCode::Draining.default_retry(), RetryClass::Retry);
+    assert_eq!(ErrorCode::StaleClaim.default_retry(), RetryClass::Fatal);
     assert_eq!(ErrorCode::NotLeader.default_retry(), RetryClass::Redirect);
+}
+
+/// `limit_bytes` is absent unless set, so a peer that predates it sees the
+/// frames it always did, and one that does not know it ignores it.
+#[test]
+fn the_limit_travels_only_when_there_is_one() {
+    let detail = ErrorDetail {
+        reason: Some(crate::limit_reason::FRAME_TOO_LARGE.to_string()),
+        limit_bytes: Some(1 << 24),
+        ..ErrorDetail::default()
+    };
+    let json = serde_json::to_string(&detail).expect("encode");
+    assert_eq!(
+        json,
+        r#"{"reason":"frame_too_large","limit_bytes":16777216}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ErrorDetail>(&json).expect("decode"),
+        detail
+    );
+
+    let without = ErrorDetail {
+        reason: Some("moving".to_string()),
+        ..ErrorDetail::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&without).expect("encode"),
+        r#"{"reason":"moving"}"#
+    );
 }

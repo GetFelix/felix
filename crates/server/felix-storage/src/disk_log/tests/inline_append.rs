@@ -88,6 +88,17 @@ async fn an_append_never_passes_one_queued_before_it() {
     assert_eq!(second.result.first_offset, 1);
     assert_eq!(read_all(&log, 0).await, ["first", "second"]);
 
+    // The thread still holds its turn briefly after replying (it writes the
+    // sparse index first), so wait for the inline path to open.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while log.inner.appender.try_inline().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the thread never gave up its turn"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
     // With nothing queued, the next goes inline.
     let inline = log.inner.inline_appends.load(Ordering::Relaxed);
     log.append_pending(&records(&["third"]))

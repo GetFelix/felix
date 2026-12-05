@@ -169,10 +169,7 @@ Details:
   writes when it takes over. After a failover the expected offset is stale
   even with no rival, and the refusal says where the shard is now.
 - A refused publish consumes no offset, so the next write is not held up and
-  leaves no gap. On the Raft shard engine, the default on `main`, the leader
-  decides at the offset the entry lands at, so a refusal does consume one
-  offset per record: a gap that readers skip, and the tail in the refusal is
-  past it.
+  leaves no gap. The tail in the refusal is the offset to retry at.
 - A batch of several records is not all or nothing on a `Quorum` stream. After
   an error with an unknown outcome (a dropped connection, a quorum timeout, a
   lost leader) any prefix of it may exist. `felix_client::outcome_unknown` tells
@@ -184,9 +181,8 @@ Details:
   write. Read the shard at the expected offset and check both that the record you
   get is at that offset and that it carries the payload you sent: another
   publisher may have taken the offset, so a record there is not proof that
-  yours landed. On the Raft engine a refused
-  publish leaves a blank where its entry landed, which reads skip. To
-  retry a batch that landed whole without checking, publish through an
+  yours landed. To retry a batch that landed whole without checking, publish
+  through an
   [idempotent producer](/clients/python/#idempotent-producers) instead. It
   recognises a batch only once all of it is held, so a re-send after a cut can
   write the records that did land a second time.
@@ -395,9 +391,9 @@ into live delivery until the client unsubscribes. To read a fixed slice of a
 durable stream, such as one match's events or a page of history in a UI, either
 subscribe with an end offset or use a range read.
 
-A subscription with an `end` (`subscribe_range` in Rust) delivers the records
-from its start up to, but not including, `end`, then finishes with a
-`subscription_ended` frame. It keeps the binary event path, so it is the faster
+A subscription with an `end` (`subscribe_range` in Rust, and in every other
+client) delivers the records from its start up to, but not including, `end`,
+then finishes with a `subscription_ended` frame. It keeps the binary event path, so it is the faster
 choice for exporting a large range. A range below the committed tail is read
 from disk and never joins fanout; a range reaching past it follows live
 delivery and stops at `end`. If the subscription falls behind, it ends with a

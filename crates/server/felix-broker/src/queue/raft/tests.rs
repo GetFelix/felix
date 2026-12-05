@@ -37,6 +37,8 @@ struct FakeState {
     lost: Vec<Proposed>,
     /// Committed by another proposer just before the next proposal.
     inject: Vec<GroupEntry>,
+    /// Injected entries wait to apply with the proposal after them.
+    defer_inject: bool,
     /// Nothing commits: waits for an entry time out, and a read index
     /// covers nothing pending.
     stalled: bool,
@@ -47,13 +49,26 @@ struct FakeState {
     new_term_before_propose: bool,
     /// The term moves on just after the next proposal.
     new_term_after_propose: bool,
+    /// From just after the next proposal, a wait for an entry not yet
+    /// applied blocks until `closed` opens; one already applied answers.
+    close_after_propose: bool,
+    /// `closed` blocks only waits for entries not yet applied.
+    pending_only: bool,
     /// Entries fold under this term instead of the one they were proposed in.
     fold_term: Option<u64>,
     /// Read-index rounds taken: calls to `fresh`.
     read_rounds: u64,
+    /// Waits for this leader's own applies with no round: calls to
+    /// `caught_up`.
+    caught_up: u64,
     /// `leading` reports this term, as a deposed leader that has not heard
     /// of its successor would.
     stale_leading: Option<u64>,
+    /// The read index is refused, as a deposed leader's finds the newer term.
+    refuse_reads: bool,
+    /// The next proposal is refused while this member still leads, as
+    /// openraft refuses one it provably did not append.
+    refuse_next: bool,
     /// The entries of each proposal, in the order proposed.
     proposals: Vec<Vec<GroupOp>>,
     applied: Vec<(GroupEntry, Folded)>,
@@ -112,6 +127,9 @@ impl GroupConsensus for Fake {
     async fn fresh(&self, _key: &GroupKey, _deadline: Instant) -> Result<FreshGroups> {
         let mut state = self.state.lock();
         state.read_rounds += 1;
+        if state.refuse_reads {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
         if !state.stalled && !state.lag_reads {
             self.apply_through(&mut state, u64::MAX);
         }
@@ -121,12 +139,25 @@ impl GroupConsensus for Fake {
         })
     }
 
+    fn folded(&self, _key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
+        Some(Arc::clone(&self.groups))
+    }
+
     fn leading(&self, _key: &GroupKey) -> Option<FreshGroups> {
         let state = self.state.lock();
         Some(FreshGroups {
             term: state.stale_leading.unwrap_or_else(|| state.term()),
             groups: Arc::clone(&self.groups),
         })
+    }
+
+    async fn caught_up(&self, _key: &GroupKey, term: u64, _deadline: Instant) -> Result<()> {
+        let mut state = self.state.lock();
+        state.caught_up += 1;
+        if term != state.stale_leading.unwrap_or_else(|| state.term()) {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
+        Ok(())
     }
 
     async fn propose(
@@ -140,7 +171,7 @@ impl GroupConsensus for Fake {
         if std::mem::take(&mut state.new_term_before_propose) {
             state.new_term();
         }
-        if term != state.term() {
+        if term != state.term() || std::mem::take(&mut state.refuse_next) {
             return Err(BrokerError::StateNotReadable(NotReadable::Refused));
         }
         for injected in std::mem::take(&mut state.inject) {
@@ -150,7 +181,9 @@ impl GroupConsensus for Fake {
                 index: state.next_index,
             };
             state.pending.push_back((at, injected));
-            self.apply_through(&mut state, at.index);
+            if !state.defer_inject {
+                self.apply_through(&mut state, at.index);
+            }
         }
         let mut proposed = None;
         for entry in entries {
@@ -168,6 +201,10 @@ impl GroupConsensus for Fake {
         if std::mem::take(&mut state.new_term_after_propose) {
             state.new_term();
         }
+        if std::mem::take(&mut state.close_after_propose) {
+            state.pending_only = true;
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(proposed)
     }
 
@@ -175,6 +212,11 @@ impl GroupConsensus for Fake {
         loop {
             let opened = self.opened.notified();
             if !self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            if self.state.lock().pending_only
+                && self.groups.read().table().applied() >= proposed.index
+            {
                 break;
             }
             opened.await;
@@ -248,6 +290,31 @@ impl Fixture {
                 Instant::now(),
                 None,
                 None,
+                DEFAULT_CLAIMS,
+                later(),
+            )
+            .await?;
+        Ok(claimed.iter().map(|c| c.offset).collect())
+    }
+
+    /// Poll for a client whose new groups get `new_claims`.
+    async fn poll_creating(
+        &self,
+        group: &str,
+        max: usize,
+        new_claims: ClaimsSetting,
+    ) -> Result<Vec<u64>> {
+        let claimed = self
+            .groups
+            .poll_below(
+                &key(group),
+                &self.log,
+                || Ok(u64::MAX),
+                max,
+                Instant::now(),
+                None,
+                None,
+                new_claims,
                 later(),
             )
             .await?;
@@ -271,6 +338,7 @@ impl Fixture {
                 now,
                 Some(consumer),
                 None,
+                DEFAULT_CLAIMS,
                 later(),
             )
             .await?;
@@ -279,6 +347,16 @@ impl Fixture {
 
     fn fake(&self) -> &Fake {
         self.groups.consensus()
+    }
+
+    /// Set `group` to write every claim, as a group configured `durable`.
+    async fn durable(&self, group: &str) {
+        let set = self
+            .groups
+            .configure(&key(group), ClaimsSetting::Durable, later())
+            .await
+            .expect("configure");
+        assert_eq!(set, ClaimsSetting::Durable);
     }
 
     fn set(&self, change: impl FnOnce(&mut FakeState)) {
@@ -318,7 +396,7 @@ async fn skipped_records_propose_nothing() {
     }
     publish(&fx.log, 1).await;
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![50]);
@@ -331,7 +409,7 @@ async fn skipped_records_propose_nothing() {
         }
     );
     assert!(
-        matches!(&written[1..], [GroupOp::Claim { claims, .. }] if claims.records == [(50, 1)]),
+        written[1..].is_empty(),
         "skipping fifty generation starts proposed an entry: {written:?}"
     );
     fx.groups.ack(&key(G), 50, later()).await.expect("ack");
@@ -360,7 +438,7 @@ async fn a_dropped_advance_retires_the_tracker() {
     let fx = fixture(5);
     publish(&fx.log, 3).await;
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
@@ -391,7 +469,7 @@ async fn a_delete_elsewhere_keeps_a_new_groups_claims() {
     let fx = fixture(5);
     publish(&fx.log, 3).await;
     fx.groups
-        .seek(&key(OTHER), 0, false, later())
+        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("other");
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
@@ -441,6 +519,36 @@ async fn a_dead_letter_is_written_before_the_advance_over_it() {
     );
 }
 
+/// An ack of a dead letter is refused and leaves it listed: answered OK, a
+/// redrive would hand out a record the consumer was told is settled (#3595).
+/// A duplicate ack of a settled record is still answered OK.
+#[tokio::test]
+async fn an_ack_of_a_dead_letter_is_refused() {
+    let fx = fixture(1);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert_eq!(fx.dead(G), vec![0]);
+    assert!(matches!(
+        fx.groups.ack(&key(G), 0, later()).await,
+        Err(BrokerError::GroupClaimLapsed { offset: 0 })
+    ));
+    assert_eq!(fx.dead(G), vec![0], "an ack dropped a dead letter");
+    fx.groups
+        .ack(&key(G), 1, later())
+        .await
+        .expect("duplicate ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+}
+
 /// Req (e): a redrive whose wait timed out is applied before a tracker
 /// hydrated afresh in the same term reads the table, so the redriven record
 /// is owed rather than lost.
@@ -463,7 +571,7 @@ async fn an_unanswered_write_is_awaited_before_hydrate() {
     );
     // The tracker that owes the record is gone; the next one comes from the
     // table, and only the wait for the last proposal applies the redrive.
-    fx.groups.step_down(&key(G));
+    fx.groups.step_down(&key(G), fx.fake().state.lock().term());
     assert_eq!(fx.groups.tracked(), 0);
     fx.set(|s| s.stalled = false);
     assert_eq!(
@@ -499,6 +607,7 @@ async fn a_timed_out_discard_keeps_the_tracker() {
 #[tokio::test]
 async fn a_dead_letter_above_the_cursor_is_not_redelivered() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 2).await;
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
     assert!(
@@ -538,7 +647,7 @@ async fn a_seek_back_over_a_dead_letter_delivers_it_again_after_a_leader_change(
     }
     assert_eq!(fx.cursor(G), Some(10));
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     fx.fake().new_term();
@@ -559,7 +668,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
     let before = fx.fake().written().len();
     let seek = fx
         .groups
-        .seek(&key(G), 2, true, later())
+        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(
@@ -585,7 +694,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
         5,
     );
     let seek = successor
-        .seek(&key(G), 2, true, later())
+        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(
@@ -598,7 +707,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
     assert!(successor.consensus().written().is_empty());
     let seek = fx
         .groups
-        .seek(&key(OTHER), 2, true, later())
+        .seek(&key(OTHER), 2, true, DEFAULT_CLAIMS, later())
         .await
         .expect("new");
     assert_eq!(
@@ -639,6 +748,7 @@ async fn a_stale_ack_after_delete_skips_nothing() {
 #[tokio::test]
 async fn a_term_change_before_propose_refuses_the_write() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
     let before = fx.fake().written().len();
@@ -660,6 +770,7 @@ async fn a_term_change_before_propose_refuses_the_write() {
 #[tokio::test]
 async fn a_term_change_after_propose_retires_the_tracker() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
     fx.set(|s| s.new_term_after_propose = true);
@@ -682,6 +793,7 @@ async fn a_term_change_after_propose_retires_the_tracker() {
 #[tokio::test]
 async fn an_old_terms_entry_is_not_awaited() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
     fx.set(|s| s.stalled = true);
@@ -724,7 +836,7 @@ async fn a_seek_takes_the_tables_token() {
     publish(&fx.log, 2).await;
     fx.set(|s| s.fold_term = Some(7));
     fx.groups
-        .seek(&key(G), 0, false, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
@@ -739,7 +851,7 @@ async fn a_poll_racing_another_delete_retries() {
     let fx = fixture(5);
     publish(&fx.log, 2).await;
     fx.groups
-        .seek(&key(OTHER), 0, false, later())
+        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later())
         .await
         .expect("other");
     fx.set(|s| {
@@ -758,6 +870,8 @@ async fn a_poll_racing_another_delete_retries() {
 #[tokio::test]
 async fn slots_are_evicted() {
     let fx = fixture(5);
+    fx.durable(G).await;
+    fx.durable(OTHER).await;
     publish(&fx.log, 2).await;
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
     assert_eq!(fx.poll(OTHER, 1).await.expect("poll"), vec![0]);
@@ -774,7 +888,7 @@ async fn slots_are_evicted() {
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![1]);
     assert_eq!(fx.groups.tracked(), 1, "an old term's tracker was kept");
 
-    fx.groups.step_down(&key(G));
+    fx.groups.step_down(&key(G), fx.fake().state.lock().term());
     assert_eq!(fx.groups.tracked(), 0, "a former leader kept its trackers");
 
     // Its claim on 0 from the last term still stands.
@@ -844,6 +958,7 @@ async fn dead_letter_extend_and_discard() {
 #[tokio::test]
 async fn a_claim_survives_a_change_of_leader() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     let worker = GroupConsumer::new("svc", "w", 1, false);
     let now = Instant::now();
@@ -892,6 +1007,7 @@ async fn a_record_above_the_commit_bound_waits_for_a_later_poll() {
                     Instant::now(),
                     None,
                     None,
+                    DEFAULT_CLAIMS,
                     later(),
                 )
                 .await
@@ -909,6 +1025,7 @@ async fn a_record_above_the_commit_bound_waits_for_a_later_poll() {
 #[tokio::test]
 async fn an_extension_survives_a_change_of_leader() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 1).await;
     let worker = GroupConsumer::new("svc", "w", 1, false);
     let now = Instant::now();
@@ -932,6 +1049,7 @@ async fn an_extension_survives_a_change_of_leader() {
 #[tokio::test]
 async fn a_reclaim_on_the_new_leader_takes_the_claims_back() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     let now = Instant::now();
     let before = GroupConsumer::new("svc", "w", 7, false);
@@ -959,6 +1077,7 @@ async fn a_reclaim_on_the_new_leader_takes_the_claims_back() {
 #[tokio::test]
 async fn only_a_write_refused_before_its_proposal_is_not_unsettled() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
 
@@ -1205,6 +1324,55 @@ async fn an_applied_ack_whose_tracker_was_forgotten_is_lapsed() {
     }
 }
 
+/// An ack whose entry applies after this member was deposed took effect,
+/// so it is answered OK. A lapsed answer would promise a redelivery the
+/// settled record never gets.
+#[tokio::test]
+async fn an_ack_that_applies_after_a_deposition_is_answered() {
+    ack_that_applies_after_a_deposition(ClaimsSetting::Leader).await;
+    ack_that_applies_after_a_deposition(ClaimsSetting::Durable).await;
+}
+
+async fn ack_that_applies_after_a_deposition(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.set(|state| state.lag_reads = true);
+    fx.fake()
+        .closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The entry is in the log when the term ends, so the successor commits
+    // it; this member applies it as a follower.
+    let depose = async {
+        let proposed = tokio::time::timeout(Duration::from_secs(2), async {
+            while fx.fake().state.lock().pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let term = fx.fake().state.lock().term();
+        fx.set(|state| state.terms_passed += 1);
+        fx.groups.step_down(&key(G), term);
+        open(fx.fake());
+        proposed
+    };
+    let k = key(G);
+    let (acked, proposed) = tokio::join!(fx.groups.ack(&k, 0, later()), depose);
+    assert!(proposed, "{claims:?}: the ack proposed nothing");
+    acked.unwrap_or_else(|err| panic!("{claims:?}: an applied ack answered {err:?}"));
+    assert_eq!(fx.cursor(G), Some(1), "{claims:?}");
+    fx.set(|state| state.lag_reads = false);
+    let next = fx.poll(G, 2).await.expect("the successor's poll");
+    assert!(
+        !next.contains(&0),
+        "{claims:?}: an acknowledged ack was handed out again: {next:?}"
+    );
+}
+
 fn read_rounds(fx: &Fixture) -> u64 {
     fx.fake().state.lock().read_rounds
 }
@@ -1237,6 +1405,7 @@ async fn an_ack_on_a_current_tracker_takes_no_read_index() {
 #[tokio::test]
 async fn an_ack_after_a_change_of_leader_takes_a_read_index() {
     let fx = fixture(5);
+    fx.durable(G).await;
     publish(&fx.log, 3).await;
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
     fx.fake().new_term();
@@ -1371,6 +1540,15 @@ async fn an_ack_that_writes_nothing_takes_a_read_index() {
     );
 }
 
+/// A poll that skipped the read index and wrote no entry has nothing proving
+/// the term, whatever records it returned.
+#[test]
+fn a_poll_without_an_entry_needs_a_read_index() {
+    assert!(needs_read_index(Read::Skipped, false));
+    assert!(!needs_read_index(Read::Skipped, true));
+    assert!(!needs_read_index(Read::Index, false));
+}
+
 /// A deposed leader whose tracker still looks current skips the read index,
 /// but the entries its ack writes are bound to the old term and refused, so
 /// the ack fails and the table takes nothing.
@@ -1434,4 +1612,1167 @@ async fn a_deposed_leaders_ack_after_a_seek_back_fails() {
         "a deposed leader acked a record its successor owes again: {answered:?}"
     );
     assert_eq!(fx.cursor(G), Some(0), "the seek back applied");
+}
+
+impl Fixture {
+    /// Poll at `now` as an unnamed consumer, returning `(offset, attempts)`.
+    async fn poll_at(&self, max: usize, now: Instant) -> Result<Vec<(u64, u32)>> {
+        let claimed = self
+            .groups
+            .poll_below(
+                &key(G),
+                &self.log,
+                || Ok(u64::MAX),
+                max,
+                now,
+                None,
+                None,
+                DEFAULT_CLAIMS,
+                later(),
+            )
+            .await?;
+        Ok(claimed.iter().map(|c| (c.offset, c.attempts)).collect())
+    }
+
+    fn proposals(&self) -> usize {
+        self.fake().state.lock().proposals.len()
+    }
+
+    /// The token the table holds `G` under.
+    fn tracker_cre(&self) -> CreationToken {
+        self.fake()
+            .groups
+            .read()
+            .table()
+            .group(G)
+            .expect("created")
+            .cre
+    }
+}
+
+/// A `leader` group's poll is a read: past the creation advance, a first
+/// delivery and an extension propose nothing.
+#[tokio::test]
+async fn a_leader_held_poll_and_extension_write_nothing() {
+    let fx = fixture(5);
+    publish(&fx.log, 4).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert_eq!(
+        fx.fake().written(),
+        [GroupOp::Advance {
+            cre: fx.tracker_cre(),
+            to: 0
+        }],
+        "the first hand-out writes only the creation advance"
+    );
+    let before = fx.proposals();
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![2, 3]);
+    let now = Instant::now();
+    fx.groups
+        .extend(&key(G), 2, 1, Duration::from_secs(60), now, later())
+        .await
+        .expect("extend");
+    assert_eq!(
+        fx.proposals(),
+        before,
+        "a leader-held poll or extension wrote"
+    );
+}
+
+/// A leader-held claim is leader memory: the next leader hands the record
+/// out again, as a first delivery, and an extension of the old claim is
+/// answered lapsed.
+#[tokio::test]
+async fn a_leader_held_claim_is_redelivered_after_a_change_of_leader() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.fake().new_term();
+    let extended = fx
+        .groups
+        .extend(&key(G), 0, 1, VIS, Instant::now(), later())
+        .await;
+    assert!(
+        matches!(extended, Err(BrokerError::GroupOffsetNotHandedOut { .. })),
+        "{extended:?}"
+    );
+    assert_eq!(
+        fx.poll_at(2, Instant::now()).await.expect("poll"),
+        [(0, 1), (1, 1)]
+    );
+}
+
+/// AttemptsKept: a redelivery writes its count before it is answered, and
+/// the next leader counts on from it.
+#[tokio::test]
+async fn attempts_survive_a_change_of_leader() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 1)]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 2)]);
+    assert!(
+        fx.fake()
+            .written()
+            .iter()
+            .any(|op| matches!(op, GroupOp::Attempts { records, .. } if records == &[(0, 2)])),
+        "the redelivery's count was not written: {:?}",
+        fx.fake().written()
+    );
+    fx.fake().new_term();
+    assert_eq!(
+        fx.poll_at(1, Instant::now()).await.expect("poll"),
+        [(0, 3)],
+        "the new leader lowered the count"
+    );
+}
+
+/// DeliveriesBounded: a record whose latest delivery was a retry is
+/// dead-lettered at its bound by the next leader, not handed out again.
+#[tokio::test]
+async fn a_retried_record_meets_its_bound_across_a_change_of_leader() {
+    let fx = fixture(2);
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 1)]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 2)]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    fx.fake().new_term();
+    assert_eq!(
+        fx.poll_at(1, Instant::now()).await.expect("poll"),
+        [],
+        "delivered a third time with a bound of two"
+    );
+    assert_eq!(fx.dead(G), vec![0]);
+}
+
+/// OneHolderPerTerm, KeepTrackerInTerm: a proposal refused while this
+/// member still leads keeps the tracker, so its leader-held claims are not
+/// handed out again in the same term. A refused poll gives back only what
+/// it handed out, and the attempt with it.
+#[tokio::test]
+async fn a_refused_proposal_keeps_the_leader_held_claims() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.set(|s| s.refuse_next = true);
+    let acked = fx.groups.ack(&key(G), 1, later()).await;
+    assert!(acked.is_err(), "a refused ack answered {acked:?}");
+    assert_eq!(
+        fx.poll(G, 3).await.expect("poll"),
+        vec![2],
+        "a standing claim was handed out twice in one term"
+    );
+
+    fx.groups.nack(&key(G), 2, later()).await.expect("nack");
+    fx.set(|s| s.refuse_next = true);
+    assert!(
+        fx.poll(G, 3).await.is_err(),
+        "the count's write was refused"
+    );
+    assert_eq!(
+        fx.poll_at(3, Instant::now()).await.expect("poll"),
+        [(2, 2)],
+        "the refused poll kept its hand-out or its attempt"
+    );
+    // The refused ack settled nothing: 1 is still the consumer's to ack.
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(fx.fake().written().contains(&GroupOp::Ack {
+        cre: fx.tracker_cre(),
+        offset: 1
+    }));
+}
+
+/// RollbackSettle, AckedStaysSettled: a refused ack is undone, so its
+/// retry writes the finish of a redrive again, and the next leader does
+/// not hand the record out.
+#[tokio::test]
+async fn a_refused_ack_is_undone_so_its_retry_writes_again() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert_eq!(fx.cursor(G), Some(2));
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    fx.set(|s| s.refuse_next = true);
+    assert!(fx.groups.ack(&key(G), 0, later()).await.is_err());
+    fx.groups.ack(&key(G), 0, later()).await.expect("retry");
+    assert!(
+        fx.fake().written().contains(&GroupOp::FinishRedrive {
+            cre: fx.tracker_cre(),
+            offset: 0
+        }),
+        "the retry answered OK with the redrive still open"
+    );
+    fx.fake().new_term();
+    assert_eq!(
+        fx.poll(G, 2).await.expect("poll"),
+        Vec::<u64>::new(),
+        "an acknowledged record was handed out again"
+    );
+}
+
+/// KeepTrackerInTerm: a refused seek or delete keeps the tracker and its
+/// leader-held claims.
+#[tokio::test]
+async fn a_refused_seek_or_delete_keeps_the_leader_held_claims() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.set(|s| s.refuse_next = true);
+    assert!(
+        fx.groups
+            .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fx.poll(G, 2).await.expect("poll"),
+        Vec::<u64>::new(),
+        "a refused seek dropped the claims"
+    );
+    fx.set(|s| s.refuse_next = true);
+    assert!(fx.groups.delete(&key(G), later()).await.is_err());
+    assert_eq!(
+        fx.poll(G, 2).await.expect("poll"),
+        Vec::<u64>::new(),
+        "a refused delete dropped the claims"
+    );
+}
+
+/// UntrackOnSeek: a seek answered unsettled keeps the tracker, and when it
+/// applies the tracker goes, so the group is served from the seek's cursor
+/// rather than the old incarnation's.
+#[tokio::test]
+async fn a_seek_answered_unsettled_retires_the_tracker_when_it_applies() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    fx.set(|s| s.stalled = true);
+    let sought = fx
+        .groups
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .await;
+    assert!(
+        matches!(sought, Err(BrokerError::WriteUnsettled { .. })),
+        "{sought:?}"
+    );
+    fx.set(|s| s.stalled = false);
+    assert_eq!(
+        fx.poll(G, 3).await.expect("poll"),
+        vec![0, 1, 2],
+        "the old incarnation's tracker served after the seek applied"
+    );
+}
+
+/// Lease expiry against an ack: a late ack of a record whose claim lapsed
+/// and went to another consumer still settles it, durably, and the next
+/// leader hands out only what nobody acknowledged, counting on.
+#[tokio::test]
+async fn a_late_ack_after_a_lapse_stays_settled_across_a_change_of_leader() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let t0 = Instant::now();
+    assert_eq!(fx.poll_at(2, t0).await.expect("poll"), [(0, 1), (1, 1)]);
+    let lapsed = t0 + VIS + Duration::from_secs(1);
+    assert_eq!(fx.poll_at(2, lapsed).await.expect("poll"), [(0, 2), (1, 2)]);
+    // The first consumer's ack of 1 arrives late, above the gap at 0.
+    fx.groups.ack(&key(G), 1, later()).await.expect("late ack");
+    fx.fake().new_term();
+    assert_eq!(
+        fx.poll_at(2, Instant::now()).await.expect("poll"),
+        [(0, 3)],
+        "an acknowledged record was handed out again"
+    );
+}
+
+/// A retried ack is not answered before an entry of its own settles the
+/// record: the first ack's advance is still in flight, and the table's
+/// cursor, not the tracker's, says nothing durable covers it.
+#[tokio::test]
+async fn a_retried_ack_is_not_answered_before_it_is_durable() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.set(|s| s.stalled = true);
+    assert!(fx.groups.ack(&key(G), 0, later()).await.is_err());
+    let retried = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        retried.is_err(),
+        "the retry answered {retried:?} with nothing applied"
+    );
+    fx.fake().new_term();
+    fx.set(|s| s.stalled = false);
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+}
+
+/// A switch to `durable` writes the tracker's standing claims and the
+/// counts it alone holds before its `Configure`, so the next leader keeps
+/// both.
+#[tokio::test]
+async fn a_switch_to_durable_writes_the_leader_held_claims() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    let now = Instant::now();
+    assert_eq!(fx.poll_as(1, now, &worker).await.expect("poll"), [(0, 1)]);
+    assert_eq!(fx.poll_at(1, now).await.expect("poll"), [(1, 1)]);
+    fx.groups.nack(&key(G), 1, later()).await.expect("nack");
+    fx.durable(G).await;
+    let last = fx.fake().state.lock().proposals.last().cloned();
+    fx.fake().new_term();
+    let other = GroupConsumer::new("svc", "other", 2, false);
+    let next = fx.poll_as(2, Instant::now(), &other).await.expect("poll");
+    assert!(
+        next.iter().all(|(offset, _)| *offset != 0),
+        "the next leader handed a claim out twice: {next:?}"
+    );
+    assert_eq!(next, [(1, 2)], "the switch lost a count");
+    assert!(
+        matches!(
+            last.as_deref(),
+            Some([
+                GroupOp::Claim { claims, .. },
+                GroupOp::Attempts { records, .. },
+                GroupOp::Configure { claims: ClaimsSetting::Durable },
+            ]) if claims.records == [(0, 1)]
+                && claims.holder.as_ref().is_some_and(|h| h.name == "w")
+                && records == &[(1, 1)]
+        ),
+        "{last:?}"
+    );
+}
+
+/// A poll and an extension sent while a switch to `durable` is proposed and
+/// not yet applied wait for it, then write their claims. Neither hands out
+/// or keeps a claim in leader memory in between, which the next leader
+/// would not know about.
+#[tokio::test]
+async fn a_poll_and_an_extension_wait_for_a_switch_to_durable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 1)]);
+    // Nothing applies from the configure's proposal until the gate opens,
+    // and a read index covers nothing pending.
+    fx.set(|s| {
+        s.lag_reads = true;
+        s.close_after_propose = true;
+    });
+    let configure_pending = || {
+        fx.fake()
+            .state
+            .lock()
+            .pending
+            .iter()
+            .any(|(_, entry)| matches!(entry.op, GroupOp::Configure { .. }))
+    };
+    let polled = AtomicBool::new(false);
+    let extended = AtomicBool::new(false);
+    let k = key(G);
+    let poll = async {
+        let records = fx.poll(G, 1).await;
+        polled.store(true, Ordering::SeqCst);
+        records
+    };
+    let extend = async {
+        let answer = fx
+            .groups
+            .extend(&k, 0, 1, VIS, Instant::now(), later())
+            .await;
+        extended.store(true, Ordering::SeqCst);
+        answer
+    };
+    let gate = async {
+        let proposed = tokio::time::timeout(Duration::from_secs(2), async {
+            while !configure_pending() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        // Give the poll and the extension every chance to answer early.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let early = (
+            polled.load(Ordering::SeqCst),
+            extended.load(Ordering::SeqCst),
+        );
+        let proposals = fx.proposals();
+        fx.fake().closed.store(false, Ordering::SeqCst);
+        fx.fake().opened.notify_waiters();
+        (proposed, early, proposals)
+    };
+    let (set, records, extension, (proposed, early, at_open)) = tokio::join!(
+        fx.groups.configure(&k, ClaimsSetting::Durable, later()),
+        poll,
+        extend,
+        gate,
+    );
+    assert!(proposed, "the configure was never proposed");
+    assert_eq!(
+        early,
+        (false, false),
+        "a poll or an extension answered before the switch applied"
+    );
+    assert!(
+        matches!(
+            fx.fake().state.lock().proposals[..at_open]
+                .last()
+                .map(Vec::as_slice),
+            Some([.., GroupOp::Configure { .. }])
+        ),
+        "something was proposed after the configure, before it applied"
+    );
+    assert_eq!(set.expect("configure"), ClaimsSetting::Durable);
+    assert_eq!(records.expect("poll"), vec![1]);
+    extension.expect("extend");
+    let after: Vec<Vec<GroupOp>> = fx.fake().state.lock().proposals[at_open..].to_vec();
+    let claimed = |offset: u64| {
+        after.iter().flatten().any(|op| {
+            matches!(op, GroupOp::Claim { claims, .. }
+                if claims.records.iter().any(|(o, _)| *o == offset))
+        })
+    };
+    assert!(claimed(1), "the poll held its claim in memory: {after:?}");
+    assert!(claimed(0), "the extension was not written: {after:?}");
+}
+
+/// An idle `leader` group's tracker that counts an unsettled delivery is
+/// not evicted: that first delivery's count exists nowhere else.
+#[tokio::test]
+async fn an_idle_leader_held_tracker_keeps_its_counts() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    let now = Instant::now();
+    assert_eq!(fx.poll_at(1, now).await.expect("poll"), [(0, 1)]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.groups.evict_idle(now + Duration::from_secs(11 * 60)), 0);
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 2)]);
+}
+
+/// A restored durable claim at its attempt bound is dead-lettered once it
+/// lapses. The rebuilt tracker has not yet reached it with new hand-outs,
+/// and must not take it for a new record after giving up on it.
+#[tokio::test]
+async fn a_restored_claim_at_its_bound_is_dead_lettered_when_it_lapses() {
+    let fx = fixture(2);
+    fx.durable(G).await;
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 1)]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll_at(1, Instant::now()).await.expect("poll"), [(0, 2)]);
+    fx.fake().new_term();
+    let lapsed = Instant::now() + VIS + Duration::from_secs(1);
+    assert_eq!(
+        fx.poll_at(1, lapsed).await.expect("poll"),
+        [],
+        "a record was handed out past its bound"
+    );
+    assert_eq!(fx.dead(G), vec![0]);
+}
+
+fn caught_up(fx: &Fixture) -> u64 {
+    fx.fake().state.lock().caught_up
+}
+
+/// A poll on a tracker current in the term this member still serves takes
+/// no read-index round: the claim entry it answers on is bound to that term
+/// and answered once applied. It still waits for this member's own applies,
+/// so it sees every publish acknowledged before it.
+#[tokio::test]
+async fn a_poll_on_a_current_tracker_takes_no_read_index() {
+    let fx = fixture(5);
+    fx.durable(G).await;
+    publish(&fx.log, 3).await;
+    // The first poll hydrates, after a read index.
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let (rounds, applies) = (read_rounds(&fx), caught_up(&fx));
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![2]);
+    assert_eq!(read_rounds(&fx), rounds, "a poll took a read index");
+    assert_eq!(caught_up(&fx), applies + 2, "a poll skipped its apply wait");
+    assert!(
+        fx.fake()
+            .written()
+            .iter()
+            .filter(|op| matches!(op, GroupOp::Claim { .. }))
+            .count()
+            >= 3,
+        "a hand-out went out without its claim entry"
+    );
+}
+
+/// A leader-held claim writes no entry for a first delivery, so nothing
+/// proves the term. Every poll takes the read index before it claims, and a
+/// poll that did not claim anything before the round has nothing to lose.
+#[tokio::test]
+async fn a_leader_held_poll_takes_the_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let rounds = read_rounds(&fx);
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![2]);
+    assert_eq!(
+        read_rounds(&fx),
+        rounds + 2,
+        "a leader-held poll skipped the read index"
+    );
+}
+
+/// A deposed leader whose tracker looks current hands nothing out of a
+/// leader-held group: the poll writes no entry, so the read index refuses it.
+#[tokio::test]
+async fn a_deposed_leaders_leader_held_poll_fails() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| {
+        s.stale_leading = Some(deposed);
+        s.refuse_reads = true;
+    });
+    fx.fake().new_term();
+    let polled = fx.poll(G, 1).await;
+    assert!(
+        matches!(
+            polled,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a deposed leader handed out a record: {polled:?}"
+    );
+}
+
+/// A poll that hands nothing out writes nothing, so no entry proves the
+/// term. It answers empty only after a read index.
+#[tokio::test]
+async fn an_empty_poll_takes_a_read_index() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let before = read_rounds(&fx);
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), Vec::<u64>::new());
+    assert_eq!(
+        read_rounds(&fx),
+        before + 1,
+        "an empty poll took no read index"
+    );
+}
+
+/// A deposed leader whose tracker still looks current skips the read index,
+/// but the claim entry its poll writes is bound to the old term and refused,
+/// so the poll fails and hands nothing out.
+#[tokio::test]
+async fn a_deposed_leaders_poll_fails() {
+    let fx = fixture(5);
+    fx.durable(G).await;
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let deposed = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(deposed));
+    fx.fake().new_term();
+    let before = fx.fake().written().len();
+    let rounds = read_rounds(&fx);
+    let polled = fx.poll(G, 1).await;
+    assert_eq!(read_rounds(&fx), rounds, "the poll took a read index");
+    assert!(
+        matches!(
+            polled,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a deposed leader handed out a record: {polled:?}"
+    );
+    assert_eq!(
+        fx.fake().written().len(),
+        before,
+        "an old term's claim applied"
+    );
+}
+
+/// RefuseStaleRedrive (`FelixRaftGroupsStaleAckFinishesRedrive` fails
+/// `RedriveDelivered` without it): an ack from the consumer that held a
+/// record before it was dead-lettered is refused once the record is
+/// redriven, writes nothing, and the record is delivered again.
+#[tokio::test]
+async fn a_stale_ack_of_a_redriven_record_is_refused() {
+    stale_ack_of_a_redriven_record(ClaimsSetting::Leader).await;
+    stale_ack_of_a_redriven_record(ClaimsSetting::Durable).await;
+}
+
+async fn stale_ack_of_a_redriven_record(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+
+    let before = fx.fake().state.lock().proposals.len();
+    let stale = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(stale, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{claims:?}: {stale:?}"
+    );
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        before,
+        "{claims:?}: the stale ack wrote"
+    );
+    assert_eq!(
+        fx.poll(G, 2).await.expect("poll"),
+        vec![0],
+        "{claims:?}: the redriven record was not delivered again"
+    );
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+}
+
+/// #3620, AckedStaysSettled: a retried ack of a redriven record below the
+/// cursor proposes nothing, since the first ack already settled the
+/// tracker. It is answered only once the first ack's finish has applied,
+/// so a new leader never restores the redrive of a record acked OK.
+#[tokio::test]
+async fn a_retried_ack_of_a_redriven_record_waits_for_the_first_ack() {
+    retried_ack_of_a_redriven_record(ClaimsSetting::Leader).await;
+    retried_ack_of_a_redriven_record(ClaimsSetting::Durable).await;
+}
+
+async fn retried_ack_of_a_redriven_record(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert_eq!(fx.cursor(G), Some(2));
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    fx.set(|s| s.stalled = true);
+    let first = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(first, Err(BrokerError::WriteUnsettled { .. })),
+        "{first:?}"
+    );
+    let retried = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        retried.is_err(),
+        "the retry answered {retried:?} before the finish applied"
+    );
+    fx.set(|s| s.stalled = false);
+    fx.groups.ack(&key(G), 0, later()).await.expect("retry");
+    fx.fake().new_term();
+    let lapsed = Instant::now() + VIS * 3;
+    assert_eq!(
+        fx.poll_as(2, lapsed, &GroupConsumer::new("svc", "w", 1, false))
+            .await
+            .expect("poll"),
+        [],
+        "an acknowledged record was handed out again"
+    );
+}
+
+/// A retried ack with nothing to write, answered once its term is over,
+/// has seen no entry of that term apply. The first ack's entry may have
+/// been cut, so the retry is not answered from the table. The term moving
+/// on between the retry's read index and its wait is a preemption, so the
+/// retry is driven step by step.
+#[tokio::test]
+async fn an_unwritten_ack_after_its_term_ended_is_not_answered_from_the_table() {
+    let fx = fixture(5);
+    let k = key(G);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(fx.groups.dead_letter(&k, 0, later()).await.expect("dead"));
+    fx.groups.ack(&k, 1, later()).await.expect("ack");
+    assert!(fx.groups.redrive(&k, 0, later()).await.expect("redrive"));
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    // The first ack proposes its finish, which does not commit.
+    fx.set(|s| s.stalled = true);
+    let first = fx.groups.ack(&k, 0, later()).await;
+    assert!(
+        matches!(first, Err(BrokerError::WriteUnsettled { .. })),
+        "{first:?}"
+    );
+    // The retry takes a read index in the same term and finds nothing to
+    // write: the first ack settled the tracker.
+    let t1 = fx.fake().state.lock().term();
+    fx.set(|s| s.stale_leading = Some(t1 + 100));
+    let (fresh, mut guard, read) = fx
+        .groups
+        .current_with(&k, Await::Own, later())
+        .await
+        .expect("current");
+    assert_eq!(read, Read::Index);
+    assert_eq!(fresh.term, t1);
+    let pending = fx
+        .groups
+        .propose_settled(&k, &mut guard, 0, Settled::Acked)
+        .await
+        .expect("settle");
+    assert!(pending.is_none(), "the retry wrote");
+
+    // Preempted here: the term ends, the successor cuts the finish, and this
+    // member leads again and proposes in the new term.
+    fx.fake().new_term();
+    fx.groups.step_down(&k, t1);
+    fx.set(|s| {
+        s.stale_leading = None;
+        s.stalled = false;
+    });
+    let t2 = fx.fake().state.lock().term();
+    fx.groups.last_proposed.lock().insert(
+        shard_id(&k),
+        Proposed {
+            term: t2,
+            index: 1_000,
+        },
+    );
+    let answered = fx
+        .groups
+        .answer_unwritten(&k, &fresh, &guard, read, 0, later())
+        .await;
+    assert!(
+        answered.is_err(),
+        "a retry answered OK for a finish that never applied"
+    );
+    let redriven = fx
+        .fake()
+        .groups
+        .read()
+        .table()
+        .group(G)
+        .is_some_and(|state| state.redriven.contains(&0));
+    assert!(redriven, "the cut finish applied");
+}
+
+/// A deposed leader's registry forgets its trackers, so nothing names one
+/// of a term it no longer leads, and a snapshot install after that finds
+/// none.
+#[tokio::test]
+async fn a_step_down_forgets_the_terms_trackers() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    assert!(fx.fake().groups.read().tracker(G).is_some());
+    let term = fx.fake().state.lock().term();
+    fx.fake().new_term();
+    fx.groups.step_down(&key(G), term);
+    assert_eq!(fx.fake().groups.read().tracker(G), None);
+}
+
+/// #3620: a retried ack that writes nothing waits for the first ack's
+/// entry, and when the fold drops that entry (a seek came between) it
+/// answers the claim lapsed, never OK.
+#[tokio::test]
+async fn a_retried_ack_whose_first_entry_the_fold_dropped_is_lapsed() {
+    retried_ack_whose_entry_was_dropped(ClaimsSetting::Leader).await;
+    retried_ack_whose_entry_was_dropped(ClaimsSetting::Durable).await;
+}
+
+async fn retried_ack_whose_entry_was_dropped(claims: ClaimsSetting) {
+    let fx = fixture(5);
+    if claims == ClaimsSetting::Durable {
+        fx.durable(G).await;
+    }
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0]);
+
+    // Another proposer's seek lands just ahead of the first ack's finish,
+    // which the fold will drop; neither applies yet, so the retry still holds
+    // a current tracker. The seek keeps the cursor above 0, so the retry has
+    // nothing of its own to write.
+    fx.set(|s| {
+        s.stalled = true;
+        s.defer_inject = true;
+        s.inject.push(GroupEntry {
+            group: G.to_owned(),
+            op: GroupOp::Seek {
+                to: 2,
+                if_new: false,
+            },
+        });
+    });
+    assert!(fx.groups.ack(&key(G), 0, later()).await.is_err());
+    // The retry's read index sees none of it; its wait for the first ack's
+    // entry applies the drop.
+    fx.set(|s| {
+        s.stalled = false;
+        s.lag_reads = true;
+    });
+    let before = fx.fake().state.lock().proposals.len();
+    let retried = fx.groups.ack(&key(G), 0, later()).await;
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        before,
+        "the retry wrote"
+    );
+    assert!(
+        matches!(retried, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{retried:?}"
+    );
+}
+
+/// A group's claims setting is the table's: answered once its `Configure`
+/// applied, kept across a seek and a delete, and reported by describe. A
+/// group never configured reports the default.
+#[tokio::test]
+async fn a_claims_setting_survives_seek_and_delete() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    let describe = |group: &'static str| {
+        let groups = &fx.groups;
+        async move {
+            groups
+                .describe(&key(group), later())
+                .await
+                .expect("describe")
+                .claims
+        }
+    };
+    assert_eq!(describe(G).await, DEFAULT_CLAIMS);
+    let set = fx
+        .groups
+        .configure(&key(G), ClaimsSetting::Durable, later())
+        .await
+        .expect("configure");
+    assert_eq!(set, ClaimsSetting::Durable);
+    assert_eq!(
+        fx.fake().groups.read().table().setting(G),
+        Some(ClaimsSetting::Durable),
+        "answered before the configure applied"
+    );
+    assert_eq!(describe(G).await, ClaimsSetting::Durable);
+    assert_eq!(describe(OTHER).await, DEFAULT_CLAIMS);
+
+    // The same setting again writes nothing.
+    let before = fx.fake().written().len();
+    fx.groups
+        .configure(&key(G), ClaimsSetting::Durable, later())
+        .await
+        .expect("configure again");
+    assert_eq!(fx.fake().written().len(), before);
+
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    fx.groups
+        .seek(&key(G), 2, false, DEFAULT_CLAIMS, later())
+        .await
+        .expect("seek");
+    assert_eq!(describe(G).await, ClaimsSetting::Durable);
+    assert!(fx.groups.delete(&key(G), later()).await.expect("delete"));
+    assert_eq!(describe(G).await, ClaimsSetting::Durable);
+
+    fx.groups
+        .configure(&key(G), ClaimsSetting::Leader, later())
+        .await
+        .expect("configure leader");
+    assert_eq!(describe(G).await, ClaimsSetting::Leader);
+}
+
+/// A planned transfer writes the standing leader-held claims before it is
+/// asked for, so the next leader holds them and hands the record to nobody
+/// else while the claim stands.
+#[tokio::test]
+async fn a_planned_transfer_keeps_a_standing_claim() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    assert_eq!(
+        fx.poll_as(1, Instant::now(), &worker).await.expect("poll"),
+        [(0, 1)]
+    );
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, later()).await;
+    flushed.expect("hand-over");
+    fx.fake().new_term();
+    drop(fenced);
+    let other = GroupConsumer::new("svc", "other", 2, false);
+    assert_eq!(
+        fx.poll_as(2, Instant::now(), &other).await.expect("poll"),
+        [(1, 1)],
+        "the next leader handed out a claim that stands"
+    );
+}
+
+/// HandOverAttempts (#3542): a record whose claim lapsed before the fence
+/// is no longer held, but its count is written with the claims, so the
+/// next leader delivers it as a second attempt.
+#[tokio::test]
+async fn a_lapsed_then_transferred_record_keeps_its_count() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    let long_ago = Instant::now()
+        .checked_sub(VIS * 2)
+        .expect("a clock this old");
+    assert_eq!(fx.poll_at(1, long_ago).await.expect("poll"), [(0, 1)]);
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, later()).await;
+    flushed.expect("hand-over");
+    fx.fake().new_term();
+    drop(fenced);
+    assert_eq!(
+        fx.poll_at(1, Instant::now()).await.expect("poll"),
+        [(0, 2)],
+        "the transfer forgot a delivery"
+    );
+}
+
+/// DrainBeforeFlush: a poll that took its slot before the fence is still
+/// handing out when the hand-over starts. The flush waits for it, so the
+/// claim it answers is written, and the next leader does not hand that
+/// record to someone else.
+#[tokio::test]
+async fn a_poll_racing_the_fence_is_in_the_flush() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    // The poll's creation advance does not apply until the gate opens, so
+    // the poll holds its slot with the claim handed out.
+    fx.set(|s| s.close_after_propose = true);
+    let advance_pending = || {
+        fx.fake()
+            .state
+            .lock()
+            .pending
+            .iter()
+            .any(|(_, entry)| matches!(entry.op, GroupOp::Advance { .. }))
+    };
+    let pending = || async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !advance_pending() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the poll's creation advance was never proposed");
+    };
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    let handed = AtomicBool::new(false);
+    let hand_over = async {
+        pending().await;
+        let handing = fx.groups.hand_over(&key(G), TERM, later()).await;
+        handed.store(true, Ordering::SeqCst);
+        handing
+    };
+    let gate = async {
+        pending().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let early = handed.load(Ordering::SeqCst);
+        fx.fake().closed.store(false, Ordering::SeqCst);
+        fx.fake().opened.notify_waiters();
+        early
+    };
+    let (polled, (fenced, flushed), early) =
+        tokio::join!(fx.poll_as(1, Instant::now(), &worker), hand_over, gate);
+    assert!(!early, "the hand-over finished before the poll in flight");
+    assert_eq!(polled.expect("poll"), [(0, 1)]);
+    flushed.expect("hand-over");
+    fx.fake().new_term();
+    drop(fenced);
+    let other = GroupConsumer::new("svc", "other", 2, false);
+    assert_eq!(
+        fx.poll_as(2, Instant::now(), &other).await.expect("poll"),
+        [(1, 1)],
+        "the flush missed a claim a poll in flight answered"
+    );
+}
+
+/// While the fence is up every operation is refused as a moved shard. A
+/// hand-over that fails, here a refused flush, lifts the fence once its
+/// guard is dropped, and the leader serves the shard's groups again.
+#[tokio::test]
+async fn a_failed_hand_over_unfences() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.set(|s| s.refuse_next = true);
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, later()).await;
+    assert!(flushed.is_err(), "a refused flush answered {flushed:?}");
+    let refused = fx.poll(G, 1).await;
+    assert!(
+        matches!(
+            refused,
+            Err(BrokerError::StateNotReadable(NotReadable::Refused))
+        ),
+        "a fenced poll answered {refused:?}"
+    );
+    drop(fenced);
+    assert_eq!(fx.poll(G, 1).await.expect("the fence stayed up"), vec![1]);
+}
+
+/// A group whose slot stays busy past the drain's share of the bound is
+/// skipped, and every other group's claims are still written.
+#[tokio::test]
+async fn a_busy_group_does_not_cost_another_groups_claims() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    assert_eq!(fx.poll(OTHER, 1).await.expect("poll"), vec![0]);
+    let stuck = {
+        let slots = fx.groups.slots.lock();
+        Arc::clone(&slots.slots.get(&key(G)).expect("a slot").cell)
+    };
+    let held = stuck.lock_owned().await;
+    let bound = Instant::now() + Duration::from_millis(200);
+    let (fenced, flushed) = fx.groups.hand_over(&key(G), TERM, bound).await;
+    assert!(flushed.is_err(), "a skipped group went unreported");
+    drop(held);
+    fx.fake().new_term();
+    drop(fenced);
+    assert_eq!(
+        fx.poll(OTHER, 2).await.expect("poll"),
+        vec![1],
+        "a busy group cost another group's claim"
+    );
+}
+
+/// A group created for a client that asks for `durable` claims holds them
+/// from its first hand-out: the `Configure` goes in the proposal that
+/// creates the group, ahead of the creation, and the poll writes its claim.
+#[tokio::test]
+async fn a_group_created_durable_holds_its_first_claims_durably() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    let polled = fx
+        .poll_creating(G, 1, ClaimsSetting::Durable)
+        .await
+        .expect("poll");
+    assert_eq!(polled, vec![0]);
+    let proposals = fx.fake().state.lock().proposals.clone();
+    assert!(
+        matches!(
+            proposals.first().map(Vec::as_slice),
+            Some([
+                GroupOp::Configure {
+                    claims: ClaimsSetting::Durable
+                },
+                GroupOp::Advance { .. }
+            ])
+        ),
+        "not created durable: {proposals:?}"
+    );
+    assert!(
+        matches!(
+            proposals.last().map(Vec::as_slice),
+            Some([GroupOp::Claim { .. }])
+        ),
+        "the first hand-out was not written: {proposals:?}"
+    );
+    assert_eq!(
+        fx.fake().groups.read().table().setting(G),
+        Some(ClaimsSetting::Durable)
+    );
+}
+
+/// A group that exists keeps its setting whoever polls or seeks it: a
+/// client that would create `durable` groups writes no `Configure` and no
+/// claim on a `leader` group.
+#[tokio::test]
+async fn an_existing_group_keeps_its_setting_for_any_client() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    let polled = fx
+        .poll_creating(G, 1, ClaimsSetting::Leader)
+        .await
+        .expect("poll");
+    assert_eq!(polled, vec![0]);
+    let before = fx.proposals();
+    let polled = fx
+        .poll_creating(G, 1, ClaimsSetting::Durable)
+        .await
+        .expect("poll");
+    assert_eq!(polled, vec![1]);
+    fx.groups
+        .seek(&key(G), 0, false, ClaimsSetting::Durable, later())
+        .await
+        .expect("seek");
+    let after = fx.fake().state.lock().proposals[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .flatten()
+            .all(|op| !matches!(op, GroupOp::Configure { .. } | GroupOp::Claim { .. })),
+        "a client without leader claims changed a leader group: {after:?}"
+    );
+    assert_eq!(fx.fake().groups.read().table().setting(G), None);
+}
+
+/// A seek that creates a group for a client that asks for `durable` claims
+/// writes the setting in the same proposal, ahead of the seek.
+#[tokio::test]
+async fn a_seek_that_creates_a_group_records_its_setting() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    fx.groups
+        .seek(&key(G), 1, false, ClaimsSetting::Durable, later())
+        .await
+        .expect("seek");
+    let proposals = fx.fake().state.lock().proposals.clone();
+    assert!(
+        matches!(
+            proposals.last().map(Vec::as_slice),
+            Some([
+                GroupOp::Configure {
+                    claims: ClaimsSetting::Durable
+                },
+                GroupOp::Seek { .. }
+            ])
+        ),
+        "not created durable: {proposals:?}"
+    );
+    assert_eq!(
+        fx.fake().groups.read().table().setting(G),
+        Some(ClaimsSetting::Durable)
+    );
 }

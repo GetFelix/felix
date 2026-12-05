@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use felix_storage::log::{AppendRecord, CondPiece, LogRecord, RecordMark};
@@ -13,6 +14,30 @@ use super::types::{Command, CondPlace, MemberId, Membership, ProducerMark, Shard
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShardCodec;
+
+/// Conditional batches the leader's append stored as blanks after they
+/// passed the propose task's precondition. Expected to stay zero.
+pub(crate) const BACKSTOP_BLANKS_TOTAL: &str =
+    "felix_broker_raft_conditional_backstop_blanks_total";
+
+static BACKSTOP_BLANKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times this process's leaders stored a proposed conditional
+/// batch as a blank: see [`BACKSTOP_BLANKS_TOTAL`].
+#[cfg(test)]
+pub(crate) fn backstop_blanks() -> u64 {
+    BACKSTOP_BLANKS.load(Ordering::Relaxed)
+}
+
+fn backstop_blanked(data: &Command, index: u64) {
+    BACKSTOP_BLANKS.fetch_add(1, Ordering::Relaxed);
+    metrics::counter!(BACKSTOP_BLANKS_TOTAL).increment(1);
+    tracing::error!(
+        index,
+        expected = ?data.expected,
+        "a conditional write passed its precondition and missed its offset; stored a blank"
+    );
+}
 
 /// A membership as a membership record's payload, in JSON. Felix's own
 /// layout, so an openraft upgrade cannot change bytes already on disk.
@@ -161,7 +186,16 @@ impl EntryCodec<ShardTypes> for ShardCodec {
     }
 
     fn blank_at(&self, data: &Command, index: u64) -> bool {
-        data.blank_at(index)
+        let blank = data.blank_at(index);
+        // Only the leader's own append of a proposed command carries a
+        // token, and the propose task sends every conditional batch with a
+        // log-id precondition. A blank here means that check let through a
+        // write that misses its offset. Counted once per batch, at its first
+        // piece, which a blanked batch always has.
+        if blank && data.written.is_some() && data.cond.is_none_or(|cond| cond.position == 0) {
+            backstop_blanked(data, index);
+        }
+        blank
     }
 
     fn written_token(&self, data: &Command) -> Option<WrittenToken> {

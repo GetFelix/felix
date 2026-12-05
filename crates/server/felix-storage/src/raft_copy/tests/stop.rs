@@ -8,7 +8,7 @@ use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, normal};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 const LABEL: &str = "t/ns/orders/0";
 
@@ -25,7 +25,12 @@ async fn voted_copy(copies: &CopyRoot, dir: &Path) -> u64 {
         .open_copy(SHARD, dir, LABEL, config())
         .await
         .expect("open");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
     append(&mut log, &[normal(1, 0, "a"), normal(1, 1, "b")])
@@ -35,6 +40,7 @@ async fn voted_copy(copies: &CopyRoot, dir: &Path) -> u64 {
         .expect("flush");
     opened.log.save_vote(2, "1", true).await.expect("vote");
     opened.marks.vote(vote(2, "1", true)).await.expect("mark");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
     opened.copy
@@ -255,7 +261,7 @@ impl crate::raft_copy::GapFold for Given {
     fn fold<'a>(
         &'a self,
         _dir: &'a Path,
-        _log: &'a crate::DiskLog,
+        _log: &'a crate::raft_log::FrameStore,
         _base: Option<crate::raft_log::LogPoint>,
         gap_end: crate::raft_log::LogPoint,
     ) -> std::pin::Pin<
@@ -510,7 +516,8 @@ async fn a_start_is_refused_before_it_writes_while_another_open_holds_the_copy()
     let dir = root.shard_dir();
     stopped_copy(&copies, &dir).await;
 
-    let member = crate::DiskLog::open(&dir, LABEL, config()).expect("open");
+    let member = super::frame_open(&dir, LABEL).expect("open");
+    super::spare_built(&member).await;
     let before = files_in(&dir);
     let err = start_stopped(&copies, &dir, bases(0), &learner())
         .await
@@ -542,7 +549,8 @@ async fn a_stop_and_a_fresh_epoch_are_refused_while_a_log_holds_the_copy() {
     let dir = root.shard_dir();
     voted_copy(&copies, &dir).await;
 
-    let member = crate::DiskLog::open(&dir, LABEL, config()).expect("open");
+    let member = super::frame_open(&dir, LABEL).expect("open");
+    super::spare_built(&member).await;
     let before = files_in(&dir);
     let err = stop(&dir, Some(1)).expect_err("stopped under an open log");
     assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
@@ -578,7 +586,12 @@ async fn a_started_copy_that_loses_a_marked_append_rotates() {
         .await
         .expect("open");
     assert_eq!((opened.copy, opened.rotation.clone()), (copy, None));
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(
         opened.marks.clone(),
         LogMarkMode::Batched(std::time::Duration::from_secs(3600)),
@@ -592,6 +605,7 @@ async fn a_started_copy_that_loses_a_marked_append_rotates() {
         .expect("flush");
     copies.mark_log().mark_batched().await.expect("batch");
     assert_eq!(root.marks_on_disk().expect("marks").log, Some(point(2, 10)));
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
 

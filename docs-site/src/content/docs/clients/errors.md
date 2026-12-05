@@ -48,7 +48,7 @@ The class column is the usual one. When the broker sends the class `outcome_unkn
 | `draining` | `retry` | `BrokerError` | `ConnectionError` | `Connection` | `FELIX_STATUS_CONNECTION` |
 | `internal` | `outcome_unknown` | `BrokerError` | `OutcomeUnknownError`, or `FelixError` when the broker sends another class | `OutcomeUnknown`, or `Error` | `FELIX_STATUS_OUTCOME_UNKNOWN`, or `FELIX_STATUS_ERROR` |
 | `storage` | `outcome_unknown` | `BrokerError` | `OutcomeUnknownError`, or `FelixError` when the broker sends another class | `OutcomeUnknown`, or `Error` | `FELIX_STATUS_OUTCOME_UNKNOWN`, or `FELIX_STATUS_ERROR` |
-| `stale_claim` | `retry` | `BrokerError`; the record is delivered again | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
+| `stale_claim` | `fatal` | `BrokerError`; the record is delivered again | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | `stale_width` | `retry` | `BrokerError`; a `Client` re-asks the width itself | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | `feature_not_enabled` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | `stream_has_commits` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
@@ -68,8 +68,7 @@ These come from the client, before or after the broker is involved.
 | A start offset was trimmed or is past the tail | `SubscribeCursorError` | `CursorError` | `Cursor`, with `Cursor` details | `FELIX_STATUS_CURSOR` |
 | An idempotent producer was refused | `PublishRefused` | `PublishRefusedError` with `reason` | n/a | n/a |
 | A subscription fell behind and records were dropped | `SubscriptionLagged` | n/a, the client resubscribes | n/a | n/a |
-| A commit was refused before it was sent | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `Unsupported` or `InvalidArgument` | same |
-| A head trim was refused before it was sent | `TrimError` | `TrimError` | `Unsupported` | `FELIX_STATUS_UNSUPPORTED` |
+| A commit was refused before it was sent | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `InvalidArgument` | same |
 | A bad argument | an `anyhow` error | `ValueError` in Python, `InvalidArgumentError` in TypeScript | `InvalidArgument` | `FELIX_STATUS_INVALID_ARGUMENT` |
 | The call was cancelled | the future is dropped | n/a | `OperationCanceledException` | `FELIX_STATUS_CANCELLED` |
 

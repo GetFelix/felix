@@ -20,6 +20,9 @@ carries on top of its records, and `FelixCrossShardCommit` for commits across
 shards. The hybrid engine's models are deleted; the v0.7.0 tag holds them. See
 [hybrid-retirement.md](../hybrid-retirement.md).
 
+[invariants.md](../invariants.md) lists each promise Felix makes with the
+property here, the simulator check, the history rule and the test that hold it.
+
 ## What is checked
 
 Most invariants are named in the spec and in the table of configurations
@@ -201,8 +204,8 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftBatchReachInstall.cfg` | witness: a member installs another member's snapshot | violate `NeverInstalls` |
 | `FelixRaftBatchReachHeld.cfg` | witness, every rule on: a send is answered as held from the committed log | violate `NeverAnswersHeld` |
 | `FelixRaftBatchKeepsCutReachSnapshotFinish.cfg` | witness: with the count kept, a leader that retains none of the held pieces finishes the batch from its table snapshot | violate `NeverFinishesFromSnapshot` |
-| `FelixRaftGroups.cfg` | `FelixRaftGroups.tla`: two members, one group over two records, one change of leader, four entries; every rule on | pass `NoSkip`, `RedrivenOwed`, `IfNewKeepsServed`, `TrackerHeard`, `AckedStaysSettled` (28,283,014 distinct states, 62.3M generated, 7 minutes on a four-core CI runner) |
-| `FelixRaftGroupsTwoChanges.cfg` | the same with two changes of leader, so a member leads, loses the term and leads again | pass the same (71,878,166 distinct states, 191.7M generated, 20 minutes on a four-core CI runner) |
+| `FelixRaftGroups.cfg` | `FelixRaftGroups.tla`: two members, one group over two records, one change of leader, four entries; every rule on | pass `NoSkip`, `RedrivenOwed`, `IfNewKeepsServed`, `TrackerHeard`, `AckedStaysSettled` (28,283,014 distinct states, 62.4M generated, 10 minutes on a four-core CI runner) |
+| `FelixRaftGroupsTwoChanges.cfg` | the same with two changes of leader, so a member leads, loses the term and leads again | pass the same (71,878,166 distinct states, 192.0M generated, 26 minutes on a four-core CI runner) |
 | `FelixRaftGroupsNoCreationIndex.cfg` | apply ignores the creation token | violate `NoSkip`: an advance decided before a seek lands after it and moves the cursor over a record the new incarnation never read |
 | `FelixRaftGroupsNoDeleteWatermark.cfg` | an entry naming an absent group is never dropped | violate `NoSkip`: an advance decided before a delete lands after it and recreates the group past a record |
 | `FelixRaftGroupsStaleByHydrateIndex.cfg` | the earlier rule: drop any entry whose tracker hydrated before the shard's last delete | violate `RedrivenOwed`: another group's delete silences this group's tracker, so its dead letter of a redriven record is dropped and nothing owes the record |
@@ -214,6 +217,35 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsTrackerAcrossTerms.cfg` | a member keeps its tracker across terms; two changes of leader | violate `RedrivenOwed`: a member leading again serves from a tracker that misses a redrive committed in between |
 | `FelixRaftGroupsHydrateBeforeApply.cfg` | the leader decides from a prefix of the committed log it has applied | violate `RedrivenOwed`: the tracker misses a committed redrive |
 | `FelixRaftGroupsUserOpsBeforeOwnApply.cfg` | hydrate, redrive and seek do not wait for the leader's own entries in flight | violate `RedrivenOwed`: a seek's tracker misses a redrive the leader proposed just before it |
+| `FelixRaftGroupsLeaderClaims.cfg` | claims on, setting `leader`: two members, two records, one change of leader, one refusal, two ack retries, seeks to 1 or 3, four entries | pass the five above and `OneHolderPerTerm`, `DurableExclusive`, `AttemptsKept`, `DeliveriesBounded`. Not run on pull requests: no violation in three hours on a CI runner (at least 186,356,294 distinct states at depth 23, 64M queued, run 47207121536); the nightly exhaustive job in `tla-walk.yml` runs it |
+| `FelixRaftGroupsLeaderClaimsThreeEntries.cfg` | the same with three entries and one ack retry, the scope pull requests check | pass the same (3,574,080 distinct states, 9.2M generated, 4 minutes on a four-core CI runner). Every refusal stays in scope. A retry answered OK before the first ack is durable does not fit in three entries: it needs a redrive of a record below the cursor, four entries and depth 19, so `AckRetry` checks it |
+| `FelixRaftGroupsDurableClaims.cfg` | `LeaderClaims` with setting `durable` and one ack retry | pass the same (854,276 distinct states, 2.1M generated, 32 seconds) |
+| `FelixRaftGroupsDurableClaimsTwoChanges.cfg` | `durable`, two changes of leader, seek and delete only | pass the same (417,900 distinct states, 35 seconds) |
+| `FelixRaftGroupsSwitchToLeader.cfg` | starts `durable`, switches to `leader` once, five entries | pass the same (190,491 distinct states, 15 seconds) |
+| `FelixRaftGroupsSwitchToDurable.cfg` | starts `leader`, switches to `durable` once | pass the same (193,846 distinct states, 17 seconds) |
+| `FelixRaftGroupsHandOverAttempts.cfg` | `leader`, one planned transfer that writes the standing claims and the counts of records delivered and no longer held, two changes | pass the same (182,904 distinct states, 12 seconds) |
+| `FelixRaftGroupsHandOver.cfg` | the hand-over writes the standing claims only (#3542) | violate `DeliveriesBounded`: a first delivery lapses before the fence, the next leader delivers it as attempt 1 again, and the planned change is not counted |
+| `FelixRaftGroupsDropTrackerInTerm.cfg` | a refused proposal drops the tracker while the term lasts | violate `OneHolderPerTerm`: the next poll hydrates from a table that has none of its claims and hands a held record out again |
+| `FelixRaftGroupsNoUntrackOnSeek.cfg` | apply leaves the tracker alone when a seek answered unsettled lands | violate `OneHolderPerTerm`: it serves the old incarnation, its next write is dropped, and a fresh tracker hands out a record it still holds |
+| `FelixRaftGroupsAnswerBeforeClaim.cfg` | `durable` answers a poll before its claim applies | violate `DurableExclusive`: a change of leader drops the claim and the next leader hands the record out while the first claim stands |
+| `FelixRaftGroupsAttemptsFromEntriesOnly.cfg` | after a switch to `leader`, hydrate counts from attempts entries only | violate `AttemptsKept`: a retry counted in a durable claim is forgotten |
+| `FelixRaftGroupsFlushBeforeDrain.cfg` | the hand-over writes claims before the polls in flight are done | violate `DeliveriesBounded`: a poll hands a record out after the write and the next leader delivers it as attempt 1 again |
+| `FelixRaftGroupsUnfenceInMemory.cfg` | the leader holds claims in memory again after the fence times out | violate `DeliveriesBounded`: the transfer completes and the next leader delivers a record as attempt 1 again |
+| `FelixRaftGroupsLeaderClaimsTwoChanges.cfg` | `leader`, two records, two unplanned changes of leader, two attempts, four entries | pass the same (31,415,854 distinct states, 101.5M generated, 38 minutes on a four-core CI runner) |
+| `FelixRaftGroupsLeaderClaimsTwoChangesSmall.cfg` | the same over one record | pass the same (390,290 distinct states, 18 seconds) |
+| `FelixRaftGroupsLeaderClaimsRounds.cfg` | `leader`, one record, six entries and redrives: retried, dead-lettered, redriven, retried again | pass the same (5,413 distinct states, 3 seconds) |
+| `FelixRaftGroupsDurableClaimsRounds.cfg` | the same with setting `durable` | pass the same (2,661 distinct states, 2 seconds) |
+| `FelixRaftGroupsReachSecondRound.cfg` | witness: in `LeaderClaimsRounds`' scope a redriven record's retry writes its count again | violate `NeverSecondRound` |
+| `FelixRaftGroupsTransferOps.cfg` | `leader`, two records, two attempts, one switch, one planned transfer and seeks, six entries | not registered: no violation in six hours on a CI runner (263M distinct states, queue still growing) |
+| `FelixRaftGroupsTransferOpsSmall.cfg` | the same over one record and five entries | pass the same (501,393 distinct states, 23 seconds) |
+| `FelixRaftGroupsTransferOpsTwoChanges.cfg` | `TransferOpsSmall` with two changes of leader, so a switch, a planned transfer and an unplanned change meet in one run | pass the same (3,147,706 distinct states, 9.2M generated, 3 minutes on a four-core CI runner) |
+| `FelixRaftGroupsTransferOpsTwoChangesRefusals.cfg` | the same with one refused proposal | pass the same with one ack retry (41,376,152 distinct states, 127.1M generated, 52 minutes on a four-core CI runner) |
+| `FelixRaftGroupsAckRetry.cfg` | `AckRefusedSettled` with every rule on: one record, redrives, one refusal, one ack retry, four entries | pass the same. It is the passing side of `AckRefusedSettled`, which violates `AckedStaysSettled` at depth 19 under the same one-retry bound. One retry is enough for that trace; more only repeat the same interleaving with further `ack` entries, which the fold applies idempotently |
+| `FelixRaftGroupsAckRefusedSettled.cfg` | a refused ack leaves the tracker settled | violate `AckedStaysSettled`: a redriven record below the cursor is acked and refused, the retry has nothing to write and is answered, and the next leader hands the record out again |
+| `FelixRaftGroupsAckDeadLetter.cfg` | an ack of a dead letter is answered OK with nothing written | violate `AckedStaysSettled`: the cursor passes a dead letter, an ack of it is taken as a duplicate, and a redrive hands it out again |
+| `FelixRaftGroupsDurableFirstCountLost.cfg` | a `durable` hydrate ignores a claim's count of 1 | violate `DeliveriesBounded`: the next leader delivers a first delivery as attempt 1 again although its claim was committed |
+| `FelixRaftGroupsStaleAckFinishesRedrive.cfg` | an ack of a redriven record not delivered since the redrive is taken | violate `RedriveDelivered`: an ack from before the dead letter finishes the redrive |
+| `FelixRaftGroupsSwitchClaimsOnly.cfg` | `TransferOpsSmall` with a switch to `durable` writing the standing claims only | violate `DeliveriesBounded`: a first delivery lapses under `leader`, the switch writes nothing for it, the durable leader's hand-over writes nothing, and after the transfer the record goes out as attempt 1 again |
 | `FelixRaftStreamPurge.cfg` | `FelixRaftStreamPurge.tla`: three voters, four entries, two trims, one change of leader, one restart, one re-form; every rule on | pass `NoReadBelowFloor`, `NoAckedLoss`, `PurgeBelowFloor`, `AppliedCoversPurge`, `TablesAgree`, `HeadersAgree`, `OffsetNeverReused`, `CatchUpPossible`. Not registered, run by dispatch: over 80M distinct states and unfinished after 45 minutes on a build box |
 | `FelixRaftStreamPurgeSmall.cfg` | the same with three entries | pass the same (13,827,652 distinct states, 69.2M generated, 3.6 minutes with 10 workers on a shared 32-core box) |
 | `FelixRaftStreamPurgeLearner.cfg` | three voters and a learner, four entries, one change of leader, one restart, no re-form | pass the same. Not registered, run by dispatch: over 60M distinct states and unfinished after 45 minutes |
@@ -762,7 +794,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftReplaceDrift.cfg` | `FelixRaftReplace.cfg` with clocks gaining 1 or 2 a tick, lease 2 against an expiry of 4, one suspend | not registered: no violation by the six-hour limit (710M distinct, 264M queued) |
 | `FelixRaftReplaceNoReport.cfg` | the successor is placed in the same write that moves a live owner, as before #3526 | violate `AtMostOneAdmitting`: the drain overlap, at depth 5 |
 | `FelixRaftReplaceIgnoresLease.cfg` | a group ignores the lease | violate `AtMostOneAdmitting`: the partition overlap, at depth 6 |
-| `FelixRaftReplaceNoAnswerCheck.cfg` | no answer check for a close (`ShardFence::abandon`) | violate `AtMostOneAdmitting`: a write admitted before the close is answered after the successor opens |
+| `FelixRaftReplaceNoAnswerCheck.cfg` | no answer check for a close (the memory group's `MemoryWrite::answer`) | violate `AtMostOneAdmitting`: a write admitted before the close is answered after the successor opens |
 | `FelixRaftReplaceAnswerNoLease.cfg` | the answer check reads the close but not the lease, as #3526's `fence::answer` does | violate `AtMostOneAdmitting`: a write admitted under the lease is answered after the silent owner was declared down and the shard placed again |
 | `FelixRaftReplaceClockStops.cfg` | the lease clock stops while the broker is suspended | violate `AtMostOneAdmitting` |
 | `FelixRaftReplaceReachMove.cfg` | witness: the first owner answers a write, the successor is placed on its report and answers one | violate `NeverMoves` |
@@ -2993,6 +3025,33 @@ What is modelled:
 - A tracker belongs to a term and is dropped at a change of leader. A change
   of leader commits a prefix of the old leader's uncommitted entries, drops
   the rest, and drops every proposal not yet made.
+- With `Claims` (docs/group-claims-design.md), a hand-out is a claim with a
+  lease that lapses, and the group's setting says how it is held. `leader`
+  keeps it in the tracker and writes only an `attempts` entry for a
+  redelivery; `durable` writes a `claim` entry for every hand-out. A poll is
+  answered once its entries and its incarnation's creation advance have
+  applied. A new leader holds every table claim again for a full lease and
+  counts each record from the larger of its claim and its attempts entry. A
+  record at its attempt bound is dead-lettered instead of handed out. A
+  switch holds the group's slot until its `configure` applies, and a switch
+  to `durable` first writes the standing claims and the counts of records
+  delivered and no longer held. A planned transfer fences
+  the group, waits for the polls in flight, writes the standing claims and
+  the counts of records delivered and no longer held, and transfers; if the
+  fence times out the leader serves as `durable`. A refused poll keeps the
+  tracker and gives its attempt back, and a refused ack undoes its settle;
+  where refusals are modelled, a client retries an ack the tracker already
+  took. An ack of a redriven record not delivered since the redrive is
+  refused. A claim or a count never creates a group, and the fold keeps one
+  only while its record is in play. A seek or delete answered unsettled
+  keeps the tracker until the entry applies, and any seek or delete voids
+  claims only when it applies. A delivered record can be acked while it is
+  unsettled, so a late ack after a lapse or a leader change is checked too.
+- Consumers' claims are a history beside the tracker: per record, in the
+  order their leases started. Leases are equally long and run from the
+  leader's hand-out, so one record's claims lapse in that order, and a
+  restored claim's lease starts at the takeover. Extensions, nacks and
+  reclaim are left out: a nack ends a claim early, as a lapse does.
 
 What is checked:
 
@@ -3009,6 +3068,24 @@ What is checked:
   rather than lost.
 - `AckedStaysSettled`: no record whose acknowledgement was answered is handed
   out again by a tracker of the same incarnation of the group, in any term.
+- `OneHolderPerTerm`: no record is answered to two consumers in one term
+  while both claims stand, in either setting.
+- `DurableExclusive`: no record is handed out while a claim on it answered
+  under `durable` stands, in any term.
+- `AttemptsKept`: a record whose latest delivery was a retry is counted at
+  least that high by the leader's tracker of the same incarnation, across
+  terms and switches.
+- `DeliveriesBounded`: since its last seek, redrive or settle, a record is
+  delivered at most `MaxAttempts + C` times, `C` being the unplanned changes
+  of leader while the committed table lacked its latest count: a first
+  delivery under `leader`, never under `durable`.
+- `RedriveDelivered`: an ack finishes a redrive only if the record was
+  delivered since the redrive.
+
+Both settings keep every answered ack: no leader hands it out again. Within one term both keep one holder per record.
+Across terms only `durable` does: under `leader` a new leader hands out a
+record whose claim still stands, and can undercount its attempts by one per
+unplanned change while its latest delivery was a first one.
 
 Each broken configuration drops one rule and finds the trace: no creation
 token at apply, no delete watermark, the earlier rule that dropped every entry
@@ -3017,7 +3094,22 @@ dropped, if_new checking the table only,
 trackers kept across terms, deciding from part of the committed log, deciding
 before the leader's own entries are applied, a dead letter proposed in any
 order with the advance over it, a redrive that keeps the record in memory
-only, and an ack above a gap kept in memory only.
+only, and an ack above a gap kept in memory only. With claims: a refused
+proposal that drops the tracker, apply leaving a tracker that a seek answered
+unsettled has replaced, a durable poll answered before its claim applies, a
+leader hydrate counting from attempts entries only, a hand-over that writes
+only the standing claims, a switch to `durable` that writes only the
+standing claims, a hand-over that writes before the polls in
+flight are done, serving as `leader` again after the fence times out, a
+refused ack that keeps its settle, a `durable` hydrate that drops a count
+of 1, and a stale ack that finishes a redrive.
+
+A hand-over that writes only the standing claims fails `DeliveriesBounded`
+(`FelixRaftGroupsHandOver.cfg`, #3542). A record whose first delivery
+lapsed or was nacked before the fence has no claim to write, so the next
+leader delivers it as attempt 1 again, and a planned transfer does not
+count towards `C`. The design therefore also writes the counts of records
+the tracker delivered and no longer holds (`HandOverAttempts`).
 
 Not modelled: the group marks' place in the stream's offsets. The rule that
 skipping a mark proposes nothing is what keeps two groups, or an idle group,
@@ -3025,7 +3117,7 @@ from feeding each other entries forever. That is a property of how the log
 grows, not of any one state, so a code test holds it instead: an idle group
 beside an active one, and the Raft log stops growing. How many reads a re-skip
 over many marks costs is a liveness bound and is tested in code too. Also left
-out: visibility timeouts (a lapse is a redelivery), attempt counts, discard,
+out: lease extensions, nacks and reclaim (a lapse stands for each), discard,
 snapshots and purge (the table travels in the stream snapshot once Raft logs
 are purged).
 

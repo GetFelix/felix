@@ -412,3 +412,30 @@ async fn a_forward_whose_owner_was_deposed_is_sent_again() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].1, sent[1].1);
 }
+
+/// **A batch for an in-memory shard this broker leads goes through the
+/// shard's memory group**, so with Raft set and no group here nothing is
+/// written and the batch is refused. `write` itself refuses a stream without
+/// a log, so the batch is handed to the local write step directly.
+#[cfg(feature = "raft")]
+#[tokio::test]
+async fn a_batch_for_an_in_memory_shard_without_a_group_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let broker = broker(false, dir.path()).await;
+    broker.record_headers_when(|| true);
+    let engine = Arc::new(crate::shards::routing::StreamEngine::new(Some(ingress(
+        LOCAL,
+    ))));
+    let _runtime = crate::test_support::memory_groups::set_raft_without_groups(&engine, &broker);
+    let writes = BrokerWrites::new(Arc::clone(&broker), engine, Duration::from_secs(1));
+    let handle = broker
+        .resolve_stream_handle("acme", "ns", "plant", 0)
+        .await
+        .expect("handle");
+    assert!(!handle.is_durable());
+
+    let result = writes
+        .write_batch(&batch(0, 41, &["plant/a"]), &shard(), &handle, None, None)
+        .await;
+    assert_eq!(result, Err(WriteError::Refused(Refusal::NotOwner)));
+}

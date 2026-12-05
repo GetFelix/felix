@@ -33,7 +33,9 @@ record also survives losing the broker that accepted it.
 
 **A consumer group is at-least-once, and redelivers.** A record handed to a
 consumer that does not answer is handed to another once the visibility timeout
-lapses. See [Projections](/architecture/projections/).
+lapses. On a Raft shard a claim is held by the shard's leader, so a change of
+leader hands every claimed, unacknowledged record out again at once. See
+[Projections](/architecture/projections/).
 
 At-most-once is appropriate for:
 - Real-time signals where latest value matters most
@@ -650,10 +652,13 @@ quotas:
 Within a single broker:
 
 - On a durable stream, fanout happens after the commit settles the order, so
-  messages fan out in that order. On an in-memory stream fanout is not ordered
-  against concurrent publishes: two publishers racing can append in one order
-  and fan out in the other, so two subscribers of the same in-memory stream can
-  see that pair differently
+  messages fan out in that order. In a cluster an in-memory stream fans out in
+  its memory group's log order too: a publish holds the group's write order
+  from its append until its fanout is done. On a standalone broker an
+  in-memory stream's fanout is not ordered against concurrent
+  publishes: two publishers racing can append in one order and fan out in the
+  other, so two subscribers of the same in-memory stream can see that pair
+  differently
 - A cache key has a single writer, so there are no torn writes
 - Subscriptions have independent queues, so they do not affect each other
 

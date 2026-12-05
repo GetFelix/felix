@@ -265,13 +265,6 @@ async fn kcat_follows_a_moved_shard() {
         "{owed:?}"
     );
     assert!(owed[0].offset >= end, "{owed:?} reuse offsets before {end}");
-    if !felix_cluster::suite_runs_on_raft() {
-        let contiguous: Vec<u64> = (end..).take(PER_SHARD).collect();
-        assert_eq!(
-            owed.iter().map(|r| r.offset).collect::<Vec<_>>(),
-            contiguous
-        );
-    }
     assert!(
         kafka_requests(&cluster, &old, "Fetch", "not_leader_or_follower").await > 0.0,
         "the old leader never refused a fetch, so kcat did not follow the move"

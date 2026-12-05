@@ -3,16 +3,16 @@
 use openraft::storage::RaftLogStorage;
 
 use super::*;
-use crate::DiskLog;
 use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
-use crate::raft_log::{RaftLog, reserved};
+use crate::raft_log::{FrameStore, RaftLog, reserved};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 /// Append entries `from` to `to` of `term` to a log and wait for the flush.
-async fn fill(log: &DiskLog, term: u64, from: u64, to: u64) {
-    let mut raft = Log::new(log.clone(), Codec).expect("a Raft log");
+async fn fill(log: &FrameStore, term: u64, from: u64, to: u64) {
+    let mut raft = Log::on_frames(log.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
     let entries: Vec<_> = (from..=to).map(|index| normal(term, index, "x")).collect();
     let flushed = append(&mut raft, &entries).await.expect("append");
     flushed.await.expect("flush");
@@ -34,7 +34,12 @@ async fn rotated_purged(root: &Root, last: u64, purge: Option<u64>) -> (CopyRoot
         .expect("open");
     fill(&opened.log, 1, 0, last).await;
     if let Some(purge) = purge {
-        let mut raft = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+        let mut raft = Log::on_frames(
+            opened.log.clone(),
+            Codec,
+            crate::raft_log::TailBudget::process(),
+        )
+        .expect("a Raft log");
         raft.purge(log_id(1, purge)).await.expect("purge");
     }
     opened.log.close().await.expect("close");
@@ -55,7 +60,7 @@ async fn rotated_purged(root: &Root, last: u64, purge: Option<u64>) -> (CopyRoot
 }
 
 /// `log` as the copy a group runs, whose first index reads `first`.
-fn current(log: &DiskLog, first: u64) -> CurrentCopy {
+fn current(log: &FrameStore, first: u64) -> CurrentCopy {
     CurrentCopy::new(log.clone(), None, Arc::new(move || first))
 }
 
@@ -78,9 +83,11 @@ async fn pass(root: &Root, current: &CurrentCopy) -> KeptReport {
 }
 
 /// Commit through `index`, written by `generation`, and wait for the save.
-async fn commit(log: &DiskLog, index: u64, generation: u64) {
+async fn commit(log: &FrameStore, index: u64, generation: u64) {
     log.save_committed(index, generation).await.expect("commit");
-    log.commit_offset_persisted().await;
+    while log.saved_committed_offset() < index + 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 pub(super) fn kept_dir(root: &Root) -> PathBuf {
@@ -191,7 +198,7 @@ async fn a_reopened_copy_reclaims_without_a_new_append() {
     fill(&new.log, 1, 0, 2).await;
     commit(&new.log, 2, 2).await;
     new.log.close().await.expect("close");
-    let reopened = DiskLog::open(root.shard_dir(), "t/ns/orders/0", config()).expect("reopen");
+    let reopened = super::frame_open(root.shard_dir(), "t/ns/orders/0").expect("reopen");
 
     let report = pass(&root, &current(&reopened, 0)).await;
     assert_eq!(report.reclaimed, vec![kept]);
@@ -205,7 +212,7 @@ async fn a_kept_copy_that_cannot_be_read_is_held() {
     let segment = std::fs::read_dir(&kept)
         .expect("kept")
         .map(|entry| entry.expect("entry").path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .find(|path| path.extension().is_some_and(|ext| ext == "frames"))
         .expect("a segment");
     let mut bytes = std::fs::read(&segment).expect("read");
     let at = bytes.len() / 3;
@@ -297,13 +304,13 @@ async fn a_held_pass_leaves_the_kept_directory_byte_for_byte() {
     let segment = std::fs::read_dir(&kept)
         .expect("kept")
         .map(|entry| entry.expect("entry").path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .find(|path| path.extension().is_some_and(|ext| ext == "frames"))
         .expect("a segment");
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&segment)
         .expect("open");
-    std::io::Write::write_all(&mut file, &[0xab; 64]).expect("tail");
+    std::io::Write::write_all(&mut file, &[0u8; 3]).expect("tail");
     drop(file);
     let (mut before, mut after) = (Vec::new(), Vec::new());
     snapshot(&kept, &mut before);
@@ -333,6 +340,8 @@ async fn a_kept_copy_is_held_while_the_commit_is_only_in_memory() {
     assert_eq!(report.wait_for(), Some(2));
     assert!(kept.is_dir());
 
+    // Back to what was saved, so the save below is a raise.
+    new.log.move_commit_offset_for_tests(0);
     commit(&new.log, 2, 1).await;
     let report = pass(&root, &copy).await;
     assert_eq!(report.reclaimed, vec![kept]);

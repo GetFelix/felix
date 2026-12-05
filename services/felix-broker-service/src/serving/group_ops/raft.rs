@@ -164,6 +164,7 @@ impl OnRaft {
         recheck: Duration,
         consumer: Option<&felix_broker::GroupConsumer>,
         visibility: Option<Duration>,
+        new_claims: felix_broker::ClaimsSetting,
     ) -> Result<Vec<GroupRecord>, ClientError> {
         let until = Instant::now() + wait;
         let mut first = true;
@@ -191,10 +192,14 @@ impl OnRaft {
                         Instant::now(),
                         consumer,
                         visibility,
+                        new_claims,
                         self.deadline(),
                     )
                     .await
                     .map_err(|err| {
+                        // A claim that may still commit only holds its
+                        // records until it lapses, so polling again is safe.
+                        let err = retryable_unsettled(err);
                         let moved = moved(&err);
                         (broker(err), moved)
                     })
@@ -234,7 +239,7 @@ impl OnRaft {
                 .groups
                 .ack(&self.key, offset, deadline)
                 .await
-                .map_err(retryable_ack),
+                .map_err(retryable_unsettled),
             Settle::Nack { delay, attempts } => {
                 self.groups
                     .nack_after(&self.key, offset, attempts, delay, Instant::now(), deadline)
@@ -331,6 +336,7 @@ impl OnRaft {
         publish_ctx: &PublishContext,
         start: StartPosition,
         if_new: bool,
+        new_claims: felix_broker::ClaimsSetting,
     ) -> Result<felix_broker::Seek, ClientError> {
         let earliest = self.log.readable_base();
         // The tail a client sees is the records' end (see `describe`); the
@@ -339,7 +345,7 @@ impl OnRaft {
         let latest = publish_ctx.engine.records_end(&self.shard, end);
         let offset = super::seek_offset(start, earliest, latest, self.key.shard)?;
         self.groups
-            .seek(&self.key, offset, if_new, self.deadline())
+            .seek(&self.key, offset, if_new, new_claims, self.deadline())
             .await
             .map_err(broker)
     }
@@ -373,6 +379,16 @@ impl OnRaft {
             .await
             .map_err(broker)
     }
+
+    pub(super) async fn configure(
+        &self,
+        claims: felix_broker::ClaimsSetting,
+    ) -> Result<felix_broker::ClaimsSetting, ClientError> {
+        self.groups
+            .configure(&self.key, claims, self.deadline())
+            .await
+            .map_err(broker)
+    }
 }
 
 /// A poll that failed. Only a later one whose leadership moved answers empty;
@@ -397,11 +413,12 @@ pub(super) fn moved(err: &BrokerError) -> bool {
     )
 }
 
-/// An ack whose entries may still commit, answered as retryable rather than
-/// outcome unknown: acking a record again is harmless (it writes nothing new,
-/// or an ack the table already holds), so the client resends it. The codes
-/// are the ones a read-index failure before the write gives.
-pub(super) fn retryable_ack(err: BrokerError) -> BrokerError {
+/// An ack or poll whose entries may still commit, answered as retryable
+/// rather than outcome unknown: acking a record again is harmless (it writes
+/// nothing new, or an ack the table already holds), and a claim nobody was
+/// told about only holds its records until it lapses, so the client resends
+/// it. The codes are the ones a read-index failure before the write gives.
+pub(super) fn retryable_unsettled(err: BrokerError) -> BrokerError {
     match err {
         BrokerError::WriteUnsettled {
             timed_out: true, ..

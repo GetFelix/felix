@@ -53,7 +53,7 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "telemetry")]
 use std::sync::atomic::Ordering;
 
-use crate::serving::quic::codec::FrameScratch;
+use crate::serving::quic::codec::{FrameScratch, FrameTooLarge};
 use anyhow::{Context, Result};
 use felix_broker::Broker;
 use felix_wire::Message;
@@ -174,12 +174,33 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                     .frame_cap(session.auth_ctx.is_some(), config.max_frame_bytes),
                 frame_scratch,
             ) => {
-                match frame? {
-                    Some(frame) => frame,
+                match frame {
+                    Ok(Some(frame)) => frame,
                     // EOF: the peer cleanly finished the control stream.
-                    None => {
+                    Ok(None) => {
                         graceful_close = true;
                         break;
+                    }
+                    // The body is unread, so the stream cannot go on; say
+                    // why before it closes. The writer flushes this first.
+                    // A stream that has not authenticated is told nothing.
+                    Err(err) => {
+                        let Some(too_large) = err
+                            .downcast_ref::<FrameTooLarge>()
+                            .filter(|_| session.auth_ctx.is_some())
+                        else {
+                            return Err(err);
+                        };
+                        send_control_error(
+                            &out_ack_tx,
+                            &out_ack_depth,
+                            &ack_throttle_tx,
+                            &ack_timeout_state,
+                            &cancel_tx,
+                            ClientError::frame_too_large(too_large.length, too_large.limit),
+                        )
+                        .await?;
+                        return Ok(false);
                     }
                 }
             }
@@ -871,6 +892,30 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                 )
                 .await?
             }
+            Message::GroupConfigure {
+                tenant_id,
+                namespace,
+                stream,
+                shard,
+                group,
+                claims,
+                request_id,
+            } => {
+                group::group_admin(
+                    &cx,
+                    &mut session,
+                    group::GroupTarget {
+                        tenant_id,
+                        namespace,
+                        stream,
+                        shard,
+                        group,
+                    },
+                    group::GroupAdmin::Configure { claims },
+                    request_id,
+                )
+                .await?
+            }
             Message::CachePutIf {
                 tenant_id,
                 namespace,
@@ -1120,6 +1165,7 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
             | Message::GroupPosition { .. }
             | Message::GroupInfo { .. }
             | Message::GroupDeleted { .. }
+            | Message::GroupConfigured { .. }
             | Message::GroupExtended { .. }
             | Message::CacheValue { .. }
             | Message::CacheOk { .. }

@@ -24,8 +24,10 @@ mod tracker;
 
 pub use cursors::ConsumerGroups;
 pub use dead_letters::DeadLetters;
-pub use entry::{ClaimHolder, Claims, CreatedBy, CreationToken, GroupEntry, GroupOp};
-pub use raft::{FreshGroups, GroupConsensus, Proposed, RaftGroups};
+pub use entry::{
+    ClaimHolder, Claims, ClaimsSetting, CreatedBy, CreationToken, GroupEntry, GroupOp,
+};
+pub use raft::{Fenced, FreshGroups, GroupConsensus, Proposed, RaftGroups};
 pub use reader::{Claimed, GroupKey, GroupReader, GroupSnapshot, Seek};
 pub use table::{ClaimState, Folded, GroupState, GroupTable, ShardGroups, TableRefused};
 pub use tracker::GroupConsumer;

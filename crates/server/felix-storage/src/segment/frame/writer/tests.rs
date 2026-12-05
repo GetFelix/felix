@@ -1,6 +1,7 @@
 use tempfile::tempdir;
 
 use super::*;
+use crate::segment::frame::Frame;
 use crate::segment::frame::scan::scan_frames;
 use crate::segment::frame::tests::{blank, data, segment_header};
 use crate::segment::scan::TailRepair;
@@ -27,6 +28,43 @@ fn a_new_segment_reserves_blocks_without_growing_the_file() {
         FRAME_SEGMENT_HEADER_LEN
     );
     assert_eq!(writer.synced_bytes(), FRAME_SEGMENT_HEADER_LEN);
+}
+
+/// **A segment reserves a little at first and more as it fills**, as a
+/// record segment does, so a broker with many quiet shards does not hold a
+/// whole segment of blocks for each. The append only hands each step out;
+/// the caller applies it off the append path.
+#[test]
+fn a_reservation_doubles_as_the_frames_pass_half_of_it() {
+    let dir = tempdir().expect("dir");
+    let mut writer = FrameWriter::create(
+        &dir.path().join("a.log"),
+        &dir.path().join("a.index"),
+        segment_header(1, 0),
+        64,
+        64,
+    )
+    .expect("create")
+    .reserve_up_to(1024);
+    assert_eq!(writer.reserved_bytes(), 64);
+    let mut index = 1;
+    let mut steps = 0;
+    while writer.reserved_bytes() < 1024 {
+        let before = writer.reserved_bytes();
+        writer.append(&[data(index, index - 1, 1)]).expect("append");
+        index += 1;
+        let handed = writer.take_extensions();
+        if writer.reserved_bytes() > before {
+            assert_eq!(handed.len(), 1, "one step per growth");
+            assert!(writer.reserved_bytes() >= 2 * before.min(1024 / 2));
+            steps += 1;
+        } else {
+            assert!(handed.is_empty());
+        }
+        assert!(index < 1000, "the reservation stopped growing");
+    }
+    assert!(steps >= 2, "grew in steps, not at once");
+    assert_eq!(writer.reserved_bytes(), 1024, "never past the limit");
 }
 
 #[test]

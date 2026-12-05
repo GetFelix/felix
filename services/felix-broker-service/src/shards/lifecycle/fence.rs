@@ -51,8 +51,6 @@ pub struct ShardFence {
     /// Woken on every new routing view and every recorded open error, for
     /// writes held while their shard moves or opens.
     changed: Notify,
-    /// Shards [`crate::shards::memory`] serves. Replication never walks them.
-    in_memory: RwLock<felix_common::random::HashSet<ShardKey>>,
     /// Tests only: see [`Self::lapse_lease_at_answer`].
     #[cfg(test)]
     lapse_at_answer: std::sync::atomic::AtomicBool,
@@ -63,19 +61,6 @@ impl ShardFence {
     /// at startup, before any shard is opened; a second call is ignored.
     pub fn bind_lease(&self, lease: Arc<LeaseState>) {
         let _ = self.lease.set(lease);
-    }
-
-    /// Hand `key` to [`crate::shards::memory`]: no replication pass reports
-    /// it or fences it.
-    pub(crate) fn serve_in_memory(&self, key: &ShardKey) {
-        if !self.in_memory.read().contains(key) {
-            self.in_memory.write().insert(key.clone());
-        }
-    }
-
-    /// Keep only the in-memory shards `keep` names.
-    pub(crate) fn retain_in_memory(&self, keep: impl Fn(&ShardKey) -> bool) {
-        self.in_memory.write().retain(|key| keep(key));
     }
 
     /// The lease bound with [`Self::bind_lease`], if any.
@@ -194,27 +179,6 @@ impl ShardFence {
         }
     }
 
-    /// Refuse the answer of every write admitted to `key` at `generation` or
-    /// below that has not been answered yet. A closing in-memory shard calls
-    /// this once its wait for in-flight writes is over, before it reports the
-    /// shard closed, so no write of the old owner is answered once a
-    /// successor may be serving.
-    pub(crate) fn abandon(&self, key: &ShardKey, generation: u64) {
-        if let Some(gate) = self.gates.read().get(key) {
-            gate.abandoned_below
-                .fetch_max(generation.saturating_add(1), SeqCst);
-        }
-    }
-
-    /// Whether a write admitted to `key` at `generation` may still be
-    /// answered: false once [`Self::abandon`] covered it.
-    pub fn answerable(&self, key: &ShardKey, generation: u64) -> bool {
-        self.gates
-            .read()
-            .get(key)
-            .is_none_or(|gate| generation >= gate.abandoned_below.load(SeqCst))
-    }
-
     /// Refuse to acknowledge a write once the lease has lapsed, read against
     /// the clock. The write may already be in the log, so the refusal
     /// reports its outcome as unknown.
@@ -283,29 +247,35 @@ pub fn enter(
 ) -> Result<Option<FenceGuard>, Fenced> {
     match (ingress, key) {
         (None, _) => Ok(None),
+        // The engine's memory group is the gate: it reads the lease and the
+        // generation itself. Refused here only with the reason the fence
+        // would give, so a client sees the same answer.
+        (Some(ingress), Some(key)) if let Some(reads) = ingress.engine_memory_reads(key) => {
+            match reads {
+                Ok(_) => Ok(None),
+                Err(felix_replication::raft::MemoryRefusal::LeaseLapsed) => {
+                    Err(Fenced::LeaseLapsed)
+                }
+                Err(_) => Err(Fenced::NotServing),
+            }
+        }
         (Some(ingress), Some(key)) => ingress.fence().admit(key, generation).map(Some),
         (Some(_), None) => Err(Fenced::NotServing),
     }
 }
 
-/// Refuse a successful `result` for a write admitted to `key` at `generation`
-/// if the shard was closed and abandoned since (see [`ShardFence::abandon`]),
-/// or if the lease lapsed since the claim (see [`ShardFence::answer_lease`]).
-/// Called right before the answer goes out. Nothing to check on a
-/// single-node broker.
+/// Refuse a successful `result` for a write if the lease lapsed since the
+/// claim (see [`ShardFence::answer_lease`]). Called right before the answer
+/// goes out. Nothing to check on a single-node broker.
 pub fn answer<T, E: From<Fenced> + From<CommitError>>(
     ingress: Option<&IngressRouter>,
     key: Option<&ShardKey>,
-    generation: u64,
     result: Result<T, E>,
 ) -> Result<T, E> {
-    let (Some(ingress), Some(key), Ok(_)) = (ingress, key, &result) else {
+    let (Some(ingress), Some(_), Ok(_)) = (ingress, key, &result) else {
         return result;
     };
     let fence = ingress.fence();
-    if !fence.answerable(key, generation) {
-        return Err(Fenced::NotServing.into());
-    }
     // The claim checked the lease, but the write can take any time to become
     // durable. A broker that lost the lease meanwhile may already have been
     // replaced, and the new owner's history does not hold this write.
@@ -405,8 +375,6 @@ struct Gate {
     open_at: AtomicU64,
     in_flight: AtomicUsize,
     idle: Notify,
-    /// Writes admitted below this generation are not answered. Only rises.
-    abandoned_below: AtomicU64,
 }
 
 impl Default for Gate {
@@ -415,7 +383,6 @@ impl Default for Gate {
             open_at: AtomicU64::new(CLOSED),
             in_flight: AtomicUsize::new(0),
             idle: Notify::new(),
-            abandoned_below: AtomicU64::new(0),
         }
     }
 }

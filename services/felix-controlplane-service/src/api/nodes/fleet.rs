@@ -63,7 +63,7 @@ pub(crate) struct FinalizeQuery {
     ),
     responses(
         (status = 200, description = "Enabled, or with dry_run the preview", body = FleetFinalizeResponse),
-        (status = 409, description = "A serving broker does not support it, none is serving, a feature it needs is not enabled yet, or it is a capability report such as peer_election, start_holders or non_voting")
+        (status = 409, description = "A serving broker does not support it, none is serving, a feature it needs is not enabled yet, a control-plane member is too old for it, or it is a capability report such as peer_election, start_holders or non_voting")
     )
 )]
 /// Enable a fleet feature. One-way: once enabled, a broker without the

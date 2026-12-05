@@ -53,6 +53,7 @@ FelixRaftReformBatchKeptTwoReformsNoEarlier  past three hours on a CI runner, no
 FelixRaftReformBatchKeptOldKept  past three hours on a CI runner, no violation at 165M distinct (dispatch 46104122614)
 FelixRaftReformBatchKeptOldKeptNoEarlier  past three hours on a CI runner, no violation at 185M distinct (dispatch 46104122614)
 FelixRaftReformKeptPurge  runs past four hours on a CI runner (172M distinct states to depth 19, no violation, dispatch 46336875614); KeptPurgeSmall is its bounded twin
+FelixRaftGroupsTransferOps  runs past a CI runner's six hours (263M distinct, run 47060477205); TransferOpsSmall is its bounded twin
 FelixRaftReplaceDrift  runs past a CI runner's six hours (710M distinct, 264M queued, run 47000830385)
 FelixRaftPlacementSameIdGhostTwoTerms  two-term scope of SameIdGhost; state count and run time not measured yet, no result to register
 FelixRaftPlacementSameIdGhostUnrecordedTwoTerms  two-term scope of SameIdGhostUnrecorded; state count and run time not measured yet, no result to register

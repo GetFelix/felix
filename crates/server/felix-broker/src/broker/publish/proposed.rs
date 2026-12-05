@@ -153,15 +153,13 @@ impl Broker {
     /// [`Self::propose_publish`] for a conditional publish: one record that
     /// must be written at offset `expected`.
     ///
-    /// The engine writes the record wherever its turn falls, and `propose`
-    /// must have it store a blank entry in place of the record when that is
-    /// not `expected`, decided where the leader appends it, at the entry's
-    /// final index, and copied by followers. Such a batch is
-    /// never delivered, and [`ProposedPublish::complete`] answers it with
-    /// `mismatch` given the offset after it, the shard's next offset once
-    /// the blank is written. It is answered only once committed, so the
-    /// outcome is the group's. See `docs/per-shard-raft.md`, "Conditional
-    /// publishes".
+    /// `propose` must keep the record off any offset other than `expected`.
+    /// An engine that refuses it before appending fails it with
+    /// [`ProposalFailed::refused`]: it takes no offset and is answered with
+    /// that error. One that stores a blank in place of the record commits
+    /// it, and [`ProposedPublish::complete`] answers it with `mismatch`
+    /// given the offset after the blank. Either way the batch is never
+    /// delivered. See `docs/per-shard-raft.md`, "Conditional publishes".
     ///
     /// Several records must land at `expected` and the offsets after it, all
     /// or none: each is a conditional piece naming its place, so a cut
@@ -798,7 +796,8 @@ async fn in_view_driving(mut in_view: oneshot::Receiver<()>, release: &mut Optio
 ///
 /// A batch the engine gave up on still takes its turn, as a gap: its
 /// records may have committed, so the replay ring restarts above it and a
-/// reader resuming below it reads the log, never a ring that skips it.
+/// reader resuming below it reads the log, never a ring that skips it. One
+/// it refused before appending any of it takes its turn holding nothing.
 /// A trim's floor, and who is told once it reaches the ring.
 pub(in crate::broker) struct HeldTrim {
     pub(in crate::broker) before: u64,
@@ -885,7 +884,11 @@ async fn finish<E>(
             gap: false,
             gap_end: None,
             blanks: 0,
+            refused: false,
         },
+        // Refused before anything was appended: no offset to hold, and no
+        // record a resuming reader could miss in the ring.
+        (Err(failed), _) if failed.refused && failed.written_end.is_none() => HeldBatch::refused(),
         (Err(failed), _) => HeldBatch::gap(failed.written_end),
         (Ok(at), None) => HeldBatch::gap(Some(at.end)),
     };

@@ -20,7 +20,8 @@ const SERVED_FEATURES_HI: u32 = felix_wire::FEATURE_INSPECT
     | felix_wire::FEATURE_EXPLICIT_SHARD
     | felix_wire::FEATURE_HEAD_TRIM
     | felix_wire::FEATURE_SUBSCRIBE_END
-    | felix_wire::FEATURE_ACK_DURABILITY;
+    | felix_wire::FEATURE_ACK_DURABILITY
+    | felix_wire::FEATURE_LEADER_CLAIMS;
 
 // One parameter per field `Auth` offers.
 #[allow(clippy::too_many_arguments)]
@@ -103,7 +104,6 @@ pub(super) async fn authenticate(
                 (publish_ctx.publish_window > 0).then_some(publish_ctx.publish_window);
             if let Some(window) = publish_window {
                 session.ack_order.enable();
-                session.ack_order.answer_on_completion();
                 session.publish_window = Some(std::sync::Arc::new(tokio::sync::Semaphore::new(
                     window as usize,
                 )));

@@ -11,8 +11,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use clap::{Args, Subcommand};
-use felix_client::{GroupInfo, GroupPollOptions, GroupPosition, GroupRecord, StartPosition};
+use clap::{Args, Subcommand, ValueEnum};
+use felix_client::{
+    GroupClaims, GroupInfo, GroupPollOptions, GroupPosition, GroupRecord, StartPosition,
+};
 use serde_json::{Value, json};
 
 use crate::cli::Confirm;
@@ -48,9 +50,9 @@ pub(crate) enum GroupCommand {
     #[command(
         long_about = "Show, for each shard, the offset GROUP has finished up to, the \
                       shard's tail, the lag between them, records handed out and not \
-                      settled, records owed again, and dead letters. In-flight and owed \
-                      counts are the leader's memory and start from zero after a leader \
-                      change.",
+                      settled, records owed again, dead letters, and how the group holds \
+                      its claims. In-flight and owed counts are the leader's memory and \
+                      start from zero after a leader change.",
         after_long_help = "Examples:
   felixctl group describe orders billing
   felixctl group describe orders billing --shard 0 --json"
@@ -81,6 +83,27 @@ pub(crate) enum GroupCommand {
         to: StartArg,
         #[command(flatten)]
         confirm: Confirm,
+    },
+    /// Set how a group holds its claims
+    #[command(
+        long_about = "Set how GROUP holds its claims on every shard, or on --shard. \
+                      `durable` writes each claim and extension to the shard's log before \
+                      answering, so a new leader keeps them and two consumers never hold \
+                      one record. `leader` keeps them in the leader's memory, which saves \
+                      a write on every poll; after a leader change the records it had \
+                      handed out are delivered again. A group never configured is \
+                      `leader`. The setting stays through a seek or a delete. Needs the \
+                      group.manage permission.",
+        after_long_help = "Examples:
+  felixctl group configure orders billing --claims durable
+  felixctl group configure orders billing --claims leader --shard 2"
+    )]
+    Configure {
+        #[command(flatten)]
+        target: Target,
+        /// How the group holds its claims
+        #[arg(long, value_name = "MODE")]
+        claims: ClaimsArg,
     },
     /// Delete a group
     #[command(
@@ -227,6 +250,24 @@ pub(crate) enum DeadLetterCommand {
         #[command(flatten)]
         confirm: Confirm,
     },
+}
+
+/// `--claims`: how a group holds its claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ClaimsArg {
+    /// Each claim is written to the log; a new leader keeps it
+    Durable,
+    /// Claims live in the leader's memory; a new leader hands them out again
+    Leader,
+}
+
+impl From<ClaimsArg> for GroupClaims {
+    fn from(arg: ClaimsArg) -> Self {
+        match arg {
+            ClaimsArg::Durable => GroupClaims::Durable,
+            ClaimsArg::Leader => GroupClaims::Leader,
+        }
+    }
 }
 
 /// A group, and the shards a command covers.
@@ -402,6 +443,40 @@ pub(crate) async fn run(
                 rows.push((shard, position));
             }
             print_positions(out, target, "moved", &rows)
+        }
+        GroupCommand::Configure { target, claims } => {
+            let mut rows = Vec::new();
+            for shard in shards_for(&broker, target, StartPosition::Latest).await? {
+                let set = broker
+                    .cluster
+                    .group_configure(
+                        &broker.tenant,
+                        &broker.namespace,
+                        &target.stream,
+                        shard,
+                        &target.group,
+                        (*claims).into(),
+                    )
+                    .await
+                    .with_context(|| format!("configure {} on shard {shard}", target.group))?;
+                rows.push((shard, set));
+            }
+            if out.json {
+                let shards: Vec<Value> = rows
+                    .iter()
+                    .map(|(shard, set)| json!({ "shard": shard, "claims": claims_text(*set) }))
+                    .collect();
+                return out.json_value(&json!({
+                    "stream": target.stream,
+                    "group": target.group,
+                    "shards": shards,
+                }));
+            }
+            let rows = rows
+                .iter()
+                .map(|(shard, set)| vec![shard.to_string(), claims_text(*set).to_string()])
+                .collect();
+            out.text(&table(&["SHARD", "CLAIMS"], rows))
         }
         GroupCommand::Rm { target, .. } => {
             let scope = rm_scope(target);
@@ -806,7 +881,16 @@ pub(crate) fn info_json(shard: u32, info: &GroupInfo) -> Value {
         "in_flight": info.in_flight,
         "owed": info.owed,
         "dead_letters": info.dead_letters,
+        "claims": claims_text(info.claims),
     })
+}
+
+/// The setting as `--claims` spells it.
+pub(crate) fn claims_text(claims: GroupClaims) -> &'static str {
+    match claims {
+        GroupClaims::Durable => "durable",
+        GroupClaims::Leader => "leader",
+    }
 }
 
 pub(crate) fn describe_table(infos: &[(u32, GroupInfo)]) -> String {
@@ -822,6 +906,7 @@ pub(crate) fn describe_table(infos: &[(u32, GroupInfo)]) -> String {
                 info.in_flight.to_string(),
                 info.owed.to_string(),
                 info.dead_letters.to_string(),
+                claims_text(info.claims).to_string(),
             ]
         })
         .collect();
@@ -834,6 +919,7 @@ pub(crate) fn describe_table(infos: &[(u32, GroupInfo)]) -> String {
             "IN_FLIGHT",
             "OWED",
             "DEAD_LETTERS",
+            "CLAIMS",
         ],
         rows,
     )

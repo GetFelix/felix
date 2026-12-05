@@ -489,7 +489,8 @@ fn publish_width_is_the_third_extended_bit() {
                 | crate::FEATURE_LEASE_TOKEN
                 | crate::FEATURE_PUBLISH_ANSWER_ON_COMPLETION
                 | crate::FEATURE_SUBSCRIBE_END
-                | crate::FEATURE_ACK_DURABILITY),
+                | crate::FEATURE_ACK_DURABILITY
+                | crate::FEATURE_LEADER_CLAIMS),
         crate::FEATURE_INSPECT | crate::FEATURE_STREAM_DELETED | crate::FEATURE_PUBLISH_WIDTH
     );
     assert_eq!(
@@ -526,6 +527,7 @@ fn head_trim_is_the_fifth_extended_bit() {
             | crate::FEATURE_PUBLISH_ANSWER_ON_COMPLETION
             | crate::FEATURE_SUBSCRIBE_END
             | crate::FEATURE_ACK_DURABILITY
+            | crate::FEATURE_LEADER_CLAIMS
     );
     assert_eq!(
         crate::answer_features(crate::KNOWN_FEATURES, crate::FEATURE_HEAD_TRIM, 0),
@@ -584,6 +586,23 @@ fn ack_durability_is_the_ninth_extended_bit() {
     assert_ne!(crate::KNOWN_FEATURES_HI & crate::FEATURE_ACK_DURABILITY, 0);
     assert_eq!(
         crate::answer_features(crate::KNOWN_FEATURES, crate::FEATURE_ACK_DURABILITY, 0),
+        (crate::KNOWN_FEATURES, None)
+    );
+}
+
+/// Leader-held claims for new groups are the tenth extended bit. They stay
+/// out of the client baseline, so a client that predates them is still let in
+/// and its new groups keep durable claims.
+#[test]
+fn leader_claims_is_the_tenth_extended_bit() {
+    assert_eq!(crate::FEATURE_LEADER_CLAIMS, 0x0000_0200);
+    assert_ne!(crate::KNOWN_FEATURES_HI & crate::FEATURE_LEADER_CLAIMS, 0);
+    assert_eq!(
+        crate::CLIENT_BASELINE_FEATURES_HI & crate::FEATURE_LEADER_CLAIMS,
+        0
+    );
+    assert_eq!(
+        crate::answer_features(crate::KNOWN_FEATURES, crate::FEATURE_LEADER_CLAIMS, 0),
         (crate::KNOWN_FEATURES, None)
     );
 }

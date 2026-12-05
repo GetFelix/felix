@@ -16,7 +16,21 @@ use crate::engine::{CommitError, EngineHost, Written};
 
 /// What a runtime told its host, in order.
 #[derive(Default)]
-struct Told(parking_lot::Mutex<Vec<(&'static str, u64)>>);
+/// With a group in `.1`, its hand-over steps that group down, as a flush
+/// whose outcome is unknown does.
+struct Told(
+    Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>,
+    std::sync::OnceLock<Arc<group::Group>>,
+);
+
+/// A hand-over's guard, which notes when it is dropped.
+struct Unfence(Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>, u64);
+
+impl Drop for Unfence {
+    fn drop(&mut self) {
+        self.0.lock().push(("unfenced", self.1));
+    }
+}
 
 impl Told {
     fn all(&self) -> Vec<(&'static str, u64)> {
@@ -31,6 +45,23 @@ impl EngineHost for Told {
 
     fn deposed(&self, _key: &ShardKey, generation: u64) {
         self.0.lock().push(("deposed", generation));
+    }
+
+    fn handing_over(
+        &self,
+        _key: &ShardKey,
+        generation: u64,
+        _deadline: std::time::Instant,
+    ) -> crate::engine::HandOver {
+        self.0.lock().push(("handing_over", generation));
+        let told = Arc::clone(&self.0);
+        let steps_down = self.1.get().cloned();
+        Box::pin(async move {
+            if let Some(group) = steps_down {
+                group.step_down_in(generation).await;
+            }
+            Box::new(Unfence(told, generation)) as Box<dyn Send>
+        })
     }
 }
 
@@ -838,6 +869,51 @@ async fn a_transfer_about_to_start_closes_the_shard() {
     led.cluster.stop().await;
 }
 
+/// **A planned transfer hands the term over while the shard is open, and
+/// the host's fence comes down only once the term is closed.** A consumer
+/// group serves nothing in between that its flush did not write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_transfer_hands_over_before_the_term_closes() {
+    let mut led = led().await;
+    let follower = led.followers().next().expect("a follower");
+    let (group, to) = member_of(&led, &follower);
+    assert_eq!(group.transfer_in(led.term, to).await, Some(led.term));
+    let term = led.term;
+    assert_eq!(
+        led.told()[..4],
+        [
+            ("opened", term),
+            ("handing_over", term),
+            ("deposed", term),
+            ("unfenced", term),
+        ]
+    );
+    led.cluster.stop().await;
+}
+
+/// **A term a failed flush already gave up is not asked for again.** The
+/// hand-over's write failing with an unknown outcome steps the leader down,
+/// which asks a successor; the planned transfer then asks nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hand_over_that_stepped_down_asks_no_transfer() {
+    let mut led = led().await;
+    let follower = led.followers().next().expect("a follower");
+    let (group, to) = member_of(&led, &follower);
+    let _ = led.hosts[&*led.leader.broker].1.set(Arc::clone(&group));
+    assert_eq!(group.transfer_in(led.term, to).await, None);
+    let term = led.term;
+    assert_eq!(
+        led.told()[..4],
+        [
+            ("opened", term),
+            ("handing_over", term),
+            ("deposed", term),
+            ("unfenced", term),
+        ]
+    );
+    led.cluster.stop().await;
+}
+
 /// The leader's group and the member of the follower `broker`.
 fn member_of(led: &Led, broker: &str) -> (Arc<group::Group>, MemberId) {
     let runtime = led.cluster.runtime(&led.leader.broker);
@@ -1522,8 +1598,9 @@ async fn a_member_resuming_inside_a_batch_reads_it_back_from_its_log() {
         headers: None,
     };
     let cond = |position| RecordMark::CondPiece(CondPiece { position, len: 3 });
-    log.append_at_generation_for_tests(
-        &[
+    log.append_for_tests(
+        0,
+        vec![
             mark(RecordMark::GenerationStart),
             mark(RecordMark::None),
             mark(cond(0)),
@@ -1533,7 +1610,9 @@ async fn a_member_resuming_inside_a_batch_reads_it_back_from_its_log() {
     )
     .await
     .expect("append");
-    drop(log);
+    // Closed, not dropped: a spare segment still being built holds the
+    // store, and with it the directory's lock.
+    log.close().await.expect("close");
     let opened = stream_machine(dir.path()).await;
     let mut receiver = opened.machine;
     receiver
@@ -1587,7 +1666,7 @@ async fn propose_at(engine: &RaftEngine, at: u64, records: usize) -> Written {
         commit: false,
         records: vec![record; records],
         ack: AckAt::Flushed,
-        term: None,
+        term: engine.open_term(&shard(0)),
         producer: None,
         publisher: None,
     };

@@ -334,15 +334,11 @@ impl Cluster for BrokerCluster {
                 self.quorum_timeout,
             )
             .await;
-        fence::answer(
-            serving.map(|ingress| &**ingress),
-            key.as_ref(),
-            generation,
-            committed,
-        )
-        .map_err(|err| match err.downcast_ref::<CommitError>() {
-            Some(CommitError::TimedOut { .. }) => WriteError::QuorumTimeout,
-            _ => WriteError::LeadershipLost,
+        fence::answer(serving.map(|ingress| &**ingress), key.as_ref(), committed).map_err(|err| {
+            match err.downcast_ref::<CommitError>() {
+                Some(CommitError::TimedOut { .. }) => WriteError::QuorumTimeout,
+                _ => WriteError::LeadershipLost,
+            }
         })
     }
 

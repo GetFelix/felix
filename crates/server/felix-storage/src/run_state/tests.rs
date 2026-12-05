@@ -271,6 +271,36 @@ fn a_watched_directory_forgets_its_boot_on_poison() {
     );
 }
 
+/// A test binary runs many brokers in one process. A poison reaches the root
+/// it is under, and every root only when it is under none of them.
+#[cfg(not(feature = "sim"))]
+#[test]
+fn a_poison_reaches_only_the_roots_it_is_under() {
+    use std::path::PathBuf;
+    let (one, two) = (PathBuf::from("/b/one"), PathBuf::from("/b/two"));
+    let watched = [one.clone(), two.clone()];
+    let shard = one.join("shards/s0");
+    assert!(poison_reaches(&one, &shard, &watched));
+    assert!(!poison_reaches(&two, &shard, &watched));
+    let elsewhere = PathBuf::from("/b/elsewhere/s0");
+    assert!(poison_reaches(&one, &elsewhere, &watched));
+    assert!(poison_reaches(&two, &elsewhere, &watched));
+}
+
+/// A poison under a watched root forgets that root's boot.
+#[cfg(not(feature = "sim"))]
+#[test]
+fn a_poison_under_a_root_forgets_its_boot() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut fresh = counter(0);
+    let id = begin_in(root.path(), ON_COMMIT, BOOT, &mut fresh).id;
+    watch_poison(root.path());
+    let shard = root.path().join("shards/s0");
+    crate::disk_log::note_lost_durability(&shard);
+    forget_watched(&shard);
+    assert_eq!(read(root.path(), id).expect("read"), relaxed_crash(None));
+}
+
 /// The brokers of a simulation share one process, so a poisoned log forgets
 /// the boot of its own broker's root only. Another broker's strict run, then
 /// or later, still keeps its id after a crash, until its own log is poisoned.
@@ -1432,26 +1462,28 @@ fn a_start_removes_the_retired_copy_trust_files_unread() {
     }
 }
 
-/// **A start on a root that still holds hybrid shard data leaves its
-/// `copy-trust` files as they are**: the broker refuses that root, and a
-/// rollback to 0.7 needs the marks in them.
+/// **A start on a root that still holds hybrid shard data, in any store,
+/// leaves its `copy-trust` files as they are**: the broker refuses that root,
+/// and a rollback to 0.7 needs the marks in them.
 #[cfg(feature = "raft")]
 #[test]
 fn a_start_on_a_hybrid_root_keeps_the_copy_trust_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let shard = dir.path().join("t_ns_s_0");
-    std::fs::create_dir_all(&shard).expect("shard");
-    std::fs::write(shard.join("00000000000000000000.log"), b"x").expect("segment");
-    let mut fresh = counter(0);
-    let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
-    mark_clean(dir.path(), begun.id).expect("stop");
-    let record = b"copy_trust\nunkept all\n";
-    for name in RETIRED_FILE_NAMES {
-        std::fs::write(dir.path().join(name), record).expect("write");
-    }
-    begin_on(dir.path(), PERIODIC, &mut fresh);
-    for name in RETIRED_FILE_NAMES {
-        let kept = std::fs::read(dir.path().join(name)).expect("kept");
-        assert_eq!(kept, record, "{name}");
+    for store in ["", "caches", "groups", "dead-letters", "counters"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard = dir.path().join(store).join("t_ns_s_0");
+        std::fs::create_dir_all(&shard).expect("shard");
+        std::fs::write(shard.join("00000000000000000000.log"), b"x").expect("segment");
+        let mut fresh = counter(0);
+        let begun = begin_on(dir.path(), PERIODIC, &mut fresh);
+        mark_clean(dir.path(), begun.id).expect("stop");
+        let record = b"copy_trust\nunkept all\n";
+        for name in RETIRED_FILE_NAMES {
+            std::fs::write(dir.path().join(name), record).expect("write");
+        }
+        begin_on(dir.path(), PERIODIC, &mut fresh);
+        for name in RETIRED_FILE_NAMES {
+            let kept = std::fs::read(dir.path().join(name)).expect("kept");
+            assert_eq!(kept, record, "{store:?}: {name}");
+        }
     }
 }

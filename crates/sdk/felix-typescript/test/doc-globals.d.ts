@@ -4,7 +4,7 @@
 
 declare const token: string;
 declare const caFile: string;
-declare const oidcToken: string;
+declare function getOidcToken(): Promise<string>;
 declare const aliceToken: string;
 declare const addrs: string[];
 declare const tenantId: string;

@@ -5,6 +5,8 @@
 
 pub(crate) mod fake_link;
 pub(crate) mod leader;
+#[cfg(feature = "raft")]
+pub(crate) mod memory_groups;
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};

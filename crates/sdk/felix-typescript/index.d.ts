@@ -195,6 +195,11 @@ export interface ErrorDetail {
    * `retry` for a shard that is `moving`.
    */
   retry_after_ms?: number;
+  /**
+   * For `limit_exceeded` with reason `frame_too_large`: the broker's frame
+   * limit, in bytes.
+   */
+  limit_bytes?: number;
 }
 
 /** Base class for every error this client raises. */
@@ -287,12 +292,6 @@ export declare class NotOnOwningShardError extends CommitError {
 export declare class EventCountError extends CommitError {
   readonly count: number;
 }
-
-/**
- * A head trim was refused before it was sent: the broker does not support
- * them. Retrying will not help.
- */
-export declare class TrimError extends FelixError {}
 
 /**
  * The broker would not append an idempotent publish, and said why. Nothing was
@@ -754,6 +753,12 @@ export declare class SubscriptionHandle {
    * once `nextEvent` returns `null`; there is nothing to resubscribe to.
    */
   readonly streamDeleted: boolean;
+  /**
+   * Whether a subscription opened with `end` delivered every record below it.
+   * Check it once `nextEvent` returns `null`: `false` means it stopped short,
+   * and a new range from the offset after the last event picks it up.
+   */
+  readonly reachedEnd: boolean;
   /**
    * The next record, or `null` once the subscription has ended.
    *
@@ -1224,8 +1229,7 @@ export declare class Client {
   /**
    * Publish `payloads` (at least one) as one batch to the named shard, rather
    * than the shard a key would hash to. A shard the stream does not have is
-   * refused with `invalid_request` and nothing is written; a broker that does
-   * not answer `EXT_PUBLISH_SHARD` rejects the call without sending anything.
+   * refused with `invalid_request` and nothing is written.
    * Resolves to the batch's first log offset, or `null` as `publish` does.
    */
   publishOnShard(
@@ -1251,6 +1255,12 @@ export declare class Client {
    *
    * A subscription reads **one shard**: `shard`, which is shard 0 by default.
    * `subscribeSharded` is what reads the whole stream.
+   *
+   * `end` bounds it: the subscription delivers every record below `end` (the
+   * offset after the last one wanted) and then ends with `reachedEnd` true.
+   * It needs a durable stream. A bounded subscription is not followed to a
+   * new owner: if it ends with `reachedEnd` false, subscribe again from the
+   * offset after the last event.
    */
   subscribe(
     tenantId: string,
@@ -1258,6 +1268,7 @@ export declare class Client {
     stream: string,
     start?: StartPosition,
     shard?: number,
+    end?: bigint,
   ): Promise<SubscriptionHandle>;
 
   /**
@@ -1470,10 +1481,8 @@ export declare class Client {
    * when the tail matches. Needs `stream.trim`, and a durable stream without
    * atomic commits.
    *
-   * Rejects with a `TrimError`, sending nothing, when the broker does not
-   * support head trims. A trim that timed out rejects with an
-   * `OutcomeUnknownError`: it may have landed, and sending it again then
-   * resolves with the current tail.
+   * A trim that timed out rejects with an `OutcomeUnknownError`: it may have
+   * landed, and sending it again then resolves with the current tail.
    */
   trimBefore(
     tenantId: string,

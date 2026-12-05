@@ -38,6 +38,14 @@ fn every_op() -> Vec<GroupOp> {
                     records: vec![(4, 5)],
                 },
             },
+            GroupOp::Attempts {
+                cre,
+                records: vec![(7, 2), (9, 4)],
+            },
+            GroupOp::Attempts {
+                cre,
+                records: Vec::new(),
+            },
         ]);
     }
     ops.extend([
@@ -50,6 +58,12 @@ fn every_op() -> Vec<GroupOp> {
             if_new: true,
         },
         GroupOp::Delete,
+        GroupOp::Configure {
+            claims: ClaimsSetting::Leader,
+        },
+        GroupOp::Configure {
+            claims: ClaimsSetting::Durable,
+        },
     ]);
     ops
 }
@@ -116,6 +130,49 @@ fn the_layout_is_the_documented_one() {
         op: GroupOp::Delete,
     };
     assert_eq!(delete.encode()[..], [1, 6, 0, 0, 0, 1, b'g']);
+
+    let configure = GroupEntry {
+        group: "g".to_owned(),
+        op: GroupOp::Configure {
+            claims: ClaimsSetting::Durable,
+        },
+    };
+    assert_eq!(configure.encode()[..], [1, 9, 0, 0, 0, 1, b'g', 1]);
+
+    let attempts = GroupEntry {
+        group: "g".to_owned(),
+        op: GroupOp::Attempts {
+            cre: token(CreatedBy::Hydrate),
+            records: vec![(7, 2)],
+        },
+    };
+    let mut want = vec![1, 10, 0, 0, 0, 1, b'g'];
+    want.extend(3u64.to_be_bytes());
+    want.extend(41u64.to_be_bytes());
+    want.push(0);
+    want.extend(1u32.to_be_bytes());
+    want.extend(7u64.to_be_bytes());
+    want.extend(2u32.to_be_bytes());
+    assert_eq!(attempts.encode()[..], want[..]);
+}
+
+/// An attempts entry with offsets out of order, and a configure with an
+/// unknown setting, are refused.
+#[test]
+fn unordered_counts_and_unknown_settings_are_refused() {
+    let attempts = GroupEntry {
+        group: "g".to_owned(),
+        op: GroupOp::Attempts {
+            cre: token(CreatedBy::Hydrate),
+            records: vec![(9, 2), (7, 2)],
+        },
+    }
+    .encode();
+    assert!(GroupEntry::decode(&attempts).is_err());
+    for setting in [2, 0xFF] {
+        let bytes = [1, 9, 0, 0, 0, 1, b'g', setting];
+        assert!(GroupEntry::decode(&bytes).is_err(), "{setting}");
+    }
 }
 
 /// Every prefix of a valid entry, and every entry with bytes after it, is
@@ -168,7 +225,7 @@ fn unknown_codes_are_refused() {
     };
     at(&advance, 0, 2);
     at(&advance, 1, 7);
-    at(&advance, 1, 9);
+    at(&advance, 1, 11);
     at(&advance, 7 + 16, 2);
     at(&seek, seek.len() - 1, 2);
     at(&seek, seek.len() - 1, 0x81);
@@ -187,7 +244,10 @@ fn unknown_codes_are_refused() {
 #[test]
 fn only_tracker_writes_carry_a_token() {
     for op in every_op() {
-        let carries = !matches!(op, GroupOp::Seek { .. } | GroupOp::Delete);
+        let carries = !matches!(
+            op,
+            GroupOp::Seek { .. } | GroupOp::Delete | GroupOp::Configure { .. }
+        );
         assert_eq!(op.creation().is_some(), carries, "{op:?}");
     }
 }

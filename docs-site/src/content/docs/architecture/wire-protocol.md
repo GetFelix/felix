@@ -579,7 +579,8 @@ A request failed.
   "message": "string",
   "code": "string | absent",
   "retry": "retry | retry_after | redirect | outcome_unknown | fatal | absent",
-  "detail": { "reason": "string | absent", "retry_after_ms": "number | absent" }
+  "detail": { "reason": "string | absent", "retry_after_ms": "number | absent",
+              "limit_bytes": "number | absent" }
 }
 ```
 
@@ -788,7 +789,8 @@ Every 0.8 client and broker has to offer the whole baseline: the frame flags and
 features listed in the [specification](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#08-baseline).
 A broker refuses an `auth` that is missing a baseline bit, or carries no
 `client_flags`, with a fatal `below_baseline` error (code 20), before it checks
-the token. A client refuses an `auth_ok` that is short of the broker baseline.
+the token. A client refuses an `auth_ok` that is short of the broker baseline,
+which includes answering the `EXT_PUBLISH_SHARD` extension the client offers.
 There is no plain `ok` answer to `auth`, so there is no older behaviour to fall
 back to.
 
@@ -829,7 +831,7 @@ advertised its bit.
 | `0x20_0000` | `FEATURE_SUBSCRIPTION_LAGGED` | The client reads `subscription_lagged`, which ends a durable-stream subscription at its first queue drop |
 | `0x40_0000` | `FEATURE_GROUP_SKIPPED` | Offered by a client that reads `skipped_before` on a group record. Advertised by a broker with consumer groups. The field is sent only to a client that offered it |
 | `0x80_0000` | `FEATURE_GROUP_PUBLISHER` | Offered by a client that reads `publisher` on a group record. Advertised by a broker with consumer groups. The field is sent only to a client that offered it |
-| `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe` and `group_delete`: create a group at a chosen position, move it, read where it stands, delete it |
+| `0x100_0000` | `FEATURE_GROUP_ADMIN` | The broker serves `group_seek`, `group_describe`, `group_delete` and `group_configure`: create a group at a chosen position, move it, read where it stands, delete it, set how it holds claims |
 | `0x200_0000` | `FEATURE_CACHE_CONDITIONAL` | The broker accepts `cache_put_if` and `cache_delete_if`, answered with `cache_condition_result`. Offered by a client that reads `version` on a `cache_value`; the field is sent only to a client that offered it |
 | `0x400_0000` | `FEATURE_RECORD_TIMESTAMPS` | The broker answers `offset_for_time` with `offset_value`. Offered by a client that reads `timestamp_micros` on a group record; the field is sent only to a client that offered it |
 | `0x800_0000` | `FEATURE_GROUP_CLAIM_CONTROL` | The broker serves `group_extend` and `group_dead_letter`, and honours `delay_ms` and `attempts` on `group_nack` and `visibility_ms` on `group_poll`. A client checks it before sending either field, since an older broker ignores them |

@@ -56,9 +56,9 @@ flowchart LR
 `commit_if` takes one more argument, the offset the commit must land at: the
 shard's next. The broker writes the commit only if nothing was appended to the
 shard since the writer saw that offset. Otherwise it refuses, returns the
-shard's tail and writes nothing, neither the event nor the state. On a stream shard that runs
-on Raft the refusal still takes one offset, which readers skip, so the tail
-it answers is one further on.
+shard's tail and writes nothing, neither the event nor the state, and the
+refusal takes no offset. To try again, read the state again and commit at the
+tail the refusal returned.
 
 ```rust
 use felix_client::{CommitOp, ConditionalWrite};

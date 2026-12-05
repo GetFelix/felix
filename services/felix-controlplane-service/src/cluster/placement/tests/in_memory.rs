@@ -520,6 +520,42 @@ async fn every_owner_change_takes_a_new_generation() {
     assert_eq!(current(&store).await.generation, third.generation);
 }
 
+/// **Only a release is placed on a report.** A report at the generation of
+/// an assignment that is not a release, from its owner or another broker,
+/// changes nothing: no broker closes a shard it still owns and waits to be
+/// named again.
+#[tokio::test]
+async fn a_report_of_a_shard_that_is_not_released_moves_nothing() {
+    let store = cluster(&["broker-a", "broker-b", "broker-c"]).await;
+    store
+        .create_stream(in_memory("ticks", 1, 1))
+        .await
+        .expect("stream");
+    reconcile_once(&store, &Default::default(), MovePolicy::default()).await;
+    let served = current(&store).await;
+    let report = |generation| crate::api::types::ReleasedShard {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "ticks".to_string(),
+        shard: 0,
+        generation,
+    };
+    let other = ["broker-a", "broker-b", "broker-c"]
+        .into_iter()
+        .find(|node| *node != served.leader)
+        .expect("another broker");
+    let placed = place_released(&store, other, &[report(served.generation)])
+        .await
+        .expect("checked");
+    assert_eq!(placed, 0, "another broker's report moved the shard");
+
+    let placed = place_released(&store, &served.leader, &[report(served.generation)])
+        .await
+        .expect("checked");
+    assert_eq!(placed, 0, "the owner's report named it again");
+    assert_eq!(current(&store).await.generation, served.generation);
+}
+
 async fn current(store: &crate::store::memory::InMemoryStore) -> ShardAssignment {
     store
         .list_shard_assignments()

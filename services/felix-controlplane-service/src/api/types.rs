@@ -363,14 +363,17 @@ pub struct NodeHeartbeatRequest {
     pub stopped_caches: Vec<crate::model::CacheTombstone>,
     /// In-memory stream shards released from this broker that it has
     /// closed, each at the release's generation. Placement names the
-    /// successor only once one is reported. Absent from a broker with none,
-    /// or that predates it.
+    /// successor only once one is reported. Also the shards it closed when
+    /// it moved them onto memory groups, each at the generation it served,
+    /// which the control plane names it owner of again at the next one.
+    /// Absent from a broker with none, or that predates it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_shards: Vec<ReleasedShard>,
 }
 
 /// An in-memory stream shard a broker closed after the control plane
-/// released it, at the release's generation.
+/// released it, at the release's generation, or when it moved the shard
+/// onto a memory group, at the generation it served.
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct ReleasedShard {
     pub tenant_id: String,

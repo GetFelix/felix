@@ -1,6 +1,5 @@
 //! A batch that names its shard goes out as a binary frame carrying the
-//! shard, on that shard's writer, and only to a broker that answered the
-//! extension.
+//! shard, on that shard's writer.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -16,7 +15,7 @@ use crate::publish::{Acked, OpenWorker, Publisher, PublisherInner};
 type Sent = (usize, Bytes);
 
 /// A writer that answers everything at once and reports its frames.
-fn worker(id: usize, takes_named_shard: bool, sent: mpsc::UnboundedSender<Sent>) -> PublishWorker {
+fn worker(id: usize, sent: mpsc::UnboundedSender<Sent>) -> PublishWorker {
     let (tx, mut rx) = mpsc::channel::<PublishRequest>(8);
     let handle = tokio::spawn(async move {
         while let Some(request) = rx.recv().await {
@@ -41,22 +40,20 @@ fn worker(id: usize, takes_named_shard: bool, sent: mpsc::UnboundedSender<Sent>)
         request_counter: AtomicU64::new(1),
         server_flags: felix_wire::KNOWN_FLAGS,
         publish_window: 0,
-        takes_width: false,
         takes_record_headers: false,
-        takes_named_shard,
     }
 }
 
-fn publisher(takes_named_shard: bool) -> (Publisher, mpsc::UnboundedReceiver<Sent>) {
+fn publisher() -> (Publisher, mpsc::UnboundedReceiver<Sent>) {
     let (sent, received) = mpsc::unbounded_channel();
     let opener: OpenWorker = {
         let sent = sent.clone();
         Arc::new(move || {
             let sent = sent.clone();
-            Box::pin(async move { Ok(worker(1, takes_named_shard, sent)) })
+            Box::pin(async move { Ok(worker(1, sent)) })
         })
     };
-    let pool = Arc::new(vec![worker(0, takes_named_shard, sent)]);
+    let pool = Arc::new(vec![worker(0, sent)]);
     let publisher = Publisher {
         inner: Arc::new(PublisherInner::with_shard_streams(pool, 4, opener)),
     };
@@ -68,7 +65,7 @@ fn publisher(takes_named_shard: bool) -> (Publisher, mpsc::UnboundedReceiver<Sen
 #[tokio::test]
 async fn a_named_shard_goes_out_as_one_binary_frame_on_its_writer() {
     for ack in [AckMode::None, AckMode::PerBatch] {
-        let (publisher, mut received) = publisher(true);
+        let (publisher, mut received) = publisher();
         publisher
             .publish_batch_on_shard("t", "ns", "s", 3, vec![b"a".to_vec(), b"b".to_vec()], ack)
             .await
@@ -92,20 +89,4 @@ async fn a_named_shard_goes_out_as_one_binary_frame_on_its_writer() {
         assert_eq!(batch.shard, Some(3));
         assert_eq!(batch.payloads, [b"a".as_slice(), b"b".as_slice()]);
     }
-}
-
-/// **A broker that did not answer the extension is sent nothing**: it would
-/// refuse the frame and close the stream.
-#[tokio::test]
-async fn a_named_shard_is_refused_by_a_broker_without_the_extension() {
-    let (publisher, mut received) = publisher(false);
-    let err = publisher
-        .publish_batch_on_shard("t", "ns", "s", 3, vec![b"a".to_vec()], AckMode::PerBatch)
-        .await
-        .expect_err("refused");
-    assert!(
-        err.to_string().contains("does not accept a named shard"),
-        "{err:#}"
-    );
-    assert!(received.try_recv().is_err(), "a frame was sent");
 }

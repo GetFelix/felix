@@ -8,6 +8,8 @@
 //! terminal.
 
 use std::sync::Arc;
+#[cfg(feature = "raft")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use super::segments::{RollOutcome, SegmentSet};
@@ -404,6 +406,15 @@ impl DiskLog {
     }
 }
 
+/// A sync counted in `LogInner::seal_syncs`, uncounted on drop.
+pub(super) struct SealSync<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for SealSync<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|running| *running -= 1);
+    }
+}
+
 /// Holds the roll slot for [`LogInner::fence_rolls`] and gives it back on drop.
 pub(super) struct RollFence(Arc<LogInner>);
 
@@ -462,6 +473,37 @@ pub(super) fn since_start() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(std::time::Instant::now);
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// When a Raft frame log may write an append on its caller's thread, by
+/// the record log's rules: up to [`INLINE_APPEND_BYTES`] of records, and
+/// none for [`INLINE_PAUSE`] after a write slower than
+/// [`SLOW_APPEND_WRITE`].
+#[derive(Debug, Default)]
+#[cfg(feature = "raft")]
+pub(crate) struct InlineWrites {
+    /// Nanoseconds past [`since_start`]'s epoch before the next inline write.
+    paused_until: AtomicU64,
+}
+
+#[cfg(feature = "raft")]
+impl InlineWrites {
+    pub(crate) fn allow(&self, records: &[AppendRecord]) -> bool {
+        since_start() >= self.paused_until.load(Ordering::Relaxed)
+            && records
+                .iter()
+                .map(|r| r.payload.len() + r.headers.as_ref().map_or(0, |h| h.len()))
+                .sum::<usize>()
+                <= INLINE_APPEND_BYTES
+    }
+
+    pub(crate) fn note_write(&self, took: std::time::Duration) {
+        if took > SLOW_APPEND_WRITE {
+            let until = since_start()
+                .saturating_add(u64::try_from(INLINE_PAUSE.as_nanos()).unwrap_or(u64::MAX));
+            self.paused_until.fetch_max(until, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Where one caller's appends spent their time, summed over its batches:
@@ -765,8 +807,20 @@ impl LogInner {
             // Flushed with no lock held. The segment is already listed as
             // sealed and readable — this only makes it durable.
             let mut retired = retired;
+            #[cfg(test)]
+            {
+                let hold = inner.hold_next_seal.lock().take();
+                if let Some(release) = hold {
+                    let _ = release.recv();
+                }
+            }
+            // Counted from before the seal's fsync, not from the roll: a
+            // flush that finished before the seal began syncing owes it no
+            // wait.
+            let counted = inner.seal_sync();
             match inner.seal_retired(&mut retired) {
                 Ok(()) => {
+                    drop(counted);
                     // Only now: these records are on the device, so a flush no
                     // longer has to cover them.
                     *inner.pending_seal.lock() = None;
@@ -783,7 +837,15 @@ impl LogInner {
                     // alongside a roll state that has not been marked failed
                     // yet, sync only the new segment, and acknowledge records
                     // that are still sitting in an unflushed retired one.
+                    #[cfg(test)]
+                    {
+                        let hold = inner.hold_seal_failure.lock().take();
+                        if let Some(release) = hold {
+                            let _ = release.recv();
+                        }
+                    }
                     inner.record_roll_failure(&err);
+                    drop(counted);
                     Err(err)
                 }
             }
@@ -1002,6 +1064,7 @@ impl LogInner {
         let Some(retired) = self.pending_seal.lock().clone() else {
             return Ok(());
         };
+        let _counted = self.seal_sync();
         crate::io::sync_data_at(crate::io::IoSite::Segment, &retired).map_err(|err| {
             let err = StorageError::SyncFailed(err.to_string());
             self.record_roll_failure(&err);
@@ -1009,15 +1072,15 @@ impl LogInner {
         })
     }
 
+    /// Count a sync of a retired segment outside the flush path until the
+    /// guard drops: see `LogInner::seal_syncs`.
+    pub(super) fn seal_sync(&self) -> SealSync<'_> {
+        self.seal_syncs.send_modify(|running| *running += 1);
+        SealSync(&self.seal_syncs)
+    }
+
     /// Seal the retired segment, with a hook tests use to force a failure.
     fn seal_retired(&self, retired: &mut SegmentWriter) -> Result<()> {
-        #[cfg(test)]
-        {
-            let hold = self.hold_next_seal.lock().take();
-            if let Some(release) = hold {
-                let _ = release.recv();
-            }
-        }
         #[cfg(test)]
         if self.fail_seal.load(Ordering::Acquire) {
             return Err(StorageError::SyncFailed(
@@ -1062,6 +1125,7 @@ impl LogInner {
             tracing::error!(shard = %self.label, %reason, "log stopped; it will reject further appends");
             super::note_poisoned(&self.label, &reason, self.config.raft_log);
             *failure = Some(reason);
+            super::note_poisoned_path(self.mark.dir());
             super::ANY_POISONED.store(true, Ordering::Release);
         }
         // A flush will never move the bound now. Outside the failure lock,

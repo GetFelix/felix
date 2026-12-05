@@ -126,7 +126,13 @@ pub async fn upsert_idp_issuer(
         revocation,
     )
     .await
-    .map_err(|err| api_internal("failed to upsert issuer", &err))?;
+    .map_err(|err| match err {
+        // A setting that needs every Raft member upgraded first.
+        crate::store::StoreError::Conflict(message) => {
+            crate::api::error::api_conflict("conflict", &message)
+        }
+        err => api_internal("failed to upsert issuer", &err),
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -167,6 +173,7 @@ fn same_trust(current: &IdpIssuerConfig, next: &IdpIssuerConfig) -> bool {
         && current.jwks == next.jwks
         && current.single_use_jti == next.single_use_jti
         && current.max_token_lifetime_seconds == next.max_token_lifetime_seconds
+        && current.refresh_ttl_seconds == next.refresh_ttl_seconds
         && audiences(current) == audiences(next)
         && current.claim_mappings.subject_claim == next.claim_mappings.subject_claim
         && current.claim_mappings.groups_claim == next.claim_mappings.groups_claim

@@ -207,7 +207,8 @@ warm-up forwards as `warmup_forwarded_sends`, outside the 1% rule.
 `cluster=off` runs both sides through plain connections that a non-owner forwards, and the
 summary and result section say so. The result table lists the mode, the forwarded sends and the forwarded share
 per side. The pubsub cells have no such flag: batches enter at the first broker, and single
-publishes already go to the owner.
+publishes already go to the owner. The queue cells' consumers always follow each shard's
+leader, so `cluster` does not apply to them either.
 
 **The paired rule.** The sides alternate trial by trial on one runner and
 the side that goes first flips each round, so each round is a pair. Each
@@ -291,7 +292,18 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 | 12 | Move under load, write pause | One RF 3 stream moved 20 times per round while publishers write at a fixed rate. Six rounds at least | 0.95 on the longest gap between acknowledgements. No write fails for good | The same, against the hybrid |
 | 13 | First write after sleep. Deferred (#2167) | Not run | Not run | Not run |
 | 15 | `Quorum` on a `Periodic` stream, RF 3 | 1 KiB, batch 1 for p50 and p99, batch 64 for throughput. Default fsync policy | 0.97 against the v0.7 release. p99 1.10 | 0.90 and 1.20 |
+| 16 | Consumer-group drain, RF 3 `Quorum` | 1 KiB. Poll batch 1, 100 and 1000 (`queue-p1`, `queue-p100`, `queue-p1000`), one consumer, one shard, every record acked | 0.97 on records acked per second. Poll-to-ack p99 1.10 | Does not apply |
 | 14 | The control plane's group | The cells of `metadata-raft-design.md`, "Perf gate" (#2224) | 0.97 against the v0.7 release, and against redb on the same openraft version | Does not apply |
+
+**Cell 16, consumer groups.** On Raft each poll that hands out records writes a claim
+entry and each ack that moves the cursor writes an advance entry, and each entry costs a
+majority round trip (#2756). v0.7.3 kept cursors in a separate log. A trial enqueues 300 records per
+poll batch (3,000 to 60,000) plus a tenth as warmup, then drains them through a new group. A
+cycle is one poll and the acks of everything it returned, 64 acks in flight; poll-to-ack
+is the time from sending the poll to the last ack's answer. The trial fails unless every
+record was acked and nothing is left in flight, and its log prints a `group check` line
+with the engine, the acked count and the shard's log tail. `queue-p100` runs by default;
+the other two run when named.
 
 Cell 4 exists because of a regression the fast subset missed: p50 and p99
 rose four to seven times at 64 KiB, batch 64, fanout 10, with throughput
@@ -427,7 +439,7 @@ upgrade test (#2257) and the groups-per-broker run (#2243).
 | `perf-raft-pr.yml` | Not a gate and not required. Part of cell 3 on Raft: a branch against main on three brokers, RF 3 Quorum, run by hand. The hybrid side-by-side went with the hybrid | The one-runner noise: use the box matrix (`docs/perf-raft-parity.md`) for the verdict |
 | `gate-failover.yml` | Cell 7 under the paired rule at 0.95, six rounds. Control plane down as pass or fail | The A/A check. Adding rounds when undecided. Cell 8 as a time. Cell 9 |
 | `gate-groups.yml` | A stub | Cell 10 |
-| `gate.yml` | The report. It calls the four parts with `engine: raft`, the only engine, and each part runs | Matrix 16 to 18 and 21. The stall comparison between engines |
+| `gate.yml` | The report. It calls the four parts, each on Raft | Matrix 16 to 18 and 21. The stall comparison between engines |
 
 `gate-perf.yml` and `gate-failover.yml` measure the head commit, which runs
 Raft, against the baseline tag (`v0.7.3` by default, the latest release of

@@ -89,6 +89,7 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_CONDITIONAL_BATCHES,
     RAFT_ALONE_REFORM,
     RAFT_ABANDON,
+    RAFT_MEMORY_SHARDS,
 ];
 
 /// A leader writes a generation-start record whenever it starts leading a
@@ -212,6 +213,13 @@ pub const RAFT_CONSUMER_GROUPS: FleetFeature = FleetFeature::new("raft_consumer_
 /// kind a build that predates this refuses. So it waits for the whole fleet.
 /// Until it is finalized such a publish is refused. See `docs/per-shard-raft.md` ("Conditional publishes").
 pub const RAFT_CONDITIONAL_BATCHES: FleetFeature = FleetFeature::new("raft_conditional_batches");
+
+/// The Raft engine serves in-memory stream shards: each runs as a memory
+/// group the engine opens, admits through and fans out from. A broker does
+/// this whether or not the fleet finalized the feature, since it has no other
+/// path to serve them on. It still reports the name, so a fleet that
+/// finalized it admits the broker. See `docs/memory-groups-design.md`.
+pub const RAFT_MEMORY_SHARDS: FleetFeature = FleetFeature::new("raft_memory_shards");
 
 /// A broker holding the only copy of a replication factor 1 Raft group
 /// re-forms it itself after a machine crash that rotated its storage id,

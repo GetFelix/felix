@@ -282,7 +282,9 @@ fn work_on_real_threads_is_a_finding() {
 
 /// Logs whose flushes keep nothing answer writes that a power cut takes.
 /// `raft-power-loss` must catch that: the cut member comes back without
-/// records it had flushed, or with a hole recovery refuses to read past.
+/// records it had flushed, with a hole recovery refuses to read past, or
+/// below its log mark, so it has to rotate its copy in a run that answered
+/// only synced writes.
 #[test]
 fn ignored_flushes_are_caught_by_power_loss() {
     for seed in [1, 2, 3] {
@@ -296,6 +298,7 @@ fn ignored_flushes_are_caught_by_power_loss() {
         let caught = outcome.findings.iter().any(|f| {
             f.contains("in a power cut, which it had flushed")
                 || (f.contains("did not start again") && f.contains("Corruption"))
+                || f.contains("after a power cut of a run that answered only synced writes")
         });
         assert!(caught, "seed {seed}: {}", outcome.first_failure());
     }
@@ -394,4 +397,46 @@ fn only_a_hand_over_to_placement_moves_leadership_after_the_heal() {
         "b2",
         &[(5, "b3".to_string())]
     ));
+}
+
+/// The twin of the barrier reads: the leader the early leader change cut
+/// off serves a read below its own read bound with no read barrier, short of
+/// what its successor has acknowledged. The history checker must report that
+/// read as stale, and nothing else: the run's other reads went through the
+/// barrier. Only `exact_tails` lets the checker see it.
+#[test]
+fn a_deposed_leaders_read_without_the_barrier_is_reported_stale() {
+    use felix_cluster::history::checker::Rule;
+    let config = RaftSimConfig {
+        stale_read: true,
+        nemesis: Duration::from_secs(20),
+        ..RaftSimConfig::default()
+    };
+    let outcome = run_seed(1, config);
+    let process: usize = outcome
+        .history
+        .faults
+        .iter()
+        .find_map(|f| {
+            f.what
+                .split_once("no read barrier (process ")?
+                .1
+                .strip_suffix(')')
+        })
+        .and_then(|process| process.parse().ok())
+        .unwrap_or_else(|| panic!("the cut-off leader served no read\n{outcome}"));
+    let stale = outcome
+        .history
+        .ops
+        .iter()
+        .position(|op| op.process == process)
+        .expect("the read is in the history");
+    assert!(
+        outcome.report.has(Rule::GSingleRealtime),
+        "the stale read was not reported\n{outcome}"
+    );
+    for violation in &outcome.report.violations {
+        assert_eq!(violation.rule, Rule::GSingleRealtime, "{outcome}");
+        assert!(violation.ops.contains(&stale), "{outcome}");
+    }
 }

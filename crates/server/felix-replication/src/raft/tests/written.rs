@@ -638,7 +638,7 @@ async fn a_quorum_write_is_acknowledged_once_a_majority_has_written_it() {
     let before = led.prime().await;
     led.cluster.committed_everywhere(0, before.end - 1).await;
 
-    let logs: Vec<DiskLog> = others
+    let logs: Vec<FrameStore> = others
         .iter()
         .map(|broker| led.cluster.logs[&(broker.to_string(), 0)].clone())
         .collect();
@@ -894,6 +894,38 @@ async fn a_relaxed_leader_acknowledges_on_relaxed_followers_reports() {
     led.cluster.stop().await;
 }
 
+/// The read a group poll takes on a current tracker has no round, and still
+/// waits for a write the leader acknowledged before it to apply here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_term_read_waits_for_an_acknowledged_write_to_apply() {
+    let mut led = led_relaxed(&BROKERS).await;
+    let primed = led.prime().await;
+    led.cluster.committed_everywhere(0, primed.end - 1).await;
+
+    let group = led.group();
+    let held = Arc::clone(&group.apply_hold).lock_owned().await;
+    let written = led.propose().await;
+    let acked = tokio::time::timeout(PATIENCE, led.acked(written, AckAt::Written)).await;
+    acked.expect("acknowledged in time").expect("acknowledged");
+    let term = written.generation;
+    let engine = led.engine.clone();
+    let read = tokio::spawn(async move { engine.applied_own_term(&shard(0), term).await });
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !read.is_finished(),
+        "read before the acknowledged write applied"
+    );
+
+    drop(held);
+    read.await.expect("the read ran").expect("read");
+    let stale = led.engine.applied_own_term(&shard(0), term + 1).await;
+    assert!(
+        matches!(stale, Err(CommitError::LeadershipLost { .. })),
+        "a read in a term this broker does not have open: {stale:?}"
+    );
+    led.cluster.stop().await;
+}
+
 /// A `Quorum` write that is committed before its wait is first polled is
 /// answered by the commit and never reaches the written count. The wait
 /// still makes the leader ask, or the next write's appends go out unasked
@@ -952,7 +984,7 @@ async fn a_relaxed_leader_acknowledges_on_strict_followers_reports() {
     let before = led.prime().await;
     led.cluster.committed_everywhere(0, before.end - 1).await;
 
-    let logs: Vec<DiskLog> = others
+    let logs: Vec<FrameStore> = others
         .iter()
         .map(|broker| led.cluster.logs[&(broker.to_string(), 0)].clone())
         .collect();

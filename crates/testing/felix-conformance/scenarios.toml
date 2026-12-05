@@ -75,6 +75,19 @@ necessarily offset 0 — a trimmed log has no offset 0 to start from, and asking
 for it is an error while `earliest` succeeds.
 """
 
+[[scenario]]
+id = "pubsub.range_ends_at_its_end"
+required = true
+title = "A subscription with an end offset stops there and says so"
+detail = """
+Subscribe to `[start, end)` of a durable stream. Every record below `end`
+arrives, nothing at or past it does, and the subscription then ends by itself
+with a signal that it reached its end. That holds for a range that is already
+in the log and for one that reaches past the tail and is filled by later
+publishes. A subscription opened without an end never reports the signal, so a
+caller can tell a finished range from a stream that closed early.
+"""
+
 # ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
@@ -703,6 +716,17 @@ cursor and nothing in flight.
 """
 
 [[scenario]]
+id = "queue.group_configure_sets_claims"
+required = false
+title = "A group's claims setting is set, reported, and kept through a delete"
+detail = """
+Configuring a group's claims as durable or leader answers with the setting now
+in force, and describing the group reports it. Deleting the group or seeking it
+leaves the setting as it was. Optional because a binding may ship group
+administration before the claims setting.
+"""
+
+[[scenario]]
 id = "queue.group_extend_keeps_a_claim"
 required = false
 title = "A claim can be extended, and the answer says how long it stands"
@@ -1058,13 +1082,14 @@ and is never sent a plain ok.
 
 [[scenario]]
 id = "explicit_shard.negotiated"
-required = false
-title = "A broker that honours a named shard says so"
+required = true
+title = "A client refuses a broker that does not take a named shard"
 detail = """
-The broker advertises FEATURE_EXPLICIT_SHARD in server_features_hi, and answers
-EXT_PUBLISH_SHARD in server_flags_ext to a client that offered it. A client
-names a shard only to a broker that did; any other would route by the key, or
-refuse the extended publish frame.
+FEATURE_EXPLICIT_SHARD and EXT_PUBLISH_SHARD are in the 0.8 broker baseline.
+The broker answers a client that offers EXT_PUBLISH_SHARD with the whole broker
+baseline: every BROKER_BASELINE flag and feature bit, and EXT_PUBLISH_SHARD in
+server_flags_ext. A client refuses a broker without them when it connects, and
+sends it no named-shard publish.
 """
 
 [[scenario]]

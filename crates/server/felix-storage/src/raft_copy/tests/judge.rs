@@ -1,13 +1,12 @@
 //! When a directory keeps its copy id and when it rotates.
 
 use super::*;
-use crate::DiskLog;
 use crate::disk_log::crash_point;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, normal};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 async fn open_copy(copies: &CopyRoot, dir: &Path) -> OpenedCopy {
     copies
@@ -72,7 +71,7 @@ async fn an_emptied_directory_takes_a_new_copy_id() {
     );
     assert_ne!(reopened.copy, old);
     assert_eq!(
-        reopened.log.accepted_generation(),
+        reopened.log.accepted_vote().0,
         0,
         "the new copy never voted"
     );
@@ -164,7 +163,7 @@ async fn a_directory_restored_to_an_older_vote_rotates() {
     let rotation = restored.rotation.clone().expect("rotated");
     assert_eq!(rotation.reason, RotateReason::VoteBelowMark);
     assert_ne!(restored.copy, old);
-    assert_eq!(restored.log.accepted_generation(), 0);
+    assert_eq!(restored.log.accepted_vote().0, 0);
     close(restored).await;
 }
 
@@ -182,13 +181,19 @@ async fn a_directory_restored_to_a_shorter_log_rotates() {
             LogMarkMode::Exact
         };
         let opened = open_copy(&copies, &root.shard_dir()).await;
-        let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+        let mut log = Log::on_frames(
+            opened.log.clone(),
+            Codec,
+            crate::raft_log::TailBudget::process(),
+        )
+        .expect("a Raft log");
         log.mark_with(opened.marks.clone(), mode).expect("marks");
         let flushed = append(&mut log, &[normal(1, 0, "a"), normal(1, 1, "b")])
             .await
             .expect("append");
         flushed.await.expect("flush");
         copies.mark_log().mark_batched().await.expect("batch");
+        super::spare_built(log.frame_store()).await;
         drop(log);
         let old = close(opened).await;
         copy_tree(&root.shard_dir(), backup.path());
@@ -199,13 +204,19 @@ async fn a_directory_restored_to_a_shorter_log_rotates() {
             (old, None),
             "batched {batched}"
         );
-        let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+        let mut log = Log::on_frames(
+            opened.log.clone(),
+            Codec,
+            crate::raft_log::TailBudget::process(),
+        )
+        .expect("a Raft log");
         log.mark_with(opened.marks.clone(), mode).expect("marks");
         let flushed = append(&mut log, &[normal(1, 2, "c")])
             .await
             .expect("append");
         flushed.await.expect("flush");
         copies.mark_log().mark_batched().await.expect("batch");
+        super::spare_built(log.frame_store()).await;
         drop(log);
         close(opened).await;
         assert_eq!(
@@ -250,7 +261,12 @@ async fn a_copy_whose_flush_failed_rotates() {
     let copies = root.open();
     let opened = open_copy(&copies, &root.shard_dir()).await;
     save_vote(&opened, 2).await;
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
     let flushed = append(&mut log, &[normal(1, 0, "synced")])
@@ -265,6 +281,7 @@ async fn a_copy_whose_flush_failed_rotates() {
         .expect("append");
     flushed.await.expect_err("the flush failed");
     assert_eq!(positions.borrow().written, Some(point(1, 1)));
+    super::spare_built(log.frame_store()).await;
     drop(log);
     let old = opened.copy;
     // A poisoned log has nothing left to flush, so its close may fail.
@@ -274,7 +291,7 @@ async fn a_copy_whose_flush_failed_rotates() {
     // marker. It is refused, and the marker stays.
     let marker = root.shard_dir().join("poisoned");
     assert!(marker.exists(), "the failed flush left its marker");
-    let refused = DiskLog::open(root.shard_dir(), "t/ns/orders/0", config())
+    let refused = super::frame_open(root.shard_dir(), "t/ns/orders/0")
         .expect_err("the direct open is refused");
     assert!(
         refused
@@ -290,7 +307,7 @@ async fn a_copy_whose_flush_failed_rotates() {
     assert_eq!(rotation.replaced, Some(old));
     assert_ne!(reopened.copy, old);
     assert_eq!(
-        reopened.log.accepted_generation(),
+        reopened.log.accepted_vote().0,
         0,
         "the new copy never voted"
     );
@@ -334,7 +351,12 @@ async fn a_poisoned_copy_with_no_marker_rotates_every_copy_on_restart() {
         .open_copy(other_shard, &other_dir, "t/ns/orders/1", config())
         .await
         .expect("open copy");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
     opened.log.fail_next_flush();
@@ -342,6 +364,7 @@ async fn a_poisoned_copy_with_no_marker_rotates_every_copy_on_restart() {
         .await
         .expect("append");
     flushed.await.expect_err("the flush failed");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     std::fs::remove_file(root.shard_dir().join("poisoned")).expect("drop the marker");
     let old = (opened.copy, other.copy);
@@ -447,7 +470,7 @@ async fn a_rotation_stopped_at_any_step_rotates_again() {
         let copies = root.open();
         let reopened = open_copy(&copies, &dir).await;
         assert!(![old, 0xdead].contains(&reopened.copy), "stop {stop}");
-        assert_eq!(reopened.log.accepted_generation(), 0, "stop {stop}");
+        assert_eq!(reopened.log.accepted_vote().0, 0, "stop {stop}");
         assert!(
             finished || rotated || reopened.rotation.is_some(),
             "stop {stop}: an interrupted rotation passed"
@@ -618,11 +641,17 @@ async fn a_log_with_no_copy_file_is_told_apart() {
 
     let copies = root.open();
     let opened = open_copy(&copies, &dir).await;
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let flushed = append(&mut log, &[normal(1, 0, "a")])
         .await
         .expect("append");
     flushed.await.expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     close(opened).await;
     assert!(!holds_log_without_copy(&dir).expect("a copy"));
@@ -646,13 +675,19 @@ async fn a_power_cut_rotation_keeps_the_vote() {
     copy_tree(&root.shard_dir(), backup.path());
 
     let opened = open_copy(&copies, &root.shard_dir()).await;
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
     let flushed = append(&mut log, &[normal(3, 0, "a")])
         .await
         .expect("append");
     flushed.await.expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     close(opened).await;
 
@@ -825,7 +860,7 @@ async fn an_open_that_takes_the_new_directory_first_fails_the_rotation_and_the_n
     let reopened = open_copy(&copies, &dir).await;
     assert!(![old, 0xdead].contains(&reopened.copy));
     assert_eq!(
-        reopened.log.accepted_generation(),
+        reopened.log.accepted_vote().0,
         0,
         "the new copy never voted"
     );
@@ -889,7 +924,12 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
     let dir = root.shard_dir();
     let mode = LogMarkMode::Batched(std::time::Duration::from_secs(3600));
     let opened = open_copy(&copies, &dir).await;
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     append(
         &mut log,
         &[normal(1, 0, "a"), normal(1, 1, "b"), normal(1, 2, "c")],
@@ -898,18 +938,25 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
     .expect("append")
     .await
     .expect("flush");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     let copy = close(opened).await;
     crate::raft_log::adopted::store(&dir).expect("adopted");
 
     let opened = open_copy(&copies, &dir).await;
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), mode).expect("marks");
     log.mark_recovered().await.expect("recovered");
     assert_eq!(root.marks_on_disk().expect("marks").log, None);
     log.purge(crate::raft_log::tests::log_id(2, 7))
         .await
         .expect("install");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     close(opened).await;
     let backup = tempfile::tempdir().expect("backup");
@@ -920,7 +967,12 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
     for (index, by_batch) in [(8, false), (9, true)] {
         let opened = open_copy(&copies, &dir).await;
         assert_eq!((opened.copy, opened.rotation.clone()), (copy, None));
-        let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+        let mut log = Log::on_frames(
+            opened.log.clone(),
+            Codec,
+            crate::raft_log::TailBudget::process(),
+        )
+        .expect("a Raft log");
         log.mark_with(opened.marks.clone(), mode).expect("marks");
         log.mark_recovered().await.expect("recovered");
         if by_batch {
@@ -935,6 +987,7 @@ async fn an_installed_learner_that_loses_a_marked_append_rotates() {
             copies.mark_log().mark_batched().await.expect("batch");
             assert_eq!(root.marks_on_disk().expect("marks").log, Some(point(3, 9)));
         }
+        super::spare_built(log.frame_store()).await;
         drop(log);
         close(opened).await;
     }

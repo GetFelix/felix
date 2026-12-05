@@ -24,6 +24,7 @@
 mod alone;
 mod base_discard;
 mod base_pull;
+mod commit_id;
 pub(crate) mod copy_file;
 pub(crate) mod epoch_file;
 mod fresh_epoch;
@@ -62,7 +63,7 @@ pub use fresh_epoch::{FreshEpoch, abandon_start_due, write_fresh_epoch};
 pub use gate::{Behind, ControlPlaneCopy, Evidence, Gate, GatePassed, Unchecked, check};
 pub use judge::{
     CopyRoot, KeptCopy, OpenedCopy, RotateReason, Rotation, highest_reserved,
-    holds_log_without_copy, hybrid_log_under, kept_copies, reached_before,
+    holds_log_without_copy, hybrid_data_under, hybrid_log_under, kept_copies, reached_before,
 };
 pub(crate) use marks::sequence_before;
 pub use marks::{CopyMarks, MarkLog};

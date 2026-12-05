@@ -18,6 +18,10 @@ mod ingress;
 mod lanes;
 mod lease_headroom;
 #[cfg(feature = "raft")]
+mod memory_engine;
+#[cfg(feature = "raft")]
+mod memory_group;
+#[cfg(feature = "raft")]
 mod on_raft;
 mod ownership_gate;
 mod routing;

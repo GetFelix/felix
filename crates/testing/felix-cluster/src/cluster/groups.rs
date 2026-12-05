@@ -277,6 +277,38 @@ impl Cluster {
         })
         .await
     }
+
+    /// Set how a group holds its claims on one shard, through a named
+    /// broker, and return the setting now in force.
+    pub async fn group_configure_via(
+        &self,
+        node_id: &str,
+        stream: &str,
+        shard: u32,
+        group: &str,
+        claims: felix_wire::GroupClaims,
+    ) -> Result<felix_wire::GroupClaims> {
+        let node = self
+            .node(node_id)
+            .ok_or_else(|| anyhow!("unknown node {node_id}"))?;
+        let client = client::connect(
+            node.client_addr,
+            &self.tenant_id,
+            &self.group_operator_token(),
+        )
+        .await?;
+        retry_refused(|| {
+            client.group_configure(
+                &self.tenant_id,
+                &self.namespace,
+                stream,
+                shard,
+                group,
+                claims,
+            )
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

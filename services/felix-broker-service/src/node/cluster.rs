@@ -125,9 +125,10 @@ pub(super) struct RaftShards {
     pub(super) engine_shards: Option<Arc<dyn shard_routing::EngineShards>>,
     /// Answers peers' Raft messages on the broker-internal listener.
     pub(super) handler: Option<Arc<dyn peer::RaftHandler>>,
-    /// The members, for [`open_raft_root`] to let open.
+    /// The members, for [`open_raft_root`] to let open and for the
+    /// in-memory shards' memory groups.
     #[cfg(feature = "raft")]
-    members: Option<Arc<crate::shards::raft::RaftShards>>,
+    pub(super) members: Option<Arc<crate::shards::raft::RaftShards>>,
 }
 
 /// Start the group runtime and hand it this broker's Raft shards. Call it
@@ -737,12 +738,16 @@ pub(super) struct ShardTaskDeps<'a, L> {
     pub(super) nodes: felix_common::random::HashMap<String, felix_router::NodeRef>,
     /// Whoever runs the durable shards: the Raft engine.
     pub(super) engine_shards: Option<Arc<dyn shard_routing::EngineShards>>,
+    /// The Raft engine's members, whose runtime runs the in-memory shards'
+    /// memory groups.
+    #[cfg(feature = "raft")]
+    pub(super) raft_members: Option<Arc<crate::shards::raft::RaftShards>>,
     pub(super) sync_shutdown: &'a CancellationToken,
 }
 
 /// Shard ownership: follow the control plane's assignments, and keep local
-/// state and the routing table in step with them. The Raft engine takes the
-/// durable shards and `shards::memory` the in-memory ones.
+/// state and the routing table in step with them. The Raft engine takes every
+/// stream shard, the in-memory ones as memory groups.
 pub(super) fn spawn_shard_tasks<L>(deps: ShardTaskDeps<'_, L>) -> Option<ShardTasks>
 where
     L: ControlPlaneLink + Clone,
@@ -758,25 +763,24 @@ where
         fleet,
         nodes,
         engine_shards,
+        #[cfg(feature = "raft")]
+        raft_members,
         sync_shutdown,
     } = deps;
     match (cluster, link, durable_storage) {
         (Some((_, ingress, lifecycle, ownership)), Some(link), storage) => {
             let readers = shard_lifecycle::ShardReaders::new(Arc::clone(broker))
                 .with_endpoints(Arc::clone(client_endpoints));
-            let memory = Arc::new(crate::shards::memory::MemoryShards::new(
-                ingress.local_node_id(),
-                Arc::clone(broker),
-                Arc::clone(ingress.fence()),
-                readers.clone(),
-            ));
-            ingress.set_memory(Arc::clone(&memory));
+            #[cfg(feature = "raft")]
+            if let Some(members) = &raft_members {
+                members.memory().set_readers(readers.clone());
+            }
             // Ends readers on a lapsed lease, or once this broker learns it
             // was deposed.
             tokio::spawn(readers.clone().watch_leadership(
                 Arc::clone(ingress.fence()),
                 Arc::clone(lifecycle),
-                Some(Arc::clone(&memory)),
+                engine_shards.clone(),
                 sync_shutdown.clone(),
             ));
             let store: Arc<dyn shard_lifecycle::ShardStore> = match storage {
@@ -825,7 +829,6 @@ where
                     joint_fence: Some(Arc::clone(fleet)),
                     nodes,
                     engine_shards,
-                    memory: Some(memory),
                 },
                 Some(shard_routing::CatalogSource {
                     link: link.clone(),

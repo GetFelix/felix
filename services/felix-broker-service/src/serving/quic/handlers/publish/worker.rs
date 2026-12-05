@@ -458,8 +458,7 @@ impl LaneWork {
                 &engine,
                 quorum_timeout,
                 |result| {
-                    let result =
-                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
+                    let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
                     settle_group(members, shard.as_ref(), result);
                 },
             )
@@ -876,25 +875,46 @@ impl LaneWork {
         // queue, a slow fsync, a suspended process -- so a lease that was
         // valid on the way in may have lapsed, and a broker that writes after
         // losing it is writing a shard someone else may lead.
-        let published = match fence::enter_or_keep(
+        let entered = match fence::enter_or_keep(
             &mut held,
             self.ingress.as_deref(),
             shard.as_ref(),
             *generation,
         ) {
+            Ok(fenced) => self
+                .engine
+                .write_in_memory(
+                    shard.as_ref(),
+                    *generation,
+                    &job.payloads,
+                    job.headers.as_deref(),
+                )
+                .await
+                .map(|turn| (fenced, turn))
+                .map_err(anyhow::Error::from),
             Err(refused) => Err(refused.into()),
-            Ok(fenced) if handle.consistency() != felix_broker::ConsistencyLevel::Quorum => {
+        };
+        let published = match entered {
+            Err(refused) => Err(refused),
+            // On the engine a write is answered once it is in the group's
+            // log, at either consistency level.
+            Ok((fenced, turn))
+                if handle.consistency() != felix_broker::ConsistencyLevel::Quorum
+                    || turn.on_engine() =>
+            {
                 // Answered before the fanout, as a durable publish is. The
-                // lane is held until the fanout is done: it is what keeps
-                // an in-memory stream's deliveries in publish order.
+                // lane and the group's turn are held until the fanout is
+                // done: they keep an in-memory stream's deliveries in
+                // publish order.
                 let response = job.response;
                 let acked_on_enqueue = job.acked_on_enqueue;
                 let ingress = self.ingress.as_deref();
+                let turn_ref = &turn;
                 let answer = |published: felix_broker::Result<felix_broker::PublishOutcome>| {
                     let result = published
                         .map(|outcome| first_offset(&outcome))
                         .map_err(Into::into);
-                    let result = fence::answer(ingress, shard.as_ref(), *generation, result);
+                    let result = turn_ref.answer(ingress, shard.as_ref(), result);
                     settle(response, acked_on_enqueue, shard.as_ref(), result);
                 };
                 match self
@@ -915,10 +935,11 @@ impl LaneWork {
                     Err(err) => answer(Err(err)),
                 }
                 drop(fenced);
+                drop(turn);
                 drop(lane);
                 return;
             }
-            Ok(fenced) => {
+            Ok((fenced, _fenced_turn)) => {
                 let published = self
                     .broker
                     .publish_batch_with_outcome(
@@ -952,8 +973,7 @@ impl LaneWork {
                         )
                         .await
                         .map(|()| first_offset(&outcome));
-                    let result =
-                        fence::answer(ingress.as_deref(), shard.as_ref(), generation, result);
+                    let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
                     settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
                 });
             }
@@ -964,7 +984,6 @@ impl LaneWork {
                 fence::answer(
                     self.ingress.as_deref(),
                     shard.as_ref(),
-                    *generation,
                     Ok(first_offset(&outcome)),
                 ),
             ),
@@ -991,17 +1010,36 @@ impl LaneWork {
             unreachable!("only idempotent publishes are written here")
         };
         // The same commit fence as a plain publish: see above.
-        let published = match fence::enter_or_keep(
+        let entered = match fence::enter_or_keep(
             &mut held,
             self.ingress.as_deref(),
             shard.as_ref(),
             *generation,
         ) {
+            Ok(fenced) if handle.is_durable() => Ok((fenced, None)),
+            Ok(fenced) => self
+                .engine
+                .write_in_memory(
+                    shard.as_ref(),
+                    *generation,
+                    &job.payloads,
+                    job.headers.as_deref(),
+                )
+                .await
+                .map(|turn| (fenced, Some(turn)))
+                .map_err(anyhow::Error::from),
+            Err(refused) => Err(refused.into()),
+        };
+        // On the engine the group's turn is held through the fanout and
+        // checks the answer; it goes after the claim, as the fence does.
+        let mut turn = None;
+        let published = match entered {
             Err(refused) => {
                 drop(lane);
-                Err(refused.into())
+                Err(refused)
             }
-            Ok(fenced) => {
+            Ok((fenced, held)) => {
+                turn = held;
                 // Only the check and the claim are ordered. Once claimed the
                 // log answers the sequence as held, so the producer's next
                 // batch goes on without waiting for this one's flush, and
@@ -1044,7 +1082,11 @@ impl LaneWork {
                 .map(|()| first_offset(&idempotent.outcome)),
             Err(err) => Err(err),
         };
-        let result = fence::answer(self.ingress.as_deref(), shard.as_ref(), *generation, result);
+        let result = match &turn {
+            Some(turn) => turn.answer(self.ingress.as_deref(), shard.as_ref(), result),
+            None => fence::answer(self.ingress.as_deref(), shard.as_ref(), result),
+        };
+        drop(turn);
         settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
     }
 

@@ -70,8 +70,16 @@ pub(in crate::shards::raft) async fn write(root: &Path, fsync: FsyncMode) -> Wri
         engine.committed_bound(&orders) == felix_broker::ReadBound::Committed(first + 3)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let saved = std::fs::read(dir.join("replica")).ok();
+    // The commit is saved behind the group, up to a second after the last
+    // save, so a slow fsync can leave the file short of the batch. Copy it
+    // only once it holds the batch, or the commit restored below keeps none.
+    let log = shards.log_of(&orders).await.expect("the shard's log");
+    let committed = log.committed_offset();
+    until("the batch's commit is saved", || {
+        log.saved_committed_offset() >= committed
+    })
+    .await;
+    let saved = std::fs::read(dir.join("raft-committed")).expect("the saved commit");
     let second = publish(&broker, &engine, &[b"four", b"five"]).await;
     until("the second batch commits", || {
         engine.committed_bound(&orders) == felix_broker::ReadBound::Committed(second + 2)
@@ -79,9 +87,7 @@ pub(in crate::shards::raft) async fn write(root: &Path, fsync: FsyncMode) -> Wri
     .await;
     stop.cancel();
     assert!(EngineShards::shutdown(&*shards).await);
-    if let Some(saved) = saved {
-        std::fs::write(dir.join("replica"), saved).expect("restore the older commit");
-    }
+    std::fs::write(dir.join("raft-committed"), saved).expect("restore the older commit");
     Written {
         reserved: highest_reserved(&dir).expect("reserved"),
         dir,

@@ -16,8 +16,9 @@ use felix_storage::log::FsyncMode;
 use felix_storage::raft_log::{LogPoint, LogPositions, WrittenAt, WrittenToken};
 use felix_storage::waiters::Waiters;
 use futures::Future;
-use openraft::error::{ClientWriteError, Fatal, ForwardReason};
+use openraft::error::{ClientWriteError, Fatal, ForwardReason, PreconditionFailed};
 use openraft::raft::{ClientWriteResult, WriteOption};
+use openraft::type_config::alias::LogIdOf;
 use openraft::{Raft, ServerState};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -107,9 +108,10 @@ pub struct Batch {
     pub term: Option<u64>,
     /// Set when the batch is an idempotent producer's.
     pub producer: Option<Sequenced>,
-    /// Set on a conditional publish: the offset its one record must be
-    /// written at. Written anywhere else, the leader's log stores a blank
-    /// entry there, followers copy it, and the record is never delivered.
+    /// Set on a conditional publish: the offset its first record must be
+    /// written at. The batch is sent with a precondition that refuses it,
+    /// with nothing appended, anywhere else. A blank stored at the append
+    /// is only a backstop behind that.
     /// Never set with `producer`.
     pub expected: Option<u64>,
     /// Set on a head trim: the floor below which reads stop once its one
@@ -167,6 +169,7 @@ const EMPTY: &str = "the batch held no record";
 const WRONG_KIND: &str = "the shard's group does not take this kind of write";
 const NOT_THE_REST: &str =
     "the records are not the rest of the producer's batch, so nothing was written";
+const NO_TERM: &str = "a conditional write names no term this broker leads, so nothing was written";
 const CONDITIONAL_SHAPE: &str = "a conditional publish or a trim cannot carry a producer, and a trim or a commit is one record, so nothing was written";
 
 pub(crate) fn lost(detail: &'static str) -> CommitError {
@@ -214,7 +217,7 @@ impl Unacknowledged {
         match self.error {
             CommitError::LeadershipLost { what, detail }
                 if self.written_end.is_none()
-                    && (detail == LEASE_LAPSED || detail == OTHER_TERM) =>
+                    && (detail == LEASE_LAPSED || detail == OTHER_TERM || detail == NO_TERM) =>
             {
                 CommitError::NotAppended { what, detail }
             }
@@ -398,6 +401,13 @@ pub(crate) struct Proposal {
     answer: oneshot::Sender<Result<Span, Unacknowledged>>,
 }
 
+impl Proposal {
+    /// The offset a conditional batch's first record must land at.
+    fn expected(&self) -> Option<u64> {
+        self.commands.first().and_then(|command| command.expected)
+    }
+}
+
 /// The publisher's side of a queued batch. `W` is a token's future.
 pub(crate) struct Waiting<W = WrittenAt> {
     pub(super) ack: AckAt,
@@ -438,6 +448,11 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
     if (expected.is_some() || trim.is_some()) && producer.is_some() || trim.is_some() && count != 1
     {
         return Err(lost(CONDITIONAL_SHAPE));
+    }
+    // A conditional write is sent expecting the leader's last log id, which
+    // names a term.
+    if expected.is_some() && term.is_none() {
+        return Err(lost(NO_TERM));
     }
     let cond_len = match expected {
         Some(_) if count > 1 => Some(u32::try_from(count).map_err(|_| lost(CONDITIONAL_SHAPE))?),
@@ -638,24 +653,35 @@ pub(super) struct Drain {
     pub(super) term: Option<u64>,
     /// Each batch's record count and where its answer goes.
     pub(super) answers: Vec<(usize, oneshot::Sender<Result<Span, Unacknowledged>>)>,
+    /// Set when the call is one conditional batch: the offset its first
+    /// record must land at.
+    pub(super) expected: Option<u64>,
 }
 
 /// Take `first` and what is queued behind it, up to [`DRAIN_BYTES`] and
 /// [`DRAIN_RECORDS`]. A batch that would pass either, or that was admitted
 /// at another term than `first`, is left in `held`, to start the next
 /// drain, so it keeps its place.
+///
+/// A conditional batch is drained alone. Its precondition covers the whole
+/// call: behind other batches it would be checked before their entries and
+/// land past its offset, and ahead of them a mismatch would refuse them too.
 pub(super) fn drain(
     first: Proposal,
     queue: &mut mpsc::UnboundedReceiver<Proposal>,
     held: &mut Option<Proposal>,
 ) -> Drain {
+    let expected = first.expected();
     let term = first.term;
     let mut bytes = first.bytes;
     let mut commands = first.commands;
     let mut unstamped = first.unstamped;
     let mut answers = vec![(commands.len(), first.answer)];
-    while let Ok(next) = queue.try_recv() {
-        if next.term != term
+    while expected.is_none()
+        && let Ok(next) = queue.try_recv()
+    {
+        if next.expected().is_some()
+            || next.term != term
             || bytes + next.bytes > DRAIN_BYTES
             || commands.len() + next.commands.len() > DRAIN_RECORDS
         {
@@ -672,6 +698,7 @@ pub(super) fn drain(
         unstamped,
         term,
         answers,
+        expected,
     }
 }
 
@@ -712,6 +739,7 @@ pub(crate) async fn run(
             unstamped,
             term,
             answers,
+            expected,
         } = drain(first, &mut queue, &mut held);
         felix_storage::hops::mark(felix_storage::hops::Stage::Dequeued);
         // Every entry of a cache shard is a stamped command, and a stream's
@@ -764,8 +792,11 @@ pub(crate) async fn run(
         let responders = respond(answers, term.is_some());
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
-        let Some(sent) =
-            until_stopped(Box::pin(write(&raft, commands, responders, term)), &stop).await
+        let Some(sent) = until_stopped(
+            Box::pin(write(&raft, commands, responders, term, expected)),
+            &stop,
+        )
+        .await
         else {
             return;
         };
@@ -784,19 +815,41 @@ pub(crate) async fn run(
 /// openraft checks as it appends: what was stamped or admitted at one term
 /// never lands in another. openraft admits or refuses the write whole, for
 /// the term and for its lease alike, and appends it at consecutive indexes.
+///
+/// A conditional batch (`expected`) is also appended only if the leader's
+/// last log id is `(term, expected - 1)`, which openraft checks in the same
+/// step: exactly when its first record would land at `expected`. Otherwise
+/// nothing is appended and the batch is refused with the log id there.
 pub(super) async fn write(
     raft: &Raft<ShardTypes, Machine>,
     commands: Vec<Command>,
     responders: Vec<Respond<ClientWriteResult<ShardTypes>>>,
     term: Option<u64>,
+    expected: Option<u64>,
 ) -> Result<(), Fatal<ShardTypes>> {
     debug_assert_eq!(commands.len(), responders.len());
     let option = match term {
         Some(term) => WriteOption::expect_leader(term),
         None => WriteOption::default(),
     };
+    let option = match (term, expected) {
+        (Some(term), Some(expected)) => option.with_last_log_id(expected_last(term, expected)),
+        _ => option,
+    };
     let writes = commands.into_iter().zip(responders.into_iter().map(Some));
     raft.write_many(writes).with_option(option).await
+}
+
+/// The last log id a leader of `term` has when its next entry lands at
+/// `expected`. A leader appends a blank of its own term before it takes any
+/// write, so its last entry is always of its own term and the index alone
+/// decides. With `expected` 0 no entry can land there: term 0 is never a
+/// leader's, so nothing matches.
+pub(super) fn expected_last(term: u64, expected: u64) -> LogIdOf<ShardTypes> {
+    match expected.checked_sub(1) {
+        Some(index) => LogIdOf::<ShardTypes>::new(term.into(), index),
+        None => LogIdOf::<ShardTypes>::new(0_u64.into(), 0),
+    }
 }
 
 /// Run `work` until it ends, or return `None` on `stop`.
@@ -1013,6 +1066,18 @@ fn write_outcome(
             _ if bound => OTHER_TERM,
             _ => NOT_LEADING,
         })),
+        // The conditional batch did not match the log: nothing was appended,
+        // and the shard's next offset is the one after `actual`. The answer
+        // waits for `actual` to commit (`deliver::settled`).
+        Some(Err(ClientWriteError::PreconditionFailed(
+            PreconditionFailed::LastLogIdMismatch {
+                actual: Some(actual),
+                ..
+            },
+        ))) => Err(CommitError::OffsetMismatch {
+            tail: actual.index + 1,
+        }),
+        Some(Err(ClientWriteError::PreconditionFailed(_))) => Err(lost(NO_TERM)),
         Some(Err(_)) => Err(lost(DISCARDED)),
         None => Err(stopped()),
     }

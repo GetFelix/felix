@@ -435,7 +435,7 @@ shard is answered with a redirect naming the one that does. `Client::subscribe`
 and the single-shard group calls (`Client::group_poll`, `group_poll_wait`,
 `group_ack`, `group_nack`, `group_dead_letters`, `group_discard`,
 `group_redrive`, `group_seek`, `group_create`, `group_describe`,
-`group_delete`, `group_poll_with`, `group_extend`, `group_nack_after`,
+`group_delete`, `group_configure`, `group_poll_with`, `group_extend`, `group_nack_after`,
 `group_dead_letter`) follow it, up to three hops, never revisiting a broker within
 one attempt, because a cluster mid-rebalance can otherwise bounce a client
 between two brokers that disagree. The group calls remember which broker served
@@ -480,7 +480,7 @@ it (see "Error codes" in `docs/protocol.md`):
 
 | Class | Codes (usually) | `publish_at_least_once`, idempotent producer | `publish` |
 | --- | --- | --- | --- |
-| `fatal` | `unauthenticated`, `forbidden`, `invalid_request`, `limit_exceeded`, `stale_claim` (the broker sends `retry`; the client treats it as `fatal`) | Returned at once, marked "not retried" | Returned |
+| `fatal` | `unauthenticated`, `forbidden`, `invalid_request`, `limit_exceeded`, `stale_claim` | Returned at once, marked "not retried" | Returned |
 | `retry`, `redirect` | `shard_unavailable`, `draining`, `not_leader`, `stale_width` (never reroutes; the client and the `Client` drop the stream's width, so the retry asks for it again) | From a cached owner or leader: forget it and go again at once through the entry broker. From the entry broker: back off and retry | The same, within the policy's attempts and deadline. `stale_width` is returned |
 | `retry_after` | `overloaded`, `not_found` | Back off, at least `retry_after_ms` when the broker gave one; one above `max_backoff` is returned instead. `not_found` only for 5 s from the first one | The same |
 | `outcome_unknown` | `quorum_timeout`, `leadership_lost`, `unacknowledged`, `internal`, `storage` | Sent again: that is what at-least-once means, and the idempotent producer's sequence makes it safe | **Returned, never sent again** |

@@ -13,11 +13,10 @@ use std::io;
 use std::path::Path;
 
 use super::{epoch_file, start};
-use crate::DiskLog;
 use crate::disk_log::dir_lock::DirLock;
 use crate::error::{Result, StorageError};
 use crate::log::{LogConfig, Offset};
-use crate::raft_log::{generation_of, snapshot};
+use crate::raft_log::{FrameStore, FrameStoreConfig, generation_of, snapshot};
 
 /// Cut the Raft copy in `dir` back to `point`: entries from `point` on go
 /// through the truncation path and the saved commit is set to the entry
@@ -44,30 +43,22 @@ pub async fn restore_copy(
     // Before the checks, so the copy cut is the one checked.
     crate::io::create_dir_all_durable(dir)?;
     let lock = DirLock::take(dir)?;
-    super::start::refuse_frames(dir)?;
     if let Some(why) = past_the_point(dir, point)? {
         return Err(StorageError::Io(io::Error::other(format!(
             "{label}: cannot cut the Raft copy in {} back to {point}: {why}",
             dir.display()
         ))));
     }
-    let config = LogConfig {
-        raft_log: true,
-        retention_bytes: None,
-        retention_age: None,
-        offload: None,
-        ..config
-    };
-    let log = DiskLog::open_holding(dir, label, config, None, lock)?;
+    let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
     let cut = match term {
         Some(term) => match generation_of(term) {
             Ok(generation) => {
                 let purged = id_below(dir, point)?;
-                log.restore_raft_to(point, generation, purged).await
+                log.restore_to(point, Some(generation), purged).await
             }
             Err(err) => Err(StorageError::Io(err)),
         },
-        None => log.restore_to(point).await,
+        None => log.restore_to(point, None, None).await,
     };
     log.close().await?;
     cut

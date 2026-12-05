@@ -34,7 +34,7 @@ const MARK_VERSION: u16 = 1;
 /// crc(4) + reserved(4). The mode byte is zero in `durable.mark` and names
 /// the poisoned run's fsync mode in a poison marker. Well inside one sector, so a torn write is unlikely and a
 /// failed checksum reads as no mark at all.
-pub(super) const MARK_LEN: usize = 32;
+pub(crate) const MARK_LEN: usize = 32;
 
 /// What the mark file says: segment `segment` was synced through `synced_bytes`.
 ///
@@ -75,7 +75,7 @@ impl DurableMark {
         }
     }
 
-    pub(super) fn encode(&self) -> [u8; MARK_LEN] {
+    pub(crate) fn encode(&self) -> [u8; MARK_LEN] {
         self.encode_with_mode(0)
     }
 
@@ -91,7 +91,7 @@ impl DurableMark {
         buf
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; MARK_LEN] = bytes.get(..MARK_LEN)?.try_into().ok()?;
         let word = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
         if u32::from_be_bytes(bytes[0..4].try_into().ok()?) != MARK_MAGIC
@@ -148,7 +148,7 @@ pub(crate) fn left_poisoned(dir: &Path) -> std::io::Result<bool> {
 static POISONED_DIRS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
 /// Count `dir` as poisoned for the rest of this process.
-pub(super) fn note_poisoned_dir(dir: &Path) {
+pub(crate) fn note_poisoned_dir(dir: &Path) {
     let dir = canonical_dir(dir);
     let mut dirs = POISONED_DIRS.lock();
     if !dirs.contains(&dir) {
@@ -158,7 +158,7 @@ pub(super) fn note_poisoned_dir(dir: &Path) {
 
 /// `dir` with its links resolved, so one directory reached by two paths is
 /// one entry. A directory that was moved aside resolves through its parent.
-fn canonical_dir(dir: &Path) -> std::path::PathBuf {
+pub(crate) fn canonical_dir(dir: &Path) -> std::path::PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(dir) {
         return resolved;
     }

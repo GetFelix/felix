@@ -149,9 +149,10 @@ Consumer-group operations are split in two, over the stream's object:
 - **`group.consume`**: poll, acknowledge, hand back, and list dead letters.
   `stream.subscribe` also grants it, so a reader works a group without a new
   grant.
-- **`group.manage`**: redrive or discard a dead letter. `stream.manage` also
-  grants it; `stream.subscribe` does not. Both change what every consumer of the
-  group sees, so a principal that may only read cannot do them.
+- **`group.manage`**: redrive or discard a dead letter, seek or delete a group,
+  and set how it holds claims (`group_configure`). `stream.manage` also grants
+  it; `stream.subscribe` does not. Each changes what every consumer of the group
+  sees, so a principal that may only read cannot do them.
 
 A broker that predates these actions refuses a token carrying either one, so
 upgrade brokers before writing policies that use them.
@@ -273,7 +274,11 @@ Example:
    narrows each one separately, so one token can subscribe to one stream and
    publish to another. See [Narrowing by pairs](#narrowing-by-pairs).
 7) A Felix access token is minted for the requested `audience`, along with a
-   refresh token, and both are returned.
+   refresh token, and both are returned. The access token expires
+   `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` from now or at the upstream token's
+   `exp`, whichever is sooner, so a 60-second IdP token gives a Felix token
+   good for at most 60 seconds. How long the refresh token lasts, and whether
+   there is one, is in [Refresh lifetime](#refresh-lifetime).
 
 If no permissions remain, the exchange returns `403`. The one exception is a
 delegating gateway's connection-only token; see
@@ -417,6 +422,50 @@ every record, so there is no grace period for them.
 `FELIX_REFRESH_TOKEN_TTL_SECONDS` (default 30 days) bounds a refresh token that
 is stolen and *never used*; one that is used produces a replay, which ends the
 chain immediately.
+
+### Refresh lifetime
+
+A chain that `/token/exchange` starts from an IdP token has a fixed end. Each
+refresh hands back a replacement that expires when the chain's first token
+did, so `refresh_expires_in` counts down across rotations and a chain that
+refreshes every few minutes still ends on schedule. An access token a refresh
+mints expires by the chain's end too. Once it ends, the holder exchanges a new
+IdP token.
+
+Every other chain slides: each refresh starts a full
+`FELIX_REFRESH_TOKEN_TTL_SECONDS` again. That covers a broker's node credential
+and anything else minted with no IdP token behind it, such as a development
+token from the bootstrap listener. A broker has no IdP to go back to, so a
+fixed end would drop it out of the cluster once the first token ran out. A
+sliding chain still ends if it goes unused for a whole TTL.
+
+Chains written before every Raft member reached metadata level 59 slide too,
+since an older member would drop the fixed end. So does an exchanged chain
+started while the group was still below 59.
+
+The exchange picks the chain's length as the shortest of:
+
+- `FELIX_REFRESH_TOKEN_TTL_SECONDS`, the global default;
+- the issuer's `refresh_ttl_seconds`, if set (see
+  [Admin API](#admin-api-preferred));
+- the IdP token's `felix_refresh_ttl` claim, if present: a non-negative
+  integer number of seconds.
+
+So an issuer can shorten the chain for one token, or for all of its tokens,
+but never lengthen it past the global setting. A `felix_refresh_ttl` that is
+not a non-negative integer (a string, a negative or fractional number, `null`)
+refuses the exchange with `401`. Ignoring it would hand out the longer default
+the issuer asked to avoid.
+
+If the result is 0, the exchange issues no refresh token: the response leaves
+out `refresh_token` and `refresh_expires_in`, and the caller exchanges a fresh
+IdP token when the access token runs out. This suits short-lived agent
+credentials, where an IdP token meant to last five minutes should not become a
+month of Felix access. A client that requires `refresh_token` in every
+exchange answer must be updated before its issuer is set to 0.
+
+An issuer without `refresh_ttl_seconds`, whose tokens carry no
+`felix_refresh_ttl`, gets the global default, as before.
 
 To cut off a principal without waiting out any token's expiry, revoke it.
 Every refresh chain it holds ends at once, and so does every broker stream its
@@ -1344,8 +1393,9 @@ A tenant admin can register a new issuer that no other tenant trusts. Three
 things additionally require `tenant.manage:cluster:*`:
 
 - changing anything that decides which tokens an existing issuer accepts or
-  who they identify: `jwks_url`, `discovery_url`, `jwks`, `single_use_jti`,
-  `max_token_lifetime_seconds`, `audiences`,
+  who they identify, or how long they keep a principal signed in: `jwks_url`,
+  `discovery_url`, `jwks`, `single_use_jti`, `max_token_lifetime_seconds`,
+  `refresh_ttl_seconds`, `audiences`,
   `claim_mappings.subject_claim` or `claim_mappings.groups_claim`. Re-posting
   the same settings needs nothing more;
 - registering an issuer that another tenant already trusts, such as a shared
@@ -1442,6 +1492,14 @@ Notes:
 - A tenant trusts at most 16 issuers: adding a seventeenth, or bootstrapping with more, is refused with `400`. A tenant already over the bound keeps working and can edit its issuers.
 - `max_token_lifetime_seconds` (1 to 86400, default unset) refuses a token
   whose `exp - iat` is larger.
+- `refresh_ttl_seconds` (default unset) caps the refresh chain an exchange of
+  this issuer's tokens starts; `0` issues no refresh token. It never raises the
+  chain past `FELIX_REFRESH_TOKEN_TTL_SECONDS`. See
+  [Refresh lifetime](#refresh-lifetime). Like the other lifetime settings,
+  changing it on an issuer already trusted needs `tenant.manage:cluster:*`,
+  so a tenant admin cannot lift an operator's 0. On the Raft metadata store a write that sets
+  it, to 0 included, needs every member at metadata level 59 and is refused
+  with `409` until then. Existing chains keep the length they started with.
 - A cluster that runs on the Raft metadata store applies `jwks`,
   `single_use_jti` and `max_token_lifetime_seconds` from metadata level 43, so
   an older member cannot drop them; a write that sets one waits until every
@@ -1534,6 +1592,10 @@ Response:
 }
 ```
 
+`expires_in` is shorter than the access TTL when the IdP token expires
+sooner. `refresh_token` and `refresh_expires_in` are absent when the refresh
+lifetime comes to 0; see [Refresh lifetime](#refresh-lifetime).
+
 ### Token Refresh
 
 ```
@@ -1563,6 +1625,10 @@ Response:
   "refresh_expires_in": 2592000
 }
 ```
+
+For a chain an exchange started, `refresh_expires_in` is the time left on the
+chain, and rotation never moves its end. Other chains, such as a broker's node
+credential, get a full TTL on every refresh.
 
 **Store the replacement before using the new access token.** The token you
 presented is already spent; losing the replacement means re-exchanging.

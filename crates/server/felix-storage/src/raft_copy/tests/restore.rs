@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::*;
-use crate::DiskLog;
 use crate::raft_log::RaftLog;
 use crate::raft_log::snapshot::{self, SnapshotId, StoredSnapshot};
 use crate::raft_log::tests::writes::append_flushed;
@@ -27,12 +26,17 @@ fn broker_config() -> LogConfig {
 /// A copy holding entries 0..=9 of term 1, all committed.
 async fn committed_copy() -> TempDir {
     let dir = tempfile::tempdir().expect("dir");
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
-    let mut raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let entries: Vec<_> = (0..10).map(|index| normal(1, index, "e")).collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(1, 9))).await.expect("save");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     dir
 }
 
@@ -102,12 +106,17 @@ async fn a_copy_re_formed_past_the_point_refuses_the_cut() {
 /// index 3: a follower's view, or a leader whose commit save is behind.
 async fn lagging_copy() -> TempDir {
     let dir = tempfile::tempdir().expect("dir");
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
-    let mut raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let entries: Vec<_> = (0..10).map(|index| normal(1, index, "e")).collect();
     append_flushed(&mut raft, &entries).await;
     raft.save_committed(Some(log_id(1, 3))).await.expect("save");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     dir
 }
 
@@ -214,8 +223,13 @@ async fn a_copy_with_another_term_below_the_point_refuses_the_cut() {
 /// after it: nothing below the point but the snapshot's own id.
 async fn snapshotted_idle_copy(term: u64) -> TempDir {
     let dir = tempfile::tempdir().expect("dir");
-    let log = DiskLog::open(dir.path(), "t/ns/raft/0", config()).expect("open");
-    let mut raft = RaftLog::<Types, Codec>::new(log, Codec).expect("a Raft log");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     let entries: Vec<_> = (0..6).map(|index| normal(1, index, "e")).collect();
     append_flushed(&mut raft, &entries).await;
     let snapshots = crate::raft_log::SnapshotStore::open(dir.path()).expect("snapshots");
@@ -226,7 +240,7 @@ async fn snapshotted_idle_copy(term: u64) -> TempDir {
     };
     snapshots.install(stored).await.expect("install");
     raft.start_after_snapshot(&snapshots).await.expect("start");
-    raft.disk_log().close().await.expect("close");
+    raft.frame_store().close().await.expect("close");
     dir
 }
 
@@ -248,16 +262,22 @@ async fn a_copy_starting_at_the_point_is_checked_against_its_snapshot_id() {
         .expect("the snapshot's own term");
 }
 
-/// A log that starts at the point with no id naming the entry below it
-/// cannot show its term, so a restore that names one is refused.
+/// A frame log keeps the entries a purge covers until their segment goes, so
+/// a copy that lost its ids still shows the term from the entry itself.
 #[tokio::test]
-async fn a_copy_starting_at_the_point_with_no_id_is_refused() {
+async fn a_copy_that_lost_its_ids_reads_the_term_from_the_entry() {
     let dir = snapshotted_idle_copy(1).await;
     for name in [snapshot::FILE_NAME, crate::raft_log::purged::FILE_NAME] {
         std::fs::remove_file(dir.path().join(name)).ok();
     }
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config())
         .await
-        .expect_err("refused");
-    assert!(err.to_string().contains("no record of its term"), "{err}");
+        .expect_err("another leader's entry");
+    assert!(
+        err.to_string().contains("another leader's entries"),
+        "{err}"
+    );
+    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config())
+        .await
+        .expect("the entry's own term");
 }

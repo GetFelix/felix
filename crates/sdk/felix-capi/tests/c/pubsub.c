@@ -1957,6 +1957,137 @@ static void subscriptions(const struct fixture *f, const char *run) {
   felix_client_free(client);
 }
 
+/* ---- ranges ------------------------------------------------------------- */
+
+static FelixStatus subscribe_range(FelixClient *client, const struct fixture *f,
+                                   uint64_t start, uint64_t end,
+                                   FelixSubscription **out) {
+  struct waiter w;
+  waiter_init(&w);
+  FelixStatus status = felix_client_subscribe_range(
+      client, f->tenant, f->ns, f->stream, 0, FELIX_START_OFFSET, start, end,
+      NULL, on_subscribe, &w);
+  if (status == FELIX_STATUS_OK) {
+    status = wait_for(&w, WAIT_MS);
+    *out = w.handle;
+  }
+  waiter_destroy(&w);
+  return status;
+}
+
+/* Reads a range until it closes. Returns how many events came, with the
+   first `cap` offsets, or -1 if a read ended on anything but a close. */
+static int read_range(FelixSubscription *sub, uint64_t *offsets, int cap) {
+  for (int count = 0; count < 100000; count++) {
+    struct waiter w;
+    waiter_init(&w);
+    FelixStatus status = felix_subscription_next(sub, WAIT_MS, NULL, on_event, &w);
+    if (status == FELIX_STATUS_OK) {
+      status = wait_for(&w, WAIT_MS * 2);
+    }
+    FelixEvent *event = status == FELIX_STATUS_OK ? w.handle : NULL;
+    waiter_destroy(&w);
+    if (!event) {
+      CHECK(status == FELIX_STATUS_CLOSED, "a range read ended with %d",
+            (int)status);
+      return status == FELIX_STATUS_CLOSED ? count : -1;
+    }
+    uint64_t at = 0;
+    bool has_offset = false;
+    felix_event_offset(event, &at, &has_offset);
+    felix_event_free(event);
+    if (count < cap) {
+      offsets[count] = at;
+    }
+  }
+  return -1;
+}
+
+static void check_range(FelixClient *client, const struct fixture *f,
+                        uint64_t start, uint64_t end, const char *what) {
+  FelixSubscription *sub = NULL;
+  FelixStatus status = subscribe_range(client, f, start, end, &sub);
+  CHECK(status == FELIX_STATUS_OK, "%s: subscribe gave %d", what, (int)status);
+  if (status != FELIX_STATUS_OK) {
+    return;
+  }
+  uint64_t offsets[16] = {0};
+  int want = (int)(end - start);
+  int count = read_range(sub, offsets, 16);
+  CHECK(count == want, "%s: read %d events, expected %d", what, count, want);
+  for (int i = 0; i < count && i < 16; i++) {
+    CHECK(offsets[i] == start + (uint64_t)i,
+          "%s: event %d was at %" PRIu64 ", expected %" PRIu64, what, i,
+          offsets[i], start + (uint64_t)i);
+  }
+  FelixCloseReason reason = -1;
+  CHECK(felix_subscription_close_reason(sub, &reason) == FELIX_STATUS_OK &&
+            reason == FELIX_CLOSE_REACHED_END,
+        "%s: close reason %d", what, (int)reason);
+  felix_subscription_free(sub);
+}
+
+/* pubsub.range_ends_at_its_end: a range in the log, one filled by later
+   publishes, and an empty one each stop at their end and say so. */
+static void ranges(const struct fixture *f, const char *run) {
+  FelixClient *client = NULL;
+  REQUIRE_OK(connect_sync(f->addrs, f->tenant, f->token, f->ca_file, &client));
+
+  struct waiter w;
+  waiter_init(&w);
+  FelixStatus status = felix_client_subscribe_range(
+      NULL, "t", "n", "s", 0, FELIX_START_LATEST, 0, 1, NULL, on_subscribe, &w);
+  CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null client gave %d",
+        (int)status);
+  waiter_destroy(&w);
+
+  SCENARIO_BEGIN("pubsub.range_ends_at_its_end");
+  char payload[64];
+  uint64_t first = 0, last = 0;
+  for (int i = 0; i < 5; i++) {
+    snprintf(payload, sizeof payload, "c-%s-range-%d", run, i);
+    status = publish(client, f, f->stream, payload, i == 0 ? &first : &last,
+                     NULL, 0);
+    CHECK(status == FELIX_STATUS_OK, "range publish gave %d", (int)status);
+  }
+  /* Past the range's end, so delivering it would overrun. */
+  uint64_t past = 0;
+  snprintf(payload, sizeof payload, "c-%s-range-past", run);
+  status = publish(client, f, f->stream, payload, &past, NULL, 0);
+  CHECK(status == FELIX_STATUS_OK, "range publish gave %d", (int)status);
+  CHECK(last - first < 16, "the range is too wide to check");
+
+  check_range(client, f, first, last + 1, "a range in the log");
+  check_range(client, f, past + 1, past + 1, "an empty range");
+
+  /* Opened past the tail, then filled. */
+  FelixSubscription *ahead = NULL;
+  uint64_t tail = past + 1;
+  status = subscribe_range(client, f, tail, tail + 3, &ahead);
+  CHECK(status == FELIX_STATUS_OK, "range past the tail gave %d", (int)status);
+  if (status == FELIX_STATUS_OK) {
+    for (int i = 0; i < 5; i++) {
+      snprintf(payload, sizeof payload, "c-%s-range-later-%d", run, i);
+      status = publish(client, f, f->stream, payload, NULL, NULL, 0);
+      CHECK(status == FELIX_STATUS_OK, "range publish gave %d", (int)status);
+    }
+    uint64_t offsets[4] = {0};
+    int count = read_range(ahead, offsets, 4);
+    CHECK(count == 3, "a range past the tail read %d events", count);
+    CHECK(count != 3 || (offsets[0] == tail && offsets[2] == tail + 2),
+          "a range past the tail read %" PRIu64 "..%" PRIu64, offsets[0],
+          offsets[2]);
+    FelixCloseReason reason = -1;
+    CHECK(felix_subscription_close_reason(ahead, &reason) == FELIX_STATUS_OK &&
+              reason == FELIX_CLOSE_REACHED_END,
+          "a range past the tail closed with %d", (int)reason);
+    felix_subscription_free(ahead);
+  }
+  SCENARIO_END("pubsub.range_ends_at_its_end");
+
+  felix_client_free(client);
+}
+
 /* ---- consumer groups ---------------------------------------------------- */
 
 #define MAX_GROUP_RECORDS 8
@@ -3793,16 +3924,18 @@ static long no_commit_requests(const struct fixture *f) {
 }
 
 /* A client refuses a broker that does not advertise the 0.8 baseline, which
-   includes FEATURE_ATOMIC_COMMIT: connecting to one that advertised nothing
-   fails, and nothing reaches it. The commit that succeeds against a baseline
+   includes FEATURE_ATOMIC_COMMIT and EXT_PUBLISH_SHARD: connecting to one that
+   advertised nothing fails, and nothing reaches it. The commit that succeeds against a baseline
    broker is in commits(). */
 static void commits_negotiated(const struct fixture *f, const char *run) {
   if (!f->no_commit_addrs[0] || !f->control_url[0]) {
     SKIP("commit.negotiated", "the fixture file has no no_commit_addrs or control_url");
+    SKIP("explicit_shard.negotiated", "the fixture file has no no_commit_addrs or control_url");
     return;
   }
   FelixClient *client = NULL;
   SCENARIO_BEGIN("commit.negotiated");
+  SCENARIO_BEGIN("explicit_shard.negotiated");
   (void)run;
   FelixStatus status =
       connect_sync(f->no_commit_addrs, f->tenant, f->token, f->ca_file, &client);
@@ -3813,6 +3946,7 @@ static void commits_negotiated(const struct fixture *f, const char *run) {
   }
   long sent = no_commit_requests(f);
   CHECK(sent == 0, "the broker below the baseline was sent %ld commits or state reads", sent);
+  SCENARIO_END("explicit_shard.negotiated");
   SCENARIO_END("commit.negotiated");
 }
 
@@ -6866,6 +7000,7 @@ int main(int argc, char **argv) {
     parity_more(&f, run);
     leases(&f);
     subscriptions(&f, run);
+    ranges(&f, run);
     groups(&f, run);
     connect_options(&f, run);
     token_provider(&f, run);

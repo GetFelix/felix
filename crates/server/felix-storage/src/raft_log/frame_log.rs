@@ -15,6 +15,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::disk_log::durable_mark::DurableMark;
 use crate::fs::{OpenOptions, read_dir, remove_file, rename};
 use crate::io::{sync_data, sync_dir};
 use crate::log::Offset;
@@ -24,7 +25,7 @@ use crate::segment::frame::scan::{FrameScan, scan_frames};
 use crate::segment::frame::writer::{BlankSegment, FrameWriter};
 use crate::segment::frame::{
     FRAME_SEGMENT_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameSegmentHeader, PieceTag,
-    parse_provisional_file_name, provisional_file_name,
+    WriteFrame, parse_provisional_file_name, provisional_file_name,
 };
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -33,6 +34,9 @@ use crate::segment::frame::FRAME_SEGMENT_SUFFIX as SEGMENT_SUFFIX;
 const INDEX_SUFFIX: &str = ".fidx";
 
 pub use crate::segment::frame::offset_after;
+
+mod mark;
+pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
 
 /// How a [`FrameLog`] lays out its segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,16 +104,21 @@ pub struct LastEntry {
 pub struct SyncPoint {
     /// The active segment when the point was taken.
     file: std::sync::Arc<crate::fs::File>,
+    /// The active segment's first index, which names it in the mark.
+    segment: u64,
     size: u64,
     last: Option<u64>,
+    /// The mark's rewinds when the point was taken.
+    rewinds: u64,
     /// The seal that was pending: its number and the sealed segment's file.
     seal: Option<(u64, std::sync::Arc<crate::fs::File>)>,
 }
 
 impl SyncPoint {
-    /// Sync the segment's data.
+    /// Sync the segment's data. Tagged as a segment flush, as a record
+    /// segment's is, so a test fault aimed at segment flushes takes it.
     pub fn sync(&self) -> std::io::Result<()> {
-        crate::io::sync_data(&self.file)
+        crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file)
     }
 
     /// The pending seal this point captured, if any.
@@ -120,7 +129,7 @@ impl SyncPoint {
     /// Sync the segment the captured seal retired, whole.
     pub fn sync_sealed(&self) -> std::io::Result<()> {
         match &self.seal {
-            Some((_, file)) => crate::io::sync_data(file),
+            Some((_, file)) => crate::io::sync_data_at(crate::io::IoSite::Segment, file),
             None => Ok(()),
         }
     }
@@ -180,6 +189,8 @@ pub struct FrameLog {
     /// The re-form epochs whose first entry may start past the end of the
     /// entry before it.
     epochs: Vec<EpochStart>,
+    /// How far the active segment is known synced, for the next open.
+    mark: mark::MarkFile,
 }
 
 /// A sealed segment whose sync is owed before the segment after it may
@@ -290,7 +301,7 @@ impl FrameLog {
         }
         let Some((&last_first, older)) = firsts.split_last() else {
             let active = create_segment(dir, &config, start)?;
-            let mut log = Self::with(dir, label, config, Vec::new(), active, purged);
+            let mut log = Self::with(dir, label, config, Vec::new(), active, purged)?;
             log.epochs = epochs.to_vec();
             log.provisional = provisional;
             return Ok(log);
@@ -316,6 +327,7 @@ impl FrameLog {
         purged: Option<u64>,
         epochs: &[EpochStart],
     ) -> Result<Self> {
+        let mark = mark::load(dir);
         let mut sealed = Vec::with_capacity(older.len());
         let mut last: Option<FrameHeader> = None;
         let mut expected: Option<(u64, Offset)> = None;
@@ -326,7 +338,16 @@ impl FrameLog {
             last = Some(tail);
             sealed.push(segment);
         }
-        let scan = scan_segment(dir, label, &config, last_first, config.repair_checksum_tail)?;
+        let scan = scan_segment(
+            dir,
+            label,
+            &config,
+            last_first,
+            TailRepair {
+                checksum_tail: config.repair_checksum_tail,
+                unsynced_from: mark::unsynced_from(mark, last_first),
+            },
+        )?;
         follows(label, last_first, &scan.header, expected, epochs)?;
         underived(label, last_first, &scan)?;
         if let Some(tail) = &scan.torn_tail {
@@ -338,14 +359,18 @@ impl FrameLog {
                 cause = %tail.cause,
                 "cutting a torn tail off a Raft frame log"
             );
+            crate::fs::note_torn_tail(&segment_path(dir, last_first));
         }
         last = scan.last_header.or(last);
-        let active = FrameWriter::reopen(
-            &segment_path(dir, last_first),
-            &index_path(dir, last_first),
-            scan,
-        )?;
-        let mut log = Self::with(dir, label, config, sealed, active, purged);
+        let active = reserving(
+            FrameWriter::reopen(
+                &segment_path(dir, last_first),
+                &index_path(dir, last_first),
+                scan,
+            )?,
+            &config,
+        );
+        let mut log = Self::with(dir, label, config, sealed, active, purged)?;
         log.epochs = epochs.to_vec();
         log.last = last.map(last_entry);
         log.next_offset = match last {
@@ -364,9 +389,12 @@ impl FrameLog {
         sealed: Vec<Sealed>,
         active: FrameWriter,
         purged: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self> {
         let next_offset = active.header().base_offset;
-        Self {
+        // The active segment was just created or reopened, synced either
+        // way, so the mark starts exact.
+        let mark = mark::MarkFile::open(dir, active_mark(&active))?;
+        Ok(Self {
             dir: dir.to_path_buf(),
             label: label.to_owned(),
             config,
@@ -387,7 +415,8 @@ impl FrameLog {
             synced: None,
             poisoned: None,
             epochs: Vec::new(),
-        }
+            mark,
+        })
     }
 
     /// Name a re-form epoch whose first entry may start past the log's end,
@@ -513,7 +542,7 @@ impl FrameLog {
     /// A roll syncs nothing. Its seal is finished inline by the next roll or
     /// [`Self::sync`]. A caller with a flush of its own uses
     /// [`Self::append_until_sealed`].
-    pub fn append(&mut self, frames: &[Frame]) -> Result<()> {
+    pub fn append<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
         self.write_frames(frames, true).map(|_| ())
     }
 
@@ -523,19 +552,19 @@ impl FrameLog {
     /// pending the active segment may grow past `segment_bytes` up to a
     /// ceiling. Frames that would pass it are not written, and the caller
     /// appends them once the seal settles.
-    pub fn append_until_sealed(&mut self, frames: &[Frame]) -> Result<Wrote> {
+    pub fn append_until_sealed<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
         self.write_frames(frames, false)
     }
 
-    fn write_frames(&mut self, frames: &[Frame], inline: bool) -> Result<Wrote> {
+    fn write_frames<F: WriteFrame>(&mut self, frames: &[F], inline: bool) -> Result<Wrote> {
         self.check_usable()?;
         let jump = frames.first().and_then(|first| {
             let at = LogStart {
-                index: first.index,
-                offset: first.base_offset,
+                index: first.index(),
+                offset: first.base_offset(),
             };
             let epoch = self.waiting_epoch(self.purged?)?;
-            (first.index != self.next_index() && epoch.first == at).then_some(at)
+            (first.index() != self.next_index() && epoch.first == at).then_some(at)
         });
         let (mut index, mut offset) = match jump {
             Some(first) => (first.index, first.offset),
@@ -547,30 +576,33 @@ impl FrameLog {
             None => self.last.map(|last| last.generation),
         };
         for frame in frames {
-            if frame.index != index {
+            if frame.index() != index {
                 return Err(refused(format!(
                     "{}: entry {} does not follow the log, whose next index is {index}",
-                    self.label, frame.index
+                    self.label,
+                    frame.index()
                 )));
             }
-            if frame.base_offset != offset {
+            if frame.base_offset() != offset {
                 return Err(refused(format!(
                     "{}: entry {index} is stamped at offset {}, but the log derives {offset}",
-                    self.label, frame.base_offset
+                    self.label,
+                    frame.base_offset()
                 )));
             }
-            if generation.is_some_and(|last| frame.generation < last) {
+            if generation.is_some_and(|last| frame.generation() < last) {
                 return Err(refused(format!(
                     "{}: entry {index} has generation {}, below the entry before it",
-                    self.label, frame.generation
+                    self.label,
+                    frame.generation()
                 )));
             }
             frame.check().map_err(StorageError::Unsupported)?;
             index += 1;
-            offset = offset_after(frame.base_offset, frame.count()).ok_or(
-                StorageError::Unsupported("frame offsets run past the largest offset"),
-            )?;
-            generation = Some(frame.generation);
+            offset = offset_after(frame.base_offset(), frame.count()).ok_or_else(|| {
+                StorageError::Unsupported("frame offsets run past the largest offset")
+            })?;
+            generation = Some(frame.generation());
         }
         // Only once every frame checked out, so a refused append leaves the
         // log as it was.
@@ -606,8 +638,8 @@ impl FrameLog {
                     self.write(&frames[from..at])?;
                 }
                 self.roll(LogStart {
-                    index: frame.index,
-                    offset: frame.base_offset,
+                    index: frame.index(),
+                    offset: frame.base_offset(),
                 })?;
                 (from, size) = (at, self.active.size_bytes());
             }
@@ -617,24 +649,32 @@ impl FrameLog {
         Ok(Wrote::All)
     }
 
+    /// Whether `frames` go into the active segment as they are, with no
+    /// roll: then appending them is one write.
+    pub(crate) fn fits_active<F: WriteFrame>(&self, frames: &[F]) -> bool {
+        let bytes: u64 = frames.iter().map(F::encoded_len).sum();
+        self.active.size_bytes().saturating_add(bytes) <= self.config.segment_bytes
+    }
+
     /// The most the active segment holds while a seal is pending.
     fn ceiling(&self) -> u64 {
         let segment = self.config.segment_bytes;
         segment.saturating_add(self.overshoot.bytes(segment))
     }
 
-    fn write(&mut self, frames: &[Frame]) -> Result<()> {
+    fn write<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
         let Some(last) = frames.last() else {
             return Ok(());
         };
-        self.active.append(frames)?;
+        // `write_frames` checked every frame before writing any.
+        self.active.append_checked(frames)?;
         self.last = Some(LastEntry {
-            index: last.index,
-            generation: last.generation,
+            index: last.index(),
+            generation: last.generation(),
         });
-        self.next_offset = offset_after(last.base_offset, last.count()).ok_or(
-            StorageError::Unsupported("frame offsets run past the largest offset"),
-        )?;
+        self.next_offset = offset_after(last.base_offset(), last.count()).ok_or_else(|| {
+            StorageError::Unsupported("frame offsets run past the largest offset")
+        })?;
         Ok(())
     }
 
@@ -680,6 +720,8 @@ impl FrameLog {
         self.check_usable()?;
         self.seal_now()?;
         self.active.sync()?;
+        self.mark
+            .note(active_mark(&self.active), self.mark.rewinds(), &self.label);
         self.synced = self.last.map(|last| last.index);
         Ok(())
     }
@@ -702,8 +744,10 @@ impl FrameLog {
         };
         Ok(SyncPoint {
             file,
+            segment: self.active.header().first_index,
             size,
             last: self.last.map(|last| last.index),
+            rewinds: self.mark.rewinds(),
             seal,
         })
     }
@@ -716,6 +760,13 @@ impl FrameLog {
         {
             self.active.synced_to(point.size);
         }
+        // A segment rolled away since the point was taken was synced whole,
+        // so the mark may still name it.
+        let synced = DurableMark {
+            segment: point.segment,
+            synced_bytes: point.size,
+        };
+        self.mark.note(synced, point.rewinds, &self.label);
         self.synced = self.synced.max(point.last);
     }
 
@@ -753,6 +804,7 @@ impl FrameLog {
             .and_then(|blank| {
                 let index = blank.path().with_extension(&INDEX_SUFFIX[1..]);
                 FrameWriter::activate(blank, &index, header, self.config.index_spacing_bytes)
+                    .map(|writer| reserving(writer, &self.config))
             })
             .inspect_err(|err| {
                 self.poisoned = Some(format!(
@@ -795,6 +847,17 @@ impl FrameLog {
     }
 
     /// The first index of the active segment.
+    /// The active segment's reservation steps that came due, to apply off
+    /// the append path.
+    pub(crate) fn take_extensions(&mut self) -> Vec<crate::segment::reservation::Extension> {
+        self.active.take_extensions()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> &FrameWriter {
+        &self.active
+    }
+
     pub(crate) fn active_first(&self) -> u64 {
         self.active.header().first_index
     }
@@ -925,12 +988,9 @@ impl FrameLog {
         self.spare.take()
     }
 
+    /// What a new segment reserves before it holds a frame.
     fn reserve(&self) -> u64 {
-        if self.config.preallocate {
-            self.config.segment_bytes
-        } else {
-            0
-        }
+        initial_reserve(&self.config)
     }
 
     /// Remove every entry after `last_kept`, or every entry when it is
@@ -1002,7 +1062,13 @@ impl FrameLog {
         file.set_len(cut)?;
         sync_data(&file)?;
         drop(file);
-        let scan = scan_segment(&self.dir, &self.label, &self.config, target, false)?;
+        let scan = scan_segment(
+            &self.dir,
+            &self.label,
+            &self.config,
+            target,
+            TailRepair::default(),
+        )?;
         if scan.torn_tail.is_some() || scan.next_index != kept_next {
             return Err(corrupt(
                 &self.label,
@@ -1016,7 +1082,13 @@ impl FrameLog {
         }
         let header = scan.last_header;
         let base = scan.header.base_offset;
-        self.active = FrameWriter::reopen(&path, &index_path(&self.dir, target), scan)?;
+        self.active = reserving(
+            FrameWriter::reopen(&path, &index_path(&self.dir, target), scan)?,
+            &self.config,
+        );
+        // Before anything is appended past the cut: a mark left past it
+        // would read a lost page there as rot after a power cut.
+        self.mark.rewind(active_mark(&self.active))?;
         self.sealed.truncate(segments.len() - 1);
         self.last = header.map(last_entry).or_else(|| self.sealed_last_header());
         self.next_offset = match header {
@@ -1049,6 +1121,33 @@ impl FrameLog {
         })
     }
 
+    /// Where the oldest segment would start after [`Self::purge_through`]
+    /// `index`, which removes nothing yet.
+    pub fn oldest_after_purge(&self, index: u64) -> u64 {
+        let firsts: Vec<u64> = self
+            .sealed
+            .iter()
+            .map(|s| s.header.first_index)
+            .chain([self.active.header().first_index])
+            .collect();
+        firsts
+            .windows(2)
+            .find(|pair| pair[1] > index.saturating_add(1))
+            .map_or(self.active.header().first_index, |pair| pair[0])
+    }
+
+    /// Every sealed segment, oldest first, as the index after its last
+    /// entry and its size in bytes, and the active segment's size: what a
+    /// retention pass weighs.
+    pub(crate) fn sealed_sizes(&self) -> (Vec<(u64, u64)>, u64) {
+        let sealed = self
+            .sealed
+            .iter()
+            .map(|sealed| (sealed.next_index, sealed.end))
+            .collect();
+        (sealed, self.active.size_bytes())
+    }
+
     /// Drop every entry up to and including `index`.
     ///
     /// The caller stores `index` as its purged id before calling: from then
@@ -1058,8 +1157,19 @@ impl FrameLog {
     /// that also holds later ones. The active segment is never removed, nor
     /// a sealed one whose seal is pending: its flush holds its file.
     pub fn purge_through(&mut self, index: u64) -> Result<()> {
+        let dropped = self.drop_through(index)?;
+        remove_segments(&self.dir, &dropped)
+    }
+
+    /// [`Self::purge_through`], leaving the files on disk: the first index
+    /// of each sealed segment it took off the list, oldest first, for the
+    /// caller to pass to [`remove_segments`] once it lets the log go. Until
+    /// then they hold only entries at or below the purged id, so an open
+    /// after a crash hides them and the next purge removes them.
+    pub(crate) fn drop_through(&mut self, index: u64) -> Result<Vec<u64>> {
         self.check_usable()?;
         self.purged = Some(self.purged.map_or(index, |purged| purged.max(index)));
+        let mut dropped = Vec::new();
         while let Some(oldest) = self.sealed.first() {
             if self.pending.is_some() && self.sealed.len() == 1 {
                 break;
@@ -1071,10 +1181,10 @@ impl FrameLog {
             if next_first > index.saturating_add(1) {
                 break;
             }
-            remove_segment(&self.dir, oldest.header.first_index)?;
+            dropped.push(oldest.header.first_index);
             self.sealed.remove(0);
         }
-        Ok(())
+        Ok(dropped)
     }
 
     /// Start the log again at `start`, after a purge past its last entry:
@@ -1139,6 +1249,17 @@ impl FrameLog {
     /// serves the base it keeps below its purged id.
     pub fn read_held(&self, from: u64, until: u64) -> Result<Vec<Frame>> {
         self.read_from(self.oldest_index(), from, until)
+    }
+
+    /// The first index at or after `index` that some segment holds, below
+    /// the purged id too. Only a re-form's gap lies between two segments'
+    /// indexes, so this is how a read steps over one.
+    pub(crate) fn next_held_index(&self, index: u64) -> Option<u64> {
+        self.segments()
+            .iter()
+            .filter(|s| s.next_index > s.header.first_index && s.next_index > index)
+            .map(|s| s.header.first_index.max(index))
+            .min()
     }
 
     fn read_from(&self, first: u64, from: u64, until: u64) -> Result<Vec<Frame>> {
@@ -1342,7 +1463,7 @@ fn whole_batches(frames: Vec<Frame>) -> Vec<Frame> {
 /// the disk whole: shorter than a header, or exactly a header's length
 /// that does not decode. Either way it holds no frame, since nothing is
 /// written after a header before the header is synced.
-fn unfinished(dir: &Path, first: u64) -> Result<bool> {
+pub(crate) fn unfinished(dir: &Path, first: u64) -> Result<bool> {
     let path = segment_path(dir, first);
     let len = crate::fs::metadata(&path)?.len();
     if len > FRAME_SEGMENT_HEADER_LEN {
@@ -1379,7 +1500,7 @@ fn open_sealed(
         return Ok((segment, tail.last));
     }
     drop(reader);
-    let scan = scan_segment(dir, label, config, first, false)?;
+    let scan = scan_segment(dir, label, config, first, TailRepair::default())?;
     underived(label, first, &scan)?;
     if let Some(tail) = &scan.torn_tail {
         // A segment is synced before the next takes its live name, so a
@@ -1501,18 +1622,23 @@ fn scan_segment(
     label: &str,
     config: &FrameLogConfig,
     first: u64,
-    checksum_tail: bool,
+    repair: TailRepair,
 ) -> Result<FrameScan> {
     scan_frames(
         &segment_path(dir, first),
         first,
         label,
         config.index_spacing_bytes,
-        TailRepair {
-            checksum_tail,
-            unsynced_from: None,
-        },
+        repair,
     )
+}
+
+/// The mark for a sync that covered everything written to `active`.
+fn active_mark(active: &FrameWriter) -> DurableMark {
+    DurableMark {
+        segment: active.header().first_index,
+        synced_bytes: active.size_bytes(),
+    }
 }
 
 fn create_segment(dir: &Path, config: &FrameLogConfig, start: LogStart) -> Result<FrameWriter> {
@@ -1521,18 +1647,34 @@ fn create_segment(dir: &Path, config: &FrameLogConfig, start: LogStart) -> Resul
         first_index: start.index,
         created_at_micros: now_micros(),
     };
-    let reserve = if config.preallocate {
-        config.segment_bytes
-    } else {
-        0
-    };
-    FrameWriter::create(
+    let writer = FrameWriter::create(
         &segment_path(dir, start.index),
         &index_path(dir, start.index),
         header,
-        reserve,
+        initial_reserve(config),
         config.index_spacing_bytes,
-    )
+    )?;
+    Ok(reserving(writer, config))
+}
+
+/// The blocks a new segment reserves: a megabyte or less, grown as it
+/// fills. A whole segment for each shard's active segment and its spare
+/// would fill a disk long before the shards held anything.
+fn initial_reserve(config: &FrameLogConfig) -> u64 {
+    if config.preallocate {
+        crate::segment::reservation::Reservation::initial_bytes(config.segment_bytes)
+    } else {
+        0
+    }
+}
+
+/// `writer`, reserving up to its segment's size as frames fill it.
+fn reserving(writer: FrameWriter, config: &FrameLogConfig) -> FrameWriter {
+    writer.reserve_up_to(if config.preallocate {
+        config.segment_bytes
+    } else {
+        0
+    })
 }
 
 /// Remove a segment and its index, the removal synced.
@@ -1549,6 +1691,15 @@ fn remove_files(dir: &Path, path: &Path) -> Result<()> {
         _ => {}
     }
     sync_dir(dir)?;
+    Ok(())
+}
+
+/// Remove the segments starting at `firsts`, oldest first, each removal
+/// synced before the next, so a crash leaves a longer log and never a gap.
+pub(crate) fn remove_segments(dir: &Path, firsts: &[u64]) -> Result<()> {
+    for &first in firsts {
+        remove_segment(dir, first)?;
+    }
     Ok(())
 }
 
@@ -1623,7 +1774,7 @@ fn settle_provisional(dir: &Path, label: &str, config: &FrameLogConfig) -> Resul
 /// is gone, too short to hold one, or holds one that does not decode. Any
 /// other read error fails the open: removing a file this run could not read
 /// may lose written entries.
-fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
+pub(crate) fn provisional_header(path: &Path) -> Result<Option<FrameSegmentHeader>> {
     // A closed store's spare build may remove its file after the listing.
     let file = match OpenOptions::new().read(true).open(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1646,7 +1797,13 @@ fn follows_newest(
     header: &FrameSegmentHeader,
 ) -> Result<bool> {
     // One that does not scan is judged by the open as if this were not here.
-    let Ok(scan) = scan_segment(dir, label, config, newest, config.repair_checksum_tail) else {
+    // Without the mark: damage past it is a torn tail, which fails the
+    // check as rot does.
+    let repair = TailRepair {
+        checksum_tail: config.repair_checksum_tail,
+        unsynced_from: None,
+    };
+    let Ok(scan) = scan_segment(dir, label, config, newest, repair) else {
         return Ok(false);
     };
     let Some(last) = scan.last_header else {
@@ -1659,7 +1816,7 @@ fn follows_newest(
 }
 
 /// The first indexes of the segments in `dir`, in order.
-fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
+pub(crate) fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
     let mut firsts = Vec::new();
     for entry in read_dir(dir)? {
         let name = entry?.file_name();
@@ -1672,7 +1829,7 @@ fn segment_firsts(dir: &Path) -> Result<Vec<u64>> {
     Ok(firsts)
 }
 
-fn segment_path(dir: &Path, first: u64) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, first: u64) -> PathBuf {
     dir.join(format!("{first:020}{SEGMENT_SUFFIX}"))
 }
 

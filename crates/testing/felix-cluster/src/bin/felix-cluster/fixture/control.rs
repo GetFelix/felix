@@ -18,7 +18,8 @@
 //!   once; a drop or a stall heals itself after `hold_ms`.
 //! - `/heal` undoes all of them. After a Raft `/fence` it also waits for the
 //!   movable stream to take a write, so no probe left with an unknown outcome
-//!   lands in it afterwards.
+//!   lands in it afterwards, and after a `/partition` it waits for the quorum
+//!   stream's leader to serve again.
 //! - `POST /tokens` mints a token for the fixture tenant with the same grants
 //!   as `token`, with a body of `{"ttl_secs": N, "forged": false}`, and
 //!   answers `{"token", "ttl_secs"}`. A suite uses a short life to make a
@@ -72,6 +73,9 @@ pub(crate) struct Control {
     /// Set once `/fence` on Raft has sent probes whose outcome may have been
     /// unknown, for `/heal` to settle.
     probed: AtomicBool,
+    /// Set once `/partition` has cut the quorum stream's leader off, for
+    /// `/heal` to wait out the election that follows.
+    partitioned: AtomicBool,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +130,7 @@ impl Control {
             quorum_stream: quorum_stream.to_string(),
             drained: Mutex::new(None),
             probed: AtomicBool::new(false),
+            partitioned: AtomicBool::new(false),
         }
     }
 
@@ -200,21 +205,7 @@ async fn fence(State(control): State<Arc<Control>>) -> Answer {
         let _pass = control.placement.lock().await;
         control.hold.store(true, Ordering::SeqCst);
     }
-    if felix_cluster::suite_runs_on_raft() {
-        return fence_raft(&control).await;
-    }
-    let owner = control
-        .cluster
-        .fence_shard(&control.movable_stream)
-        .await
-        .map_err(failed)?;
-    *control.drained.lock().await = Some(owner.clone());
-    // The owner learns of the fence from its assignment feed, a moment after
-    // the control plane wrote it.
-    until_refused(&control.cluster, &owner, &control.movable_stream)
-        .await
-        .map_err(failed)?;
-    Ok(Json(control.target(&owner)))
+    fence_raft(&control).await
 }
 
 /// A Raft shard has no fenced state to hold open: its leader moves by an
@@ -284,6 +275,7 @@ async fn partition(State(control): State<Arc<Control>>) -> Answer {
     // never settled would make it refuse the caller's own publish before the
     // log, as retryable, on Raft.
     tokio::task::block_in_place(|| control.cluster.partition_node(&leader)).map_err(failed)?;
+    control.partitioned.store(true, Ordering::SeqCst);
     Ok(Json(control.target(&leader)))
 }
 
@@ -310,6 +302,16 @@ async fn heal(State(control): State<Arc<Control>>) -> Answer {
     }
     if control.probed.swap(false, Ordering::SeqCst) {
         settle_probes(&control.cluster, &control.movable_stream)
+            .await
+            .map_err(failed)?;
+    }
+    // The cut-off leader rejoins as a follower and the group may elect again.
+    // Answer once the quorum stream's leader serves, so the next suite's
+    // /partition does not start from a shard still opening.
+    if control.partitioned.swap(false, Ordering::SeqCst) {
+        control
+            .cluster
+            .serving_leader(&control.quorum_stream, TAKES_EFFECT_WITHIN)
             .await
             .map_err(failed)?;
     }
@@ -352,7 +354,9 @@ async fn settle_probes(cluster: &Cluster, stream: &str) -> Result<()> {
 /// The broker leading `stream`'s shard with its term open, once a write
 /// through it is acked. A leader cut off before that never opens its term,
 /// so the caller's publish would be refused as not ready instead of being
-/// proposed. An acked probe leaves no entry undecided behind it, and with no
+/// proposed. An acked write alone is not enough: right after a move or a
+/// heal the owner can ack by forwarding to a leader that is about to hand
+/// over, so the member's own report of leading, held steady, is required too. An acked probe leaves no entry undecided behind it, and with no
 /// shard led off its placement the group's leader is the owner placement
 /// names, so the publish is not forwarded elsewhere.
 async fn serving_leader(cluster: &Cluster, stream: &str) -> Result<String> {
@@ -360,11 +364,19 @@ async fn serving_leader(cluster: &Cluster, stream: &str) -> Result<String> {
     loop {
         if let Ok(owner) = cluster.owner(stream).await
             && cluster
+                .serving_leader(stream, Duration::from_secs(5))
+                .await
+                .is_ok_and(|leader| leader == owner)
+            && cluster
                 .publish_via(&owner, stream, b"fixture-probe".to_vec())
                 .await
                 .is_ok()
             && led_on_placement(cluster).await
             && cluster.owner(stream).await.is_ok_and(|now| now == owner)
+            && cluster
+                .serving_leader(stream, Duration::from_secs(5))
+                .await
+                .is_ok_and(|leader| leader == owner)
         {
             return Ok(owner);
         }
@@ -405,23 +417,6 @@ async fn settle_moves(cluster: &Cluster) -> Result<()> {
                 "shard moves did not settle, still moving: {}",
                 moving.join(", ")
             );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn until_refused(cluster: &Cluster, node_id: &str, stream: &str) -> Result<()> {
-    let deadline = Instant::now() + TAKES_EFFECT_WITHIN;
-    loop {
-        if cluster
-            .publish_via(node_id, stream, b"fixture-probe".to_vec())
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("{node_id} kept accepting publishes to {stream}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -247,6 +248,7 @@ impl RaftEngine {
                 on_lease,
                 on_majority,
                 timeout,
+                None,
             ),
         )?;
         // The early answers share `answer_at`'s pacing: a publisher answered
@@ -270,17 +272,18 @@ impl RaftEngine {
     /// (`Broker::allow_raft_conditional_batches_when`); each record of a batch
     /// is then a piece kept only at `expected` plus its place.
     ///
-    /// The condition is decided where the leader's log appends the entry,
-    /// at its final index and from that index alone: off `expected`, it
-    /// stores a blank entry there instead of the record, and followers copy
-    /// what it stored. So an entry openraft or another writer puts ahead of
-    /// the record cannot move it off its offset unnoticed, and a deposed
-    /// leader or a re-proposal cannot store it elsewhere. A
-    /// refused publish still takes an offset, which readers skip, and is
-    /// answered with [`CommitError::OffsetMismatch`] once committed,
-    /// carrying the offset after it. The answer always waits for the
-    /// commit. The record carries `attribution` as [`Self::publish_with`]
-    /// stores it.
+    /// The batch is sent as a call of its own, appended only if the leader's
+    /// last log id is the entry right before `expected` in the term it is
+    /// sent at. openraft checks that as it appends, so an entry openraft or
+    /// another writer puts ahead of the record cannot move it off its
+    /// offset. A refused publish appends nothing and takes no offset. It is
+    /// answered with [`CommitError::OffsetMismatch`], carrying the shard's
+    /// next offset, once the entry the leader's log ended at commits, or
+    /// [`CommitError::NotAppended`] if this broker stops leading first or
+    /// the deadline passes. Behind that, the leader's log still stores a
+    /// blank in place of a record written off `expected`, which the
+    /// precondition makes unreachable. The record carries `attribution` as
+    /// [`Self::publish_with`] stores it.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_at(
         &self,
@@ -294,6 +297,7 @@ impl RaftEngine {
         ack: AckAt,
         timeout: Duration,
     ) -> Result<ProposedPublish<CommitError>, BrokerError> {
+        let refused = Arc::new(AtomicBool::new(false));
         let attribution = broker.admit_attribution(&payloads, attribution)?;
         let records = payloads.clone();
         let proposed = broker.propose_publish_at(
@@ -315,14 +319,10 @@ impl RaftEngine {
                 None,
                 None,
                 timeout,
+                Some(refused.clone()),
             ),
         )?;
-        Ok(
-            proposed.answer_within(timeout, move || CommitError::TimedOut {
-                what: "batch",
-                timeout,
-            }),
-        )
+        Ok(proposed.answer_within(timeout, move || timed_out(&refused, "batch", timeout)))
     }
 
     /// Commit `event` and `ops` as one entry: an atomic commit, with the
@@ -332,9 +332,9 @@ impl RaftEngine {
     /// on every member, so a member's state view is rebuilt from its own
     /// log after a restart or a catch-up, and a follower's delivery applies
     /// the state updates with the event. With `expected`, it is decided as
-    /// [`Self::publish_at`] decides: off its offset, the leader's log stores
-    /// a blank in its place and the answer is
-    /// [`CommitError::OffsetMismatch`]. The answer waits for the commit.
+    /// [`Self::publish_at`] decides: off its offset nothing is appended and
+    /// the answer is [`CommitError::OffsetMismatch`]. The answer waits for
+    /// the commit.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_at(
         &self,
@@ -349,6 +349,7 @@ impl RaftEngine {
         ack: AckAt,
         timeout: Duration,
     ) -> Result<ProposedPublish<CommitError>, BrokerError> {
+        let refused = Arc::new(AtomicBool::new(false));
         let attribution = broker.admit_attribution(
             std::slice::from_ref(&event),
             Attribution {
@@ -378,24 +379,20 @@ impl RaftEngine {
                 None,
                 None,
                 timeout,
+                Some(refused.clone()),
             ),
         )?;
-        Ok(
-            proposed.answer_within(timeout, move || CommitError::TimedOut {
-                what: "commit",
-                timeout,
-            }),
-        )
+        Ok(proposed.answer_within(timeout, move || timed_out(&refused, "commit", timeout)))
     }
 
     /// Hide the shard's records below `before`, only if its next offset is
     /// `expected`: a head trim, with the hybrid's checks and answers
     /// ([`Broker::propose_trim_at`]).
     ///
-    /// The trim is one entry, its record the headers, conditional on its
-    /// final index as [`Self::publish_at`] is: off `expected` the leader's
-    /// log stores a blank there, and the answer is
-    /// [`CommitError::OffsetMismatch`] with the offset after it. Committed,
+    /// The trim is one entry, its record the headers, conditional on the
+    /// shard's next offset as [`Self::publish_at`] is: off `expected`
+    /// nothing is appended, and the answer is
+    /// [`CommitError::OffsetMismatch`] with the shard's next offset. Committed,
     /// the entry sets the floor on every member's log, which deletes
     /// nothing below it until openraft purges the log. Answered once the
     /// floor is in this broker's replay ring.
@@ -412,6 +409,7 @@ impl RaftEngine {
         ack: AckAt,
         timeout: Duration,
     ) -> Result<ProposedTrim<CommitError>, BrokerError> {
+        let refused = Arc::new(AtomicBool::new(false));
         let proposed = broker
             .propose_trim_at(
                 stream,
@@ -432,15 +430,11 @@ impl RaftEngine {
                     None,
                     None,
                     timeout,
+                    Some(refused.clone()),
                 ),
             )
             .await?;
-        Ok(
-            proposed.answer_within(timeout, move || CommitError::TimedOut {
-                what: "trim",
-                timeout,
-            }),
-        )
+        Ok(proposed.answer_within(timeout, move || timed_out(&refused, "trim", timeout)))
     }
 
     /// Hide the shard's records below `before` wherever the trim lands
@@ -477,6 +471,7 @@ impl RaftEngine {
                     None,
                     None,
                     timeout,
+                    None,
                 ),
             )
             .await?;
@@ -503,7 +498,15 @@ impl RaftEngine {
         on_lease: Option<(AckAt, oneshot::Sender<u64>)>,
         on_majority: Option<(AckAt, oneshot::Sender<u64>)>,
         timeout: Duration,
+        refused: Option<Arc<AtomicBool>>,
     ) -> impl FnOnce(u64) -> Settling + use<> {
+        // A conditional batch is sent expecting the leader's last log id,
+        // which names a term: the one this member has the shard open in, when
+        // the caller named none.
+        let term = match expected {
+            Some(_) => term.or_else(|| group.as_ref().and_then(|group| group.open_term())),
+            None => term,
+        };
         move |timestamp_micros| {
             let count = records.len() as u64;
             let Attribution { publisher, headers } = attribution;
@@ -536,6 +539,7 @@ impl RaftEngine {
                 timeout,
                 on_lease,
                 on_majority,
+                refused,
             };
             Box::pin(settled(batch, written))
         }
@@ -703,6 +707,7 @@ impl RaftEngine {
             timeout,
             on_lease: None,
             on_majority: None,
+            refused: None,
         };
         settled(batch, written)
     }
@@ -897,6 +902,9 @@ pub(super) struct Proposed {
     /// Told the batch's end once a majority of the voters has written it,
     /// as far as the [`AckAt`] asks.
     pub(super) on_majority: Option<(AckAt, oneshot::Sender<u64>)>,
+    /// A conditional batch's: set once openraft refused it, so a deadline
+    /// that passes while its answer waits says nothing was written.
+    pub(super) refused: Option<Arc<AtomicBool>>,
 }
 
 /// What the broker is told of a proposed batch: committed and where, or
@@ -913,19 +921,28 @@ pub(super) async fn settled(
         timeout,
         on_lease,
         on_majority,
+        refused,
     } = batch;
     // A batch written in part or in whole may commit. Readers resuming
     // below its end go to the log, or they would join live above records
     // that are in it.
-    let written = written.await.map_err(|unacked| match unacked.written_end {
-        Some(end) => ProposalFailed::written(unacked.error, end),
-        None => match unacked.told() {
-            // Nothing was appended, so the publisher hears at once, not
-            // behind an earlier batch that may never settle.
-            refused @ CommitError::NotAppended { .. } => ProposalFailed::refused(refused),
-            unknown => ProposalFailed::unwritten(unknown),
-        },
-    })?;
+    let written = match written.await {
+        Ok(written) => written,
+        Err(unacked) => {
+            return Err(match unacked.written_end {
+                Some(end) => ProposalFailed::written(unacked.error, end),
+                None => match unacked.told() {
+                    CommitError::OffsetMismatch { tail } => {
+                        mismatched(group.as_ref(), term, tail, refused.as_deref()).await
+                    }
+                    // Nothing was appended, so the publisher hears at once, not
+                    // behind an earlier batch that may never settle.
+                    refused @ CommitError::NotAppended { .. } => ProposalFailed::refused(refused),
+                    unknown => ProposalFailed::unwritten(unknown),
+                },
+            });
+        }
+    };
     // openraft refuses the write at another term. Should one land all the
     // same, it is not delivered.
     if term.is_some_and(|term| term != written.generation) {
@@ -976,6 +993,53 @@ pub(super) async fn settled(
         end: written.end,
         skipped_before,
     })
+}
+
+/// A conditional batch openraft refused because the leader's log did not
+/// end right before its offset. Nothing was appended. The refusal names
+/// `tail`, one past the entry the log ended at, and is answered
+/// [`CommitError::OffsetMismatch`] only once that entry commits in the term
+/// the batch was sent at: a refusal is never reported on the strength of an
+/// entry a later leader cuts. If this member stops leading that term first,
+/// it is [`CommitError::NotAppended`]: nothing was written either way.
+async fn mismatched(
+    group: Option<&Arc<Group>>,
+    term: Option<u64>,
+    tail: u64,
+    refused: Option<&AtomicBool>,
+) -> ProposalFailed<CommitError> {
+    if let Some(refused) = refused {
+        refused.store(true, Ordering::Release);
+    }
+    let unsettled = CommitError::NotAppended {
+        what: "write",
+        detail: MISMATCH_UNSETTLED,
+    };
+    let Some(term) = term else {
+        return ProposalFailed::refused(unsettled);
+    };
+    let met = Written {
+        end: tail,
+        generation: term,
+    };
+    match await_commit_on(group, met).await {
+        Ok(()) => ProposalFailed::refused(CommitError::OffsetMismatch { tail }),
+        Err(_) => ProposalFailed::refused(unsettled),
+    }
+}
+
+const MISMATCH_UNSETTLED: &str = "the shard's next offset was not the expected one, but the entry there did not commit while this broker led, so nothing was written";
+
+/// A conditional write's answer when its deadline passes: unknown, unless
+/// openraft refused it, which wrote nothing.
+fn timed_out(refused: &AtomicBool, what: &'static str, timeout: Duration) -> CommitError {
+    match refused.load(Ordering::Acquire) {
+        true => CommitError::NotAppended {
+            what,
+            detail: MISMATCH_UNSETTLED,
+        },
+        false => CommitError::TimedOut { what, timeout },
+    }
 }
 
 /// [`RaftEngine::read_bound`] as the broker core asks for it, for streams

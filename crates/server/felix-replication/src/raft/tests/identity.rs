@@ -601,7 +601,7 @@ async fn a_wiped_voter_never_votes_under_its_old_id_and_its_record_survives() {
         .await
         .expect("R acknowledged");
     let r_at = r.end - 1;
-    let read_r = async |log: &DiskLog| {
+    let read_r = async |log: &FrameStore| {
         let range = felix_storage::log::ReadRange {
             start: r_at,
             max_bytes: 1 << 20,
@@ -1497,7 +1497,8 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     }
     // Only the flush of R fails: an idle flush in between passes and leaves
     // the failure armed.
-    log.fail_flush_past(log.tail_offset().await.expect("tail"));
+    let armed = log.tail_offset().await.expect("tail");
+    log.fail_flush_past(armed);
     cluster.net.cut.lock().insert(other.into());
     cluster.net.muted.lock().insert(other.into());
     // The failing flush would answer the append with an error at once, and
@@ -1547,7 +1548,7 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        log.tail_offset().await.expect("tail") > log.durable_offset(),
+        armed >= log.durable_offset(),
         "R was written past the last sync"
     );
 

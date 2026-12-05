@@ -259,13 +259,16 @@ pub const FEATURE_GROUP_SKIPPED: u32 = 0x0040_0000;
 /// batch counterpart is the frame flag `FLAG_EVENT_BATCH_PUBLISHER`.
 pub const FEATURE_GROUP_PUBLISHER: u32 = 0x0080_0000;
 
-/// The broker serves `group_seek`, `group_describe` and `group_delete`:
-/// creating a group at a chosen position, moving it, reading where it stands,
-/// and deleting it.
+/// The broker serves `group_seek`, `group_describe`, `group_delete` and
+/// `group_configure`: creating a group at a chosen position, moving it,
+/// reading where it stands, deleting it, and setting how it holds claims.
 ///
 /// Advertised by a *broker*, with `FEATURE_CONSUMER_GROUP`. A bit of its own
 /// for the reason the dead-letter bit is: a broker that predates these
-/// requests has no arm for them.
+/// requests has no arm for them. `group_configure` joined the bit in 0.8,
+/// so a 0.7 broker advertises it without serving that request. A 0.8 client
+/// never reaches one: it refuses every 0.7 broker at the baseline check,
+/// since 0.7.3 lacks `FEATURE_ACK_DURABILITY` and `FEATURE_SUBSCRIBE_END`.
 pub const FEATURE_GROUP_ADMIN: u32 = 0x0100_0000;
 
 /// The broker answers `cache_put_if` and `cache_delete_if`, and puts a
@@ -456,6 +459,17 @@ pub const FEATURE_SUBSCRIBE_END: u32 = 0x0000_0080;
 /// means "this broker does not say" rather than "no guarantee".
 pub const FEATURE_ACK_DURABILITY: u32 = 0x0000_0100;
 
+/// Groups this client creates hold their claims on the shard's leader.
+///
+/// An extended bit, in both words. Offered by a *client*: a group its first
+/// poll or `group_seek` creates on a Raft shard is set to `leader`. A group
+/// created by a client that did not offer it is set to `durable`, which is how
+/// every group held its claims before the setting existed. A group that
+/// already exists keeps its setting whichever client polls it. Advertised by
+/// a *broker*, so a client knows its new groups get `leader` there. Not in the
+/// baseline: a client that predates leader-held claims must keep durable ones.
+pub const FEATURE_LEADER_CLAIMS: u32 = 0x0000_0200;
+
 /// Every extended feature bit this version implements: bits that travel in
 /// `client_features_hi` / `server_features_hi` rather than the first word.
 pub const KNOWN_FEATURES_HI: u32 = FEATURE_INSPECT
@@ -466,7 +480,8 @@ pub const KNOWN_FEATURES_HI: u32 = FEATURE_INSPECT
     | FEATURE_LEASE_TOKEN
     | FEATURE_PUBLISH_ANSWER_ON_COMPLETION
     | FEATURE_SUBSCRIBE_END
-    | FEATURE_ACK_DURABILITY;
+    | FEATURE_ACK_DURABILITY
+    | FEATURE_LEADER_CLAIMS;
 
 /// The peer reads the other side's extended feature word.
 ///

@@ -47,13 +47,12 @@ pub async fn publish(
    whose declared width is not the stream's (`resolve_declared_shard` in
    `handlers/publish/route.rs`), and the client asks the width again every
    5 s (over one shared control stream, `rechecking_with`) and on a
-   `stale_width` refusal. A writer whose own `auth` did not negotiate the bit
-   (`PublishWorker::takes_width`) is never sent one. `route()`
+   `stale_width` refusal. `route()
    then asks `ShardStreams` (`publish/shard_streams.rs`) for the shard's own
    stream, opening it on the shard's first publish on the least-loaded
-   connection. A pipelining stream is answered in request order, so a shard
-   that shared a stream with others would hold back their answers while it
-   waited on a quorum, and one stream's shards on separate streams spread
+   connection. A pipelining stream answers its idempotent publishes in request
+   order, so a stalled shard's window slots, held until it answers, would
+   starve the others on its stream, and one stream's shards on separate streams spread
    over the client's connections and listeners. Past `publish_shard_streams`
    (16) shards, `select_worker()` picks one of the pool's
    `PublishWorker`s, either round-robin or by hashing `(tenant_id, namespace,
@@ -69,8 +68,8 @@ pub async fn publish(
    the same body with a `request_id` and the ack mode. The broker replies with a
    binary ack frame (`0x0010`), not a JSON `PublishOk`/`PublishError`. A batch
    for a named shard (`publish_on_shard`) also sets `EXTENDED` with
-   `EXT_PUBLISH_SHARD`, which the client sends only after the broker answered it
-   in `auth_ok`. See
+   `EXT_PUBLISH_SHARD`, which every 0.8 broker answers in `auth_ok`; the client
+   refuses one that does not. See
    [Wire Protocol](/architecture/wire-protocol/#binary-publish-batch-encoding).
 
    The binary path decodes the frame and calls `handle_publish_batch_message` with `AckEncoding::Binary`, so

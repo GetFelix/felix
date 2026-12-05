@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use bytes::BytesMut;
-use felix_wire::{Message, StartPosition};
+use felix_wire::{GroupClaims, Message, StartPosition};
 
 use super::Connection;
 use crate::NotLeaderError;
@@ -75,6 +75,9 @@ pub struct GroupInfo {
     pub owed: u64,
     /// Records the group gave up on.
     pub dead_letters: u64,
+    /// How the group holds its claims on the shard. See
+    /// [`Connection::group_configure`].
+    pub claims: GroupClaims,
 }
 
 impl GroupInfo {
@@ -560,6 +563,7 @@ impl Connection {
                 in_flight,
                 owed,
                 dead_letters,
+                claims,
                 ..
             } => Ok(GroupInfo {
                 committed,
@@ -567,6 +571,7 @@ impl Connection {
                 in_flight,
                 owed,
                 dead_letters,
+                claims,
             }),
             other => Err(anyhow::anyhow!(
                 "unexpected answer to a group describe: {other:?}"
@@ -607,9 +612,53 @@ impl Connection {
         }
     }
 
+    /// Set how a group holds its claims on one shard, and return the setting
+    /// now in force.
+    ///
+    /// [`GroupClaims::Durable`] writes each claim and extension to the
+    /// shard's log before answering, so a new leader keeps them: two
+    /// consumers never hold one record, even across a failover.
+    /// [`GroupClaims::Leader`] keeps them in the leader's memory, which takes
+    /// a commit off every poll; a new leader hands out again what the old one
+    /// had handed out. A group never configured is `Leader`. A switch to
+    /// `Durable` writes the claims the leader holds before it answers.
+    ///
+    /// The setting is kept by name: a seek or a delete leaves it, and only
+    /// another configure changes it. Needs the `group.manage` permission.
+    pub async fn group_configure(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+        group: &str,
+        claims: GroupClaims,
+    ) -> Result<GroupClaims> {
+        self.require_group_admin()?;
+        let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
+        let message = Message::GroupConfigure {
+            tenant_id: tenant_id.to_string(),
+            namespace: namespace.to_string(),
+            stream: stream.to_string(),
+            shard,
+            group: group.to_string(),
+            claims,
+            request_id,
+        };
+        match self
+            .group_round_trip(message, request_id, "group configure refused")
+            .await?
+        {
+            Message::GroupConfigured { claims, .. } => Ok(claims),
+            other => Err(anyhow::anyhow!(
+                "unexpected answer to a group configure: {other:?}"
+            )),
+        }
+    }
+
     /// Whether the broker serves [`Connection::group_seek`],
-    /// [`Connection::group_create`], [`Connection::group_describe`] and
-    /// [`Connection::group_delete`].
+    /// [`Connection::group_create`], [`Connection::group_describe`],
+    /// [`Connection::group_delete`] and [`Connection::group_configure`].
     pub fn supports_group_admin(&self) -> bool {
         felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_GROUP_ADMIN)
     }
@@ -706,15 +755,31 @@ impl Connection {
         let frame = message
             .encode()
             .with_context(|| format!("encode {what} request"))?;
-        write_frame_parts(&mut send, &frame)
+        let sent = write_frame_parts(&mut send, &frame)
             .await
-            .with_context(|| format!("send {what} request"))
-            .map_err(lost)?;
+            .with_context(|| format!("send {what} request"));
         let mut scratch = BytesMut::with_capacity(64 * 1024);
-        let answer =
-            read_message_with_limit(&mut recv, &mut scratch, self.runtime_config.max_frame_bytes)
-                .await
-                .map_err(lost)?;
+        let answer = match sent {
+            Ok(()) => read_message_with_limit(
+                &mut recv,
+                &mut scratch,
+                self.runtime_config.max_frame_bytes,
+            )
+            .await
+            .map_err(lost)?,
+            // A broker that refuses a frame for its size stops reading it,
+            // which fails the write; its refusal is what to report.
+            Err(err) => match refusal_after_failed_write(
+                &mut recv,
+                &mut scratch,
+                self.runtime_config.max_frame_bytes,
+            )
+            .await
+            {
+                Some(refusal) => Some(refusal),
+                None => return Err(lost(err)),
+            },
+        };
         let _ = send.finish();
         match answer {
             Some(Message::Error {
@@ -969,6 +1034,23 @@ fn dead_letter_change_refusal(redrive: bool) -> &'static str {
         "group redrive refused"
     } else {
         "group discard refused"
+    }
+}
+
+/// How long a failed write waits for the refusal that explains it.
+const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The coded `error` a broker sent before it stopped reading a request, if
+/// it sent one.
+async fn refusal_after_failed_write(
+    recv: &mut quinn::RecvStream,
+    scratch: &mut BytesMut,
+    max_frame_bytes: usize,
+) -> Option<Message> {
+    let read = read_message_with_limit(recv, scratch, max_frame_bytes);
+    match tokio::time::timeout(REFUSAL_WAIT, read).await {
+        Ok(Ok(Some(refusal @ Message::Error { code: Some(_), .. }))) => Some(refusal),
+        _ => None,
     }
 }
 

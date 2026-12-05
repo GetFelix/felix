@@ -43,7 +43,7 @@ async fn broker_over(
     registered.await.expect("stream");
     let log = cluster.logs[&(member.broker.to_string(), 0)].clone();
     let handle = broker
-        .open_stream_on_engine_log("t", "ns", "orders", 0, StreamLog::from_log(log))
+        .open_stream_on_engine_log("t", "ns", "orders", 0, StreamLog::from_frames(log))
         .await
         .expect("handle");
     engine
@@ -126,7 +126,9 @@ async fn a_forgotten_producer_restarting_at_zero_is_refused() {
     // The log forgets the producer entirely, as a purge past it does.
     let log = led.cluster.logs[&(led.leader.broker.to_string(), 0)].clone();
     let tail = log.tail_offset().await.expect("tail");
-    log.reset_to(tail).await.expect("reset");
+    // A reset at the tail itself is a no-op on a frame log: go one past.
+    let tail = tail + 1;
+    log.reset_to_for_tests(tail).await.expect("reset");
 
     let refused = producer.propose(0, &[b"b"], SequenceReuse::Refuse).await;
     assert!(matches!(

@@ -138,14 +138,18 @@ cannot run and the stream waits for it, up to the 30 seconds.
 
 The example below does the control plane calls with `urllib` and keeps the
 rotating refresh token. The refresh token works once: every refresh returns a
-replacement, so the provider stores it before it returns. A 403 means the
-refresh token expired or was revoked: run the exchange again (fresh OIDC login)
-and connect a new client; the client keeps the last token until it expires.
+replacement, so the provider stores it before it returns. A 401 or 403 means the
+chain ended or was revoked, so the provider exchanges a current IdP token from
+`get_oidc_token` instead. It does the same when the last answer carried no
+refresh token, which happens when the issuer turned refresh off for its tokens
+(see [Getting a token](/clients/overview/#getting-a-token)). If that exchange
+fails too, the client keeps the last token until it expires.
 `urllib` raises `HTTPError` with the status in its message, so that is what the
 provider's failure says.
 
 ```python
 import json
+import urllib.error
 import urllib.request
 
 import felix
@@ -165,18 +169,30 @@ def post_json(path, body, bearer=None):
         return json.load(response)
 
 
-def connect(oidc_token):
-    minted = post_json(
-        "/token/exchange",
-        {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
-        bearer=oidc_token,
-    )
-    refresh_token = minted["refresh_token"]
+def connect(get_oidc_token):
+    def exchange():
+        return post_json(
+            "/token/exchange",
+            {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
+            bearer=get_oidc_token(),
+        )
+
+    minted = exchange()
+    refresh_token = minted.get("refresh_token")
+
+    def refresh():
+        """The next tokens, or None once the chain has ended or was revoked."""
+        try:
+            return post_json("/token/refresh", {"refresh_token": refresh_token})
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                return None
+            raise
 
     def fetch_token():
         nonlocal refresh_token
-        minted = post_json("/token/refresh", {"refresh_token": refresh_token})
-        refresh_token = minted["refresh_token"]
+        minted = (refresh() if refresh_token else None) or exchange()
+        refresh_token = minted.get("refresh_token")
         return minted["felix_token"]
 
     return felix.Client(
@@ -196,8 +212,10 @@ The `aiohttp` session has to outlive everything that can call the provider, so
 the example is an async context manager that closes the session after the
 client block, on every path. Open subscriptions and `with_identity` handles
 inside that block: one that outlives it keeps the provider alive with a closed
-session. `raise_for_status=True` makes a 403 raise with the status in the
-message, and the session timeout stays under the client's 30 seconds.
+session. `raise_for_status=True` makes a failed call raise with the status in
+the message, and the session timeout stays under the client's 30 seconds. Here
+`get_oidc_token` is an `async def` too, since fetching an IdP token is a
+network call.
 
 ```python
 import contextlib
@@ -210,7 +228,7 @@ CONTROLPLANE = "https://controlplane:8443/v1/tenants/t1"
 
 
 @contextlib.asynccontextmanager
-async def connect_async(oidc_token):
+async def connect_async(get_oidc_token):
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(raise_for_status=True, timeout=timeout) as session:
 
@@ -219,17 +237,29 @@ async def connect_async(oidc_token):
             async with session.post(CONTROLPLANE + path, json=body, headers=headers) as response:
                 return await response.json()
 
-        minted = await post_json(
-            "/token/exchange",
-            {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
-            bearer=oidc_token,
-        )
-        refresh_token = minted["refresh_token"]
+        async def exchange():
+            return await post_json(
+                "/token/exchange",
+                {"requested": ["stream.publish"], "resources": ["stream:t1/default/*"]},
+                bearer=await get_oidc_token(),
+            )
+
+        minted = await exchange()
+        refresh_token = minted.get("refresh_token")
+
+        async def refresh():
+            """The next tokens, or None once the chain has ended or was revoked."""
+            try:
+                return await post_json("/token/refresh", {"refresh_token": refresh_token})
+            except aiohttp.ClientResponseError as err:
+                if err.status in (401, 403):
+                    return None
+                raise
 
         async def fetch_token():
             nonlocal refresh_token
-            minted = await post_json("/token/refresh", {"refresh_token": refresh_token})
-            refresh_token = minted["refresh_token"]
+            minted = (await refresh() if refresh_token else None) or await exchange()
+            refresh_token = minted.get("refresh_token")
             return minted["felix_token"]
 
         async with await felix.AsyncClient.connect(
@@ -241,8 +271,8 @@ async def connect_async(oidc_token):
             yield client
 
 
-async def main(oidc_token):
-    async with connect_async(oidc_token) as client:
+async def main(get_oidc_token):
+    async with connect_async(get_oidc_token) as client:
         await client.publish("t1", "default", "events", b"hello")
 ```
 
@@ -537,10 +567,8 @@ offset = client.publish_on_shard("t1", "default", "orders", 2, [b"a", b"b"])
 
 The batch is one frame and the call returns the first record's offset, or `None`
 as `publish` does. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that answered the
-`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
-not, it raises without sending anything. Like `publish`, it is not idempotent: a failure that may have
-applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
+`invalid_request` and nothing is written. Like `publish`, it is not idempotent:
+a failure that may have applied is reported, not re-sent. `AsyncClient.publish_on_shard` is a coroutine.
 
 ### Batches
 
@@ -785,6 +813,23 @@ while position < end:
 
 `next_offset` is where the next page starts. Offsets that hold no record are passed over, so it is not always the last offset plus one. `max_records=0` takes the broker's cap. A `from_offset` below what retention kept, or past the tail, raises `CursorError`. Each `StreamRecord` has `offset`, `payload`, `publisher` (when the broker recorded one) and `timestamp_micros`. Only the shard's leader answers, and it needs the `stream.subscribe` permission.
 
+### Subscribing to a range
+
+To export a large range, give `subscribe` an `end`: the offset after the last record you want. The records arrive on the binary event path, and the subscription finishes on its own once it has delivered them:
+
+```python
+events = client.subscribe("t1", "default", "orders", start=1200, end=1700)
+last = None
+for event in events:
+    handle(event.payload)
+    last = event.offset
+if not events.reached_end:
+    # It stopped short. Subscribe again from last + 1.
+    pass
+```
+
+`reached_end` is true once every record below `end` has been delivered. A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live delivery and stops at `end`. Unlike an open subscription, a range is not followed to another broker and does not resubscribe: if the shard moves or the reader falls behind, the read raises or the subscription ends with `reached_end` false, and you subscribe again from the offset after the last event. It needs a durable stream. `AsyncClient.subscribe` takes the same `end`.
+
 ### Offsets are how you notice a drop
 
 Under the default policy a full subscriber queue sheds records, so the
@@ -891,7 +936,7 @@ except felix.NotFoundError:
 | `CursorError` | the start offset is not available: retention or a head trim discarded it, or it is past the tail | no; resume from `available` |
 | `FelixError` | the base, and anything else (`invalid_request`, `limit_exceeded`, a code this client does not know) | see `retry` |
 
-Every exception derives from `FelixError`, which derives from the built-in `Exception`, so one `except felix.FelixError` catches them all. Directly under it sit `ConnectionError`, `AuthError`, `NotFoundError`, `CursorError`, `ShardUnavailableError`, `OverloadedError`, `OutcomeUnknownError`, `PublishRefusedError`, `TrimError` and `CommitError`. `NotOnOwningShardError` and `EventCountError` are subclasses of `CommitError`. `felix.ConnectionError` is Felix's own class, not Python's built-in. [Errors Across Clients](/clients/errors/) maps every broker code and retry class to the type each client raises.
+Every exception derives from `FelixError`, which derives from the built-in `Exception`, so one `except felix.FelixError` catches them all. Directly under it sit `ConnectionError`, `AuthError`, `NotFoundError`, `CursorError`, `ShardUnavailableError`, `OverloadedError`, `OutcomeUnknownError`, `PublishRefusedError` and `CommitError`. `NotOnOwningShardError` and `EventCountError` are subclasses of `CommitError`. `felix.ConnectionError` is Felix's own class, not Python's built-in. [Errors Across Clients](/clients/errors/) maps every broker code and retry class to the type each client raises.
 
 Every exception carries three attributes from the broker:
 
@@ -900,7 +945,10 @@ Every exception carries three attributes from the broker:
 - `retry`: what you may do about it: `"retry"`, `"retry_after"`,
   `"redirect"`, `"outcome_unknown"` or `"fatal"`.
 - `detail`: a dict of extra facts, such as `{"reason": "fenced"}` for an
-  unavailable shard or `retry_after_ms`, or `None`.
+  unavailable shard or `retry_after_ms`, or `None`. A request too big for
+  one frame is a `limit_exceeded` whose detail is
+  `{"reason": "frame_too_large", "limit_bytes": ...}`, the broker's frame
+  limit.
 
 The class is picked from `code`, except that an `outcome_unknown` retry class
 always makes an `OutcomeUnknownError`: whatever went wrong, "this may have been
@@ -1434,9 +1482,6 @@ def trim_history(client, floor, next_offset):
         result = client.trim_before(
             "acme", "games", "match-7", 0, floor, next_offset, headers=b"writer-7"
         )
-    except felix.TrimError:
-        log.warning("this broker cannot trim; keeping the history")
-        return next_offset
     except felix.OutcomeUnknownError:
         # The broker stopped waiting. The trim may have landed.
         log.warning("trim outcome unknown; read the shard before trimming again")
@@ -1468,8 +1513,7 @@ Do not send a timed-out trim again as it is. If it landed, the same call is
 refused with a tail one past the trim, which looks like a lost race. Read the
 shard's earliest offset, or read below the floor you asked for, to tell the two
 apart. A read below the floor raises `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
-`stream.trim` permission, which `stream.manage` includes. Against a broker that
-did not advertise `FEATURE_HEAD_TRIM` it raises `TrimError`, sending nothing.
+`stream.trim` permission, which `stream.manage` includes.
 `AsyncClient.trim_before` is the same call as a coroutine.
 
 ## Multi-shard streams

@@ -153,6 +153,7 @@ async fn a_consumer_group_claims_and_acknowledges() {
             Duration::from_millis(200),
             Some(&consumer),
             None,
+            felix_broker::ClaimsSetting::Leader,
         )
     };
     let claimed = poll().await.expect("poll");
@@ -207,7 +208,7 @@ async fn history_survives_a_restart_with_a_torn_tail() {
             let path = entry.path();
             if path.is_dir() {
                 walk.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "log") {
+            } else if path.extension().is_some_and(|ext| ext == "frames") {
                 let modified = entry.metadata().and_then(|m| m.modified()).expect("mtime");
                 if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
                     newest = Some((modified, path));
@@ -222,7 +223,7 @@ async fn history_survives_a_restart_with_a_torn_tail() {
             .append(true)
             .open(&segment)
             .expect("open");
-        file.write_all(&[0xAB; 7]).expect("tear");
+        file.write_all(&[0u8; 3]).expect("tear");
     }
 
     let broker = broker(root.path()).await;
@@ -337,6 +338,7 @@ async fn a_group_write_before_the_member_opens_is_refused() {
         "workers",
         felix_wire::StartPosition::Earliest,
         false,
+        felix_broker::ClaimsSetting::Leader,
     )
     .await
     .expect_err("a seek went to the hybrid's group store");

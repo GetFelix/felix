@@ -181,6 +181,45 @@ async fn a_stream_wide_group_call_shares_one_deadline() -> Result<()> {
     Ok(())
 }
 
+/// **A stream-wide configure asks every shard**, and a one-shard configure
+/// returns the setting the broker answered with.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_stream_wide_configure_asks_every_shard() -> Result<()> {
+    let (broker, cert) = StubBroker::start(|_| Message::Ok)?;
+    let cluster = Client::connect_with_policy(
+        &[broker.addr],
+        "localhost",
+        build_client_config_with_overrides(cert, 0)?,
+        bounded(),
+    )
+    .await?;
+    let cluster = std::sync::Arc::new(cluster);
+    let set = cluster
+        .group_configure(
+            "t1",
+            "default",
+            "orders",
+            1,
+            "workers",
+            felix_wire::GroupClaims::Leader,
+        )
+        .await?;
+    assert_eq!(set, felix_wire::GroupClaims::Leader);
+    assert_eq!(broker.group_requests(), 1);
+    cluster
+        .group_configure_stream(
+            "t1",
+            "default",
+            "orders",
+            "workers",
+            felix_wire::GroupClaims::Durable,
+        )
+        .await?;
+    assert_eq!(broker.group_requests(), 5, "not every shard was asked");
+    Ok(())
+}
+
 /// **A cached owner's refusal does not fall through to the entry broker once
 /// the deadline has passed.**
 #[tokio::test]

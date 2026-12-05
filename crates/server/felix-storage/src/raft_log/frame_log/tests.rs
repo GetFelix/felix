@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::{TempDir, tempdir};
 
@@ -484,6 +484,64 @@ fn a_torn_tail_in_a_sealed_segment_fails_the_open() {
     }
 }
 
+/// Entries wide enough that a hundred of them span several 4 KiB pages,
+/// written in term `term`.
+fn wide(from: u64, to: u64, term: u64) -> Vec<TestEntry> {
+    (from..=to)
+        .map(|index| normal(term, index, &format!("{index}:{}", "w".repeat(300))))
+        .collect()
+}
+
+fn open_wide(dir: &Path, segment_bytes: u64) -> Result<FrameLog> {
+    let config = FrameLogConfig {
+        segment_bytes,
+        ..config()
+    };
+    FrameLog::open(dir, LABEL, config, START, None, &[])
+}
+
+/// A log synced through entry 20 with entries to 40 written after, in one
+/// segment, and where its synced bytes end.
+fn synced_then_written(dir: &Path) -> (PathBuf, u64) {
+    let mut log = open_wide(dir, 1 << 20).expect("open");
+    append(&mut log, &wide(1, 20, 1)).expect("append");
+    log.sync().expect("sync");
+    let synced = log.active.size_bytes();
+    append(&mut log, &wide(21, 40, 1)).expect("unsynced");
+    drop(log);
+    (segment_path(dir, 1), synced)
+}
+
+#[test]
+fn a_lost_page_past_the_durable_mark_is_a_torn_tail_with_frames_after_it() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    // A page the device never got, with whole frames after it.
+    let lost = synced as usize + 100;
+    bytes[lost..lost + 4096].fill(0);
+    assert!(bytes[lost + 4096..].iter().any(|byte| *byte != 0));
+    std::fs::write(&path, &bytes).expect("lose a page");
+
+    let log = open_wide(dir.path(), 1 << 20).expect("a torn tail, not rot");
+    let held = log.next_index() - 1;
+    assert!((20..40).contains(&held), "{held}");
+    assert_eq!(entries(&log, 1, held + 1), wide(1, held, 1));
+}
+
+#[test]
+fn rot_before_the_durable_mark_fails_the_open() {
+    let dir = new_dir();
+    let (path, synced) = synced_then_written(dir.path());
+    let mut bytes = std::fs::read(&path).expect("read");
+    let at = synced as usize - 100;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("rot");
+
+    let err = open_wide(dir.path(), 1 << 20).expect_err("synced bytes rotted");
+    assert!(matches!(err, StorageError::Corruption(_)), "{err}");
+}
+
 #[test]
 fn a_sealed_segment_is_checked_after_its_last_index_entry_and_on_reads() {
     let dir = new_dir();
@@ -686,6 +744,32 @@ fn a_crash_with_a_seal_pending_keeps_the_new_segment() {
     let log = open(dir.path(), None).expect("reopen");
     assert_eq!(log.next_index(), last + 1);
     assert_eq!(entries(&log, 1, last + 1), history(1, last));
+}
+
+/// **The flushes that make appends durable are segment flushes**, as a
+/// record segment's are, so a test fault aimed at segment flushes
+/// (`fsync_to=segments`) takes them: the sealed segment's, the active
+/// one's, and a sync of the log itself.
+#[test]
+fn appends_are_made_durable_by_segment_flushes() {
+    use crate::io::{IoSite, SYNC_SITES};
+    let take = || SYNC_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
+    let dir = new_dir();
+    let mut log = open(dir.path(), None).expect("open");
+    append(&mut log, &history(1, 3)).expect("append");
+    roll_pending(&mut log, &history(4, 40));
+    let point = log.sync_point().expect("point");
+    assert!(point.seal().is_some(), "no seal pending");
+    take();
+    point.sync_sealed().expect("sync the sealed segment");
+    assert_eq!(take(), [IoSite::Segment]);
+    point.sync().expect("sync the active segment");
+    assert_eq!(take(), [IoSite::Segment]);
+    log.sync().expect("sync");
+    assert!(
+        take().contains(&IoSite::Segment),
+        "a sync of the log made no segment flush"
+    );
 }
 
 /// **A provisional segment the open cannot read stays, and the open fails.**

@@ -11,7 +11,7 @@ use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, normal};
 use crate::run_state::{self, BootId};
 
-type Log = RaftLog<Types, Codec>;
+type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 const LABEL: &str = "t/ns/orders/0";
 const BROKER: &str = "standalone";
@@ -35,7 +35,7 @@ impl GapFold for Fold {
     fn fold<'a>(
         &'a self,
         _dir: &'a Path,
-        _log: &'a crate::DiskLog,
+        _log: &'a crate::raft_log::FrameStore,
         _base: Option<LogPoint>,
         gap_end: LogPoint,
     ) -> std::pin::Pin<
@@ -82,7 +82,12 @@ async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u6
         .open_copy(SHARD, dir, LABEL, config())
         .await
         .expect("open");
-    let mut log = Log::new(opened.log.clone(), Codec).expect("a Raft log");
+    let mut log = Log::on_frames(
+        opened.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
     let entries: Vec<_> = (0..count).map(|index| normal(1, index, "x")).collect();
@@ -101,6 +106,7 @@ async fn written_copy_saved(copies: &CopyRoot, dir: &Path, count: u64, saved: u6
         )
         .await
         .expect("commit");
+    super::spare_built(log.frame_store()).await;
     drop(log);
     opened.log.close().await.expect("close");
     opened.copy

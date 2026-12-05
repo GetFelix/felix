@@ -14,8 +14,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use super::epoch_file::EpochLogId;
-use crate::DiskLog;
-use crate::log::{Epoch, LogConfig, WrittenBy};
+use crate::log::{Epoch, WrittenBy};
 use crate::raft_log::{
     CommittedLeaderIdOf, EntryCodec, FrameStore, FrameStoreConfig, LogEntry, LogTypes, RaftStore,
     record_from_entry,
@@ -38,22 +37,6 @@ pub trait StagingStore: RaftStore {
     fn close_staging(&self) -> impl Future<Output = crate::Result<()>> + Send;
 }
 
-impl StagingStore for DiskLog {
-    type Config = LogConfig;
-
-    fn open_staging(dir: &Path, label: String, config: &LogConfig) -> crate::Result<Self> {
-        let config = LogConfig {
-            raft_log: true,
-            ..config.clone()
-        };
-        DiskLog::open(dir, label, config)
-    }
-
-    fn close_staging(&self) -> impl Future<Output = crate::Result<()>> + Send {
-        self.close()
-    }
-}
-
 impl StagingStore for FrameStore {
     type Config = FrameStoreConfig;
 
@@ -67,7 +50,7 @@ impl StagingStore for FrameStore {
 }
 
 /// A staging log being filled.
-pub struct Staging<S: StagingStore = DiskLog> {
+pub struct Staging<S: StagingStore = FrameStore> {
     dir: PathBuf,
     log: S,
     next: u64,

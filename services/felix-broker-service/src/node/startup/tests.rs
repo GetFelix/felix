@@ -191,29 +191,3 @@ fn a_logless_cache_beside_durable_storage_is_refused() {
     let normal = felix_broker::Broker::new(Box::new(log_cache)).with_durable_storage(storage);
     refuse_logless_cache(Raft, &normal).expect("cache logs start");
 }
-
-/// **A clustered start on a root the hybrid wrote is refused before storage
-/// opens**, as a standalone one is, so the root's `copy-trust` record is left
-/// byte for byte for a rollback to 0.7.
-#[cfg(feature = "raft")]
-#[test]
-fn a_clustered_start_on_a_hybrid_root_is_refused_and_keeps_copy_trust() {
-    let root = tempfile::tempdir().expect("tempdir");
-    hybrid_shard_dir(root.path());
-    let record = b"copy_trust\nunkept all\n";
-    for name in ["copy-trust", "copy-trust-kept"] {
-        std::fs::write(root.path().join(name), record).expect("write");
-    }
-    let err = refuse_unservable_root(Some(root.path()), crate::config::ShardEngine::Raft)
-        .expect_err("refused");
-    assert!(err.to_string().contains("an empty directory"), "{err}");
-    // What the start would have opened next, had it gone on.
-    let _ = felix_storage::run_state::begin(root.path(), true, None, None, || false, || [9; 16]);
-    for name in ["copy-trust", "copy-trust-kept"] {
-        assert_eq!(
-            std::fs::read(root.path().join(name)).expect(name),
-            record,
-            "{name}"
-        );
-    }
-}

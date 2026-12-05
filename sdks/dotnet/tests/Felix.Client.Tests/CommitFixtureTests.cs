@@ -242,11 +242,11 @@ public class CommitFixtureTests
     }
 
     /// <summary>
-    /// A client refuses a broker that does not advertise the 0.8 baseline, which includes atomic commits
-    /// and head trims. Connecting to a stub that advertised nothing fails, and nothing reaches it.
+    /// A client refuses a broker that does not advertise the 0.8 baseline, which includes atomic commits,
+    /// head trims and named shards. Connecting to a stub that advertised nothing fails, and nothing reaches it.
     /// </summary>
     [NoCommitFixtureFact]
-    [Scenario("commit.negotiated", "head_trim.negotiated")]
+    [Scenario("commit.negotiated", "head_trim.negotiated", "explicit_shard.negotiated")]
     public async Task ABrokerBelowTheBaselineIsRefusedAtConnectAndSentNothing()
     {
         var f = FaultFixture.Load();

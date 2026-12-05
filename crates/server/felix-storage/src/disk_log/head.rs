@@ -378,5 +378,7 @@ pub(super) fn discard(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(feature = "raft")]
+pub(crate) mod frames;
 #[cfg(test)]
 mod tests;

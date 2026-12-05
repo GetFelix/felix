@@ -6,6 +6,7 @@ use std::time::Duration;
 use felix_replication::engine::{CommitError, Engine, Placement, Unreadable};
 
 use super::ShardKey;
+use super::lifecycle::fence::{self, Fenced};
 use super::routing::IngressRouter;
 
 mod local;
@@ -424,6 +425,66 @@ impl StreamEngine {
         }
     }
 
+    /// Pass a write to an in-memory shard through the shard's memory group,
+    /// routed at `generation`. The group refuses it unless it serves the
+    /// shard at that generation and the broker's lease holds.
+    ///
+    /// The returned turn holds the group's write order: keep it until the
+    /// write's fanout is done, so subscribers see writes in log order, and
+    /// pass the answer through [`MemoryTurn::answer`].
+    ///
+    /// Only a cluster member running the Raft engine has memory groups;
+    /// anywhere else there is nothing to pass and this is `Ok`. On such a
+    /// member a shard with no group here is refused.
+    pub(crate) async fn write_in_memory(
+        &self,
+        shard: Option<&ShardKey>,
+        generation: u64,
+        payloads: &[bytes::Bytes],
+        headers: Option<&[Option<bytes::Bytes>]>,
+    ) -> Result<MemoryTurn, CommitError> {
+        if self.serving().is_none() {
+            return Ok(MemoryTurn::fenced());
+        }
+        #[cfg(feature = "raft")]
+        if let Some(raft) = self.raft.get() {
+            let Some(shard) = shard else {
+                return Err(CommitError::NotAppended {
+                    what: "write",
+                    detail: "the write names no shard",
+                });
+            };
+            // Nothing reads these records back, so they carry no time.
+            let timestamp_micros = 0;
+            let mut headers = headers.into_iter().flatten();
+            let records = payloads
+                .iter()
+                .map(|payload| felix_replication::raft::Record {
+                    timestamp_micros,
+                    payload: payload.clone(),
+                    headers: headers.next().cloned().flatten(),
+                })
+                .collect();
+            if raft.memory().serves(shard) {
+                let write = raft
+                    .runtime()
+                    .write_memory_in_order(shard, generation, records)
+                    .await?;
+                return Ok(MemoryTurn { write: Some(write) });
+            }
+            // Not served here: never opened, or its group is closing, and a
+            // write that slipped in would bypass the order and the close's
+            // wait. Nothing is appended.
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "no memory group serves the shard here",
+            });
+        }
+        #[cfg(not(feature = "raft"))]
+        let _ = (shard, generation, payloads, headers);
+        Ok(MemoryTurn::fenced())
+    }
+
     /// Whether this broker runs stream shards on Raft groups. Another
     /// broker's shard it forwards to may be on one too.
     pub fn runs_raft(&self) -> bool {
@@ -561,10 +622,11 @@ impl StreamEngine {
     /// routing answered: one record, written only at offset `expected`.
     /// `None` when no Raft member runs it here.
     ///
-    /// The leader's log decides the condition at the entry's final index and
-    /// followers copy it, so a refused publish still takes an offset (a blank readers skip) and is
-    /// answered [`CommitError::OffsetMismatch`] with the offset after it.
-    /// Either answer waits for the commit, whatever the stream's level.
+    /// The leader appends it only if its log ends right before `expected`.
+    /// A refused publish appends nothing, takes no offset, and is answered
+    /// [`CommitError::OffsetMismatch`] with the shard's next offset. Either
+    /// answer waits for a commit, whatever the stream's level. A blank at
+    /// the append is only a backstop behind that check.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_at_on_raft(
         &self,
@@ -627,8 +689,8 @@ impl StreamEngine {
     /// routing answered: `event` and `ops` as one entry, only at offset
     /// `expected` when there is one. `None` when no Raft member runs it here.
     ///
-    /// A commit refused at its final index takes an offset, as a
-    /// conditional publish does. Either answer waits for the commit.
+    /// A refused commit appends nothing and takes no offset, as a
+    /// conditional publish does. Either answer waits for a commit.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_on_raft(
         &self,
@@ -685,10 +747,10 @@ impl StreamEngine {
     /// answered: hide the shard below `before`, only if its next offset is
     /// `expected`. `None` when no Raft member runs it here.
     ///
-    /// Checked and answered as on the hybrid, except that a trim the
-    /// leader's log refuses at its final index still takes an offset, as a
-    /// conditional publish does. The answer waits for the commit and for
-    /// the floor to reach this broker's replay ring.
+    /// Checked and answered as on the hybrid: a refused trim appends nothing
+    /// and takes no offset, as a conditional publish does. The answer waits
+    /// for a commit, and a kept trim also for its floor to reach this
+    /// broker's replay ring.
     #[allow(clippy::too_many_arguments)]
     pub async fn trim_at_on_raft(
         &self,
@@ -993,5 +1055,60 @@ fn stream_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32) -> Sha
         stream: stream.to_string(),
         shard,
         kind: felix_replication::ShardKind::Stream,
+    }
+}
+
+/// A write to an in-memory shard that its memory group has taken, from
+/// [`StreamEngine::write_in_memory`].
+#[must_use = "held until the write's fanout is done"]
+pub(crate) struct MemoryTurn {
+    /// Set when the Raft engine serves the shard: the group's write order,
+    /// and the check its answer must pass.
+    #[cfg(feature = "raft")]
+    write: Option<felix_replication::raft::MemoryWrite>,
+}
+
+impl MemoryTurn {
+    /// A write with no memory group to pass: on a broker outside a cluster.
+    fn fenced() -> Self {
+        Self {
+            #[cfg(feature = "raft")]
+            write: None,
+        }
+    }
+
+    /// Whether the Raft engine serves the shard, so the group, not the
+    /// fence, gates the write.
+    pub(crate) fn on_engine(&self) -> bool {
+        #[cfg(feature = "raft")]
+        return self.write.is_some();
+        #[cfg(not(feature = "raft"))]
+        false
+    }
+
+    /// `result`, checked right before the answer goes out: by the memory
+    /// group when the engine serves the shard, by the fence otherwise (see
+    /// [`fence::answer`]).
+    pub(crate) fn answer<T, E: From<Fenced> + From<CommitError>>(
+        &self,
+        ingress: Option<&IngressRouter>,
+        key: Option<&ShardKey>,
+        result: Result<T, E>,
+    ) -> Result<T, E> {
+        #[cfg(feature = "raft")]
+        if let Some(write) = &self.write {
+            return result.and_then(|value| write.answer().map(|()| value).map_err(E::from));
+        }
+        fence::answer(ingress, key, result)
+    }
+
+    /// The lease check a path makes before it answers: the memory group's
+    /// answer check when the engine serves the shard.
+    pub(crate) fn answer_lease(&self, ingress: Option<&IngressRouter>) -> Result<(), CommitError> {
+        #[cfg(feature = "raft")]
+        if let Some(write) = &self.write {
+            return write.answer();
+        }
+        fence::answer_lease(ingress)
     }
 }

@@ -116,16 +116,19 @@ plain function that returns the string works too.
 
 The example does the control plane calls with `fetch` (Node 18 or later). The
 refresh token works once: every refresh returns a replacement, so the provider
-stores it before it returns. A 403 means the refresh token expired or was
-revoked: run the exchange again (fresh OIDC login) and connect a new client; the
-client keeps the last token until it expires.
+stores it before it returns. A 401 or 403 means the chain ended or was revoked,
+so the provider exchanges a current IdP token instead. It does the same when
+the last answer carried no refresh token, which happens when the issuer turned
+refresh off for its tokens. If that exchange fails too, the client keeps the
+last token until it expires.
 
 ```ts
 const CONTROLPLANE = "https://controlplane:8443/v1/tenants/t1";
 
 interface Minted {
   felix_token: string;
-  refresh_token: string;
+  // Absent when the issuer turned refresh off for its tokens.
+  refresh_token?: string;
 }
 
 async function mint(path: string, body: unknown, signal: AbortSignal, bearer?: string): Promise<Minted> {
@@ -138,16 +141,36 @@ async function mint(path: string, body: unknown, signal: AbortSignal, bearer?: s
     body: JSON.stringify(body),
     signal,
   });
-  if (!res.ok) throw new Error(`${path}: ${res.status}`); // 403: sign in again
+  if (!res.ok) throw new HttpError(path, res.status);
   return (await res.json()) as Minted;
 }
 
-const exchanged = await mint(
-  "/token/exchange",
-  { requested: ["stream.publish"], resources: ["stream:t1/default/*"] },
-  AbortSignal.timeout(10_000),
-  oidcToken,
-);
+class HttpError extends Error {
+  readonly status: number;
+  constructor(path: string, status: number) {
+    super(`${path}: ${status}`);
+    this.status = status;
+  }
+}
+
+// getOidcToken fetches a current IdP token. It runs again whenever there is no
+// refresh token to use, or the control plane refused the last one.
+async function exchange(signal: AbortSignal): Promise<Minted> {
+  const body = { requested: ["stream.publish"], resources: ["stream:t1/default/*"] };
+  return mint("/token/exchange", body, signal, await getOidcToken());
+}
+
+// Undefined once the chain has ended or was revoked: exchange again then.
+async function refresh(token: string, signal: AbortSignal): Promise<Minted | undefined> {
+  try {
+    return await mint("/token/refresh", { refresh_token: token }, signal);
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 401 || err.status === 403)) return undefined;
+    throw err;
+  }
+}
+
+const exchanged = await exchange(AbortSignal.timeout(10_000));
 
 // The client never runs the provider twice at once, so no lock is needed.
 let refreshToken = exchanged.refresh_token;
@@ -156,7 +179,7 @@ const client = await Client.connect("127.0.0.1:5000", "t1", {
   token: exchanged.felix_token,
   caFile,
   tokenProvider: async (signal) => {
-    const minted = await mint("/token/refresh", { refresh_token: refreshToken }, signal);
+    const minted = (refreshToken && (await refresh(refreshToken, signal))) || (await exchange(signal));
     refreshToken = minted.refresh_token;
     return minted.felix_token;
   },
@@ -435,10 +458,8 @@ const offset = await client.publishOnShard("t1", "default", "orders", 2, [
 The batch is one frame and the call resolves to the first record's offset, or
 `null` as `publish` does. Arguments are `(tenantId, namespace, stream, shard,
 payloads, ack?)`. A shard the stream does not have is refused with
-`invalid_request` and nothing is written. It needs a broker that answered the
-`EXT_PUBLISH_SHARD` extension when the client connected; against one that did
-not, it rejects without sending anything. Like `publish`, it is not idempotent: a failure that may have applied
-is reported, not re-sent.
+`invalid_request` and nothing is written. Like `publish`, it is not idempotent:
+a failure that may have applied is reported, not re-sent.
 
 ### Batches
 
@@ -736,6 +757,24 @@ while (next < end) {
 
 `nextOffset` is where the next page starts. Offsets that hold no record are passed over, so it is not always the last offset plus one. A `maxRecords` of `0` takes the broker's cap. A `from` below what retention kept, or past the tail, is a `CursorError`. Each `StreamRecord` has the `offset`, `payload`, `publisher` (when the broker recorded one) and `timestampMicros`. Only the shard's leader answers, and it needs the `stream.subscribe` permission.
 
+### Subscribing to a range
+
+To export a large range, give `subscribe` an `end` after `start` and `shard`: the offset after the last record you want. The records arrive on the binary event path, and the subscription finishes on its own once it has delivered them:
+
+```ts
+const events = await client.subscribe("t1", "default", "orders", 1200n, 0, 1700n);
+let last: bigint | null = null;
+for (let event = await events.nextEvent(); event !== null; event = await events.nextEvent()) {
+  await handle(event.payload);
+  last = event.offset;
+}
+if (!events.reachedEnd) {
+  // It stopped short. Subscribe again from last + 1n.
+}
+```
+
+`reachedEnd` is true once every record below `end` has been delivered. A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live delivery and stops at `end`. Unlike an open subscription, a range is not followed to another broker and does not resubscribe: if the shard moves or the reader falls behind, `nextEvent` rejects or resolves `null` with `reachedEnd` false, and you subscribe again from the offset after the last event. It needs a durable stream.
+
 ### Offsets are how you notice a drop
 
 Under the default policy, subscriber queues shed records instead of blocking
@@ -847,7 +886,9 @@ Every error carries what the broker said about it:
 - `retry`: what you may do about it: `"retry"`, `"retry_after"`,
   `"redirect"`, `"outcome_unknown"` or `"fatal"`.
 - `detail`: extra facts, such as `{ reason: "fenced" }` for an unavailable
-  shard or `retry_after_ms`.
+  shard or `retry_after_ms`. A request too big for one frame is a
+  `limit_exceeded` whose detail is
+  `{ reason: "frame_too_large", limit_bytes }`, the broker's frame limit.
 
 `retryable` follows `retry` when the broker sent one: `true` for `retry`,
 `retry_after` and `redirect`, `false` otherwise. So a `NotFoundError` can be
@@ -1381,7 +1422,7 @@ only if the shard's next offset is the one you expect, and the trim is a record
 of its own that lands there.
 
 ```ts
-import { Client, OutcomeUnknownError, TrimError } from "felix-client";
+import { Client, OutcomeUnknownError } from "felix-client";
 
 /** Hide the shard's records below `floor`; resolves to the writer's next offset. */
 async function trimHistory(client: Client, floor: bigint, next: bigint): Promise<bigint> {
@@ -1396,10 +1437,6 @@ async function trimHistory(client: Client, floor: bigint, next: bigint): Promise
     // A trim that landed took an offset, so the next write expects the one after it.
     return result.offset === null ? next : result.offset + 1n;
   } catch (err) {
-    if (err instanceof TrimError) {
-      console.warn("this broker cannot trim; keeping the history");
-      return next;
-    }
     if (err instanceof OutcomeUnknownError) {
       // The broker stopped waiting. The trim may have landed.
       console.warn("trim outcome unknown; read the shard before trimming again");
@@ -1430,9 +1467,7 @@ Do not send a timed-out trim again as it is. If it landed, the same call is
 refused with a tail one past the trim, which looks like a lost race. Read the
 shard's earliest offset, or read below the floor you asked for, to tell the two
 apart. A read below the floor rejects with `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
-`stream.trim` permission, which `stream.manage` includes. Against a broker that
-did not advertise `FEATURE_HEAD_TRIM` it rejects with `TrimError`, sending
-nothing.
+`stream.trim` permission, which `stream.manage` includes.
 
 ## Multi-shard streams
 

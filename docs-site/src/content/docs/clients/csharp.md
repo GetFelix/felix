@@ -108,35 +108,27 @@ already. There is no separate synchronous form.
 
 The example calls the control plane with `HttpClient`. A refresh token
 works once: every refresh returns a replacement, so the provider stores it before
-it returns. A 403 means the refresh token expired or was revoked: run the exchange
-again (fresh OIDC login) and connect a new client; the client keeps the last token
-until it expires. `EnsureSuccessStatusCode` puts the status in the message the
-failing operation reports.
+it returns. A 401 or 403 means the chain ended or was revoked, so the provider
+exchanges a current IdP token instead. It does the same when the last answer
+carried no refresh token, which happens when the issuer turned refresh off for
+its tokens. If that exchange fails too, the client keeps the last token until it
+expires. `EnsureSuccessStatusCode` puts the status in the message the failing
+operation reports.
 
 ```csharp
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using Felix;
 
-// Disposed after the client: the provider uses it for every refresh.
+// Disposed after the client: the provider uses it for every exchange and refresh.
 using var http = new HttpClient
 {
     BaseAddress = new Uri("https://controlplane:8443/v1/tenants/t1/"),
     Timeout = TimeSpan.FromSeconds(10),
 };
 
-using var exchange = new HttpRequestMessage(HttpMethod.Post, "token/exchange")
-{
-    Content = JsonContent.Create(new
-    {
-        requested = new[] { "stream.publish", "stream.subscribe" },
-        resources = new[] { "stream:t1/default/*" },
-    }),
-};
-exchange.Headers.Authorization = new("Bearer", oidcToken);
-using var response = await http.SendAsync(exchange);
-var minted = await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>()
-    ?? throw new InvalidOperationException("the control plane returned no token");
+var minted = await ExchangeAsync(CancellationToken.None);
 var refreshToken = minted.RefreshToken;
 
 await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
@@ -146,18 +138,48 @@ await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
     Token = minted.FelixToken,
     TokenProvider = async ct =>
     {
-        using var refreshed = await http.PostAsJsonAsync("token/refresh", new { refresh_token = refreshToken }, ct);
-        var next = await refreshed.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
-            ?? throw new InvalidOperationException("the control plane returned no token");
+        var next = (refreshToken is null ? null : await RefreshAsync(refreshToken, ct))
+            ?? await ExchangeAsync(ct);
         refreshToken = next.RefreshToken;
         return next.FelixToken;
     },
 });
 
+// GetOidcTokenAsync fetches a current IdP token. It runs again whenever there is
+// no refresh token to use, or the control plane refused the last one.
+async Task<Minted> ExchangeAsync(CancellationToken ct)
+{
+    using var exchange = new HttpRequestMessage(HttpMethod.Post, "token/exchange")
+    {
+        Content = JsonContent.Create(new
+        {
+            requested = new[] { "stream.publish", "stream.subscribe" },
+            resources = new[] { "stream:t1/default/*" },
+        }),
+    };
+    exchange.Headers.Authorization = new("Bearer", await GetOidcTokenAsync(ct));
+    using var response = await http.SendAsync(exchange, ct);
+    return await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
+        ?? throw new InvalidOperationException("the control plane returned no token");
+}
+
+// Null once the chain has ended or was revoked: exchange again then.
+async Task<Minted?> RefreshAsync(string token, CancellationToken ct)
+{
+    using var response = await http.PostAsJsonAsync("token/refresh", new { refresh_token = token }, ct);
+    if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+    {
+        return null;
+    }
+    return await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<Minted>(ct)
+        ?? throw new InvalidOperationException("the control plane returned no token");
+}
+
 // Type declarations go after top-level statements.
 record Minted(
     [property: JsonPropertyName("felix_token")] string FelixToken,
-    [property: JsonPropertyName("refresh_token")] string RefreshToken);
+    // Absent when the issuer turned refresh off for its tokens.
+    [property: JsonPropertyName("refresh_token")] string? RefreshToken);
 ```
 
 ## Connect, publish, subscribe
@@ -325,6 +347,33 @@ while (true)
 Unlike `FelixSubscription.ReadAsync`, it does not wait for the next live event. `FelixSubscription.LiveOffset` is
 the stream's tail when the subscription was registered: an event below it was already in the stream, and one at or
 past it was written after. A reader that reaches it has caught up. From `StartPosition.Latest` it equals `StartOffset`.
+
+### Subscribe to a range
+
+`SubscribeRangeAsync` takes an `end` after the start: the offset after the last record wanted. The subscription
+delivers every record below `end` and then ends by itself, with `CloseReason` at `CloseReason.ReachedEnd`. The
+records come on the binary event path, so it is the faster way to export a large range.
+
+```csharp
+await using var range = await client.SubscribeRangeAsync(
+    "t1", "default", "events", shard: 0, StartPosition.FromOffset(1200), end: 1700);
+long? last = null;
+await foreach (var ev in range)
+{
+    Console.WriteLine($"{ev.Offset}: {ev.Payload.Length} bytes");
+    last = ev.Offset;
+}
+
+if (range.CloseReason != CloseReason.ReachedEnd)
+{
+    // It stopped short. Subscribe again from last + 1.
+}
+```
+
+A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live
+delivery and stops at `end`. Unlike `SubscribeAsync`, a range is not followed to another broker and does not
+resubscribe after falling behind: a read then throws, or the subscription ends with `CloseReason.Ended`.
+Subscribe again from the offset after the last event. It needs a durable stream.
 
 ### Replay from an offset or a time
 
@@ -701,7 +750,7 @@ StateValue state = await client.GetStateAsync(
   Pass `shard:` to commit to a named shard instead of the one the entity key hashes to, and read the
   state back with `GetStateAsync(..., shard:)`, which takes no entity key.
 - A commit with no event, two events or two streams fails with `InvalidArgument` before anything is
-  sent. A broker that does not serve commits fails with `Unsupported`. A commit is a write: cancelled
+  sent. A commit is a write: cancelled
   after it may have been sent it fails with `OutcomeUnknown`, and is not sent again.
 - `GetStateAsync` returns a `StateValue` with `Value`, `Version` (the offset of the commit that wrote it)
   and `AsOf` (the last commit the answer reflects). A key never written or deleted has a null `Value`,
@@ -736,10 +785,6 @@ try
     next = trim.Offset is { } landed ? landed + 1 : next;
     Console.WriteLine($"the next write expects offset {next}");
 }
-catch (FelixException e) when (e.Status == FelixStatus.Unsupported)
-{
-    Console.WriteLine("this broker cannot trim; keeping the history");
-}
 catch (FelixException e) when (e.OutcomeUnknown)
 {
     // The broker stopped waiting. The trim may have landed.
@@ -757,7 +802,6 @@ Every other refusal is a `FelixException` whose `Status` says what to do next:
 
 | Status | Meaning | Retry |
 | --- | --- | --- |
-| `Unsupported` | the broker did not advertise head trims; nothing was sent | never |
 | `Error` | the fleet has not finalized head trims (`feature_not_enabled`), the stream holds atomic commits, `before` is past `expectedOffset`, or the stream is not durable; the message names which | not until fixed |
 | `Auth` | the token lacks `stream.trim` | never |
 | `OutcomeUnknown` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |

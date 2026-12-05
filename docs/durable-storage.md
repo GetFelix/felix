@@ -184,9 +184,9 @@ thread, under the lock that assigns offsets, and claims the batch's range in
 the commit sequencer in the same step (`DiskLog::append_claimed_at`). A batch
 that fails the check is never staged: it writes nothing, consumes no offset,
 and reserves no range, so nothing behind it waits on a turn that will not
-come. The refusal reports the tail read under that lock. A follower storing a
-leader's batch at the leader's offsets uses the same check without the claim
-(`append_pending_at`).
+come. The refusal reports the tail read under that lock. A Raft member storing
+the leader's entries at the leader's offsets uses the same check without the
+claim (`append_pending_at`).
 
 The append happens **before** fanout and **before** the acknowledgement. The
 alternative is unrecoverable: a record delivered to subscribers and acknowledged
@@ -459,10 +459,9 @@ graph LR
 Rules that recovery depends on:
 
 - Offsets are contiguous **within** a segment and **across** the boundary. A gap
-  is corruption, not a shrug. The one exception is the gap a Raft re-form
-  leaves above a voter's base, which the segment after it names in its header
-  (`docs/storage-format.md`, "Gap segments"). Reads step over it like a
-  skipped offset.
+  is corruption, not a shrug. A Raft group's log is a frame log, which keeps
+  a re-form's jump in its epoch file (`docs/storage-format.md`, "A Raft log of
+  frames").
 - A batch is never split across segments. Rollover is decided before the write,
   from the projected size, so one append is always one `write` call.
 - A record larger than `segment_size_bytes` gets a segment to itself rather than
@@ -732,7 +731,7 @@ Four properties:
    (...)`, then a line telling the operator to reboot the host before
    restarting the broker. The listener has no authentication and `/metrics`
    on it carries tenant labels only, so the namespace and stream stay in the
-   broker's log. The process does not exit and `/live` stays ok. The broker also attests no trusted copy to a fence from then on.
+   broker's log. The process does not exit and `/live` stays ok.
    See "A failed flush" in [replication-engine.md](replication-engine.md) for
    what a replicated shard does. A failed sync of a node record, such as the
    registration, also answers 503.
@@ -782,6 +781,76 @@ Four properties:
    one used up the kernel's error.
    A roll started by `roll_now` runs in its own task, so a caller that gives
    up cannot leave the roll slot taken or a failed roll unrecorded.
+   A background roll seals the retired segment on its own thread, and until
+   that seal is done every flush syncs the segment too. The seal's sync can
+   take the error while the flush's sync passes. So once its own syncs are
+   done, a flush waits until no seal sync is running, by which point any
+   failure is recorded, before it reports a durable bound. The inline sync
+   of a pending seal is counted the same way.
+
+   A frame log (the Raft log of a stream or cache group) runs one sync at a
+   time. The sync's blocking task holds that turn until it returns, so a
+   caller that stops waiting cannot let a second sync start beside the
+   first. Otherwise the second sync could pass on a file whose error the
+   first took, and raise the durable bound before the first poisoned the
+   log. Under fsync on commit that bound is what lets Raft count the member
+   toward a commit.
+
+   A log's directory is synced by more than one path with no lock in
+   common: a seal's rename, a new or spare segment, the vote, the commit id
+   and the other state files. So once a sync of a log's directory fails,
+   every later sync of it fails too, and a sync that passes first waits
+   for every sync of the directory that started before it ended. A frame
+   log opened again at the same path in the same process keeps the
+   failure, since its open rewrites nothing the failure may have dropped.
+   A record log's open does (it cuts a poisoned log back to its durable
+   mark), so it starts clean once its recovery is through, even while a
+   clone of the closed log lives. An open that fails before then leaves
+   the failure standing. A
+   log opened while an older one's syncs of the directory still run waits
+   for them and fails with them: a closed log's clone can still sync a
+   cache snapshot. A frame log keeps its directory locked until a running
+   seal is done, so it does not get there. The old log's syncs keep waiting too, and a failure among
+   the syncs they waited for still fails them after a new log's open
+   cleared it, so a cache snapshot is never counted durable on a sync that
+   passed beside the failed one. A sync whose caller panicked before it was
+   counted as finished counts as failed. Removing the directory, moving it
+   aside as a rotation does, or restarting the process forgets the failure.
+   A directory whose syncs never failed is forgotten when the last handle
+   on its log is dropped. Without that, a vote whose sync passed after a
+   seal's took the error could be granted with its rename lost, and the
+   node could vote twice in one term. A frame log also poisons itself when
+   a sync fails while it makes a spare, saves the vote or saves the commit
+   id.
+
+   > `a_flush_waits_for_a_failed_seal_to_poison_the_log` (in
+   > `disk_log/tests/rollover.rs`) holds a failed background seal before it
+   > records the failure, and checks that no `OnCommit` append is
+   > acknowledged meanwhile.
+   > `a_dropped_flush_keeps_its_turn_until_its_sync_returns`,
+   > `a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing` and
+   > `a_vote_after_a_failed_directory_sync_is_refused` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`, and the last also in
+   > `disk_log/tests/flush_failures.rs`, built with the `sim` feature) fail
+   > one fsync on the simulator's filesystem before another sync of the
+   > same file or directory has finished.
+   > `a_reopened_log_waits_for_an_old_clones_failed_sync` (in
+   > `disk_log/tests/flush_failures.rs`) and
+   > `a_reopened_store_waits_for_an_old_seals_failed_sync` (in
+   > `raft_log/frame_store/tests/dropped_flush.rs`) open the log again while
+   > the old one's failed directory sync has not finished.
+   > `a_waiting_sync_fails_with_the_one_it_overlapped_after_a_reopen` and
+   > `a_cleared_failure_still_fails_a_sync_that_overlapped_it` (in
+   > `io/dir_syncs/tests.rs`) open the directory again while an old log's
+   > sync that passed waits on, or has yet to see, one that failed.
+   > `a_reopen_over_a_live_clone_of_a_poisoned_log_starts_clean` (in
+   > `disk_log/tests/flush_failures.rs`) reopens a poisoned record log while
+   > a clone of it lives, and `a_failed_reopen_leaves_the_old_failure_standing`
+   > (same file) checks that one that cannot recover leaves the failure. And
+   > `an_old_logs_syncs_are_tracked_after_a_newer_log_goes` and
+   > `a_sync_dropped_before_it_finished_counts_as_failed` (in
+   > `io/dir_syncs/tests.rs`) cover a closed log's syncs and a sync dropped
+   > before it finished.
 
    Failing to open a directory to sync it is not a failed sync. No sync was
    issued, so nothing can have been dropped, and the operation just fails.
@@ -822,9 +891,15 @@ Four properties:
      stop does not turn `/ready` false, because no acknowledged record
      depends on it: it shows as an error in the broker log and as
      `felix_storage_offload_failures_total` rising on each pass with a segment to copy.
-   - *The cache's key index snapshot.* It is tried again by the next
-     compaction. Each try writes a new file, and a snapshot that a crash lost
-     or left stale costs a full replay on the next open, never a wrong read.
+   - *The cache's key index snapshot.* A failed sync of the file is tried
+     again by the next compaction. Each try writes a new file, and a
+     snapshot that a crash lost or left stale costs a full replay on the
+     next open, never a wrong read. A failed sync of the directory poisons
+     the cache shard's log like any failed flush of it, since that sync may
+     have taken an error the log's own syncs of the directory needed. The
+     shard refuses writes, `/ready` answers 503 naming the log, and a
+     restart (after a host reboot) reopens it, replaying the log if the
+     snapshot did not survive.
 
    > `a_failed_flush_poisons_the_log_after_its_caller_gives_up` (in
    > `disk_log/tests/durability.rs`) drops a flush during a failing sync.
@@ -852,7 +927,7 @@ Four properties:
    flush failed is still written past it, and its publish was refused, so a
    resumed subscription, a Kafka Fetch (and its high watermark) and a group
    poll all end at the last durable offset rather than at the tail. A `Quorum`
-   stream's readers already stop at the quorum mark, which only counts
+   stream's readers already stop at the committed index, which only counts
    records a majority holds.
 
    A **failed write does not poison the log.** A batch is one `write` into
@@ -917,15 +992,10 @@ rule.
 > unlink and open crash images of every stop (Linux only).
 
 **A lost generation history is not a reason to refuse an open.** A missing,
-short or corrupt `epochs` file reads as empty. A follower with no history
-treats every record past its commit offset as uncompared, so any leader is
-sent back to the commit offset. A divergent record there is a conflict. The
-leader rebuilds the follower, which keeps the records up to the commit offset
-and drops the rest, unless it is backing off from a refused rebuild, its base
-is above the commit offset, or no rebuild slot is free.
+short or corrupt `epochs` file reads as empty, and no record is lost with it.
 
 > `replica::tests::lost_history` damages the file each of the three ways and
-> checks the follower sends the new leader back.
+> checks the log still opens.
 
 **New directories are flushed into their parent.** A new directory entry is
 only durable once its parent directory is synced. The store roots (streams,
@@ -996,17 +1066,17 @@ is read, so recovery never cuts it as a torn tail.
 
 ### Batch frames
 
-A Raft log will store each entry as one batch frame (`docs/storage-format.md`,
-"Batch frames"). The format, its scan and a log of frame segments
-(`docs/storage-format.md`, "A Raft log of frames") are built, and so is a
-frame store the Raft log can run on, with its own group commit: one sync
+Every stream and cache Raft group stores each entry as one batch frame
+(`docs/storage-format.md`, "Batch frames"), in a log of frame segments
+(`docs/storage-format.md`, "A Raft log of frames"). Only the control plane's
+metadata log is still a record log. The frame store has its own group commit: one sync
 answers every append waiting when it starts, and an append counts as durable
 only once a sync that began after its write has returned. The fsync runs
 without the log's lock, so appends and reads go on during it, and it counts
 only what was written before it began, or nothing if a truncation came in
 between.
 A frame write the disk refuses is cut back off and tried again, as a record
-write is. No group opens on it yet.
+write is.
 
 A frame store's segment roll syncs nothing under the log's lock. openraft's
 core awaits every append, and an inline `fdatasync` of the retired segment
@@ -1025,16 +1095,31 @@ Recovery treats a frame the way it treats a record above, so the unit it
 keeps or drops is a whole batch. A cut anywhere inside a frame drops that
 frame and everything after it, and the log ends at the previous whole frame.
 No recovery keeps part of a batch. A frame that is all there and fails its
-checksum, with anything after it, is interior corruption and stops the open.
+checksum, with anything after it, is interior corruption and stops the open,
+unless it sits past the log's durable mark (`frames.mark`, written after each
+sync). Past the mark nothing was ever synced, so a power cut that lost one
+page and kept a later one left an unfinished write, and the tail from the
+damaged frame on is cut.
 Recovery never renumbers: it only cuts the file at a frame boundary, and each
 kept frame carries its own Raft index and base offset.
 
 Under `OnCommit` a member counts an entry only after the fsync that covers
 its last byte, so an acknowledged frame is never a torn tail; damage to it is
-rot and is fatal. A copy that counts entries before their fsync (relaxed
+rot and is fatal. The exception is rot between a mark that a power cut left
+behind and the last sync: it reads as a torn tail, as it does for records. A copy that counts entries before their fsync (relaxed
 fsync) can lose its last frames to a power cut. The scan drops them whole,
 and the Raft layer's reservations keep their offsets from being given out
 again (`docs/raft-batch-entries-design.md`).
+
+**Upgrading from 0.8.0-preview.2.** That release and older ones kept a Raft
+shard's log in record segments, with its commit in a `replica` file. This
+release reads a Raft shard's log only from frame segments, and there is no
+in-place upgrade. A broker refuses to open a Raft copy directory that holds
+record segments or a `replica` file, and names the directory, instead of
+opening it as an empty log. The copy file, the vote and the purged id would
+survive such an open, and the records would not. To upgrade, start this
+release on empty data directories. Copy out anything you need with the
+release that wrote the data first.
 
 ### What is validated at startup
 
@@ -1398,8 +1483,8 @@ the cluster until `stream_incarnations` is finalized, and a cache likewise
 until `cache_incarnations` is (see `docs/control-plane.md`, "Deleted
 names"). At incarnation 0 the new stream would open the deleted one's
 directories on every broker, each holding whatever it had of the deleted
-stream, and a new leader's first writes could disagree with records its
-followers hold as committed, which halts them as diverged
+stream, and a new leader's first writes could disagree with records the
+other members hold as committed
 ([#1447](https://github.com/GetFelix/felix/issues/1447)). Finalizing first
 gives the new stream an incarnation and directories of its own. A new
 cluster finalizes both at its first broker registration; a control plane that
@@ -1410,10 +1495,7 @@ neither `deleted_through` nor an incarnation in its payload is of a stream
 created before incarnations and deleted before the finalize. The broker
 unregisters it, ends its subscriptions and closes its logs, and keeps the
 data, as brokers always have. If the name is created again at 0 it reopens the
-old logs. That is deliberate: the new stream's shards start at the same
-generations as the deleted one's, and brokers keep quorum marks and follower
-positions per shard and generation, so a fresh empty log there could
-acknowledge `Quorum` writes against the old stream's marks. The data goes only
+old logs. That is deliberate: the data goes only
 when a tombstone covering incarnation 0 arrives, which can happen only after
 the finalize, when nothing is created at 0 any more. A delete without
 `deleted_through` delivered again therefore deletes nothing
@@ -1434,29 +1516,12 @@ survives a marker lost to a crash
 (`a_snapshots_tombstones_record_floors_and_delete_held_data`,
 `a_tombstone_floor_outlives_its_markers`).
 
-**Replication state does not carry over to a new incarnation.** The control
-plane gives the first assignment of an incarnated stream's shard the sequence
-number of the change that records it, which is usually above every generation
-an earlier stream of that name reached. A control-plane restore rewinds that
-sequence, so after one the new stream can start at the deleted one's
-generation, and if the delete and the create arrive in one catalog poll, the
-leader never sees the shard unled in between. So the leader keeps its follower
-positions and quorum marks per shard, generation *and* incarnation. Follower
-positions start over when the registered incarnation changes, a quorum wait
-only counts a mark measured on the log of the incarnation registered now, and
-a replication pass that began on the old log publishes neither its mark nor
-its report (`a_recreate_at_the_same_generation_does_not_inherit_the_mark`).
-A promotion fence taken on the old incarnation's logs does not open the new
-one. A broker leading the shard also starts a new, fenced term whenever the
-assignment names another incarnation, whatever the generations say.
-
-Replica reports name the incarnation they measured (`stream_incarnation`),
-and the control plane refuses one naming another than the assignment's. The
-leader also drops a report from a pass that began on the old log, keeps the
-tail it reports for a shard led alone per incarnation, and deleting a stream
-deletes its shards' reports with their assignments in every store. A
-follower's record of a leader that disagreed with a committed record, which
-refuses that leader's rebuilds, is kept per incarnation too.
+**A new incarnation is a new Raft group.** A stream shard's group id is its
+shard key plus a group epoch, and the epoch is the stream's incarnation
+(`docs/per-shard-raft.md`, "Group and member identity"). Members of a deleted
+stream never hear the group of the stream created again under its name, so the
+new stream inherits none of the old one's votes, commit index or log
+positions, whatever generation its shards were assigned.
 
 **A delete is applied once.** A delete names the incarnation through which the
 name is gone, so a delete delivered again after the create that followed it
@@ -1466,8 +1531,8 @@ one change that fails every time does not make it apply the ones before it
 again.
 
 **Nothing opens a stream at the wrong incarnation.** The first time a broker
-sees a stream with an incarnation (registering one, a replication request
-naming one, or a shard assignment naming one), it records that in
+sees a stream with an incarnation (registering one or a shard assignment
+naming one), it records that in
 `.streams/.incarnations`, flushed, and from then on opens a stream's logs only
 at the incarnation the catalog registered (`Broker::require_registered_streams`).
 At start it reads that record, or any marker naming an incarnation, before a
@@ -1485,22 +1550,13 @@ Once registration is required:
   still has another incarnation than the assignment names, stays `Opening`
   and opens on the first assignment pass after the registration catches up.
   It holds up no other shard and is never marked failed for it.
-- A leader names a non-zero incarnation on every replication request for a
-  stream shard (the `Incarnated` frame, `docs/internal-protocol.md`); a stream
-  has one only after the finalize, when every peer reads the frame. A follower
-  that has not registered the stream, or holds another incarnation than the
-  one named (none is 0), answers `StaleRoute` and the leader sends again
-  later. Taking the records would put them in a log the follower never reads,
-  or deletes once its catalog catches up, after the leader counted them toward
-  a `Quorum` acknowledgement. The open itself takes only the named
-  incarnation (`Broker::shard_log_for`) and refuses before creating anything,
-  so a delete and create landing between the check and the open cannot hand
-  the request the new stream's log, nor create it at the old stream's base.
-- A broker acting for an incarnation opens its own logs at that one too: a
-  shard opening for an assignment opens at the incarnation the assignment
-  names, and a leader opens what it ships, fences or takes at the incarnation
-  its requests name.
-- Either wait asks the catalog sync to poll at once instead of at its next
+- A log opens only at the incarnation asked for (`Broker::shard_log_for`),
+  which refuses before creating anything, so a delete and create landing
+  between a check and the open cannot hand a request the new stream's log, nor
+  create it at the old stream's base.
+- A shard opening for an assignment opens at the incarnation the assignment
+  names.
+- The wait asks the catalog sync to poll at once instead of at its next
   interval (`Broker::request_catalog_refresh`), so a lagging catalog costs one
   poll, not `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`. Asked-for polls start 100 ms
   apart and double, up to the interval, while they fail or bring nothing new,
@@ -1533,23 +1589,11 @@ What this does not cover:
 - Recorded copies outside the node's own prefix, when the shard's manifest does
   not decode.
 - A stream created again at incarnation 0, before the finalize, continues the
-  deleted stream's logs on each broker, including the generation each one
-  accepted. The control plane refuses that create for a name it recorded as
-  deleted, so this is left to names deleted before it recorded them (on
-  Raft, before every member reached metadata level 18). Its shards start at the change seq, past every generation the
-  deleted stream reached, as incarnated streams do, and the delete puts an
-  unassignment for each shard on the shard change log
-  ([#1435](https://github.com/GetFelix/felix/issues/1435)). Under Raft both
-  need every member at metadata level 17; below it the shards start at
-  generation 0 again, which a broker that took the deleted stream's leadership
-  or fence at a later generation refuses.
-- A control-plane restore, or a restart of the in-memory store, rewinds the
-  change seq, so such a stream created again afterwards can start below the
-  generation its kept logs accepted. Its replicas then refuse its leader and
-  the shard stays unavailable, but no copy diverges. Abandoning the log does
-  not help, since it raises the generation by one; finalize
-  `stream_incarnations`, then delete the stream and create it again, which
-  opens new logs and drops the old records.
+  deleted stream's logs on each broker. The control plane refuses that create
+  for a name it recorded as deleted, so this is left to names deleted before
+  it recorded them (before every member reached metadata level 18). To drop
+  the old records, finalize `stream_incarnations`, then delete the stream and
+  create it again, which opens new logs.
 
 ### Deleting a cache
 
@@ -1592,9 +1636,7 @@ above, applied to the cache store (`caches/`) and the counter store
 - **Nothing opens a cache at the wrong incarnation.** Once a broker has seen a
   cache with an incarnation it records that on disk, and from then on opens a
   cache's and its counters' logs only at the registered incarnation
-  (`logs_open_only_for_the_registered_incarnation`). Cache and counter
-  replication requests name the incarnation, and a follower holding another
-  one refuses them as a stale route, as for streams.
+  (`logs_open_only_for_the_registered_incarnation`).
 - **A cache store with no log** (a broker without durable storage) drops a
   deleted cache's entries when the delete finishes or a different incarnation
   registers.
@@ -1640,11 +1682,11 @@ A wipe gives a new one: anything that removes the file, whether a deleted or ref
 directory, a replaced disk, or a fresh volume mounted at the same path, means
 the next start finds no file and writes a new id. Deleting, emptying or restoring a shard's
 directory and leaving the rest of the data directory in place keeps the id, so
-that loss is not detected. The broker still reports the copy as kept and
-trusted, so a promotion fence can count the empty copy and an acknowledged write
-can be lost (#2376). Never change one shard directory. To recover a broker's
-storage, stop the broker and replace or wipe its whole data directory. Version
-0.8 removes the hazard. An upgrade from a build
+that loss is not detected. A Raft member whose directory went back by less
+than one log-mark interval can vote for a candidate that lacks an acknowledged
+record, so an acknowledged write can be lost (#2376; `docs/per-shard-raft.md`,
+"Questions", 11). Never change one shard directory. To recover a broker's
+storage, stop the broker and replace or wipe its whole data directory. An upgrade from a build
 without storage ids looks the same, so the first start on this release gives
 every broker a new id even though its shards are intact. A file that does not
 decode is replaced with a new id. `felixctl data restore-point` also writes a
@@ -1745,8 +1787,8 @@ A crash under `OnCommit` keeps the id, since every record it acknowledged was
 synced first. The record names the mode of the run that crashed, so changing
 the mode across a restart does not hide one. A clean stop keeps the id under
 every mode. The cost of a machine crash is one copy started over per shard
-the broker follows: its leaders learn the new id and compare from the shard's
-base.
+the broker holds: each Raft member comes back as a new copy, and its group's
+leader catches it up as a learner.
 
 Keeping the id after a process crash rests on one property of the write path:
 nothing is acknowledged while it is still only in the process's memory.
@@ -1762,20 +1804,13 @@ nothing is acknowledged while it is still only in the process's memory.
 - What is written behind is derived: a segment's sparse index and a cache's
   key index (`keys.idx`), both rebuilt from the segment when short, and the
   `durable.mark`, which only bounds what recovery may call damage.
-- The one exception is a replicated log's commit offset, which is written
-  behind in every mode: under `OnCommit` by a write that starts at once and
-  serves every advance made while it runs, otherwise at most once a second
-  (`DiskLog::advance_commit_offset`). A Raft log's committed index is also
-  written behind, in every fsync mode, at most once a second, and once more
+- The one exception is a Raft log's committed index, which is written
+  behind in every fsync mode, at most once a second, and once more
   after the last advance, since it moves on almost every entry and openraft
   waits for `save_committed` before it applies ([storage-format.md](storage-format.md),
   "`replica`: the accepted generation and the commit offset"). After a crash
-  it can read back behind, so
-  a follower's refusal to
-  truncate below it guards less until the leader's next batch carries it
-  again. It is not a record and not what the id vouches for: a follower
-  truncates only at the request of a leader at a generation it accepted, and
-  such a leader holds every committed record.
+  it can read back behind. It is not a record and not what the id vouches
+  for: openraft re-learns the commit index from the leader.
 
 The first start on a release with this record finds none. It rotates only if
 the id was already there and startup would repair a shard: a torn tail, a
@@ -1807,9 +1842,8 @@ ahead of the record, the node registered at least once that this directory
 never saw, and the start writes a new id before the `running` record. The same
 answer carries the storage id the node last registered with. When it names
 another id than the one this start runs under, the copies the node held are
-gone or set aside, and the broker treats its copies of older shards as
-learners (`docs/replication-design.md`, "A copy that lost its storage does not
-vote"). It records that in a `replaced-storage` file under the data root
+gone or set aside, and each of its Raft members comes back as a new copy that
+its group catches up as a learner. It records that in a `replaced-storage` file under the data root
 before it registers the new id, and never removes it, so later starts know
 too once the control plane holds the new id. The file also names the new id
 and the incarnation the control plane held, so a start from the
@@ -1886,12 +1920,18 @@ a VM restored is not detected and can reuse offsets
 ([#3048](https://github.com/GetFelix/felix/issues/3048)). See
 `docs/per-shard-raft.md`, "A standalone broker re-forms itself".
 
-The hybrid engine also kept `replica-set` in a shard directory and
-`copy-trust` at the durable root. Nothing reads them now: an open or a start
-removes them unread. A root that still holds a shard directory the hybrid
-wrote is refused at start, clustered or standalone, and keeps its
-`copy-trust`, which a rollback to 0.7 reads. See `docs/storage-format.md`,
-"Retired files".
+0.7's replication protocol (the hybrid) also kept `replica-set` and
+`switch-seal` in a shard directory and `copy-trust` and `copy-trust-kept` at
+the durable root. Nothing reads them now: a log's open
+(`crates/server/felix-storage/src/disk_log/retired.rs`) and a start
+(`remove_retired` in `crates/server/felix-storage/src/run_state.rs`) remove
+them unread. A root that holds a hybrid shard directory, a directory with
+segments and no Raft copy file, is refused before the start runs
+(`refuse_hybrid_data` in `services/felix-broker-service/src/node/startup.rs`),
+clustered or standalone, so it keeps its `copy-trust`, which a rollback to 0.7
+reads. 0.8 does not migrate such data: the message tells the operator to point
+`FELIX_DURABLE_STORAGE_DIR` at an empty directory. See
+`docs/storage-format.md`, "Retired files".
 
 A ballot can also mark its vote committed, meaning a majority granted it.
 That bit is format v2 of the file, written only for a committed vote, and
@@ -1902,17 +1942,9 @@ commit write), so a crash at any step of it opens with the vote
 from before the save or the vote it saved, never a mark on a vote that did
 not reach the disk. See `docs/storage-format.md`, "`ballot`".
 
-Leaders learn each follower's id in the peer handshake and start its copy
-over when it changes, and a follower counts toward the mark only once it has
-answered that pass under the id its position was learned under. Placement
-promotes a follower from a report only while the id the report names matches
-the one the follower registered with (see `docs/replication-design.md`,
-"Storage identities" and "Who may be promoted"). A follower that registers
-without an id, an older build, is judged by the report's age alone. The
-leader that promotion names counts a replica's fence answer only under the id
-the same report named for it, so a follower back under a new id after a crash
-or a wipe does not vote with the copy it has now (#1335; see
-`docs/replication-design.md`, "Fencing a promotion").
+A peer's handshake carries its storage id and node incarnation
+(`crates/server/felix-replication/src/peer/identity.rs`), so a wiped data
+directory is told from a restart.
 
 ### The control-plane view
 
@@ -1929,8 +1961,7 @@ only when the startup lookup found the control plane down. A broker uses it
 only if it names this node, the storage id on disk is the one it was
 registered under, it was registered after any `replaced-storage` marker on
 the directory, the run witness names the directory (see "The run witness"),
-its fleet finalized `replica_election`, and this build reports every feature
-it lists; otherwise the broker waits for the control plane. See `docs/control-plane.md`, "Starting while the control plane is
+and this build reports every feature it lists; otherwise the broker waits for the control plane. See `docs/control-plane.md`, "Starting while the control plane is
 down".
 
 A background task builds the view from what the broker holds in memory and
@@ -1955,8 +1986,9 @@ same wait.
 A broker that stops because the control plane refused it, or found its
 directory restored or registered under another storage id, removes the view
 too. A node an operator deregistered, or one expired while it was down, keeps
-its view; elections stay safe on any past view (`docs/replication-design.md`,
-"Rejoining without the control plane").
+its view. Each Raft group elects its own leader, and a start from the view
+opens no Raft member until the control plane has answered the restore check
+(`qualify` in `services/felix-broker-service/src/node/from_view.rs`).
 
 A file that is damaged, cut short, from another format version, or another
 node's reads as absent, and the broker then waits for the control plane as
@@ -2204,7 +2236,7 @@ fail rather than print the wrong numbers.
 | `felix-broker/tests/durable_streams.rs` | ordering, restart, rejection without storage, durable vs non-durable isolation |
 | `felix-cluster --test backup` | a backup point taken under load is committed and misses nothing acknowledged before it (`a_point_under_load_is_committed_and_misses_nothing_acknowledged_before_it`), and a live copy restored to it keeps every earlier acknowledgement and nothing past it (`a_live_copy_restored_to_the_point_keeps_every_ack_before_it_and_nothing_after`) |
 | `felix-cluster --test failures writes::` | a real broker whose segment writes fail with `ENOSPC` or `EIO`, every time or once, injected the same way: a refused write is never acknowledged, on a `Leader` or `Quorum` leader, a follower that refuses one is not counted toward a `Quorum` majority, and once the disk takes writes again the log holds every acknowledged record in order (on Raft a refused one may also land, once) |
-| `felix-cluster --test failures fsync::` | a real broker whose fsyncs are slow, fail with `EIO`, or fail once and then succeed, injected through `FELIX_STORAGE_FAULT_FILE`: a failed flush is never acknowledged, nor is anything after it on that log (see `docs/cluster-harness.md`) |
+| `felix-cluster --test failures fsync::` | a real broker whose fsyncs are slow, fail with `EIO`, or fail once and then succeed, injected through `FELIX_STORAGE_FAULT_FILE`: no acknowledgement rests on a failed flush, nor on anything after it on that log. A `Quorum` record whose leader's fsync failed is acknowledged only if a majority of the other copies synced it first (see `docs/cluster-harness.md`) |
 
 ## Limits today
 
@@ -2255,24 +2287,14 @@ These properties are worth knowing, because each rules out a class of surprise:
   Without the syncs the device could keep a newer unlink and lose an older one.
   The surviving segments would then have an offset gap, and recovery treats a
   gap as corruption.
-- **On a `Quorum` shard it stops at the commit offset.** A segment holding any
-  offset at or above the log's commit offset is kept, whatever the bounds say,
-  and so is everything after it. Records up there may still be waiting for a
-  majority; see "Retention and the quorum mark" in
-  `docs/replication-design.md` for what deleting them would do. The same floor
-  applies to compaction's head trims. Replication turns it on per log
-  (`DiskLog::hold_retention_at_commit`), on the leader and on every follower;
-  a log nobody advances the commit offset on, `Leader` streams and those
-  without replication included, is not held. The hold is written to the
-  shard's `replica` file and read back at open, before retention starts, so
-  a sweep after a restart is held even on an idle shard or a follower cut
-  off from its leader, which no pass or batch has reached yet. The broker
-  also sets it when a stream or cache's consistency becomes `Quorum`, on the
-  shards open and the ones opened later (`LogConfig::retention_hold`), so
-  nothing is unheld between the change and the first pass. A leader lifts it
-  once its shard has no followers left, and a broker with neither
-  membership nor a peer transport lifts every saved hold at open, since
-  nothing there will advance a commit offset.
+- **A log held at its commit offset stops there.** With the hold
+  (`DiskLog::hold_retention_at_commit`, set through `LogConfig::retention_hold`)
+  a segment holding any offset at or above the log's commit offset is kept,
+  whatever the bounds say, and so is everything after it, since records up
+  there may not be committed. The same floor applies to compaction's head
+  trims. The hold is written to the shard's `replica` file and read back at
+  open, before retention starts. A log nobody advances the commit offset on is
+  not held.
 
 What a reader sees after a trim is the point of the feature. `read_range` below
 `base_offset` returns `StorageError::Trimmed { requested, oldest, .. }`, which the
@@ -2508,9 +2530,8 @@ turn. A refusal is `OffsetMismatch` with the tail, and writes nothing.
   which case it trims only while its fleet has finalized `head_trim`
   (`Broker::allow_head_trims_when`). The default refuses. The gate is a fact
   of the process, not of the shard's route, which is empty at startup and
-  changes as followers are added. How a trim then replicates is in
-  [Conditional head trim](replication-design.md#conditional-head-trim) in
-  `docs/replication-design.md`.
+  changes as followers are added. How a Raft shard enforces retention is in
+  `docs/per-shard-raft.md`, "Retention".
 - **The waits are bounded.** The committed mark and the ring are waited on
   for 30 seconds; after that the trim answers `TrimTimedOut`, and may still
   land.
@@ -2526,7 +2547,7 @@ reader starts at `StreamLog::readable_base` rather than the oldest segment:
 `subscribe_from`, `read_range`, `read_durable`, earliest, hydration of the
 ring at startup, offset lookups by time, state view rebuilds, group cursors,
 and the Kafka listener's fetch, `ListOffsets` earliest and `log_start_offset`.
-Replication keeps `StreamLog::physical_base`. A read below the floor is
+A read below the floor is
 `CursorTooOld` carrying the setting trim's headers in `trim_headers`.
 
 A consumer group whose cursor is below the readable base moves to it on its
@@ -2594,10 +2615,6 @@ that says so. It reads one file, not every log.
 > `a_trimmed_directory_refuses_a_fleet_without_head_trim`,
 > `a_trimmed_directory_joins_a_fleet_with_head_trim`,
 > `stream_trim_is_minted_only_once_head_trim_is_finalized`
-
-How it survives a failover, and the model that checks it, are in
-[Conditional head trim](replication-design.md#conditional-head-trim)
-in `docs/replication-design.md`.
 
 ## Cache and counter compaction
 

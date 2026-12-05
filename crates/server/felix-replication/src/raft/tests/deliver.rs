@@ -14,7 +14,7 @@ use super::super::deliver::{Proposed, settled};
 use super::super::lease;
 use super::super::propose::{Heard, Unacknowledged};
 use super::commit::{Led, led, led_with, lost};
-use super::propose::cut_after_first;
+use super::propose::{cut_after_first, write_each};
 use super::*;
 use crate::engine::{CommitError, Written};
 
@@ -462,6 +462,7 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
             timeout: PATIENCE,
             on_lease: None,
             on_majority: None,
+            refused: None,
         };
         settled(batch, written)
     });
@@ -597,6 +598,7 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
             timeout: PATIENCE,
             on_lease: Some((AckAt::Flushed, on_lease)),
             on_majority: None,
+            refused: None,
         };
         settled(batch, written)
     });
@@ -762,6 +764,7 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
         timeout: PATIENCE,
         on_lease: Some((AckAt::Flushed, on_lease)),
         on_majority: None,
+        refused: None,
     };
     let admitted = led.engine.admit_local_ack(&shard(0), written.generation);
     admitted.expect("the lease holds");
@@ -869,7 +872,7 @@ async fn broker_on_log_of(led: &Led, member: &str) -> (Broker, StreamHandle) {
     let registered = broker.register_stream("t", "ns", "orders", metadata);
     registered.await.expect("stream");
     let log = led.cluster.logs[&(member.to_string(), 0)].clone();
-    let log = felix_broker::StreamLog::from_log(log);
+    let log = felix_broker::StreamLog::from_frames(log);
     let opened = broker.open_stream_on_engine_log("t", "ns", "orders", 0, log);
     let handle = opened.await.expect("open");
     engine
@@ -1104,18 +1107,22 @@ async fn a_read_confirmed_after_a_leader_answer_sees_the_write_or_is_refused() {
 }
 
 /// **A conditional publish lands only at its expected offset, and one that
-/// does not is a blank on every member: refused with the offset after it,
-/// delivered by no member, and counted as skipped.** The leader's log
-/// decides and followers copy it; a follower holding the record would
-/// deliver it.
+/// would not is refused with nothing appended: the leader's last index does
+/// not move, the refusal names the next offset, and the next record takes
+/// that offset on every member with nothing skipped.** openraft compares the
+/// leader's last log id with the entry right before the offset as it
+/// appends, so the write lands where it would have landed, or nowhere.
+/// Backs `RefusedNeverAppended` and `RefusedOnlyOnMismatch`
+/// (`FelixRaftCondPrecondition.cfg`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_conditional_publish_off_its_offset_is_a_blank_on_every_member() {
+async fn a_refused_conditional_publish_appends_nothing() {
     let mut led = led().await;
     let (broker, handle) = broker_on(&led.engine).await;
     let (mut receiver, _guard) = subscriber(&broker).await;
     let follower = led.followers().next().expect("a follower");
     let (follower_broker, _follower_handle) = broker_on_log_of(&led, &follower).await;
     let (mut on_follower, _follower_guard) = subscriber(&follower_broker).await;
+    let backstop = super::super::codec::backstop_blanks();
 
     let at = led.committed + 1;
     let publish_at = |payload: &'static [u8]| {
@@ -1123,7 +1130,7 @@ async fn a_conditional_publish_off_its_offset_is_a_blank_on_every_member() {
             &broker,
             &handle,
             &shard(0),
-            None,
+            Some(led.term),
             vec![Bytes::from_static(payload)],
             Default::default(),
             at,
@@ -1135,23 +1142,276 @@ async fn a_conditional_publish_off_its_offset_is_a_blank_on_every_member() {
     let landed = publish_at(b"first").await.expect("joined");
     assert_eq!(landed.expect("written").offsets, Some((at, at)));
     let refused = publish_at(b"stale").await.expect("joined");
-    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 2 }));
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
+    assert_eq!(led.status().last_index, Some(at), "nothing was appended");
 
     let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
     let outcome = after.await.expect("joined").expect("committed");
-    assert_eq!(outcome.offsets, Some((at + 2, at + 2)));
+    assert_eq!(outcome.offsets, Some((at + 1, at + 1)));
     let envelope = next(&mut receiver).await;
     assert_eq!(envelope.base_offset(), Some(at));
     let envelope = next(&mut receiver).await;
-    assert_eq!(envelope.base_offset(), Some(at + 2));
-    assert_eq!(envelope.skipped_before(), 1);
+    assert_eq!(envelope.base_offset(), Some(at + 1));
+    assert_eq!(envelope.skipped_before(), 0);
     assert_eq!(
         records(&mut on_follower, 2).await,
         [
             (at, Bytes::from_static(b"first")),
-            (at + 2, Bytes::from_static(b"after"))
+            (at + 1, Bytes::from_static(b"after"))
         ]
     );
+    assert_eq!(
+        super::super::codec::backstop_blanks(),
+        backstop,
+        "the append's blank rule fired behind the precondition"
+    );
+    led.cluster.stop().await;
+}
+
+/// **A conditional entry that reaches the leader's append off its offset is
+/// a blank on every member, and the next record counts it as skipped.** The
+/// propose task's precondition makes this unreachable; the append's own rule
+/// stays behind it. Written here without the precondition, as a raw write,
+/// which also carries no token, so the backstop counter does not move.
+/// Backs `CondKeptAtExpected` with the backstop on (`FelixRaftCond.cfg`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let backstop = super::super::codec::backstop_blanks();
+    let at = led.committed + 1;
+    let raft = leader_member(&led).raft().clone();
+    let off = Command {
+        timestamp_micros: 1_700_000_000,
+        payload: Bytes::from_static(b"off"),
+        producer: None,
+        expected: Some(at + 1),
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+        cond: None,
+    };
+    let told = write_each(&raft, vec![off], Some(led.term)).await;
+    for answer in told {
+        let span = answer.await.expect("answered").expect("written");
+        assert_eq!(span.first.index, at);
+    }
+    for marks in marks_on_every_member(&led, at, 1).await {
+        assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
+    }
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at + 1, at + 1)));
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(at + 1));
+    assert_eq!(envelope.skipped_before(), 1);
+    assert_eq!(super::super::codec::backstop_blanks(), backstop);
+    led.cluster.stop().await;
+}
+
+/// **A proposed conditional entry that gets past the precondition and
+/// reaches the append off its offset is stored as a blank, and the backstop
+/// counts it once.** Sent here without the precondition but with the
+/// token the propose task gives it, as only the leader's own append sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
+    let mut led = led().await;
+    let at = led.committed + 1;
+    let raft = leader_member(&led).raft().clone();
+    let (token, _written) = felix_storage::raft_log::WrittenToken::channel();
+    let off = Command {
+        timestamp_micros: 1_700_000_000,
+        payload: Bytes::from_static(b"off"),
+        producer: None,
+        expected: Some(at + 1),
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: Some(token),
+        cond: None,
+    };
+    let before = super::super::codec::backstop_blanks();
+    let (to, told) = oneshot::channel();
+    let responders = super::super::propose::respond(vec![(1, to)], true);
+    super::super::propose::write(&raft, vec![off], responders, Some(led.term), None)
+        .await
+        .expect("running");
+    let span = told.await.expect("answered").expect("written");
+    assert_eq!(span.first.index, at);
+    for marks in marks_on_every_member(&led, at, 1).await {
+        assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
+    }
+    assert_eq!(super::super::codec::backstop_blanks(), before + 1);
+    led.cluster.stop().await;
+}
+
+/// A conditional publish of `payload` at `expected`, admitted at `led`'s
+/// term and answered within `timeout`.
+fn publish_at_within(
+    led: &Led,
+    broker: &Broker,
+    handle: &StreamHandle,
+    payload: &'static [u8],
+    expected: u64,
+    timeout: Duration,
+) -> Publishing {
+    let proposed = led.engine.publish_at(
+        broker,
+        handle,
+        &shard(0),
+        Some(led.term),
+        vec![Bytes::from_static(payload)],
+        Default::default(),
+        expected,
+        AckAt::Flushed,
+        timeout,
+    );
+    tokio::spawn(proposed.expect("proposed").complete())
+}
+
+/// **A refusal is answered only once the entry it met commits.** That entry
+/// is not yet committed when openraft refuses the write; told at once, the
+/// publisher could hear of a tail a later leader cuts. Backs
+/// `MismatchCommitted`, whose broken twin is
+/// `FelixRaftCondPreconditionEarlyAnswer.cfg`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mismatch_waits_for_the_entry_that_caused_it_to_commit() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let at = led.committed + 1;
+    // The followers' flushes held, nothing the leader appends commits.
+    let followers: Vec<String> = led.followers().collect();
+    let logs = logs_of(&led, &followers);
+    let held = futures::future::join_all(logs.iter().map(|log| log.hold_flushes())).await;
+    let ahead = publish(&led, &broker, &handle, Bytes::from_static(b"ahead"));
+    eventually(|| (led.status().last_index == Some(at)).then_some(())).await;
+    let refused = publish_at_within(&led, &broker, &handle, b"late", at, PATIENCE);
+    unanswered(&refused).await;
+    assert_eq!(led.status().last_index, Some(at), "nothing was appended");
+
+    drop(held);
+    let outcome = ahead.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at, at)));
+    let refused = refused.await.expect("joined");
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
+    led.cluster.stop().await;
+}
+
+/// **A refusal whose entry never commits in time is answered as not
+/// appended, never as unknown.** openraft refused the write, so nothing of
+/// it can commit; "timed out" would send its publisher to read for a
+/// record that was never written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_publish_whose_tail_never_commits_is_answered_not_appended() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let at = led.committed + 1;
+    // The followers' flushes held, nothing the leader appends commits.
+    let followers: Vec<String> = led.followers().collect();
+    let logs = logs_of(&led, &followers);
+    let held = futures::future::join_all(logs.iter().map(|log| log.hold_flushes())).await;
+    let ahead = publish(&led, &broker, &handle, Bytes::from_static(b"ahead"));
+    eventually(|| (led.status().last_index == Some(at)).then_some(())).await;
+    let short = Duration::from_secs(2);
+    let refused = publish_at_within(&led, &broker, &handle, b"late", at, short);
+    let refused = refused.await.expect("joined");
+    assert!(
+        matches!(refused, Err(CommitError::NotAppended { .. })),
+        "{refused:?}"
+    );
+
+    drop(held);
+    let outcome = ahead.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at, at)));
+    led.cluster.stop().await;
+}
+
+/// **A conditional publish admitted at an earlier term is answered not
+/// appended, even where its offset would match, and the precondition does
+/// not turn that into a mismatch.** The term check runs first, so the
+/// publisher hears that it may resend, not that the shard moved on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_publish_at_a_lost_term_is_not_appended() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let at = led.committed + 1;
+    let at_term = |term: u64| {
+        let proposed = led.engine.publish_at(
+            &broker,
+            &handle,
+            &shard(0),
+            Some(term),
+            vec![Bytes::from_static(b"r")],
+            Default::default(),
+            at,
+            AckAt::Flushed,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    };
+    let stale = at_term(led.term - 1).await.expect("joined");
+    assert!(
+        matches!(stale, Err(CommitError::NotAppended { .. })),
+        "{stale:?}"
+    );
+    assert_eq!(
+        led.status().last_index,
+        Some(at - 1),
+        "nothing was appended"
+    );
+    let landed = at_term(led.term).await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at, at)));
+    led.cluster.stop().await;
+}
+
+/// **A conditional publish whose offset a new leader's blank took is
+/// refused with nothing appended, and one at the new tail lands.** The
+/// writer computed its offset before the leader changed; the new leader's
+/// own first entry sits there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_publish_behind_a_new_leaders_blank_is_refused() {
+    let mut led = led().await;
+    let at = led.committed + 1;
+    let old = led.leader.broker.to_string();
+    led.cluster.net.muted.lock().insert(old.clone());
+    *led.cluster.net.cut.lock() = HashSet::from([old]);
+    let next = led.cluster.elected(0).await;
+    assert_ne!(next, led.leader);
+    let engine = RaftEngine::new(led.cluster.runtime(&next.broker));
+    eventually(|| (engine.read_bound(&shard(0)).ok()? >= at).then_some(())).await;
+    let status = || {
+        let status = led.cluster.runtime(&next.broker).status(&shard(0));
+        status.expect("status")
+    };
+    let last = status().last_index.expect("the new leader's blank");
+    assert!(last >= at, "the blank is at or past the offset");
+    let (broker, handle) = broker_on(&engine).await;
+    let publish_at = |expected: u64| {
+        let proposed = engine.publish_at(
+            &broker,
+            &handle,
+            &shard(0),
+            Some(status().term),
+            vec![Bytes::from_static(b"r")],
+            Default::default(),
+            expected,
+            AckAt::Flushed,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    };
+    let refused = publish_at(at).await.expect("joined");
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: last + 1 }));
+    assert_eq!(status().last_index, Some(last), "nothing was appended");
+    let landed = publish_at(last + 1).await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((last + 1, last + 1)));
+    led.heal();
     led.cluster.stop().await;
 }
 
@@ -1161,7 +1421,7 @@ async fn a_conditional_publish_off_its_offset_is_a_blank_on_every_member() {
 const ON_MAJORITY: Duration = Duration::from_secs(10);
 
 /// The logs of `members`, to hold their flushes.
-fn logs_of(led: &Led, members: &[String]) -> Vec<DiskLog> {
+fn logs_of(led: &Led, members: &[String]) -> Vec<FrameStore> {
     let log = |member: &String| led.cluster.logs[&(member.clone(), 0)].clone();
     members.iter().map(log).collect()
 }
@@ -1425,12 +1685,13 @@ async fn marks_on_every_member(led: &Led, start: u64, count: usize) -> Vec<Vec<R
     all
 }
 
-/// **A conditional batch of several records is kept whole at its offsets,
-/// or blanked whole, on every member.** Each entry is a piece naming its
-/// place and kept only at `expected + position`, so a batch that misses
-/// its offset leaves no record of it on any member.
+/// **A conditional batch of several records is kept whole at its offsets
+/// on every member, or refused whole with nothing appended.** It is one
+/// call, so openraft's precondition admits or refuses all of it. Backs
+/// `RefusedNeverAppended` and `WholeBatchesOnly`
+/// (`FelixRaftCondBatchPrecondition.cfg`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_conditional_batch_is_kept_or_blanked_whole_on_every_member() {
+async fn a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended() {
     let mut led = led().await;
     let (broker, handle) = broker_on(&led.engine).await;
     broker.allow_raft_conditional_batches_when(|| true);
@@ -1440,7 +1701,7 @@ async fn a_conditional_batch_is_kept_or_blanked_whole_on_every_member() {
             &broker,
             &handle,
             &shard(0),
-            None,
+            Some(led.term),
             payloads.iter().copied().map(Bytes::from_static).collect(),
             Default::default(),
             expected,
@@ -1457,10 +1718,14 @@ async fn a_conditional_batch_is_kept_or_blanked_whole_on_every_member() {
     }
 
     let refused = publish_at(&[b"x", b"y"], at).await.expect("joined");
-    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 5 }));
-    for marks in marks_on_every_member(&led, at + 3, 2).await {
-        assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
-    }
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 3 }));
+    assert_eq!(
+        led.status().last_index,
+        Some(at + 2),
+        "nothing was appended"
+    );
+    let landed = publish_at(&[b"x", b"y"], at + 3).await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at + 3, at + 4)));
     led.cluster.stop().await;
 }
 
@@ -1549,13 +1814,11 @@ async fn a_trim_entry_is_counted_as_skipped() {
     led.cluster.stop().await;
 }
 
-/// **A conditional batch of three blanked off its offset goes through the
-/// hold as a blank of three.** The next record goes out after it with the
-/// three offsets reported as skipped, not as a drop. On Raft that count
-/// comes from the engine; how far the blank moves the stream is checked in
-/// `stream/state/tests.rs`, `a_blanked_batch_of_three_releases_three_offsets`.
+/// **A refused conditional batch of three goes through the hold taking no
+/// offset.** The next record goes out right after the last one, with
+/// nothing reported skipped, and the refusal does not stall the stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_blanked_batch_of_three_is_skipped_by_the_next_record() {
+async fn a_refused_batch_of_three_takes_no_offset() {
     let mut led = led().await;
     let leader = led.leader.broker.to_string();
     let (broker, handle) = broker_on_log_of(&led, &leader).await;
@@ -1570,7 +1833,7 @@ async fn a_blanked_batch_of_three_is_skipped_by_the_next_record() {
         &broker,
         &handle,
         &shard(0),
-        None,
+        Some(led.term),
         vec![Bytes::from_static(b"x"); 3],
         Default::default(),
         at,
@@ -1578,15 +1841,15 @@ async fn a_blanked_batch_of_three_is_skipped_by_the_next_record() {
         PATIENCE,
     );
     let refused = proposed.expect("proposed").complete().await;
-    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 4 }));
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
 
     let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
     let outcome = after.await.expect("joined").expect("committed");
-    assert_eq!(outcome.offsets, Some((at + 4, at + 4)));
+    assert_eq!(outcome.offsets, Some((at + 1, at + 1)));
     assert_eq!(next(&mut receiver).await.base_offset(), Some(at));
     let envelope = next(&mut receiver).await;
-    assert_eq!(envelope.base_offset(), Some(at + 4));
-    assert_eq!(envelope.skipped_before(), 3, "the blanked batch's offsets");
+    assert_eq!(envelope.base_offset(), Some(at + 1));
+    assert_eq!(envelope.skipped_before(), 0, "the refused batch took none");
     led.cluster.stop().await;
 }
 
@@ -1792,7 +2055,8 @@ async fn an_atomic_commit_applies_whole_on_every_member() {
     let placed = (Some(Bytes::from_static(b"placed")), Some(at));
     assert_eq!(state_of(members[0], "order-42").await, placed);
     let refused = commit(b"stale", b"stale", Some(at)).await.expect("joined");
-    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 2 }));
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
+    assert_eq!(led.status().last_index, Some(at), "nothing was appended");
 
     for receiver in [&mut from_leader, &mut from_follower] {
         assert_eq!(
@@ -1801,7 +2065,7 @@ async fn an_atomic_commit_applies_whole_on_every_member() {
         );
     }
     for (member, log) in &led.cluster.logs {
-        eventually(|| (log.durable_offset() > at + 1).then_some(())).await;
+        eventually(|| (log.durable_offset() > at).then_some(())).await;
         let read = ReadRange {
             start: at,
             max_bytes: 1 << 20,
