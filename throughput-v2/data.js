@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796502126774,
+  "lastUpdate": 1796504815929,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81120,6 +81120,58 @@ window.BENCHMARK_DATA = {
             "range": "89086.42",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1270313.36\nmean: 1231913.19\nstdev: 89086.42\ncv: 7.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4bc02c9c83410d58f73567cc323af37179a4a01",
+          "message": "test(groups): sim models step-down and hand-over, G2 covers timed-out acks, clean polls hit deposed leaders (#3676)\n\n* test(groups): sim models step-down and hand-over, G2 chain survives timed-out acks, clean polls hit deposed leaders (#3640, #3669)\n\nRefs #3640. Closes #3669.\n\n* test(sim): group runs replay: read group deadlines and claim expiry from the paused clock\n\nRefs #3640, #3669.\n\n* test(sim): trace the group ops, hand-over deadline on the paused clock, dead letters link the G2 chain\n\nRefs #3640, #3669.\n\n* test(sim): hand-over flush test fails on the system clock; dead letters count toward the judged floor\n\nRefs #3640, #3669.\n\n* test(sim): a simulation does not pause inline writes or pace elections on wall time\n\nRefs #3640, #3669.\n\n* raft: a planned transfer's remaining budget is read from tokio's clock\n\nRefs #3640, #3669.\n\n* test(sim): dead letters never stand in for judged records; the trace carries the fence counters\n\nRefs #3640, #3669.\n\n* docs: refresh the line citations the felix-sim and raft-log edits moved\n\nRefs #3640, #3669.",
+          "timestamp": "2026-12-05T12:59:32-08:00",
+          "tree_id": "938c83fdea6e33e9e3af8e97a72cf35868e1b79d",
+          "url": "https://github.com/GetFelix/felix/commit/e4bc02c9c83410d58f73567cc323af37179a4a01"
+        },
+        "date": 1796504815406,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 529000.08,
+            "range": "17058.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529000.08\nmean: 535419.16\nstdev: 17058.33\ncv: 3.19%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 529000.08,
+            "range": "17058.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 529000.08\nmean: 535419.16\nstdev: 17058.33\ncv: 3.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130050,
+            "range": "345.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130050.00\nmean: 130170.55\nstdev: 345.73\ncv: 0.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1300500.04,
+            "range": "3457.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1300500.04\nmean: 1301705.55\nstdev: 3457.33\ncv: 0.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
