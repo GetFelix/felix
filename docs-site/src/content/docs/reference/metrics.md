@@ -265,6 +265,7 @@ The durable log. Every series is process-wide, not per stream. Compare `felix_st
 | `felix_storage_raft_log_seal_ceiling_total` | counter | - | Raft log appends that filled a segment to its ceiling while the seal of the segment before it was still pending. Each waited up to 100 ms for that seal before it went on. |
 | `felix_storage_raft_log_ceiling_passed_total` | counter | - | Raft log appends that waited at the ceiling for 100 ms, found the seal still pending, and wrote on past the ceiling. A steady rise means seals take longer than the disk should need. |
 | `felix_storage_raft_log_paced_total` | counter | - | Raft log appends that found more written and not yet synced than the pace size, and waited up to 100 ms for a flush. A steady rise means writes outrun the disk. |
+| `felix_storage_raft_log_pace_wait_seconds` | histogram | - | How long each paced Raft log append waited for a flush. It looks again every 20 ms and stops at 100 ms. |
 | `felix_storage_raft_log_pace_bytes` | gauge | - | The pace size: about 250 ms of the write rate a Raft log's syncs measured, between 32 MiB and 1 GiB, as the last log to measure set it. |
 | `felix_storage_raft_log_roll_fallback_total` | counter | - | Raft log segment rolls that found no spare segment ready and created the file under the log's lock. |
 | `felix_storage_open_sealed_segments` | gauge | - | Sealed segments whose file and index are open, across every log. |

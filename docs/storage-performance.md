@@ -353,7 +353,8 @@ not yet synced near what the disk takes:
   bound. Elsewhere it falls back to a flush. Either way the disk works while
   a segment fills.
 - Past the pace size an append waits up to 100 ms for a flush to bring the
-  backlog down. The pace size is about 250 ms of the rate the log's syncs
+  backlog down, looking again every 20 ms, so it goes on as soon as the
+  backlog is under the pace size (`felix_storage_raft_log_pace_wait_seconds`). The pace size is about 250 ms of the rate the log's syncs
   measured (syncs of 1 MiB or more, averaged), between 32 MiB and 1 GiB, and
   64 MiB before the first measurement. A fast disk is then never paced, and
   a slow one's syncs stay short. `felix_storage_raft_log_pace_bytes` shows it.

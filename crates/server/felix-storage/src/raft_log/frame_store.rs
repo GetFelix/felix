@@ -68,6 +68,9 @@ pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 /// while it does, so the wait stays well under a heartbeat.
 const APPEND_WAIT: Duration = Duration::from_millis(100);
 
+/// How often a paced append looks at the backlog again.
+const PACE_STEP: Duration = Duration::from_millis(20);
+
 /// Bytes written since the last writeback at which an append starts the
 /// next, so the disk works while a segment fills instead of at the sync.
 const WRITEBACK_BYTES: u64 = 16 << 20;
@@ -1955,15 +1958,20 @@ impl FrameStore {
         metrics::counter!(metrics_names::RAFT_LOG_PACED_TOTAL).increment(1);
         #[cfg(test)]
         inner.paced.fetch_add(1, Ordering::Relaxed);
+        // In short steps, so the append goes on as soon as the backlog is
+        // under the pace size, by a flush or by a cut, whichever comes.
+        let began = tokio::time::Instant::now();
+        let until = began + APPEND_WAIT;
         let mut durable = inner.durable.subscribe();
-        let written = inner.bytes_written.load(Ordering::Acquire);
-        let _ = tokio::time::timeout(
-            APPEND_WAIT,
-            durable.wait_for(|durable| {
-                durable.stopped || written.saturating_sub(durable.bytes) < pace
-            }),
-        )
-        .await;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= until || durable.borrow().stopped || inner.backlog() < pace {
+                break;
+            }
+            let _ = tokio::time::timeout(PACE_STEP.min(until - now), durable.changed()).await;
+        }
+        metrics::histogram!(metrics_names::RAFT_LOG_PACE_WAIT_SECONDS)
+            .record(began.elapsed().as_secs_f64());
     }
 
     /// Wait for seal `seal` to settle, or for the log to stop.
