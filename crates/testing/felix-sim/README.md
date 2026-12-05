@@ -34,6 +34,9 @@ Each mode is an environment variable on the same test.
 - `FELIX_SIM_POWER_LOSS=1` cuts a member's power inside an append.
   `FELIX_SIM_POWER_LOSS=relaxed` does it on streams answered once a majority
   has written, before any fsync.
+- `FELIX_SIM_GROUPS=leader` or `durable` runs a consumer group on each shard,
+  with claims held in the leader's memory or in the log, and drains it after
+  the heal.
 - `FELIX_SIM_MAJORITY_CUT=1` also cuts several members at once. Combined with
   `FELIX_SIM_POWER_LOSS=relaxed` it does that on the relaxed streams.
 

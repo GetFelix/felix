@@ -83,6 +83,7 @@ fn history(ops: Vec<Op>, final_a: &[(u64, u64)]) -> History {
         subscriptions: Vec::new(),
         opens: Default::default(),
         exact_tails: false,
+        groups: Default::default(),
     }
 }
 

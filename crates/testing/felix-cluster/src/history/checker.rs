@@ -13,6 +13,7 @@
 
 mod delivery;
 mod elle;
+mod groups;
 mod offsets;
 
 pub(super) use delivery::dropped;
@@ -114,6 +115,13 @@ pub enum Rule {
     ///     observations: the final read, a read from any broker, a delivery
     ///     to any subscriber, or a `Quorum` append's acknowledgement.
     OffsetReuse,
+    /// 23. A drained consumer group never delivered, and did not
+    ///     dead-letter, an acknowledged append of its list (G1).
+    GroupNoLoss,
+    /// 24. A consumer group delivered a record again after the ack of it and
+    ///     of every record below it was answered, with no seek or redrive
+    ///     between (G2).
+    GroupNoRegress,
     /// The final read has a hole, so the lost-write rule cannot be trusted.
     IncompleteFinalRead,
     /// The history itself is malformed: the recorder is wrong, not the broker.
@@ -206,6 +214,8 @@ impl Rule {
             Rule::NotLinearizable => "20 not-linearizable",
             Rule::OneLeaderPerGeneration => "21 one-leader-per-generation",
             Rule::OffsetReuse => "22 offset-reuse",
+            Rule::GroupNoLoss => "23 group-no-loss",
+            Rule::GroupNoRegress => "24 group-no-regress",
             Rule::IncompleteFinalRead => "incomplete-final-read",
             Rule::MalformedHistory => "malformed-history",
         }
@@ -248,6 +258,7 @@ pub fn check(history: &History) -> Report {
     );
     delivery::check(history, &mut violations);
     offsets::check(history, &mut violations);
+    groups::check(history, &mut violations);
     elle::check(history, &mut violations);
     super::leaders::check(&history.opens, &mut violations);
     Report {

@@ -39,7 +39,7 @@ A run that makes no progress ends instead of hanging. A run still going after
 `RaftSimConfig::run_limit` (six minutes of virtual time) ends with a
 `stalled` finding that names the step it was in, and the history recorded so
 far is still checked
-(`crates/testing/felix-sim/src/raft.rs:73` `RaftSimConfig`).
+(`crates/testing/felix-sim/src/raft.rs:75` `RaftSimConfig`).
 
 The virtual bound can only end a run that still returns to the runtime now and
 then. Work that holds the thread outright, such as a blocking wait that never
@@ -197,7 +197,7 @@ member, change its disk, and start it again a few seconds later:
 - `FELIX_SIM_WIPE=1` empties one shard directory, or the whole data root.
 - `FELIX_SIM_RESTORE=1` puts back a copy of one shard directory, or of the
   whole data root, saved while the member ran at least 8 seconds before
-  (`crates/testing/felix-sim/src/raft.rs:162` `RESTORE_AGE`). That is older
+  (`crates/testing/felix-sim/src/raft.rs:173` `RESTORE_AGE`). That is older
   than a log mark can trail its log, so the copy is outside the window
   `docs/per-shard-raft.md` names under "What this does not catch".
 
@@ -313,7 +313,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:949` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:974` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -382,7 +382,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:276` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:289` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 
@@ -396,10 +396,28 @@ two separate processes to compare their trace hashes, which catches anything
 that differs from process to process but not between two runs in one.
 
 Not covered yet, because each needs a broker that serves a Raft shard: a
-subscriber that follows a shard from one leader to the next, consumer groups,
+subscriber that follows a shard from one leader to the next,
 reads after a restart, and the whole-cluster history campaign in
 `history.yml`. Nor are the engine's read index (`confirm_read`) and a stale
 read served by a member that has fallen behind another.
+
+### Consumer groups
+
+`FELIX_SIM_GROUPS=leader` or `durable` (`RaftSimConfig::groups`) runs a
+consumer group on each shard beside the publishers, with claims held in the
+leader's memory or in the log. Two clients per shard poll mostly the leader,
+sometimes another member, and ack most records, nack some, extend some and
+let a few lapse, while the usual faults move the leader. After the heal and
+once the writers stop, each group is polled through its leader and acked
+until nothing is owed or in flight, and the run records its dead letters. The
+history checker's rules 23 and 24 then judge the polls and settles
+([history checker](history-checker.md)). A run without the variable draws what
+it did before groups.
+
+The reader is the broker's own `RaftGroups` over each member's engine, as the
+service builds it. `RaftSimConfig::stale_group_leader` serves polls from a
+member's applied state with no read index, which hands a deposed leader's
+stale records out again; a test shows rule 24 reports it.
 
 ## The nightly sweep
 

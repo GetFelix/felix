@@ -544,6 +544,24 @@ jobs:
           FELIX_SIM_CLOCKS: bounded
         run: cargo test -p felix-sim --test raft_seeds -- --ignored --exact raft_seeds --nocapture
 
+      # A consumer group on each shard beside the publishers, claims held in
+      # the leader's memory and then in the log (docs/simulation.md).
+      - name: Raft group seeds with consumer groups, leader claims
+        if: ${{ !cancelled() }}
+        env:
+          FELIX_SIM_SEED_START: "11"
+          FELIX_SIM_SEEDS: "4"
+          FELIX_SIM_GROUPS: leader
+        run: cargo test -p felix-sim --test raft_seeds -- --ignored --exact raft_seeds --nocapture
+
+      - name: Raft group seeds with consumer groups, durable claims
+        if: ${{ !cancelled() }}
+        env:
+          FELIX_SIM_SEED_START: "15"
+          FELIX_SIM_SEEDS: "4"
+          FELIX_SIM_GROUPS: durable
+        run: cargo test -p felix-sim --test raft_seeds -- --ignored --exact raft_seeds --nocapture
+
   # felix-cluster's suites, the three longest each on a runner of its own
   # (Taskfile.yml, test:cluster). One cluster per runner, as before: they are
   # load-sensitive, and sharing a runner would make them flaky.

@@ -15,6 +15,7 @@
 //! - [`nemesis`]: which fault next, and how to inject and heal it.
 //! - [`campaign`]: the run itself, configured from the environment, and
 //!   the state dump a failing run prints.
+//! - [`group`]: what the clients of a consumer group saw, for the group rules.
 //! - `leaders`: rule 21, one leader per generation, read from the broker
 //!   logs.
 //! - `liveness`: after every heal, the check that each shard serves again.
@@ -28,6 +29,7 @@ pub mod campaign;
 pub mod checker;
 pub mod commit;
 mod dump;
+pub mod group;
 mod leaders;
 pub mod linearizable;
 mod liveness;
