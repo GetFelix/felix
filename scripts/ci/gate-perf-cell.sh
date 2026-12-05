@@ -102,11 +102,6 @@ cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
     mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$cell-r$round.up.log.gz" || true
   fi
-  # Stage summaries a head broker prints when FELIX_QUEUE_STAGE_TIMING is set.
-  if [ -n "${UP_LOG_DIR:-}" ]; then
-    find "$work" -type f -name broker.log -exec grep -H '^QSTAGE ' {} + 2>/dev/null \
-      | sed "s|^$work/||" > "$UP_LOG_DIR/$side-$cell-r$round.stages.txt" || true
-  fi
   if [ -n "$cluster_pid" ]; then
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true

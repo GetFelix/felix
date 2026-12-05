@@ -278,24 +278,12 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 key, log, &committed, max, now, consumer, visibility, new_claims, deadline, wait,
             )
         };
-        let total = super::timing::start();
-        let first = super::timing::start();
         let polled = match poll(Await::Own).await {
             // Only an applied entry bound to the term proves it. A poll that
             // wrote none, whatever it returned, needs the read index.
-            Ok((_, read, wrote)) if needs_read_index(read, wrote) => {
-                first.end("poll.first_pass");
-                let second = super::timing::start();
-                let polled = poll(Await::All).await;
-                second.end("poll.second_pass");
-                polled
-            }
-            polled => {
-                first.end("poll.first_pass");
-                polled
-            }
+            Ok((_, read, wrote)) if needs_read_index(read, wrote) => poll(Await::All).await,
+            polled => polled,
         };
-        total.end("poll.total");
         match polled {
             // A delete of another group voided this one's hydrate before its
             // creation committed. Nothing went out; a fresh hydrate is after
@@ -324,9 +312,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         // entry this poll answers on is bound to the term and answered once
         // applied, so it proves the term. A poll that wrote no entry is taken
         // again with the read index (`poll_below`).
-        let stage = super::timing::start();
         let (fresh, mut guard, read) = self.current_with(key, wait, deadline).await?;
-        stage.end("poll.current");
         // A leader-held claim is tracker memory and writes no entry that
         // proves the term, so a deposed leader could hand records out. Stop
         // before claiming anything and let `poll_below` retake it with the
@@ -340,9 +326,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         if read == Read::Skipped {
             // What the read index would cover here: every publish this
             // leader acknowledged before the poll, early acks included.
-            let stage = super::timing::start();
             self.consensus.caught_up(key, fresh.term, deadline).await?;
-            stage.end("poll.caught_up");
         }
         // After the read index `current` ran, not before: a bound taken
         // first misses a publish acknowledged ahead of its commit.
@@ -532,11 +516,10 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .flatten();
         if let Some(entry) = entry {
             let first = claimed[0].offset;
-            let stage = super::timing::start();
-            let written = self.write_held(key, &mut guard, entry, first, deadline);
-            let written = written.await;
-            stage.end("poll.write");
-            if let Err(err) = written {
+            if let Err(err) = self
+                .write_held(key, &mut guard, entry, first, deadline)
+                .await
+            {
                 if let Some(held) = guard.as_mut() {
                     for c in &claimed {
                         held.tracker.unclaim(c.offset);
@@ -556,14 +539,10 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// apart. Apply is in log order, and a later entry of a term commits only
     /// with every earlier one, so this ack's last entry applied means all the
     /// leader proposed before it did too. A cut entry fails the wait.
+    ///
+    /// Acks that wait for the slot together are written as one proposal by
+    /// the first of them to take it.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
-        let total = super::timing::start();
-        let done = self.ack_inner(key, offset, deadline).await;
-        total.end("ack.total");
-        done
-    }
-
-    async fn ack_inner(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let queue = self.ack_queue(key);
         loop {
@@ -576,9 +555,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 offset,
                 verdict,
             });
-            let stage = super::timing::start();
             let taken = self.current_with(key, Await::Own, deadline).await;
-            stage.end("ack.current");
             let (fresh, mut guard, read) = match taken {
                 Ok(taken) => taken,
                 Err(err) => {
@@ -598,15 +575,11 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
             let batch = std::mem::take(&mut *queue.lock());
-            let stage = super::timing::start();
             let written = self.write_acks(key, &fresh, &mut guard, batch, id).await;
-            stage.end("ack.propose");
             let Some(pending) = written? else {
-                let stage = super::timing::start();
                 let done = self
                     .answer_unwritten(key, &fresh, &guard, read, offset, deadline)
                     .await;
-                stage.end("ack.unwritten");
                 return done;
             };
             drop(guard);
@@ -632,9 +605,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         offset: u64,
         deadline: Instant,
     ) -> Result<()> {
-        let stage = super::timing::start();
         let kept = self.applied_kept(key, pending, deadline).await?;
-        stage.end("ack.applied");
         if kept {
             Ok(())
         } else {
@@ -1590,9 +1561,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         if sweep {
             self.evict_idle(now);
         }
-        let stage = super::timing::start();
         let mut guard = slot.lock_owned().await;
-        stage.end("slot.wait");
         // Checked once the slot is ours, so an operation either finished
         // before a hand-over's drain took the slot or sees its fence.
         if self.fences.lock().contains_key(&shard_id(key)) {
@@ -1617,9 +1586,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         {
             return Ok((leading, guard, Read::Skipped));
         }
-        let stage = super::timing::start();
         let fresh = self.consensus.fresh(key, deadline).await?;
-        stage.end("fresh");
         let current = |guard: &Option<Tracked>| current_in(&fresh, guard);
         // A hydrate always waits: it reads the table, which must hold every
         // entry this leader may already have answered from its tracker.
