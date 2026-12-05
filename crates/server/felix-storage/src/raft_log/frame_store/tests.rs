@@ -2,6 +2,7 @@
 //! and commit id it keeps. The suites that run over every store are in
 //! `raft_log/tests/suite.rs` and `raft_log/tests/both.rs`.
 
+mod admission;
 #[cfg(feature = "sim")]
 mod crash_points;
 #[cfg(feature = "sim")]

@@ -304,10 +304,12 @@ ceiling (`FrameLog::append_past_ceiling`), and counts in
 `felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
 second time while a seal is pending, so the live-name rule and the
 recovery rule are unchanged. Each later append at the ceiling waits again,
-which slows the writes until the seal lands. Separately, the store starts
-writeback every 16 MiB written, so the seal's flush has less left to do: see
-`docs/storage-performance.md`, "A Raft log writes back as it fills and never
-waits long on a seal".
+which slows the writes until the seal lands. This wait is a backstop: a
+leader paces its writes to its disk before they reach openraft once its log
+is a segment ahead of its last sync, so the active segment stays short of
+the ceiling, and the store starts writeback every 16 MiB written, so the
+seal's flush has less left to do. See `docs/storage-performance.md`, "A
+Raft leader paces its writes to its disk, off the Raft core".
 
 ### Truncate, purge, reset, epochs
 

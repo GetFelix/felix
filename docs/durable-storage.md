@@ -217,9 +217,13 @@ kernel's writeback every 16 MiB written (`sync_file_range` on Linux, a
 flush elsewhere). This keeps one fsync, a seal's included, from having
 seconds of writes to push out on a slow disk while openraft's core waits on
 the append (#3666). Writeback is not a sync: it moves no durable bound, so
-what an acknowledgement means does not change. A frame log under `None`
-does not do it. See `docs/storage-performance.md`, "A Raft log writes back
-as it fills and never waits long on a seal".
+what an acknowledgement means does not change. A leader whose log gets more
+than a segment ahead of its last sync also paces new writes to the rate its
+syncs measure, before they reach openraft, so the backlog stops growing. The
+pacing delays writes; it changes nothing about when they are acknowledged
+or what survives. A frame log under `None` does neither. See
+`docs/storage-performance.md`, "A Raft leader paces its writes to its disk,
+off the Raft core".
 
 `None` is not "no durability": the data survives a *process* crash, because the
 page cache belongs to the kernel. It does not survive a machine crash or power

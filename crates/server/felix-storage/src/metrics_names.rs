@@ -91,6 +91,9 @@ pub const RAFT_LOG_CEILING_PASSED_TOTAL: &str = "felix_storage_raft_log_ceiling_
 /// How long each Raft log append at the ceiling waited for the seal, at
 /// most 100 ms.
 pub const RAFT_LOG_CEILING_WAIT_SECONDS: &str = "felix_storage_raft_log_ceiling_wait_seconds";
+/// How long a Raft leader held a write back before proposing it, while its
+/// log was ahead of the disk.
+pub const RAFT_LOG_ADMIT_WAIT_SECONDS: &str = "felix_storage_raft_log_admit_wait_seconds";
 /// Raft log segment rolls that found no spare segment ready and created the
 /// file under the log's lock.
 pub const RAFT_LOG_ROLL_FALLBACK_TOTAL: &str = "felix_storage_raft_log_roll_fallback_total";

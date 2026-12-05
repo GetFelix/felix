@@ -355,6 +355,7 @@ fn sync_data_unmarked(site: IoSite, file: &File) -> io::Result<()> {
 /// nothing about what is on disk, and leaves any writeback error for the
 /// next real sync to report. False where it is not available (other
 /// platforms, a file in memory), so the caller can fall back.
+#[cfg(feature = "raft")]
 pub(crate) fn start_writeback(file: &File) -> bool {
     #[cfg(target_os = "linux")]
     {

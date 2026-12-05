@@ -646,7 +646,7 @@ few map entries.
 Each member also runs its own tasks: the leadership task
 (`raft/group.rs:940` `lead`), the target driver
 (`raft/group.rs:1034` `driver`), the propose queue
-(`raft/group.rs:2783` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:2784` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no

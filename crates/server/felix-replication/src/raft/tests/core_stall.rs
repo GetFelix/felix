@@ -233,3 +233,82 @@ async fn a_seal_held_at_the_ceiling_leaves_the_leader_answering() {
     assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
     cluster.stop().await;
 }
+
+/// #3666: a leader whose log is ahead of its disk paces writes before they
+/// reach openraft, so each waits a little and the core never waits at all.
+/// Every member's log is set to pace; only the leader's proposals do, since
+/// a follower's appends come through the core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
+    const PAYLOAD: usize = 4 * 1024;
+    const WRITES: usize = 40;
+    // A 4 KiB write's share is about 27 ms.
+    const RATE: f64 = 150_000.0;
+    let mut cluster = Cluster::new(true);
+    cluster.form_relaxed(0, &BROKERS).await;
+    let leader = cluster.elected(0).await;
+    for broker in BROKERS {
+        cluster.logs[&(broker.to_string(), 0)].set_admission_for_tests(RATE, 1);
+    }
+    let raft = cluster
+        .runtime(&leader.broker)
+        .group(&shard(0))
+        .expect("group")
+        .raft()
+        .clone();
+    let engine = Arc::new(RaftEngine::new(cluster.runtime(&leader.broker)));
+
+    let started = Instant::now();
+    let writers: Vec<_> = (0..2)
+        .map(|_| {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                let mut longest = Duration::ZERO;
+                for _ in 0..WRITES / 2 {
+                    let batch = Batch {
+                        expected: None,
+                        trim: None,
+                        commit: false,
+                        records: vec![Record {
+                            timestamp_micros: 1_700_000_000,
+                            payload: Bytes::from(vec![7u8; PAYLOAD]),
+                            headers: None,
+                        }],
+                        ack: AckAt::Written,
+                        term: None,
+                        producer: None,
+                        publisher: None,
+                    };
+                    let asked = Instant::now();
+                    let written = tokio::time::timeout(PATIENCE, engine.propose(&shard(0), batch));
+                    written.await.expect("in time").expect("written");
+                    longest = longest.max(asked.elapsed());
+                }
+                (longest, started.elapsed())
+            })
+        })
+        .collect();
+    let paced = (WRITES * PAYLOAD) as f64 / RATE;
+    let core = longest_answer(&raft, Duration::from_secs_f64(paced)).await;
+    let (mut longest, mut took) = (Duration::ZERO, Duration::ZERO);
+    for writer in writers {
+        let (waited, done) = writer.await.expect("writer");
+        (longest, took) = (longest.max(waited), took.max(done));
+    }
+    let took = took.as_secs_f64();
+    eprintln!("paced leader: {took:.3} s, longest write {longest:?}, longest core answer {core:?}");
+    assert!(
+        took >= paced * 0.8,
+        "{WRITES} writes took {took:.3} s; the leader did not pace them ({paced:.3} s)"
+    );
+    assert!(
+        longest < Duration::from_millis(150),
+        "one write waited {longest:?}"
+    );
+    assert!(
+        core < Duration::from_millis(100),
+        "the leader's core answered nothing for {core:?} while it paced"
+    );
+    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
+    cluster.stop().await;
+}

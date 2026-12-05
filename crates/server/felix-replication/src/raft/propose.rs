@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use felix_storage::log::FsyncMode;
-use felix_storage::raft_log::{LogPoint, LogPositions, WrittenAt, WrittenToken};
+use felix_storage::raft_log::{FrameStore, LogPoint, LogPositions, WrittenAt, WrittenToken};
 use felix_storage::waiters::Waiters;
 use futures::Future;
 use openraft::error::{ClientWriteError, Fatal, ForwardReason, PreconditionFailed};
@@ -656,6 +656,8 @@ pub(super) struct Drain {
     /// Set when the call is one conditional batch: the offset its first
     /// record must land at.
     pub(super) expected: Option<u64>,
+    /// The batches' payload bytes.
+    pub(super) bytes: usize,
 }
 
 /// Take `first` and what is queued behind it, up to [`DRAIN_BYTES`] and
@@ -699,6 +701,7 @@ pub(super) fn drain(
         term,
         answers,
         expected,
+        bytes,
     }
 }
 
@@ -712,6 +715,7 @@ pub(super) fn drain(
 /// in the order they are made. It does not hand on answers either: each
 /// batch is answered by its [`Respond`]ers, on the task that applies it, so
 /// a drain wakes this task once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     raft: Raft<ShardTypes, Machine>,
     pace: Arc<Pace>,
@@ -720,6 +724,7 @@ pub(crate) async fn run(
     calls: Arc<AtomicU64>,
     lease: Lease,
     mut stamper: Option<Stamper>,
+    log: FrameStore,
 ) {
     let mut held = None;
     loop {
@@ -740,6 +745,7 @@ pub(crate) async fn run(
             term,
             answers,
             expected,
+            bytes,
         } = drain(first, &mut queue, &mut held);
         felix_storage::hops::mark(felix_storage::hops::Stage::Dequeued);
         // Every entry of a cache shard is a stamped command, and a stream's
@@ -760,6 +766,15 @@ pub(crate) async fn run(
         }
         if leads(&raft) {
             pace.wrote();
+            // Paced here, off the Raft core: a leader whose log is ahead of
+            // its disk spreads the wait across writes, and the core keeps
+            // sending heartbeats. Followers append what they are sent.
+            if until_stopped(log.admit(bytes as u64), &stop)
+                .await
+                .is_none()
+            {
+                return;
+            }
         }
         // The renewal and the write are boxed: inline they are most of this
         // future, which every group keeps for its life, idle or not. One

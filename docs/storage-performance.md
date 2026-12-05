@@ -327,7 +327,7 @@ and `a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new`
 cut the power before, inside and after each write and fail if the sync is
 dropped.
 
-### 14. A Raft log writes back as it fills and never waits long on a seal
+### 14. A Raft leader paces its writes to its disk, off the Raft core
 
 openraft's core awaits every append to its log, and while it waits it sends
 no heartbeat and answers no vote. So no append may wait long on the disk.
@@ -343,7 +343,16 @@ its append thread, which slows the writes to the disk's rate at every roll,
 and it has no Raft core to hold up: its stalls showed up as a p99 of about
 470 ms and no errors.
 
-A frame log under `Periodic` or `OnCommit` now does two things:
+Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
+
+- A leader paces its own writes once its log is more than a segment ahead
+  of its last sync. Each drain of proposals waits its share, its bytes over
+  the rate syncs have been making data durable, before it goes to openraft
+  (at most 50 ms in one go, with any rest carried to the next). This runs on
+  the shard's proposer task, not in the Raft core, so heartbeats and votes
+  carry on while it waits. Followers never wait: their appends come through
+  the core. A disk that keeps up is never paced, since the backlog then
+  stays under a segment.
 
 - Every 16 MiB written an append starts writeback and goes on. On Linux this
   is `sync_file_range(SYNC_FILE_RANGE_WRITE)` on the blocking pool: it forces
@@ -355,18 +364,27 @@ A frame log under `Periodic` or `OnCommit` now does two things:
   writes on into the active segment. The core runs between appends even
   when the disk stays behind.
 
+The ceiling wait is a backstop: with the leader paced, its active segment
+stays short of the ceiling.
+
+`felix_storage_raft_log_admit_wait_seconds` records each paced wait.
 `felix_storage_raft_log_seal_ceiling_total` counts the appends that waited
 at the ceiling, `felix_storage_raft_log_ceiling_wait_seconds` how long each
 waited, and `felix_storage_raft_log_ceiling_passed_total` those that wrote
 past it. A wait on the backlog itself, with no seal pending, was tried and
 dropped: one sync on that disk takes about a second, so a wait of 100 ms
-never saw it land and only added 100 ms steps to p99.
+never saw it land and only added 100 ms steps to p99. Pacing by bytes
+over the measured rate spreads the same braking thinly across every write.
 
 `a_seal_held_at_the_ceiling_leaves_the_leader_answering`
 (`felix-replication`, `raft/tests/core_stall.rs`) holds the leader's flushes
 for 3 s while writes fill segments of 64 KiB. Without the bounded wait the
-core answers nothing for 3 s; with it, the longest gap is about 200 ms. The
-writeback tests are in `raft_log/frame_store/tests/writeback.rs`.
+core answers nothing for 3 s; with it, the longest gap is about 200 ms.
+`a_paced_leader_spreads_the_wait_and_keeps_answering` in the same file
+paces a leader at 150 KB/s: the writes take what their bytes take at that
+rate, none waits more than about 60 ms, and the core answers within a few
+ms. The pacing tests are in `raft_log/frame_store/tests/admission.rs`, the
+writeback tests in `raft_log/frame_store/tests/writeback.rs`.
 `a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix` and
 `a_process_crash_past_the_ceiling_keeps_every_written_entry`
 (`raft_log/frame_store/tests/crash_points.rs`) cut the power, or kill the

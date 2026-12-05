@@ -2774,6 +2774,7 @@ impl Group {
                     clock: Arc::clone(&self.clock),
                     last: 0,
                 }),
+                self.log.frame_store().clone(),
             );
             #[cfg(test)]
             let run = propose::Polled {

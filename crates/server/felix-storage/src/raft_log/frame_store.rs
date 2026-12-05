@@ -66,6 +66,14 @@ pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 /// heartbeat.
 const APPEND_WAIT: Duration = Duration::from_millis(100);
 
+/// The most one admission waits in one go, so a rate measured wrong cannot
+/// hold a write long. The rest of its share carries to the next.
+const ADMIT_WAIT: Duration = Duration::from_millis(50);
+
+/// The least a sync must cover for the rate it shows to count: a small
+/// sync's time is mostly the flush's fixed cost.
+const RATE_SAMPLE_BYTES: u64 = 1 << 20;
+
 /// Bytes written since the last writeback at which an append starts the
 /// next, so the disk works while a segment fills instead of at the sync.
 const WRITEBACK_BYTES: u64 = 16 << 20;
@@ -194,6 +202,16 @@ struct Inner {
     written_back: AtomicU64,
     /// [`WRITEBACK_BYTES`], which a test may lower.
     writeback_bytes: AtomicU64,
+    /// The rate syncs make data durable, in bytes a second (`f64` bits),
+    /// averaged; 0 until measured. Taken between sync completions, so a
+    /// disk that is behind shows its own rate.
+    sync_rate: AtomicU64,
+    /// When the last sync that raised the bound finished.
+    synced_at: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// When the next admitted write may go, while pacing.
+    admit_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// The backlog at which pacing starts, fixed by a test (0 when not).
+    admit_backlog_fixed: AtomicU64,
     #[cfg(test)]
     extensions_applied: AtomicU64,
     failed: parking_lot::Mutex<Option<String>>,
@@ -430,6 +448,10 @@ impl FrameStore {
             writeback_asked: AtomicBool::new(false),
             written_back: AtomicU64::new(0),
             writeback_bytes: AtomicU64::new(WRITEBACK_BYTES),
+            sync_rate: AtomicU64::new(0),
+            synced_at: parking_lot::Mutex::new(None),
+            admit_at: parking_lot::Mutex::new(None),
+            admit_backlog_fixed: AtomicU64::new(0),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
@@ -825,6 +847,36 @@ impl FrameStore {
         self.inner.syncs.load(Ordering::Relaxed)
     }
 
+    /// Wait, before a leader proposes `bytes` more, while its log is ahead of
+    /// the disk: more than a segment's worth is unsynced. Each write then
+    /// waits its share, `bytes` over the rate syncs measured, so writes go
+    /// at the disk's pace and each pays a little instead of a few paying a
+    /// seal. Not on the Raft core, where a wait would hold up heartbeats.
+    pub async fn admit(&self, bytes: u64) {
+        let wait = self.inner.admission(bytes);
+        if wait.is_zero() {
+            return;
+        }
+        metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS).record(wait.as_secs_f64());
+        tokio::time::sleep(wait).await;
+    }
+
+    /// The rate syncs have measured, in bytes a second; 0 until measured.
+    pub fn sync_rate(&self) -> f64 {
+        self.inner.sync_rate()
+    }
+
+    /// Fix the sync rate and the backlog at which [`Self::admit`] paces.
+    /// For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub fn set_admission_for_tests(&self, rate_bytes_per_sec: f64, backlog: u64) {
+        let inner = &self.inner;
+        inner
+            .sync_rate
+            .store(rate_bytes_per_sec.to_bits(), Ordering::Relaxed);
+        inner.admit_backlog_fixed.store(backlog, Ordering::Relaxed);
+    }
+
     /// Set how many bytes written start a writeback. For tests, in this
     /// crate and outside.
     #[doc(hidden)]
@@ -1154,10 +1206,65 @@ impl Inner {
         self.bytes_written.fetch_add(bytes, Ordering::Release);
     }
 
-    /// Whether appends start writeback. Not under `None`, which syncs only
-    /// when asked.
+    /// Whether appends start writeback and a leader paces its writes. Not
+    /// under `None`, which syncs only when asked.
     fn writes_back(&self) -> bool {
         self.config.fsync_mode != FsyncMode::None
+    }
+
+    fn sync_rate(&self) -> f64 {
+        f64::from_bits(self.sync_rate.load(Ordering::Relaxed))
+    }
+
+    /// Fold a sync that made `covered` more bytes durable into the rate.
+    fn note_synced(&self, covered: u64) {
+        let now = std::time::Instant::now();
+        let Some(since) = self.synced_at.lock().replace(now) else {
+            return;
+        };
+        let took = now.duration_since(since).as_secs_f64();
+        if covered < RATE_SAMPLE_BYTES || took <= 0.0 {
+            return;
+        }
+        self.fold_rate(covered as f64 / took);
+    }
+
+    fn fold_rate(&self, sample: f64) {
+        let old = self.sync_rate();
+        let rate = if old == 0.0 {
+            sample
+        } else {
+            (old * 3.0 + sample) / 4.0
+        };
+        self.sync_rate.store(rate.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Bytes written that no finished sync has covered.
+    fn backlog(&self) -> u64 {
+        self.bytes_written
+            .load(Ordering::Acquire)
+            .saturating_sub(self.durable.borrow().bytes)
+    }
+
+    /// How long a write of `bytes` should wait before it goes to the log,
+    /// and the debt it leaves. Zero while the backlog is under its bound.
+    fn admission(&self, bytes: u64) -> Duration {
+        let rate = self.sync_rate();
+        let bound = match self.admit_backlog_fixed.load(Ordering::Relaxed) {
+            // One segment unsynced: the active one is then still short of
+            // its ceiling when the seal behind it lands.
+            0 => self.config.frames.segment_bytes,
+            fixed => fixed,
+        };
+        let now = tokio::time::Instant::now();
+        let mut at = self.admit_at.lock();
+        if !self.writes_back() || rate <= 0.0 || self.backlog() < bound {
+            *at = None;
+            return Duration::ZERO;
+        }
+        let next = at.map_or(now, |at| at.max(now)) + Duration::from_secs_f64(bytes as f64 / rate);
+        *at = Some(next);
+        next.saturating_duration_since(now).min(ADMIT_WAIT)
     }
 
     /// Keep the reservation steps the last write left, for
@@ -1498,12 +1605,15 @@ impl Inner {
                 self.moved(&log);
             }
             log.synced_by(&point);
+            let mut covered = 0;
             self.durable.send_if_modified(|durable| {
                 let raised = through > durable.through || bytes > durable.bytes;
+                covered = bytes.saturating_sub(durable.bytes);
                 durable.through = durable.through.max(through);
                 durable.bytes = durable.bytes.max(bytes);
                 raised
             });
+            self.note_synced(covered);
             // The group-commit fan-in, as a record log counts it: records
             // this flush covered, when appends wait for it.
             let covered =
