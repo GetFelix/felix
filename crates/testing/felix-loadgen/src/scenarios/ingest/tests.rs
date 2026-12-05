@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::{
-    KeyPlan, Sent, Tally, failure, pace_interval, reconnect_with, retry_reason, spread_keys,
-    warmup_keys,
+    KeyPlan, Sent, Tally, failure, failure_kind, is_still_opening, pace_interval, reconnect_with,
+    retry_reason, spread_keys, warmup_keys,
 };
 
 fn per_shard(keys: &[String], shards: u32, routing: ShardRouting) -> BTreeMap<u32, usize> {
@@ -243,4 +243,62 @@ fn warmup_without_keys_sends_one_unkeyed() {
         routing: ShardRouting::Modulo,
     };
     assert_eq!(warmup_keys(&plan), vec![None]);
+}
+
+fn not_ready_refusal() -> anyhow::Error {
+    let mut broker = felix_client::BrokerError::new(
+        felix_wire::ErrorCode::ShardUnavailable,
+        felix_wire::RetryClass::Retry,
+        "this broker is still opening the shard",
+    );
+    broker.detail = Some(felix_wire::ErrorDetail {
+        reason: Some(felix_wire::shard_unavailable_reason::NOT_READY.to_string()),
+        ..Default::default()
+    });
+    broker.into()
+}
+
+#[test]
+fn a_shard_still_opening_is_the_one_refusal_that_is_retried_here() {
+    assert!(is_still_opening(&not_ready_refusal()));
+    // The same refusal from a client that got no error code.
+    assert!(is_still_opening(&anyhow::anyhow!(
+        "publish failed: publish to t1/ns/perf refused: this broker is still opening the shard"
+    )));
+    let moving = felix_client::BrokerError::new(
+        felix_wire::ErrorCode::ShardUnavailable,
+        felix_wire::RetryClass::Retry,
+        "shard is moving to another broker",
+    );
+    assert!(!is_still_opening(&moving.into()));
+    // A send whose fate is unknown may have been appended: never retried.
+    let unknown = felix_client::BrokerError::new(
+        felix_wire::ErrorCode::Unacknowledged,
+        felix_wire::RetryClass::Fatal,
+        "no ack",
+    );
+    assert!(!is_still_opening(&unknown.into()));
+    assert!(!is_still_opening(&anyhow::anyhow!("connection lost")));
+}
+
+#[test]
+fn failed_sends_are_counted_by_kind() {
+    assert_eq!(
+        failure_kind(&not_ready_refusal()),
+        "ShardUnavailable/not_ready"
+    );
+    let mut a = Tally::default();
+    a.failed(8, &not_ready_refusal());
+    a.failed(8, &not_ready_refusal());
+    a.failed(1, &anyhow::anyhow!("connection lost"));
+    assert_eq!(a.failed_sends, 17);
+    assert_eq!(a.failed_reasons["ShardUnavailable/not_ready"], 16);
+    assert_eq!(a.failed_reasons["other: connection lost"], 1);
+    assert!(a.first_failed.is_some());
+
+    let mut b = Tally::default();
+    b.failed(8, &not_ready_refusal());
+    a.merge(b);
+    assert_eq!(a.failed_sends, 25);
+    assert_eq!(a.failed_reasons["ShardUnavailable/not_ready"], 24);
 }

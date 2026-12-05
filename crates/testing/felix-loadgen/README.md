@@ -86,8 +86,13 @@ felix-loadgen ... --scenario ingest --stream perf --keys 48 \
 A publisher whose connection breaks reconnects (to the next broker, or via the
 cluster client's own reconnect) and keeps publishing, so a broker dying mid-run
 does not fail it. A coded refusal from a live broker is counted, not treated as
-a broken connection. The JSON counts `reconnects` and `failed_sends` (records in
-sends that errored, which may or may not have landed), and `per_shard_acked`
+a broken connection. A refusal that says the shard is still opening is retried
+for up to 10 s and counted in `publish_retry_reasons`, since the broker refused
+it before applying anything. The JSON counts `reconnects` and `failed_sends` (records in
+sends that errored, which may or may not have landed), `failed_send_reasons`
+(those records by what failed, such as `ShardUnavailable/not_ready`) with
+`first_failed_send_ms` (when the first one failed, from the start of the run),
+and `per_shard_acked`
 gives acked records by shard so a loss check can compare them with what was
 delivered. A run only exits non-zero when nothing succeeds for 30 s in total.
 
