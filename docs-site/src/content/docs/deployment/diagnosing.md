@@ -79,11 +79,7 @@ gives one of these reasons:
 
 | Reason | What it means | What to do |
 | --- | --- | --- |
-| `opening` | The broker is recovering the shard's log before it serves. Clients get `not_ready`. | Wait. A large active segment takes a while to scan. If it does not finish, read the broker's log for the shard. |
-| `failed` | The log could not be opened. The detail is the error. The shard is not retried until the assignment changes. | See [A broker will not start](#a-broker-will-not-start-or-will-not-open-a-shard): the same storage errors apply. |
-| `draining` | The owner is handing the shard to another broker. | Look at the move with `felixctl placement plan`. |
-| `lease_lapsed` | The broker could not renew its lease with the control plane, so it may no longer lead. Clients get `fenced`. | Check that the broker reaches the control plane (`FELIX_CONTROLPLANE_URL`) and that its node credential is accepted. Writes resume once the lease is renewed. |
-| `behind_generation` | The broker still serves an older generation than the assignment it holds. | Usually passes within a pass of the assignment feed. If it persists, the broker is not applying assignments: read its log. |
+| `opening` | The routes name this broker the leader and no group runs the shard here yet. Clients get `not_ready`. | Wait. A large active segment takes a while to scan. If it does not finish, read the broker's log for the shard. |
 | `not_assigned_here` | This broker does not lead the shard. | The detail names the leader. Inspect that broker. |
 
 If the leader line reads `unreachable`, felixctl could not reach the leader at

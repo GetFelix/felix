@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
-use super::Phase;
 use crate::shards::ShardKey;
 use crate::shards::routing::IngressRouter;
 
@@ -33,44 +32,15 @@ const CLOSED: u64 = u64::MAX;
 #[derive(Debug, Default)]
 pub struct ShardFence {
     gates: RwLock<HashMap<ShardKey, Arc<Gate>>>,
-    /// Each shard's lifecycle phase, mirrored as the lifecycle sets it, for an
-    /// operator's `shard_inspect`. Here because the lifecycle sets the phase
-    /// and the fence together, and a read must not take the lifecycle's lock.
-    phases: RwLock<HashMap<ShardKey, PhaseRecord>>,
-    /// Woken on every new routing view and every recorded open error, for
-    /// writes held while their shard moves or opens.
+    /// Woken on every new routing view, for writes held while their shard
+    /// moves.
     changed: Notify,
 }
 
 impl ShardFence {
-    /// Mirror the phase the lifecycle just set for `key`.
-    pub(crate) fn record_phase(&self, key: &ShardKey, phase: Phase, generation: u64) {
-        self.phases.write().insert(
-            key.clone(),
-            PhaseRecord {
-                phase,
-                generation,
-                error: None,
-            },
-        );
-    }
-
-    /// Keep why `key`'s log could not be opened beside its `Failed` phase.
-    pub(crate) fn record_open_error(&self, key: &ShardKey, error: String) {
-        if let Some(record) = self.phases.write().get_mut(key) {
-            record.error = Some(error);
-            self.changed.notify_waiters();
-        }
-    }
-
     /// See the `changed` field.
     pub(crate) fn changed(&self) -> &Notify {
         &self.changed
-    }
-
-    /// The phase the lifecycle last set for `key`, if it has held it.
-    pub(crate) fn phase_of(&self, key: &ShardKey) -> Option<PhaseRecord> {
-        self.phases.read().get(key).cloned()
     }
 
     /// Let writes to `key` in, if they were admitted at `generation`.
@@ -247,16 +217,6 @@ impl std::fmt::Display for Fenced {
 }
 
 impl std::error::Error for Fenced {}
-
-/// A shard's phase as the lifecycle last set it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PhaseRecord {
-    pub(crate) phase: Phase,
-    pub(crate) generation: u64,
-    /// Why the log could not be opened: while the phase is `Failed`, or while
-    /// it stays `Opening` to retry after running out of file descriptors.
-    pub(crate) error: Option<String>,
-}
 
 /// One write inside the fence. Dropping it lets the fence quiesce.
 #[derive(Debug)]

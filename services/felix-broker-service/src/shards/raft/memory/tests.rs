@@ -176,7 +176,6 @@ fn spawn_feed_over(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Ownership {
     use std::sync::Arc;
-    let lifecycle = crate::shards::lifecycle::ShardLifecycle::new(LOCAL);
     let ownership: Ownership = Arc::new(tokio::sync::RwLock::new({
         let mut ownership = crate::shards::watch::ShardOwnership::default();
         ownership.reset(vec![ticks_on(LOCAL, 5)]);
@@ -186,8 +185,6 @@ fn spawn_feed_over(
         crate::shards::routing::FeedState {
             client_endpoints: None,
             ownership: Arc::clone(&ownership),
-            lifecycle: Arc::new(tokio::sync::Mutex::new(lifecycle)),
-            store: Arc::new(crate::shards::lifecycle::EphemeralShardStore::default()),
             ingress: Arc::clone(&served.ingress),
             assignments_changed: Arc::default(),
             routes_changed: Arc::default(),
@@ -262,9 +259,6 @@ async fn a_lapse_ends_the_readers_of_an_engine_served_shard() {
     tokio::spawn(
         crate::shards::lifecycle::ShardReaders::new(Arc::clone(&served.broker)).watch_leadership(
             served.ingress.lease().cloned(),
-            Arc::new(tokio::sync::Mutex::new(
-                crate::shards::lifecycle::ShardLifecycle::new(LOCAL),
-            )),
             Some(Arc::clone(&served.shards) as Arc<dyn EngineShards>),
             shutdown.clone(),
         ),

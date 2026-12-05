@@ -469,22 +469,10 @@ fn a_recreated_streams_first_assignment_replaces_a_moved_shard() {
     assert!(owned.apply_changes(&page(vec![change(3, "assigned", "broker-c", 0)]).items));
     let held = owned.get(&key(0)).expect("present");
     assert_eq!((held.leader.as_str(), held.generation), ("broker-c", 0));
-    assert_eq!(owned.renewals().get(&key(0)), Some(&1));
 
     // An update below what is held is still stale.
     assert!(!owned.apply_changes(&page(vec![change(4, "updated", "broker-a", 0)]).items));
     assert_eq!(owned.get(&key(0)).expect("present").leader, "broker-c");
-}
-
-/// A snapshot at a lower generation of the same incarnation may come from a
-/// restored or lagging control plane, not a recreate. Counting it as a renewal
-/// would reopen the shard here at a generation a newer leader wrote past.
-#[test]
-fn a_lower_generation_snapshot_is_not_a_renewal() {
-    let mut owned = ShardOwnership::default();
-    owned.apply(&key(0), Some(assignment(0, "broker-b", 2)));
-    owned.reset(vec![assignment(0, "broker-a", 1)]);
-    assert!(owned.renewals().get(&key(0)).is_none());
 }
 
 #[test]

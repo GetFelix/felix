@@ -12,8 +12,6 @@ use felix_wire::{
 };
 
 use crate::serving::quic::handlers::publish::PublishContext;
-use crate::shards::lifecycle::Phase;
-use crate::shards::lifecycle::fence::PhaseRecord;
 use crate::shards::{ShardKey, ShardKind};
 
 /// Everything the answer is built from, gathered first so the decision is a
@@ -25,7 +23,6 @@ pub(crate) struct Observed {
     pub(crate) node_id: Option<String>,
     pub(crate) shards: u32,
     pub(crate) route: Option<felix_router::Route>,
-    pub(crate) phase: Option<PhaseRecord>,
     pub(crate) lease: Option<Lease>,
     pub(crate) tail: Option<u64>,
     pub(crate) committed: Option<u64>,
@@ -55,7 +52,6 @@ pub(crate) async fn inspect(
                 .placed_shards_for(key.kind, &key.tenant_id, &key.namespace, &key.stream)
                 .unwrap_or(0);
             observed.route = ingress.route(key);
-            observed.phase = ingress.fence().phase_of(key);
         }
         None => {
             let exists = match key.kind {
@@ -108,7 +104,6 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         node_id,
         shards,
         route,
-        phase,
         lease,
         tail,
         committed,
@@ -186,7 +181,12 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         // The group has no fence or lease of this module's kind to wait out.
         (None, None)
     } else {
-        not_serving(phase.as_ref(), route.as_ref(), lease)
+        // A shard this broker leads by its routes and no group runs is not
+        // open here.
+        (
+            Some("opening"),
+            Some("assigned here, and this broker has not started opening it".to_string()),
+        )
     };
 
     let replicas = if role != "leader" {
@@ -200,17 +200,15 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         node_id,
         shards,
         role: role.to_string(),
-        phase: match (&phase, &raft) {
-            (Some(phase), _) => phase.phase,
-            (None, Some(_)) if role == "leader" => Phase::Active,
-            (None, _) => Phase::Unassigned,
+        phase: match (&raft, role) {
+            (Some(_), "leader") => "active",
+            _ => "unassigned",
         }
-        .label()
         .to_string(),
         serving: reason.is_none(),
         reason: reason.map(str::to_string),
         detail,
-        generation: phase.as_ref().map(|phase| phase.generation),
+        generation: None,
         assignment,
         fence: None,
         lease: lease_view,
@@ -219,59 +217,6 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         accepted_generation,
         replicas,
         raft,
-    }
-}
-
-/// Why a shard this broker leads by its routing is not serving, or `None`
-/// when it is.
-fn not_serving(
-    phase: Option<&PhaseRecord>,
-    route: Option<&felix_router::Route>,
-    lease: Option<Lease>,
-) -> (Option<&'static str>, Option<String>) {
-    let Some(phase) = phase else {
-        return (
-            Some("opening"),
-            Some("assigned here, and this broker has not started opening it".to_string()),
-        );
-    };
-    let wanted = route.map_or(phase.generation, |route| route.generation);
-    match phase.phase {
-        Phase::Unassigned | Phase::Opening => (
-            Some("opening"),
-            Some(match &phase.error {
-                Some(error) => format!("opening again on a later pass: {error}"),
-                None => "recovering the local log before it serves".to_string(),
-            }),
-        ),
-        Phase::Failed => (
-            Some("failed"),
-            Some(
-                phase
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "the local log could not be opened".to_string()),
-            ),
-        ),
-        Phase::Draining | Phase::Closed => (
-            Some("draining"),
-            Some(match route.and_then(|route| route.successor.as_deref()) {
-                Some(successor) => format!("moving to {successor}; writes wait for the cut-over"),
-                None => "stopped serving it at this generation".to_string(),
-            }),
-        ),
-        Phase::Active if phase.generation < wanted => (
-            Some("behind_generation"),
-            Some(format!(
-                "serving generation {} while the assignment is at {wanted}",
-                phase.generation
-            )),
-        ),
-        Phase::Active if lease.is_some_and(|lease| !lease.valid) => (
-            Some("lease_lapsed"),
-            Some("this broker's lease ran out; writes resume once it renews".to_string()),
-        ),
-        Phase::Active => (None, None),
     }
 }
 
