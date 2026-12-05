@@ -39,7 +39,7 @@ const POLL_MAX: u32 = 3;
 const ROUNDS_PER_CONNECTION: u32 = 20;
 
 /// Rounds the drain makes before it calls a group stuck.
-const DRAIN_ROUNDS: u32 = 480;
+const DRAIN_ROUNDS: u32 = 120;
 
 /// The process number the drain records under.
 const DRAIN_PROCESS: usize = 10_000;
@@ -289,8 +289,8 @@ impl Workload {
     }
 
     async fn drain_group(&self, list: &str, claims: GroupClaims) -> Result<Drained> {
-        // What the last round saw, so a stuck group says why.
-        let mut last = String::from("no broker answered a poll");
+        // What each broker last said, so a stuck group says why.
+        let mut last: std::collections::BTreeMap<SocketAddr, String> = Default::default();
         let started = std::time::Instant::now();
         for _ in 0..DRAIN_ROUNDS {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -306,7 +306,7 @@ impl Workload {
                 let records = match self.poll(&conn, DRAIN_PROCESS, list, 50).await {
                     Ok(records) => records,
                     Err(err) => {
-                        last = format!("poll at {addr}: {err:#}");
+                        last.insert(addr, format!("poll: {err:#}"));
                         continue;
                     }
                 };
@@ -324,12 +324,14 @@ impl Workload {
                         );
                         return Ok(drained);
                     }
-                    Err(why) => last = format!("at {addr}: {why}"),
+                    Err(why) => {
+                        last.insert(addr, format!("empty poll, then {why}"));
+                    }
                 }
             }
         }
         Err(anyhow!(
-            "the group of {list} did not drain within {DRAIN_ROUNDS} rounds; last: {last}"
+            "the group of {list} did not drain within {DRAIN_ROUNDS} rounds; per broker: {last:?}"
         ))
     }
 
