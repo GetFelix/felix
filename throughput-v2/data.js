@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796492258006,
+  "lastUpdate": 1796495386532,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81016,6 +81016,58 @@ window.BENCHMARK_DATA = {
             "range": "10518.43",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1270255.74\nmean: 1269740.00\nstdev: 10518.43\ncv: 0.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0876fdf0a41a651d1da61f5b8f644447b9fa41f9",
+          "message": "perf(ipm): give aarch64 b1 its own 5% tolerance (#3673)\n\n* perf(ipm): give aarch64 b1 its own 5% tolerance, from the measured spread (#3649)\n\n* perf(ipm): justify the aarch64 b1 bound by the measured spread on one commit",
+          "timestamp": "2026-12-05T18:19:49Z",
+          "tree_id": "53c24db636b9fdceba7c912e839eb3daf6dc8125",
+          "url": "https://github.com/GetFelix/felix/commit/0876fdf0a41a651d1da61f5b8f644447b9fa41f9"
+        },
+        "date": 1796495385521,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 563220.14,
+            "range": "55570.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 563220.14\nmean: 549311.88\nstdev: 55570.25\ncv: 10.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 563220.14,
+            "range": "55570.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 563220.14\nmean: 549311.88\nstdev: 55570.25\ncv: 10.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124320.81,
+            "range": "804.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124320.81\nmean: 124052.69\nstdev: 804.22\ncv: 0.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1243208.15,
+            "range": "8042.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1243208.15\nmean: 1240526.94\nstdev: 8042.20\ncv: 0.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
