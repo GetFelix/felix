@@ -245,6 +245,10 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftGroupsAckDeadLetter.cfg` | an ack of a dead letter is answered OK with nothing written | violate `AckedStaysSettled`: the cursor passes a dead letter, an ack of it is taken as a duplicate, and a redrive hands it out again |
 | `FelixRaftGroupsDurableFirstCountLost.cfg` | a `durable` hydrate ignores a claim's count of 1 | violate `DeliveriesBounded`: the next leader delivers a first delivery as attempt 1 again although its claim was committed |
 | `FelixRaftGroupsStaleAckFinishesRedrive.cfg` | an ack of a redriven record not delivered since the redrive is taken | violate `RedriveDelivered`: an ack from before the dead letter finishes the redrive |
+| `FelixRaftGroupsRestoredClaimDelivers.cfg` | a restored claim or count counts as a delivery since the redrive; one record, `durable`, one poll that gives up after its claim is appended, six entries | violate `RedriveDelivered`: the poll gives up, its claim commits, the next leader restores it and takes an ack from before the dead letter |
+| `FelixRaftGroupsPollGivesUp.cfg` | the same with only the tracker's own hand-outs counting | pass every invariant but `IfNewKeepsServed` (no seeks) |
+| `FelixRaftGroupsPollGivesUpRetry.cfg` | `PollGivesUp` with two attempts and seven entries, so the restored claim lapses and the record goes out again at a count above the rebuilt one | pass the same |
+| `FelixRaftGroupsPollGivesUpLeader.cfg` | `PollGivesUp` for a `leader` group with two attempts, so the poll that gives up writes an attempts entry | pass the same |
 | `FelixRaftGroupsSwitchClaimsOnly.cfg` | `TransferOpsSmall` with a switch to `durable` writing the standing claims only | violate `DeliveriesBounded`: a first delivery lapses under `leader`, the switch writes nothing for it, the durable leader's hand-over writes nothing, and after the transfer the record goes out as attempt 1 again |
 | `FelixRaftStreamPurge.cfg` | `FelixRaftStreamPurge.tla`: three voters, four entries, two trims, one change of leader, one restart, one re-form; every rule on | pass `NoReadBelowFloor`, `NoAckedLoss`, `PurgeBelowFloor`, `AppliedCoversPurge`, `TablesAgree`, `HeadersAgree`, `OffsetNeverReused`, `CatchUpPossible`. Not registered, run by dispatch: over 80M distinct states and unfinished after 45 minutes on a build box |
 | `FelixRaftStreamPurgeSmall.cfg` | the same with three entries | pass the same (13,827,652 distinct states, 69.2M generated, 3.6 minutes with 10 workers on a shared 32-core box) |
@@ -3079,8 +3083,10 @@ What is checked:
   delivered at most `MaxAttempts + C` times, `C` being the unplanned changes
   of leader while the committed table lacked its latest count: a first
   delivery under `leader`, never under `durable`.
-- `RedriveDelivered`: an ack finishes a redrive only if the record was
-  delivered since the redrive.
+- `RedriveDelivered`: an ack finishes a redrive only if a poll answered the
+  record since the redrive. A claim a new leader restores does not show
+  that: the poll that wrote it may have given up after appending it, so the
+  leader counts only its own hand-outs (`CountOwnDeliveries`).
 
 Both settings keep every answered ack: no leader hands it out again. Within one term both keep one holder per record.
 Across terms only `durable` does: under `leader` a new leader hands out a
@@ -3102,7 +3108,8 @@ only the standing claims, a switch to `durable` that writes only the
 standing claims, a hand-over that writes before the polls in
 flight are done, serving as `leader` again after the fence times out, a
 refused ack that keeps its settle, a `durable` hydrate that drops a count
-of 1, and a stale ack that finishes a redrive.
+of 1, a stale ack that finishes a redrive, and a restored claim counted as
+a delivery since the redrive.
 
 A hand-over that writes only the standing claims fails `DeliveriesBounded`
 (`FelixRaftGroupsHandOver.cfg`, #3542). A record whose first delivery

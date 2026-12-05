@@ -476,6 +476,13 @@ impl GroupReader {
         if !locked.holds_claim(offset) && self.dead_letters.list(key).await?.contains(&offset) {
             return Err(BrokerError::GroupClaimLapsed { offset });
         }
+        // An ack of a redriven record nobody was given since the redrive is
+        // from a consumer that held it before it was dead-lettered, as on
+        // Raft (RefuseStaleRedrive): taking it would finish the redrive with
+        // no delivery.
+        if locked.is_redriven(offset) && !locked.delivered_since_redrive(offset) {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
         drop(locked);
         self.settle(key, &held, offset).await
     }

@@ -2253,6 +2253,68 @@ async fn stale_ack_of_a_redriven_record(claims: ClaimsSetting) {
     fx.groups.ack(&key(G), 0, later()).await.expect("ack");
 }
 
+/// #3653, CountOwnDeliveries: a redriven record's poll gives up after its
+/// claim is appended, and the claim commits anyway. The next leader restores
+/// that claim, but nobody was told, so the stale ack from before the dead
+/// letter is still refused. Once the claim lapses the record goes out again
+/// and that ack is taken.
+#[tokio::test]
+async fn a_restored_claim_whose_poll_gave_up_is_not_a_delivery() {
+    let fx = fixture(5);
+    fx.durable(G).await;
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    assert!(
+        fx.groups
+            .dead_letter(&key(G), 0, later())
+            .await
+            .expect("dead letter")
+    );
+    fx.groups.ack(&key(G), 1, later()).await.expect("ack");
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+
+    fx.set(|s| {
+        s.stalled = true;
+        s.lag_reads = true;
+    });
+    assert!(
+        fx.poll(G, 2).await.is_err(),
+        "the poll answered with its claim unapplied"
+    );
+    fx.set(|s| {
+        s.stalled = false;
+        s.lag_reads = false;
+    });
+    fx.fake().flush();
+    fx.fake().new_term();
+
+    let before = fx.fake().state.lock().proposals.len();
+    let stale = fx.groups.ack(&key(G), 0, later()).await;
+    assert!(
+        matches!(stale, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{stale:?}"
+    );
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        before,
+        "the stale ack wrote"
+    );
+
+    let lapsed = Instant::now() + VIS * 3;
+    let worker = GroupConsumer::new("svc", "w", 1, false);
+    assert_eq!(
+        fx.poll_as(2, lapsed, &worker).await.expect("poll"),
+        [(0, 2)],
+        "the redriven record was not delivered again"
+    );
+    fx.groups.ack(&key(G), 0, later()).await.expect("ack");
+}
+
 /// #3620, AckedStaysSettled: a retried ack of a redriven record below the
 /// cursor proposes nothing, since the first ack already settled the
 /// tracker. It is answered only once the first ack's finish has applied,
