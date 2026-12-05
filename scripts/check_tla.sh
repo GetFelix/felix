@@ -453,10 +453,8 @@ expectations=(
   "FelixRaftPlacementRewindSpareCommitted violates AckedOnDisk"
   "FelixRaftPlacementStaleWipeTwoTerms pass"
   "FelixRaftPlacementSameIdCounted violates AckedSurvive"
-  "FelixRaftPlacementSameIdGhost pass"
   "FelixRaftPlacementSameIdGhostUnchecked violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostClaimCounts violates AckedSurvive"
-  "FelixRaftPlacementSameIdGhostUnrecorded pass"
   "FelixRaftPlacementSameIdGhostRetiredOnly violates AckedSurvive"
   "FelixRaftPlacementSameIdFive violates OneLeaderPerTerm"
   "FelixRaftPlacementTwoWipesFloor pass"
@@ -964,6 +962,11 @@ fi
 # 46104122614), with no violation at 196M, 165M, 123M and 185M distinct
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
+# FelixRaftPlacementSameIdGhost and FelixRaftPlacementSameIdGhostUnrecorded
+# (expected to pass) are not registered: on a hosted runner neither finished
+# in six hours (run 47456588769, at least 65.8M and 86M distinct states, queues
+# of 10.5M and 40M and growing). A box run checks them. Their violating twins
+# (Unchecked, ClaimCounts, RetiredOnly) finish quickly and are registered.
 # FelixRaftReformBatchKeptEarlier* answer the same question at a scope that
 # ends (#3423). In run 46177863342 AllDeadNoEarlier violates in 14 s,
 # OneDeadNoEarlier passes in 9 min (5.1M distinct) and AllDead in 14 min
