@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use felix_cluster::history::checker::{RegressCoverage, regress_coverage};
 use felix_cluster::history::model::Action;
 use felix_sim::raft::{ClaimsSetting, Clocks, Disks, RaftOutcome, RaftSimConfig, run_seed};
 use felix_sim::run::first_difference;
@@ -40,6 +41,11 @@ const MIN_FAULTS: usize = 4;
 // A run with groups: what two clients per shard are handed and ack.
 const MIN_GROUP_DELIVERIES: usize = 300;
 const MIN_GROUP_ACKS: usize = 200;
+// Records the no-regress rule judged, in all, and on its own.
+const MIN_GROUP_JUDGED: usize = 150;
+// Seeds 1-16 in both claim settings judged at least 308 and dead-lettered at
+// most 8.
+const MIN_GROUP_JUDGED_ALONE: usize = 100;
 
 /// Why `outcome` checked too little to mean anything, if it did.
 fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
@@ -111,6 +117,22 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
     }
 }
 
+/// Whether G2 judged enough records for a run to mean anything. Dead letters
+/// end the ack chain, so they count toward the total, but never in place of
+/// judged records: a group that dead-letters everything judges nothing.
+fn too_little_judged(covered: RegressCoverage) -> Option<String> {
+    if covered.judged < MIN_GROUP_JUDGED_ALONE
+        || covered.judged + covered.dead_lettered < MIN_GROUP_JUDGED
+    {
+        return Some(format!(
+            "the no-regress rule judged {} of {} records ({} reached by the ack chain, {} \
+             dead-lettered)",
+            covered.judged, covered.records, covered.chained, covered.dead_lettered
+        ));
+    }
+    None
+}
+
 /// Why a run with consumer groups checked too little to mean anything, if
 /// it did: the clients must have been handed and acked records, and every
 /// shard's group must have drained.
@@ -132,10 +154,13 @@ fn vacuous_groups(outcome: &RaftOutcome, shards: u32) -> Option<String> {
             )
         })
         .count();
+    let covered = regress_coverage(&outcome.history);
     if delivered < MIN_GROUP_DELIVERIES {
         Some(format!("{delivered} group deliveries"))
     } else if acked < MIN_GROUP_ACKS {
         Some(format!("{acked} group acks"))
+    } else if let Some(why) = too_little_judged(covered) {
+        Some(why)
     } else if groups.drained.len() < shards as usize {
         Some(format!(
             "{} of {shards} groups drained",
@@ -559,4 +584,72 @@ fn raft_runtime_seeds() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The twin of rule 24 on a pinned seed: a deposed leader that serves polls
+/// with no read index hands out records its successor's acks already passed,
+/// and the no-regress rule reports it. The unit twin tries 16 seeds, since
+/// without a seeded `select!` a seed reports it only some of the time; here a
+/// seed replays, so one that reports it always does.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_3_reports_a_group_poll_with_no_read_index() {
+    use felix_cluster::history::checker::Rule;
+    let config = RaftSimConfig {
+        groups: Some(ClaimsSetting::Leader),
+        stale_group_leader: true,
+        nemesis: Duration::from_secs(20),
+        ..RaftSimConfig::default()
+    };
+    let outcome = run_seed(3, config);
+    assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
+    assert!(
+        outcome.report.has(Rule::GroupNoRegress),
+        "the stale poll was not reported\n{outcome}"
+    );
+}
+
+/// The group workload replays too: each seed, run twice with a group on each
+/// shard in each claim setting, is the same run event for event.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn each_raft_seed_with_consumer_groups_runs_the_same_twice() {
+    let mut differed = Vec::new();
+    for claims in [ClaimsSetting::Leader, ClaimsSetting::Durable] {
+        for seed in 1..=16 {
+            let config = || RaftSimConfig {
+                groups: Some(claims),
+                ..RaftSimConfig::default()
+            };
+            let (first, second) = (run_seed(seed, config()), run_seed(seed, config()));
+            if let Some(difference) = first_difference(&first.trace(), &second.trace()) {
+                differed.push(format!("{claims:?} seed {seed}: {difference}"));
+            }
+        }
+    }
+    assert!(
+        differed.is_empty(),
+        "{} runs differed the second time:\n{}",
+        differed.len(),
+        differed.join("\n")
+    );
+}
+
+#[test]
+fn dead_letters_do_not_stand_in_for_judged_records() {
+    let covered = |judged, dead_lettered| RegressCoverage {
+        records: 1000,
+        chained: judged,
+        judged,
+        dead_lettered,
+    };
+    assert!(too_little_judged(covered(0, 150)).is_some());
+    assert!(too_little_judged(covered(MIN_GROUP_JUDGED_ALONE, 150)).is_none());
+    assert!(too_little_judged(covered(500, 0)).is_none());
 }

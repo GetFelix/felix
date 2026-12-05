@@ -6,25 +6,27 @@
 //! The reader is the broker's own `RaftGroups`, over this member's engine as
 //! the service builds it (`shards/raft/groups.rs`).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use felix_broker::{
     BrokerError, Claimed, FreshGroups, GroupConsensus, GroupEntry, GroupKey, NotReadable, Proposed,
-    ShardGroups, StreamLog,
+    RaftGroups, ShardGroups, StreamLog,
 };
 use felix_cluster::history::group::{
     Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
 };
 use felix_cluster::history::rng::Rng;
-use felix_replication::engine::{CommitError, Written};
+use felix_replication::engine::{CommitError, HandOver, WriteFence, Written};
 use felix_replication::raft::{GroupWriteError, RaftEngine};
 use felix_replication::{ShardKey, ShardKind};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::opens::Opens;
 use super::{ANSWER, NAMESPACE, Sim, TENANT, list, stream};
 
 /// How long a claim stands before the record is handed out again, short
@@ -34,12 +36,110 @@ pub(super) const VISIBILITY: Duration = Duration::from_secs(2);
 pub(super) const MAX_ATTEMPTS: u32 = 5;
 /// Records a poll takes.
 const POLL_MAX: usize = 3;
+/// Share of a clean run's polls aimed at a leader that was deposed, when
+/// there is one.
+const DEPOSED_POLLS: u64 = 10;
 /// Polls the drain makes before it gives up on a group.
 const DRAIN_ROUNDS: usize = 120;
+
+/// A term this member leads, as the service's `Lead` keeps it.
+struct Lead {
+    term: u64,
+}
+
+/// What the service's `Leading` does with the engine's calls: the terms this
+/// member leads, the groups' step-down when a term is lost, and their
+/// hand-over before a planned transfer. The step-down and hand-over are the
+/// broker's own `RaftGroups` code.
+pub(super) struct Leads {
+    opens: Arc<Opens>,
+    terms: Arc<Mutex<BTreeMap<ShardKey, Lead>>>,
+    node: OnceLock<Node>,
+}
+
+struct Node {
+    engine: RaftEngine,
+    groups: Weak<RaftGroups<GroupsOnRaft>>,
+}
+
+impl Leads {
+    pub(super) fn new(opens: Arc<Opens>) -> Self {
+        Self {
+            opens,
+            terms: Arc::default(),
+            node: OnceLock::new(),
+        }
+    }
+
+    /// Give the fence the member it acts for, once the member is built.
+    pub(super) fn attach(&self, engine: RaftEngine, groups: &Arc<RaftGroups<GroupsOnRaft>>) {
+        let _ = self.node.set(Node {
+            engine,
+            groups: Arc::downgrade(groups),
+        });
+    }
+
+    /// The term `key` was led in is lost: stop serving it and drop its
+    /// groups' trackers. Whether this member led that term.
+    pub(super) fn step_down(&self, key: &ShardKey, term: u64) -> bool {
+        let mut terms = self.terms.lock();
+        if !terms.get(key).is_some_and(|lead| lead.term <= term) {
+            return false;
+        }
+        terms.remove(key);
+        drop(terms);
+        if let Some(groups) = self.node.get().and_then(|node| node.groups.upgrade()) {
+            groups.step_down(&group_of(key), term);
+        }
+        true
+    }
+
+    /// The term served for `shard`: one the engine opened here and has not
+    /// since reported lost. The service also waits for the stream to reach the
+    /// committed tail, which the simulation's stream follows as it commits.
+    fn serving(&self, shard: &ShardKey) -> Option<u64> {
+        let term = self.terms.lock().get(shard)?.term;
+        let node = self.node.get()?;
+        (node.engine.open_term(shard) == Some(term)).then_some(term)
+    }
+}
+
+impl WriteFence for Leads {
+    fn quiesced(&self, _key: &ShardKey) -> bool {
+        true
+    }
+
+    fn opened(&self, key: &ShardKey, term: u64) {
+        let mut terms = self.terms.lock();
+        if terms.get(key).is_none_or(|lead| lead.term < term) {
+            terms.insert(key.clone(), Lead { term });
+        }
+    }
+
+    fn deposed(&self, key: &ShardKey, term: u64) {
+        self.step_down(key, term);
+    }
+
+    fn handing_over(&self, key: &ShardKey, term: u64, deadline: std::time::Instant) -> HandOver {
+        let groups = self.node.get().and_then(|node| node.groups.upgrade());
+        let (key, opens) = (key.clone(), Arc::clone(&self.opens));
+        Box::pin(async move {
+            let Some(groups) = groups else {
+                return Box::new(()) as Box<dyn Send>;
+            };
+            let (fenced, flushed) = groups.hand_over(&group_of(&key), term, deadline).await;
+            // A flush that missed claims leaves them to be redelivered, as
+            // after a crash.
+            opens.flushed(flushed.is_ok());
+            Box::new(fenced) as Box<dyn Send>
+        })
+    }
+}
 
 /// A shard's groups as this member's Raft group decides them.
 pub(super) struct GroupsOnRaft {
     engine: RaftEngine,
+    leads: Arc<Leads>,
     /// Serve from this member's applied state with no read index, as a
     /// deposed leader that has not heard of the new term would. Only the
     /// test that shows the group rules catch it turns this on.
@@ -49,17 +149,18 @@ pub(super) struct GroupsOnRaft {
 }
 
 impl GroupsOnRaft {
-    pub(super) fn new(engine: RaftEngine, stale: bool) -> Self {
+    pub(super) fn new(engine: RaftEngine, leads: Arc<Leads>, stale: bool) -> Self {
         Self {
             engine,
+            leads,
             stale,
             stamp: AtomicU64::new(1),
         }
     }
 
     fn serving(&self, shard: &ShardKey) -> Result<u64, BrokerError> {
-        self.engine
-            .open_term(shard)
+        self.leads
+            .serving(shard)
             .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
     }
 }
@@ -137,7 +238,8 @@ impl GroupConsensus for GroupsOnRaft {
             end: proposed.index + 1,
             generation: proposed.term,
         };
-        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        // The deadline is on tokio's paused clock, not the system's.
+        let timeout = deadline.saturating_duration_since(Instant::now().into_std());
         self.engine
             .await_commit(&shard_of(key), written, timeout)
             .await
@@ -181,6 +283,18 @@ fn shard_of(key: &GroupKey) -> ShardKey {
         stream: key.stream.clone(),
         shard: key.shard,
         kind: ShardKind::Stream,
+    }
+}
+
+/// The shard of `key` as a group key, for `RaftGroups::step_down` and
+/// `hand_over`, which read no group from it.
+fn group_of(key: &ShardKey) -> GroupKey {
+    GroupKey {
+        tenant_id: key.tenant_id.clone(),
+        namespace: key.namespace.clone(),
+        stream: key.stream.clone(),
+        shard: key.shard,
+        group: String::new(),
     }
 }
 
@@ -241,8 +355,15 @@ impl Sim {
                     None => continue,
                 }
             } else {
-                match self.leader(shard) {
-                    Some(leader) if !rng.percent(15) => leader,
+                // Some polls go to a leader that was deposed, which has to
+                // refuse: a read index that stops doing so shows in a clean run.
+                let deposed = rng.percent(DEPOSED_POLLS).then(|| self.deposed(shard));
+                match (deposed.flatten(), self.leader(shard)) {
+                    (Some(deposed), _) => {
+                        self.deposed_polls.fetch_add(1, Ordering::Relaxed);
+                        deposed
+                    }
+                    (None, Some(leader)) if !rng.percent(15) => leader,
                     _ => rng.below(self.members.len() as u64) as usize,
                 }
             };

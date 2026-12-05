@@ -636,7 +636,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
 
     /// Give one record back, owed again at once. Leader memory only.
     pub async fn nack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
-        self.nack_after(key, offset, None, Duration::ZERO, Instant::now(), deadline)
+        self.nack_after(key, offset, None, Duration::ZERO, super::now(), deadline)
             .await
     }
 
@@ -930,7 +930,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                     if claims == ClaimsSetting::Durable
                         && current.unwrap_or(DEFAULT_CLAIMS) == ClaimsSetting::Leader =>
                 {
-                    flush_ops(held, Instant::now())
+                    flush_ops(held, super::now())
                 }
                 _ => Vec::new(),
             };
@@ -1003,7 +1003,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             .collect();
         // The drain gets half the time, so the flush still has the rest to
         // apply. Past it a free slot is still taken: the lock is tried first.
-        let start = Instant::now();
+        let start = super::now();
         let drain_by = start + deadline.saturating_duration_since(start) / 2;
         let mut entries = Vec::new();
         let mut busy = 0usize;
@@ -1032,7 +1032,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 continue;
             }
             entries.extend(
-                flush_ops(held, Instant::now())
+                flush_ops(held, super::now())
                     .into_iter()
                     .map(|op| GroupEntry {
                         group: group.clone(),
@@ -1076,7 +1076,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         };
         let (in_flight, owed) = match guard.as_mut() {
             Some(held) => {
-                held.tracker.expire(Instant::now());
+                held.tracker.expire(super::now());
                 held.tracker.outstanding()
             }
             None => (0, 0),
@@ -1377,7 +1377,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         wait: Await,
         deadline: Instant,
     ) -> Result<(FreshGroups, OwnedMutexGuard<Option<Tracked>>, Read)> {
-        let now = Instant::now();
+        let now = super::now();
         let (slot, sweep) = {
             let mut slots = self.slots.lock();
             let sweep = slots
@@ -1494,7 +1494,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             // gets all of it again from now: later than the old leader's
             // deadline, never sooner.
             if let Some(state) = table.group(&key.group) {
-                let now = Instant::now();
+                let now = super::now();
                 for (&offset, claim) in &state.claims {
                     let holder = claim
                         .holder
