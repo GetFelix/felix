@@ -66,10 +66,9 @@ fn refused_tail(message: &Message) -> u64 {
 }
 
 /// **A `publish_if` to a Raft shard is written at its expected offset and
-/// refused off it, with the tail.** The leader's log decides at the entry's
-/// final index, so a refusal still takes an offset: the tail it answers is one
-/// past the blank written in its place, and only the accepted record is
-/// delivered.
+/// refused off it, with the tail.** A refusal appends nothing and takes no
+/// offset, so the tail it answers is the one right after the accepted
+/// record, and only that record is delivered.
 #[tokio::test]
 async fn a_publish_if_to_a_raft_shard_is_written_only_at_its_offset() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -117,8 +116,8 @@ async fn a_publish_if_to_a_raft_shard_is_written_only_at_its_offset() -> Result<
         )
     };
 
-    // Nothing is at a far offset yet, so this one is refused, and the
-    // tail it answers is past the blank it left.
+    // Nothing is at a far offset yet, so this one is refused with the
+    // shard's tail.
     let (_, first) = run(vec![publish_if(1, b"far", 1_000_000)]).await?;
     let tail = refused_tail(answer(&first, 1));
 
@@ -133,8 +132,8 @@ async fn a_publish_if_to_a_raft_shard_is_written_only_at_its_offset() -> Result<
     }
     assert_eq!(
         refused_tail(answer(&next, 3)),
-        tail + 2,
-        "a refusal on Raft takes one offset"
+        tail + 1,
+        "a refusal takes no offset"
     );
 
     let delivered = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
@@ -155,8 +154,8 @@ async fn a_publish_if_to_a_raft_shard_is_written_only_at_its_offset() -> Result<
 
 /// **A `publish_if` of several records to a Raft shard is written whole at
 /// its expected offset, and refused whole off it.** Each record is a piece
-/// the leader keeps only at the expected offset plus its place, so a refused
-/// batch leaves blanks at every offset it took and a subscriber gets none of
+/// the leader keeps only at the expected offset plus its place. A refused
+/// batch appends nothing and takes no offset, and a subscriber gets none of
 /// it.
 #[tokio::test]
 async fn a_publish_if_batch_to_a_raft_shard_is_written_or_refused_whole() -> Result<()> {
@@ -216,8 +215,8 @@ async fn a_publish_if_batch_to_a_raft_shard_is_written_or_refused_whole() -> Res
     }
     assert_eq!(
         refused_tail(answer(&next, 3)),
-        tail + 5,
-        "a refused batch takes an offset per record"
+        tail + 3,
+        "a refused batch takes no offset"
     );
 
     let mut delivered = Vec::new();
@@ -435,8 +434,8 @@ async fn a_commit_to_a_raft_shard_is_answered_as_on_the_hybrid() -> Result<()> {
     let (_, read) = run(vec![commit(3, b"stale", Some(at)), state_get(4)]).await?;
     assert_eq!(
         refused_tail(answer(&read, 3)),
-        at + 2,
-        "a refusal on Raft takes one offset"
+        at + 1,
+        "a refusal takes no offset"
     );
     match answer(&read, 4) {
         Message::StateValue { value, version, .. } => {

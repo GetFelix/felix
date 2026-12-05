@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::network::Router;
 use super::super::propose::{
     DRAIN_BYTES, DRAIN_RECORDS, Heard, Leading, Lost, Span, Unacknowledged, Waiting, acknowledged,
-    drain, respond, split,
+    drain, expected_last, respond, split,
 };
 use super::*;
 use crate::engine::{CommitError, Written};
@@ -940,10 +940,10 @@ pub(super) async fn cut_after_first(
     let (to, told) = oneshot::channel();
     let mut responders = respond(vec![(payloads.len(), to)], true);
     let others = responders.split_off(1);
-    let first = write(raft, vec![command(first)], responders, Some(term)).await;
+    let first = write(raft, vec![command(first)], responders, Some(term), None).await;
     first.expect("sent");
     let rest = rest.iter().map(command).collect();
-    write(raft, rest, others, Some(term + 1))
+    write(raft, rest, others, Some(term + 1), None)
         .await
         .expect("sent");
     told.await.expect("told")
@@ -964,7 +964,7 @@ pub(super) async fn write_each(
         })
         .unzip();
     let responders = respond(answers, term.is_some());
-    let sent = super::super::propose::write(raft, commands, responders, term).await;
+    let sent = super::super::propose::write(raft, commands, responders, term, None).await;
     sent.expect("running");
     told
 }
@@ -1097,6 +1097,75 @@ fn a_drain_takes_batches_admitted_at_one_term() {
         drains.push((drain.term, drain.answers.len()));
     }
     assert_eq!(drains, [(Some(4), 2), (Some(5), 1), (None, 2)]);
+}
+
+/// **A conditional batch is a call of its own.** openraft checks its
+/// precondition once per call, before the call's first entry. Behind a
+/// plain batch it would be checked too early and land past its offset;
+/// ahead of one, a mismatch would refuse the plain batch with it.
+/// Backs `FelixRaftCondPreconditionMerged.cfg`, the broken twin of
+/// `CondKeptAtExpected`.
+#[test]
+fn a_conditional_batch_is_drained_alone() {
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    let mut waiting = Vec::new();
+    for expected in [None, None, Some(7), None, Some(8), Some(9), None] {
+        let one = Batch {
+            term: Some(4),
+            producer: None,
+            expected,
+            ..batch(&[b"r"], AckAt::Written)
+        };
+        let (proposal, wait) = split(one).expect("split");
+        assert!(queue.send(proposal).is_ok(), "not queued");
+        waiting.push(wait);
+    }
+    let (mut held, mut drains) = (None, Vec::new());
+    while let Some(first) = held.take().or_else(|| queued.try_recv().ok()) {
+        let drain = drain(first, &mut queued, &mut held);
+        drains.push((drain.expected, drain.answers.len()));
+    }
+    assert_eq!(
+        drains,
+        [
+            (None, 2),
+            (Some(7), 1),
+            (None, 1),
+            (Some(8), 1),
+            (Some(9), 1),
+            (None, 1)
+        ]
+    );
+}
+
+/// **A conditional batch names the term it is sent at.** With none, the
+/// precondition has no log id to expect, so nothing is proposed.
+#[test]
+fn a_conditional_batch_with_no_term_is_not_proposed() {
+    let one = Batch {
+        term: None,
+        producer: None,
+        expected: Some(3),
+        ..batch(&[b"r"], AckAt::Written)
+    };
+    let refused = split(one).err().expect("refused");
+    assert!(
+        matches!(
+            Unacknowledged::from(refused).told(),
+            CommitError::NotAppended { .. }
+        ),
+        "nothing was written"
+    );
+}
+
+/// The log id a conditional batch expects is the entry right before its
+/// offset, in the term it is sent at. Offset 0 has none, and expects a
+/// term no leader has, so it never matches.
+#[test]
+fn a_conditional_batch_expects_the_entry_before_its_offset() {
+    let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
+    assert_eq!(expected_last(4, 12), at(4, 11));
+    assert_eq!(expected_last(4, 0), at(0, 0));
 }
 
 /// **A batch admitted at one term is not written in the next.** The broker

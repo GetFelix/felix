@@ -3587,7 +3587,7 @@ impl Group {
         async move {
             let (to, told) = tokio::sync::oneshot::channel();
             let responders = propose::respond(vec![(1, to)], true);
-            let sent = propose::write(&raft, vec![command], responders, Some(term)).await;
+            let sent = propose::write(&raft, vec![command], responders, Some(term), None).await;
             sent.expect("running");
             matches!(told.await, Ok(Ok(_)))
         }

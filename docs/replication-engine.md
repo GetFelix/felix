@@ -81,7 +81,7 @@ out through another:
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
 | `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
-| `engine::Engine` | `felix-replication/src/engine.rs:100` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:893` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
+| `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:954` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
 holds the Raft group runtime and answers the broker's `ReadBounds` trait
@@ -153,7 +153,7 @@ learner that replicates without a vote before it becomes a voter. A follower
 too far behind to catch up from the log gets a snapshot (`raft/install.rs`).
 The broker learns of a change through the routing feed, so
 `Engine::placement_changed` has nothing left to do on `StreamEngine`
-(`services/felix-broker-service/src/shards/engine.rs:1004` `placement_changed`).
+(`services/felix-broker-service/src/shards/engine.rs:1005` `placement_changed`).
 
 ### 5. Read bound
 

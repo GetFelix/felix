@@ -105,10 +105,10 @@ impl Broker {
     ///
     /// The event reaches the replay ring and `ops` the state view together,
     /// once the engine has committed the entry, as a publish's batch does.
-    /// With `expected`, the engine's log stores a blank in place of the
-    /// commit when its entry does not land at that offset, and the answer is
-    /// `mismatch` with the offset after it, as
-    /// [`Self::propose_publish_at`] answers. See `docs/per-shard-raft.md`,
+    /// With `expected`, the engine refuses the commit with nothing appended
+    /// when the shard's next offset is not that one, as
+    /// [`Self::propose_publish_at`] describes; an engine that stores a blank
+    /// instead does so only as a backstop, answered with `mismatch`. See `docs/per-shard-raft.md`,
     /// "Atomic commits".
     #[allow(clippy::too_many_arguments)]
     pub fn propose_commit<F, E>(

@@ -4868,30 +4868,21 @@ offset its record must land at. On a Raft shard the record lands there or
 not at all, and the answer is `publish_ok` with that
 offset or `publish_refused` with `offset_mismatch` and the shard's tail.
 
-A refusal has a cost on Raft. A leader cannot check the tail under an
-append lock and write nothing when it misses: the entry's index is fixed only when openraft appends it,
-and another writer's entry, or the blank a new leader appends when its
-term starts, can land ahead of it after the leader looked. So the
-condition is decided by the leader's log append, at the entry's final
-index, from that index alone:
-
-- At the expected offset, the leader stores the record.
-- Anywhere else, it stores a blank entry in its place. Readers skip it like
-  any other blank (`skipped_before`), and subscribers are never sent it.
-
-Followers do not decide. openraft sends them entries read back from the
-leader's log, which holds only the outcome, so they copy the record or the
-blank the leader stored. Because the decision is made at the final index
-and from nothing else, a deposed leader or a re-proposal cannot store the
-record anywhere but its expected offset, and an entry a later leader cuts
-takes its decision with it. The leader answers once the entry commits,
-whatever the stream's consistency level: `publish_ok` when the record was
-kept, `offset_mismatch` otherwise, with the offset after the blank as the
-tail.
-
-So on a Raft shard **a refused `publish_if` consumes one offset** per record. A client
-that retries at the tail it was given asks for the offset right after the
-blank.
+A Raft leader cannot check the tail ahead of time: another writer's entry,
+or the blank a new leader appends when its term starts, can land after it
+looked. So the publish goes to openraft as a write of its own, appended
+only if this broker still leads the term it was admitted at and the
+leader's last entry is the one right before the expected offset
+(`WriteOption::expect_last_log_id`). openraft checks both in the same step
+as the append. A leader's last entry is always of its own term, since it
+appends a blank before taking writes, so the check holds exactly when the
+record would land at its offset. Otherwise nothing is appended. A write
+admitted at an earlier term is answered `NotAppended`; one whose offset is
+taken is answered `offset_mismatch` with the offset after the leader's last
+entry, once that entry commits, so a client never hears of a tail a later
+leader cuts. If the broker stops leading first, or the deadline passes, the
+answer is `NotAppended`. So **a refused `publish_if` appends nothing and
+consumes no offset**.
 
 ```mermaid
 sequenceDiagram
@@ -4902,22 +4893,29 @@ sequenceDiagram
     C->>L: publish_if at 12
     O->>L: publish
     Note over L: the other publish is appended at 12
-    Note over L: conditional entry at 13: 13 is not 12, store a blank
-    L->>F: record at 12, blank at 13
-    L-->>C: offset_mismatch, tail 14
-    C->>L: publish_if at 14
-    Note over L: conditional entry at 14: store the record
-    L->>F: record at 14
-    L-->>C: publish_ok at 14
+    Note over L: publish_if expects last entry 11, last is 12: refuse, append nothing
+    L->>F: record at 12
+    Note over L: 12 commits
+    L-->>C: offset_mismatch, tail 13
+    C->>L: publish_if at 13
+    Note over L: last entry is 12: append the record at 13
+    L->>F: record at 13
+    L-->>C: publish_ok at 13
 ```
+
+Behind the precondition, the leader's append still stores a blank in place
+of a record off its offset, logging an error and counting it in
+`felix_broker_raft_conditional_backstop_blanks_total`, which should stay
+zero. Followers copy what the leader stored.
 
 A conditional publish may carry several records. A cluster takes such a
 batch once its fleet finalizes `raft_conditional_batches`, as a new cluster
 does; until then it is refused by name. A lone broker takes it from the
 start. Each record of such a batch is its own entry, a
 conditional piece that names its place in the batch, and the leader keeps a
-piece only at the expected offset plus its place. The batch is appended as
-one run, so every piece is kept or every piece is blanked, on every member.
+piece only at the expected offset plus its place. The batch is one write
+with one precondition, so it is appended whole at its offsets or not at
+all.
 A leader change can still commit only a prefix of a kept batch, so every
 reader applies the whole-batch rule (`docs/storage-format.md`, "Conditional
 batches") in two places. The state machine holds the read bound at the
@@ -4934,8 +4932,7 @@ above the snapshot, inside the batch. That is harmless: the snapshot is
 below the trim floor, and no reader reads below the floor. Every disk read goes through `read_log_from`, which
 drops a cut batch's pieces like blanks and stops before an undecided one,
 so history reads, follower delivery, consumer groups, queues and Kafka
-fetches see a batch whole or not at all. A blanked batch moves the stream
-past all its offsets, so a refused batch of n records consumes n offsets.
+fetches see a batch whole or not at all. A refused batch consumes no offset.
 A piece is an entry (tag 10) and a record kind an older build refuses,
 which the fleet gate also covers. A batch with no record is refused. Like a plain Raft publish, a `publish_if` keeps the publisher id
 on every piece when the publisher features are finalized, and stores none
@@ -4943,7 +4940,7 @@ otherwise ("Publishers and record headers").
 
 A conditional publish of one record needs no fleet setting. On disk the
 leader writes only
-a plain record or a blank, and followers copy that, so a member on an older
+a plain record, and followers copy that, so a member on an older
 build replicates a conditional publish's outcome like any other entry and a
 downgraded broker reads the log. The conditional entry also has its own
 tag, 5, in the Raft wire's entry payloads (`docs/internal-protocol.md`).
@@ -4956,17 +4953,22 @@ offset it lands.
 
 `FelixRaftCond.tla` checks the rule: a kept record is always at its
 expected offset, at most one publish naming an offset is kept, members
-agree, and each answer matches what every member committed. The model lets
-every member decide at the entry's index; that has the same outcomes as the
-leader deciding and followers copying, because the decision is a function
-of the index. Its twin `FelixRaftCondLeaderDecides`, where the leader
-decides from its guess of the index before the append, keeps a record off
-its offset once an entry openraft writes itself (a membership entry in the
-model) lands between the guess and the append.
+agree, and each answer matches what every member committed. Its twin
+`FelixRaftCondLeaderDecides`, where the leader decides from its guess of
+the index before the append, keeps a record off its offset once an entry
+openraft writes itself (a membership entry in the model) lands between the
+guess and the append. `FelixRaftCondPrecondition.cfg` and its batch and
+three-term variants check the precondition with the blank rule off
+(`RefusedNeverAppended`, `RefusedOnlyOnMismatch`, `MismatchCommitted`),
+with broken twins for each part; see
+`docs/raft-conditional-precondition-design.md`.
 
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
-> `a_conditional_publish_off_its_offset_is_a_blank_on_every_member` and
-> `a_conditional_publish_of_other_than_one_record_is_refused`;
+> `a_refused_conditional_publish_appends_nothing`, `a_mismatch_waits_for_the_entry_that_caused_it_to_commit`,
+> `a_refused_publish_whose_tail_never_commits_is_answered_not_appended`, `a_conditional_publish_at_a_lost_term_is_not_appended`,
+> `a_conditional_publish_behind_a_new_leaders_blank_is_refused`, `a_refused_batch_of_three_takes_no_offset`,
+> `a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended` and
+> `a_conditional_publish_of_other_than_one_record_is_refused`; `tests/propose.rs`, `a_conditional_batch_is_drained_alone`;
 > `crates/server/felix-replication/src/raft/tests/commit.rs`,
 > `a_leader_change_that_cuts_a_batch_leaves_no_bound_inside_it`,
 > `a_lapsed_lease_mid_batch_keeps_readers_out_of_it`,
@@ -4974,7 +4976,7 @@ model) lands between the guess and the append.
 > `a_member_resuming_inside_a_batch_reads_it_back_from_its_log` and
 > `a_batch_applied_from_mid_way_is_counted_as_resolve_reads_it`;
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
-> `a_blanked_batch_of_three_is_skipped_by_the_next_record`;
+> `a_refused_batch_of_three_takes_no_offset`;
 > `crates/server/felix-broker/src/durable/tests.rs`,
 > `a_read_skips_a_cut_conditional_batch_and_stops_before_an_undecided_one`;
 > `crates/server/felix-broker/src/stream/state/tests.rs`,
