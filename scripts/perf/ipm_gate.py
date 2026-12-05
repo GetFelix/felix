@@ -43,7 +43,7 @@ EXIT_IMPROVED = 4
 MIN_REPS = 5
 
 # Keys of an architecture's section that are not cells.
-META = ("commit", "toolchain", "runs", "reps", "run_ids", "cpus", "pace")
+META = ("commit", "toolchain", "runs", "reps", "run_ids", "cpus", "pace", "tolerance_pct")
 
 # Baseline cells that have an idle-MQTT twin the gate requires in every run.
 MQTT_PAIRED = ("b64",)
@@ -57,7 +57,14 @@ METHOD = """\
 # Raise or lower a value only this way: dispatch the Instructions per message
 # workflow five times on one commit and run
 #   python3 scripts/perf/ipm_gate.py update <the five ipm-result.json files>
-# See CONTRIBUTING.md."""
+# See CONTRIBUTING.md.
+#
+# A cell listed under [<arch>.tolerance_pct] has its own bound in place of the
+# top-level one. aarch64 b1 carries about 400k instructions per message, and
+# the share that scales with how fast the runner runs callgrind does not
+# cancel: eight PR runs gave 408,903 to 419,662 (2.6% apart, median 417,592),
+# and the reps of one run spread up to 4.3%. Every other cell stays at the
+# top-level bound."""
 
 
 def load_baseline():
@@ -100,7 +107,7 @@ def cpus_of(results):
     return sorted({r["cpu"] for r in results if r.get("cpu")})
 
 
-def render(arch, meta, values, pace):
+def render(arch, meta, values, pace, tolerances=None):
     """One architecture's section. `meta` holds commit, toolchain, runs and,
     when known, reps, run_ids and cpus."""
     lines = [f"[{arch}]", f"commit = {json.dumps(meta['commit'])}", f"toolchain = {json.dumps(meta['toolchain'])}"]
@@ -114,6 +121,8 @@ def render(arch, meta, values, pace):
     lines += [f"{name} = {round(value)}" for name, value in sorted(values.items())]
     if pace:
         lines += ["", f"[{arch}.pace]"] + [f"{name} = {rate}" for name, rate in sorted(pace.items())]
+    if tolerances:
+        lines += ["", f"[{arch}.tolerance_pct]"] + [f"{name} = {pct}" for name, pct in sorted(tolerances.items())]
     return "\n".join(lines)
 
 
@@ -172,10 +181,20 @@ def describe_cells(result, section):
     return "\n".join(lines)
 
 
+def cell_tolerance(section, name, default):
+    """The bound for one cell: its own entry under tolerance_pct, else the default."""
+    return float(section.get("tolerance_pct", {}).get(name, default))
+
+
+def own_tolerances(section):
+    own = section.get("tolerance_pct", {})
+    return "".join(f"; {name} +{pct}%" for name, pct in sorted(own.items()))
+
+
 def check(result, allow_big_drop):
     base = load_baseline()
     arch = result["arch"]
-    tol = float(base["tolerance_pct"])
+    default_tol = float(base["tolerance_pct"])
     drop_limit = float(base.get("max_drop_pct", 30.0))
     if not result.get("cells"):
         summary("The result has no cells.")
@@ -246,6 +265,7 @@ def check(result, allow_big_drop):
             failed.append(f"{name}: measured {got!r} / baseline {want!r} is not a positive finite number")
             continue
         change = (got - want) / want * 100.0
+        tol = cell_tolerance(section, name, default_tol)
         rows.append(f"| {name} | {want} | {got:.0f} | {change:+.2f}% | {cell.get('user_spread_pct', float('nan')):.2f}% |")
         if change > tol:
             failed.append(f"{name}: {got:.0f} instructions/message is {change:+.2f}% over the baseline {want} (tolerance {tol}%)")
@@ -271,13 +291,13 @@ def check(result, allow_big_drop):
             continue
         change = (got - want) / want * 100.0
         rows.append(f"| {name} (against {base_name}, same run) | {want:.0f} | {got:.0f} | {change:+.2f}% | {result['cells'][name].get('user_spread_pct', float('nan')):.2f}% |")
-        if change > tol:
+        if change > default_tol:
             failed.append(
                 f"{name}: {got:.0f} instructions/message is {change:+.2f}% over {base_name} ({want:.0f}) in the same run "
-                f"(tolerance {tol}%): an idle MQTT listener is costing the QUIC path"
+                f"(tolerance {default_tol}%): an idle MQTT listener is costing the QUIC path"
             )
     summary(
-        f"### Broker instructions per message ({arch}, tolerance +{tol}%)\n\n"
+        f"### Broker instructions per message ({arch}, tolerance +{default_tol}%{own_tolerances(section)})\n\n"
         f"CPU: {result.get('cpu', 'not recorded')}\n\n" + "\n".join(rows)
     )
     for note in improved:
@@ -358,7 +378,7 @@ def update(results, commit=None, run_ids=None):
         cells = {k: v for k, v in sec.items() if k not in META}
         meta = {k: sec.get(k) for k in ("commit", "toolchain", "reps", "run_ids", "cpus")}
         meta["runs"] = sec.get("runs", 1)
-        out.append(render(key, meta, cells, sec.get("pace", {})))
+        out.append(render(key, meta, cells, sec.get("pace", {}), sec.get("tolerance_pct")))
         out.append("")
     meta = {
         "commit": first["commit"],
@@ -368,7 +388,7 @@ def update(results, commit=None, run_ids=None):
         "run_ids": sorted(run_ids) if run_ids else None,
         "cpus": cpus_of(results),
     }
-    out.append(render(arch, meta, values, paces(first)))
+    out.append(render(arch, meta, values, paces(first), base.get(arch, {}).get("tolerance_pct")))
     BASELINE.write_text("\n".join(out) + "\n")
     print(f"updated {arch} in {BASELINE}")
     return 0

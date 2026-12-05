@@ -162,7 +162,8 @@ filler that restates what was just said.
 - The `Instructions per message` workflow counts the CPU instructions the
   broker retires per acknowledged message (a durable Raft broker with periodic
   fsync, 256 B, acked, 48 keys over 48 shards, batch 1 and 64) and fails when a
-  cell is more than 3% over or under `scripts/perf/ipm-baseline.toml`. The broker runs
+  cell is more than 3% over or under `scripts/perf/ipm-baseline.toml` (aarch64 b1 has its
+  own 5% bound there, with the measured spread beside it). The broker runs
   under callgrind, since hosted runners expose no hardware counters, so only
   user-space instructions are counted, less the idle broker's per-second cost.
   - Each cell runs five reps. Every rep starts a fresh broker with a fresh

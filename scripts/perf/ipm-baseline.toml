@@ -8,6 +8,13 @@
 # workflow five times on one commit and run
 #   python3 scripts/perf/ipm_gate.py update <the five ipm-result.json files>
 # See CONTRIBUTING.md.
+#
+# A cell listed under [<arch>.tolerance_pct] has its own bound in place of the
+# top-level one. aarch64 b1 carries about 400k instructions per message, and
+# the share that scales with how fast the runner runs callgrind does not
+# cancel: eight PR runs gave 408,903 to 419,662 (2.6% apart, median 417,592),
+# and the reps of one run spread up to 4.3%. Every other cell stays at the
+# top-level bound.
 tolerance_pct = 3.0
 
 [x86_64]
@@ -37,3 +44,6 @@ b64 = 10595
 [aarch64.pace]
 b1 = 20
 b64 = 3000
+
+[aarch64.tolerance_pct]
+b1 = 5.0
