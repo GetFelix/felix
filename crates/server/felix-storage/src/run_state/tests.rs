@@ -1487,3 +1487,30 @@ fn a_start_on_a_hybrid_root_keeps_the_copy_trust_files() {
         }
     }
 }
+
+/// A start waits for a detached rewrite of the previous run's record. They
+/// share one temporary file, so an unlocked start could lose its rename
+/// (#3647).
+#[test]
+fn a_start_waits_for_a_detached_rewrite_of_the_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mut fresh = counter(0);
+    begin_on(&root, ON_COMMIT, &mut fresh);
+    let (paused, reached) = std::sync::mpsc::sync_channel(1);
+    *NAME_BOOT_PAUSE.lock() = Some((root.clone(), paused));
+    let vouch = {
+        let root = root.clone();
+        std::thread::spawn(move || record_vouched_unsynced(&root).expect("record"))
+    };
+    reached.recv().expect("name_boot read the record");
+    let next = begin_on(&root, ON_COMMIT, &mut fresh);
+    vouch.join().expect("vouch");
+    // Unlocked, the detached rewrite lands after the start and puts the old
+    // id's record over the new one.
+    assert_eq!(
+        read(&root, next.id).expect("read"),
+        relaxed_crash(BOOT),
+        "the start's record was overwritten by a detached rewrite"
+    );
+}

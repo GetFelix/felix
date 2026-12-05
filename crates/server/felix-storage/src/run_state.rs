@@ -375,7 +375,13 @@ pub fn begin_with(
         (true, None) => encode(RUNNING, RELAXED, id).to_vec(),
         (false, _) => encode(RUNNING, 0, id).to_vec(),
     };
-    write(root, &record, true)?;
+    // Under `REWRITE`, taken inside the durable change as `mark_clean` does: a
+    // detached `name_boot` or `forget_boot` of an earlier run shares the
+    // temporary file, and its rename would find it gone.
+    durable_change(root, FILE_NAME, || {
+        let _rewrite = REWRITE.lock();
+        replace_file(root, FILE_NAME, &record, true)
+    })?;
     {
         let mut began = BEGAN_IN.lock();
         began.retain(|(began, _)| began != root);
