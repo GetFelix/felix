@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796512358456,
+  "lastUpdate": 1796512820504,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -103356,6 +103356,72 @@ window.BENCHMARK_DATA = {
             "range": "1007.97",
             "unit": "us",
             "extra": "trials: 5\nmedian: 494.00\nmean: 1067.60\nstdev: 1007.97\ncv: 94.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "598d532d18304f430a14fb0ecc38a56b945c8f1e",
+          "message": "perf(groups): acks waiting for a group's slot are written as one proposal (#3684)\n\n* perf(groups): opt-in stage timing for the queue poll and ack path (#3681)\n\nFELIX_QUEUE_STAGE_TIMING prints per-stage percentiles from the broker, and the\nqueue scenario reports the poll and the acks after it separately, so the gate's\npaired runs show where a cycle's p99 goes.\n\nSpec-Unaffected: instrumentation only, no change to claims or acks.\n\n* perf(groups): acks waiting for a group's slot are written as one proposal (#3681)\n\nEach ack took the slot, proposed its own advance, and released it, so the\nacks of one poll batch queued behind each other and wrote one entry each. The\nack that takes the slot now writes every ack queued behind it: the tracker\nsettles them once the proposal is accepted, the cursor advance covers the\nrun, and an ack that cannot be written in the batch asks again so its own\nanswer is its own. An ack still answers OK only once its entry has applied.\n\nSpec-Unaffected: the same ops, each against the same preconditions, written in one proposal; an advance still never passes an unacked record.\n\n* perf(groups): drop the stage timing, keep the phase report (#3681)\n\nSpec-Unaffected: removes instrumentation and adds a changelog entry.\n\n* perf(groups): an ack taken into a batch is never answered with a definite error (#3681)\n\nA queued ack leaves the queue when its future is dropped. One a holder of the\nslot already took is answered with the batch's outcome, or unsettled, not the\nrefusal of its own wait. A batch whose write may still commit is unsettled for\nevery ack in it. Tests for each, for a refused caller, a stale redriven ack and a\nleader change inside a batch. The design doc describes the batching and its\ncitations are current.\n\nSpec-Unaffected: answers and queueing only; the entries written are unchanged.",
+          "timestamp": "2026-12-05T15:07:26-08:00",
+          "tree_id": "d56ca9f9f41d004eab3aace94eb245f9cb2e9381",
+          "url": "https://github.com/GetFelix/felix/commit/598d532d18304f430a14fb0ecc38a56b945c8f1e"
+        },
+        "date": 1796512788406,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 94,
+            "range": "2.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 94.00\nmean: 95.20\nstdev: 2.77\ncv: 2.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 146,
+            "range": "4.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 147.60\nstdev: 4.39\ncv: 2.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 189,
+            "range": "97.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 232.60\nstdev: 97.70\ncv: 42.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 101,
+            "range": "2.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 101.00\nmean: 101.60\nstdev: 2.51\ncv: 2.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 702,
+            "range": "398.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 702.00\nmean: 633.60\nstdev: 398.35\ncv: 62.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 2443,
+            "range": "1189.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 2443.00\nmean: 1981.60\nstdev: 1189.96\ncv: 60.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
