@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796512361680,
+  "lastUpdate": 1796512824986,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81380,6 +81380,58 @@ window.BENCHMARK_DATA = {
             "range": "36245.74",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1345476.03\nmean: 1332222.22\nstdev: 36245.74\ncv: 2.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "598d532d18304f430a14fb0ecc38a56b945c8f1e",
+          "message": "perf(groups): acks waiting for a group's slot are written as one proposal (#3684)\n\n* perf(groups): opt-in stage timing for the queue poll and ack path (#3681)\n\nFELIX_QUEUE_STAGE_TIMING prints per-stage percentiles from the broker, and the\nqueue scenario reports the poll and the acks after it separately, so the gate's\npaired runs show where a cycle's p99 goes.\n\nSpec-Unaffected: instrumentation only, no change to claims or acks.\n\n* perf(groups): acks waiting for a group's slot are written as one proposal (#3681)\n\nEach ack took the slot, proposed its own advance, and released it, so the\nacks of one poll batch queued behind each other and wrote one entry each. The\nack that takes the slot now writes every ack queued behind it: the tracker\nsettles them once the proposal is accepted, the cursor advance covers the\nrun, and an ack that cannot be written in the batch asks again so its own\nanswer is its own. An ack still answers OK only once its entry has applied.\n\nSpec-Unaffected: the same ops, each against the same preconditions, written in one proposal; an advance still never passes an unacked record.\n\n* perf(groups): drop the stage timing, keep the phase report (#3681)\n\nSpec-Unaffected: removes instrumentation and adds a changelog entry.\n\n* perf(groups): an ack taken into a batch is never answered with a definite error (#3681)\n\nA queued ack leaves the queue when its future is dropped. One a holder of the\nslot already took is answered with the batch's outcome, or unsettled, not the\nrefusal of its own wait. A batch whose write may still commit is unsettled for\nevery ack in it. Tests for each, for a refused caller, a stale redriven ack and a\nleader change inside a batch. The design doc describes the batching and its\ncitations are current.\n\nSpec-Unaffected: answers and queueing only; the entries written are unchanged.",
+          "timestamp": "2026-12-05T15:07:26-08:00",
+          "tree_id": "d56ca9f9f41d004eab3aace94eb245f9cb2e9381",
+          "url": "https://github.com/GetFelix/felix/commit/598d532d18304f430a14fb0ecc38a56b945c8f1e"
+        },
+        "date": 1796512824304,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 544978.11,
+            "range": "17276.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544978.11\nmean: 538043.56\nstdev: 17276.42\ncv: 3.21%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 544978.11,
+            "range": "17276.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544978.11\nmean: 538043.56\nstdev: 17276.42\ncv: 3.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 119608.8,
+            "range": "291.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 119608.80\nmean: 119524.27\nstdev: 291.85\ncv: 0.24%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1196088.01,
+            "range": "2918.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1196088.01\nmean: 1195242.72\nstdev: 2918.53\ncv: 0.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
