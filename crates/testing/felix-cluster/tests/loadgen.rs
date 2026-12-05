@@ -541,3 +541,92 @@ async fn subscribe_counts_what_another_generator_published() {
         "stamped records must yield a delivery latency: {row}",
     );
 }
+
+/// The perf suite's MQTT tail cell: a fixed-rate QoS 1 publisher spread over
+/// every broker beside tail subscribers on the shard's leader. The publisher
+/// must finish with a row and no refused publish, whichever broker owns the
+/// shard.
+#[tokio::test]
+#[serial]
+async fn mqtt_tail_publisher_finishes_beside_leader_subscribers() {
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![StreamSpec::quorum("mbench", 1, 3).mounted_at("bench/")],
+        tcp_listeners: vec![(
+            "FELIX_MQTT_LISTEN".to_string(),
+            "127.0.0.1:{port}".to_string(),
+        )],
+        broker_env: vec![("FELIX_MQTT_TLS".to_string(), "false".to_string())],
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    let leader = cluster
+        .serving_leader("mbench", std::time::Duration::from_secs(30))
+        .await
+        .expect("serving leader");
+    let addr_of = |id: &str| {
+        let port = cluster
+            .node(id)
+            .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
+            .expect("an MQTT port");
+        format!("127.0.0.1:{port}")
+    };
+    let all = cluster
+        .node_ids()
+        .iter()
+        .map(|id| addr_of(id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let start_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64()
+        + 5.0;
+    let start_at = format!("{start_at:.3}");
+    let leader_addr = addr_of(&leader);
+    let publish_args = [
+        "--scenario",
+        "mqtt-publish",
+        "--payload-bytes",
+        "256",
+        "--concurrency",
+        "4",
+        "--in-flight",
+        "4",
+        "--rate",
+        "400",
+        "--duration-secs",
+        "6",
+        "--mqtt-addrs",
+        &all,
+        "--mqtt-topic-prefix",
+        "bench/",
+        "--start-at",
+        &start_at,
+    ];
+    let subscribe_args = [
+        "--scenario",
+        "mqtt-subscribe",
+        "--fanout",
+        "2",
+        "--duration-secs",
+        "6",
+        "--mqtt-addrs",
+        &leader_addr,
+        "--mqtt-topic-prefix",
+        "bench/",
+        "--start-at",
+        &start_at,
+    ];
+    let (publish, subscribe) = tokio::join!(
+        run_loadgen(&cluster, &publish_args),
+        run_loadgen(&cluster, &subscribe_args),
+    );
+    let row = result_json(&publish.expect("mqtt publisher").0).expect("publisher row");
+    assert!(
+        row["acked_records"].as_u64().unwrap_or(0) > 0,
+        "nothing was acknowledged: {row}",
+    );
+    subscribe.expect("mqtt subscriber");
+}
