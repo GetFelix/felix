@@ -241,6 +241,10 @@ pub struct RaftOutcome {
 pub struct GroupFence {
     pub step_downs: usize,
     pub hand_overs: usize,
+    /// Hand-overs whose flush of leader-held claims was written, and ones it
+    /// was not, which leaves them to be redelivered.
+    pub hand_over_flushes: usize,
+    pub hand_over_flush_failures: usize,
     /// Clean-run group polls aimed at a leader that had been deposed.
     pub deposed_polls: usize,
 }
@@ -288,6 +292,20 @@ impl RaftOutcome {
         lines.extend(history.faults.iter().map(|e| format!("fault {e:?}")));
         lines.extend(history.ops.iter().map(|op| format!("op {op:?}")));
         lines.extend(self.deliveries.iter().map(|d| format!("delivery {d:?}")));
+        lines.extend(
+            history
+                .groups
+                .ops
+                .iter()
+                .map(|op| format!("group op {op:?}")),
+        );
+        lines.extend(
+            history
+                .groups
+                .drained
+                .iter()
+                .map(|d| format!("group drained {d:?}")),
+        );
         lines.extend(
             history
                 .final_reads
@@ -623,7 +641,7 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
     let runtime = GroupRuntime::start(name(member), timers(rate), wire)
         .map_err(|err| anyhow::anyhow!("timers: {err:?}"))?;
     // Before the first open: a group opened earlier reports to nobody.
-    let leads = Arc::new(groups::Leads::default());
+    let leads = Arc::new(groups::Leads::new(Arc::clone(opens)));
     let reporter = opens.reporter(member, group_fence.then(|| Arc::clone(&leads)));
     runtime.report_to(reporter);
     let engine = RaftEngine::new(runtime.clone());

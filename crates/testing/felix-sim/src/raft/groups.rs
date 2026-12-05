@@ -26,6 +26,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::opens::Opens;
 use super::{ANSWER, NAMESPACE, Sim, TENANT, list, stream};
 
 /// How long a claim stands before the record is handed out again, short
@@ -50,8 +51,8 @@ struct Lead {
 /// member leads, the groups' step-down when a term is lost, and their
 /// hand-over before a planned transfer. The step-down and hand-over are the
 /// broker's own `RaftGroups` code.
-#[derive(Default)]
 pub(super) struct Leads {
+    opens: Arc<Opens>,
     terms: Arc<Mutex<BTreeMap<ShardKey, Lead>>>,
     node: OnceLock<Node>,
 }
@@ -62,6 +63,14 @@ struct Node {
 }
 
 impl Leads {
+    pub(super) fn new(opens: Arc<Opens>) -> Self {
+        Self {
+            opens,
+            terms: Arc::default(),
+            node: OnceLock::new(),
+        }
+    }
+
     /// Give the fence the member it acts for, once the member is built.
     pub(super) fn attach(&self, engine: RaftEngine, groups: &Arc<RaftGroups<GroupsOnRaft>>) {
         let _ = self.node.set(Node {
@@ -113,14 +122,15 @@ impl WriteFence for Leads {
 
     fn handing_over(&self, key: &ShardKey, term: u64, deadline: std::time::Instant) -> HandOver {
         let groups = self.node.get().and_then(|node| node.groups.upgrade());
-        let key = key.clone();
+        let (key, opens) = (key.clone(), Arc::clone(&self.opens));
         Box::pin(async move {
             let Some(groups) = groups else {
                 return Box::new(()) as Box<dyn Send>;
             };
-            let (fenced, _flushed) = groups.hand_over(&group_of(&key), term, deadline).await;
+            let (fenced, flushed) = groups.hand_over(&group_of(&key), term, deadline).await;
             // A flush that missed claims leaves them to be redelivered, as
             // after a crash.
+            opens.flushed(flushed.is_ok());
             Box::new(fenced) as Box<dyn Send>
         })
     }

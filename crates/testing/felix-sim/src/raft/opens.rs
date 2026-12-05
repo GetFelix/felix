@@ -32,6 +32,8 @@ pub(super) struct Opens {
     early: Mutex<Vec<String>>,
     step_downs: AtomicUsize,
     hand_overs: AtomicUsize,
+    flushed: AtomicUsize,
+    flush_failed: AtomicUsize,
     /// Set once the run has started. Opens before it are judged only at the
     /// end.
     sim: OnceLock<Weak<Sim>>,
@@ -78,10 +80,22 @@ impl Opens {
         }
     }
 
+    /// A hand-over's flush of leader-held claims ended, written or not.
+    pub(super) fn flushed(&self, written: bool) {
+        let count = if written {
+            &self.flushed
+        } else {
+            &self.flush_failed
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn group_fence(&self) -> GroupFence {
         GroupFence {
             step_downs: self.step_downs.load(Ordering::Relaxed),
             hand_overs: self.hand_overs.load(Ordering::Relaxed),
+            hand_over_flushes: self.flushed.load(Ordering::Relaxed),
+            hand_over_flush_failures: self.flush_failed.load(Ordering::Relaxed),
             deposed_polls: 0,
         }
     }
