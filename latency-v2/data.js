@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796502122353,
+  "lastUpdate": 1796504812333,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -103026,6 +103026,72 @@ window.BENCHMARK_DATA = {
             "range": "628.01",
             "unit": "us",
             "extra": "trials: 5\nmedian: 522.00\nmean: 857.20\nstdev: 628.01\ncv: 73.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4bc02c9c83410d58f73567cc323af37179a4a01",
+          "message": "test(groups): sim models step-down and hand-over, G2 covers timed-out acks, clean polls hit deposed leaders (#3676)\n\n* test(groups): sim models step-down and hand-over, G2 chain survives timed-out acks, clean polls hit deposed leaders (#3640, #3669)\n\nRefs #3640. Closes #3669.\n\n* test(sim): group runs replay: read group deadlines and claim expiry from the paused clock\n\nRefs #3640, #3669.\n\n* test(sim): trace the group ops, hand-over deadline on the paused clock, dead letters link the G2 chain\n\nRefs #3640, #3669.\n\n* test(sim): hand-over flush test fails on the system clock; dead letters count toward the judged floor\n\nRefs #3640, #3669.\n\n* test(sim): a simulation does not pause inline writes or pace elections on wall time\n\nRefs #3640, #3669.\n\n* raft: a planned transfer's remaining budget is read from tokio's clock\n\nRefs #3640, #3669.\n\n* test(sim): dead letters never stand in for judged records; the trace carries the fence counters\n\nRefs #3640, #3669.\n\n* docs: refresh the line citations the felix-sim and raft-log edits moved\n\nRefs #3640, #3669.",
+          "timestamp": "2026-12-05T12:59:32-08:00",
+          "tree_id": "938c83fdea6e33e9e3af8e97a72cf35868e1b79d",
+          "url": "https://github.com/GetFelix/felix/commit/e4bc02c9c83410d58f73567cc323af37179a4a01"
+        },
+        "date": 1796504784025,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 62,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 62.00\nmean: 62.60\nstdev: 1.52\ncv: 2.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 113,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 113.00\nmean: 112.60\nstdev: 1.82\ncv: 1.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 138,
+            "range": "7.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 138.00\nmean: 141.00\nstdev: 7.07\ncv: 5.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 78,
+            "range": "5.50",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 78.00\nmean: 80.60\nstdev: 5.50\ncv: 6.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 179,
+            "range": "520.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 179.00\nmean: 499.00\nstdev: 520.85\ncv: 104.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 459,
+            "range": "967.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 459.00\nmean: 974.40\nstdev: 967.10\ncv: 99.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
