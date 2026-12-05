@@ -50,12 +50,17 @@ pub(super) fn router(member: RaftMember) -> Router {
         .route(&peer_route("standing"), get(standing))
         .route(&peer_route("forming"), post(forming))
         .route(&peer_route("catch-up-target"), get(catch_up_target))
+        .route(&peer_route("claim"), post(claim).get(claims_served))
         // Axum's default body limit (2MB) is below openraft's default
         // snapshot chunk (3MB); a snapshot install crossing that line would
         // be refused with a 413 the sender reads as a network fault. Sized
         // to the chunk plus JSON's expansion of binary data.
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
-        .with_state(member)
+        .with_state(member.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            member,
+            super::incarnation::require_incarnation,
+        ))
         // Inside the peer check, so only a peer learns which member this is.
         .layer(axum::middleware::from_fn_with_state(
             id,
@@ -210,6 +215,33 @@ async fn vote(Node(handle): Node, from: Caller, Json(rpc): Json<wire::VoteReques
         .into_response(),
         Err(err) => stopped(err),
     }
+}
+
+/// A member records its incarnation in its slot
+/// ([`super::incarnation`]). Only the leader takes it: 204 once a committed
+/// membership records it, 503 to ask again (not the leader, below the
+/// claimant's floor, not committed), 409 for one never taken.
+async fn claim(
+    Node(handle): Node,
+    from: Caller,
+    Json(claim): Json<super::incarnation::Claim>,
+) -> Response {
+    if let Some(refused) = PeerMember::refusal(caller(&from), claim.member) {
+        return refused;
+    }
+    match handle.take_claim(&claim).await {
+        super::incarnation::Taken::Done => StatusCode::NO_CONTENT.into_response(),
+        super::incarnation::Taken::Retry(why) => {
+            (StatusCode::SERVICE_UNAVAILABLE, why).into_response()
+        }
+        super::incarnation::Taken::Refused(why) => (StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+/// 204: this build serves claims. A build before incarnations answers 404,
+/// which keeps members from recording any until it is upgraded.
+async fn claims_served() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 /// Answered with or without a Raft node.

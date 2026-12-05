@@ -127,10 +127,10 @@ async fn a_member_without_a_node_answers_standing_and_nothing_else() {
 #[tokio::test]
 async fn a_member_holding_state_gives_no_standing_before_its_node() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let nodes: BTreeMap<NodeId, openraft::impls::BasicNode> = (1..=3)
+    let nodes: BTreeMap<NodeId, crate::raft::types::MemberNode> = (1..=3)
         .map(|id| {
             let addr = "127.0.0.1:1".to_string();
-            (id, openraft::impls::BasicNode { addr })
+            (id, crate::raft::types::MemberNode::at(addr))
         })
         .collect();
     let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).expect("membership");

@@ -72,6 +72,13 @@ pub(super) async fn open_member(
     )
     .await
     .context("open the metadata store")?;
+    let incarnation = match super::incarnation::load_or_create(&settings.data_dir) {
+        Ok(incarnation) => incarnation,
+        Err(err) => {
+            let _ = store.shutdown().await;
+            return Err(err);
+        }
+    };
     match start(&store, &settings.data_dir, app, settings.snapshot_max_bytes).await {
         Ok((state_machine, committed_floor, log_tail)) => Ok(Opened {
             log_store: store.log(),
@@ -81,6 +88,7 @@ pub(super) async fn open_member(
             log_tail,
             member: MemberState {
                 raft_state: store.has_raft_state(),
+                incarnation: incarnation.into(),
                 store: Arc::new(Mutex::new(Some(store))),
             },
         }),
@@ -187,6 +195,8 @@ pub(super) async fn seed(
 pub(super) struct MemberState {
     store: Arc<Mutex<Option<Store>>>,
     raft_state: bool,
+    /// This data directory's incarnation ([`super::incarnation`]).
+    pub(super) incarnation: Arc<str>,
 }
 
 impl MemberState {

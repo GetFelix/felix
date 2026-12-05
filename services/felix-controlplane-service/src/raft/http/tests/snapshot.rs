@@ -49,7 +49,13 @@ fn head(term: u64, index: u64) -> Vec<u8> {
         .into_iter()
         .map(|id| {
             let addr = format!("127.0.0.1:{}", 1 + id);
-            (id, wire::Node { addr })
+            (
+                id,
+                wire::Node {
+                    addr,
+                    ..wire::Node::default()
+                },
+            )
         })
         .collect();
     wire::SnapshotHead {

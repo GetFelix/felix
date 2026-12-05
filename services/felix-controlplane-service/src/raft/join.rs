@@ -414,6 +414,7 @@ impl RaftHandle {
         };
         if self.may_vote.load(Ordering::SeqCst) {
             if holds_state {
+                self.keep_incarnation_recorded();
                 return Ok(());
             }
             // Before the write: it awaits, and a vote served meanwhile
@@ -585,6 +586,7 @@ impl RaftHandle {
             .into_iter()
             .filter_map(|(id, base)| Some((id, base?)))
             .collect();
+        self.claim_slot(&others).await;
         tracing::info!(
             why,
             "catching up with a raft leader before this member votes"
@@ -638,8 +640,14 @@ impl RaftHandle {
     /// answers only a leader at or above the floor [`Self::learn_floor`]
     /// set, and no leader before the floor is known. A leader it did not
     /// answer counts it for nothing.
+    ///
+    /// It also answers no leader until a leader has committed the membership
+    /// that records its new incarnation. Answered sooner, it could help commit
+    /// that very entry while a member that missed it still counts the older
+    /// process of this id (`FelixRaftPlacementSameIdGhostClaimCounts.cfg`).
     pub(super) fn serves_leader(&self, term: u64) -> bool {
-        self.may_vote.load(Ordering::SeqCst) || term >= self.floor.load(Ordering::SeqCst)
+        self.may_vote.load(Ordering::SeqCst)
+            || (term >= self.floor.load(Ordering::SeqCst) && self.claimed.load(Ordering::SeqCst))
     }
 
     /// Ask every other member for its term until each one answers, and set
@@ -842,6 +850,12 @@ impl RaftHandle {
     fn allow_votes(&self) {
         self.may_vote.store(true, Ordering::SeqCst);
         self.raft.runtime_config().elect(true);
+        self.keep_incarnation_recorded();
+    }
+
+    fn keep_incarnation_recorded(&self) {
+        let handle = self.clone();
+        tokio::spawn(async move { handle.record_incarnation().await });
     }
 
     /// The leader's side of a rejoin: its last log index, but only once a

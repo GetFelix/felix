@@ -70,7 +70,7 @@ flowchart LR
 | Event | Behaviour |
 | --- | --- |
 | One instance of three dies | Writes pause for one election timeout; reads keep serving; no broker call fails |
-| An instance loses its volume | Rejoins empty and does not vote or stand for election until it has caught up with the group, so an empty log cannot elect a member missing acknowledged writes. It also forgot which terms it promised, so it answers no leader until every other member has reported its term, and then only a leader at or above the highest: a leader the group has replaced cannot commit with it. Until then it counts toward nothing, so with one of three wiped, writes need both others. A member wiped at the same time says so and counts as answered, so two wiped members do not wait on each other. Caught up by snapshot install; no data surgery |
+| An instance loses its volume | Rejoins empty and does not vote or stand for election until it has caught up with the group, so an empty log cannot elect a member missing acknowledged writes. It also forgot which terms it promised, so it answers no leader until every other member has reported its term, and then only a leader at or above the highest: a leader the group has replaced cannot commit with it. Until then it counts toward nothing, so with one of three wiped, writes need both others. A member wiped at the same time says so and counts as answered, so two wiped members do not wait on each other. Caught up by snapshot install; no data surgery. Its new data directory has a new incarnation, and before it catches up it has the leader record that incarnation in its slot, so if the old process is still running somewhere every member refuses it |
 | Quorum lost | Survivors fail readiness rather than serve writes that cannot commit; brokers keep serving on their catalogs and leases, as during any control-plane outage |
 
 Library: [openraft](https://github.com/databendlabs/openraft), pinned to one
@@ -344,7 +344,15 @@ spec:
 ```
 
 The PVC is what makes a pod restart a rejoin; a member whose volume is lost
-rejoins empty and is rebuilt by snapshot install. The
+rejoins empty and is rebuilt by snapshot install. Keep the
+`raft-incarnation` file with the rest of the data directory: it names which
+incarnation of the member this volume is, and a member that keeps its Raft
+state but loses the file is refused by the others until its volume is wiped.
+Nothing else is needed after a wipe: no new certificate, no revocation.
+Members start recording incarnations only once every voter runs a release
+that has them, so upgrade every member first, and do not downgrade one
+after: once an incarnation is recorded, members refuse Raft requests from an
+older build. The
 [Helm chart](/deployment/kubernetes/) renders exactly this with
 `controlplane.storage.backend=raft`, deriving each member's id from its pod
 ordinal and the peers map from the replica count. It lets empty members
