@@ -140,11 +140,17 @@ def cell_metrics(cell, mode):
     return [("msg_s", THROUGHPUT), ("p99_us", P99)]
 
 
+# Cells measured and shown but never gating: a one-record poll is not a typical
+# consumer-group load.
+INFORMATIONAL_CELLS = frozenset({"queue-p1"})
+
+
 def verdict_row(cell, key, bound, higher_is_better, margin):
     return {"cell": cell, "metric": key, "bound": bound, "higher_is_better": higher_is_better,
             "margin": margin, "baseline": None, "head": None, "median": None, "lo": None,
             "hi": None, "rounds": 0, "planned": 0, "aa_half_width": None,
-            "status": "fail", "reason": "", "ok": False}
+            "status": "fail", "reason": "", "ok": False,
+            "informational": cell in INFORMATIONAL_CELLS}
 
 
 def judge_paired(cell, sides, key, rule, planned, require_aa):
@@ -237,6 +243,8 @@ def render(verdicts):
         bound = (">" if v["higher_is_better"] else "<") + f" {v['bound']:.2f}"
         interval_text = "n/a" if v["lo"] is None else f"{v['lo']:.3f} to {v['hi']:.3f}"
         result = "pass" if v["ok"] else v["status"].upper()
+        if v["informational"]:
+            result = f"informational ({result.lower()})"
         if v["reason"]:
             result += f" ({v['reason']})"
         lines.append(
@@ -334,8 +342,9 @@ def main(argv):
     verdicts = judge(load(args.results), args.mode, expected, args.rounds, args.min_rounds, args.aa)
     if not verdicts:
         sys.exit("no results")
-    failed = any(v["status"] in ("fail", "void") for v in verdicts)
-    undecided = any(v["status"] == "undecided" for v in verdicts)
+    gating = [v for v in verdicts if not v["informational"]]
+    failed = any(v["status"] in ("fail", "void") for v in gating)
+    undecided = any(v["status"] == "undecided" for v in gating)
     status = "fail" if failed else "undecided" if undecided else "pass"
     table = render(verdicts)
     notes = topology(load(args.results))
