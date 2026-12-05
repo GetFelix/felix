@@ -7,9 +7,13 @@ set -euo pipefail
 
 R=/mnt/build/raft-parity
 BIN=$R/bin
-# The release baseline's broker and control plane (build.sh BASELINE_REF); its loadgen is a
-# copy of the one in $BIN, which every side uses.
+# The release baseline's broker, control plane and loadgen (build.sh BASELINE_REF). A current
+# client refuses a pre-0.8 broker, so the baseline side drives its own with its own loadgen.
 BASE_BIN=$R/bin-baseline
+# loadgen_bin <loadgen args...>: the baseline's loadgen when --environment names the baseline side.
+loadgen_bin() {
+  case " $* " in *" --environment "*-baseline" "*) echo "$BASE_BIN/felix-loadgen" ;; *) echo "$BIN/felix-loadgen" ;; esac
+}
 TENANT=perf
 NS=default
 # Fixed ports, away from anything the lanes' tests bind (they pick ephemeral ports).
@@ -195,6 +199,37 @@ print("under=%d shards=%d leaders=%s" % (d.get("under_replicated", 0), len(items
     echo "env=$env raft_dirs=$raft alive=$(kill -0 "$pid" 2>/dev/null && echo 1 || echo 0)"
     ;;
 
+  # probe-start <dir>: the storage counters a sync-bound cell needs (#3687). Saves the broker's
+  # sync metrics, the ext4 journal counters, /proc/vmstat and /proc/diskstats, and starts a
+  # sampler of the dirty and writeback page-cache bytes every 200 ms (the backlog waiting for an
+  # fsync or the disk). probe-stop prints the same again and stops the sampler.
+  probe-start)
+    dir=$1; in_run "$dir"; ip=$(ip_self)
+    snap() { # <label>
+      echo "## $1 $(date +%s.%N)"
+      echo "# metrics"; curl -fsS "http://$ip:$METRICS_PORT/metrics" 2>/dev/null | grep -E '^felix_(storage|raft)[a-z_]*(sync|flush|fsync|paced|ceiling|seal)' || true
+      echo "# jbd2"; for f in /proc/fs/jbd2/*/info; do [ -e "$f" ] && { echo "$f"; cat "$f"; }; done
+      echo "# vmstat"; grep -E '^(nr_dirty|nr_writeback|nr_dirtied|nr_written|nr_dirty_threshold|nr_dirty_background_threshold) ' /proc/vmstat
+      echo "# diskstats"; awk '$3 ~ /^(sd[a-z]|nvme[0-9]n[0-9])$/' /proc/diskstats
+    }
+    snap before > "$dir/probe-before.txt"
+    setsid bash -c 'echo $$ > "$0/probe.pid"; while :; do echo "$(date +%s.%N) $(awk "/^Dirty:/{d=\$2} /^Writeback:/{w=\$2} END{print d, w}" /proc/meminfo)"; sleep 0.2; done > "$0/probe-dirty.log"' "$dir" > /dev/null 2>&1 < /dev/null &
+    ;;
+  probe-stop)
+    dir=$1; in_run "$dir"; ip=$(ip_self)
+    [ -f "$dir/probe.pid" ] && kill "$(cat "$dir/probe.pid")" 2>/dev/null || true
+    snap() {
+      echo "## $1 $(date +%s.%N)"
+      echo "# metrics"; curl -fsS "http://$ip:$METRICS_PORT/metrics" 2>/dev/null | grep -E '^felix_(storage|raft)[a-z_]*(sync|flush|fsync|paced|ceiling|seal)' || true
+      echo "# jbd2"; for f in /proc/fs/jbd2/*/info; do [ -e "$f" ] && { echo "$f"; cat "$f"; }; done
+      echo "# vmstat"; grep -E '^(nr_dirty|nr_writeback|nr_dirtied|nr_written|nr_dirty_threshold|nr_dirty_background_threshold) ' /proc/vmstat
+      echo "# diskstats"; awk '$3 ~ /^(sd[a-z]|nvme[0-9]n[0-9])$/' /proc/diskstats
+    }
+    cat "$dir/probe-before.txt"; snap after
+    echo "## dirty-kb-samples (unix-secs dirty_kb writeback_kb), every 0.2 s"
+    cat "$dir/probe-dirty.log" 2>/dev/null || true
+    ;;
+
   # cpu <dir>: "ticks=<utime+stime> hz=<ticks a second>" of this box's broker, read from
   # /proc/<pid>/stat. Two reads bracket a window; the difference is the broker's CPU time.
   # The command name is skipped by cutting at the last ")" since it can hold spaces.
@@ -220,16 +255,17 @@ PY
   # loadgen <dir> <timeout-secs> <args...>: felix-loadgen with the client token; prints its output.
   loadgen)
     dir=$1 limit=$2; shift 2; in_run "$dir"
+    lg=$(loadgen_bin "$@")
     # exec keeps the pid file pointing at the process itself, so `stop` reaches it.
     bash -c 'echo $$ > "$0/loadgen.pid"; exec timeout -k 10 "$1" "$2" --tenant "$3" --token-file "$0/tokens/client.jwt" "${@:4}"' \
-      "$dir" "$limit" "$BIN/felix-loadgen" "$TENANT" "$@" 2>&1 | tee "$dir/loadgen.log"
+      "$dir" "$limit" "$lg" "$TENANT" "$@" 2>&1 | tee "$dir/loadgen.log"
     ;;
 
   # loadgen-bg <dir> <name> <timeout-secs> <args...>: the same loadgen, detached, for
   # a publisher that runs beside a measuring one. Output in <dir>/<name>.log.
   loadgen-bg)
     dir=$1 name=$2 limit=$3; shift 3; in_run "$dir"
-    start "$dir" "$name" timeout -k 10 "$limit" "$BIN/felix-loadgen" --tenant "$TENANT" \
+    start "$dir" "$name" timeout -k 10 "$limit" "$(loadgen_bin "$@")" --tenant "$TENANT" \
       --token-file "$dir/tokens/client.jwt" "$@"
     ;;
 

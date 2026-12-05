@@ -161,9 +161,6 @@ if [ "$WANT_BASELINE" = 1 ]; then
     bsums=$s
   done
   case "$(echo "$bsums" | head -1)" in "$BASELINE_REF "*) ;; *) echo "!! $R/bin-baseline holds $(echo "$bsums" | head -1), not $BASELINE_REF" >&2; exit 1 ;; esac
-  # The baseline and the current side must share one client binary.
-  [ "$(echo "$bsums" | grep ' felix-loadgen$')" = "$(echo "$sums" | grep ' felix-loadgen$')" ] \
-    || { echo "!! the baseline's felix-loadgen is not the current one; rebuild the baseline" >&2; exit 1; }
 fi
 case " $CELLS " in *-kafka*)
   # Download once on the first box, relay the tarball to the rest.
@@ -287,6 +284,7 @@ cell_shape() {
 # directory; summarize.py reads them. A killed broker (rf3-failover) has no pid to read.
 cpu_before() { # [unix-secs]
   CPU_PIDS=()
+  for b in "${brokers[@]}"; do on "$b" probe-start "$dir" > "$loc/probe-start-box$b.txt" 2>&1 || true; done
   for b in "${brokers[@]}"; do
     if [ -n "${1:-}" ]; then
       on "$b" cpu-at "$dir" "$1" > "$loc/cpu-before-box$b.txt" 2>&1 &
@@ -299,6 +297,7 @@ cpu_before() { # [unix-secs]
 cpu_after() {
   [ "${#CPU_PIDS[@]}" -eq 0 ] || wait "${CPU_PIDS[@]}" || true
   CPU_PIDS=()
+  for b in "${brokers[@]}"; do on "$b" probe-stop "$dir" > "$loc/probe-box$b.txt" 2>&1 || true; done
   for b in "${brokers[@]}"; do on "$b" cpu "$dir" > "$loc/cpu-after-box$b.txt" 2>&1 || true; done
 }
 
