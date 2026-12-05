@@ -2,11 +2,16 @@
 
 Issues: #2646 (the gate), #2243 (groups per broker ladder).
 
+## Verdict
+
+**Gate: failed against v0.7.3.** Failing cells: single-quorum-lat, single-quorum-tput, single-leader-lat, single-leader-tput (single node, informational), rf3-quorum-lat, rf3-quorum-tput, rf3-leader-tput, rf3-fanout. Also not passing: rf3-idle-tput (no v0.7.3 measurement, so no ratio) and rf3-mqtt-tail (no Raft measurement in 4 rounds). Passing: single-oncommit-lat and -tput, rf3-oncommit-lat and -tput, rf3-leader-lat, rf3-kafka, rf3-kafka-tail. rf3-failover, rf3-mqtt, rf3-mqtt-lat, rf3-resume and rf3-follower-tail have no v0.7.3 side and are not judged.
+
 ## Conditions
 
 - Raft side: main at 95401c3f3 (`felix-broker` built with the `raft` feature). Baseline: tag v0.7.3 (d4981b52a), its own `felix-broker`, `felix-controlplane` and `felix-loadgen`, hybrid engine by construction. A current client refuses a pre-0.8 broker, so each side is driven by its own loadgen.
 - Machines: 3 x GCP c2d-standard-16 (AMD EPYC 7B13, 16 vCPU, 64 GiB), us-central1-a, Ubuntu 24.04, kernel 7.0.0-1021-gcp, one 100 GB pd-ssd boot disk each (data on the same disk, ext4 `noatime`), no external IPs. Nothing else ran on them; builds finished before the first cell and the harness checks every box is quiet between cells.
 - Harness: `scripts/perf/raft-parity/run.sh` driven from box 1 over the private network, `ROUNDS=4`, sides `raft baseline`, defaults otherwise (60 s throughput, 30 s latency, 1 KiB, batch 16, 6 shards, 2,000 idle groups in `rf3-idle-tput`). Four rounds balance the side order but not the generator box (the report warns). Paired: every cell runs both sides back to back on a fresh cluster, order alternating by round. Tolerance per metric is 2 standard errors of the ratio, clamped to 3% to 10%.
+- The two sides use different loadgens. Head's ingest runs a `learn_owners` warm-up before the measured window and v0.7.3's does not, and the `felix-client` versions differ (0.8.0-preview.3 against 0.7.3). If anything this favors Raft. In the RF 3 throughput and latency cells the measured window had 0 forwarded sends on both sides, so no effect shows in the ratios, but the client difference is not quantified.
 - Ratios are Raft's standing against v0.7.3: above 1 is better for every metric, latency and CPU included.
 - Harness change made for this run (in this PR): the baseline side uses its own loadgen (build.sh, node.sh, run.sh). Cells its loadgen cannot drive are n/a for the baseline: `rf3-mqtt`, `rf3-mqtt-lat`, `rf3-mqtt-tail`, `rf3-resume`, `rf3-follower-tail`, `rf3-failover`.
 - Groups ladder: `scripts/ci/gate-groups-cell.sh` (the gate-groups workflow's trial script) on one c2d-standard-16, three brokers on one machine, RF 3, one trial per size, settle cap 600 s, 60 s idle window, `FELIX_TEST_TIMEOUT_SCALE=10`. Baseline v0.7.3 with the workflow's census patch. Load script: `groups-ladder/ladder-run.sh`.
@@ -28,7 +33,7 @@ Issues: #2646 (the gate), #2243 (groups per broker ladder).
 | rf3-leader-lat | PASS | - |
 | rf3-leader-tput | FAIL | raft msg_s, raft ack_p99 |
 | rf3-idle-tput | FAIL | baseline had an unmeasured round |
-| rf3-failover | N/A | - |
+| rf3-failover | not reported as a recovery time (see below). Raw JSON in `loadgen-json/`. 3 failed sends per round |
 | rf3-kafka | PASS | - |
 | rf3-mqtt | N/A | - |
 | rf3-fanout | FAIL | raft deliv_p99 |
@@ -117,9 +122,13 @@ Issues: #2646 (the gate), #2243 (groups per broker ladder).
 | rf3-follower-tail | 60.0k msg/s delivered to 4 followers, 0 gaps, all served directly |
 | rf3-mqtt-tail | publisher-failed in all 4 rounds (no measurement) |
 
+## rf3-failover: what the number is
+
+The loadgen's `first_commit_ms` is the time from the kill instant (unix time stamped on the killed broker's box just before SIGKILL) to the first acked publish after it, from one sequential publisher, in milliseconds. It is the gap to the next ack on any shard, not the time for the killed broker's shards to elect a new leader: the stream has several shards and acks on shards the dead broker did not lead continue at once. Values of 0.06 to 1.4 ms are therefore not election times and are dropped from the table. `caught_up_ms` has the same flaw. The 3 failed sends per round are the only visible trace of the outage. The cell is single trial per round (4 trials), has no v0.7.3 side, and a proper recovery time needs a measurement that waits on the killed broker's shards.
+
 ## Cells that failed to measure
 
-- rf3-idle-tput baseline: v0.7.3 with 2,000 idle groups on the same brokers failed in all 4 rounds ("no publish succeeded for 30s"), so there is no ratio. Raft ran it: 105.7k msg/s, idle groups formed in 61 to 70 s.
+- rf3-idle-tput baseline: the v0.7.3 loadgen failed in all 4 rounds with "no publish succeeded for 30s" after the 2,000 idle groups had formed. Cause not determined: the saved broker logs show shard-promotion warnings around that time but nothing that ties them to the failure, and v0.7.3's loadgen has no retry for shards that are still opening, so the loadgen or the broker may be responsible. There is no ratio. Raft ran it: 105.7k msg/s, idle groups formed in 61 to 70 s.
 - rf3-mqtt-tail on Raft: the background publisher never finished in all 4 rounds. No baseline exists for the cell either.
 
 ## Groups per broker ladder (Raft = main, one trial per size)
@@ -134,9 +143,9 @@ Issues: #2646 (the gate), #2243 (groups per broker ladder).
 | 1,000 | Raft (main) | 302 | 12.3 | 32 | 54 | 410 |
 | 2,000 | Raft (main) | 479 | 25.9 | 69 | 104 | - |
 | 4,000 | v0.7.3 | 609 | 187.3 | 127 | 127 | - |
-| 4,000 | Raft (main) | 836 | 63.7 | 129 | 205 | 970 |
+| 4,000 | Raft (main) | 836 | 63.7 | 129 | 205 | 970 (max of survivors, 993,116 kB) |
 | 5,000 | Raft (main) | 982 | 85.6 | 169 | 258 | - |
 
-Members per broker = shards, since three brokers hold RF 3. Linear fit of Raft RSS over the ladder: about 98 MB base plus 0.18 MB per member. v0.7.3 idle CPU is higher than Raft's at every size measured. With one broker killed under load at 4,000 members the survivors peaked at 970 MB (individual peaks 975 and 993 MB); at 1,000, 410 MB.
+Members per broker = shards, since three brokers hold RF 3. Linear fit of Raft RSS over the ladder: about 98 MB base plus 0.18 MB per member. v0.7.3 idle CPU is higher than Raft's at every size measured. With one broker killed under load at 4,000 members the survivors' peak was 993,116 kB, about 970 MB in the table's units (the higher of the two survivors; the other peaked at 975,152 kB); at 1,000, 410 MB. One trial per size.
 
 Not measured by the checked-in trial script: disk before any data and open file descriptors per group, per-group memory with traffic, ack latency under a load spread over every group, and leader recovery time after a broker loss at each ladder size. The 5,000 point is idle only.

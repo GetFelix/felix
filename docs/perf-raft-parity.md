@@ -306,6 +306,10 @@ machines (pd-ssd, us-central1-a). The full report, the raw JSON, the conditions 
 ladder are in `scripts/perf/raft-parity/results/2026-12-05-gcp-c2d16-v0.7.3/`. Ratios are Raft's
 standing, above 1 is better.
 
+Gate: failed against v0.7.3. Failing cells: `rf3-quorum-lat`, `rf3-quorum-tput`, `rf3-leader-tput`, `rf3-fanout` and the single-node `single-quorum-lat`, `single-quorum-tput`, `single-leader-lat`, `single-leader-tput` (informational). `rf3-idle-tput` has no v0.7.3 measurement and `rf3-mqtt-tail` has no Raft measurement in 4 rounds, so neither passes.
+
+The two sides use different loadgens: head's ingest runs a `learn_owners` warm-up before the window and v0.7.3's does not, and the `felix-client` versions differ. If anything this favors Raft. The RF 3 throughput and latency windows had 0 forwarded sends on both sides, so no effect shows, but it is not quantified. Four rounds do not balance the generator box, and failover and every ladder size are single trials.
+
 | cell | verdict | numbers |
 |---|---|---|
 | RF 3 on_commit, batch 1 latency | pass | p50 1.75, p99 1.97, p999 1.99 |
@@ -320,9 +324,8 @@ standing, above 1 is better.
 | single node, Quorum and Leader periodic | fail | throughput 0.85 to 0.89, batch 1 p50 0.91 to 0.94 |
 
 Failover, MQTT, resume and follower tail cannot run against v0.7.3 (its loadgen lacks the
-scenarios), so they ran on Raft only. `rf3-mqtt-tail` did not measure on Raft in any round, and
-`rf3-idle-tput` did not measure on v0.7.3 in any round (no publish succeeded for 30 s with 2,000
-idle groups beside it). The periodic-fsync RF 3 batched cells are a repeatable gap in all four
+scenarios), so they ran on Raft only. The failover loadgen number (first ack after the kill, 0.06 to 1.4 ms) is the gap to the next ack on any shard, not a leader election time, so it is not reported; the raw JSON is in `loadgen-json/`. `rf3-mqtt-tail` did not measure on Raft in any round, and
+`rf3-idle-tput` did not measure on v0.7.3 in any round (its loadgen reported no publish for 30 s with 2,000 idle groups beside it; cause not determined, and v0.7.3's loadgen has no retry for shards still opening). The periodic-fsync RF 3 batched cells are a repeatable gap in all four
 rounds, not noise; their root cause is not measured here.
 
 Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size):
@@ -335,4 +338,4 @@ Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size)
 | 5,000 (idle only) | 982 | 85.6% | not run | not run |
 
 Raft's resident memory fits about 98 MB plus 0.18 MB per member over 100 to 5,000. With one
-broker killed under load at 4,000 members the survivors peaked at 993 MB.
+broker killed under load at 4,000 members the survivors peaked at 993,116 kB (970 MB in the table's units, one trial).
