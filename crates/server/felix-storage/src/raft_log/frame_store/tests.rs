@@ -286,30 +286,51 @@ async fn a_truncation_below_the_first_index_is_refused() {
 }
 
 /// **Each position has an index form and an offset form.** The offset
-/// forms come from the frames themselves, so they follow the log through
-/// appends, a commit, a sync, a purge and a reset.
+/// forms follow the log through appends, a commit, a sync, a purge and a
+/// reset, and read no disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn positions_are_reported_as_indexes_and_as_offsets() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 6).await;
+    // Every entry takes one offset, so each pair is equal. Checked at each
+    // step so a form that lags one move shows.
+    let check = |tail: u64, base: u64, committed: u64, durable: u64| {
+        assert_eq!(RaftStore::tail_index_now(&store), tail, "tail index");
+        assert_eq!(RaftStore::tail_offset_now(&store), tail, "tail offset");
+        assert_eq!(RaftStore::base_index(&store), base, "base index");
+        assert_eq!(RaftStore::base_offset(&store), base, "base offset");
+        assert_eq!(store.committed_next_index(), committed, "committed index");
+        assert_eq!(store.committed_offset(), committed, "committed offset");
+        assert_eq!(store.durable_next_index(), durable, "durable index");
+        assert_eq!(store.durable_offset(), durable, "durable offset");
+        assert_eq!(
+            store.saved_committed_offset(),
+            store.saved_committed_next_index()
+        );
+    };
+    check(0, 0, 0, 0);
+    put(&store, 0, 3).await;
+    check(3, 0, 0, 0);
+    assert_eq!(RaftStore::next_offset_after(&store, 0), 1);
+    assert_eq!(RaftStore::next_offset_after(&store, 2), 3);
+    put(&store, 3, 3).await;
     store.sync().await.expect("sync");
     RaftStore::save_committed(&store, 3, 1)
         .await
         .expect("commit");
-    // Every entry takes one offset, so each pair is equal.
-    assert_eq!(RaftStore::tail_index_now(&store), 6);
-    assert_eq!(RaftStore::tail_offset_now(&store), 6);
-    assert_eq!(store.committed_next_index(), 4);
-    assert_eq!(store.committed_offset(), 4);
-    assert_eq!(store.durable_next_index(), 6);
-    assert_eq!(store.durable_offset(), 6);
-    assert_eq!(RaftStore::next_offset_after(&store, 2), 3);
+    check(6, 0, 4, 6);
+    assert_eq!(RaftStore::next_offset_after(&store, 3), 4);
     assert_eq!(RaftStore::next_offset_after(&store, 5), 6);
 
     store.trim_before(2).await.expect("purge");
-    assert_eq!(RaftStore::base_index(&store), 0);
-    assert_eq!(RaftStore::base_offset(&store), 0);
+    assert_eq!(RaftStore::tail_offset_now(&store), 6);
+    assert_eq!(store.durable_offset(), 6);
+
+    store.reset_to(100, 100).await.expect("reset");
+    check(100, 100, 4, 100);
+    put(&store, 100, 2).await;
+    check(102, 100, 4, 100);
+    assert_eq!(RaftStore::next_offset_after(&store, 100), 101);
 }
 
 /// **A truncation below the commit is refused**, as a record log refuses
