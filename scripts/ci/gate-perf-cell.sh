@@ -25,6 +25,10 @@
 #   FELIX_DURABLE_FSYNC_MODE and FELIX_DURABLE_FSYNC_INTERVAL_MS are passed through to the
 #   brokers as they are.
 #   UP_LOG_DIR=<dir>       keeps the cluster's up.log there, gzipped, win or lose.
+#   CAPTURE_DIR=<dir>      opt-in stall capture (#3666): keeps each broker's log, a 1 s scrape of each
+#                          broker's /metrics while the loadgen runs, the loadgen's output and wall-clock
+#                          start, and a listing of every file left under the brokers' data dirs, in
+#                          <dir>/<side>-<cell>-r<round>/. Off when unset, so normal runs upload nothing extra.
 #   Without ENGINE the side must carry no raft marker, so a baseline that ran on Raft fails.
 #   BROKER_ENV="K=V K2=V2" exported for the brokers only (felix-cluster and its children), not for
 #                          the loadgen. Keys must match ^[A-Z][A-Z0-9_]*$ and values hold no spaces.
@@ -106,7 +110,26 @@ cleanup() {
     kill "$cluster_pid" 2>/dev/null || true
     wait "$cluster_pid" 2>/dev/null || true
   fi
+  [ -z "${scraper_pid:-}" ] || { kill "$scraper_pid" 2>/dev/null || true; wait "$scraper_pid" 2>/dev/null || true; }
+  capture_keep
   rm -rf "$work"
+}
+# Copies what the capture needs out of $work, win or lose. A failure here never changes the exit status.
+capture_keep() {
+  [ -n "${CAPTURE_DIR:-}" ] && [ -d "$work" ] || return 0
+  local out=$CAPTURE_DIR/$side-$cell-r$round
+  mkdir -p "$out" || return 0
+  [ ! -f "$work/up.log" ] || sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | gzip -c > "$out/up.log.gz" || true
+  for f in loadgen.out loadgen.err; do
+    [ ! -f "$work/$f" ] || gzip -c "$work/$f" > "$out/$f.gz" || true
+  done
+  [ ! -d "$work/capture" ] || cp "$work"/capture/* "$out"/ 2>/dev/null || true
+  # Broker logs, named by the directory that holds them (one per node).
+  find "$work" -type f -name broker.log 2>/dev/null | while read -r f; do
+    gzip -c "$f" > "$out/broker-$(basename "$(dirname "$f")").log.gz" || true
+  done
+  # Size and path of every data file, so a follower that is short of the leader shows.
+  find "$work" -type f \( -path '*perf*' -o -name '*.seg' \) -printf '%s %p\n' 2>/dev/null | sed "s#$work/##" | sort -k2 > "$out/data-files.txt" || true
 }
 trap cleanup EXIT
 
@@ -132,6 +155,7 @@ if [ "$round" = 1 ]; then
 fi
 
 session=$work/felix-cluster.json
+scraper_pid=
 brokers=$(jq -r '[.nodes[].client_addr] | join(",")' "$session")
 # Let placement and the first leases settle before measuring.
 sleep 5
@@ -150,12 +174,36 @@ else
   echo "loadgen mode: $side $cell round $round cluster=$use_cluster (CLUSTER=$cluster_mode)"
 fi
 echo "loadgen: $side $cell round $round uses the felix-loadgen built from $(cat "$bin/loadgen.version" 2>/dev/null || echo unknown)"
+if [ -n "${CAPTURE_DIR:-}" ]; then
+  mkdir -p "$work/capture"
+  # The metrics ports are in the table up.log prints: "broker-N <client addr> <metrics addr>".
+  sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | awk '/^broker-[0-9]+ +[0-9.]+:[0-9]+ +[0-9.]+:[0-9]+/ {print $1, $3}' > "$work/capture/metrics-ports.txt"
+  date +%s%3N > "$work/capture/loadgen-start-epoch-ms.txt"
+  (
+    while true; do
+      now=$(date +%s%3N)
+      while read -r node addr; do
+        { echo "# t_ms=$now"; curl -s --max-time 1 "http://$addr/metrics" | grep '^felix_' || true; } >> "$work/capture/metrics-$node.txt"
+      done < "$work/capture/metrics-ports.txt"
+      sleep 1
+    done
+  ) &
+  scraper_pid=$!
+fi
 "$bin/felix-loadgen" --brokers "$brokers" \
   --tenant "$(jq -r .tenant_id "$session")" --namespace "$(jq -r .namespace "$session")" \
   --token "$(jq -r .client_token "$session")" \
   --stream perf --payload-bytes "$payload" --batch "$send_batch" "${load[@]}" \
   --environment "gate-$side-$cell" >"$work/loadgen.out" 2>"$work/loadgen.err" \
   || { tail -20 "$work/loadgen.err"; echo "loadgen failed" >&2; exit 1; }
+if [ -n "$scraper_pid" ]; then
+  # One last scrape after the trial: the counters' final values and the drained state.
+  sleep 2
+  while read -r node addr; do
+    { echo "# t_ms=$(date +%s%3N) final"; curl -s --max-time 2 "http://$addr/metrics" | grep '^felix_' || true; } >> "$work/capture/metrics-$node.txt"
+  done < "$work/capture/metrics-ports.txt"
+  kill "$scraper_pid" 2>/dev/null || true; wait "$scraper_pid" 2>/dev/null || true; scraper_pid=""
+fi
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
 echo "engine check: $side $cell round $round asked for ${engine:-the release default}, $markers shard directories carry the raft marker"
