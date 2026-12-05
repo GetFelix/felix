@@ -2275,7 +2275,8 @@ impl EngineShards for RaftShards {
                     term: status.term,
                     voter_sets,
                     membership_at,
-                    committed_end: acked.map(|last| last.index + 1),
+                    committed_end: acked
+                        .map(|last| felix_replication::raft::offset_after(last.index)),
                     end_term: acked.map(|last| last.term),
                 })
             })
