@@ -447,20 +447,29 @@ fn a_deposed_leaders_read_without_the_barrier_is_reported_stale() {
 #[test]
 fn a_deposed_leaders_group_poll_without_a_read_index_is_reported() {
     use felix_cluster::history::checker::Rule;
-    let config = RaftSimConfig {
-        groups: Some(ClaimsSetting::Leader),
-        stale_group_leader: true,
-        nemesis: Duration::from_secs(20),
-        ..RaftSimConfig::default()
-    };
-    // Seed 3's early leader change leaves a successor serving the group
-    // while the cut-off leader is still asked.
-    let outcome = run_seed(3, config);
-    assert!(
-        outcome.report.has(Rule::GroupNoRegress),
-        "the stale group poll was not reported\n{outcome}"
+    // These unit tests run without `--cfg tokio_unstable`, so a seed does not
+    // replay its interleaving and a given seed reports the stale poll only
+    // some of the time. It takes a seed whose cut-off leader is asked after
+    // its successor serves the group; try seeds until one does.
+    let mut last = None;
+    for seed in 1..=16 {
+        let config = RaftSimConfig {
+            groups: Some(ClaimsSetting::Leader),
+            stale_group_leader: true,
+            nemesis: Duration::from_secs(20),
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
+        if outcome.report.has(Rule::GroupNoRegress) {
+            return;
+        }
+        last = Some(outcome);
+    }
+    panic!(
+        "no seed reported the stale group poll\n{}",
+        last.expect("seeds ran")
     );
-    assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
 }
 
 /// Without the stale knob the same seeds pass both group rules, in both
