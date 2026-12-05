@@ -214,14 +214,12 @@ for how the schedules run.
 
 A Raft group's frame log under `Periodic` or `OnCommit` also starts the
 kernel's writeback every 16 MiB written (`sync_file_range` on Linux, a
-flush elsewhere), and an append that finds about 250 ms of the measured
-sync rate written and not yet synced waits up to 100 ms for a flush. This
-keeps one fsync, a seal's included, from having seconds of writes to push
-out on a slow disk, while openraft's core waits on the append (#3666).
-Writeback is not a sync: it moves no durable bound, so what an
-acknowledgement means does not change. A frame log under `None` does
-neither. See
-`docs/storage-performance.md`, "A Raft log keeps its unsynced backlog small".
+flush elsewhere). This keeps one fsync, a seal's included, from having
+seconds of writes to push out on a slow disk while openraft's core waits on
+the append (#3666). Writeback is not a sync: it moves no durable bound, so
+what an acknowledgement means does not change. A frame log under `None`
+does not do it. See `docs/storage-performance.md`, "A Raft log writes back
+as it fills and never waits long on a seal".
 
 `None` is not "no durability": the data survives a *process* crash, because the
 page cache belongs to the kernel. It does not survive a machine crash or power

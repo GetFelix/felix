@@ -88,14 +88,9 @@ pub const RAFT_LOG_SEAL_CEILING_TOTAL: &str = "felix_storage_raft_log_seal_ceili
 /// Raft log appends that waited at the ceiling as long as they may and then
 /// wrote on past it, the seal still pending.
 pub const RAFT_LOG_CEILING_PASSED_TOTAL: &str = "felix_storage_raft_log_ceiling_passed_total";
-/// Raft log appends that found more unsynced bytes than the log lets build
-/// up and waited briefly for a flush.
-pub const RAFT_LOG_PACED_TOTAL: &str = "felix_storage_raft_log_paced_total";
-/// How long each paced Raft log append waited for a flush, at most 100 ms.
-pub const RAFT_LOG_PACE_WAIT_SECONDS: &str = "felix_storage_raft_log_pace_wait_seconds";
-/// The unsynced bytes at which a Raft log's appends wait for a flush, as the
-/// last log to measure its syncs set it: about 250 ms of their write rate.
-pub const RAFT_LOG_PACE_BYTES: &str = "felix_storage_raft_log_pace_bytes";
+/// How long each Raft log append at the ceiling waited for the seal, at
+/// most 100 ms.
+pub const RAFT_LOG_CEILING_WAIT_SECONDS: &str = "felix_storage_raft_log_ceiling_wait_seconds";
 /// Raft log segment rolls that found no spare segment ready and created the
 /// file under the log's lock.
 pub const RAFT_LOG_ROLL_FALLBACK_TOTAL: &str = "felix_storage_raft_log_roll_fallback_total";
