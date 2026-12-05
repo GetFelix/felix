@@ -60,11 +60,12 @@ METHOD = """\
 # See CONTRIBUTING.md.
 #
 # A cell listed under [<arch>.tolerance_pct] has its own bound in place of the
-# top-level one. aarch64 b1 carries about 400k instructions per message, and
-# the share that scales with how fast the runner runs callgrind does not
-# cancel: eight PR runs gave 408,903 to 419,662 (2.6% apart, median 417,592),
-# and the reps of one run spread up to 4.3%. Every other cell stays at the
-# top-level bound."""
+# top-level one, on both sides: it also widens the improvement check.
+# aarch64 b1 carries about 400k instructions per message, and the share that
+# scales with how fast the runner runs callgrind does not cancel. Measured:
+# 3.6% between runs of one commit (the baseline sits 2.8% above the median of
+# five recent runs), 4.3% between the reps of one run, both tracking the
+# runner's speed. Every other cell stays at the top-level bound."""
 
 
 def load_baseline():
