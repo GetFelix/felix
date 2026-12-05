@@ -296,15 +296,20 @@ the bootstrap listener, behind a separate operator token.
   [Rotating the Raft peer token](/security/hardening/#rotating-the-raft-peer-token).
 - **Empty members do not form a new group** unless told to with
   `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`.
+- **Member incarnations.** Each data directory has an incarnation, and the
+  membership records which one speaks for each member. After a wipe, the
+  member's old process, if it is still running, is refused for votes and
+  appends by every member once the new one rejoins, with no revocation step
+  ([#2911](https://github.com/GetFelix/felix/issues/2911)).
 
 **Open**
 
 - **Token-only groups have no per-member identity.** Without Raft mTLS, every
   member holds the same peer token, and any holder can speak as any member.
-- **No incarnation in the vote record.** A member wiped and rejoined under the
-  same id is told apart from its old self only by issuing a new certificate
-  and revoking the old one
-  ([#2911](https://github.com/GetFelix/felix/issues/2911)).
+- **A stolen member key can claim a fresh incarnation.** Incarnations stop a
+  stale process, which never claims. A process that holds the member's
+  certificate can make up a new incarnation and claim the slot. Revoking the
+  certificate (`FELIX_RAFT_TLS_REVOKED`) is the control for that.
 - **The operator token is a bearer header.** The member it is sent to sees it
   and could replay it until its digest is removed
   ([#2914](https://github.com/GetFelix/felix/issues/2914)).

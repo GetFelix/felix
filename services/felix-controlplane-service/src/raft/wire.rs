@@ -107,9 +107,21 @@ impl From<SnapshotMeta> for types::SnapshotMeta {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Node {
     pub(super) addr: String,
+    /// Left out while unrecorded, so an entry without incarnations is the
+    /// bytes it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) incarnation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retired: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) claims: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +211,9 @@ impl From<&types::Membership> for Membership {
                         *id,
                         Node {
                             addr: node.addr.clone(),
+                            incarnation: node.incarnation.clone(),
+                            retired: node.retired.clone(),
+                            claims: node.claims,
                         },
                     )
                 })
@@ -209,10 +224,20 @@ impl From<&types::Membership> for Membership {
 
 impl From<Membership> for types::Membership {
     fn from(membership: Membership) -> Self {
-        let mut nodes: BTreeMap<u64, openraft::impls::BasicNode> = membership
+        let mut nodes: BTreeMap<u64, types::MemberNode> = membership
             .nodes
             .into_iter()
-            .map(|(id, node)| (id, openraft::impls::BasicNode { addr: node.addr }))
+            .map(|(id, node)| {
+                (
+                    id,
+                    types::MemberNode {
+                        addr: node.addr,
+                        incarnation: node.incarnation,
+                        retired: node.retired,
+                        claims: node.claims,
+                    },
+                )
+            })
             .collect();
         // A voter without a node gets an empty address, as 0.9 gave it, so
         // the constructor has nothing left to refuse.
