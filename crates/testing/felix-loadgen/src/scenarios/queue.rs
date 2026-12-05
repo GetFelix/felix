@@ -133,6 +133,10 @@ pub(crate) async fn queue(
 
     let d = delivery.percentiles();
     let a = measured.poll_ack.percentiles();
+    let (po, ao) = (
+        measured.poll_only.percentiles(),
+        measured.ack_only.percentiles(),
+    );
     report!(
         common,
         "queue drain: delivered = {delivered}/{expected}, redeliveries = {redeliveries}, p50 = {}, p99 = {}, p999 = {}, throughput = {drain_throughput:.1} msg/s",
@@ -149,6 +153,14 @@ pub(crate) async fn queue(
         fmt_us(a.p50_us),
         fmt_us(a.p99_us),
         measured.throughput,
+    );
+    report!(
+        common,
+        "queue phases: poll p50 = {}, p99 = {}; acks after it p50 = {}, p99 = {}",
+        fmt_us(po.p50_us),
+        fmt_us(po.p99_us),
+        fmt_us(ao.p50_us),
+        fmt_us(ao.p99_us),
     );
     Ok(serde_json::json!({
         "scenario": "queue",
@@ -171,6 +183,8 @@ pub(crate) async fn queue(
         "polls": measured.polls,
         "acked_throughput_msg_s": measured.throughput,
         "poll_ack_latency_us": { "p50": a.p50_us, "p99": a.p99_us, "p999": a.p999_us, "max": a.max_us },
+        "poll_phase_us": { "p50": po.p50_us, "p99": po.p99_us },
+        "ack_phase_us": { "p50": ao.p50_us, "p99": ao.p99_us },
         "group_committed": committed,
         "group_tail": tails,
         "group_in_flight": in_flight,
@@ -221,6 +235,8 @@ impl Scope {
 struct Cycle {
     end: Instant,
     took: Duration,
+    /// The poll's own answer time, the first part of `took`.
+    polled: Duration,
     /// Records this cycle was the first to ack.
     acked: u64,
 }
@@ -325,6 +341,7 @@ async fn consume(
             }
         }
 
+        let polled = began.elapsed();
         let mut acks = JoinSet::new();
         let mut acked = 0u64;
         for rec in &records {
@@ -354,6 +371,7 @@ async fn consume(
         report.cycles.push(Cycle {
             end,
             took: end.duration_since(began),
+            polled,
             acked,
         });
     }
@@ -395,6 +413,9 @@ struct Measured {
     /// Cycles that ended after the warmup.
     polls: u64,
     poll_ack: Samples,
+    /// The poll alone, and the acks after it, of the same cycles.
+    poll_only: Samples,
+    ack_only: Samples,
 }
 
 /// Split the cycles at the one that took the acked count to `warmup`. The
@@ -417,9 +438,13 @@ fn measure(started: Instant, cycles: &mut [Cycle], warmup: u64) -> Measured {
         }
     }
     let mut poll_ack = Samples::with_capacity(rest.len());
+    let mut poll_only = Samples::with_capacity(rest.len());
+    let mut ack_only = Samples::with_capacity(rest.len());
     let mut acked = 0;
     for cycle in rest {
         poll_ack.record(cycle.took);
+        poll_only.record(cycle.polled);
+        ack_only.record(cycle.took.saturating_sub(cycle.polled));
         acked += cycle.acked;
     }
     let secs = rest
@@ -429,6 +454,8 @@ fn measure(started: Instant, cycles: &mut [Cycle], warmup: u64) -> Measured {
         throughput: if secs > 0.0 { acked as f64 / secs } else { 0.0 },
         polls: rest.len() as u64,
         poll_ack,
+        poll_only,
+        ack_only,
     }
 }
 

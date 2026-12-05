@@ -568,7 +568,7 @@ mod tests;
 /// A read of a shard this broker leads is refused while its lease has
 /// lapsed: another broker may be leading it, with writes this one never saw.
 fn refuse_read_on_lapse(ingress: Option<&IngressRouter>) -> Result<(), ClientError> {
-    if ingress.is_some_and(|ingress| !ingress.fence().lease_valid()) {
+    if ingress.is_some_and(|ingress| !ingress.lease_valid()) {
         use crate::cluster::lease::metrics;
         metrics::record_refusal(metrics::BOUNDARY_READ);
         return Err(ClientError::from(fence::Fenced::LeaseLapsed));

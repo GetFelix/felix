@@ -26,9 +26,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use felix_replication::controlplane_link::ControlPlaneLink;
+use felix_replication::engine::CommitError;
 use felix_router::{Resolution, ShardRouter, Unavailable};
 
-use crate::shards::lifecycle::Phase;
+use crate::cluster::lease::LeaseState;
+use crate::cluster::lease::metrics as lease_metrics;
 use crate::shards::lifecycle::fence::{FenceGuard, Fenced, ShardFence};
 use crate::shards::routing::hold::MoveHold;
 use crate::shards::{ShardKey, ShardKind};
@@ -160,6 +162,9 @@ pub struct IngressRouter {
     router: Arc<ShardRouter>,
     view: ArcSwap<View>,
     fence: Arc<ShardFence>,
+    /// The broker's control-plane lease, once membership has one. Unset only
+    /// where there is no control plane to grant one.
+    lease: std::sync::OnceLock<Arc<LeaseState>>,
     hold: MoveHold,
     /// Routes for the shards the hybrid does not run. They never reach the
     /// view, so they are asked for first.
@@ -169,6 +174,9 @@ pub struct IngressRouter {
     /// the hook runs, so a hook must not call `publish` itself.
     #[cfg(test)]
     before_publish: std::sync::Mutex<Option<PublishHook>>,
+    /// Tests only: see [`Self::lapse_lease_at_answer`].
+    #[cfg(test)]
+    lapse_at_answer: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -196,11 +204,81 @@ impl IngressRouter {
             router,
             view,
             fence,
+            lease: std::sync::OnceLock::new(),
             hold: MoveHold::disabled(),
             engine_shards: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            lapse_at_answer: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Gate every write on `lease`. Called once, at startup, before any shard
+    /// is served; a second call is ignored.
+    pub fn bind_lease(&self, lease: Arc<LeaseState>) {
+        let _ = self.lease.set(lease);
+    }
+
+    /// The lease bound with [`Self::bind_lease`], if any.
+    pub fn lease(&self) -> Option<&Arc<LeaseState>> {
+        self.lease.get()
+    }
+
+    /// Whether the lease, if one is bound, is valid right now against the
+    /// clock, not the cached admission flag: a write can sit in a queue, or
+    /// the process can be suspended, for longer than the lease had left.
+    pub fn lease_valid(&self) -> bool {
+        self.lease.get().is_none_or(|lease| lease.is_valid_now())
+    }
+
+    /// Refuse unless the lease is valid, whatever the shard's writes need.
+    /// Group state is acknowledged on the leader alone, so a deposed leader
+    /// taking it without the lease would lose it at the failover.
+    pub fn require_lease(&self) -> Result<(), Fenced> {
+        if self.lease_valid() {
+            return Ok(());
+        }
+        lease_metrics::record_refusal(lease_metrics::BOUNDARY_COMMIT);
+        Err(Fenced::LeaseLapsed)
+    }
+
+    /// Enter the shard's write fence for a write admitted at `generation`,
+    /// then check the lease; see [`ShardFence::admit`].
+    pub(crate) fn admit(&self, key: &ShardKey, generation: u64) -> Result<FenceGuard, Fenced> {
+        let guard = self.fence.admit(key, generation)?;
+        self.require_lease()?;
+        Ok(guard)
+    }
+
+    /// Refuse to acknowledge a write once the lease has lapsed, read against
+    /// the clock. The write may already be in the log, so the refusal
+    /// reports its outcome as unknown.
+    pub(crate) fn answer_lease(&self) -> Result<(), CommitError> {
+        #[cfg(test)]
+        if self
+            .lapse_at_answer
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(lease) = self.lease.get()
+        {
+            lease.surrender();
+        }
+        if self.lease_valid() {
+            return Ok(());
+        }
+        lease_metrics::record_refusal(lease_metrics::BOUNDARY_ACK);
+        Err(CommitError::LeadershipLost {
+            what: "write",
+            detail: "this broker's control-plane lease lapsed",
+        })
+    }
+
+    /// Surrender the bound lease when the next answer reads it, so a test
+    /// can lapse it after a write is done and before it is answered.
+    #[cfg(test)]
+    pub(crate) fn lapse_lease_at_answer(&self) {
+        self.lapse_at_answer
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Route the shards `engine_shards` runs by what it says. Only the first
@@ -524,7 +602,7 @@ impl IngressRouter {
             let view = self.view.load();
             let dispatch = self.dispatch_in(&view, key);
             let moving = match &dispatch {
-                Dispatch::Local { generation } => match self.fence.admit(key, *generation) {
+                Dispatch::Local { generation } => match self.admit(key, *generation) {
                     Ok(fenced) => {
                         return (
                             settled(held, dispatch),
@@ -544,7 +622,7 @@ impl IngressRouter {
                 Dispatch::Unavailable(Reason::Moving) => true,
                 // The write waits for a takeover as it waits out a move,
                 // rather than failing the cut-over it arrived at.
-                Dispatch::Unavailable(Reason::NotReady) => self.taking_over(key),
+                Dispatch::Unavailable(Reason::NotReady) => false,
                 // The leader named here is fenced and will not take it,
                 // whether this broker would forward to it or cannot reach it.
                 _ => draining(&view, key),
@@ -598,9 +676,7 @@ impl IngressRouter {
                         }
                 }
                 None => generation > 0 || incarnation.is_some(),
-            } || (self.dispatch_in(&view, key)
-                == Dispatch::Unavailable(Reason::NotReady)
-                && self.taking_over(key));
+            };
             if !unsettled {
                 if let Some(hold) = held {
                     hold::Held::settled(hold);
@@ -621,18 +697,6 @@ impl IngressRouter {
                 return;
             }
         }
-    }
-
-    /// Whether this broker has just taken `key` and is opening it, which
-    /// usually takes a round trip. `Active` too: the lifecycle opens the shard
-    /// a moment before the servable set that says so is published.
-    /// Not an open held for a retry (it keeps its error): that waits for
-    /// descriptors to free up, which is no round trip, so it is refused now.
-    fn taking_over(&self, key: &ShardKey) -> bool {
-        self.fence.phase_of(key).is_some_and(|record| {
-            matches!(record.phase, Phase::Opening | Phase::Active)
-                && !(record.phase == Phase::Opening && record.error.is_some())
-        })
     }
 
     fn dispatch_in(&self, view: &View, key: &ShardKey) -> Dispatch {
@@ -975,8 +1039,6 @@ pub trait EngineShards: Send + Sync {
 /// used together, and only in the order this feed applies them.
 pub struct FeedState {
     pub ownership: Arc<tokio::sync::RwLock<crate::shards::watch::ShardOwnership>>,
-    pub lifecycle: Arc<tokio::sync::Mutex<crate::shards::lifecycle::ShardLifecycle>>,
-    pub store: Arc<dyn crate::shards::lifecycle::ShardStore>,
     pub ingress: Arc<IngressRouter>,
     /// Refreshed on the same tick as the catalog it is derived from, so what a
     /// client is told and what this broker forwards to cannot come from
@@ -1047,8 +1109,6 @@ pub fn spawn_feed<L: ControlPlaneLink>(
 ) -> tokio::task::JoinHandle<()> {
     let FeedState {
         ownership,
-        lifecycle,
-        store,
         ingress,
         client_endpoints,
         assignments_changed,
@@ -1090,9 +1150,6 @@ pub fn spawn_feed<L: ControlPlaneLink>(
         }
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The assignments the last pass applied, to tell which are new.
-        let mut applied = HashMap::default();
-        let mut published_priors = HashMap::default();
         loop {
             // Ends with an error once there is no refresher, which disables
             // the branch rather than waking the loop.
@@ -1109,11 +1166,10 @@ pub fn spawn_feed<L: ControlPlaneLink>(
             let joint = joint_fence
                 .as_ref()
                 .is_some_and(|fleet| fleet.supports(felix_common::fleet::JOINT_FENCE));
-            let (mut assignments, renewals, priors, as_of, checkpoint) = {
+            let (mut assignments, priors, as_of, checkpoint) = {
                 let owned = ownership.read().await;
                 (
                     owned.assignments().clone(),
-                    owned.renewals().clone(),
                     if joint {
                         owned.priors()
                     } else {
@@ -1132,38 +1188,12 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 None => Taken::new(),
             };
             // After the Raft engine took the durable ones, so only in-memory
-            // shards are left to take. None of them reaches the lifecycle
-            // below.
+            // shards are left to take.
             let in_memory = match &engine_shards {
                 Some(_) => take_stream_shards(&mut assignments),
                 None => HashMap::default(),
             };
 
-            // Shards new to this pass are routed as they open, not when the
-            // whole pass is done: a bulk create opens hundreds one after
-            // another. Only additions: every other route and its priors stay
-            // as last published, and only a fence's own publish stops a shard
-            // being served, until the pass has applied its changes. Not
-            // before the first catalog, which
-            // would publish every remote shard without an address.
-            let mut early = EarlyRoutes {
-                ingress: &ingress,
-                catalog: &catalog.nodes,
-                published_priors: &published_priors,
-                local: ingress.local_node_id(),
-                assignments: (!reads_catalog || !catalog.nodes.is_empty())
-                    .then(|| early_assignments(&applied, &assignments, &priors))
-                    .flatten(),
-                last: None,
-            };
-            crate::shards::lifecycle::reconcile_reporting(
-                &lifecycle,
-                store.as_ref(),
-                &assignments,
-                &renewals,
-                &mut early,
-            )
-            .await;
             if let Some(engine) = &engine_shards {
                 engine.serve_memory(&in_memory).await;
                 // Routed like any other shard, so every broker forwards to
@@ -1178,33 +1208,23 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 }
             }
 
-            // Read after reconcile, so an open that just finished is included:
-            // publishing the routes first would advertise this node as the
-            // owner of a shard it has not opened. Held through the publish: a
-            // fence publishes under this lock too, and one finishing between
-            // the read and the publish would be undone until the next pass.
             let table = routing_table_from(&assignments, &catalog.nodes)
-                .with_priors(priors.clone())
+                .with_priors(priors)
                 .with_placed_elsewhere(
                     taken
                         .iter()
                         .map(|(key, routing)| (to_router_key(key), *routing)),
                 );
-            {
-                let owned = lifecycle.lock().await;
-                ingress.publish(table, &catalog.nodes, owned.servable());
-            }
-            published_priors = priors;
+            ingress.publish(table, &catalog.nodes, ServableShards::default());
             crate::shards::watch::metrics::set_catalog_nodes(catalog.nodes.len());
             // After the publish, so a lease held back for the routes serves
             // only on routes at least as new as the renewal.
-            if let (Some(lease), Some(as_of)) = (ingress.fence().lease(), as_of) {
+            if let (Some(lease), Some(as_of)) = (ingress.lease(), as_of) {
                 lease.routes_current(as_of, checkpoint);
             }
             if woken {
                 routes_changed.notify_one();
             }
-            applied = assignments;
         }
     })
 }
@@ -1269,120 +1289,6 @@ async fn refresh_catalog<L: ControlPlaneLink>(
             }
         }
         first = false;
-    }
-}
-
-/// The last applied assignments with this pass's new shards added, those new
-/// shards' keys, and their priors; `None` when the pass names none.
-fn early_assignments(
-    applied: &HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    assignments: &HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    priors: &HashMap<felix_router::ShardKey, felix_router::PriorSet>,
-) -> Option<EarlyAdditions> {
-    let added: HashMap<_, _> = assignments
-        .iter()
-        .filter(|(key, _)| !applied.contains_key(*key))
-        .map(|(key, assignment)| (key.clone(), assignment.clone()))
-        .collect();
-    if added.is_empty() {
-        return None;
-    }
-    let priors = added
-        .keys()
-        .map(to_router_key)
-        .filter_map(|key| priors.get(&key).map(|prior| (key, prior.clone())))
-        .collect();
-    let added_keys = added.keys().cloned().collect();
-    let mut routes = applied.clone();
-    routes.extend(added);
-    Some(EarlyAdditions {
-        routes,
-        added: added_keys,
-        priors,
-    })
-}
-
-/// What a pass routes early: the last applied assignments with the new shards
-/// added.
-struct EarlyAdditions {
-    routes: HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
-    /// The new shards in `routes`.
-    added: felix_common::random::HashSet<ShardKey>,
-    /// The new shards' priors.
-    priors: HashMap<felix_router::ShardKey, felix_router::PriorSet>,
-}
-
-/// The view a reconcile pass publishes while it is still opening shards: the
-/// live one, plus each new shard's route and every shard that now serves at
-/// the generation routed here.
-struct EarlyRoutes<'a> {
-    ingress: &'a IngressRouter,
-    catalog: &'a HashMap<String, felix_router::NodeRef>,
-    /// The priors of the last end-of-pass publish.
-    published_priors: &'a HashMap<felix_router::ShardKey, felix_router::PriorSet>,
-    /// This broker's node id.
-    local: &'a str,
-    /// `None` when there is nothing to add.
-    assignments: Option<EarlyAdditions>,
-    last: Option<tokio::time::Instant>,
-}
-
-/// How often a pass republishes while it opens shards. Each publish rebuilds
-/// the whole table, so a pass opening hundreds does not do it per shard.
-const EARLY_PUBLISH_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
-
-impl crate::shards::lifecycle::PassProgress for EarlyRoutes<'_> {
-    fn due(&self) -> bool {
-        self.assignments.is_some()
-            && self
-                .last
-                .is_none_or(|last| last.elapsed() >= EARLY_PUBLISH_EVERY)
-    }
-
-    /// The pass's own publish at the end follows regardless, so one skipped
-    /// here is only late.
-    fn opened(&mut self, servable: ServableShards) {
-        let Some(early) = &self.assignments else {
-            return;
-        };
-        self.last = Some(tokio::time::Instant::now());
-        // Start from what is live, not from the last end-of-pass publish: a
-        // fence finishing mid-pass publishes the servable set on its own, and
-        // that adds and removes shards. Add every shard now serving at the
-        // generation routed here; other removals wait for the pass's end.
-        let mut early_servable = self.ingress.view.load().servable.clone();
-        early_servable.extend(servable.into_iter().filter(|(key, generation)| {
-            early
-                .routes
-                .get(key)
-                .is_some_and(|assignment| assignment.generation == *generation)
-        }));
-        // A new shard this broker leads is routed once it serves, not when it
-        // is named: replication starts shipping and fencing every led route it
-        // sees, and hundreds of shards still opening would hold its pass
-        // slots while their followers open copies, starving shards that
-        // already take writes.
-        // Filtered as the table is built, not by copying the map: this runs
-        // under the lifecycle lock, and the map holds every shard (#2133).
-        let routes = early.routes.iter().filter(|(key, assignment)| {
-            let waiting = early.added.contains(*key)
-                && assignment.leader == self.local
-                && early_servable.get(*key) != Some(&assignment.generation);
-            !waiting
-        });
-        let mut priors = self.published_priors.clone();
-        priors.extend(
-            early
-                .priors
-                .iter()
-                .map(|(key, prior)| (key.clone(), prior.clone())),
-        );
-        self.ingress.publish(
-            routing_table_of(routes.map(|(_, assignment)| assignment), self.catalog)
-                .with_priors(priors),
-            self.catalog,
-            early_servable,
-        );
     }
 }
 

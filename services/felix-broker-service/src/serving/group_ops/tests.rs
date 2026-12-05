@@ -182,7 +182,7 @@ async fn an_ack_after_the_lease_lapses_is_refused() {
 async fn an_ack_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
     let (leader, publish_ctx) = claimed_one().await;
     let _lease = leader.hold_lease();
-    leader.ingress.fence().lapse_lease_at_answer();
+    leader.ingress.lapse_lease_at_answer();
 
     let unknown = settle(
         &leader.broker,

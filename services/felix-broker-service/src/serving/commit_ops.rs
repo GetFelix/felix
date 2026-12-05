@@ -539,7 +539,7 @@ pub(crate) fn refuse_read_without_lease(publish_ctx: &PublishContext) -> Result<
     if publish_ctx
         .ingress
         .as_deref()
-        .is_some_and(|ingress| !ingress.fence().lease_valid())
+        .is_some_and(|ingress| !ingress.lease_valid())
     {
         return Err(ClientError::from(fence::Fenced::LeaseLapsed));
     }

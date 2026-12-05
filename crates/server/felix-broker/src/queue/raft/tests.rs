@@ -69,6 +69,9 @@ struct FakeState {
     /// The next proposal is refused while this member still leads, as
     /// openraft refuses one it provably did not append.
     refuse_next: bool,
+    /// The next proposal fails with an unknown outcome, as one that may
+    /// still commit.
+    unsettle_next: bool,
     /// The entries of each proposal, in the order proposed.
     proposals: Vec<Vec<GroupOp>>,
     applied: Vec<(GroupEntry, Folded)>,
@@ -170,6 +173,12 @@ impl GroupConsensus for Fake {
         let mut state = self.state.lock();
         if std::mem::take(&mut state.new_term_before_propose) {
             state.new_term();
+        }
+        if std::mem::take(&mut state.unsettle_next) {
+            return Err(BrokerError::WriteUnsettled {
+                timed_out: false,
+                detail: "test".into(),
+            });
         }
         if term != state.term() || std::mem::take(&mut state.refuse_next) {
             return Err(BrokerError::StateNotReadable(NotReadable::Refused));
@@ -1239,6 +1248,298 @@ async fn out_of_order_acks_commit_together() {
         .map(|s| s.acked.iter().copied().collect())
         .unwrap_or_default();
     assert_eq!(acked, vec![1, 2]);
+}
+
+/// Acks that wait for the slot together are one proposal, not one each, and
+/// the cursor still moves over exactly the records that were acked.
+#[tokio::test]
+async fn acks_waiting_for_the_slot_are_written_together() {
+    let fx = fixture(5);
+    publish(&fx.log, 4).await;
+    assert_eq!(fx.poll(G, 4).await.expect("poll"), vec![0, 1, 2, 3]);
+    let k = key(G);
+    let cell = Arc::clone(&fx.groups.slots.lock().slots.get(&k).expect("slot").cell);
+    let held = cell.lock_owned().await;
+    let before = fx.fake().state.lock().next_index;
+    let waiting = || {
+        fx.groups
+            .slots
+            .lock()
+            .slots
+            .get(&k)
+            .map_or(0, |slot| slot.acks.lock().len())
+    };
+    let release = async {
+        while waiting() < 4 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+    };
+    let ((three, zero, two, one), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                fx.groups.ack(&k, 3, later()),
+                fx.groups.ack(&k, 0, later()),
+                fx.groups.ack(&k, 2, later()),
+                fx.groups.ack(&k, 1, later()),
+            )
+        },
+        release,
+    );
+    for answer in [three, zero, two, one] {
+        answer.expect("ack");
+    }
+    let written = fx.fake().state.lock().next_index - before;
+    assert_eq!(written, 1, "each ack wrote its own entry");
+    assert_eq!(fx.cursor(G), Some(4));
+}
+
+/// The slot's cell, to hold it while acks queue.
+fn slot_cell(fx: &Fixture, key: &GroupKey) -> Arc<Mutex<Option<Tracked>>> {
+    Arc::clone(&fx.groups.slots.lock().slots.get(key).expect("slot").cell)
+}
+
+/// Acks queued on the group's slot.
+fn queued(fx: &Fixture, key: &GroupKey) -> usize {
+    fx.groups
+        .slots
+        .lock()
+        .slots
+        .get(key)
+        .map_or(0, |slot| slot.acks.lock().len())
+}
+
+/// Hold the slot until `n` acks wait for it, then let go.
+async fn release_when_queued(
+    fx: &Fixture,
+    key: &GroupKey,
+    n: usize,
+    held: OwnedMutexGuard<Option<Tracked>>,
+) {
+    while queued(fx, key) < n {
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+}
+
+fn entries_since(fx: &Fixture, before: u64) -> u64 {
+    fx.fake().state.lock().next_index - before
+}
+
+/// A refused ack in a batch is its own answer: the others still write, as
+/// one proposal.
+#[tokio::test]
+async fn a_refused_ack_does_not_take_the_batch_with_it() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    let before = fx.fake().state.lock().next_index;
+    let ((zero, never, one), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                fx.groups.ack(&k, 0, later()),
+                // Never handed out.
+                fx.groups.ack(&k, 2, later()),
+                fx.groups.ack(&k, 1, later()),
+            )
+        },
+        release_when_queued(&fx, &k, 3, held),
+    );
+    zero.expect("ack 0");
+    one.expect("ack 1");
+    never.expect_err("ack of a record nobody was given");
+    assert_eq!(fx.cursor(G), Some(2));
+    assert_eq!(
+        entries_since(&fx, before),
+        1,
+        "the acks wrote an entry each"
+    );
+}
+
+/// The ack that takes the slot is the refused one: it gets its error, and
+/// the others are asked again and written together.
+#[tokio::test]
+async fn a_refused_caller_gets_its_error_and_the_rest_are_written() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    let before = fx.fake().state.lock().next_index;
+    let ((never, zero, one), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                // First in line, so it takes the slot. Never handed out.
+                fx.groups.ack(&k, 2, later()),
+                fx.groups.ack(&k, 0, later()),
+                fx.groups.ack(&k, 1, later()),
+            )
+        },
+        release_when_queued(&fx, &k, 3, held),
+    );
+    never.expect_err("ack of a record nobody was given");
+    zero.expect("ack 0");
+    one.expect("ack 1");
+    assert_eq!(fx.cursor(G), Some(2));
+    assert_eq!(
+        entries_since(&fx, before),
+        1,
+        "the acks wrote an entry each"
+    );
+}
+
+/// A stale ack of a redriven record in a batch is the only one refused
+/// (#3653). The redriven record is still owed.
+#[tokio::test]
+async fn a_stale_redriven_ack_in_a_batch_is_the_only_one_refused() {
+    let fx = fixture(1);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    fx.groups.nack(&key(G), 0, later()).await.expect("nack");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![1]);
+    assert!(
+        fx.groups
+            .redrive(&key(G), 0, later())
+            .await
+            .expect("redrive")
+    );
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    let ((stale, fine), ()) = tokio::join!(
+        async { tokio::join!(fx.groups.ack(&k, 0, later()), fx.groups.ack(&k, 1, later())) },
+        release_when_queued(&fx, &k, 2, held),
+    );
+    assert!(matches!(
+        stale,
+        Err(BrokerError::GroupClaimLapsed { offset: 0 })
+    ));
+    fine.expect("ack 1");
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+}
+
+/// A new leader cuts the batch's proposal: no ack in it is answered OK.
+#[tokio::test]
+async fn a_leader_change_mid_batch_answers_no_ack_ok() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    fx.fake()
+        .closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let cut = async {
+        release_when_queued(&fx, &k, 3, held).await;
+        while fx.fake().state.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        fx.fake().new_term();
+        open(fx.fake());
+    };
+    let ((zero, one, two), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                fx.groups.ack(&k, 0, later()),
+                fx.groups.ack(&k, 1, later()),
+                fx.groups.ack(&k, 2, later()),
+            )
+        },
+        cut,
+    );
+    assert!(
+        zero.is_err() && one.is_err() && two.is_err(),
+        "a cut ack answered OK: {zero:?} {one:?} {two:?}"
+    );
+    assert_eq!(fx.cursor(G), Some(0));
+}
+
+/// A proposal that may still commit is unknown to every ack in it, not a
+/// refusal.
+#[tokio::test]
+async fn a_batch_whose_write_may_commit_is_unknown_to_every_ack() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    fx.set(|state| state.unsettle_next = true);
+    let ((zero, one, two), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                fx.groups.ack(&k, 0, later()),
+                fx.groups.ack(&k, 1, later()),
+                fx.groups.ack(&k, 2, later()),
+            )
+        },
+        release_when_queued(&fx, &k, 3, held),
+    );
+    for answer in [zero, one, two] {
+        assert!(
+            matches!(answer, Err(BrokerError::WriteUnsettled { .. })),
+            "answered {answer:?}"
+        );
+    }
+}
+
+/// An ack whose future is dropped while it waits leaves the queue, so a
+/// later ack does not write it.
+#[tokio::test]
+async fn a_dropped_ack_is_not_written_by_a_later_one() {
+    let fx = fixture(5);
+    publish(&fx.log, 2).await;
+    assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    let gone = tokio::time::timeout(Duration::from_millis(50), fx.groups.ack(&k, 0, later())).await;
+    assert!(gone.is_err(), "the ack should still be waiting");
+    assert_eq!(queued(&fx, &k), 0, "the dropped ack stayed queued");
+    drop(held);
+    fx.groups.ack(&k, 1, later()).await.expect("ack 1");
+    let written = fx.fake().state.lock().proposals.last().cloned();
+    assert_eq!(
+        written.map(|ops| ops.len()),
+        Some(1),
+        "the later ack wrote the dropped one too"
+    );
+    assert_eq!(fx.cursor(G), Some(0));
+}
+
+/// An ack a holder of the slot took, whose holder then vanished, is not
+/// answered with the refusal of the slot: it may have been written.
+#[tokio::test]
+async fn an_ack_taken_by_a_vanished_holder_is_unknown() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
+    let k = key(G);
+    let held = slot_cell(&fx, &k).lock_owned().await;
+    let vanish = async {
+        while queued(&fx, &k) < 1 {
+            tokio::task::yield_now().await;
+        }
+        // The holder took the queue and was dropped before it answered.
+        let taken = std::mem::take(
+            &mut *fx
+                .groups
+                .slots
+                .lock()
+                .slots
+                .get(&k)
+                .expect("slot")
+                .acks
+                .lock(),
+        );
+        drop(taken);
+        fx.groups.fences.lock().insert(shard_id(&k), 1);
+        drop(held);
+    };
+    let (answer, ()) = tokio::join!(fx.groups.ack(&k, 0, later()), vanish);
+    assert!(
+        matches!(answer, Err(BrokerError::WriteUnsettled { .. })),
+        "answered {answer:?}"
+    );
 }
 
 /// Acks waiting outside the slot are cut by a new leader: neither is
