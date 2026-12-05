@@ -492,3 +492,31 @@ fn a_group_run_passes_the_group_rules() {
         }
     }
 }
+
+/// A member that loses a term steps its groups down, and a clean run aims
+/// some polls at a leader that was deposed, which refuses them: the group
+/// rules still pass. Without the fence a lost term leaves the groups
+/// untouched, and without the aimed polls a read index that stopped refusing
+/// would go unseen in a clean run.
+#[test]
+fn a_clean_group_run_steps_down_lost_terms_and_polls_deposed_leaders() {
+    use felix_cluster::history::checker::Rule;
+    let (mut step_downs, mut deposed_polls) = (0, 0);
+    for seed in [1, 3, 5] {
+        let config = RaftSimConfig {
+            groups: Some(ClaimsSetting::Leader),
+            nemesis: Duration::from_secs(20),
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
+        assert!(!outcome.report.has(Rule::GroupNoRegress), "{outcome}");
+        step_downs += outcome.group_fence.step_downs;
+        deposed_polls += outcome.group_fence.deposed_polls;
+    }
+    assert!(step_downs > 0, "no member stepped its groups down");
+    assert!(
+        deposed_polls > 0,
+        "no clean poll was aimed at a deposed leader"
+    );
+}

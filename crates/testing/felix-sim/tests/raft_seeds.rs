@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use felix_cluster::history::checker::regress_coverage;
 use felix_cluster::history::model::Action;
 use felix_sim::raft::{ClaimsSetting, Clocks, Disks, RaftOutcome, RaftSimConfig, run_seed};
 use felix_sim::run::first_difference;
@@ -40,6 +41,9 @@ const MIN_FAULTS: usize = 4;
 // A run with groups: what two clients per shard are handed and ack.
 const MIN_GROUP_DELIVERIES: usize = 300;
 const MIN_GROUP_ACKS: usize = 200;
+// Records the no-regress rule judged. Seed 1 judged 3103 and 1661 in the two
+// claim settings; the floor sits well below that.
+const MIN_GROUP_JUDGED: usize = 100;
 
 /// Why `outcome` checked too little to mean anything, if it did.
 fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
@@ -132,10 +136,16 @@ fn vacuous_groups(outcome: &RaftOutcome, shards: u32) -> Option<String> {
             )
         })
         .count();
+    let covered = regress_coverage(&outcome.history);
     if delivered < MIN_GROUP_DELIVERIES {
         Some(format!("{delivered} group deliveries"))
     } else if acked < MIN_GROUP_ACKS {
         Some(format!("{acked} group acks"))
+    } else if covered.judged < MIN_GROUP_JUDGED {
+        Some(format!(
+            "the no-regress rule judged {} of {} records ({} reached by the ack chain)",
+            covered.judged, covered.records, covered.chained
+        ))
     } else if groups.drained.len() < shards as usize {
         Some(format!(
             "{} of {shards} groups drained",
@@ -559,4 +569,30 @@ fn raft_runtime_seeds() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The twin of rule 24 on a pinned seed: a deposed leader that serves polls
+/// with no read index hands out records its successor's acks already passed,
+/// and the no-regress rule reports it. The unit twin tries 16 seeds, since
+/// without a seeded `select!` a seed reports it only some of the time; here a
+/// seed replays, so one that reports it always does.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_3_reports_a_group_poll_with_no_read_index() {
+    use felix_cluster::history::checker::Rule;
+    let config = RaftSimConfig {
+        groups: Some(ClaimsSetting::Leader),
+        stale_group_leader: true,
+        nemesis: Duration::from_secs(20),
+        ..RaftSimConfig::default()
+    };
+    let outcome = run_seed(3, config);
+    assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
+    assert!(
+        outcome.report.has(Rule::GroupNoRegress),
+        "the stale poll was not reported\n{outcome}"
+    );
 }

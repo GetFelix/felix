@@ -38,30 +38,24 @@ pub(super) fn check(history: &History, out: &mut Vec<Violation>) {
             _ => None,
         })
         .collect();
-    let names: BTreeSet<&GroupName> = groups
-        .ops
-        .iter()
-        .map(|op| &op.group)
-        .chain(groups.drained.keys())
-        .collect();
-    for name in names {
-        let (Some(spec), Some(final_read)) = (
-            history.lists.get(&name.list),
-            history.final_reads.get(&name.list),
-        ) else {
+    for name in checked_groups(history) {
+        let Some(data) = list_data(history, name) else {
             continue;
         };
-        if spec.consistency != Consistency::Quorum {
-            continue;
-        }
-        let data: Vec<(u64, u64)> = final_read
-            .iter()
-            .filter(|e| e.offset >= spec.base)
-            .map(|e| (e.offset, e.value))
-            .collect();
         no_loss(history, name, &data, &acknowledged, out);
         no_regress(history, name, &data, out);
     }
+}
+
+/// Every group the history names, in order.
+fn checked_groups(history: &History) -> BTreeSet<&GroupName> {
+    history
+        .groups
+        .ops
+        .iter()
+        .map(|op| &op.group)
+        .chain(history.groups.drained.keys())
+        .collect()
 }
 
 /// Offsets this group's polls handed out at any time.
@@ -107,39 +101,116 @@ fn no_loss(
     }
 }
 
-fn no_regress(history: &History, name: &GroupName, data: &[(u64, u64)], out: &mut Vec<Violation>) {
-    let ops = history.groups.ops.iter().filter(|op| &op.group == name);
-    // When each offset's first ack was answered.
-    let mut acked: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut resets: Vec<(u64, u64)> = Vec::new();
-    for op in ops.clone() {
-        match &op.action {
-            GroupAction::Settle {
-                offset,
-                settle: Settle::Ack,
-                outcome: GroupOutcome::Ok,
-            } => {
-                acked
-                    .entry(*offset)
-                    .and_modify(|at| *at = (*at).min(op.complete))
-                    .or_insert(op.complete);
-            }
-            GroupAction::Reset { outcome } if *outcome != GroupOutcome::Fail => {
-                resets.push((op.invoke, op.complete));
-            }
-            _ => {}
-        }
+/// How far the answered-ack chain G2 reasons from reaches in a group's
+/// history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegressCoverage {
+    /// Records of the final read at or above the list's base.
+    pub records: usize,
+    /// Records, from the lowest, the chain reaches: each was acked, or had an
+    /// ack of unknown outcome. A record past the chain's end is never judged.
+    pub chained: usize,
+    /// Records of the chain whose own ack was answered, so a later delivery
+    /// of one is judged.
+    pub judged: usize,
+}
+
+/// What G2 covered in `history`, summed over its groups.
+pub fn regress_coverage(history: &History) -> RegressCoverage {
+    let mut total = RegressCoverage::default();
+    for name in checked_groups(history) {
+        let Some(data) = list_data(history, name) else {
+            continue;
+        };
+        let chain = answered_chain(history, name, &data);
+        total.records += data.len();
+        total.chained += chain.chained;
+        total.judged += chain.finished.len();
     }
-    // The time by which an offset and every record below it were acked.
-    let mut finished: BTreeMap<u64, u64> = BTreeMap::new();
+    total
+}
+
+/// The offsets and values of `name`'s list, when it is one the group rules
+/// judge.
+fn list_data(history: &History, name: &GroupName) -> Option<Vec<(u64, u64)>> {
+    let (spec, final_read) = (
+        history.lists.get(&name.list)?,
+        history.final_reads.get(&name.list)?,
+    );
+    (spec.consistency == Consistency::Quorum).then(|| {
+        final_read
+            .iter()
+            .filter(|e| e.offset >= spec.base)
+            .map(|e| (e.offset, e.value))
+            .collect()
+    })
+}
+
+struct Chain {
+    /// Per record whose own ack was answered: the time by which it and every
+    /// lower record had been acked, or maybe acked.
+    finished: BTreeMap<u64, u64>,
+    chained: usize,
+}
+
+/// Walk `data` from the lowest offset while each record was acked. An ack
+/// that timed out counts for the records above it, since it may have
+/// committed, but never for its own record: the broker may not have heard it.
+fn answered_chain(history: &History, name: &GroupName, data: &[(u64, u64)]) -> Chain {
+    // When each offset's first ack was answered, and when one of unknown
+    // outcome gave up.
+    let mut acked: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut maybe: BTreeMap<u64, u64> = BTreeMap::new();
+    for op in history.groups.ops.iter().filter(|op| &op.group == name) {
+        let GroupAction::Settle {
+            offset,
+            settle: Settle::Ack,
+            outcome,
+        } = &op.action
+        else {
+            continue;
+        };
+        let seen = match outcome {
+            GroupOutcome::Ok => &mut acked,
+            GroupOutcome::Info => &mut maybe,
+            GroupOutcome::Fail => continue,
+        };
+        seen.entry(*offset)
+            .and_modify(|at| *at = (*at).min(op.complete))
+            .or_insert(op.complete);
+    }
+    let mut chain = Chain {
+        finished: BTreeMap::new(),
+        chained: 0,
+    };
     let mut so_far = 0;
     for &(offset, _) in data {
-        let Some(&at) = acked.get(&offset) else {
-            break;
+        let (at, answered) = match (acked.get(&offset), maybe.get(&offset)) {
+            (Some(&at), _) => (at, true),
+            (None, Some(&at)) => (at, false),
+            (None, None) => break,
         };
         so_far = so_far.max(at);
-        finished.insert(offset, so_far);
+        chain.chained += 1;
+        if answered {
+            chain.finished.insert(offset, so_far);
+        }
     }
+    chain
+}
+
+fn no_regress(history: &History, name: &GroupName, data: &[(u64, u64)], out: &mut Vec<Violation>) {
+    let ops = history.groups.ops.iter().filter(|op| &op.group == name);
+    let resets: Vec<(u64, u64)> = ops
+        .clone()
+        .filter_map(|op| match &op.action {
+            GroupAction::Reset { outcome } if *outcome != GroupOutcome::Fail => {
+                Some((op.invoke, op.complete))
+            }
+            _ => None,
+        })
+        .collect();
+    let finished = answered_chain(history, name, data).finished;
     let mut reported = BTreeSet::new();
     for op in ops {
         for delivery in op.delivered() {

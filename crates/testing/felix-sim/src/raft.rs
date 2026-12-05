@@ -230,6 +230,19 @@ pub struct RaftOutcome {
     /// What each member's live subscribers were handed, in delivery order.
     pub deliveries: Vec<Delivery>,
     pub power: PowerCounts,
+    /// How often a member's groups stepped down on losing a term, and handed
+    /// their leader-held claims over before a planned transfer. Zero in a run
+    /// without groups.
+    pub group_fence: GroupFence,
+}
+
+/// How often the engine's calls reached the groups' fence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupFence {
+    pub step_downs: usize,
+    pub hand_overs: usize,
+    /// Clean-run group polls aimed at a leader that had been deposed.
+    pub deposed_polls: usize,
 }
 
 /// What the power cuts of a run did, so a run shows they were injected.
@@ -435,7 +448,7 @@ struct Member {
     engine: RaftEngine,
     broker: Broker,
     /// The consumer groups of its shards, as the service reads them.
-    groups: RaftGroups<groups::GroupsOnRaft>,
+    groups: Arc<RaftGroups<groups::GroupsOnRaft>>,
     /// Per shard: the broker's stream and the Raft log under it.
     streams: Vec<StreamHandle>,
     logs: Vec<FrameStore>,
@@ -586,6 +599,8 @@ struct Opening<'a> {
     run: Option<bool>,
     /// See [`RaftSimConfig::stale_group_leader`].
     stale_groups: bool,
+    /// Whether the run has groups, so the member's fence acts for them.
+    group_fence: bool,
 }
 
 /// Start a member's runtime and broker and open its logs. The streams are
@@ -603,11 +618,13 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
         opens,
         run,
         stale_groups,
+        group_fence,
     } = opening;
     let runtime = GroupRuntime::start(name(member), timers(rate), wire)
         .map_err(|err| anyhow::anyhow!("timers: {err:?}"))?;
     // Before the first open: a group opened earlier reports to nobody.
-    let reporter = opens.reporter(member);
+    let leads = Arc::new(groups::Leads::default());
+    let reporter = opens.reporter(member, group_fence.then(|| Arc::clone(&leads)));
     runtime.report_to(reporter);
     let engine = RaftEngine::new(runtime.clone());
     let broker = Broker::new(EphemeralCache::new().into());
@@ -653,13 +670,15 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
             }
         }
     }
+    let groups = Arc::new(RaftGroups::new(
+        groups::GroupsOnRaft::new(engine.clone(), Arc::clone(&leads), stale_groups),
+        groups::VISIBILITY,
+        groups::MAX_ATTEMPTS,
+    ));
+    leads.attach(engine.clone(), &groups);
     let member = Member {
         runtime,
-        groups: RaftGroups::new(
-            groups::GroupsOnRaft::new(engine.clone(), stale_groups),
-            groups::VISIBILITY,
-            groups::MAX_ATTEMPTS,
-        ),
+        groups,
         engine,
         broker,
         streams: Vec::new(),
@@ -770,6 +789,7 @@ struct Sim {
     stale_read: bool,
     groups: Option<ClaimsSetting>,
     stale_groups: bool,
+    deposed_polls: AtomicUsize,
     begun: Instant,
     history: Mutex<History>,
     findings: Mutex<Vec<String>>,
@@ -1034,6 +1054,7 @@ impl Sim {
                 opens: &opens,
                 run: config.disks.power().then_some(config.disks.relaxed()),
                 stale_groups: config.stale_group_leader,
+                group_fence: config.groups.is_some(),
             };
             let (opened, _) = open_member(opening).await?;
             members.push(opened);
@@ -1088,6 +1109,7 @@ impl Sim {
             stale_read: config.stale_read,
             groups: config.groups,
             stale_groups: config.stale_group_leader,
+            deposed_polls: AtomicUsize::new(0),
             begun: Instant::now(),
             history: Mutex::new(history),
             findings: Mutex::new(Vec::new()),
@@ -2353,6 +2375,7 @@ impl Sim {
             opens: &self.opens,
             run: self.disks.power().then_some(self.disks.relaxed()),
             stale_groups: self.stale_groups,
+            group_fence: self.groups.is_some(),
         };
         let (mut opened, rotations) = match open_member(opening).await {
             Ok(opened) => opened,
@@ -2818,6 +2841,7 @@ async fn run(seed: u64, config: RaftSimConfig) -> RaftOutcome {
                 history: History::default(),
                 deliveries: Vec::new(),
                 power: PowerCounts::default(),
+                group_fence: GroupFence::default(),
             };
         }
     };
@@ -2856,6 +2880,10 @@ async fn run(seed: u64, config: RaftSimConfig) -> RaftOutcome {
         history,
         deliveries: sim.deliveries.lock().clone(),
         power: *sim.power.lock(),
+        group_fence: GroupFence {
+            deposed_polls: sim.deposed_polls.load(Ordering::Relaxed),
+            ..sim.opens.group_fence()
+        },
     }
 }
 

@@ -125,7 +125,7 @@ What a seed checks:
   opened term, and the final log must hold an entry of every term opened
   before it was read: a leader writes its blank entry first, so a committed
   blank leaves its term in the log for good
-  (`crates/testing/felix-sim/src/raft/opens.rs:26` `Opens`).
+  (`crates/testing/felix-sim/src/raft/opens.rs:28` `Opens`).
   The members keep running until the run ends, so a placement hand-over can
   open a later term after the read. That open is held to the other rules but
   not to a log read before it existed
@@ -157,7 +157,7 @@ What a seed checks:
 A seed also fails when it checked too little: no leader change, no shard
 opened in a second term, no member ever passing the lease check on a run that
 judges it, or fewer than 500 live deliveries, 1000 acknowledged writes, 150
-reads or 4 faults (`crates/testing/felix-sim/tests/raft_seeds.rs:34` `MIN_DELIVERIES`).
+reads or 4 faults (`crates/testing/felix-sim/tests/raft_seeds.rs:35` `MIN_DELIVERIES`).
 
 ### A failed flush
 
@@ -313,7 +313,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:976` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:996` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -382,7 +382,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:291` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:304` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 
@@ -415,7 +415,18 @@ history checker's rules 23 and 24 then judge the polls and settles
 it did before groups.
 
 The reader is the broker's own `RaftGroups` over each member's engine, as the
-service builds it. `RaftSimConfig::stale_group_leader` serves polls from a
+service builds it, and each member's write fence does for groups what the
+service's does: a term is served once the member has applied its own term's
+first entry, `RaftGroups::step_down` runs when the member loses the term (its
+trackers and leader-held claims go), and `RaftGroups::hand_over` runs before a
+planned transfer. `RaftOutcome::group_fence` counts those calls. The fence is
+a small copy of the service's `Lead` bookkeeping, since the service crate is
+not a dependency of the simulation. About one clean poll in ten is aimed at a
+leader that was deposed, which has to refuse it, so a read index that stopped
+refusing shows in a run with no knob. The run's group seeds report how many
+records the no-regress rule could judge (`regress_coverage`), and a run that
+judged too few counts as having checked too little.
+`RaftSimConfig::stale_group_leader` serves polls from a
 member's applied state with no read index, which hands a deposed leader's
 stale records out again; a test shows rule 24 reports it. That run polls one
 record at a time and asks the cut-off leader once its successor serves the
