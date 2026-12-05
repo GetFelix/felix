@@ -522,21 +522,17 @@ fn a_clean_group_run_steps_down_lost_terms_and_polls_deposed_leaders() {
 }
 
 /// A planned transfer hands a leader's claims over, and the flush that writes
-/// them succeeds in most runs: with the hand-over deadline on the wrong clock
-/// it was zero-length and every flush fell back to redelivery.
+/// them succeeds. The run is long, so virtual time is well ahead of the wall
+/// clock; a hand-over deadline read from the system clock is then already
+/// past, and every flush after the first seconds falls back to redelivery.
 #[test]
 fn a_planned_transfer_flushes_leader_held_claims() {
-    let (mut hand_overs, mut flushed) = (0, 0);
-    for seed in 1..=3 {
-        let config = RaftSimConfig {
-            groups: Some(ClaimsSetting::Leader),
-            nemesis: Duration::from_secs(20),
-            ..RaftSimConfig::default()
-        };
-        let fence = run_seed(seed, config).group_fence;
-        hand_overs += fence.hand_overs;
-        flushed += fence.hand_over_flushes;
-    }
-    assert!(hand_overs > 0, "no planned transfer ran");
-    assert!(flushed > 0, "no hand-over flushed its claims");
+    let config = RaftSimConfig {
+        groups: Some(ClaimsSetting::Leader),
+        nemesis: Duration::from_secs(90),
+        ..RaftSimConfig::default()
+    };
+    let fence = run_seed(3, config).group_fence;
+    assert!(fence.hand_overs > 0, "no planned transfer ran");
+    assert_eq!(fence.hand_over_flush_failures, 0, "{fence:?}");
 }

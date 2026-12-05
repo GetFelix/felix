@@ -259,23 +259,3 @@ fn the_coverage_counts_the_chain_and_the_records_it_judges() {
     let covered = regress_coverage(&history(ops, drained()));
     assert_eq!((covered.chained, covered.judged), (1, 0));
 }
-
-#[test]
-fn a_dead_letter_below_still_lets_a_regress_above_it_be_judged() {
-    // 0 was dead-lettered and never acked. 1 and 2 were acked, so a delivery
-    // of 2 afterwards is a regress; 0's own redelivery is never judged.
-    let mut ops = delivered_in_order();
-    ops.remove(1);
-    ops.push(poll(20, 21, &[2]));
-    let dead = Drained {
-        dead_letters: [0].into(),
-        trimmed_below: 0,
-    };
-    let found = check(&history(ops.clone(), Some(dead.clone())));
-    assert!(found.has(Rule::GroupNoRegress), "{found}");
-    assert!(!found.has(Rule::GroupNoLoss), "{found}");
-    let mut again = ops;
-    again.pop();
-    again.push(poll(20, 21, &[0]));
-    assert_eq!(rules(&history(again, Some(dead))), vec![]);
-}

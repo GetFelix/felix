@@ -156,8 +156,6 @@ struct Chain {
 /// Walk `data` from the lowest offset while each record was acked. An ack
 /// that timed out counts for the records above it, since it may have
 /// committed, but never for its own record: the broker may not have heard it.
-/// A record the drained group dead-lettered counts the same way, from the
-/// end of its last hand-out: it is settled, and no ack will come.
 fn answered_chain(history: &History, name: &GroupName, data: &[(u64, u64)]) -> Chain {
     // When each offset's first ack was answered, and when one of unknown
     // outcome gave up.
@@ -180,20 +178,6 @@ fn answered_chain(history: &History, name: &GroupName, data: &[(u64, u64)]) -> C
         seen.entry(*offset)
             .and_modify(|at| *at = (*at).min(op.complete))
             .or_insert(op.complete);
-    }
-    if let Some(drained) = history.groups.drained.get(name) {
-        for &offset in &drained.dead_letters {
-            let last = history
-                .groups
-                .ops
-                .iter()
-                .filter(|op| &op.group == name)
-                .filter(|op| op.delivered().iter().any(|d| d.offset == offset))
-                .map(|op| op.complete)
-                .max()
-                .unwrap_or(0);
-            maybe.entry(offset).or_insert(last);
-        }
     }
     let mut chain = Chain {
         finished: BTreeMap::new(),

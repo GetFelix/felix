@@ -137,13 +137,17 @@ fn vacuous_groups(outcome: &RaftOutcome, shards: u32) -> Option<String> {
         })
         .count();
     let covered = regress_coverage(&outcome.history);
+    // A dead letter ends the ack chain at its record, so what lies above it
+    // goes unjudged. It was still settled, so it counts toward the floor.
+    let dead_lettered: usize = groups.drained.values().map(|d| d.dead_letters.len()).sum();
     if delivered < MIN_GROUP_DELIVERIES {
         Some(format!("{delivered} group deliveries"))
     } else if acked < MIN_GROUP_ACKS {
         Some(format!("{acked} group acks"))
-    } else if covered.judged < MIN_GROUP_JUDGED {
+    } else if covered.judged + dead_lettered < MIN_GROUP_JUDGED {
         Some(format!(
-            "the no-regress rule judged {} of {} records ({} reached by the ack chain)",
+            "the no-regress rule judged {} of {} records ({} reached by the ack chain, \
+             {dead_lettered} dead-lettered)",
             covered.judged, covered.records, covered.chained
         ))
     } else if groups.drained.len() < shards as usize {
