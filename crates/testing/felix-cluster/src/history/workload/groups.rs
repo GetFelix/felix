@@ -291,6 +291,7 @@ impl Workload {
     async fn drain_group(&self, list: &str, claims: GroupClaims) -> Result<Drained> {
         // What the last round saw, so a stuck group says why.
         let mut last = String::from("no broker answered a poll");
+        let started = std::time::Instant::now();
         for _ in 0..DRAIN_ROUNDS {
             tokio::time::sleep(Duration::from_millis(250)).await;
             for addr in self.addrs() {
@@ -316,7 +317,13 @@ impl Workload {
                     break;
                 }
                 match self.settled_group(addr, list, claims).await? {
-                    Ok(drained) => return Ok(drained),
+                    Ok(drained) => {
+                        eprintln!(
+                            "group {list} settled {:.1}s after the heal",
+                            started.elapsed().as_secs_f64()
+                        );
+                        return Ok(drained);
+                    }
                     Err(why) => last = format!("at {addr}: {why}"),
                 }
             }

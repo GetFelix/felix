@@ -167,7 +167,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
 `confirm_read`, `raft/read_rounds.rs`). `Engine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:352` `read_bound`,
-`serving/group_ops.rs:292` `confirm_read_leader` and `:455` `confirm_read_leader`, `serving/commit_ops.rs:494` `confirm_read_leader`,
+`serving/group_ops.rs:293` `confirm_read_leader` and `:456` `confirm_read_leader`, `serving/commit_ops.rs:494` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
