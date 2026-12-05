@@ -135,7 +135,8 @@ impl Group {
     /// most the shortest election timeout.
     pub(crate) async fn transfer_in(&self, term: u64, to: MemberId) -> Option<u64> {
         let within = Duration::from_millis(self.pace.timers.election_min);
-        let start = std::time::Instant::now();
+        // Tokio's clock: a simulation's paused time, not the host's, sets how much of the budget is left.
+        let start = tokio::time::Instant::now();
         // At most half to the host's hand-over, so `to` still has the rest
         // to catch up, its flush included.
         let term = self.hand_over_and_close(Some(term), within / 2).await?;
@@ -191,7 +192,8 @@ impl Group {
     ) -> Option<u64> {
         // The term is checked in the read that gives up the lease, so a
         // later term this member won meanwhile is never closed.
-        let start = std::time::Instant::now();
+        // Tokio's clock, as in `transfer_in`.
+        let start = tokio::time::Instant::now();
         // As in `transfer_in`: half to the hand-over, the rest to catching up.
         let term = self.hand_over_and_close(Some(term), within / 2).await?;
         let within = within.saturating_sub(start.elapsed());
