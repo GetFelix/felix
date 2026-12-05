@@ -1504,11 +1504,13 @@ fn a_start_waits_for_a_detached_rewrite_of_the_record() {
         std::thread::spawn(move || record_vouched_unsynced(&root).expect("record"))
     };
     reached.recv().expect("name_boot read the record");
-    let started = std::time::Instant::now();
-    begin_on(&root, ON_COMMIT, &mut fresh);
-    assert!(
-        started.elapsed() >= std::time::Duration::from_millis(200),
-        "the start wrote the record while a rewrite held it"
-    );
+    let next = begin_on(&root, ON_COMMIT, &mut fresh);
     vouch.join().expect("vouch");
+    // Unlocked, the detached rewrite lands after the start and puts the old
+    // id's record over the new one.
+    assert_eq!(
+        read(&root, next.id).expect("read"),
+        relaxed_crash(BOOT),
+        "the start's record was overwritten by a detached rewrite"
+    );
 }
