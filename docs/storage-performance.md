@@ -327,6 +327,46 @@ and `a_power_cut_at_each_step_of_a_mark_write_keeps_the_old_marks_or_the_new`
 cut the power before, inside and after each write and fail if the sync is
 dropped.
 
+### 14. A Raft log keeps its unsynced backlog small
+
+openraft's core awaits every append to its log, and while it waits it sends
+no heartbeat and answers no vote. So no append may wait long on the disk.
+
+On `rf3-64k-b1` (RF 3, 64 KiB batches of one record) three brokers share one
+runner disk and together write faster than it takes. Nothing slowed the
+writes, so the page cache filled, and when the leader's first segment rolled
+the flush that seals it had about 7 s of writes to push out. The append that
+reached the ceiling waited for that seal. The leader went quiet for longer
+than an election timeout, a follower took over, and the 32 publishes in
+flight timed out at the 5 s quorum deadline (#3666). v0.7.3 seals inline on
+its append thread, which slows the writes to the disk's rate at every roll,
+and it has no Raft core to hold up: its stalls showed up as a p99 of about
+470 ms and no errors.
+
+A frame log under `Periodic` or `OnCommit` now keeps the bytes written and
+not yet synced near what the disk takes:
+
+- At 16 MiB unsynced an append starts a flush on the blocking pool and goes
+  on, so writeback runs while a segment fills.
+- At 64 MiB unsynced an append waits up to 100 ms for a flush to bring the
+  backlog down. That paces the writes to the disk.
+- An append at the seal's ceiling waits up to 100 ms for the seal, then
+  writes on into the active segment.
+
+Every wait is bounded, so the core runs between appends even when the disk
+stays behind. Each flush is an ordinary sync through the log's sync turn, so
+it raises the durable bound as any other. `felix_storage_raft_log_paced_total`
+counts the appends that waited on the backlog, and
+`felix_storage_raft_log_ceiling_passed_total` those that wrote past the
+ceiling. On a disk that keeps up neither moves, and with small records a
+periodic sync comes before 16 MiB build up, so nothing changes there.
+
+`a_seal_held_at_the_ceiling_leaves_the_leader_answering`
+(`felix-replication`, `raft/tests/core_stall.rs`) holds the leader's flushes
+for 3 s while writes fill segments of 64 KiB. Without the bounded wait the
+core answers nothing for 3 s; with it, the longest gap is about 200 ms. The
+writeback and pacing tests are in `raft_log/frame_store/tests/writeback.rs`.
+
 ## Where the time goes
 
 ```mermaid

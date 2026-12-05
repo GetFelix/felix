@@ -3,6 +3,7 @@
 //! These measure how long the core goes without answering while one of
 //! the leader's flushes is held, as an fsync on a slow disk holds it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::*;
@@ -156,5 +157,79 @@ async fn a_leader_core_keeps_answering_while_a_purge_waits_on_a_slow_flush() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     cluster.net.cut.lock().clear();
+    cluster.stop().await;
+}
+
+/// **A seal held up at the ceiling does not stop a leader's core** (#3666).
+/// With the leader's flushes held, as a seal fsync on a slow disk holds
+/// them, its writes fill the active segment to the ceiling within a few
+/// segments' worth. The append there used to wait for the seal, and the
+/// core with it, so the leader sent no heartbeat and lost its leadership.
+/// It now waits briefly and writes on, so the core keeps answering and
+/// writes keep committing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_held_at_the_ceiling_leaves_the_leader_answering() {
+    const SEGMENT: u64 = 64 * 1024;
+    const PAYLOAD: usize = 4 * 1024;
+    let mut cluster = Cluster::new(true);
+    cluster.segment_bytes = Some(SEGMENT);
+    cluster.form_relaxed(0, &BROKERS).await;
+    let leader = cluster.elected(0).await;
+    let raft = cluster
+        .runtime(&leader.broker)
+        .group(&shard(0))
+        .expect("group")
+        .raft()
+        .clone();
+    let log = cluster.logs[&(leader.broker.to_string(), 0)].clone();
+    use openraft::async_runtime::watch::WatchReceiver;
+    let last = || raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
+    let before = last();
+
+    hold_flushes_a_while(log.clone()).await;
+    let writing = Arc::new(AtomicBool::new(true));
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let (raft, writing) = (raft.clone(), writing.clone());
+            tokio::spawn(async move {
+                let mut failed = 0;
+                while writing.load(Ordering::Relaxed) {
+                    let written = raft.client_write(Command {
+                        timestamp_micros: 1_700_000_000,
+                        payload: Bytes::from(vec![7u8; PAYLOAD]),
+                        producer: None,
+                        expected: None,
+                        trim: None,
+                        commit: false,
+                        group: false,
+                        publisher: None,
+                        headers: None,
+                        written: None,
+                        cond: None,
+                    });
+                    if tokio::time::timeout(PATIENCE, written).await.is_err() {
+                        failed += 1;
+                    }
+                }
+                failed
+            })
+        })
+        .collect();
+    let longest = longest_answer(&raft, SLOW_FLUSH).await;
+    writing.store(false, Ordering::Relaxed);
+    for writer in writers {
+        assert_eq!(writer.await.expect("writer"), 0, "a write timed out");
+    }
+    let written = (last() - before) * PAYLOAD as u64;
+    eprintln!("held seal: longest core answer {longest:?}, {written} bytes written");
+    assert!(
+        written > 3 * SEGMENT,
+        "the writes never passed the ceiling ({written} bytes)"
+    );
+    assert!(
+        longest < Duration::from_millis(500),
+        "the leader's core answered nothing for {longest:?} while a seal was held"
+    );
+    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
     cluster.stop().await;
 }

@@ -657,11 +657,16 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
     }
 }
 
-/// **The ceiling waits without a lock or a blocking worker.** With one
-/// blocking thread and every flush held back, an append past the ceiling
-/// waits, syncs nothing itself, and finishes once the seal can run.
+/// **The ceiling waits a little, without a lock or a blocking worker, and
+/// then lets the segment grow** (#3666). openraft's core awaits the append,
+/// so an append that waited for the seal as long as a slow fsync takes
+/// would hold back the leader's heartbeats and lose it the leadership. With
+/// one blocking thread and every flush held back, an append past the
+/// ceiling waits about [`APPEND_WAIT`], syncs nothing itself, and writes on
+/// into the active segment with no second roll. The seal then finishes as
+/// usual, and the log reads back whole.
 #[test]
-fn an_append_at_the_ceiling_waits_for_the_seal_off_the_blocking_pool() {
+fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
@@ -673,29 +678,35 @@ fn an_append_at_the_ceiling_waits_for_the_seal_off_the_blocking_pool() {
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
         let _release = Releasing(store.clone());
-        let written = history(0..60);
+        let written = history(0..80);
         append_flushed(&mut raft, &written[..2]).await;
         spare_ready(&store).await;
         let turn = store.hold_syncs().await;
         let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
         store.release_fsyncs();
-        let (syncs, fsyncs) = (store.syncs(), store.fsyncs_started());
-        let mut past = std::pin::pin!(append(&mut raft, &written[appended..appended + 10]));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut past)
-                .await
-                .is_err(),
-            "an append past the ceiling did not wait for the seal"
-        );
-        assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
-        drop(turn);
+        let (syncs, fsyncs, seals) = (store.syncs(), store.fsyncs_started(), store.seals());
+        let sealing = store.sealing();
+        assert!(sealing.is_some(), "no seal pending");
+        let asked = std::time::Instant::now();
         drop(
-            tokio::time::timeout(BOUND, past)
+            tokio::time::timeout(BOUND, append(&mut raft, &written[appended..appended + 10]))
                 .await
-                .expect("the append finished once the seal ran")
+                .expect("an append past the ceiling returned while the seal was held")
                 .expect("append"),
         );
+        let waited = asked.elapsed();
+        assert!(
+            waited >= APPEND_WAIT / 2,
+            "the append did not wait at the ceiling ({waited:?})"
+        );
+        assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
+        assert_eq!((store.seals(), store.sealing()), (seals, sealing));
         assert_eq!(store.tail_now(), appended as u64 + 10);
+        drop(turn);
+        until("the seal", || store.sealing().is_none()).await;
+        let more = appended + 10;
+        append_flushed(&mut raft, &written[more..more + 10]).await;
+        assert_eq!(all(&raft).await.expect("read"), written[..more + 10]);
         release(&store);
     });
     runtime.shutdown_background();

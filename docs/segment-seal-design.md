@@ -295,11 +295,19 @@ append or a truncate on the same log while this one is outstanding, so
 the split is invisible to it. A failure in the second half is handled as a
 partial append today: the log is poisoned.
 
-The worst-case wait is the rest of that flush: N's remaining dirty data
-plus N+1's dirty data up to its point, at most about
-`segment_bytes x (2 + overshoot)`. That can be longer than today's 2.0 to
-3.3 s seal, so the overshoot sizing is there to make it rare. The stall it
-replaces is paid on every roll.
+The wait is bounded at 100 ms (#3666). openraft's core awaits the append,
+so a wait as long as the seal's flush, about 7 s on `rf3-64k-b1` when the
+disk fell behind, held back the leader's heartbeats and cost it the
+leadership. If the seal is still pending when the wait ends, the second
+half writes every remaining frame into the active segment, past the
+ceiling (`FrameLog::append_past_ceiling`), and counts in
+`felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
+second time while a seal is pending, so the live-name rule and the
+recovery rule are unchanged. Each later append at the ceiling waits again,
+which slows the writes until the seal lands. Separately, the store keeps the
+bytes written and not yet synced small, so the seal's flush has little left
+to do: see `docs/storage-performance.md`, "A Raft log keeps its unsynced
+backlog small".
 
 ### Truncate, purge, reset, epochs
 

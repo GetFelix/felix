@@ -145,6 +145,17 @@ pub enum Wrote {
     Until { frames: usize, seal: u64 },
 }
 
+/// What a roll does while the seal before it is pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Roll {
+    /// Finish the seal inline.
+    Inline,
+    /// Grow the active segment up to the ceiling, then stop.
+    UntilCeiling,
+    /// Grow the active segment as far as the append needs.
+    PastCeiling,
+}
+
 /// A directory of frame segments read and written as one Raft log.
 ///
 /// Calls are blocking. Appends, truncation and purges take `&mut self`, so
@@ -543,7 +554,7 @@ impl FrameLog {
     /// [`Self::sync`]. A caller with a flush of its own uses
     /// [`Self::append_until_sealed`].
     pub fn append<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
-        self.write_frames(frames, true).map(|_| ())
+        self.write_frames(frames, Roll::Inline).map(|_| ())
     }
 
     /// As [`Self::append`], but a roll syncs nothing: the segment it retires
@@ -553,10 +564,18 @@ impl FrameLog {
     /// ceiling. Frames that would pass it are not written, and the caller
     /// appends them once the seal settles.
     pub fn append_until_sealed<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
-        self.write_frames(frames, false)
+        self.write_frames(frames, Roll::UntilCeiling)
     }
 
-    fn write_frames<F: WriteFrame>(&mut self, frames: &[F], inline: bool) -> Result<Wrote> {
+    /// As [`Self::append_until_sealed`], but while a seal is pending every
+    /// frame goes into the active segment, past the ceiling if need be. For
+    /// an append that waited at the ceiling as long as it may: the frames
+    /// must be readable when the append returns, and a Raft core awaits it.
+    pub fn append_past_ceiling<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
+        self.write_frames(frames, Roll::PastCeiling)
+    }
+
+    fn write_frames<F: WriteFrame>(&mut self, frames: &[F], roll: Roll) -> Result<Wrote> {
         self.check_usable()?;
         let jump = frames.first().and_then(|first| {
             let at = LogStart {
@@ -617,10 +636,10 @@ impl FrameLog {
                 at > from || self.active.next_index() > self.active.header().first_index;
             if size >= self.config.segment_bytes && holds_any {
                 if let Some(seal) = self.sealing() {
-                    if inline {
+                    if roll == Roll::Inline {
                         self.write(&frames[from..at])?;
                         self.seal_now()?;
-                    } else if size < self.ceiling() {
+                    } else if roll == Roll::PastCeiling || size < self.ceiling() {
                         size += frame.encoded_len();
                         continue;
                     } else {

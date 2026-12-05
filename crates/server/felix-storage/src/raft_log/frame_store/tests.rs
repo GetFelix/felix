@@ -11,6 +11,7 @@ mod producers;
 mod purge;
 mod reads;
 mod seal;
+mod writeback;
 
 use std::path::Path;
 use std::time::Duration;

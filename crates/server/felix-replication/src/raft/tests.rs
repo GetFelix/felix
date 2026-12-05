@@ -519,6 +519,9 @@ struct Cluster {
     /// Brokers that run timers of their own instead of `timers`.
     own_timers: HashMap<&'static str, RuntimeConfig>,
     logs: HashMap<(String, u32), FrameStore>,
+    /// The segment size of the logs opened from here on, when not the
+    /// default.
+    segment_bytes: Option<u64>,
 }
 
 impl Cluster {
@@ -542,6 +545,7 @@ impl Cluster {
             timers,
             own_timers,
             logs: HashMap::new(),
+            segment_bytes: None,
         };
         cluster.start(ticking);
         cluster
@@ -592,6 +596,10 @@ impl Cluster {
                 }
             } else {
                 log_config()
+            };
+            let config = LogConfig {
+                segment_size_bytes: self.segment_bytes.unwrap_or(config.segment_size_bytes),
+                ..config
             };
             let log = open_log(self.root.path(), broker, n, config);
             self.logs.insert((broker.into(), n), log.clone());
