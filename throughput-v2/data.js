@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796504815929,
+  "lastUpdate": 1796505222196,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81172,6 +81172,58 @@ window.BENCHMARK_DATA = {
             "range": "3457.33",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1300500.04\nmean: 1301705.55\nstdev: 3457.33\ncv: 0.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c3421e1ffd7d80c5199f19a71baca557ccd26201",
+          "message": "storage: run_state::begin takes the record rewrite lock (#3647) (#3671)\n\n* storage: a start takes the run-record rewrite lock, so a detached boot rewrite cannot take its temporary file (#3647)\n\n* storage: the start-vs-detached-rewrite test asserts the record, not elapsed time (#3647)",
+          "timestamp": "2026-12-05T13:00:24-08:00",
+          "tree_id": "1473603531ab2b1c9e756e9641a99b9de4113298",
+          "url": "https://github.com/GetFelix/felix/commit/c3421e1ffd7d80c5199f19a71baca557ccd26201"
+        },
+        "date": 1796505221510,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 485907.25,
+            "range": "49158.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 485907.25\nmean: 508588.86\nstdev: 49158.76\ncv: 9.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 485907.25,
+            "range": "49158.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 485907.25\nmean: 508588.86\nstdev: 49158.76\ncv: 9.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126834.37,
+            "range": "1656.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126834.37\nmean: 126097.14\nstdev: 1656.79\ncv: 1.31%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1268343.72,
+            "range": "16567.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1268343.72\nmean: 1260971.37\nstdev: 16567.90\ncv: 1.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
