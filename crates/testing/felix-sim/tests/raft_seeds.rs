@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use felix_cluster::history::model::Action;
-use felix_sim::raft::{Clocks, Disks, RaftOutcome, RaftSimConfig, run_seed};
+use felix_sim::raft::{ClaimsSetting, Clocks, Disks, RaftOutcome, RaftSimConfig, run_seed};
 use felix_sim::run::first_difference;
 
 fn env(name: &str, default: u64) -> u64 {
@@ -37,6 +37,9 @@ const MIN_READS: usize = 200;
 // A relaxed majority cut closes the shards early, so fewer reads fit.
 const MIN_READS_MAJORITY_CUT_RELAXED: usize = 150;
 const MIN_FAULTS: usize = 4;
+// A run with groups: what two clients per shard are handed and ack.
+const MIN_GROUP_DELIVERIES: usize = 300;
+const MIN_GROUP_ACKS: usize = 200;
 
 /// Why `outcome` checked too little to mean anything, if it did.
 fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
@@ -108,9 +111,60 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
     }
 }
 
+/// Why a run with consumer groups checked too little to mean anything, if
+/// it did: the clients must have been handed and acked records, and every
+/// shard's group must have drained.
+fn vacuous_groups(outcome: &RaftOutcome, shards: u32) -> Option<String> {
+    use felix_cluster::history::group::{GroupAction, GroupOutcome, Settle};
+    let groups = &outcome.history.groups;
+    let delivered: usize = groups.ops.iter().map(|op| op.delivered().len()).sum();
+    let acked = groups
+        .ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.action,
+                GroupAction::Settle {
+                    settle: Settle::Ack,
+                    outcome: GroupOutcome::Ok,
+                    ..
+                }
+            )
+        })
+        .count();
+    if delivered < MIN_GROUP_DELIVERIES {
+        Some(format!("{delivered} group deliveries"))
+    } else if acked < MIN_GROUP_ACKS {
+        Some(format!("{acked} group acks"))
+    } else if groups.drained.len() < shards as usize {
+        Some(format!(
+            "{} of {shards} groups drained",
+            groups.drained.len()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Run `seed` and say what failed, if anything did, with the whole outcome.
-fn failure(seed: u64, clocks: Clocks, disks: Disks, leader_change: bool) -> Option<String> {
-    run_checked(seed, clocks, disks, leader_change).err()
+fn failure(
+    seed: u64,
+    clocks: Clocks,
+    disks: Disks,
+    leader_change: bool,
+    groups: Option<ClaimsSetting>,
+) -> Option<String> {
+    checked(
+        seed,
+        RaftSimConfig {
+            clocks,
+            disks,
+            leader_change,
+            groups,
+            ..RaftSimConfig::default()
+        },
+    )
+    .err()
 }
 
 /// Run `seed` and hand back its outcome, or say what failed with the whole
@@ -135,10 +189,14 @@ fn run_checked(
 /// [`run_checked`] with the whole config.
 fn checked(seed: u64, config: RaftSimConfig) -> Result<RaftOutcome, String> {
     let (clocks, disks, shards) = (config.clocks, config.disks, config.shards);
+    let config_groups = config.groups;
     let outcome = run_seed(seed, config);
     println!("{outcome}");
     let why = if outcome.passed() {
-        vacuous(&outcome, shards, disks).map(|why| format!("checked too little: {why}"))
+        let groups = config_groups
+            .and_then(|_| vacuous_groups(&outcome, shards))
+            .or_else(|| vacuous(&outcome, shards, disks));
+        groups.map(|why| format!("checked too little: {why}"))
     } else {
         Some(format!("failed: {}", outcome.first_failure()))
     };
@@ -161,6 +219,26 @@ fn check(seed: u64, clocks: Clocks, disks: Disks) -> RaftOutcome {
 )]
 fn raft_seed_1() {
     check(1, Clocks::Off, Disks::Off);
+}
+
+/// A consumer group on each shard, claims in the leader's memory, then in
+/// the log. The no-loss and no-regress rules judge the clients and the
+/// drain.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn raft_seed_1_with_consumer_groups() {
+    for claims in [ClaimsSetting::Leader, ClaimsSetting::Durable] {
+        let config = RaftSimConfig {
+            groups: Some(claims),
+            ..RaftSimConfig::default()
+        };
+        if let Err(failure) = checked(1, config) {
+            panic!("{claims:?} claims: {failure}");
+        }
+    }
 }
 
 #[test]
@@ -320,6 +398,16 @@ fn a_failed_flush_stops_one_copy_and_the_group_carries_on() {
     }
 }
 
+/// `FELIX_SIM_GROUPS=leader` or `durable` runs a consumer group on each shard
+/// with claims held that way.
+fn groups() -> Option<ClaimsSetting> {
+    match std::env::var("FELIX_SIM_GROUPS").as_deref() {
+        Ok("leader") => Some(ClaimsSetting::Leader),
+        Ok("durable") => Some(ClaimsSetting::Durable),
+        _ => None,
+    }
+}
+
 fn clocks() -> Clocks {
     match std::env::var("FELIX_SIM_CLOCKS").as_deref() {
         Ok("bounded") => Clocks::Bounded,
@@ -385,6 +473,7 @@ fn each_raft_seed_runs_the_same_twice() {
         let config = || RaftSimConfig {
             clocks: clocks(),
             disks: disks(),
+            groups: groups(),
             ..RaftSimConfig::default()
         };
         let (first, second) = (run_seed(seed, config()), run_seed(seed, config()));
@@ -412,12 +501,12 @@ fn each_raft_seed_runs_the_same_twice() {
 #[test]
 #[ignore = "a batch of seeds; run it by name"]
 fn raft_seeds() {
-    let (clocks, disks) = (clocks(), disks());
+    let (clocks, disks, groups) = (clocks(), disks(), groups());
     let start = env("FELIX_SIM_SEED_START", 1);
     let count = env("FELIX_SIM_SEEDS", 4);
     // Every seed runs, so one batch says which seeds a change breaks.
     let failures: Vec<String> = (start..start + count)
-        .filter_map(|seed| failure(seed, clocks, disks, true))
+        .filter_map(|seed| failure(seed, clocks, disks, true, groups))
         .collect();
     assert!(
         failures.is_empty(),

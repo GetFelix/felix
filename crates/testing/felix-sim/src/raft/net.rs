@@ -58,6 +58,13 @@ impl Links {
         self.cut.lock().clear();
     }
 
+    /// Whether `member` cannot reach any of the other `members`.
+    pub(crate) fn is_cut_off(&self, member: usize, members: usize) -> bool {
+        (0..members)
+            .filter(|other| *other != member)
+            .all(|other| self.is_cut(member, other))
+    }
+
     fn is_cut(&self, from: usize, to: usize) -> bool {
         let down = self.down.lock();
         down.contains(&from) || down.contains(&to) || self.cut.lock().contains(&(from, to))

@@ -440,3 +440,55 @@ fn a_deposed_leaders_read_without_the_barrier_is_reported_stale() {
         assert!(violation.ops.contains(&stale), "{outcome}");
     }
 }
+
+/// A member that serves group polls from what it has applied, with no read
+/// index, hands out records its group's new leader already acknowledged
+/// after a leader change. The no-regress rule must report it.
+#[test]
+fn a_deposed_leaders_group_poll_without_a_read_index_is_reported() {
+    use felix_cluster::history::checker::Rule;
+    // These unit tests run without `--cfg tokio_unstable`, so a seed does not
+    // replay its interleaving and a given seed reports the stale poll only
+    // some of the time. It takes a seed whose cut-off leader is asked after
+    // its successor serves the group; try seeds until one does.
+    let mut last = None;
+    for seed in 1..=16 {
+        let config = RaftSimConfig {
+            groups: Some(ClaimsSetting::Leader),
+            stale_group_leader: true,
+            nemesis: Duration::from_secs(20),
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        assert!(!outcome.report.has(Rule::GroupNoLoss), "{outcome}");
+        if outcome.report.has(Rule::GroupNoRegress) {
+            return;
+        }
+        last = Some(outcome);
+    }
+    panic!(
+        "no seed reported the stale group poll\n{}",
+        last.expect("seeds ran")
+    );
+}
+
+/// Without the stale knob the same seeds pass both group rules, in both
+/// claim settings.
+#[test]
+fn a_group_run_passes_the_group_rules() {
+    use felix_cluster::history::checker::Rule;
+    for claims in [ClaimsSetting::Leader, ClaimsSetting::Durable] {
+        for seed in [1, 3, 5] {
+            let config = RaftSimConfig {
+                groups: Some(claims),
+                nemesis: Duration::from_secs(20),
+                ..RaftSimConfig::default()
+            };
+            let outcome = run_seed(seed, config);
+            let at = format!("{claims:?} seed {seed}\n{outcome}");
+            assert!(!outcome.report.has(Rule::GroupNoLoss), "{at}");
+            assert!(!outcome.report.has(Rule::GroupNoRegress), "{at}");
+            assert!(outcome.history.groups.drained.len() == 2, "{at}");
+        }
+    }
+}

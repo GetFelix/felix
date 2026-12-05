@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::commit::CommitRead;
+use super::group::GroupHistory;
 use super::register::{RegisterAction, RegisterOp};
 
 /// The value a read reports for a payload no append could have written.
@@ -54,6 +55,9 @@ pub struct History {
     /// Every time a broker opened a shard for writes, read from the broker
     /// logs. Only collected when the brokers elect leaders among themselves.
     pub opens: BTreeSet<Opened>,
+
+    /// The consumer groups' polls and settles.
+    pub groups: GroupHistory,
 }
 
 /// One broker opening one shard for writes at a generation, once a majority

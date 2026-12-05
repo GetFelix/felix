@@ -84,6 +84,17 @@ before B was invoked" means the same thing to every client.
 | 20 | Cache keys are linearizable | No order of a key's operations both respects real time and is what a single register would produce (see below) |
 | 21 | One leader per generation | Two brokers opened one shard for writes at the same generation |
 | 22 | No reused offsets | One offset of a list is held as two records by any two observations: the final read, a read from any broker, an event delivered to any subscriber, or the offset a `Quorum` append was acknowledged at |
+| 23 | Groups lose nothing (G1) | A consumer group the run drained was never handed, and did not dead-letter, an acknowledged append of its list (records retention removed are excused) |
+| 24 | Groups do not regress (G2) | A group hands out a record again after the ack of it and of every record below it was answered, and no seek or redrive came between |
+
+Rules 23 and 24 read the group operations of the history: every answered
+poll with the offsets it handed out, every ack, nack and extension with its
+outcome, and per drained group its dead letters. An ack counts only when it
+was answered ok; one that timed out may or may not have been written, so it
+excuses nothing and condemns nothing. Group rules judge `Quorum` lists with a
+final read, since the final read says which offset holds which value.
+`felix-sim` runs the group workload (`FELIX_SIM_GROUPS`, see
+[simulation](simulation.md)); the cluster campaign does not yet.
 
 Rule 8 leans on the order of the three looks. Every commit event the first
 read saw was committed before the state was read, so the state must be at

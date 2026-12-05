@@ -1,0 +1,502 @@
+//! Consumer groups beside the publish workload: clients that poll, ack, nack
+//! and extend a group of each shard while the nemesis moves its leader, and a
+//! drain after the heal. What they saw goes into the history's group
+//! operations, for the group rules (`felix_cluster::history::checker`).
+//!
+//! The reader is the broker's own `RaftGroups`, over this member's engine as
+//! the service builds it (`shards/raft/groups.rs`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use felix_broker::{
+    BrokerError, Claimed, FreshGroups, GroupConsensus, GroupEntry, GroupKey, NotReadable, Proposed,
+    ShardGroups, StreamLog,
+};
+use felix_cluster::history::group::{
+    Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
+};
+use felix_cluster::history::rng::Rng;
+use felix_replication::engine::{CommitError, Written};
+use felix_replication::raft::{GroupWriteError, RaftEngine};
+use felix_replication::{ShardKey, ShardKind};
+use parking_lot::RwLock;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{ANSWER, NAMESPACE, Sim, TENANT, list, stream};
+
+/// How long a claim stands before the record is handed out again, short
+/// enough that lapses happen inside a run.
+pub(super) const VISIBILITY: Duration = Duration::from_secs(2);
+/// Hand-outs before a record is dead-lettered.
+pub(super) const MAX_ATTEMPTS: u32 = 5;
+/// Records a poll takes.
+const POLL_MAX: usize = 3;
+/// Polls the drain makes before it gives up on a group.
+const DRAIN_ROUNDS: usize = 120;
+
+/// A shard's groups as this member's Raft group decides them.
+pub(super) struct GroupsOnRaft {
+    engine: RaftEngine,
+    /// Serve from this member's applied state with no read index, as a
+    /// deposed leader that has not heard of the new term would. Only the
+    /// test that shows the group rules catch it turns this on.
+    stale: bool,
+    /// Stands in for the wall clock, so a run repeats.
+    stamp: AtomicU64,
+}
+
+impl GroupsOnRaft {
+    pub(super) fn new(engine: RaftEngine, stale: bool) -> Self {
+        Self {
+            engine,
+            stale,
+            stamp: AtomicU64::new(1),
+        }
+    }
+
+    fn serving(&self, shard: &ShardKey) -> Result<u64, BrokerError> {
+        self.engine
+            .open_term(shard)
+            .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
+    }
+}
+
+impl GroupConsensus for GroupsOnRaft {
+    async fn fresh(
+        &self,
+        key: &GroupKey,
+        deadline: std::time::Instant,
+    ) -> felix_broker::Result<FreshGroups> {
+        let shard = shard_of(key);
+        let term = self.serving(&shard)?;
+        if !self.stale {
+            within(deadline, self.engine.confirm_read(&shard, term)).await?;
+        }
+        let groups = self
+            .engine
+            .groups(&shard)
+            .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))?;
+        Ok(FreshGroups { term, groups })
+    }
+
+    fn leading(&self, key: &GroupKey) -> Option<FreshGroups> {
+        let shard = shard_of(key);
+        let term = self.serving(&shard).ok()?;
+        let groups = self.engine.groups(&shard)?;
+        Some(FreshGroups { term, groups })
+    }
+
+    fn folded(&self, key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
+        self.engine.groups(&shard_of(key))
+    }
+
+    async fn caught_up(
+        &self,
+        key: &GroupKey,
+        term: u64,
+        deadline: std::time::Instant,
+    ) -> felix_broker::Result<()> {
+        let shard = shard_of(key);
+        if self.serving(&shard)? != term {
+            return Err(BrokerError::StateNotReadable(NotReadable::Refused));
+        }
+        if self.stale {
+            return Ok(());
+        }
+        within(deadline, self.engine.applied_own_term(&shard, term)).await
+    }
+
+    async fn propose(
+        &self,
+        key: &GroupKey,
+        term: u64,
+        entries: &[GroupEntry],
+    ) -> felix_broker::Result<Proposed> {
+        let stamp = self.stamp.fetch_add(1, Ordering::Relaxed);
+        let written = self
+            .engine
+            .propose_groups(&shard_of(key), term, stamp, entries)
+            .await
+            .map_err(proposal_error)?;
+        Ok(Proposed {
+            term: written.generation,
+            index: written.end - 1,
+        })
+    }
+
+    async fn applied(
+        &self,
+        key: &GroupKey,
+        proposed: Proposed,
+        deadline: std::time::Instant,
+    ) -> felix_broker::Result<()> {
+        let written = Written {
+            end: proposed.index + 1,
+            generation: proposed.term,
+        };
+        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        self.engine
+            .await_commit(&shard_of(key), written, timeout)
+            .await
+            .map_err(broker_error)
+    }
+}
+
+async fn within(
+    deadline: std::time::Instant,
+    work: impl Future<Output = Result<(), CommitError>>,
+) -> felix_broker::Result<()> {
+    match tokio::time::timeout_at(deadline.into(), work).await {
+        Ok(done) => done.map_err(broker_error),
+        Err(_) => Err(BrokerError::ProposalsStalled {
+            waited: Duration::ZERO,
+        }),
+    }
+}
+
+fn broker_error(err: CommitError) -> BrokerError {
+    match err {
+        CommitError::TimedOut { timeout, .. } => BrokerError::ProposalsStalled { waited: timeout },
+        _ => BrokerError::StateNotReadable(NotReadable::Refused),
+    }
+}
+
+fn proposal_error(err: GroupWriteError) -> BrokerError {
+    if !err.may_commit {
+        return broker_error(err.error);
+    }
+    BrokerError::WriteUnsettled {
+        timed_out: matches!(err.error, CommitError::TimedOut { .. }),
+        detail: err.error.to_string(),
+    }
+}
+
+fn shard_of(key: &GroupKey) -> ShardKey {
+    ShardKey {
+        tenant_id: key.tenant_id.clone(),
+        namespace: key.namespace.clone(),
+        stream: key.stream.clone(),
+        shard: key.shard,
+        kind: ShardKind::Stream,
+    }
+}
+
+fn group_key(shard: u32) -> GroupKey {
+    GroupKey {
+        tenant_id: TENANT.into(),
+        namespace: NAMESPACE.into(),
+        stream: stream(shard),
+        shard: 0,
+        group: "g".into(),
+    }
+}
+
+fn name(shard: u32) -> GroupName {
+    GroupName {
+        list: list(shard),
+        group: "g".into(),
+    }
+}
+
+fn deadline() -> std::time::Instant {
+    (Instant::now() + ANSWER).into_std()
+}
+
+/// How a write ended, as far as the client can tell. A refusal that names a
+/// lapsed or unknown claim wrote nothing. Anything else may have committed.
+fn outcome(result: &felix_broker::Result<()>) -> GroupOutcome {
+    match result {
+        Ok(()) => GroupOutcome::Ok,
+        Err(BrokerError::GroupClaimLapsed { .. } | BrokerError::GroupOffsetNotHandedOut { .. }) => {
+            GroupOutcome::Fail
+        }
+        Err(_) => GroupOutcome::Info,
+    }
+}
+
+impl Sim {
+    /// One client of `shard`'s group. It polls mostly the leader, and
+    /// finishes each record it was handed: acks most, nacks some, extends
+    /// some, and lets a few lapse.
+    pub(super) async fn group_client(
+        self: Arc<Self>,
+        shard: u32,
+        mut rng: Rng,
+        stop: CancellationToken,
+    ) {
+        let process = self.next_process.fetch_add(1, Ordering::Relaxed);
+        while !stop.is_cancelled() {
+            let pause = if self.stale_groups {
+                (Duration::from_millis(300), Duration::from_millis(900))
+            } else {
+                (Duration::from_millis(20), Duration::from_millis(150))
+            };
+            tokio::time::sleep(rng.between(pause.0, pause.1)).await;
+            let member = if self.stale_groups {
+                match self.stale_target(shard, &mut rng) {
+                    Some(member) => member,
+                    None => continue,
+                }
+            } else {
+                match self.leader(shard) {
+                    Some(leader) if !rng.percent(15) => leader,
+                    _ => rng.below(self.members.len() as u64) as usize,
+                }
+            };
+            let max = if self.stale_groups { 1 } else { POLL_MAX };
+            let Some(claimed) = self.group_poll(process, member, shard, max).await else {
+                continue;
+            };
+            for record in claimed {
+                // The leader may have changed since the poll.
+                let at = match self.leader(shard) {
+                    Some(leader) if rng.percent(20) => leader,
+                    _ => member,
+                };
+                match rng.below(100) {
+                    0..60 => {
+                        self.group_ack(process, at, shard, record.offset).await;
+                    }
+                    60..75 => {
+                        self.group_nack(process, at, shard, &record).await;
+                    }
+                    75..90 => {
+                        self.group_extend(process, at, shard, &record).await;
+                        self.group_ack(process, at, shard, record.offset).await;
+                    }
+                    // A lapsed claim at the cut-off leader would make its next
+                    // poll a redelivery, which has to write and so cannot be
+                    // served stale. The stale run leaves none.
+                    _ if self.stale_groups => {
+                        self.group_ack(process, at, shard, record.offset).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Where a client of the stale run polls. It leaves a leader that is cut
+    /// off alone until a successor serves the group, then asks the cut-off
+    /// leader about half the time, as a client that never heard of the
+    /// change would, so a stale answer lands after the successor's acks.
+    /// Polls are one record at a time and slow, so records are left that the
+    /// cut-off leader has not handed out when it is cut off.
+    fn stale_target(&self, shard: u32, rng: &mut Rng) -> Option<usize> {
+        let leader = self.leader(shard)?;
+        if let Some(deposed) = self.deposed(shard) {
+            return Some(if rng.percent(50) { deposed } else { leader });
+        }
+        let cut_off = self.links.is_cut_off(leader, self.members.len());
+        (!cut_off).then_some(leader)
+    }
+
+    /// Poll `member`, and record what it handed out. `None` when it refused.
+    async fn group_poll(
+        &self,
+        process: usize,
+        member: usize,
+        shard: u32,
+        max: usize,
+    ) -> Option<Vec<Claimed>> {
+        let at = self.at(member);
+        let (group, log, bound) = (
+            group_key(shard),
+            self.group_log(&at, shard),
+            super::key(shard),
+        );
+        let committed = || {
+            at.engine
+                .read_bound(&bound)
+                .map_err(|_| BrokerError::StateNotReadable(NotReadable::Refused))
+        };
+        let invoke = self.now();
+        let claims = self.groups?;
+        let polled = at
+            .groups
+            .poll_below(
+                &group,
+                &log,
+                committed,
+                max,
+                Instant::now().into_std(),
+                None,
+                None,
+                claims,
+                deadline(),
+            )
+            .await;
+        let claimed = polled.ok()?;
+        // A member whose power went out answers no one.
+        if self.disks.power() && at.down.is_cancelled() {
+            return None;
+        }
+        let delivered = claimed
+            .iter()
+            .map(|c| Delivered {
+                offset: c.offset,
+                attempts: c.attempts,
+            })
+            .collect();
+        self.record_group(process, invoke, shard, GroupAction::Poll { delivered });
+        Some(claimed)
+    }
+
+    pub(super) async fn group_ack(&self, process: usize, member: usize, shard: u32, offset: u64) {
+        let at = self.at(member);
+        let (group, log) = (group_key(shard), self.group_log(&at, shard));
+        let invoke = self.now();
+        let settled = async {
+            let tail = log.tail_offset().await?;
+            at.groups
+                .inherit_below(&group, tail, offset, deadline())
+                .await?;
+            at.groups.ack(&group, offset, deadline()).await
+        }
+        .await;
+        self.record_settle(process, invoke, shard, offset, Settle::Ack, &settled);
+    }
+
+    async fn group_nack(&self, process: usize, member: usize, shard: u32, record: &Claimed) {
+        let at = self.at(member);
+        let invoke = self.now();
+        let settled = at
+            .groups
+            .nack_after(
+                &group_key(shard),
+                record.offset,
+                Some(record.attempts),
+                Duration::ZERO,
+                Instant::now().into_std(),
+                deadline(),
+            )
+            .await;
+        self.record_settle(
+            process,
+            invoke,
+            shard,
+            record.offset,
+            Settle::Nack,
+            &settled,
+        );
+    }
+
+    async fn group_extend(&self, process: usize, member: usize, shard: u32, record: &Claimed) {
+        let at = self.at(member);
+        let invoke = self.now();
+        let settled = at
+            .groups
+            .extend(
+                &group_key(shard),
+                record.offset,
+                record.attempts,
+                VISIBILITY,
+                Instant::now().into_std(),
+                deadline(),
+            )
+            .await;
+        self.record_settle(
+            process,
+            invoke,
+            shard,
+            record.offset,
+            Settle::Extend,
+            &settled,
+        );
+    }
+
+    fn group_log(&self, at: &super::Member, shard: u32) -> StreamLog {
+        StreamLog::from_frames(at.logs[shard as usize].clone())
+    }
+
+    fn record_settle(
+        &self,
+        process: usize,
+        invoke: u64,
+        shard: u32,
+        offset: u64,
+        settle: Settle,
+        settled: &felix_broker::Result<()>,
+    ) {
+        let action = GroupAction::Settle {
+            offset,
+            settle,
+            outcome: outcome(settled),
+        };
+        self.record_group(process, invoke, shard, action);
+    }
+
+    fn record_group(&self, process: usize, invoke: u64, shard: u32, action: GroupAction) {
+        let op = GroupOp {
+            process,
+            invoke,
+            complete: self.now(),
+            group: name(shard),
+            action,
+        };
+        self.history.lock().groups.ops.push(op);
+    }
+
+    /// After the heal and with the writers stopped: poll each group through
+    /// its leader and ack everything, until nothing is owed or in flight.
+    /// A group that does not drain is a finding, and is left undrained so
+    /// the no-loss rule does not judge it.
+    pub(super) async fn drain_groups(&self) {
+        if self.groups.is_none() {
+            return;
+        }
+        let process = self.next_process.fetch_add(1, Ordering::Relaxed);
+        for shard in 0..self.shards {
+            if self.is_closed(shard) {
+                continue;
+            }
+            match self.drain_group(process, shard).await {
+                Some(drained) => {
+                    let mut history = self.history.lock();
+                    history.groups.drained.insert(name(shard), drained);
+                }
+                None => self.finding(format!(
+                    "{}: the group did not drain within {DRAIN_ROUNDS} polls",
+                    list(shard)
+                )),
+            }
+        }
+    }
+
+    async fn drain_group(&self, process: usize, shard: u32) -> Option<Drained> {
+        for _ in 0..DRAIN_ROUNDS {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let Some(member) = self.leader(shard) else {
+                continue;
+            };
+            let Some(claimed) = self.group_poll(process, member, shard, 50).await else {
+                continue;
+            };
+            for record in &claimed {
+                self.group_ack(process, member, shard, record.offset).await;
+            }
+            if !claimed.is_empty() {
+                continue;
+            }
+            let at = self.at(member);
+            let group = group_key(shard);
+            let Ok(snapshot) = at.groups.describe(&group, deadline()).await else {
+                continue;
+            };
+            if snapshot.in_flight > 0 || snapshot.owed > 0 {
+                continue;
+            }
+            let Ok(dead) = at.groups.dead_letters(&group, deadline()).await else {
+                continue;
+            };
+            return Some(Drained {
+                dead_letters: dead.into_iter().collect(),
+                trimmed_below: 0,
+            });
+        }
+        None
+    }
+}

@@ -383,6 +383,7 @@ impl Campaign {
             subscriptions,
             opens,
             exact_tails: false,
+            groups: Default::default(),
         })
     }
 

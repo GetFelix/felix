@@ -16,6 +16,7 @@
 //! [`RaftSimConfig::real_time_limit`] ends the process, naming the seed.
 
 mod deliveries;
+mod groups;
 mod net;
 mod opens;
 mod terms;
@@ -27,7 +28,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use felix_broker::{Broker, ConsistencyLevel, StreamHandle, StreamMetadata};
+pub use felix_broker::ClaimsSetting;
+use felix_broker::{Broker, ConsistencyLevel, RaftGroups, StreamHandle, StreamMetadata};
 use felix_cluster::history::checker::{self, Report};
 use felix_cluster::history::model::{
     Action, AppendOutcome, Consistency, Element, FaultEvent, History, ListSpec, Op,
@@ -98,6 +100,17 @@ pub struct RaftSimConfig {
     /// so the history checker must report a stale read. Only the test that
     /// shows the checker catches one turns this on.
     pub stale_read: bool,
+    /// Run a consumer group on each shard beside the publishers, claims held
+    /// as this setting says, and drain it after the heal. `None` runs no
+    /// groups, so a seed's schedule is what it was before groups.
+    pub groups: Option<ClaimsSetting>,
+    /// With `groups`: a member serves its group polls from what it has
+    /// applied, with no read index, so a deposed leader that has not heard
+    /// of the new term still hands records out. The group rules must report
+    /// it. The group clients then poll one record at a time and ask a
+    /// cut-off leader once its successor serves the group. Only the test
+    /// that shows the rules catch it turns this on.
+    pub stale_group_leader: bool,
     /// Seeds the runtime's `select!` order with this instead of the seed,
     /// under `--cfg tokio_unstable`. Replays an interleaving that a loaded
     /// or coverage run found but the seed alone does not reach.
@@ -183,6 +196,8 @@ impl Default for RaftSimConfig {
             ignored_flushes: false,
             leader_change: true,
             stale_read: false,
+            groups: None,
+            stale_group_leader: false,
             runtime_seed: None,
         }
     }
@@ -419,6 +434,8 @@ struct Member {
     runtime: GroupRuntime,
     engine: RaftEngine,
     broker: Broker,
+    /// The consumer groups of its shards, as the service reads them.
+    groups: RaftGroups<groups::GroupsOnRaft>,
     /// Per shard: the broker's stream and the Raft log under it.
     streams: Vec<StreamHandle>,
     logs: Vec<FrameStore>,
@@ -567,6 +584,8 @@ struct Opening<'a> {
     /// In the power modes, start a run record as a broker does, relaxed or
     /// not, so a cut of a relaxed run gives the root a new storage id.
     run: Option<bool>,
+    /// See [`RaftSimConfig::stale_group_leader`].
+    stale_groups: bool,
 }
 
 /// Start a member's runtime and broker and open its logs. The streams are
@@ -583,6 +602,7 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
         minted,
         opens,
         run,
+        stale_groups,
     } = opening;
     let runtime = GroupRuntime::start(name(member), timers(rate), wire)
         .map_err(|err| anyhow::anyhow!("timers: {err:?}"))?;
@@ -635,6 +655,11 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
     }
     let member = Member {
         runtime,
+        groups: RaftGroups::new(
+            groups::GroupsOnRaft::new(engine.clone(), stale_groups),
+            groups::VISIBILITY,
+            groups::MAX_ATTEMPTS,
+        ),
         engine,
         broker,
         streams: Vec::new(),
@@ -743,6 +768,8 @@ struct Sim {
     shards: u32,
     disks: Disks,
     stale_read: bool,
+    groups: Option<ClaimsSetting>,
+    stale_groups: bool,
     begun: Instant,
     history: Mutex<History>,
     findings: Mutex<Vec<String>>,
@@ -1006,6 +1033,7 @@ impl Sim {
                 minted: &minted,
                 opens: &opens,
                 run: config.disks.power().then_some(config.disks.relaxed()),
+                stale_groups: config.stale_group_leader,
             };
             let (opened, _) = open_member(opening).await?;
             members.push(opened);
@@ -1058,6 +1086,8 @@ impl Sim {
             shards: config.shards,
             disks: config.disks,
             stale_read: config.stale_read,
+            groups: config.groups,
+            stale_groups: config.stale_group_leader,
             begun: Instant::now(),
             history: Mutex::new(history),
             findings: Mutex::new(Vec::new()),
@@ -1123,6 +1153,21 @@ impl Sim {
             })
             .max()
             .map(|(_, member)| member)
+    }
+
+    /// A member that still leads `shard` in an older term than `leader`.
+    fn deposed(&self, shard: u32) -> Option<usize> {
+        let key = key(shard);
+        let leader = self.leader(shard)?;
+        (0..self.members.len()).find(|&member| {
+            let at = self.at(member);
+            member != leader
+                && at
+                    .runtime
+                    .status(&key)
+                    .is_some_and(|s| s.role == Role::Leader)
+                && at.engine.open_term(&key).is_some()
+        })
     }
 
     /// Each member's role, term and whether it has `shard` open, for a
@@ -2307,6 +2352,7 @@ impl Sim {
             minted: &self.minted,
             opens: &self.opens,
             run: self.disks.power().then_some(self.disks.relaxed()),
+            stale_groups: self.stale_groups,
         };
         let (mut opened, rotations) = match open_member(opening).await {
             Ok(opened) => opened,
@@ -2846,6 +2892,18 @@ async fn drive(
             stop.clone(),
         )));
     }
+    // Forked only with groups, so a run without them draws what it did.
+    if config.groups.is_some() {
+        for shard in 0..config.shards {
+            for _ in 0..2 {
+                tasks.push(tokio::spawn(sim.clone().group_client(
+                    shard,
+                    rng.fork(),
+                    stop.clone(),
+                )));
+            }
+        }
+    }
     phase("injecting faults");
     if config.ignored_flushes {
         for dir in &sim.dirs {
@@ -2875,6 +2933,8 @@ async fn drive(
     for task in clients {
         let _ = task.await;
     }
+    phase("draining the groups");
+    sim.drain_groups().await;
     phase("taking the final reads");
     sim.final_reads().await;
     sim.check_stopped_copies();
