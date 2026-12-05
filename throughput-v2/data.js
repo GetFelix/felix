@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796508367836,
+  "lastUpdate": 1796509364809,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81276,6 +81276,58 @@ window.BENCHMARK_DATA = {
             "range": "123050.22",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1668368.82\nmean: 1607640.09\nstdev: 123050.22\ncv: 7.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f39f8f319f2bc523b996485a2b4d1a1f65fe0d60",
+          "message": "perf-gate: report queue-p1 without gating on it (Refs #2756) (#3682)\n\nA one-record poll is not a typical consumer-group load, so queue-p1 is\nshown as informational and cannot fail the gate. queue-p100 and\nqueue-p1000 keep their bounds.\n\nSpec-Unaffected: perf gate script and docs only",
+          "timestamp": "2026-12-05T14:17:06-08:00",
+          "tree_id": "9c23782e5d2874b152d02f0299f95647ae00ed92",
+          "url": "https://github.com/GetFelix/felix/commit/f39f8f319f2bc523b996485a2b4d1a1f65fe0d60"
+        },
+        "date": 1796509363947,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 500438.57,
+            "range": "48378.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 500438.57\nmean: 482446.87\nstdev: 48378.89\ncv: 10.03%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 500438.57,
+            "range": "48378.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 500438.57\nmean: 482446.87\nstdev: 48378.89\ncv: 10.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 121700.55,
+            "range": "8437.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 121700.55\nmean: 119100.33\nstdev: 8437.42\ncv: 7.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1217005.49,
+            "range": "84374.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1217005.49\nmean: 1191003.26\nstdev: 84374.26\ncv: 7.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
