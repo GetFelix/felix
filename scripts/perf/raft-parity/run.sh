@@ -62,6 +62,8 @@
 #                 touches, IDLE_SHARDS per stream, created IDLE_BATCH groups at a time. Each batch
 #                 must have leaders (and, on Raft, an open member on every broker) within
 #                 IDLE_BATCH_WAIT_SECS before the next starts; the cell fails if one does not.
+#                 IDLE_PROBE_SECS (180) is how long the busy stream may take to accept a
+#                 first publish after that; the cell fails with idle-not-publishable if not.
 #                 IDLE_SETTLE_SECS of quiet follow the last batch, then the same window as
 #                 rf3-oncommit-tput. The formation time is recorded. IDLE_GROUPS=0 is plain cell 2.
 #   SLOT_WAIT_SECS=3600 QUIET_WAIT_SECS=300
@@ -86,8 +88,8 @@ fi
 : "${TAIL_SECS:=30}" "${TAIL_PUBLISHERS:=4}" "${TAIL_IN_FLIGHT:=4}" "${KAFKA_TAIL_RATE:=15000}" "${MQTT_TAIL_RATE:=15000}" "${RESUME_HISTORY:=20000}" "${RESUME_SPAN:=100}" "${RESUME_WORKERS:=4}" "${TAIL_SUBS:=4}"
 : "${SIDES:=raft baseline}" "${BASELINE_REF:=v0.7.2}" "${BASELINE_NA:=}"
 : "${SLOT_WAIT_SECS:=3600}" "${QUIET_WAIT_SECS:=300}" "${SETTLE_SECS:=10}" "${REPL_WAIT_SECS:=180}" "${RAFT_OPEN_WAIT_SECS:=30}"
-: "${IDLE_GROUPS:=2000}" "${IDLE_SHARDS:=10}" "${IDLE_BATCH:=200}" "${IDLE_BATCH_WAIT_SECS:=180}" "${IDLE_SETTLE_SECS:=30}"
-for v in IDLE_GROUPS IDLE_SHARDS IDLE_BATCH IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS; do
+: "${IDLE_GROUPS:=2000}" "${IDLE_SHARDS:=10}" "${IDLE_BATCH:=200}" "${IDLE_BATCH_WAIT_SECS:=180}" "${IDLE_SETTLE_SECS:=30}" "${IDLE_PROBE_SECS:=180}"
+for v in IDLE_GROUPS IDLE_SHARDS IDLE_BATCH IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS IDLE_PROBE_SECS; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "!! $v must be a whole number" >&2; exit 2; }
 done
 [ "$IDLE_SHARDS" -ge 1 ] && [ "$IDLE_BATCH" -ge 1 ] || { echo "!! IDLE_SHARDS and IDLE_BATCH must be at least 1" >&2; exit 2; }
@@ -428,6 +430,20 @@ run_cell() {
     done
     lgbrokers=${lgbrokers#,}; kafka_boot=${kafka_boot#,}; mqtt_addrs=${mqtt_addrs#,}
     local common="--brokers $lgbrokers --environment $PARITY_ENV-$side --stream $STREAM_NAME"
+    # With idle groups, the busy stream must take a publish before the window opens, the same
+    # probe on both sides. A release whose loadgen does not retry a still-opening shard would
+    # otherwise burn its window on refusals. The last output is kept either way.
+    if [ "$IDLE" -gt 0 ]; then
+      status=idle-not-publishable
+      for ((w = 0; w < IDLE_PROBE_SECS; w += 5)); do
+        if on "$lg" loadgen "$dir" 120 $common --scenario ingest --payload-bytes $PAYLOAD --batch $BATCH \
+            --concurrency 1 --in-flight 1 --total 64 --keys $KEYS --shards $NSHARDS --cluster > "$loc/probe.txt" 2>&1; then
+          status=ok; break
+        fi
+        sleep 5
+      done
+      echo "probe: $status after about $w s" >> "$loc/idle.txt"
+    fi
     case "$KIND" in
       ingest-tput)
         args="--scenario ingest --payload-bytes $PAYLOAD --batch $BATCH --concurrency $PUBLISHERS --in-flight $IN_FLIGHT --duration-secs $SECS --keys $KEYS --shards $NSHARDS --cluster"
