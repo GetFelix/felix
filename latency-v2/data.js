@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796509360786,
+  "lastUpdate": 1796512358456,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -103290,6 +103290,72 @@ window.BENCHMARK_DATA = {
             "range": "906.78",
             "unit": "us",
             "extra": "trials: 5\nmedian: 495.00\nmean: 972.80\nstdev: 906.78\ncv: 93.21%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "44629b61c1326c271f47a70f66a4b01c8da532f6",
+          "message": "shards: move the control-plane lease off the write fence (#3361) (#3670)\n\n* shards: the control-plane lease lives on the ingress router, not the write fence\n\nThe fence now checks only the shard's generation. IngressRouter binds the\nlease and answers admit, require_lease, lease_valid and answer_lease, so the\nengine's admission and the remaining write paths read it from one place and\ndeleting the fence no longer touches lease semantics.\n\nSpec-Unaffected: no change to a modelled transition; the same checks run in\nthe same order, from a different owner.\nRefs #3361\n\n* shards: delete the shard lifecycle and its open path (#3361) (#3675)\n\n* shards: delete the shard lifecycle, its stores and the feed's reconcile\n\nOn a cluster member the Raft engine takes every stream and cache shard before\nthe feed would reach the lifecycle, in-memory ones included, so the lifecycle\nnever opened, led or released a shard. Deleted with it: ShardLifecycle and its\nopen path (generation start included), ShardStore and the durable and\nephemeral stores, the feed's reconcile and early routes, the fence's phase\nrecord, the ownership renewals counter, the shard phase, transition, stale\nevent and move metrics, and the lifecycle's tests. Test fixtures that opened\nshards through the lifecycle open the fence and the servable set directly.\n\nSpec-Unaffected: no modelled transition changes; the removed code ran for no\nshard in a cluster.\nRefs #3361\n\n* shards: pin the never-opened feed test, update inspect docs, trim the changelog\n\nSpec-Unaffected: tests and docs only.\nRefs #3361",
+          "timestamp": "2026-12-05T15:03:25-08:00",
+          "tree_id": "594f2f37c2bee7bb7c00dd85be06afe660463175",
+          "url": "https://github.com/GetFelix/felix/commit/44629b61c1326c271f47a70f66a4b01c8da532f6"
+        },
+        "date": 1796512331172,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 59.80\nstdev: 0.84\ncv: 1.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 108,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 108.00\nmean: 107.20\nstdev: 1.64\ncv: 1.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 134,
+            "range": "6.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 134.00\nmean: 135.20\nstdev: 6.26\ncv: 4.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 76.40\nstdev: 0.55\ncv: 0.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 164,
+            "range": "17.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 164.00\nmean: 175.20\nstdev: 17.21\ncv: 9.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 494,
+            "range": "1007.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 494.00\nmean: 1067.60\nstdev: 1007.97\ncv: 94.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
