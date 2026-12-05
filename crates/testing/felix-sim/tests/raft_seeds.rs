@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use felix_cluster::history::checker::regress_coverage;
+use felix_cluster::history::checker::{RegressCoverage, regress_coverage};
 use felix_cluster::history::model::Action;
 use felix_sim::raft::{ClaimsSetting, Clocks, Disks, RaftOutcome, RaftSimConfig, run_seed};
 use felix_sim::run::first_difference;
@@ -41,9 +41,11 @@ const MIN_FAULTS: usize = 4;
 // A run with groups: what two clients per shard are handed and ack.
 const MIN_GROUP_DELIVERIES: usize = 300;
 const MIN_GROUP_ACKS: usize = 200;
-// Records the no-regress rule judged. Seed 1 judged 3103 and 1661 in the two
-// claim settings; the floor sits well below that.
-const MIN_GROUP_JUDGED: usize = 100;
+// Records the no-regress rule judged, in all, and on its own.
+const MIN_GROUP_JUDGED: usize = 150;
+// Seeds 1-16 in both claim settings judged at least 308 and dead-lettered at
+// most 8.
+const MIN_GROUP_JUDGED_ALONE: usize = 100;
 
 /// Why `outcome` checked too little to mean anything, if it did.
 fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
@@ -115,6 +117,22 @@ fn vacuous(outcome: &RaftOutcome, shards: u32, disks: Disks) -> Option<String> {
     }
 }
 
+/// Whether G2 judged enough records for a run to mean anything. Dead letters
+/// end the ack chain, so they count toward the total, but never in place of
+/// judged records: a group that dead-letters everything judges nothing.
+fn too_little_judged(covered: RegressCoverage) -> Option<String> {
+    if covered.judged < MIN_GROUP_JUDGED_ALONE
+        || covered.judged + covered.dead_lettered < MIN_GROUP_JUDGED
+    {
+        return Some(format!(
+            "the no-regress rule judged {} of {} records ({} reached by the ack chain, {} \
+             dead-lettered)",
+            covered.judged, covered.records, covered.chained, covered.dead_lettered
+        ));
+    }
+    None
+}
+
 /// Why a run with consumer groups checked too little to mean anything, if
 /// it did: the clients must have been handed and acked records, and every
 /// shard's group must have drained.
@@ -137,19 +155,12 @@ fn vacuous_groups(outcome: &RaftOutcome, shards: u32) -> Option<String> {
         })
         .count();
     let covered = regress_coverage(&outcome.history);
-    // A dead letter ends the ack chain at its record, so what lies above it
-    // goes unjudged. It was still settled, so it counts toward the floor.
-    let dead_lettered: usize = groups.drained.values().map(|d| d.dead_letters.len()).sum();
     if delivered < MIN_GROUP_DELIVERIES {
         Some(format!("{delivered} group deliveries"))
     } else if acked < MIN_GROUP_ACKS {
         Some(format!("{acked} group acks"))
-    } else if covered.judged + dead_lettered < MIN_GROUP_JUDGED {
-        Some(format!(
-            "the no-regress rule judged {} of {} records ({} reached by the ack chain, \
-             {dead_lettered} dead-lettered)",
-            covered.judged, covered.records, covered.chained
-        ))
+    } else if let Some(why) = too_little_judged(covered) {
+        Some(why)
     } else if groups.drained.len() < shards as usize {
         Some(format!(
             "{} of {shards} groups drained",
@@ -628,4 +639,17 @@ fn each_raft_seed_with_consumer_groups_runs_the_same_twice() {
         differed.len(),
         differed.join("\n")
     );
+}
+
+#[test]
+fn dead_letters_do_not_stand_in_for_judged_records() {
+    let covered = |judged, dead_lettered| RegressCoverage {
+        records: 1000,
+        chained: judged,
+        judged,
+        dead_lettered,
+    };
+    assert!(too_little_judged(covered(0, 150)).is_some());
+    assert!(too_little_judged(covered(MIN_GROUP_JUDGED_ALONE, 150)).is_none());
+    assert!(too_little_judged(covered(500, 0)).is_none());
 }

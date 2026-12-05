@@ -113,6 +113,9 @@ pub struct RegressCoverage {
     /// Records of the chain whose own ack was answered, so a later delivery
     /// of one is judged.
     pub judged: usize,
+    /// Records the drained groups dead-lettered, in groups G2 checks. They
+    /// were settled, but the chain stops at each, so they are not judged.
+    pub dead_lettered: usize,
 }
 
 /// What G2 covered in `history`, summed over its groups.
@@ -126,6 +129,11 @@ pub fn regress_coverage(history: &History) -> RegressCoverage {
         total.records += data.len();
         total.chained += chain.chained;
         total.judged += chain.finished.len();
+        total.dead_lettered += history
+            .groups
+            .drained
+            .get(name)
+            .map_or(0, |drained| drained.dead_letters.len());
     }
     total
 }

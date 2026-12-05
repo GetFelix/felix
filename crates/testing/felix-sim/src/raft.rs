@@ -315,6 +315,13 @@ impl RaftOutcome {
         let violations = self.report.violations.iter();
         lines.extend(violations.map(|v| format!("violation {v:?}")));
         lines.extend(self.findings.iter().map(|f| format!("finding {f:?}")));
+        lines.extend(
+            self.report
+                .undecided
+                .iter()
+                .map(|u| format!("undecided {u:?}")),
+        );
+        lines.push(format!("group fence {:?}", self.group_fence));
         lines
     }
 
