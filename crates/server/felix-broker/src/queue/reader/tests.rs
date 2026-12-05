@@ -553,6 +553,32 @@ async fn an_ack_of_a_dead_letter_is_refused() {
     assert_eq!(poll_at(&fx, &key, base, 62).await.len(), 1);
 }
 
+/// An ack from the consumer that held a record before it was dead-lettered
+/// is refused once the record is redriven, as on Raft (RefuseStaleRedrive).
+/// The record is delivered again and that delivery's ack is taken.
+#[tokio::test]
+async fn a_stale_ack_of_a_redriven_record_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fx = open_with_attempts(dir.path(), 1);
+    let key = key();
+    let base = Instant::now();
+    dead_letter_the_only_record(&fx, &key, base).await;
+    assert!(fx.reader.redrive(&key, 0).await.expect("redrive"));
+
+    let stale = fx.reader.ack(&key, 0).await;
+    assert!(
+        matches!(stale, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "{stale:?}"
+    );
+    assert_eq!(
+        poll_at(&fx, &key, base, 62).await.len(),
+        1,
+        "the redriven record was not delivered again"
+    );
+    fx.reader.ack(&key, 0).await.expect("ack");
+    assert!(poll_at(&fx, &key, base, 93).await.is_empty());
+}
+
 /// A redriven record that fails again goes back on the list, and is neither
 /// owed nor listed twice.
 #[tokio::test]

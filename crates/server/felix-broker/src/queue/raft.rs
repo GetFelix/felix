@@ -538,9 +538,10 @@ impl<C: GroupConsensus> RaftGroups<C> {
         }
         // An ack of a redriven record nobody was given since the redrive is
         // from a consumer that held it before it was dead-lettered. Taking it
-        // would finish the redrive with no delivery (RefuseStaleRedrive). If
-        // an earlier leader did redeliver it unrecorded, refusing costs one
-        // more delivery.
+        // would finish the redrive with no delivery (RefuseStaleRedrive).
+        // Only this tracker's own hand-outs count: a claim an earlier leader
+        // wrote may be from a poll that gave up (CountOwnDeliveries). If that
+        // leader did deliver it, refusing costs one more delivery.
         if tracker.is_redriven(offset) && !tracker.delivered_since_redrive(offset) {
             return Err(BrokerError::GroupClaimLapsed { offset });
         }

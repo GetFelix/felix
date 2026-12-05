@@ -343,6 +343,8 @@ expectations=(
   "FelixRaftGroupsAckDeadLetter violates AckedStaysSettled"
   "FelixRaftGroupsDurableFirstCountLost violates DeliveriesBounded"
   "FelixRaftGroupsStaleAckFinishesRedrive violates RedriveDelivered"
+  "FelixRaftGroupsRestoredClaimDelivers violates RedriveDelivered"
+  "FelixRaftGroupsPollGivesUp pass"
   "FelixRaftStreamPurgeSmall pass"
   "FelixRaftStreamPurgeLearnerSmall pass"
   "FelixRaftStreamPurgeLearnerReformSmall pass"

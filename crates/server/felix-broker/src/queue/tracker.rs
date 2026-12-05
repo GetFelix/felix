@@ -54,6 +54,11 @@ pub(crate) struct GroupTracker {
     /// Dropped as soon as an offset settles, so this holds only what is
     /// currently in play rather than growing with the log.
     attempts: BTreeMap<u64, u32>,
+    /// The count each offset was rebuilt with from a Raft shard's table.
+    /// Only counts above it are this tracker's own hand-outs: a written
+    /// claim may be from a poll that gave up, so it proves no delivery.
+    /// Cleared with `attempts`.
+    seeded: BTreeMap<u64, u32>,
     /// Offsets a member took back by reclaiming them, handed out without
     /// counting an attempt. Cleared with the claim.
     reclaimed: BTreeSet<u64>,
@@ -103,6 +108,7 @@ impl GroupTracker {
             acked_ahead: BTreeSet::new(),
             redeliver: BTreeSet::new(),
             attempts: BTreeMap::new(),
+            seeded: BTreeMap::new(),
             reclaimed: BTreeSet::new(),
             restored: BTreeSet::new(),
             redriven: BTreeSet::new(),
@@ -314,12 +320,14 @@ impl GroupTracker {
             self.take_in_flight(offset);
             self.redeliver.remove(&offset);
             self.attempts.remove(&offset);
+            self.seeded.remove(&offset);
             return None;
         }
         self.take_in_flight(offset);
         // No longer owed: it has been finished by whoever answered first.
         self.redeliver.remove(&offset);
         self.attempts.remove(&offset);
+        self.seeded.remove(&offset);
         self.acked_ahead.insert(offset);
 
         let before = self.committed;
@@ -460,6 +468,7 @@ impl GroupTracker {
         // yet passed. Owed again instead, so the cursor now waits on it.
         self.acked_ahead.remove(&offset);
         self.attempts.remove(&offset);
+        self.seeded.remove(&offset);
         self.redeliver.insert(offset);
         true
     }
@@ -480,11 +489,13 @@ impl GroupTracker {
         }
     }
 
-    /// Whether `offset` was handed out since its redrive, here or, as a
-    /// written claim or count, by an earlier leader. A dead letter and a
-    /// redrive clear the count, so any count came after them.
+    /// Whether this tracker handed `offset` out since its redrive, and that
+    /// hand-out was not taken back. A count or claim rebuilt from the table
+    /// does not count: the poll that wrote it may have given up after the
+    /// entry was appended, so nobody was told. A dead letter and a redrive
+    /// clear the count, so any count came after them.
     pub(crate) fn delivered_since_redrive(&self, offset: u64) -> bool {
-        self.in_flight.contains_key(&offset) || self.attempts(offset) > 0
+        self.attempts(offset) > self.seeded.get(&offset).copied().unwrap_or(0)
     }
 
     /// Mark `offset` as having a durable redrive record.
@@ -544,6 +555,7 @@ impl GroupTracker {
         self.hold(offset, deadline);
         self.restored.insert(offset);
         self.attempts.insert(offset, attempts.max(1));
+        self.seeded.insert(offset, attempts.max(1));
         if let Some((principal, name)) = holder {
             let member = GroupConsumer::new(principal, name, 0, false);
             let holder = self.register(&member);
@@ -567,6 +579,8 @@ impl GroupTracker {
         }
         let count = self.attempts.entry(offset).or_insert(0);
         *count = (*count).max(attempts);
+        let seeded = self.seeded.entry(offset).or_insert(0);
+        *seeded = (*seeded).max(attempts);
         // Owed, since only the owed path checks the attempt bound.
         if !self.in_flight.contains_key(&offset) {
             self.redeliver.insert(offset);
