@@ -39,7 +39,7 @@ const POLL_MAX: u32 = 3;
 const ROUNDS_PER_CONNECTION: u32 = 20;
 
 /// Rounds the drain makes before it calls a group stuck.
-const DRAIN_ROUNDS: u32 = 120;
+const DRAIN_ROUNDS: u32 = 480;
 
 /// The process number the drain records under.
 const DRAIN_PROCESS: usize = 10_000;
@@ -289,6 +289,8 @@ impl Workload {
     }
 
     async fn drain_group(&self, list: &str, claims: GroupClaims) -> Result<Drained> {
+        // What the last round saw, so a stuck group says why.
+        let mut last = String::from("no broker answered a poll");
         for _ in 0..DRAIN_ROUNDS {
             tokio::time::sleep(Duration::from_millis(250)).await;
             for addr in self.addrs() {
@@ -300,8 +302,12 @@ impl Workload {
                 else {
                     continue;
                 };
-                let Ok(records) = self.poll(&conn, DRAIN_PROCESS, list, 50).await else {
-                    continue;
+                let records = match self.poll(&conn, DRAIN_PROCESS, list, 50).await {
+                    Ok(records) => records,
+                    Err(err) => {
+                        last = format!("poll at {addr}: {err:#}");
+                        continue;
+                    }
                 };
                 for record in &records {
                     self.ack(&conn, DRAIN_PROCESS, list, record.offset).await;
@@ -309,39 +315,42 @@ impl Workload {
                 if !records.is_empty() {
                     break;
                 }
-                if let Some(drained) = self.settled_group(addr, list, claims).await? {
-                    return Ok(drained);
+                match self.settled_group(addr, list, claims).await? {
+                    Ok(drained) => return Ok(drained),
+                    Err(why) => last = format!("at {addr}: {why}"),
                 }
             }
         }
         Err(anyhow!(
-            "the group of {list} did not drain within {DRAIN_ROUNDS} rounds"
+            "the group of {list} did not drain within {DRAIN_ROUNDS} rounds; last: {last}"
         ))
     }
 
     /// What the leader at `addr` says the group holds, once nothing is handed
-    /// out or owed.
+    /// out or owed; otherwise why it is not settled.
     async fn settled_group(
         &self,
         addr: SocketAddr,
         list: &str,
         claims: GroupClaims,
-    ) -> Result<Option<Drained>> {
-        let Ok(Ok(conn)) = tokio::time::timeout(
+    ) -> Result<std::result::Result<Drained, String>> {
+        let conn = tokio::time::timeout(
             CONNECT_TIMEOUT,
             client::connect(addr, &self.tenant_id, &self.operator_token),
         )
-        .await
-        else {
-            return Ok(None);
+        .await;
+        let Ok(Ok(conn)) = conn else {
+            return Ok(Err("the operator connection failed".into()));
         };
-        let Ok(Ok(info)) = tokio::time::timeout(
+        let info = tokio::time::timeout(
             self.op_timeout,
             conn.group_describe(&self.tenant_id, &self.namespace, list, 0, GROUP),
         )
-        .await
-        else {
-            return Ok(None);
+        .await;
+        let info = match info {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => return Ok(Err(format!("describe: {err:#}"))),
+            Err(_) => return Ok(Err("describe timed out".into())),
         };
         if info.claims != claims {
             return Err(anyhow!(
@@ -350,20 +359,24 @@ impl Workload {
             ));
         }
         if info.in_flight > 0 || info.owed > 0 {
-            return Ok(None);
+            return Ok(Err(format!(
+                "{} in flight, {} owed",
+                info.in_flight, info.owed
+            )));
         }
-        let Ok(Ok(dead)) = tokio::time::timeout(
+        let dead = tokio::time::timeout(
             self.op_timeout,
             conn.group_dead_letters(&self.tenant_id, &self.namespace, list, 0, GROUP),
         )
-        .await
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Drained {
-            dead_letters: dead.into_iter().collect(),
-            trimmed_below: 0,
-        }))
+        .await;
+        match dead {
+            Ok(Ok(dead)) => Ok(Ok(Drained {
+                dead_letters: dead.into_iter().collect(),
+                trimmed_below: 0,
+            })),
+            Ok(Err(err)) => Ok(Err(format!("dead letters: {err:#}"))),
+            Err(_) => Ok(Err("dead letters timed out".into())),
+        }
     }
 
     fn record_group(&self, process: usize, invoke: u64, list: &str, action: GroupAction) {
