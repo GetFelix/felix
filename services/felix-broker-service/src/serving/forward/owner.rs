@@ -315,7 +315,7 @@ impl ForwardingHandler {
                 // shard without this write, so its outcome is unknown.
                 let answerable = match &turn {
                     Some(turn) => turn.answer_lease(Some(&self.ingress)),
-                    None => self.ingress.fence().answer_lease(),
+                    None => self.ingress.answer_lease(),
                 };
                 drop(turn);
                 if let Err(err) = answerable {
@@ -642,7 +642,7 @@ impl ForwardingHandler {
         // A read follows the lease as a write does: another broker may be
         // leading the shard by now, with writes this one never saw.
         if matches!(op.op, CacheOpKind::Get | CacheOpKind::CounterGet)
-            && !self.ingress.fence().lease_valid()
+            && !self.ingress.lease_valid()
         {
             crate::cluster::lease::metrics::record_refusal(
                 crate::cluster::lease::metrics::BOUNDARY_READ,
@@ -656,7 +656,7 @@ impl ForwardingHandler {
         let cache = self.broker.cache();
         let writes = matches!(op.op, CacheOpKind::Put | CacheOpKind::Delete);
         let fenced = if writes {
-            match self.ingress.fence().admit(&key, op.shard.generation) {
+            match self.ingress.admit(&key, op.shard.generation) {
                 Ok(fenced) => Some(fenced),
                 Err(refused) => {
                     return self
@@ -792,7 +792,7 @@ impl ForwardingHandler {
         };
         // The write is in the store, but a successor may own the shard by now
         // without it: the outcome is unknown, as on Raft.
-        if writes && let Err(err) = self.ingress.fence().answer_lease() {
+        if writes && let Err(err) = self.ingress.answer_lease() {
             metrics::record_served(metrics::OUTCOME_ERROR);
             return cache_error(correlation_id, ErrorCode::LeadershipLost, err.to_string());
         }
@@ -1153,7 +1153,7 @@ impl ForwardingHandler {
                         });
                     }
                 };
-                let _fenced = match self.ingress.fence().admit(key, op.shard.generation) {
+                let _fenced = match self.ingress.admit(key, op.shard.generation) {
                     Ok(fenced) => fenced,
                     Err(refused) => {
                         return self
@@ -1174,7 +1174,7 @@ impl ForwardingHandler {
                     .await;
                 drop(_fenced);
                 match added {
-                    Ok(_) if let Err(err) = self.ingress.fence().answer_lease() => {
+                    Ok(_) if let Err(err) = self.ingress.answer_lease() => {
                         Err((ErrorCode::LeadershipLost, err.to_string()))
                     }
                     Ok((sum, _)) => Ok(Some(sum)),

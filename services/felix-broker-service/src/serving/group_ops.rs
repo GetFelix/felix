@@ -754,7 +754,7 @@ impl Owned {
         // Group state is acknowledged on this broker alone, so it needs the
         // lease.
         if let Some(ingress) = publish_ctx.ingress.as_deref() {
-            ingress.fence().require_lease().map_err(ClientError::from)?;
+            ingress.require_lease().map_err(ClientError::from)?;
         }
         Ok(guard)
     }

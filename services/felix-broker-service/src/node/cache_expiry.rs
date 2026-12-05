@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use felix_storage::StorageApi;
 
-use crate::shards::lifecycle::fence::{FenceGuard, ShardFence};
+use crate::shards::lifecycle::fence::FenceGuard;
 use crate::shards::routing::{Dispatch, IngressRouter};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -63,8 +63,8 @@ pub(crate) async fn expire_once(broker: &Broker, ingress: Option<&IngressRouter>
             continue;
         };
         let fenced = match ingress {
-            Some(ingress) => match ingress.fence().admit(&key, generation) {
-                Ok(guard) => Some((ingress.fence().as_ref(), guard)),
+            Some(ingress) => match ingress.admit(&key, generation) {
+                Ok(guard) => Some((ingress, guard)),
                 Err(_) => continue,
             },
             None => None,
@@ -72,7 +72,7 @@ pub(crate) async fn expire_once(broker: &Broker, ingress: Option<&IngressRouter>
         let still_leading = || {
             fenced
                 .as_ref()
-                .is_none_or(|(fence, guard)| still_leads(fence, guard))
+                .is_none_or(|(ingress, guard)| still_leads(ingress, guard))
         };
         expire_shard(cache, &key, &still_leading).await;
     }
@@ -107,8 +107,8 @@ async fn expire_shard(
 /// Checked before each delete, not once per pass: a pass can write up to
 /// [`PER_SHARD`] records, and each must be one a client write would still be
 /// let through for. A closed fence or a lapsed lease ends the pass.
-fn still_leads(fence: &ShardFence, guard: &FenceGuard) -> bool {
-    guard.still_open() && fence.recheck(guard).is_ok()
+fn still_leads(ingress: &IngressRouter, guard: &FenceGuard) -> bool {
+    guard.still_open() && ingress.require_lease().is_ok()
 }
 
 #[cfg(test)]

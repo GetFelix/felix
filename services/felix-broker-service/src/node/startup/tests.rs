@@ -21,7 +21,7 @@ async fn read_bounds_hold_the_nodes_engine() {
         ..BrokerConfig::default()
     };
     let cluster = super::super::cluster::shard_state(&config);
-    let (_, ingress, _, _) = cluster.as_ref().expect("shard state");
+    let (_, ingress, _) = cluster.as_ref().expect("shard state");
     let stored = open_storage(&config, None, None).expect("open");
     let fleet = Arc::new(felix_common::fleet::FleetGate::new(Vec::<String>::new()));
     let engine = Arc::new(crate::shards::routing::StreamEngine::new(Some(Arc::clone(

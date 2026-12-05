@@ -108,9 +108,7 @@ pub(super) async fn wire_broker(
         durable_storage,
         storage_id,
     } = stored;
-    let ingress_router = cluster
-        .as_ref()
-        .map(|(_, ingress, _, _)| Arc::clone(ingress));
+    let ingress_router = cluster.as_ref().map(|(_, ingress, _)| Arc::clone(ingress));
     // A record with its publisher is one an older build refuses, so a cluster waits
     // for its fleet to finalize it and a lone broker for its operator to ask.
     if config.membership.is_some() {

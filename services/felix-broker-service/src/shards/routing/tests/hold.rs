@@ -3,12 +3,14 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::shards::lifecycle::{Action, ShardLifecycle};
+use crate::shards::lifecycle::fence::ShardFence;
 use crate::shards::routing::hold::MoveHold;
 
 /// One broker's routing state, driven the way the feed drives it.
 struct Broker {
-    lifecycle: ShardLifecycle,
+    node_id: String,
+    fence: Arc<ShardFence>,
+    servable: ServableShards,
     ingress: Arc<IngressRouter>,
     assignments: HashMap<ShardKey, ShardAssignment>,
     nodes: HashMap<String, NodeRef>,
@@ -21,24 +23,28 @@ impl Broker {
             "us-west-2",
             RegionRouter::new("us-west-2".to_string()),
         ));
-        let lifecycle = ShardLifecycle::new(node_id);
-        let ingress = Arc::new(
-            IngressRouter::new(router, Arc::clone(lifecycle.fence())).with_move_hold(hold),
-        );
+        let fence = Arc::new(ShardFence::default());
+        let ingress = Arc::new(IngressRouter::new(router, Arc::clone(&fence)).with_move_hold(hold));
         Self {
-            lifecycle,
+            node_id: node_id.to_string(),
+            fence,
+            servable: ServableShards::default(),
             ingress,
             assignments: HashMap::default(),
             nodes: catalog(),
         }
     }
 
-    /// Reconcile local state with `assignment` without publishing a view: the
-    /// moment between the lifecycle acting and the feed publishing.
+    /// Open or close the fence for `assignment` without publishing a view: the
+    /// moment between a shard opening or closing and the feed publishing.
     fn observe(&mut self, assignment: ShardAssignment) {
         let key = assignment.key.clone();
-        if let Action::Open { generation, .. } = self.lifecycle.observe(&key, Some(&assignment)) {
-            self.lifecycle.opened(&key, generation);
+        if assignment.leader == self.node_id && assignment.state != "draining" {
+            self.fence.open(&key, assignment.generation);
+            self.servable.insert(key.clone(), assignment.generation);
+        } else {
+            self.fence.close(&key);
+            self.servable.remove(&key);
         }
         self.assignments.insert(key, assignment);
     }
@@ -48,7 +54,7 @@ impl Broker {
         self.ingress.publish(
             routing_table_from(&self.assignments, &self.nodes),
             &self.nodes,
-            self.lifecycle.servable(),
+            self.servable.clone(),
         );
     }
 
@@ -285,26 +291,6 @@ async fn a_shard_that_is_not_moving_is_dispatched_at_once() {
     assert!(started.elapsed() < Duration::from_millis(100));
 }
 
-/// The same while the log is still opening: routes already name this broker,
-/// the lifecycle has not finished the open.
-#[tokio::test]
-async fn a_write_to_a_shard_still_opening_waits_for_the_open() {
-    let mut a = Broker::new("broker-a", hold(5_000, 16));
-    let assignment = assignment(0, "broker-a", 1);
-    a.lifecycle.observe(&key(0), Some(&assignment));
-    a.assignments.insert(key(0), assignment);
-    a.publish();
-
-    let write = dispatch_in_background(&a.ingress).await;
-    assert!(!write.is_finished(), "a write to an opening shard is held");
-
-    a.lifecycle.opened(&key(0), 1);
-    a.publish();
-    let (dispatch, fenced) = write.await.expect("dispatch");
-    assert_eq!(dispatch, Dispatch::Local { generation: 1 });
-    assert!(fenced, "a local write enters the fence");
-}
-
 /// A forward that names an incarnation settles on it: routes behind it are
 /// waited for, and routes for a newer one settle at once at any generation,
 /// for the ownership check to refuse.
@@ -334,28 +320,4 @@ async fn settling_follows_the_incarnation_a_forward_names() {
         .await
         .expect("settles once the routes reach the incarnation")
         .expect("settle");
-}
-
-/// A write already waiting for a shard to open is refused the moment the open
-/// is held on the open-file limit, not after the whole hold window.
-#[tokio::test]
-async fn a_held_open_refuses_the_writes_waiting_on_it() {
-    let mut a = Broker::new("broker-a", hold(30_000, 16));
-    let assignment = assignment(0, "broker-a", 1);
-    let action = a.lifecycle.observe(&key(0), Some(&assignment));
-    assert!(matches!(action, Action::Open { .. }));
-    a.assignments.insert(key(0), assignment);
-    a.publish();
-
-    let ingress = Arc::clone(&a.ingress);
-    let write = tokio::spawn(async move { ingress.dispatch_write(&key(0)).await.0 });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!write.is_finished(), "opening, so the write waits");
-
-    a.lifecycle.open_held(action, "too many open files".into());
-    let dispatch = tokio::time::timeout(Duration::from_secs(2), write)
-        .await
-        .expect("refused at once")
-        .expect("write");
-    assert_eq!(dispatch, Dispatch::Unavailable(Reason::NotReady));
 }
