@@ -245,9 +245,7 @@ where
     let listening = CancellationToken::new();
 
     let cluster = cluster::shard_state(&config);
-    let ingress_router = cluster
-        .as_ref()
-        .map(|(_, ingress, _, _)| Arc::clone(ingress));
+    let ingress_router = cluster.as_ref().map(|(_, ingress, _)| Arc::clone(ingress));
 
     // This broker's authority to serve the shards it leads. Created here rather
     // than inside the membership task because the accept loop is built first and
@@ -513,7 +511,7 @@ where
     // or `seeded`: auth and readiness wait for the control plane's own sync,
     // whose snapshots then replace all of it.
     let provisional = match (&view, &cluster) {
-        (Some(view), Some((_, _, _, ownership))) => {
+        (Some(view), Some((_, _, ownership))) => {
             let provisional =
                 crate::cluster::catalog_sync::seed_provisional(&broker, &view.catalog).await;
             // Read by the routing feed's first tick, which comes at once.
@@ -829,7 +827,6 @@ where
     let shard_tasks = cluster::spawn_shard_tasks(cluster::ShardTaskDeps {
         config: &config,
         cluster: &cluster,
-        durable_storage: &durable_storage,
         link: &link,
         credential: &credential,
         client_endpoints: &client_endpoints,
@@ -845,7 +842,7 @@ where
     // Only where a restart could start from it: a cluster member with a data
     // directory whose routes come from the shard watch.
     let controlplane_view = match (&config.membership, &cluster, &view_file, &shard_tasks) {
-        (Some(membership), Some((router, _, _, ownership)), Some(view_file), Some(_)) => {
+        (Some(membership), Some((router, _, ownership)), Some(view_file), Some(_)) => {
             Some(crate::cluster::controlplane_view::spawn(
                 crate::cluster::controlplane_view::Sources {
                     node_id: membership.node_id.clone(),
@@ -872,7 +869,7 @@ where
     let ownership = shard_tasks
         .as_ref()
         .and(cluster.as_ref())
-        .map(|(_, _, _, ownership)| Arc::clone(ownership));
+        .map(|(_, _, ownership)| Arc::clone(ownership));
     let running = shutdown::Running {
         config,
         ownership,

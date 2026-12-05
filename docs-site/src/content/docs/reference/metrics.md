@@ -162,12 +162,8 @@ How a broker joins the cluster, holds its lease and follows shard assignments.
 | `felix_broker_node_catalog_refresh_failures_total` | counter | - | Node-catalog refreshes that failed. The previous catalog is kept, so routes go stale rather than disappear. |
 | `felix_broker_fleet_feature_enabled` | gauge | `feature` | `1` for each fleet feature this broker has enabled, `0` for one it reported that no operator has finalized yet. |
 | `felix_broker_shard_assignments` | gauge | - | Assignments held after the last snapshot. |
-| `felix_broker_shard_phase` | gauge | `phase` | Shards this broker holds, by phase. |
-| `felix_broker_shard_transitions_total` | counter | `from`, `to` | Local ownership transitions, by direction. |
 | `felix_broker_shard_open_failures_total` | counter | - | Local logs that could not be opened. Non-zero means a shard the cluster believes is placed here is not being served. |
 | `felix_broker_shard_open_file_limit_total` | counter | - | Shard opens put off because the broker was out of file descriptors. Each shard is opened again on the next assignment pass. See [Open files](/deployment/production/#open-files). |
-| `felix_broker_shard_switchover_seconds` | histogram | - | Seconds from seeing the old leader fenced to serving the shard. Nobody serves the shard during this window. |
-| `felix_broker_shard_move_seconds` | histogram | - | Seconds from first seeing itself named as a shard's destination to serving it, copy included. |
 | `felix_broker_shard_move_held_total` | counter | - | Writes held for a moving shard. |
 | `felix_broker_shard_move_hold_seconds` | histogram | - | Seconds each held write waited, however it ended. |
 | `felix_broker_shard_move_hold_refused_total` | counter | `reason` | Writes to a moving shard refused: `timed_out` or `full`. |
@@ -178,7 +174,6 @@ How a broker joins the cluster, holds its lease and follows shard assignments.
 | `felix_broker_shard_watch_withheld_rereads_total` | counter | - | Snapshots a Raft broker took to read again a target the control plane withheld from a shard it holds none for. Rising for long means a registered broker has not acknowledged the placement incarnation. |
 | `felix_broker_shard_changes_applied_total` | counter | - | Assignment changes applied. |
 | `felix_broker_shard_changes_stale_total` | counter | - | Changes ignored for carrying a generation at or below the one held. Routine in small numbers; it is what makes duplicate delivery harmless. |
-| `felix_broker_shard_stale_events_total` | counter | - | Events ignored for naming a generation at or below the one already acted on. |
 
 ## Broker: forwarding and peer transport
 

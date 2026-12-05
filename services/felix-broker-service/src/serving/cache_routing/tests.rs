@@ -6,7 +6,6 @@ use std::sync::Arc;
 use felix_router::{NodeRef, RegionRouter, ShardRouter};
 
 use super::*;
-use crate::shards::lifecycle::ShardLifecycle;
 use crate::shards::routing::routing_table_from;
 use crate::shards::watch::ShardAssignment;
 
@@ -92,14 +91,7 @@ fn ingress(assignments: &[ShardAssignment]) -> IngressRouter {
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
 
-    let mut lifecycle = ShardLifecycle::new("broker-a");
-    for assignment in assignments {
-        lifecycle.observe(&assignment.key, Some(assignment));
-        lifecycle.opened(&assignment.key, assignment.generation);
-    }
-    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
-    ingress.publish_servable(lifecycle.servable());
-    ingress
+    crate::test_support::leader::serving(router, assignments)
 }
 
 /// The property that must not regress: a broker with no cluster identity keeps

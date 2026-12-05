@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use felix_broker::{Broker, DurableStorage};
+use felix_broker::Broker;
 use felix_router::ShardRouter;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -20,11 +20,10 @@ use felix_replication as replication;
 use felix_replication::controlplane_link::ControlPlaneLink;
 use felix_replication::peer::{self, PeerPool, tls::PeerTls};
 
-/// The router, ingress router, shard lifecycle and ownership of a cluster member.
+/// The router, ingress router and ownership of a cluster member.
 pub(super) type ShardState = (
     Arc<ShardRouter>,
     Arc<shard_routing::IngressRouter>,
-    Arc<tokio::sync::Mutex<shard_lifecycle::ShardLifecycle>>,
     Arc<tokio::sync::RwLock<shard_watch::ShardOwnership>>,
 );
 
@@ -41,21 +40,18 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
                 membership.region_bridges.iter().cloned(),
             ),
         ));
-        let lifecycle = shard_lifecycle::ShardLifecycle::new(membership.node_id.clone());
-        // One fence, shared: the lifecycle opens and closes it, every write
-        // path enters it through the ingress router.
         let ingress = Arc::new(
-            shard_routing::IngressRouter::new(Arc::clone(&router), Arc::clone(lifecycle.fence()))
-                .with_move_hold(shard_routing::hold::MoveHold::new(
+            shard_routing::IngressRouter::new(Arc::clone(&router), Arc::default()).with_move_hold(
+                shard_routing::hold::MoveHold::new(
                     Duration::from_millis(config.shard_move_hold_ms),
                     config.shard_move_hold_max,
-                )),
+                ),
+            ),
         );
-        let lifecycle = Arc::new(tokio::sync::Mutex::new(lifecycle));
         let ownership = Arc::new(tokio::sync::RwLock::new(
             shard_watch::ShardOwnership::default(),
         ));
-        (router, ingress, lifecycle, ownership)
+        (router, ingress, ownership)
     })
 }
 
@@ -145,8 +141,7 @@ pub(super) fn start_raft_shards(
 ) -> Result<RaftShards> {
     use replication::raft::{GroupRuntime, PeerTransport};
 
-    let (Some(membership), Some(pool), Some((router, _, _, _))) =
-        (&config.membership, peers, cluster)
+    let (Some(membership), Some(pool), Some((router, _, _))) = (&config.membership, peers, cluster)
     else {
         anyhow::bail!("Raft shards need cluster membership and a peer transport");
     };
@@ -600,7 +595,7 @@ pub(super) fn match_engines(
     raft: bool,
     mut shards: RaftShards,
 ) -> RaftShards {
-    if let (Some(membership), Some(pool), Some((router, _, _, _))) =
+    if let (Some(membership), Some(pool), Some((router, _, _))) =
         (&config.membership, peers, cluster)
     {
         let router = Arc::clone(router);
@@ -640,7 +635,7 @@ pub(super) fn bind_peer_listener(
 ) -> Result<PeerListener> {
     Ok(
         match (&config.peer_transport, &config.membership, cluster) {
-            (Some(peer_config), Some(membership_config), Some((router, _, _, _))) => {
+            (Some(peer_config), Some(membership_config), Some((router, _, _))) => {
                 let handler = peer_handler(config, router, engine, broker, auth);
                 let handler = match clients {
                     Some(clients) => handler.serving_clients_after(clients),
@@ -726,7 +721,6 @@ pub(super) struct ShardTasks {
 pub(super) struct ShardTaskDeps<'a, L> {
     pub(super) config: &'a BrokerConfig,
     pub(super) cluster: &'a Option<ShardState>,
-    pub(super) durable_storage: &'a Option<DurableStorage>,
     /// The control plane.
     pub(super) link: &'a Option<L>,
     pub(super) credential: &'a Option<NodeCredential>,
@@ -755,7 +749,6 @@ where
     let ShardTaskDeps {
         config,
         cluster,
-        durable_storage,
         link,
         credential,
         client_endpoints,
@@ -767,8 +760,8 @@ where
         raft_members,
         sync_shutdown,
     } = deps;
-    match (cluster, link, durable_storage) {
-        (Some((_, ingress, lifecycle, ownership)), Some(link), storage) => {
+    match (cluster, link) {
+        (Some((_, ingress, ownership)), Some(link)) => {
             let readers = shard_lifecycle::ShardReaders::new(Arc::clone(broker))
                 .with_endpoints(Arc::clone(client_endpoints));
             #[cfg(feature = "raft")]
@@ -777,25 +770,11 @@ where
             }
             // Ends readers on a lapsed lease, or once this broker learns it
             // was deposed.
-            tokio::spawn(readers.clone().watch_leadership(
+            tokio::spawn(readers.watch_leadership(
                 ingress.lease().cloned(),
-                Arc::clone(lifecycle),
                 engine_shards.clone(),
                 sync_shutdown.clone(),
             ));
-            let store: Arc<dyn shard_lifecycle::ShardStore> = match storage {
-                Some(storage) => Arc::new(
-                    shard_lifecycle::DurableShardStore::new(Arc::new(storage.clone()))
-                        .with_readers(readers)
-                        .with_generation_starts(shard_lifecycle::GenerationStarts {
-                            broker: Arc::clone(broker),
-                            fleet: Arc::clone(fleet),
-                        }),
-                ),
-                // Without durable storage there is no log to open, so taking a
-                // shard is bookkeeping only.
-                None => Arc::new(shard_lifecycle::EphemeralShardStore::with_readers(readers)),
-            };
             // The watch wakes the feed, so a cut-over runs through both as
             // soon as it is written rather than a tick apart.
             let assignments_changed = Arc::new(tokio::sync::Notify::new());
@@ -820,8 +799,6 @@ where
             let feed = shard_routing::spawn_feed(
                 shard_routing::FeedState {
                     ownership: Arc::clone(ownership),
-                    lifecycle: Arc::clone(lifecycle),
-                    store,
                     ingress: Arc::clone(ingress),
                     client_endpoints: Some(Arc::clone(client_endpoints)),
                     assignments_changed,

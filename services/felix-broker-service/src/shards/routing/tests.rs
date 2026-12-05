@@ -5,7 +5,7 @@ use felix_replication::controlplane_link::HttpControlPlaneLink;
 use felix_router::{NodeRef, RegionRouter};
 
 use super::*;
-use crate::shards::lifecycle::ShardLifecycle;
+use crate::shards::lifecycle::fence::ShardFence;
 use crate::shards::watch::ShardAssignment;
 
 fn no_catalog() -> Option<CatalogSource<HttpControlPlaneLink>> {
@@ -68,7 +68,7 @@ fn catalog() -> HashMap<String, NodeRef> {
 }
 
 /// Build an ingress router whose view is `assignments`, with `opened` shards
-/// already through their opening phase locally.
+/// open in the fence and served locally.
 fn ingress(assignments: &[ShardAssignment], opened: &[u32]) -> IngressRouter {
     let nodes = catalog();
     let router = Arc::new(ShardRouter::new(
@@ -82,15 +82,16 @@ fn ingress(assignments: &[ShardAssignment], opened: &[u32]) -> IngressRouter {
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
 
-    let mut lifecycle = ShardLifecycle::new("broker-a");
+    let fence = Arc::new(ShardFence::default());
+    let mut servable = ServableShards::default();
     for assignment in assignments {
-        lifecycle.observe(&assignment.key, Some(assignment));
         if opened.contains(&assignment.key.shard) {
-            lifecycle.opened(&assignment.key, assignment.generation);
+            fence.open(&assignment.key, assignment.generation);
+            servable.insert(assignment.key.clone(), assignment.generation);
         }
     }
-    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
-    ingress.publish_servable(lifecycle.servable());
+    let ingress = IngressRouter::new(router, fence);
+    ingress.publish_servable(servable);
     ingress
 }
 
@@ -192,15 +193,15 @@ async fn losing_a_shard_stops_local_service() {
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let mut lifecycle = ShardLifecycle::new("broker-a");
+    let fence = Arc::new(ShardFence::default());
     let mine = assignment(0, "broker-a", 1);
-    lifecycle.observe(&mine.key, Some(&mine));
-    lifecycle.opened(&mine.key, 1);
+    fence.open(&mine.key, 1);
+    let servable: ServableShards = [(mine.key.clone(), 1)].into_iter().collect();
 
     let owned: HashMap<ShardKey, ShardAssignment> = [(key(0), mine)].into_iter().collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
-    let ingress = IngressRouter::new(Arc::clone(&router), Arc::clone(lifecycle.fence()));
-    ingress.publish_servable(lifecycle.servable());
+    let ingress = IngressRouter::new(Arc::clone(&router), fence);
+    ingress.publish_servable(servable.clone());
     assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 });
 
     // Reassigned to broker-b. Local state has not caught up yet, and the new
@@ -208,11 +209,7 @@ async fn losing_a_shard_stops_local_service() {
     let moved: HashMap<ShardKey, ShardAssignment> = [(key(0), assignment(0, "broker-b", 2))]
         .into_iter()
         .collect();
-    ingress.publish(
-        routing_table_from(&moved, &nodes),
-        &nodes,
-        lifecycle.servable(),
-    );
+    ingress.publish(routing_table_from(&moved, &nodes), &nodes, servable);
 
     assert!(
         matches!(ingress.dispatch(&key(0)), Dispatch::Forward { .. }),
@@ -230,10 +227,10 @@ async fn a_local_route_at_a_newer_generation_is_not_served_until_reopened() {
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let mut lifecycle = ShardLifecycle::new("broker-a");
+    let fence = Arc::new(ShardFence::default());
     let first = assignment(0, "broker-a", 1);
-    lifecycle.observe(&first.key, Some(&first));
-    lifecycle.opened(&first.key, 1);
+    fence.open(&first.key, 1);
+    let servable: ServableShards = [(first.key.clone(), 1)].into_iter().collect();
 
     // The table now says generation 4; local state is still at 1.
     let newer: HashMap<ShardKey, ShardAssignment> = [(key(0), assignment(0, "broker-a", 4))]
@@ -241,8 +238,8 @@ async fn a_local_route_at_a_newer_generation_is_not_served_until_reopened() {
         .collect();
     router.publish(routing_table_from(&newer, &nodes), &nodes);
 
-    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
-    ingress.publish_servable(lifecycle.servable());
+    let ingress = IngressRouter::new(router, fence);
+    ingress.publish_servable(servable);
     assert_eq!(
         ingress.dispatch(&key(0)),
         Dispatch::Unavailable(Reason::NotReady),
@@ -339,7 +336,6 @@ fn a_failovers_storage_ids_reach_the_route() {
 /// table in step, and it is the only thing that refreshes the address book.
 mod feed {
     use super::*;
-    use crate::shards::lifecycle::EphemeralShardStore;
     use crate::shards::watch::ShardOwnership;
     use axum::Router;
     use axum::routing::get;
@@ -410,11 +406,7 @@ mod feed {
             "us-west-2",
             RegionRouter::new("us-west-2".to_string()),
         ));
-        let lifecycle = ShardLifecycle::new("broker-a");
-        let ingress = Arc::new(IngressRouter::new(
-            Arc::clone(&router),
-            Arc::clone(lifecycle.fence()),
-        ));
+        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router), Arc::default()));
         (
             FeedState {
                 client_endpoints: None,
@@ -423,8 +415,6 @@ mod feed {
                     ownership.reset(assignments.to_vec());
                     ownership
                 })),
-                lifecycle: Arc::new(tokio::sync::Mutex::new(lifecycle)),
-                store: Arc::new(EphemeralShardStore::default()),
                 ingress,
                 assignments_changed: Arc::default(),
                 routes_changed: Arc::default(),
@@ -436,6 +426,13 @@ mod feed {
         )
     }
 
+    /// Whether the routes name this broker the leader of shard 0 at `generation`.
+    fn routed_here_at(ingress: &IngressRouter, generation: u64) -> bool {
+        ingress.route(&key(0)).is_some_and(|route| {
+            route.leader.node_id == "broker-a" && route.generation == generation
+        })
+    }
+
     /// Poll rather than sleep a fixed amount: the feed ticks on its own clock.
     async fn until<F: Fn() -> bool>(what: &str, condition: F) {
         for _ in 0..200 {
@@ -445,28 +442,6 @@ mod feed {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("timed out waiting for {what}");
-    }
-
-    /// A shard this broker leads becomes servable without anything else acting.
-    #[tokio::test]
-    async fn the_feed_opens_and_publishes_a_led_shard() {
-        let (state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        let ingress = Arc::clone(&state.ingress);
-        let shutdown = CancellationToken::new();
-
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_millis(20),
-            shutdown.clone(),
-        );
-        until("the shard to be served locally", || {
-            matches!(ingress.dispatch(&key(0)), Dispatch::Local { .. })
-        })
-        .await;
-
-        shutdown.cancel();
-        let _ = feed.await;
     }
 
     /// Takes shard 1 and records that it did, and what the feed handed it
@@ -545,27 +520,21 @@ mod feed {
         }
     }
 
-    /// **A shard another engine took is never opened or routed by the
-    /// lifecycle, nor served as a memory group**, or one shard would have two
-    /// engines writing it. The lifecycle opens only what the engine and the
-    /// memory groups leave, a cache shard here.
+    /// **The feed opens nothing itself.** A cache shard no engine took is
+    /// routed, but this broker does not serve it: no lifecycle is left to open
+    /// it and add it to the servable set.
     #[tokio::test]
-    async fn a_shard_another_engine_took_is_left_alone() {
+    async fn a_shard_no_engine_took_is_routed_but_never_opened() {
         let cache = ShardKey {
             kind: crate::shards::ShardKind::Cache,
             ..key(0)
         };
-        let (mut state, _router) = state(&[
-            ShardAssignment {
-                key: cache.clone(),
-                ..assignment(0, "broker-a", 1)
-            },
-            assignment(1, "broker-a", 1),
-        ]);
-        let engine = Arc::new(TakesShardOne::default());
-        state.engine_shards = Some(Arc::clone(&engine) as Arc<dyn EngineShards>);
+        let (mut state, _router) = state(&[ShardAssignment {
+            key: cache.clone(),
+            ..assignment(0, "broker-a", 1)
+        }]);
+        state.engine_shards = Some(Arc::new(TakesShardOne::default()) as Arc<dyn EngineShards>);
         let ingress = Arc::clone(&state.ingress);
-        let lifecycle = Arc::clone(&state.lifecycle);
         let shutdown = CancellationToken::new();
 
         let feed = spawn_feed(
@@ -574,18 +543,16 @@ mod feed {
             Duration::from_millis(20),
             shutdown.clone(),
         );
-        // The cache shard is opened in the same pass, after the take.
-        until("the lifecycle's shard to be served locally", || {
-            matches!(ingress.dispatch(&cache), Dispatch::Local { .. })
+        until("the cache shard to be routed", || {
+            ingress.route(&cache).is_some()
         })
         .await;
-        assert_eq!(engine.taken.lock().expect("lock").len(), 1);
-        assert!(!matches!(ingress.dispatch(&key(1)), Dispatch::Local { .. }));
-        assert!(engine.in_memory.lock().expect("lock").is_empty());
-        let lifecycle = lifecycle.lock().await;
-        assert!(lifecycle.generation(&cache).is_some());
-        assert!(lifecycle.generation(&key(1)).is_none());
-        drop(lifecycle);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            ingress.dispatch(&cache),
+            Dispatch::Unavailable(Reason::NotReady),
+            "the feed served a shard no engine runs"
+        );
 
         shutdown.cancel();
         let _ = feed.await;
@@ -626,210 +593,6 @@ mod feed {
         assert_eq!(mapped, [0, 1].into());
         assert!(ingress.route(&key(1)).is_none());
 
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
-    /// A store whose every open takes `delay`, as one that fsyncs does.
-    struct SlowStore {
-        delay: Duration,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::shards::lifecycle::ShardStore for SlowStore {
-        async fn open(
-            &self,
-            _key: &ShardKey,
-            _generation: u64,
-            _incarnation: u64,
-        ) -> anyhow::Result<()> {
-            tokio::time::sleep(self.delay).await;
-            Ok(())
-        }
-
-        async fn release(&self, _key: &ShardKey) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// **A new shard serves once it is open, not once its whole batch is.**
-    /// A bulk create hands the feed hundreds of new shards in one pass, and
-    /// they open one after another.
-    #[tokio::test]
-    async fn a_new_shard_is_routed_before_the_rest_of_its_batch_opens() {
-        let shards = 8;
-        let assignments: Vec<_> = (0..shards)
-            .map(|shard| assignment(shard, "broker-a", 1))
-            .collect();
-        let (mut state, _router) = state(&assignments);
-        state.store = Arc::new(SlowStore {
-            delay: Duration::from_millis(150),
-        });
-        let ingress = Arc::clone(&state.ingress);
-        let shutdown = CancellationToken::new();
-        let local = || {
-            (0..shards)
-                .filter(|shard| matches!(ingress.dispatch(&key(*shard)), Dispatch::Local { .. }))
-                .count()
-        };
-
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        until("a shard to be served locally", || local() > 0).await;
-        let first = local();
-        until("every shard to be served locally", || {
-            local() == shards as usize
-        })
-        .await;
-
-        assert!(
-            first < shards as usize,
-            "no shard was routed until all {shards} had opened"
-        );
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
-    /// **A led shard is not routed before it serves.** Replication starts
-    /// work for every led route it sees, so naming the unopened rest of a
-    /// batch would fill its pass slots with shards that cannot take a write.
-    #[tokio::test]
-    async fn a_led_shard_still_opening_is_not_routed_early() {
-        let shards = 8;
-        let assignments: Vec<_> = (0..shards)
-            .map(|shard| assignment(shard, "broker-a", 1))
-            .collect();
-        let (mut state, _router) = state(&assignments);
-        state.store = Arc::new(SlowStore {
-            delay: Duration::from_millis(150),
-        });
-        let ingress = Arc::clone(&state.ingress);
-        let shutdown = CancellationToken::new();
-        let count = |f: &dyn Fn(u32) -> bool| (0..shards).filter(|shard| f(*shard)).count();
-
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        let mut sampled = 0;
-        for _ in 0..400 {
-            // Routed first: serving only grows, so a routed shard that was
-            // not yet serving would show as more routed than serving.
-            let routed = count(&|shard| ingress.route(&key(shard)).is_some());
-            let serving =
-                count(&|shard| matches!(ingress.dispatch(&key(shard)), Dispatch::Local { .. }));
-            assert!(routed <= serving, "{routed} routed, {serving} serving");
-            if serving > 0 && serving < shards as usize {
-                sampled += 1;
-            }
-            if serving == shards as usize {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(sampled > 0, "never saw the batch part open");
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
-    /// **Only the new shards change mid-pass.** A shard reassigned away in
-    /// the same pass keeps the route and the serving state last published
-    /// until the pass ends, so a write to it is held as it was, not refused.
-    #[tokio::test]
-    async fn a_shard_moving_away_mid_pass_keeps_its_published_view() {
-        let (mut state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        state.store = Arc::new(SlowStore {
-            delay: Duration::from_millis(150),
-        });
-        let ingress = Arc::clone(&state.ingress);
-        let ownership = Arc::clone(&state.ownership);
-        let changed = Arc::clone(&state.assignments_changed);
-        let shutdown = CancellationToken::new();
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        until("shard 0 to be served locally", || {
-            matches!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 })
-        })
-        .await;
-
-        let mut next = vec![assignment(0, "broker-b", 2)];
-        next.extend((1..5).map(|shard| assignment(shard, "broker-a", 1)));
-        ownership.write().await.reset(next);
-        changed.notify_one();
-        until("a new shard to be served locally", || {
-            (1..5).any(|shard| matches!(ingress.dispatch(&key(shard)), Dispatch::Local { .. }))
-        })
-        .await;
-        let mid_pass = ingress.dispatch(&key(0));
-        let all_open =
-            (1..5).all(|shard| matches!(ingress.dispatch(&key(shard)), Dispatch::Local { .. }));
-
-        assert!(!all_open, "the pass published nothing before it ended");
-        assert!(
-            matches!(mid_pass, Dispatch::Local { generation: 1 }),
-            "shard 0 changed mid-pass: {mid_pass:?}"
-        );
-        shutdown.cancel();
-        let _ = feed.await;
-    }
-
-    /// **A removal a fence publishes mid-pass stays published.** The pass
-    /// holds back its own removals, but must not put back one the fence's
-    /// publish already made.
-    #[tokio::test]
-    async fn a_shard_a_fence_unpublished_mid_pass_stays_unpublished() {
-        let (mut state, _router) = state(&[assignment(0, "broker-a", 1)]);
-        state.store = Arc::new(SlowStore {
-            delay: Duration::from_millis(150),
-        });
-        let ingress = Arc::clone(&state.ingress);
-        let lifecycle = Arc::clone(&state.lifecycle);
-        let ownership = Arc::clone(&state.ownership);
-        let changed = Arc::clone(&state.assignments_changed);
-        let local = || {
-            (1..5)
-                .filter(|shard| matches!(ingress.dispatch(&key(*shard)), Dispatch::Local { .. }))
-                .count()
-        };
-        let shutdown = CancellationToken::new();
-        let feed = spawn_feed(
-            state,
-            no_catalog(),
-            Duration::from_secs(60),
-            shutdown.clone(),
-        );
-        until("shard 0 to be served locally", || {
-            matches!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 })
-        })
-        .await;
-
-        let mut next = vec![assignment(0, "broker-b", 2)];
-        next.extend((1..5).map(|shard| assignment(shard, "broker-a", 1)));
-        ownership.write().await.reset(next);
-        changed.notify_one();
-        until("a new shard to be served locally", || local() > 0).await;
-        // What a fence finishing on another shard publishes.
-        ingress.publish_servable(lifecycle.lock().await.servable());
-        let before = local();
-        until("an interim publish after the fence's", || local() > before).await;
-        let mid_pass = ingress.dispatch(&key(0));
-        let opened = local();
-
-        assert!(opened < 4, "the pass ended before the check");
-        assert!(
-            !matches!(mid_pass, Dispatch::Local { .. }),
-            "shard 0 was served again mid-pass: {mid_pass:?}"
-        );
         shutdown.cancel();
         let _ = feed.await;
     }
@@ -986,8 +749,8 @@ mod feed {
         let replication_woken = routes_changed.notified();
         assignments_changed.notify_one();
 
-        until("the woken feed to serve the shard", || {
-            ingress.dispatch(&key(0)) == Dispatch::Local { generation: 2 }
+        until("the woken feed to route the shard here", || {
+            routed_here_at(&ingress, 2)
         })
         .await;
         tokio::time::timeout(Duration::from_secs(1), replication_woken)
@@ -1105,7 +868,7 @@ mod feed {
         assignments_changed.notify_one();
 
         let served = tokio::time::timeout(Duration::from_secs(1), async {
-            while ingress.dispatch(&key(0)) != (Dispatch::Local { generation: 2 }) {
+            while !routed_here_at(&ingress, 2) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -1113,7 +876,7 @@ mod feed {
         assert!(
             served.is_ok(),
             "the route waited on the catalog read: {:?}",
-            ingress.dispatch(&key(0))
+            ingress.route(&key(0))
         );
         // The address book survives the hung read.
         ownership
@@ -1213,8 +976,7 @@ async fn a_leader_in_an_unbridged_region_is_refused_by_name() {
     let dispatch_with = |regions: RegionRouter<String>| {
         let router = Arc::new(ShardRouter::new("broker-a", "us-west-2", regions));
         router.publish(routing_table_from(&owned, &nodes), &nodes);
-        let lifecycle = ShardLifecycle::new("broker-a");
-        let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
+        let ingress = IngressRouter::new(router, Arc::default());
         ingress.dispatch(&key(0))
     };
 
@@ -1288,11 +1050,7 @@ async fn a_shard_whose_followers_have_no_address_is_still_replicated() {
     ));
     let empty = HashMap::default();
     router.publish(routing_table_from(&owned, &empty), &empty);
-    let mut lifecycle = ShardLifecycle::new("broker-a");
-    lifecycle.observe(&led.key, Some(&led));
-    lifecycle.opened(&led.key, led.generation);
-    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
-    ingress.publish_servable(lifecycle.servable());
+    let ingress = crate::test_support::leader::serving(router, [&led]);
 
     assert!(ingress.replicated(&key(0)));
     let route = ingress.route(&key(0)).expect("routed");
@@ -1380,8 +1138,7 @@ fn engine_ingress(
         RegionRouter::new("us-west-2".to_string()),
     ));
     router.publish(routing_table_from(&HashMap::default(), &nodes), &nodes);
-    let lifecycle = ShardLifecycle::new("broker-a");
-    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
+    let ingress = IngressRouter::new(router, Arc::default());
     ingress.set_engine_shards(Arc::new(engine));
     ingress
 }
