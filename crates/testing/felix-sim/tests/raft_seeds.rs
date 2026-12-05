@@ -596,3 +596,32 @@ fn raft_seed_3_reports_a_group_poll_with_no_read_index() {
         "the stale poll was not reported\n{outcome}"
     );
 }
+
+/// The group workload replays too: each seed, run twice with a group on each
+/// shard in each claim setting, is the same run event for event.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "needs RUSTFLAGS=\"--cfg tokio_unstable\" for a seeded select!"
+)]
+fn each_raft_seed_with_consumer_groups_runs_the_same_twice() {
+    let mut differed = Vec::new();
+    for claims in [ClaimsSetting::Leader, ClaimsSetting::Durable] {
+        for seed in 1..=16 {
+            let config = || RaftSimConfig {
+                groups: Some(claims),
+                ..RaftSimConfig::default()
+            };
+            let (first, second) = (run_seed(seed, config()), run_seed(seed, config()));
+            if let Some(difference) = first_difference(&first.trace(), &second.trace()) {
+                differed.push(format!("{claims:?} seed {seed}: {difference}"));
+            }
+        }
+    }
+    assert!(
+        differed.is_empty(),
+        "{} runs differed the second time:\n{}",
+        differed.len(),
+        differed.join("\n")
+    );
+}

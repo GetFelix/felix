@@ -228,7 +228,8 @@ impl GroupConsensus for GroupsOnRaft {
             end: proposed.index + 1,
             generation: proposed.term,
         };
-        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        // The deadline is on tokio's paused clock, not the system's.
+        let timeout = deadline.saturating_duration_since(Instant::now().into_std());
         self.engine
             .await_commit(&shard_of(key), written, timeout)
             .await
