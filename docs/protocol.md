@@ -1461,7 +1461,7 @@ tenant admin can write reaches it. The request may name any tenant, because
 the cluster scope is no tenant's. A token without the grant gets
 `error` with code `forbidden` and the stream stays open.
 
-The broker answers from snapshots its shard lifecycle and replication driver
+The broker answers from snapshots its Raft engine and routing feed
 publish. It never forwards the request, never opens a log that is not open
 already, and never changes anything. To see a shard from several brokers, ask
 each of them.
@@ -1497,13 +1497,11 @@ older reader failing to decode the answer.
   routing, `0` when it knows nothing of it. A client inspecting a whole
   stream asks shard 0 first and learns the count from it.
 - `role` is this broker's place in the assignment its routing holds.
-  `phase` is its shard lifecycle phase: `unassigned`, `opening`, `active`,
-  `draining`, `closed` or `failed`.
+  `phase` is `active` for the leader of a Raft group here and `unassigned`
+  otherwise.
 - `serving` is false with a `reason` whenever this broker does not take writes
-  for the shard: `not_assigned_here` (another broker leads it), `opening`,
-  `failed` (`detail` carries the error the open hit), `draining`,
-  `lease_lapsed`, or `behind_generation` (it serves an older generation than
-  the assignment names).
+  for the shard: `not_assigned_here` (another broker leads it) or `opening`
+  (its routes name this broker, and no group runs the shard here).
 - `fence` is never set: no shard waits for its replicas to take a
   generation before it serves.
 - `committed` is a leader's commit mark: every record below it is held by a

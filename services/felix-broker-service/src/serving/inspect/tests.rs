@@ -30,21 +30,12 @@ fn route(leader: &str, generation: u64) -> Route {
     }
 }
 
-fn phase(phase: Phase, generation: u64) -> PhaseRecord {
-    PhaseRecord {
-        phase,
-        generation,
-        error: None,
-    }
-}
-
-/// A broker in a cluster, leading the shard at generation 42 in `at`.
-fn leading(at: Phase) -> Observed {
+/// A broker in a cluster whose routes name it the shard's leader at generation 42.
+fn leading() -> Observed {
     Observed {
         node_id: Some(ME.to_string()),
         shards: 4,
         route: Some(route(ME, 42)),
-        phase: Some(phase(at, 42)),
         lease: Some(Lease {
             valid: true,
             remaining: Duration::from_millis(7100),
@@ -57,12 +48,15 @@ fn why(view: &ShardInspection) -> (bool, Option<&str>) {
     (view.serving, view.reason.as_deref())
 }
 
+/// A group serves a shard it leads, so a leader by routes alone has not
+/// opened it here yet.
 #[test]
-fn an_active_leader_with_a_lease_serves() {
-    let view = build(leading(Phase::Active));
-    assert_eq!(why(&view), (true, None));
+fn a_leader_by_routes_with_no_group_has_not_opened_the_shard() {
+    let view = build(leading());
+    assert_eq!(why(&view), (false, Some("opening")));
     assert_eq!(view.role, "leader");
-    assert_eq!(view.phase, "active");
+    assert_eq!(view.phase, "unassigned");
+    assert!(view.detail.is_some());
     assert_eq!(
         view.lease,
         Some(InspectedLease {
@@ -75,49 +69,8 @@ fn an_active_leader_with_a_lease_serves() {
 }
 
 #[test]
-fn each_phase_that_does_not_serve_says_why() {
-    for (at, reason) in [
-        (Phase::Unassigned, "opening"),
-        (Phase::Opening, "opening"),
-        (Phase::Failed, "failed"),
-        (Phase::Draining, "draining"),
-        (Phase::Closed, "draining"),
-    ] {
-        let view = build(leading(at));
-        assert_eq!(why(&view), (false, Some(reason)), "{at:?}");
-        assert!(view.detail.is_some(), "{at:?} has no detail");
-    }
-}
-
-#[test]
-fn a_failed_open_carries_its_error() {
-    let mut observed = leading(Phase::Failed);
-    observed.phase.as_mut().unwrap().error = Some("disk full".to_string());
-    assert_eq!(build(observed).detail.as_deref(), Some("disk full"));
-}
-
-#[test]
-fn a_lapsed_lease_stops_an_active_leader() {
-    let mut observed = leading(Phase::Active);
-    observed.lease = Some(Lease {
-        valid: false,
-        remaining: Duration::ZERO,
-    });
-    assert_eq!(why(&build(observed)), (false, Some("lease_lapsed")));
-}
-
-#[test]
-fn an_older_generation_than_the_assignment_is_behind() {
-    let mut observed = leading(Phase::Active);
-    observed.phase = Some(phase(Phase::Active, 41));
-    let view = build(observed);
-    assert_eq!(why(&view), (false, Some("behind_generation")));
-    assert_eq!(view.generation, Some(41));
-}
-
-#[test]
 fn a_follower_or_a_stranger_is_not_assigned_here() {
-    let mut follower = leading(Phase::Closed);
+    let mut follower = leading();
     follower.route = Some(route("broker-b", 42));
     follower.committed = Some(10);
     let view = build(follower);
@@ -130,7 +83,7 @@ fn a_follower_or_a_stranger_is_not_assigned_here() {
     // Only a leader's mark is a commit mark.
     assert_eq!(view.committed, None);
 
-    let mut stranger = leading(Phase::Unassigned);
+    let mut stranger = leading();
     stranger.route = None;
     let view = build(stranger);
     assert_eq!(view.role, "none");

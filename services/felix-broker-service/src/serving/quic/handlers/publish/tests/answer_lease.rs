@@ -33,7 +33,7 @@ async fn a_claimed_publish_whose_lease_lapses_before_the_answer_is_not_acknowled
         handle.is_durable(),
         "the claim path takes durable publishes"
     );
-    leader.ingress.fence().lapse_lease_at_answer();
+    leader.ingress.lapse_lease_at_answer();
 
     let (response, answer) = oneshot::channel();
     ctx.scheduler

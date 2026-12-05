@@ -379,26 +379,13 @@ pub fn spawn_metrics_upkeep_every(handle: PrometheusHandle, every: std::time::Du
 /// Buckets only where a histogram is wanted; everything else keeps the
 /// exporter's default summary.
 fn builder() -> PrometheusBuilder {
-    use crate::shards::lifecycle::metrics as shard;
     use crate::shards::routing::hold::metrics as hold;
     use metrics_exporter_prometheus::Matcher;
     PrometheusBuilder::new()
         .set_buckets_for_metric(
-            Matcher::Full(shard::MOVE_SECONDS.to_string()),
-            shard::MOVE_BUCKETS,
+            Matcher::Full(hold::HOLD_SECONDS.to_string()),
+            hold::HOLD_BUCKETS,
         )
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(shard::SWITCHOVER_SECONDS.to_string()),
-                shard::SWITCHOVER_BUCKETS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(hold::HOLD_SECONDS.to_string()),
-                hold::HOLD_BUCKETS,
-            )
-        })
         .expect("histogram buckets are non-empty")
 }
 

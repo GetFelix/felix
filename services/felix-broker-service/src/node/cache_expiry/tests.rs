@@ -110,7 +110,7 @@ async fn a_fence_that_closes_mid_pass_stops_the_deletes() {
         if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
             fence.close(&key);
         }
-        still_leads(fence, &guard)
+        still_leads(&fixture.ingress, &guard)
     };
     expire_shard(cache, &key, &closing_after_one).await;
 

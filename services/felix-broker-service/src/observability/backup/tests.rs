@@ -13,7 +13,6 @@ use felix_storage::log::{FsyncMode, LogConfig};
 use serde_json::Value;
 
 use super::*;
-use crate::shards::lifecycle::ShardLifecycle;
 use crate::shards::routing::routing_table_from;
 use crate::shards::watch::ShardAssignment;
 
@@ -97,14 +96,7 @@ fn ingress(assignments: &[ShardAssignment]) -> Arc<IngressRouter> {
         .map(|a| (a.key.clone(), a.clone()))
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
-    let mut lifecycle = ShardLifecycle::new("broker-a");
-    for assignment in assignments {
-        lifecycle.observe(&assignment.key, Some(assignment));
-        lifecycle.opened(&assignment.key, assignment.generation);
-    }
-    let ingress = IngressRouter::new(router, Arc::clone(lifecycle.fence()));
-    ingress.publish_servable(lifecycle.servable());
-    Arc::new(ingress)
+    Arc::new(crate::test_support::leader::serving(router, assignments))
 }
 
 /// A broker with durable streams and caches under `dir`, holding `orders`
