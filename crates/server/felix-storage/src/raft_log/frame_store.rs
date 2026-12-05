@@ -144,6 +144,10 @@ struct Inner {
     /// The log's next index and oldest index, readable without the lock.
     tail: AtomicU64,
     base: AtomicU64,
+    /// The next index and next offset together, so a reader never pairs
+    /// one append's index with another's offset. Offset form of `base` too.
+    tail_at: parking_lot::Mutex<(u64, Offset)>,
+    base_offset: AtomicU64,
     cuts: AtomicU64,
     durable: watch::Sender<Durable>,
     /// Taken by each sync, so waiters that arrive during one are covered by
@@ -425,6 +429,8 @@ impl FrameStore {
             config,
             tail: AtomicU64::new(tail),
             base: AtomicU64::new(log.oldest_index()),
+            tail_at: parking_lot::Mutex::new((log.next_index(), log.next_offset())),
+            base_offset: AtomicU64::new(log.oldest_offset()),
             log: parking_lot::RwLock::new(log),
             cuts: AtomicU64::new(0),
             // The open synced what it found.
@@ -712,10 +718,10 @@ impl FrameStore {
 /// names on [`DiskLog`](crate::DiskLog). A trim's floor applies once its
 /// entry is durable and committed.
 impl FrameStore {
-    /// The oldest index a read is served from: the log's base, or the head
+    /// The oldest offset a read is served from: the log's base, or the head
     /// floor when that is higher.
     pub fn readable_base(&self) -> Offset {
-        self.base_offset().max(self.inner.head_floor())
+        RaftStore::base_offset(self).max(self.inner.head_floor())
     }
 
     pub fn head_trim(&self) -> Option<HeadTrim> {
@@ -832,8 +838,14 @@ impl FrameStore {
     }
 
     /// One past the committed index.
-    pub fn committed_offset(&self) -> Offset {
+    pub fn committed_next_index(&self) -> u64 {
         RaftStore::committed(self).0
+    }
+
+    /// The offset after the last committed entry: what a reader may be
+    /// served through.
+    pub fn committed_offset(&self) -> Offset {
+        self.inner.next_offset_at(self.committed_next_index())
     }
 
     /// The first index of every segment on disk, oldest first.
@@ -915,7 +927,7 @@ impl FrameStore {
     /// Cut the log's entries and start again at `base`. Not an API.
     #[doc(hidden)]
     pub async fn reset_to_for_tests(&self, base: Offset) -> Result<()> {
-        RaftStore::reset_to(self, base).await
+        RaftStore::reset_to(self, base, base).await
     }
 
     /// Fail this log's next sync, as a failed fsync would: the log is
@@ -969,16 +981,26 @@ impl FrameStore {
     }
 
     /// One past the committed index the commit file holds: what a restart
-    /// reads back. At or below [`Self::committed_offset`], which is saved
-    /// behind the caller.
-    pub fn saved_committed_offset(&self) -> Offset {
+    /// reads back. At or below [`Self::committed_next_index`], which is
+    /// saved behind the caller.
+    pub fn saved_committed_next_index(&self) -> u64 {
         let committed = self.inner.committed.lock();
         committed.on_disk.0.min(committed.offset)
     }
 
-    /// Everything below this survives a crash.
-    pub fn durable_offset(&self) -> Offset {
+    /// The offset form of [`Self::saved_committed_next_index`].
+    pub fn saved_committed_offset(&self) -> Offset {
+        self.inner.next_offset_at(self.saved_committed_next_index())
+    }
+
+    /// Every entry below this index survives a crash.
+    pub fn durable_next_index(&self) -> u64 {
         self.inner.durable.borrow().through
+    }
+
+    /// Everything below this offset survives a crash.
+    pub fn durable_offset(&self) -> Offset {
+        self.inner.next_offset_at(self.durable_next_index())
     }
 
     /// Force a sync of everything written.
@@ -1182,9 +1204,31 @@ impl Inner {
         result
     }
 
+    /// The offset that follows the entries below `next_index`, from the
+    /// tail's index and offset alone: no lock and no read. It holds for
+    /// entries after the log's last epoch start, where each entry takes
+    /// one offset, so it is exact while an offset is an index shifted by a
+    /// constant. The change that lets an entry hold none or many replaces
+    /// this with a lookup.
+    fn next_offset_at(&self, next_index: u64) -> Offset {
+        let (tail, tail_offset) = *self.tail_at.lock();
+        // Below the log, where no frame says: a bound that was never held
+        // here, such as a durable bound that starts at zero.
+        if next_index < self.base.load(Ordering::Acquire) {
+            return next_index;
+        }
+        match tail.checked_sub(next_index) {
+            Some(behind) => tail_offset - behind.min(tail_offset),
+            None => tail_offset,
+        }
+    }
+
     fn moved(&self, log: &FrameLog) {
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
+        *self.tail_at.lock() = (log.next_index(), log.next_offset());
+        self.base_offset
+            .store(log.oldest_offset(), Ordering::Release);
         let settled = log.settled();
         self.sealed.send_if_modified(|at| {
             let raised = settled > *at;
@@ -1901,7 +1945,7 @@ impl FrameStore {
             if let Some(done) = self.inner.synced_now(target) {
                 return done;
             }
-            if self.tail_now() < target {
+            if self.tail_index_now() < target {
                 return Err(StorageError::Io(io::Error::other(format!(
                     "{}: entries below {target} were cut before a sync covered them",
                     self.inner.label
@@ -1939,7 +1983,7 @@ impl FrameStore {
     fn request_flush(&self) {
         let store = self.clone();
         tokio::spawn(async move {
-            let _ = store.sync_through(store.tail_now()).await;
+            let _ = store.sync_through(store.tail_index_now()).await;
         });
     }
 
@@ -1983,7 +2027,7 @@ impl FrameStore {
                 .await
                 .unwrap_or(false);
             if !started {
-                let _ = store.sync_through(store.tail_now()).await;
+                let _ = store.sync_through(store.tail_index_now()).await;
             }
             store.inner.writeback_asked.store(false, Ordering::Release);
         });
@@ -2166,17 +2210,40 @@ impl RaftStore for FrameStore {
         self.inner.config.frames.segment_bytes
     }
 
-    fn base_offset(&self) -> Offset {
+    fn base_index(&self) -> u64 {
         self.inner.base.load(Ordering::Acquire)
     }
 
-    fn tail_now(&self) -> Offset {
+    fn base_offset(&self) -> Offset {
+        let offset = self.inner.base_offset.load(Ordering::Acquire);
+        // Every entry takes one offset until a later change lets an entry
+        // hold none or many.
+        debug_assert_eq!(offset, self.base_index(), "an offset is an index");
+        offset
+    }
+
+    fn tail_index_now(&self) -> u64 {
         self.inner.tail.load(Ordering::Acquire)
+    }
+
+    async fn tail_index(&self) -> Result<u64> {
+        self.inner.check_usable()?;
+        Ok(self.tail_index_now())
+    }
+
+    fn tail_offset_now(&self) -> Offset {
+        let offset = self.inner.tail_at.lock().1;
+        debug_assert_eq!(offset, self.tail_index_now(), "an offset is an index");
+        offset
     }
 
     async fn tail_offset(&self) -> Result<Offset> {
         self.inner.check_usable()?;
-        Ok(self.tail_now())
+        Ok(self.tail_offset_now())
+    }
+
+    fn next_offset_after(&self, index: u64) -> Offset {
+        self.inner.next_offset_at(index + 1)
     }
 
     fn cuts(&self) -> u64 {
@@ -2344,7 +2411,7 @@ impl RaftStore for FrameStore {
     }
 
     async fn sync(&self) -> Result<()> {
-        self.sync_through(self.tail_now()).await
+        self.sync_through(self.tail_index_now()).await
     }
 
     fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send {
@@ -2385,7 +2452,10 @@ impl RaftStore for FrameStore {
         })
     }
 
-    fn reset_to(&self, base: Offset) -> impl Future<Output = Result<()>> + Send {
+    fn reset_to(&self, base: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+        // An entry takes one offset until a later change lets it hold none
+        // or many, so a restart's offset is its index.
+        debug_assert_eq!(offset, base, "an offset is an index");
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
             let _seal = inner.seal.lock();
@@ -2401,7 +2471,7 @@ impl RaftStore for FrameStore {
             }
             let start = LogStart {
                 index: base,
-                offset: base,
+                offset,
             };
             inner.poison_on("a reset", log.restart_at(start))?;
             inner.cut(&log);
@@ -2417,12 +2487,19 @@ impl RaftStore for FrameStore {
         })
     }
 
-    fn open_gap(&self, first: Offset) -> impl Future<Output = Result<()>> + Send {
+    fn open_gap(
+        &self,
+        first: u64,
+        first_offset: Offset,
+    ) -> impl Future<Output = Result<()>> + Send {
+        // A new epoch's first offset is its first index until a later
+        // change lets offsets fall behind indexes.
+        debug_assert_eq!(first_offset, first, "an offset is an index");
         self.blocking(move |inner| {
             inner.check_usable()?;
             let epoch = epochs(&inner.dir)?
                 .into_iter()
-                .find(|epoch| epoch.first.index == first)
+                .find(|epoch| epoch.first.index == first && epoch.first.offset == first_offset)
                 .ok_or_else(|| {
                     StorageError::Io(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -2776,7 +2853,7 @@ async fn sync_every(inner: Weak<Inner>, interval: Duration) {
             return;
         }
         let store = FrameStore { inner };
-        let tail = store.tail_now();
+        let tail = store.tail_index_now();
         // A failure poisons the log, which ends this task next time round.
         let _ = store.sync_through(tail).await;
     }

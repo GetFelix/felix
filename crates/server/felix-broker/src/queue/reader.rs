@@ -219,7 +219,7 @@ impl GroupReader {
     /// evicted as idle, which is right: a poll is waiting on it.
     pub fn changed(&self, key: &GroupKey) -> Arc<Notify> {
         let mut trackers = self.trackers.lock();
-        let slot = trackers.slot(key, Instant::now());
+        let slot = trackers.slot(key, super::now());
         Arc::clone(&slot.changed)
     }
 
@@ -802,7 +802,7 @@ impl GroupReader {
         let (in_flight, owed) = match tracker {
             Some(tracker) => {
                 let mut tracker = tracker.lock().await;
-                tracker.expire(Instant::now());
+                tracker.expire(super::now());
                 tracker.outstanding()
             }
             None => (0, 0),
@@ -835,7 +835,7 @@ impl GroupReader {
     ) {
         let cell = {
             let mut trackers = self.trackers.lock();
-            Arc::clone(&trackers.slot(key, Instant::now()).cell)
+            Arc::clone(&trackers.slot(key, super::now()).cell)
         };
         let old = match cell.get() {
             Some(tracker) => Some(Arc::clone(tracker).lock_owned().await),
@@ -858,7 +858,7 @@ impl GroupReader {
         }
         let fresh = Arc::new(OnceCell::new_with(Some(Arc::new(Mutex::new(tracker)))));
         let mut trackers = self.trackers.lock();
-        let slot = trackers.slot(key, Instant::now());
+        let slot = trackers.slot(key, super::now());
         // `claim_slot`'s clone keeps the slot from being evicted, so this is
         // the one it found.
         debug_assert!(Arc::ptr_eq(&slot.cell, cell));
@@ -876,7 +876,7 @@ impl GroupReader {
     fn abandon(&self, key: &GroupKey, cell: &Arc<OnceCell<Arc<Mutex<GroupTracker>>>>) {
         self.invalidate(&key.tenant_id, &key.namespace, &key.stream, key.shard);
         let mut trackers = self.trackers.lock();
-        let slot = trackers.slot(key, Instant::now());
+        let slot = trackers.slot(key, super::now());
         if Arc::ptr_eq(&slot.cell, cell) {
             slot.retired.store(true, Ordering::Release);
             slot.retired = Arc::new(AtomicBool::new(false));
@@ -1015,7 +1015,7 @@ impl GroupReader {
     }
 
     async fn tracker_for(&self, key: &GroupKey) -> Result<Held> {
-        let now = Instant::now();
+        let now = super::now();
         let (cell, retired, sweep) = {
             let mut trackers = self.trackers.lock();
             let sweep = now.saturating_duration_since(trackers.last_sweep) >= SWEEP_EVERY;
@@ -1122,7 +1122,7 @@ impl Default for Trackers {
     fn default() -> Self {
         Self {
             slots: HashMap::default(),
-            last_sweep: Instant::now(),
+            last_sweep: super::now(),
         }
     }
 }

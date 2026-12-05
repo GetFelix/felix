@@ -2278,11 +2278,15 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
         .expect("written");
     assert_eq!(
         at,
-        LogPoint {
-            term,
-            index: before + 1
+        felix_storage::raft_log::WrittenPoint {
+            point: LogPoint {
+                term,
+                index: before + 1
+            },
+            next_offset: before + 2,
         }
     );
+    let at = at.point;
     let status = runtime.status(&shard(0)).expect("status");
     assert_eq!(status.committed, Some(before));
     assert!(

@@ -2658,7 +2658,7 @@ impl Group {
         let term = only.or(self.leadership.lead().term);
         let handing = term.and_then(|term| {
             self.leadership
-                .handing_over(term, std::time::Instant::now() + within)
+                .handing_over(term, tokio::time::Instant::now().into_std() + within)
         });
         let guard = match handing {
             Some(handing) => Some(handing.await),

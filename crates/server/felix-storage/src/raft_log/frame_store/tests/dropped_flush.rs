@@ -112,7 +112,10 @@ async fn a_seal_after_a_spare_whose_directory_sync_failed_raises_nothing() {
     spare_ready(&store).await;
     roll_to(&mut raft, &super::seal::history(0..40), Stop::Renamed).await;
     let durable = store.durable_through();
-    assert!(durable < store.tail_now(), "nothing for the seal to raise");
+    assert!(
+        durable < store.tail_index_now(),
+        "nothing for the seal to raise"
+    );
 
     // The roll took the spare, so this builds one.
     store.hold_seal(SealStep::SpareSyncFailed);

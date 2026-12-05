@@ -190,18 +190,18 @@ impl CurrentCopy {
     /// to it, so a kept copy deleted on a commit still in memory could lose
     /// acknowledged entries with the power.
     pub fn committed(&self) -> Option<u64> {
-        self.log.saved_committed_offset().checked_sub(1)
+        self.log.saved_committed_next_index().checked_sub(1)
     }
 
     /// The committed index in memory, which the saved one follows.
     pub fn committed_in_memory(&self) -> Option<u64> {
-        self.log.committed_offset().checked_sub(1)
+        self.log.committed_next_index().checked_sub(1)
     }
 
     /// The last index on disk, whether or not the adapter has reported a
     /// flush since it opened.
     pub fn flushed_last(&self) -> Option<u64> {
-        self.log.durable_offset().checked_sub(1)
+        self.log.durable_next_index().checked_sub(1)
     }
 }
 

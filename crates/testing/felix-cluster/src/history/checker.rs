@@ -18,6 +18,7 @@ mod offsets;
 
 pub(super) use delivery::dropped;
 pub use elle::check_list_append;
+pub use groups::{RegressCoverage, regress_coverage};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

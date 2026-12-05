@@ -33,7 +33,7 @@ command ever reaches it unstored
 (`crates/server/felix-replication/src/raft/machine.rs:1131` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
-(`crates/server/felix-replication/src/raft/propose.rs:847` `WriteOption::expect_leader`).
+(`crates/server/felix-replication/src/raft/propose.rs:849` `WriteOption::expect_leader`).
 
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
@@ -140,7 +140,7 @@ index `X - 1`. All `n` land at `X .. X + n - 1` or none is appended.
 
 **The propose queue.** One task per group hands every stream write to
 openraft in queue order, and drains several queued batches into one
-`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:671` `drain`,
+`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:673` `drain`,
 `:688` `run`). It does not wait for one call to be answered before
 the next; openraft takes calls in the order they are sent. Because RaftCore
 compares at its own append, a conditional write sees every write the task
@@ -204,7 +204,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1096` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:1098` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:
@@ -315,7 +315,7 @@ precondition only stops a write before it is appended; it changes nothing
 about what is appended, flushed, replicated or committed, so every ack level
 and fsync mode keeps its current guarantee. A refused write was never in any
 log, and a batch is never proposed twice
-(`crates/server/felix-replication/src/raft/propose.rs:428` `split`), so it cannot
+(`crates/server/felix-replication/src/raft/propose.rs:430` `split`), so it cannot
 surface later under another leader.
 
 **Leader change mid-proposal.** Sent to a member that has lost term `T`, the
@@ -324,7 +324,7 @@ Appended and then cut, it is answered unknown, as today. Appended and kept,
 it is at `X` on every member, because Raft never moves an entry.
 
 **Client retry after an unknown outcome.** A conditional write cannot be an
-idempotent producer's (`crates/server/felix-replication/src/raft/propose.rs:433` `producer`
+idempotent producer's (`crates/server/felix-replication/src/raft/propose.rs:435` `producer`
 refuses the shape), so there is no producer table to consult. A client that
 resends the same `publish_if` at `X` after an unknown outcome is refused if
 the first landed, so the record is never written twice. The client reads at

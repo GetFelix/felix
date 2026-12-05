@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use felix_storage::log::ReadRange;
-use felix_storage::raft_log::LogPositions;
+use felix_storage::raft_log::{LogPositions, WrittenPoint};
 use felix_storage::waiters::Queue;
 use futures::FutureExt;
 use openraft::entry::RaftEntry;
@@ -1230,7 +1230,7 @@ async fn a_batch_admitted_at_an_earlier_term_is_not_written() {
     cluster.stop().await;
 }
 
-type Token = Pin<Box<dyn Future<Output = Option<LogPoint>> + Send>>;
+type Token = Pin<Box<dyn Future<Output = Option<WrittenPoint>> + Send>>;
 
 /// Whether the member leads, and at which term, as a test says.
 struct Told(watch::Receiver<(bool, u64)>);
@@ -1245,8 +1245,8 @@ impl Leading for Told {
 
 /// One publisher's wait with every signal in the test's hands.
 struct Signals {
-    first: Option<oneshot::Sender<LogPoint>>,
-    last: Option<oneshot::Sender<LogPoint>>,
+    first: Option<oneshot::Sender<WrittenPoint>>,
+    last: Option<oneshot::Sender<WrittenPoint>>,
     answer: Option<oneshot::Sender<Result<Span, Unacknowledged>>>,
     positions: watch::Sender<LogPositions>,
     flushes: Queue<(u64, u64)>,
@@ -1256,6 +1256,14 @@ struct Signals {
 }
 
 const TERM: u64 = 3;
+
+/// What a token resolves to: an entry takes one offset until a later change.
+fn sent(term: u64, index: u64) -> WrittenPoint {
+    WrittenPoint {
+        point: LogPoint { term, index },
+        next_offset: index + 1,
+    }
+}
 
 fn at(term: u64, index: u64) -> LogPoint {
     LogPoint { term, index }
@@ -1268,7 +1276,7 @@ fn waiting(ack: AckAt) -> Signals {
 
 fn waiting_on(ack: AckAt, heard: Heard) -> Signals {
     let token = || {
-        let (resolve, written) = oneshot::channel::<LogPoint>();
+        let (resolve, written) = oneshot::channel::<WrittenPoint>();
         let written: Token = Box::pin(async move { written.await.ok() });
         (resolve, written)
     };
@@ -1307,8 +1315,21 @@ fn waiting_on(ack: AckAt, heard: Heard) -> Signals {
 
 impl Signals {
     fn written(&mut self, first: LogPoint, last: LogPoint) {
-        self.first.take().expect("once").send(first).expect("sent");
-        self.last.take().expect("once").send(last).expect("sent");
+        // An entry takes one offset until a later change.
+        let point = |point: LogPoint| WrittenPoint {
+            point,
+            next_offset: point.index + 1,
+        };
+        self.first
+            .take()
+            .expect("once")
+            .send(point(first))
+            .expect("sent");
+        self.last
+            .take()
+            .expect("once")
+            .send(point(last))
+            .expect("sent");
     }
 
     fn flushed(&self, flushed: LogPoint) {
@@ -1482,7 +1503,7 @@ async fn a_batch_not_reported_whole_is_an_unknown_outcome() {
         .last
         .take()
         .expect("once")
-        .send(at(TERM, 7))
+        .send(sent(TERM, 7))
         .expect("sent");
     assert_eq!(dropped.now(), None);
     let refusal = CommitError::LeadershipLost {
@@ -1538,7 +1559,7 @@ async fn a_batch_cut_in_the_middle_is_told_how_far_it_was_written() {
     let mut signals = waiting(AckAt::Written);
     signals.first.take();
     let last = signals.last.take().expect("once");
-    last.send(at(TERM, 5)).expect("sent");
+    last.send(sent(TERM, 5)).expect("sent");
     assert_eq!(signals.reached(), None);
     let answer = signals.answer.take().expect("once");
     let _ = answer.send(Err(in_part(6)));

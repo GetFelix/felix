@@ -701,7 +701,7 @@ fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
         );
         assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
         assert_eq!((store.seals(), store.sealing()), (seals, sealing));
-        assert_eq!(store.tail_now(), appended as u64 + 10);
+        assert_eq!(store.tail_index_now(), appended as u64 + 10);
         drop(turn);
         until("the seal", || store.sealing().is_none()).await;
         let more = appended + 10;

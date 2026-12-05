@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use felix_storage::log::FsyncMode;
-use felix_storage::raft_log::{FrameStore, LogPoint, LogPositions, WrittenAt, WrittenToken};
+use felix_storage::raft_log::{
+    FrameStore, LogPoint, LogPositions, WrittenAt, WrittenPoint, WrittenToken,
+};
 use felix_storage::waiters::Waiters;
 use futures::Future;
 use openraft::error::{ClientWriteError, Fatal, ForwardReason, PreconditionFailed};
@@ -1192,7 +1194,7 @@ fn unled(why: Lost, unwritten: bool) -> CommitError {
 /// error means the outcome is unknown, never that the batch is absent: it
 /// may be in the log and may commit. Once the batch is known written, the
 /// error says how far.
-pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
+pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send>(
     waiting: Waiting<W>,
     positions: watch::Receiver<LogPositions>,
     flush_waiters: Waiters<(u64, u64)>,
@@ -1225,9 +1227,9 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<LogPoint>> + Send>(
         }
     }
     let written = async {
-        let last = last.await?;
+        let last = last.await?.point;
         let first = match first {
-            Some(first) => first.await?,
+            Some(first) => first.await?.point,
             None => last,
         };
         Some(Span { first, last })

@@ -89,9 +89,13 @@ before B was invoked" means the same thing to every client.
 
 Rules 23 and 24 read the group operations of the history: every answered
 poll with the offsets it handed out, every ack, nack and extension with its
-outcome, and per drained group its dead letters. An ack counts only when it
-was answered ok; one that timed out may or may not have been written, so it
-excuses nothing and condemns nothing. Group rules judge `Quorum` lists with a
+outcome, and per drained group its dead letters. A record's own ack counts
+only when it was answered ok. G2 judges a delivery only of such a record. An
+ack that timed out may have been written, so for the records above it G2 treats
+it as possibly acked and the chain of lower acks runs on through it; it never
+makes its own record judged. `regress_coverage` counts how many records the
+chain reached and how many of those G2 judged, so a run that checked little is
+visible. Group rules judge `Quorum` lists with a
 final read, since the final read says which offset holds which value.
 `felix-sim` runs the group workload (`FELIX_SIM_GROUPS`, see
 [simulation](simulation.md)); the cluster campaign does not yet.
