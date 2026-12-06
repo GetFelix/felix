@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796553205554,
+  "lastUpdate": 1796556099540,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82004,6 +82004,58 @@ window.BENCHMARK_DATA = {
             "range": "39359.15",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1206289.57\nmean: 1186870.78\nstdev: 39359.15\ncv: 3.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca0a927e0d2e981275ed0266d4511022476f613f",
+          "message": "Refs #2667: Kafka follower fetch and MQTT subscribe across a leader change on Raft (#3712)\n\n* test(cluster): Kafka follower fetch and MQTT QoS 1 subscribe across a leader change on a Raft shard\n\nRefs #2667\n\nSpec-Unaffected: tests only\n\n* test(cluster): poll the MQTT subscriber while publishing, tell a dropped connection from silence, scale the waits\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-06T11:16:46Z",
+          "tree_id": "44126f98cbdb1c095520fa144c5f1df0206acd2f",
+          "url": "https://github.com/GetFelix/felix/commit/ca0a927e0d2e981275ed0266d4511022476f613f"
+        },
+        "date": 1796556098776,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 719989.35,
+            "range": "38029.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 719989.35\nmean: 711442.15\nstdev: 38029.59\ncv: 5.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 719989.35,
+            "range": "38029.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 719989.35\nmean: 711442.15\nstdev: 38029.59\ncv: 5.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 175490.63,
+            "range": "1000.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 175490.63\nmean: 175755.39\nstdev: 1000.35\ncv: 0.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1754906.33,
+            "range": "10003.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1754906.33\nmean: 1757553.93\nstdev: 10003.48\ncv: 0.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
