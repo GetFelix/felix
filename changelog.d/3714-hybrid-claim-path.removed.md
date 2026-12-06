@@ -1,0 +1,1 @@
+- The hybrid durable claim path in publish is gone: a Raft cluster never took it, and a durable publish whose shard has no Raft group on the broker is now refused as not served. `FELIX_BROKER_PUB_FLUSH_CONCURRENCY` no longer does anything and is removed (#3714).

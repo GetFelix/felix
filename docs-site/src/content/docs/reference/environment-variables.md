@@ -1322,26 +1322,6 @@ export FELIX_BROKER_PUB_WORKERS_PER_CONN="8"   # High concurrency
 export FELIX_BROKER_PUB_WORKERS_PER_CONN="2"   # Lower overhead
 ```
 
-### `FELIX_BROKER_PUB_FLUSH_CONCURRENCY`
-
-**Description**: Durable publishes one shard may have awaiting their device
-flush at once (broker). Offsets are still claimed serially, in arrival order,
-so this does not affect the order records land in. It decides how many
-flushes group commit gets to coalesce. A shard at the limit waits for a flush
-to finish before its next claim, without holding up any other shard. `1`
-allows one flush at a time, which caps a shard at roughly one batch per flush.
-
-**Type**: Positive integer (count)
-
-**Default**: `32`
-
-**Example**:
-```bash
-export FELIX_BROKER_PUB_FLUSH_CONCURRENCY="32"
-export FELIX_BROKER_PUB_FLUSH_CONCURRENCY="64"  # Deeper coalescing on fast devices
-export FELIX_BROKER_PUB_FLUSH_CONCURRENCY="1"   # One flush at a time
-```
-
 ### `FELIX_BROKER_PUB_QUEUE_DEPTH`
 
 **Description**: Publish jobs every tenant is guaranteed room for in the

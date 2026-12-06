@@ -236,11 +236,6 @@ pub struct BrokerConfig {
     /// Executors of the process-wide publish scheduler (per core shard, with
     /// `core_shards`). The name predates the scheduler.
     pub pub_workers_per_conn: usize,
-    /// Durable publishes one shard may have awaiting their device flush at
-    /// once. Offsets are still claimed serially, so this does not affect the
-    /// order records land in -- it decides how many flushes group commit gets
-    /// to coalesce. `1` restores the old behaviour of one flush at a time.
-    pub pub_flush_concurrency: usize,
     /// Publish queue slots each tenant is guaranteed. The queue holds this
     /// times `pub_workers_per_conn`.
     pub pub_queue_depth: usize,
@@ -543,7 +538,6 @@ impl Default for BrokerConfig {
             event_batch_max_delay_us: DEFAULT_EVENT_BATCH_MAX_DELAY_US,
             fanout_batch_size: 64,
             pub_workers_per_conn: DEFAULT_PUB_WORKERS_PER_CONN,
-            pub_flush_concurrency: DEFAULT_PUB_FLUSH_CONCURRENCY,
             pub_queue_depth: DEFAULT_PUB_QUEUE_DEPTH,
             pub_inflight_bytes: DEFAULT_PUB_INFLIGHT_BYTES,
             pub_conn_inflight_bytes: DEFAULT_PUB_CONN_INFLIGHT_BYTES,

@@ -72,10 +72,6 @@ pub(super) const DEFAULT_SHUTDOWN_HANDOFF_TIMEOUT_MS: u64 = 30_000;
 // broker restarted during an outage rejoins its elections soon.
 pub(super) const DEFAULT_CONTROLPLANE_STARTUP_WAIT_MS: u64 = 10_000;
 pub(super) const DEFAULT_PUB_WORKERS_PER_CONN: usize = 4;
-// Enough to keep a device flush busy with company without letting a burst put
-// unbounded concurrent callers into shared broker state. `sync_batch_appends`
-// is the number to watch: the budget in docs/storage-performance.md is >= 8.
-pub(super) const DEFAULT_PUB_FLUSH_CONCURRENCY: usize = 32;
 // The queue (this x executors) must cover the publishes in flight from many pipelining
 // publishers. When it fills, a connection's control loop stops reading its stream, which
 // stalls every stream on it. In the #1406 measurements 512 gave the full gain of 1024 (256 B

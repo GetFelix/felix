@@ -152,58 +152,54 @@ pub async fn publish_direct(
             .expect("answered")
             .map_err(|err| DirectPublishError::OutcomeUnknown(err.into()));
     }
+    // A durable stream's shard has its Raft group here, so one without has
+    // closed since this was admitted.
+    if handle.is_durable() {
+        return Err(DirectPublishError::NotWritten(
+            fence::Fenced::NotServing.into(),
+        ));
+    }
     fence::enter(ingress, shard.as_ref())
         .map_err(|refused| DirectPublishError::NotWritten(refused.into()))?;
-    let turn = if handle.is_durable() {
-        None
-    } else {
-        let turn = engine
-            .write_in_memory(shard.as_ref(), generation, payloads, None)
-            .await
-            .map_err(|err| match err {
-                CommitError::NotAppended { .. } => DirectPublishError::NotWritten(err.into()),
-                _ => DirectPublishError::OutcomeUnknown(err.into()),
-            })?;
-        Some(turn)
-    };
+    let turn = engine
+        .write_in_memory(shard.as_ref(), generation, payloads, None)
+        .await
+        .map_err(|err| match err {
+            CommitError::NotAppended { .. } => DirectPublishError::NotWritten(err.into()),
+            _ => DirectPublishError::OutcomeUnknown(err.into()),
+        })?;
     let claimed = broker
         .claim_publish(&handle, payloads, publisher, None)
         .await
         .map_err(|err| DirectPublishError::NotWritten(err.into()))?;
     let mut answer = None;
-    match &turn {
-        // On the engine the batch is answered once it is in the group's
-        // log, at either consistency level, and the group's turn is held
-        // through the fanout.
-        Some(turn) if turn.on_engine() => {
-            broker
-                .complete_publish_answering(claimed, |completed| {
-                    answer = Some(
-                        completed
-                            .map(|outcome| first_offset(&outcome))
-                            .map_err(Into::into),
-                    );
-                })
-                .await;
-        }
-        _ => {
-            finish_claimed(
-                broker,
-                &handle,
-                shard.as_ref(),
-                claimed,
-                generation,
-                engine,
-                quorum_timeout,
-                |result| answer = Some(result),
-            )
+    // On the engine the batch is answered once it is in the group's log, at
+    // either consistency level, and the group's turn is held through the
+    // fanout.
+    if turn.on_engine() {
+        broker
+            .complete_publish_answering(claimed, |completed| {
+                answer = Some(
+                    completed
+                        .map(|outcome| first_offset(&outcome))
+                        .map_err(Into::into),
+                );
+            })
             .await;
-        }
+    } else {
+        finish_claimed(
+            broker,
+            &handle,
+            shard.as_ref(),
+            claimed,
+            generation,
+            engine,
+            quorum_timeout,
+            |result| answer = Some(result),
+        )
+        .await;
     }
-    let answer = answer.map(|result| match &turn {
-        Some(turn) => turn.answer(ingress, shard.as_ref(), result),
-        None => fence::answer(ingress, shard.as_ref(), result),
-    });
+    let answer = answer.map(|result| turn.answer(ingress, shard.as_ref(), result));
     drop(turn);
     match answer {
         Some(Ok(first)) => Ok(first),
