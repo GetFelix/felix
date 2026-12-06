@@ -343,7 +343,7 @@ its append thread, which slows the writes to the disk's rate at every roll,
 and it has no Raft core to hold up: its stalls showed up as a p99 of about
 470 ms and no errors.
 
-Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
+Under `Periodic` or `OnCommit` two things keep a leader ahead of that:
 
 - A leader paces its own writes once its last sync fell behind (the log
   took in at least as many bytes while it ran as it covered), more than
@@ -365,12 +365,6 @@ Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
   about as much meanwhile, so it stays short of the ceiling. A disk that
   keeps up is never paced.
 
-- Appends start no writeback of their own. Starting it every 16 MiB
-  written (`sync_file_range` on Linux) was meant to leave a seal less to
-  flush. On `rf3-64k-b1` under `Periodic`, each paired against the build
-  before it, p99 was 1.30 times the baseline's with writeback and 1.02
-  times without, with p50 level in both. The ceiling budget below already
-  keeps a slow seal off the Raft core (#3732).
 - A leader's appends at the seal's ceiling wait up to 100 ms in all for
   that seal, then write on into the active segment until it lands. Once
   one append has written past, later appends go straight past without
@@ -381,6 +375,13 @@ Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
   100 ms on every append. A follower's append writes on past the ceiling
   at once: its core awaits the append too, and a follower core waiting on
   its disk stops answering the leader.
+
+Appends start no writeback of their own. Starting it every 16 MiB
+written (`sync_file_range` on Linux) was meant to leave a seal less to
+flush. On `rf3-64k-b1` under `Periodic`, each paired against the build
+before it, p99 was 1.30 times the baseline's with writeback and 1.02
+times without, with p50 level in both. The ceiling budget above already
+keeps a slow seal off the Raft core (#3732).
 
 Pacing looks only at the leader's own backlog, so it does not bound a
 slow follower. A follower whose disk is slower than the leader's writes
