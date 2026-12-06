@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796542717850,
+  "lastUpdate": 1796543610026,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81744,6 +81744,58 @@ window.BENCHMARK_DATA = {
             "range": "59794.51",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 830633.41\nmean: 804629.01\nstdev: 59794.51\ncv: 7.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "44023f62f7b2a4d8b1a2699b121616d87ac8d9f3",
+          "message": "test(storage): fuzz the Raft log's records, purged-id file and snapshot file (#2254) (#3702)\n\nThree targets in the storage fuzz crate, with seeds the code writes. The\npurged-id file now refuses set reserved bytes, as the snapshot file does.\n\nSpec-Unaffected: decoder fuzzing and a stricter read of a file no writer sets those bytes in.",
+          "timestamp": "2026-12-06T07:32:54Z",
+          "tree_id": "9cbac4eaade4e91ff3558cf01639f3981d090493",
+          "url": "https://github.com/GetFelix/felix/commit/44023f62f7b2a4d8b1a2699b121616d87ac8d9f3"
+        },
+        "date": 1796543609260,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 520548.02,
+            "range": "28127.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 520548.02\nmean: 521138.31\nstdev: 28127.67\ncv: 5.40%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 520548.02,
+            "range": "28127.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 520548.02\nmean: 521138.31\nstdev: 28127.67\ncv: 5.40%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128451.11,
+            "range": "1303.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128451.11\nmean: 128913.48\nstdev: 1303.88\ncv: 1.01%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1284511.13,
+            "range": "13038.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1284511.13\nmean: 1289134.80\nstdev: 13038.77\ncv: 1.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
