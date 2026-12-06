@@ -7,9 +7,11 @@ shard in a cluster itself (`shards/raft/memory.rs`), with no fence, whatever
 the fleet has finalized: `shards::memory` and the fleet switch between the
 two paths are deleted (see "Serving on the engine"). The shard
 lifecycle and its open path are deleted, and the lease gate lives on the
-ingress router, not the fence. The fence, the servable set, the move hold and
-the non-Raft serving branches, and the memory-only runtime for a broker
-without a disk, are not done yet. The
+ingress router, not the fence. The fence's gates, its shard guard and the
+servable set are deleted too; `fence::enter` and `fence::answer` stay as the
+mapping from a memory group's lease answer to a refusal. The move hold, the
+non-Raft serving branches and the memory-only runtime for a broker without a
+disk are not done yet. The
 release in "Moving a live owner's shard" runs on the engine
 ([#3526](https://github.com/GetFelix/felix/issues/3526)). `FelixRaftReplace`
 is still only planned. Tracks
@@ -61,7 +63,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1008` `durable_rf`,
 `shards/raft.rs:1034` `Durable`), and `take` skips it
 (`shards/raft.rs:1676` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1192` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1109` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -78,12 +80,12 @@ owner if one is known (`shards/raft/memory.rs:255` `close`,
 
 ### Writing
 
-A publish to an in-memory shard is dispatched by the routes and the servable
-set (`shards/routing.rs:585` `dispatch_write_by`), takes its place in the
-fence (`shards/lifecycle/fence.rs:78` `admit`), and is written by
-`publish_in_memory` (`publish/worker.rs:858` `publish_in_memory`). It enters
-the fence again at its claim, which is where the lease is read from the clock
-(`publish/worker.rs:878` `enter_or_keep`). It is answered once it is in
+A publish to an in-memory shard is dispatched by the engine that serves it
+(`shards/routing.rs` `dispatch_write_by`), checks its group's lease through
+`fence::enter`, and is written by `publish_in_memory`
+(`publish/worker.rs` `publish_in_memory`). It checks again at its claim, which
+is where the lease is read from the clock (`publish/worker.rs`
+`enter_or_keep`). It is answered once it is in
 the stream's ring, before the fanout, and the lane is held until the fanout is
 done.
 
@@ -115,16 +117,16 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/routing.rs:238` `require_lease`). The lease is bound to the
+(`shards/routing.rs:224` `require_lease`). The lease is bound to the
 ingress router at startup (`felix-broker-service/src/node.rs:261` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
 (`shards/lifecycle.rs:90` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
-(`publish/route.rs:142-144` `looks_valid`), or wait when it is about to run
+(`publish/route.rs:138` `looks_valid`), or wait when it is about to run
 out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
-lapse (`handlers/redirect.rs:198` `lease_valid`).
+lapse (`handlers/redirect.rs:195` `lease_valid`).
 
 The control plane places an in-memory shard with its own step: one owner from
 `choose`, kept while live, placed again in the same pass otherwise
@@ -138,15 +140,15 @@ one is seeded from the restore incarnation and the change sequence
 
 | Code | Users on a Raft cluster today | After this design |
 | --- | --- | --- |
-| `ShardFence` gates and phases | In-memory shards only. A Raft shard never enters it: its dispatch is answered by the engine before the fence is read (`shards/routing.rs:314` `engine_dispatch`) | Deleted |
-| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:145-146` `reader_and_log`, `serving/group_ops.rs:757` `require_lease`). The cache, counter and backup branches serve only shards the lifecycle opened (`observability/backup.rs:136` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
+| `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
+| The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:141-142` `reader_and_log`, `serving/group_ops.rs:729` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
 | `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2361` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
 
-The routing feed also keeps the servable set and the move hold for these
-shards (`shards/routing.rs:407` `store`).
+The servable set is gone. The routing feed still keeps the move hold for
+these shards.
 
 ### What in-memory streams guarantee now
 
@@ -343,8 +345,7 @@ term 1, and the term stays inside the engine. The group carries the
 assignment's generation beside it: its dispatch answers
 `Dispatch::Local { generation }` with the generation, not the term, a handoff
 names the generation, and a forwarded write carrying a different nonzero
-generation is refused, as the fence refuses one today
-(`shards/lifecycle/fence.rs:85` `open_at`). The generation is the same
+generation is refused, as the fence refused one before it was deleted. The generation is the same
 monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
@@ -376,7 +377,7 @@ admission into `propose` (next to the term check) and the answer
 (`raft/group.rs:2722` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
-(`handlers/redirect.rs:198` `lease_valid`). A lapsed memory group would still
+(`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
 answer `Leads` and so `Local` (`shards/raft.rs:2197` `Leads`) and report that
 it serves reads while it hears its own leader
 (`shards/raft.rs:2228-2229` `serves_reads`), so a new subscribe would be
@@ -562,10 +563,10 @@ or returns offsets. Today's documented behaviour is kept for each one:
 
 | Request | Today on an in-memory stream | Raft path it would reach | Decision |
 | --- | --- | --- | --- |
-| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:198-199` `None`) | `serving/group_ops/raft.rs:53` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
-| Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:305-309` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
+| Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:194-195` `None`) | `serving/group_ops/raft.rs:53` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
+| Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
-| Trim | Not available without a log | `serving/commit_ops.rs:302` `trim_at_on_raft` | Refuse |
+| Trim | Not available without a log | `serving/commit_ops.rs:298` `trim_at_on_raft` | Refuse |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
@@ -795,8 +796,9 @@ Counted at ebbd6ae31, tests included:
 | --- | --- | --- |
 | `shards/memory.rs` and its tests | 784 | Done (#3361) |
 | `shards/lifecycle/` lifecycle, open path, stores and their tests | About 5,900 lines | Done |
-| `shards/lifecycle/` fence | 397 lines | PR 6 |
-| `shards/routing/` servable set, move hold, `dispatch_in`, the lifecycle and memory feed arms | part of 3,540 in 5 files | PR 6 |
+| `shards/lifecycle/` fence gates and shard guard | 397 lines, 215 left | Done (#3361) |
+| `shards/routing/` servable set | part of 3,540 in 5 files | Done (#3361) |
+| `shards/routing/` move hold, `dispatch_in`, the lifecycle and memory feed arms | part of 3,540 in 5 files | PR 6 |
 | `cluster/lease.rs`: admission flag, headroom, fence binding, refusal metrics | part of 982 in 5 files | PR 5 |
 | Non-Raft branches of `publish/worker.rs`, `serving/cache_routing.rs`, `serving/commit_ops.rs`, `serving/group_ops.rs`, `serving/kafka.rs`, `serving/mqtt/writes.rs`, `serving/forward/owner.rs`, `node/cache_expiry.rs` | to count in PR 6 | PR 6 |
 | `handlers/publish.rs` lease headroom and its tests | under 200 | PR 5 |

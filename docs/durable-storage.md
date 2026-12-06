@@ -2575,7 +2575,7 @@ only trims neither ends the read nor spins.
 On the wire the call is `trim_before`, with the shard, `before`, the
 expected tail and the caller's headers, sent only to a broker that advertised
 `FEATURE_HEAD_TRIM` (see `docs/protocol.md`, "TrimBefore"). It goes to the
-shard's leader, inside the shard's write fence, and is not forwarded. The
+shard's leader and is not forwarded. The
 answer is `trim_ok` with where the record landed and the new floor, or
 `publish_refused` with `offset_mismatch` and the tail, as for `publish_if`.
 Each other refusal has a code of its own: `feature_not_enabled` before the

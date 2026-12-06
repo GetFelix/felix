@@ -291,7 +291,6 @@ mod lane_claim {
     use felix_storage::log::{FsyncMode, LogConfig};
 
     use super::*;
-    use crate::test_support::leader::{DURABLE, GENERATION, Leader, NAMESPACE, TENANT, stream_key};
 
     type Answer = oneshot::Receiver<Result<Option<u64>>>;
 
@@ -512,49 +511,6 @@ mod lane_claim {
             .next_seq();
         assert_eq!(tail, 4);
         Ok(())
-    }
-
-    /// The fence is checked per publish. One it refuses is answered with the
-    /// refusal and left out of the claim; the rest are written around it
-    /// with contiguous offsets, and none of them is failed for it.
-    #[tokio::test]
-    async fn a_publish_the_fence_refuses_is_left_out_of_the_claim() {
-        let leader = Leader::start().await;
-        let handle = leader
-            .broker
-            .resolve_stream_handle(TENANT, NAMESPACE, DURABLE, 0)
-            .await
-            .expect("handle");
-        let publish_ctx = context(
-            &leader.broker,
-            ClusterContext {
-                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
-                    Arc::clone(&leader.ingress),
-                ))),
-                ..ClusterContext::default()
-            },
-        );
-        let key = Some(stream_key(DURABLE));
-        let mut answers = Vec::new();
-        for n in 0..4 {
-            // Admitted at a generation the shard is not served at.
-            let generation = if n == 2 { GENERATION + 1 } else { GENERATION };
-            let (job, answer) = job(&handle, key.clone(), generation, 1);
-            publish_ctx.scheduler.send(job).await;
-            answers.push(answer);
-        }
-        let mut answers = futures::future::join_all(answers).await.into_iter();
-        assert_eq!(offset(answers.next().expect("first")), Some(0));
-        assert_eq!(offset(answers.next().expect("second")), Some(1));
-        let refused = answers
-            .next()
-            .expect("third")
-            .expect("worker response")
-            .expect_err("a fenced publish was acknowledged");
-        let refused = crate::serving::quic::client_error::ClientError::from_anyhow(&refused);
-        assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-        assert_eq!(offset(answers.next().expect("fourth")), Some(2));
-        assert_eq!(leader.tail(DURABLE).await, 3);
     }
 }
 

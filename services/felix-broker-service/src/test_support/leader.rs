@@ -1,10 +1,9 @@
 //! A broker with one shard of each kind registered, and an ingress router
 //! whose routes name it the leader of all of them.
 //!
-//! No engine has taken the shards, so the router answers `NotReady` for each:
-//! a cluster member serves a shard only through the Raft engine. A test that
-//! needs to write through the broker's own paths builds its context with no
-//! router, as a single-node broker has.
+//! A stand-in engine serves each of them, as the Raft engine does for a shard
+//! it leads. Without an engine the router answers `NotReady`: a cluster
+//! member serves a shard only through an engine.
 
 use felix_common::random::HashMap;
 use std::sync::Arc;
@@ -17,9 +16,10 @@ use felix_storage::log::{FsyncMode, LogConfig};
 use tempfile::TempDir;
 
 use crate::shards::routing::hold::MoveHold;
-use crate::shards::routing::{IngressRouter, routing_table_from};
+use crate::shards::routing::{EngineShards, IngressRouter, routing_table_from};
 use crate::shards::watch::ShardAssignment;
 use crate::shards::{ShardKey, ShardKind};
+use crate::test_support::served_engine::ServedEngine;
 
 pub(crate) const TENANT: &str = "t1";
 pub(crate) const NAMESPACE: &str = "ns";
@@ -34,7 +34,7 @@ pub(crate) const CACHE: &str = "sessions";
 /// A `Quorum` cache placed with a follower ([`SUCCESSOR`]), so its writes and
 /// reads wait on the quorum marks.
 pub(crate) const QUORUM_CACHE: &str = "sessions-quorum";
-pub(crate) const GENERATION: u64 = 1;
+pub(crate) const GENERATION: u64 = crate::test_support::served_engine::GENERATION;
 const NODE: &str = "broker-a";
 /// Where [`Leader::cut_over`] moves a shard.
 pub(crate) const SUCCESSOR: &str = "broker-b";
@@ -42,6 +42,7 @@ pub(crate) const SUCCESSOR: &str = "broker-b";
 pub(crate) struct Leader {
     pub(crate) broker: Arc<Broker>,
     pub(crate) ingress: Arc<IngressRouter>,
+    engine: Arc<ServedEngine>,
     _dir: TempDir,
 }
 
@@ -160,11 +161,14 @@ impl Leader {
         ));
         router.publish(routing_table_from(&assignments, &nodes), &nodes);
 
+        let engine = Arc::new(ServedEngine::default());
         let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)).with_move_hold(hold));
+        ingress.set_engine_shards(Arc::clone(&engine) as Arc<dyn EngineShards>);
 
         Self {
             broker: Arc::new(broker),
             ingress,
+            engine,
             _dir: dir,
         }
     }
@@ -178,6 +182,12 @@ impl Leader {
             .next_seq()
     }
 
+    /// Hold writes and reads to `lease`, as a running broker does.
+    pub(crate) fn bind_lease(&self, lease: Arc<crate::cluster::lease::LeaseState>) {
+        self.ingress.bind_lease(Arc::clone(&lease));
+        self.engine.follow(lease);
+    }
+
     /// Bind a freshly renewed lease to the fence, as a running broker does,
     /// and hand it back so a test can let it lapse.
     pub(crate) fn hold_lease(&self) -> Arc<crate::cluster::lease::LeaseState> {
@@ -185,7 +195,7 @@ impl Leader {
             3600,
         )));
         lease.renew();
-        self.ingress.bind_lease(Arc::clone(&lease));
+        self.bind_lease(Arc::clone(&lease));
         lease
     }
 }

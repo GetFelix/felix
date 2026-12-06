@@ -8,7 +8,7 @@ use super::*;
 #[tokio::test]
 async fn an_owned_shard_resolves() {
     let broker = broker_with_stream().await;
-    let ingress = ingress_for("broker-a");
+    let ingress = served_ingress_for("broker-a");
     let mut cache = HashMap::default();
     let mut key = String::new();
 
@@ -132,7 +132,7 @@ async fn an_unservable_subscribe_is_shard_unavailable() {
 #[tokio::test]
 async fn losing_a_shard_takes_effect_without_waiting_for_the_cache() {
     let broker = broker_with_stream().await;
-    let ingress = ingress_for("broker-a");
+    let ingress = served_ingress_for("broker-a");
     let mut cache = HashMap::default();
     let mut key = String::new();
 
@@ -160,7 +160,7 @@ async fn losing_a_shard_takes_effect_without_waiting_for_the_cache() {
 
     // The shard moves away. The stream handle is still cached and valid, so
     // only the gate can notice.
-    let moved = ingress_for("broker-b");
+    let moved = served_ingress_for("broker-b");
     assert!(
         matches!(
             resolve_route(

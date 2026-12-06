@@ -91,7 +91,7 @@ fn ingress(assignments: &[ShardAssignment]) -> IngressRouter {
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
 
-    IngressRouter::new(router)
+    crate::test_support::served_engine::serving(router)
 }
 
 /// The property that must not regress: a broker with no cluster identity keeps

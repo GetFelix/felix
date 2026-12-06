@@ -30,6 +30,9 @@ use felix_storage::EphemeralCache;
 use felix_wire::internal::{AckMode, ErrorCode, InternalMessage};
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/served_engine.rs"]
+mod served_engine;
+
 /// Long enough that nothing here is bounded by it: these cases are about what
 /// the owner answered, not about running out of time.
 const FORWARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
@@ -134,7 +137,7 @@ fn peer_config() -> PeerTransportConfig {
     }
 }
 
-fn catalog(entries: &[(&str, SocketAddr)]) -> HashMap<String, NodeRef> {
+fn catalog(entries: &[(&str, SocketAddr)]) -> felix_common::random::HashMap<String, NodeRef> {
     entries
         .iter()
         .map(|(node_id, addr)| {
@@ -160,6 +163,15 @@ struct Owner {
 
 impl Owner {
     async fn new(node_id: &str, generation: u64) -> Self {
+        Self::build(node_id, generation, true).await
+    }
+
+    /// An owner no engine has taken the shard on yet.
+    async fn unopened(node_id: &str, generation: u64) -> Self {
+        Self::build(node_id, generation, false).await
+    }
+
+    async fn build(node_id: &str, generation: u64, served: bool) -> Self {
         let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
         broker.register_tenant(TENANT).await.expect("tenant");
         broker
@@ -176,7 +188,11 @@ impl Owner {
             "us-west-2",
             RegionRouter::new("us-west-2".to_string()),
         ));
-        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
+        let ingress = if served {
+            served_engine::serving(Arc::clone(&router))
+        } else {
+            Arc::new(IngressRouter::new(Arc::clone(&router)))
+        };
         let owner = Self {
             broker,
             ingress,
@@ -186,8 +202,8 @@ impl Owner {
         owner
     }
 
-    /// Point the router at `leader` for this shard. No engine runs it here, so
-    /// this broker never serves it.
+    /// Point the router at `leader` for this shard. The engine serves it here
+    /// only while `leader` is this broker.
     fn assign(&self, leader: &str, generation: u64, nodes: &[(&str, SocketAddr)]) {
         let assignments: HashMap<ShardKey, ShardAssignment> = [(
             shard_key(),
@@ -219,7 +235,7 @@ impl Owner {
         .into_iter()
         .collect();
         let nodes = catalog(nodes);
-        self.router
+        self.ingress
             .publish(routing_table_from(&assignments, &nodes), &nodes);
     }
 
@@ -705,7 +721,7 @@ async fn an_unreachable_owner_fails_without_sending() {
 /// acknowledge a write against a log it has not recovered.
 #[tokio::test]
 async fn an_owner_that_has_not_opened_the_shard_refuses() {
-    let owner = Owner::new(OWNER, 1).await;
+    let owner = Owner::unopened(OWNER, 1).await;
     let listener = Listener::start(OWNER, owner.handler("10.0.0.5:7000"));
     let pool = pool();
 

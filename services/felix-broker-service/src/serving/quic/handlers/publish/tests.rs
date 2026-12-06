@@ -179,6 +179,16 @@ fn ingress_for(leader: &str) -> IngressRouter {
 }
 
 fn ingress_with_replicas(leader: &str, replicas: Vec<String>) -> IngressRouter {
+    IngressRouter::new(router_with_replicas(leader, replicas))
+}
+
+/// [`ingress_for`] with an engine serving the shards the routes name this
+/// broker the leader of.
+fn served_ingress_for(leader: &str) -> IngressRouter {
+    crate::test_support::served_engine::serving(router_with_replicas(leader, Vec::new()))
+}
+
+fn router_with_replicas(leader: &str, replicas: Vec<String>) -> Arc<felix_router::ShardRouter> {
     let router = Arc::new(felix_router::ShardRouter::new(
         "broker-a",
         "us-west-2",
@@ -237,5 +247,5 @@ fn ingress_with_replicas(leader: &str, replicas: Vec<String>) -> IngressRouter {
         &nodes,
     );
 
-    IngressRouter::new(router)
+    router
 }

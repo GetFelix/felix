@@ -62,7 +62,7 @@ async fn local(broker: &Broker, ingress: &IngressRouter) -> LocalTarget {
 async fn a_leader_with_an_open_fence_publishes() {
     let dir = tempfile::tempdir().expect("dir");
     let broker = durable_broker(dir.path(), ConsistencyLevel::Leader).await;
-    let ingress = ingress_for("broker-a");
+    let ingress = served_ingress_for("broker-a");
     let payloads = [Bytes::from_static(b"a"), Bytes::from_static(b"b")];
 
     let mut first = Vec::new();

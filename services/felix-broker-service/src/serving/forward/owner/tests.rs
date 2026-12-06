@@ -242,6 +242,9 @@ fn handler_on(
     let ingress = Arc::new(crate::shards::routing::IngressRouter::new(Arc::clone(
         &router,
     )));
+    ingress.set_engine_shards(Arc::new(
+        crate::test_support::served_engine::ServedEngine::default(),
+    ));
     let engine = crate::shards::routing::StreamEngine::new(Some(ingress));
     wire(&engine);
     ForwardingHandler::new(
