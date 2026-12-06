@@ -1,10 +1,9 @@
-//! A stand-in engine that serves, in memory, every shard the routes name this
-//! broker the leader of: `Local` from dispatch, and a held lease from
-//! `memory_reads` for the in-memory stream `events` only, as the Raft engine
-//! answers for an in-memory shard it leads: durable streams and caches run on
-//! their own groups. For tests
-//! about what the broker does once a shard is served here, which do not need a
-//! real group.
+//! A stand-in engine that serves every shard the routes name this broker the
+//! leader of: `Local` from dispatch, and a held lease from `memory_reads` for
+//! the in-memory streams the test names, as the Raft engine answers for an
+//! in-memory shard it leads. Durable streams and caches run on their own
+//! groups, so `memory_reads` says nothing of them. For tests about what the
+//! broker does once a shard is served here, which do not need a real group.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,6 +18,7 @@ use felix_router::{Resolution, ShardRouter};
 
 struct ServedEngine {
     router: Arc<ShardRouter>,
+    memory_streams: &'static [&'static str],
 }
 
 impl ServedEngine {
@@ -41,10 +41,17 @@ impl ServedEngine {
 }
 
 /// An ingress router over `router` whose engine serves the shards the routes
-/// name this broker the leader of.
-pub(crate) fn serving(router: Arc<ShardRouter>) -> Arc<IngressRouter> {
+/// name this broker the leader of, with `memory_streams` the streams it
+/// answers as in-memory groups.
+pub(crate) fn serving(
+    router: Arc<ShardRouter>,
+    memory_streams: &'static [&'static str],
+) -> Arc<IngressRouter> {
     let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
-    ingress.set_engine_shards(Arc::new(ServedEngine { router }));
+    ingress.set_engine_shards(Arc::new(ServedEngine {
+        router,
+        memory_streams,
+    }));
     ingress
 }
 
@@ -62,9 +69,9 @@ impl EngineShards for ServedEngine {
     }
 
     fn memory_reads(&self, key: &ShardKey) -> Option<Result<u64, MemoryRefusal>> {
-        // Only an in-memory stream, as in `src/test_support/served_engine.rs`:
-        // the other streams and caches run on Raft groups.
-        if key.kind != felix_broker_service::shards::ShardKind::Stream || key.stream != "events" {
+        if key.kind != felix_broker_service::shards::ShardKind::Stream
+            || !self.memory_streams.contains(&key.stream.as_str())
+        {
             return None;
         }
         self.generation(key).map(Ok)
