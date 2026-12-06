@@ -1,6 +1,7 @@
 //! A stand-in engine that serves, in memory, every shard the routes name this
 //! broker the leader of: `Local` from dispatch, and a held lease from
-//! `memory_reads`, as the Raft engine answers for a shard it leads. For tests
+//! `memory_reads` for a stream shard only, as the Raft engine answers for an
+//! in-memory shard it leads: a cache runs on its own group. For tests
 //! about what the broker does once a shard is served here, which do not need a
 //! real group.
 
@@ -60,6 +61,9 @@ impl EngineShards for ServedEngine {
     }
 
     fn memory_reads(&self, key: &ShardKey) -> Option<Result<u64, MemoryRefusal>> {
+        if key.kind != felix_broker_service::shards::ShardKind::Stream {
+            return None;
+        }
         self.generation(key).map(Ok)
     }
 
