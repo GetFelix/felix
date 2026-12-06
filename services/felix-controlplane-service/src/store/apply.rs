@@ -17,6 +17,17 @@ pub(crate) trait ApplyHooks: Send + Sync {
     fn raise_floor(&self, level: u16);
     /// Work the floor out again from the whole state, after it was replaced.
     async fn recompute_floor(&self);
+    /// Whether a replicated group applies this, which decides the engine
+    /// only from the group's recorded identity.
+    fn in_group(&self) -> bool {
+        true
+    }
+    /// Whether a heartbeat entry moves the stamp of a node that has left.
+    /// The log has always applied it that way; a store with no log keeps
+    /// the stamp placement waits out.
+    fn stamps_left_nodes(&self) -> bool {
+        true
+    }
     /// What an entry's `incarnations` and `names` flags mean.
     fn decide(&self, incarnations: bool, names: bool) -> Decide {
         decide(incarnations, names)
@@ -34,6 +45,12 @@ impl ApplyHooks for Standalone {
     fn node_reset(&self, _: Option<&str>) {}
     fn raise_floor(&self, _: u16) {}
     async fn recompute_floor(&self) {}
+    fn in_group(&self) -> bool {
+        false
+    }
+    fn stamps_left_nodes(&self) -> bool {
+        false
+    }
     /// Incarnations and tombstones are settled here, from the finalizes as
     /// they stand: nothing proposed them.
     fn decide(&self, _: bool, _: bool) -> Decide {
@@ -258,12 +275,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         }
         MetaCommand::FinalizeFleetFeature { feature, .. } => {
             let level = crate::store::raft::state_machine::finalized_level(feature.clone());
-            let enabled = store.finalize_fleet_feature(&feature).await?;
+            let enabled = store.apply_finalize_fleet_feature(&feature).await?;
             hooks.raise_floor(level);
             Ok(MetaResponse::FleetFeatures { enabled })
         }
         MetaCommand::PatchNode { node_id, patch } => store
-            .patch_node(&node_id, patch)
+            .apply_patch_node(&node_id, patch)
             .await
             .map(|node| MetaResponse::Node { node })
             .map_err(Into::into),
@@ -273,7 +290,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             node_id,
             forget_reports: _,
         } => {
-            store.delete_node(&node_id).await?;
+            store.apply_delete_node(&node_id).await?;
             hooks.node_reset(Some(&node_id));
             Ok(MetaResponse::Unit)
         }
@@ -282,19 +299,19 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             incarnation,
             at_millis,
         } => store
-            .apply_node_heartbeat(&node_id, incarnation, at_millis)
+            .apply_node_heartbeat(&node_id, incarnation, at_millis, hooks.stamps_left_nodes())
             .await
             .map(|node| MetaResponse::Node { node })
             .map_err(Into::into),
         MetaCommand::ExpireStaleNodes {
             expiry_before_millis,
         } => store
-            .expire_stale_nodes(expiry_before_millis)
+            .apply_expire_stale_nodes(expiry_before_millis)
             .await
             .map(|nodes| MetaResponse::Nodes { nodes })
             .map_err(Into::into),
         MetaCommand::SetNodeLifecycle { node_id, lifecycle } => store
-            .set_node_lifecycle(&node_id, lifecycle)
+            .apply_set_node_lifecycle(&node_id, lifecycle)
             .await
             .map(|node| MetaResponse::MaybeNode { node })
             .map_err(Into::into),
@@ -483,7 +500,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                 copy_id,
                 keep_ordered,
                 shard_incarnation,
-                true,
+                hooks.in_group(),
                 set_hold(hooks.join_floor(), false, false).formed,
                 group_epoch,
                 keeps_epochs(hooks.join_floor(), keep_seed),
@@ -499,12 +516,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .map(|_| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::SetMovesPaused { paused } => store
-            .set_moves_paused(paused)
+            .apply_set_moves_paused(paused)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::DeleteShardAssignment { key } => store
-            .delete_shard_assignment(&key)
+            .apply_delete_shard_assignment(&key)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -685,7 +702,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                 // A node deleted or re-registered since the leader saw it
                 // answers an error here; that beat is simply moot.
                 let _ = store
-                    .apply_node_heartbeat(&beat.node_id, beat.incarnation, beat.at_millis)
+                    .apply_node_heartbeat(&beat.node_id, beat.incarnation, beat.at_millis, true)
                     .await;
             }
             Ok(MetaResponse::Unit)

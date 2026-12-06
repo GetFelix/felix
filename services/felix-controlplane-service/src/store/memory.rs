@@ -648,6 +648,53 @@ impl InMemoryStore {
     }
 }
 
+impl InMemoryStore {
+    pub(crate) async fn apply_patch_node(
+        &self,
+        node_id: &str,
+        patch: NodePatchRequest,
+    ) -> StoreResult<Node> {
+        nodes::patch_node(self, node_id, patch).await
+    }
+
+    pub(crate) async fn apply_delete_node(&self, node_id: &str) -> StoreResult<()> {
+        nodes::delete_node(self, node_id).await
+    }
+
+    pub(crate) async fn apply_expire_stale_nodes(
+        &self,
+        expiry_before_millis: u64,
+    ) -> StoreResult<Vec<Node>> {
+        nodes::expire_stale_nodes(self, expiry_before_millis).await
+    }
+
+    pub(crate) async fn apply_set_node_lifecycle(
+        &self,
+        node_id: &str,
+        lifecycle: NodeLifecycle,
+    ) -> StoreResult<Option<Node>> {
+        nodes::set_node_lifecycle(self, node_id, lifecycle).await
+    }
+
+    pub(crate) async fn apply_set_moves_paused(&self, paused: bool) -> StoreResult<()> {
+        *self.moves_paused.write().await = paused;
+        Ok(())
+    }
+
+    pub(crate) async fn apply_delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
+        shards::delete_shard_assignment(self, key).await
+    }
+
+    pub(crate) async fn apply_finalize_fleet_feature(
+        &self,
+        feature: &str,
+    ) -> StoreResult<std::collections::BTreeSet<String>> {
+        #[cfg(test)]
+        Faults::take(&self.faults.fleet_finalizes)?;
+        nodes::finalize_fleet_feature(self, feature).await
+    }
+}
+
 #[async_trait]
 impl ControlPlaneStore for InMemoryStore {
     async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
@@ -819,7 +866,9 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn register_node(&self, node: Node) -> StoreResult<Node> {
-        nodes::register_node(self, node, nodes::FleetRule::Enforce).await
+        writes::register_node_in_fleet(self, node)
+            .await
+            .map(|(node, _)| node)
     }
 
     async fn enabled_fleet_features(&self) -> StoreResult<std::collections::BTreeSet<String>> {
@@ -827,7 +876,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn declare_node_dead(&self, node_id: &str) -> StoreResult<crate::model::DeclaredDead> {
-        nodes::declare_node_dead(self, node_id).await
+        writes::declare_node_dead(self, node_id).await
     }
 
     async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>> {
@@ -839,7 +888,7 @@ impl ControlPlaneStore for InMemoryStore {
         key: &ShardKey,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        switch::start_reformed_epoch(self, key, &start).await
+        writes::start_reformed_epoch(self, key, start).await
     }
 
     async fn start_alone_epoch(
@@ -848,7 +897,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        switch::start_alone_epoch(self, key, node_id, &start).await
+        writes::start_alone_epoch(self, key, node_id, start).await
     }
 
     async fn abandon_raft_epoch(
@@ -856,12 +905,11 @@ impl ControlPlaneStore for InMemoryStore {
         key: &ShardKey,
         start: crate::model::AbandonEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        switch::abandon_raft_epoch(self, key, &start).await
+        writes::abandon_raft_epoch(self, key, start).await
     }
 
     async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool> {
-        self.apply_record_audit(entries).await;
-        Ok(true)
+        writes::record_audit(self, entries).await
     }
 
     async fn audit_records(
@@ -883,9 +931,7 @@ impl ControlPlaneStore for InMemoryStore {
         &self,
         feature: &str,
     ) -> StoreResult<std::collections::BTreeSet<String>> {
-        #[cfg(test)]
-        Faults::take(&self.faults.fleet_finalizes)?;
-        nodes::finalize_fleet_feature(self, feature).await
+        writes::finalize_fleet_feature(self, feature).await
     }
 
     async fn every_member_current(&self) -> bool {
@@ -911,11 +957,11 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn patch_node(&self, node_id: &str, patch: NodePatchRequest) -> StoreResult<Node> {
-        nodes::patch_node(self, node_id, patch).await
+        writes::patch_node(self, node_id, patch).await
     }
 
     async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        nodes::delete_node(self, node_id).await
+        writes::delete_node(self, node_id).await
     }
 
     async fn record_node_heartbeat(
@@ -924,11 +970,11 @@ impl ControlPlaneStore for InMemoryStore {
         incarnation: u64,
         at_millis: u64,
     ) -> StoreResult<Node> {
-        nodes::record_node_heartbeat(self, node_id, incarnation, at_millis, false).await
+        writes::record_node_heartbeat(self, node_id, incarnation, at_millis).await
     }
 
     async fn expire_stale_nodes(&self, expiry_before_millis: u64) -> StoreResult<Vec<Node>> {
-        nodes::expire_stale_nodes(self, expiry_before_millis).await
+        writes::expire_stale_nodes(self, expiry_before_millis).await
     }
 
     async fn clamp_future_heartbeats(&self, now_millis: u64) -> StoreResult<u64> {
@@ -940,7 +986,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         lifecycle: NodeLifecycle,
     ) -> StoreResult<Option<Node>> {
-        nodes::set_node_lifecycle(self, node_id, lifecycle).await
+        writes::set_node_lifecycle(self, node_id, lifecycle).await
     }
 
     async fn node_snapshot(&self) -> StoreResult<Snapshot<Node>> {
@@ -955,7 +1001,7 @@ impl ControlPlaneStore for InMemoryStore {
         &self,
         assignment: ShardAssignment,
     ) -> StoreResult<ShardAssignment> {
-        shards::put_shard_assignment(self, assignment, true, true, SetHold::ALL).await
+        writes::put_shard_assignment(self, assignment).await
     }
 
     async fn put_shard_assignment_at_least(
@@ -965,16 +1011,12 @@ impl ControlPlaneStore for InMemoryStore {
         fence: u64,
         at_least: u64,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        shards::put_shard_assignment_if(
+        writes::put_shard_assignment_at_least(
             self,
             assignment,
             expected_generation,
-            Some(fence),
-            true,
+            fence,
             at_least,
-            true,
-            true,
-            SetHold::ALL,
         )
         .await
     }
@@ -984,7 +1026,7 @@ impl ControlPlaneStore for InMemoryStore {
         key: &ShardKey,
         expected_generation: u64,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        self.apply_seal_shard(key, expected_generation).await
+        writes::seal_shard(self, key, expected_generation).await
     }
 
     async fn accept_seal_report(
@@ -993,8 +1035,7 @@ impl ControlPlaneStore for InMemoryStore {
         report: crate::model::SealReport,
         sealer: &str,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        self.apply_accept_seal_report(key, report, sealer, true)
-            .await
+        writes::accept_seal_report(self, key, report, sealer).await
     }
 
     async fn record_raft_copy_id(
@@ -1007,18 +1048,15 @@ impl ControlPlaneStore for InMemoryStore {
         shard_incarnation: Option<u64>,
         group_epoch: Option<u64>,
     ) -> StoreResult<bool> {
-        self.apply_record_raft_copy_id(
+        writes::record_raft_copy_id(
+            self,
             key,
             node_id,
             node_registered_at_millis,
             node_incarnation,
             copy_id,
-            true,
             shard_incarnation,
-            false,
-            true,
             group_epoch,
-            true,
         )
         .await
     }
@@ -1028,17 +1066,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         floors: Vec<crate::model::RaftFloorReport>,
     ) -> StoreResult<u32> {
-        Ok(self
-            .apply_record_raft_floors(
-                node_id,
-                &floors,
-                FloorRules {
-                    mark_formed: true,
-                    vouched_voters: true,
-                    note_leader: true,
-                },
-            )
-            .await)
+        writes::record_raft_floors(self, node_id, floors).await
     }
 
     async fn give_up_seal(
@@ -1047,7 +1075,7 @@ impl ControlPlaneStore for InMemoryStore {
         generation: u64,
         sealer: &str,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        self.apply_give_up_seal(key, generation, sealer).await
+        writes::give_up_seal(self, key, generation, sealer).await
     }
 
     async fn get_shard_assignment(&self, key: &ShardKey) -> StoreResult<ShardAssignment> {
@@ -1080,7 +1108,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
-        shards::delete_shard_assignment(self, key).await
+        writes::delete_shard_assignment(self, key).await
     }
 
     async fn shard_assignment_snapshot(&self) -> StoreResult<Snapshot<ShardAssignment>> {
@@ -1236,8 +1264,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn set_moves_paused(&self, paused: bool) -> StoreResult<()> {
-        *self.moves_paused.write().await = paused;
-        Ok(())
+        writes::set_moves_paused(self, paused).await
     }
 
     async fn placement_token(&self) -> StoreResult<u64> {

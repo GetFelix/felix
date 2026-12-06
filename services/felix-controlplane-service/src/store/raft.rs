@@ -41,7 +41,7 @@ use crate::model::{
 use crate::raft::{AskLeaderError, RaftHandle};
 
 /// The metadata level whose members store a stream's incarnation.
-const INCARNATION_LEVEL: u16 = 10;
+pub(crate) const INCARNATION_LEVEL: u16 = 10;
 
 /// How long a leader waits to confirm its term before reading the level:
 /// one write attempt. The caller retries.
@@ -49,14 +49,14 @@ const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The metadata level whose members store a node's storage identity and the
 /// identities a replica report names.
-const STORAGE_IDENTITY_LEVEL: u16 = 12;
+pub(crate) const STORAGE_IDENTITY_LEVEL: u16 = 12;
 
 /// The metadata level whose members store a cache's incarnation.
 pub(crate) const CACHE_INCARNATION_LEVEL: u16 = 14;
 
 /// The metadata level whose members store the storage identities a
 /// promotion's assignment hands the promoted leader's fence.
-const FENCE_STORAGE_LEVEL: u16 = 16;
+pub(crate) const FENCE_STORAGE_LEVEL: u16 = 16;
 
 /// The metadata level whose members record an unassignment for each shard a
 /// delete takes, and start a shard's first generation at the change seq at
@@ -74,7 +74,7 @@ pub(crate) const STREAM_FENCE_LEVEL: u16 = 57;
 
 /// The metadata level whose members keep an explicit revocation's assertion
 /// cutoff (`RevokePrincipals::assertions`).
-const ASSERTION_CUTOFF_LEVEL: u16 = 53;
+pub(crate) const ASSERTION_CUTOFF_LEVEL: u16 = 53;
 
 /// The metadata level whose members advance the placement token when a
 /// stream's consistency or durability changes (#1253).
@@ -82,27 +82,27 @@ pub(crate) const PATCH_FENCE_LEVEL: u16 = 19;
 
 /// The metadata level whose members store the storage identity each member of
 /// a shard's set registered with, on the assignment (#1009 S8).
-const MEMBER_STORAGE_LEVEL: u16 = 22;
+pub(crate) const MEMBER_STORAGE_LEVEL: u16 = 22;
 
 /// The metadata level whose members store an assignment's learners and the
 /// start holders a report names (#1737). Finalizing `joint_fence` needs
 /// level 25.
-const LEARNER_LEVEL: u16 = 23;
+pub(crate) const LEARNER_LEVEL: u16 = 23;
 
 /// The metadata level whose members store a stream's MQTT mount (#1690).
 pub(crate) const MOUNT_LEVEL: u16 = 24;
 
 /// The metadata level whose members store the ballot a leader's refusal
 /// carries and name it past that ballot (#1951).
-const REFUSED_BALLOT_LEVEL: u16 = 28;
+pub(crate) const REFUSED_BALLOT_LEVEL: u16 = 28;
 
 /// The metadata level whose members record the generation a write past the
 /// next one replaced (#2024).
-const PREVIOUS_GENERATION_LEVEL: u16 = 29;
+pub(crate) const PREVIOUS_GENERATION_LEVEL: u16 = 29;
 
 /// The metadata level whose members keep the record of every broker placed
 /// in a shard's epoch (`ShardAssignment::placed`).
-const PLACED_LEVEL: u16 = 31;
+pub(crate) const PLACED_LEVEL: u16 = 31;
 
 /// The metadata level whose members record the group's identity, and refuse
 /// stream and cache creates until it is recorded.
@@ -110,62 +110,62 @@ pub(crate) const IDENTITY_LEVEL: u16 = 32;
 
 /// The metadata level whose members keep each broker's root sequence
 /// (`ControlPlaneStore::root_sequence`).
-const ROOT_SEQUENCE_LEVEL: u16 = 33;
+pub(crate) const ROOT_SEQUENCE_LEVEL: u16 = 33;
 
 /// The metadata level whose members record a shard's switch to Raft
 /// (`ShardAssignment::switch`): the seal order, the one report accepted for
 /// it, and the give-up.
-const SWITCH_LEVEL: u16 = 34;
+pub(crate) const SWITCH_LEVEL: u16 = 34;
 
 /// The metadata level whose members keep the placement incarnation, raise it
 /// on every import, and keep each broker's acknowledgement of it
 /// (`ControlPlaneStore::placement_incarnation`).
-const PLACEMENT_INCARNATION_LEVEL: u16 = 35;
+pub(crate) const PLACEMENT_INCARNATION_LEVEL: u16 = 35;
 
 /// The metadata level whose members keep each broker's Raft copy id on a
 /// switched shard and write the shard's target from them
 /// (`ShardAssignment::raft_target`).
-const RAFT_TARGET_LEVEL: u16 = 36;
+pub(crate) const RAFT_TARGET_LEVEL: u16 = 36;
 
 /// The metadata level whose members drop a deleted node's incarnation from
 /// every held replica report (`MetaCommand::DeleteNode`).
-const FORGET_REPORTS_LEVEL: u16 = 37;
+pub(crate) const FORGET_REPORTS_LEVEL: u16 = 37;
 
 /// The metadata level whose members keep each Raft shard's offset floor
 /// (`ShardAssignment::raft_floor`).
-const RAFT_FLOOR_LEVEL: u16 = 38;
+pub(crate) const RAFT_FLOOR_LEVEL: u16 = 38;
 
 /// The metadata level whose members record data directories declared dead
 /// and refuse their registrations (`MetaCommand::DeclareNodeDead`).
-const DECLARE_DEAD_LEVEL: u16 = 42;
+pub(crate) const DECLARE_DEAD_LEVEL: u16 = 42;
 
 /// The metadata level whose members keep audit records
 /// (`MetaCommand::RecordAudit`).
-const AUDIT_LEVEL: u16 = 49;
+pub(crate) const AUDIT_LEVEL: u16 = 49;
 
 /// The metadata level that starts a re-formed Raft epoch
 /// (`MetaCommand::StartReformedEpoch`).
-const REFORM_EPOCH_LEVEL: u16 = 51;
+pub(crate) const REFORM_EPOCH_LEVEL: u16 = 51;
 
 /// The metadata level that lets a group of one start its next epoch on its
 /// broker's word (`MetaCommand::StartAloneEpoch`).
-const REFORM_ALONE_LEVEL: u16 = 55;
+pub(crate) const REFORM_ALONE_LEVEL: u16 = 55;
 
 /// The metadata level that lets an operator abandon a lost Raft group's log
 /// (`MetaCommand::AbandonRaftEpoch`).
-const ABANDON_EPOCH_LEVEL: u16 = 56;
+pub(crate) const ABANDON_EPOCH_LEVEL: u16 = 56;
 
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
-const RAFT_ORDERED_LEVEL: u16 = 39;
+pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;
 
 /// The metadata level whose members mark every shard's ordered targets lost
 /// on an import (`MetaCommand::ImportState::lose_ordered`).
-const RESTORED_ORDERED_LEVEL: u16 = 40;
+pub(crate) const RESTORED_ORDERED_LEVEL: u16 = 40;
 
 /// The metadata level whose members take copy ids for shards that started
 /// on Raft (`MetaCommand::RecordRaftCopyId::shard_incarnation`).
-const RAFT_NATIVE_LEVEL: u16 = 41;
+pub(crate) const RAFT_NATIVE_LEVEL: u16 = 41;
 
 /// The metadata level whose members hold a Raft shard's set until its group
 /// has formed, and mark it formed from a leader's floor report (#2794).
@@ -246,6 +246,15 @@ impl Propose for RaftStore {
     }
     fn stamps_incarnations(&self) -> bool {
         true
+    }
+    async fn cluster_version(&self) -> u16 {
+        self.handle.cluster_version().await
+    }
+    async fn cluster_version_if_known(&self) -> Option<u16> {
+        self.handle.cluster_version_if_known().await
+    }
+    async fn joint_fence(&self) -> StoreResult<bool> {
+        RaftStore::joint_fence(self).await
     }
 }
 
@@ -329,39 +338,6 @@ impl RaftStore {
         ))
     }
 
-    /// Without the level an older member would drop the map and diverge, so
-    /// the promoted leader's fence falls back to counting every answer, as
-    /// before identities. Cleared before proposing.
-    fn drop_unstorable_fence_ids(level: u16, assignment: &mut ShardAssignment) {
-        if !assignment.fence_storage_ids.is_empty() && level < FENCE_STORAGE_LEVEL {
-            assignment.fence_storage_ids.clear();
-        }
-        // Dropped the same way: a copy that is not named reads the set as it
-        // did before identities, so it never learns it is wiped.
-        if !assignment.member_storage_ids.is_empty() && level < MEMBER_STORAGE_LEVEL {
-            assignment.member_storage_ids.clear();
-        }
-        // Dropped the same way: placement then reads the shard as it did
-        // before learners, and a wiped copy still refuses to lead itself.
-        if !assignment.learners.is_empty() && level < LEARNER_LEVEL {
-            assignment.learners.clear();
-        }
-        // Store-owned: the apply decides it, and a value copied from the
-        // assignment being replaced would only raise the entry's level.
-        assignment.previous_generation = None;
-        assignment.readmitted.clear();
-        assignment.placed = None;
-        assignment.switch = None;
-        assignment.raft_copy_ids.clear();
-        assignment.raft_target = None;
-        assignment.raft_target_counter = 0;
-        assignment.raft_floor = None;
-        assignment.raft_formed = None;
-        assignment.raft_voters = None;
-        assignment.raft_ordered = None;
-        assignment.raft_leader = None;
-    }
-
     /// Whether the fleet has finalized `joint_fence`.
     async fn joint_fence(&self) -> StoreResult<bool> {
         Ok(self
@@ -420,20 +396,6 @@ impl RaftStore {
         let bytes = written.map_err(StoreError::Unexpected)?;
         let result = decode_result(&bytes).map_err(StoreError::from)?;
         result.map_err(StoreError::from)
-    }
-
-    /// Propose a switch command. Refused below [`SWITCH_LEVEL`], before it
-    /// reaches the log: a member that could not apply it would keep a
-    /// hybrid shard where the others hold a sealed or switched one.
-    async fn propose_switch(&self, command: MetaCommand) -> StoreResult<AssignmentWrite> {
-        debug_assert_eq!(command.version(), SWITCH_LEVEL);
-        match self.propose(command).await? {
-            MetaResponse::Assignment { assignment } => Ok(AssignmentWrite::Written(assignment)),
-            MetaResponse::StaleAssignment { current_generation } => Ok(AssignmentWrite::Stale {
-                current: current_generation,
-            }),
-            _ => Err(unexpected_shape("assignment")),
-        }
     }
 
     async fn propose_for_keys(&self, command: MetaCommand) -> StoreResult<TenantSigningKeys> {
@@ -705,33 +667,9 @@ impl ControlPlaneStore for RaftStore {
     /// same level. It reports them again when it next registers.
     async fn register_node_in_fleet(
         &self,
-        mut node: Node,
+        node: Node,
     ) -> StoreResult<(Node, std::collections::BTreeSet<String>)> {
-        // Stored without it, the node reads as one that sent none, which
-        // placement cannot check a report against. Dropped first: the level
-        // below is measured with it gone.
-        if node.status.storage_id.is_some() && self.group_level().await? < STORAGE_IDENTITY_LEVEL {
-            node.status.storage_id = None;
-        }
-        let command = MetaCommand::RegisterNodeInFleet { node: node.clone() };
-        if self.handle.cluster_version().await >= command.version() {
-            return match self.propose(command).await? {
-                MetaResponse::RegisteredNode { node, fleet } => Ok((node, fleet)),
-                _ => Err(unexpected_shape("registered node")),
-            };
-        }
-        if !node.status.features.is_empty() || node.spec.zone.is_some() {
-            tracing::info!(
-                node_id = %node.node_id,
-                "registering without fleet features or zone until every control-plane member supports them",
-            );
-            node.status.features.clear();
-            node.spec.zone = None;
-        }
-        match self.propose(MetaCommand::RegisterNode { node }).await? {
-            MetaResponse::Node { node } => Ok((node, Default::default())),
-            _ => Err(unexpected_shape("node")),
-        }
+        writes::register_node_in_fleet(self, node).await
     }
 
     async fn enabled_fleet_features(&self) -> StoreResult<std::collections::BTreeSet<String>> {
@@ -739,25 +677,7 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn declare_node_dead(&self, node_id: &str) -> StoreResult<crate::model::DeclaredDead> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < DECLARE_DEAD_LEVEL)
-        {
-            return Err(StoreError::Conflict(format!(
-                "a control-plane member is below metadata version {DECLARE_DEAD_LEVEL}"
-            )));
-        }
-        match self
-            .propose(MetaCommand::DeclareNodeDead {
-                node_id: node_id.to_string(),
-            })
-            .await?
-        {
-            MetaResponse::DeclaredDead { declared } => Ok(declared),
-            _ => Err(unexpected_shape("declared dead")),
-        }
+        writes::declare_node_dead(self, node_id).await
     }
 
     async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>> {
@@ -769,26 +689,7 @@ impl ControlPlaneStore for RaftStore {
         key: &ShardKey,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < REFORM_EPOCH_LEVEL)
-        {
-            return Err(StoreError::Conflict(format!(
-                "a control-plane member is below metadata version {REFORM_EPOCH_LEVEL}"
-            )));
-        }
-        match self
-            .propose(MetaCommand::StartReformedEpoch {
-                key: key.clone(),
-                start,
-            })
-            .await?
-        {
-            MetaResponse::Assignment { assignment } => Ok(assignment),
-            _ => Err(unexpected_shape("assignment")),
-        }
+        writes::start_reformed_epoch(self, key, start).await
     }
 
     async fn start_alone_epoch(
@@ -797,27 +698,7 @@ impl ControlPlaneStore for RaftStore {
         node_id: &str,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < REFORM_ALONE_LEVEL)
-        {
-            return Err(StoreError::Conflict(format!(
-                "a control-plane member is below metadata version {REFORM_ALONE_LEVEL}"
-            )));
-        }
-        match self
-            .propose(MetaCommand::StartAloneEpoch {
-                key: key.clone(),
-                node_id: node_id.to_string(),
-                start,
-            })
-            .await?
-        {
-            MetaResponse::Assignment { assignment } => Ok(assignment),
-            _ => Err(unexpected_shape("assignment")),
-        }
+        writes::start_alone_epoch(self, key, node_id, start).await
     }
 
     async fn abandon_raft_epoch(
@@ -825,41 +706,11 @@ impl ControlPlaneStore for RaftStore {
         key: &ShardKey,
         start: crate::model::AbandonEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < ABANDON_EPOCH_LEVEL)
-        {
-            return Err(StoreError::Conflict(format!(
-                "a control-plane member is below metadata version {ABANDON_EPOCH_LEVEL}"
-            )));
-        }
-        match self
-            .propose(MetaCommand::AbandonRaftEpoch {
-                key: key.clone(),
-                start,
-            })
-            .await?
-        {
-            MetaResponse::Assignment { assignment } => Ok(assignment),
-            _ => Err(unexpected_shape("assignment")),
-        }
+        writes::abandon_raft_epoch(self, key, start).await
     }
 
     async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool> {
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < AUDIT_LEVEL)
-        {
-            return Ok(false);
-        }
-        match self.propose(MetaCommand::RecordAudit { entries }).await? {
-            MetaResponse::Unit => Ok(true),
-            _ => Err(unexpected_shape("audit record")),
-        }
+        writes::record_audit(self, entries).await
     }
 
     async fn audit_records(
@@ -890,23 +741,7 @@ impl ControlPlaneStore for RaftStore {
         &self,
         feature: &str,
     ) -> StoreResult<std::collections::BTreeSet<String>> {
-        let command = MetaCommand::FinalizeFleetFeature {
-            feature: feature.to_string(),
-            // Set by `settle_for_level`, at the level the entry is gated on.
-            hold_unformed: false,
-            hold_formed: false,
-            keep_counter: false,
-        };
-        if self.handle.cluster_version().await < command.version() {
-            return Err(StoreError::Conflict(
-                "cannot finalize a fleet feature until every control-plane member runs a release that supports it"
-                    .to_string(),
-            ));
-        }
-        match self.propose(command).await? {
-            MetaResponse::FleetFeatures { enabled } => Ok(enabled),
-            _ => Err(unexpected_shape("fleet features")),
-        }
+        writes::finalize_fleet_feature(self, feature).await
     }
 
     /// On the leader, with the latest heartbeat it has seen; elsewhere, as
@@ -942,26 +777,11 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn patch_node(&self, node_id: &str, patch: NodePatchRequest) -> StoreResult<Node> {
-        match self
-            .propose(MetaCommand::PatchNode {
-                node_id: node_id.to_string(),
-                patch,
-            })
-            .await?
-        {
-            MetaResponse::Node { node } => Ok(node),
-            _ => Err(unexpected_shape("node")),
-        }
+        writes::patch_node(self, node_id, patch).await
     }
 
     async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        // `settle_for_level` adds `forget_reports` once the group can apply it.
-        self.propose(MetaCommand::DeleteNode {
-            node_id: node_id.to_string(),
-            forget_reports: false,
-        })
-        .await
-        .map(|_| ())
+        writes::delete_node(self, node_id).await
     }
 
     /// Soft state on the leader, not a log entry; `at_millis` is ignored in
@@ -983,17 +803,7 @@ impl ControlPlaneStore for RaftStore {
             Some(_) => return Err(unexpected_shape("node")),
             None => {}
         }
-        match self
-            .propose(MetaCommand::RecordNodeHeartbeat {
-                node_id: node_id.to_string(),
-                incarnation,
-                at_millis,
-            })
-            .await?
-        {
-            MetaResponse::Node { node } => Ok(node),
-            _ => Err(unexpected_shape("node")),
-        }
+        writes::record_node_heartbeat(self, node_id, incarnation, at_millis).await
     }
 
     /// Nothing to do: the leader ages heartbeats on its monotonic clock and
@@ -1016,15 +826,7 @@ impl ControlPlaneStore for RaftStore {
             Some(_) => return Err(unexpected_shape("nodes")),
             None => {}
         }
-        match self
-            .propose(MetaCommand::ExpireStaleNodes {
-                expiry_before_millis,
-            })
-            .await?
-        {
-            MetaResponse::Nodes { nodes } => Ok(nodes),
-            _ => Err(unexpected_shape("nodes")),
-        }
+        writes::expire_stale_nodes(self, expiry_before_millis).await
     }
 
     async fn set_node_lifecycle(
@@ -1032,16 +834,7 @@ impl ControlPlaneStore for RaftStore {
         node_id: &str,
         lifecycle: NodeLifecycle,
     ) -> StoreResult<Option<Node>> {
-        match self
-            .propose(MetaCommand::SetNodeLifecycle {
-                node_id: node_id.to_string(),
-                lifecycle,
-            })
-            .await?
-        {
-            MetaResponse::MaybeNode { node } => Ok(node),
-            _ => Err(unexpected_shape("node")),
-        }
+        writes::set_node_lifecycle(self, node_id, lifecycle).await
     }
 
     async fn node_snapshot(&self) -> StoreResult<Snapshot<Node>> {
@@ -1054,71 +847,26 @@ impl ControlPlaneStore for RaftStore {
 
     async fn put_shard_assignment(
         &self,
-        mut assignment: ShardAssignment,
+        assignment: ShardAssignment,
     ) -> StoreResult<ShardAssignment> {
-        let level = self.group_level().await?;
-        Self::drop_unstorable_fence_ids(level, &mut assignment);
-        match self
-            .propose_at(
-                level,
-                MetaCommand::PutShardAssignment {
-                    assignment,
-                    seq_generation: level >= SHARD_RENEWAL_LEVEL,
-                    start_placed: level >= PLACED_LEVEL,
-                    hold_unformed: level >= FIRST_FORM_LEVEL,
-                    keep_counter: level >= TARGET_COUNTER_LEVEL,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Assignment { assignment } => Ok(assignment),
-            _ => Err(unexpected_shape("assignment")),
-        }
+        writes::put_shard_assignment(self, assignment).await
     }
 
     async fn put_shard_assignment_at_least(
         &self,
-        mut assignment: ShardAssignment,
+        assignment: ShardAssignment,
         expected_generation: Option<u64>,
         fence: u64,
         at_least: u64,
     ) -> StoreResult<AssignmentWrite> {
-        // A pending set is never dropped, unlike the fence ids: without it a
-        // cut-over takes the new set at once. Its level refuses the write
-        // below 21 instead.
-        let level = self.group_level().await?;
-        Self::drop_unstorable_fence_ids(level, &mut assignment);
-        let joint_fence = at_least > 0 && self.joint_fence().await?;
-        let at_least = honoured_at_least(at_least, level, joint_fence);
-        match self
-            .propose_at(
-                level,
-                MetaCommand::PutShardAssignmentFenced {
-                    assignment,
-                    expected_generation,
-                    fence,
-                    seq_generation: level >= SHARD_RENEWAL_LEVEL,
-                    at_least,
-                    // Only a floor can skip generations; other writes keep
-                    // the level they had.
-                    record_previous: at_least > 0 && level >= PREVIOUS_GENERATION_LEVEL,
-                    // Only a write that can be a first assignment starts the
-                    // record; every later write grows it whatever its level,
-                    // since only a member that applied the start holds one.
-                    start_placed: expected_generation.is_none() && level >= PLACED_LEVEL,
-                    hold_unformed: level >= FIRST_FORM_LEVEL,
-                    keep_counter: level >= TARGET_COUNTER_LEVEL,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Assignment { assignment } => Ok(AssignmentWrite::Written(assignment)),
-            MetaResponse::StaleAssignment { current_generation } => Ok(AssignmentWrite::Stale {
-                current: current_generation,
-            }),
-            MetaResponse::FencedAssignment { token } => Ok(AssignmentWrite::Fenced { token }),
-            _ => Err(unexpected_shape("assignment")),
-        }
+        writes::put_shard_assignment_at_least(
+            self,
+            assignment,
+            expected_generation,
+            fence,
+            at_least,
+        )
+        .await
     }
 
     async fn seal_shard(
@@ -1126,11 +874,7 @@ impl ControlPlaneStore for RaftStore {
         key: &ShardKey,
         expected_generation: u64,
     ) -> StoreResult<AssignmentWrite> {
-        self.propose_switch(MetaCommand::SealShard {
-            key: key.clone(),
-            expected_generation,
-        })
-        .await
+        writes::seal_shard(self, key, expected_generation).await
     }
 
     async fn accept_seal_report(
@@ -1139,13 +883,7 @@ impl ControlPlaneStore for RaftStore {
         report: crate::model::SealReport,
         sealer: &str,
     ) -> StoreResult<AssignmentWrite> {
-        self.propose_switch(MetaCommand::AcceptSealReport {
-            key: key.clone(),
-            report,
-            sealer: sealer.to_string(),
-            keep_ordered: false,
-        })
-        .await
+        writes::accept_seal_report(self, key, report, sealer).await
     }
 
     /// `propose` already refuses the entry below the group's level. This
@@ -1162,45 +900,17 @@ impl ControlPlaneStore for RaftStore {
         shard_incarnation: Option<u64>,
         group_epoch: Option<u64>,
     ) -> StoreResult<bool> {
-        // Epoch 0 is what an entry without one reports, so a broker that
-        // sends it still records against a group below 47.
-        let group_epoch = group_epoch.filter(|&epoch| epoch != 0);
-        let needs = if group_epoch.is_some() {
-            REFORM_RECORD_LEVEL
-        } else if shard_incarnation.is_some() {
-            RAFT_NATIVE_LEVEL
-        } else {
-            RAFT_TARGET_LEVEL
-        };
-        if self
-            .handle
-            .cluster_version_if_known()
-            .await
-            .is_none_or(|level| level < needs)
-        {
-            return Err(StoreError::Conflict(format!(
-                "a control-plane member is below metadata version {needs}"
-            )));
-        }
-        match self
-            .propose(MetaCommand::RecordRaftCopyId {
-                key: key.clone(),
-                node_id: node_id.to_string(),
-                node_registered_at_millis,
-                node_incarnation,
-                copy_id,
-                keep_ordered: false,
-                shard_incarnation,
-                // Set by `settle_for_level`, at the level the entry is gated on.
-                hold_target: false,
-                group_epoch,
-                keep_seed: false,
-            })
-            .await?
-        {
-            MetaResponse::Count { count } => Ok(count > 0),
-            _ => Err(unexpected_shape("count")),
-        }
+        writes::record_raft_copy_id(
+            self,
+            key,
+            node_id,
+            node_registered_at_millis,
+            node_incarnation,
+            copy_id,
+            shard_incarnation,
+            group_epoch,
+        )
+        .await
     }
 
     /// Refused, like a copy id, while any member's level is unknown or
@@ -1210,37 +920,7 @@ impl ControlPlaneStore for RaftStore {
         node_id: &str,
         floors: Vec<crate::model::RaftFloorReport>,
     ) -> StoreResult<u32> {
-        if floors.is_empty() {
-            return Ok(0);
-        }
-        let level = self.handle.cluster_version_if_known().await;
-        let Some(level) = level.filter(|level| *level >= RAFT_FLOOR_LEVEL) else {
-            return Err(StoreError::Conflict(format!(
-                "a control-plane member is below metadata version {RAFT_FLOOR_LEVEL}"
-            )));
-        };
-        // A member below the level would refuse the whole entry.
-        let mut floors = floors;
-        if level < FORMED_SET_LEVEL {
-            for floor in &mut floors {
-                floor.voters = None;
-            }
-        }
-        match self
-            .propose(MetaCommand::RecordRaftFloors {
-                node_id: node_id.to_string(),
-                floors,
-                mark_formed: level >= FIRST_FORM_LEVEL,
-                vouched_voters: level >= VOUCHED_VOTERS_LEVEL,
-                note_leader: level >= RAFT_LEADER_LEVEL,
-            })
-            .await?
-        {
-            MetaResponse::Count { count } => {
-                Ok(u32::try_from(count).map_err(|_| unexpected_shape("count"))?)
-            }
-            _ => Err(unexpected_shape("count")),
-        }
+        writes::record_raft_floors(self, node_id, floors).await
     }
 
     async fn give_up_seal(
@@ -1249,12 +929,7 @@ impl ControlPlaneStore for RaftStore {
         generation: u64,
         sealer: &str,
     ) -> StoreResult<AssignmentWrite> {
-        self.propose_switch(MetaCommand::GiveUpSeal {
-            key: key.clone(),
-            generation,
-            sealer: sealer.to_string(),
-        })
-        .await
+        writes::give_up_seal(self, key, generation, sealer).await
     }
 
     async fn get_shard_assignment(&self, key: &ShardKey) -> StoreResult<ShardAssignment> {
@@ -1291,9 +966,7 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
-        self.propose(MetaCommand::DeleteShardAssignment { key: key.clone() })
-            .await
-            .map(|_| ())
+        writes::delete_shard_assignment(self, key).await
     }
 
     async fn shard_assignment_snapshot(&self) -> StoreResult<Snapshot<ShardAssignment>> {
@@ -1509,10 +1182,7 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn set_moves_paused(&self, paused: bool) -> StoreResult<()> {
-        match self.propose(MetaCommand::SetMovesPaused { paused }).await? {
-            MetaResponse::Unit => Ok(()),
-            _ => Err(unexpected_shape("unit")),
-        }
+        writes::set_moves_paused(self, paused).await
     }
 
     async fn placement_token(&self) -> StoreResult<u64> {
@@ -2137,21 +1807,6 @@ impl AuthStore for RaftStore {
             }
         }
     }
-}
-
-/// The floor a rename past a refusal's ballot is written with at `level`; 0,
-/// the next generation, below the level a skip needs. Under `joint_fence` a
-/// broker that missed the generation a skip replaced has no set before the
-/// new one, and its joint fence waits forever, so the skip waits for members
-/// that record that generation. The constant is #2027's, which brings that
-/// level.
-fn honoured_at_least(at_least: u64, level: u16, joint_fence: bool) -> u64 {
-    let needed = if joint_fence {
-        PREVIOUS_GENERATION_LEVEL
-    } else {
-        REFUSED_BALLOT_LEVEL
-    };
-    if level >= needed { at_least } else { 0 }
 }
 
 #[cfg(test)]

@@ -1619,7 +1619,7 @@ async fn under_joint_fence_a_ballot_floor_waits_for_every_member() {
 /// with or without `joint_fence`; below it only without.
 #[test]
 fn a_ballot_floor_is_carried_from_the_level_its_fence_needs() {
-    use super::honoured_at_least;
+    use crate::store::propose::honoured_at_least;
     assert_eq!(honoured_at_least(8, PREVIOUS_GENERATION_LEVEL, true), 8);
     assert_eq!(honoured_at_least(8, PREVIOUS_GENERATION_LEVEL - 1, true), 0);
     assert_eq!(honoured_at_least(8, REFUSED_BALLOT_LEVEL, false), 8);
