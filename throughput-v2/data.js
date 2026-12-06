@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796512824986,
+  "lastUpdate": 1796516976786,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81432,6 +81432,58 @@ window.BENCHMARK_DATA = {
             "range": "2918.53",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1196088.01\nmean: 1195242.72\nstdev: 2918.53\ncv: 0.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "522fd65e3b6d2e532aee0f8caf50ff053cc7b68e",
+          "message": "perf(raft-parity): matrix against v0.7.3 on GCP, results for #2646 and #2243 (#3686)\n\n* perf(raft-parity): run the matrix against v0.7.3 with its own loadgen, record the 2026-12-05 GCP results (#2646, #2243)\n\n* perf(raft-parity): state the gate verdict, drop the failover timing, note loadgen differences (#2646)",
+          "timestamp": "2026-12-06T00:22:03Z",
+          "tree_id": "a87ebf02486e848a4855528821bfbeba75bad949",
+          "url": "https://github.com/GetFelix/felix/commit/522fd65e3b6d2e532aee0f8caf50ff053cc7b68e"
+        },
+        "date": 1796516975928,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 560362.86,
+            "range": "51013.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 560362.86\nmean: 543579.32\nstdev: 51013.56\ncv: 9.38%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 560362.86,
+            "range": "51013.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 560362.86\nmean: 543579.32\nstdev: 51013.56\ncv: 9.38%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124758.78,
+            "range": "971.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124758.78\nmean: 125363.52\nstdev: 971.47\ncv: 0.77%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1247587.78,
+            "range": "9714.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1247587.78\nmean: 1253635.24\nstdev: 9714.73\ncv: 0.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
