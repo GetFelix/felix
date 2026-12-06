@@ -16,8 +16,11 @@ in this decoder is a remote crash.
 | `cache_record` | one cache log record | decodes or is refused as corruption; a put re-encodes identically, a delete round-trips |
 | `counter_record` | one counter log record, or a forwarded sum | decodes or is refused; a record re-encodes identically |
 | `sidecar_state` | a durable mark, replica state, ballot, generation history, producer snapshot or storage id | none panics; each decoder also sees the input with its CRC fixed up, and whatever decodes round-trips |
+| `raft_record` | a record read as a Raft log entry (`mark offset generation first_index payload`) | a typed error or an entry at the record's own offset; a blank entry only from a generation-start record |
+| `raft_purged` | the `raft-purged` file | decodes or fails the open with a typed error; whatever decodes re-encodes to the file's bytes; also read with its CRC fixed up |
+| `raft_snapshot` | the `raft-snapshot` file | decodes or fails the open with a typed error; the lengths in the header agree with the file; also read with its CRC fixed up |
 
-`counter_record` and `sidecar_state` reach decoders the crate does not export,
+`counter_record`, `sidecar_state` and the three `raft_*` targets reach decoders the crate does not export,
 through its `fuzzing` feature (`src/fuzzing.rs`).
 
 ## Running
