@@ -575,5 +575,5 @@ fn cluster_widths(client: &Arc<RwLock<Arc<Connection>>>) -> Arc<StreamWidths> {
             })
         })
     };
-    Arc::new(StreamWidths::new(learn, true).rechecking_with(recheck))
+    Arc::new(StreamWidths::new(learn).rechecking_with(recheck))
 }

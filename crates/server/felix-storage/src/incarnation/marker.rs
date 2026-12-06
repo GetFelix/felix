@@ -40,10 +40,6 @@ pub struct StreamMarker {
     /// Set before a delete starts moving directories away and cleared once
     /// every store has. A marker left set is a delete to finish.
     pub retiring: bool,
-    /// The most shards the stream had here: finishing a delete of
-    /// incarnation 0 reads it to find the dead letters the layout before 0.6
-    /// kept per group.
-    pub shards: Option<u32>,
     /// The control plane said every incarnation of the name up to and
     /// including this one is deleted. Their data goes, and none of them is
     /// registered again.
@@ -289,9 +285,6 @@ fn encode(marker: &StreamMarker) -> String {
         hex(&marker.namespace),
         hex(&marker.stream),
     );
-    if let Some(shards) = marker.shards {
-        text.push_str(&format!("shards {shards}\n"));
-    }
     if let Some(deleted) = marker.deleted {
         text.push_str(&format!("deleted {deleted}\n"));
     }
@@ -318,15 +311,15 @@ fn decode(text: &str) -> Option<StreamMarker> {
     let tenant = unhex(&field("tenant")?)?;
     let namespace = unhex(&field("namespace")?)?;
     let stream = unhex(&field("stream")?)?;
-    // Optional lines, each at most once and in this order.
-    let mut shards = None;
+    // Optional lines, each at most once and in this order. `shards` was
+    // written by earlier versions; it is read and ignored.
     let mut deleted = None;
     let mut order = 0;
     for line in lines {
         let (name, value) = line.split_once(' ')?;
         let at = match name {
             "shards" => {
-                shards = Some(value.parse().ok()?);
+                value.parse::<u32>().ok()?;
                 1
             }
             "deleted" => {
@@ -346,7 +339,6 @@ fn decode(text: &str) -> Option<StreamMarker> {
         stream,
         incarnation,
         retiring,
-        shards,
         deleted,
     })
 }

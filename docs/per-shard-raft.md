@@ -2153,8 +2153,8 @@ higher vote and the adapter takes appends from nobody else. What such a
 leader still had in flight is an ordinary uncommitted tail, which the next
 leader keeps or cuts. So 0.8 has no term gate in the adapter, no cut of a
 tail openraft has not seen, and no write pause around a membership step.
-The service's write fence (`ShardFence`) stays for routing and as the fast
-refusal. Safety does not rest on it.
+The service's lease check stays as the fast refusal for in-memory shards.
+Safety does not rest on it.
 
 The engine runs each proposal in a task it owns, not in the caller's
 future. A publisher that goes away cannot leave a batch half proposed, and
@@ -7743,7 +7743,7 @@ append lock. `save_vote` for a term above `T` closes the gate for `T` before
 it returns. A broker append at generation `T` after that fails. So once
 openraft has voted in a later term, no record of the old term can reach the
 log, whatever the service's write fence believes at that moment. The
-service-level fence (`ShardFence`) stays as the fast path and for routing. It
+service-level lease check stays as the fast path for in-memory shards. It
 is not what safety rests on.
 
 **No tail openraft has not seen.** When the gate closes, the adapter cuts any
@@ -8152,7 +8152,7 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:396` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:398` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:154` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:169` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
@@ -8161,7 +8161,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:103` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:782` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:805` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

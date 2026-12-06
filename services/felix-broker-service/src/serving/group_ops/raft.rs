@@ -83,9 +83,7 @@ pub(super) async fn on_raft(
     // A write is routed as a publish is, at the term it would be proposed
     // at; the reader then proposes only at a term a read index confirmed.
     let dispatched = if writes {
-        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key)
-            .await
-            .0
+        dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key).await
     } else {
         dispatch(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key)
     };

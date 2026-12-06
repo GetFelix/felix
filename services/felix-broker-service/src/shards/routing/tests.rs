@@ -5,7 +5,6 @@ use felix_replication::controlplane_link::HttpControlPlaneLink;
 use felix_router::{NodeRef, RegionRouter};
 
 use super::*;
-use crate::shards::lifecycle::fence::ShardFence;
 use crate::shards::watch::ShardAssignment;
 
 fn no_catalog() -> Option<CatalogSource<HttpControlPlaneLink>> {
@@ -67,9 +66,9 @@ fn catalog() -> HashMap<String, NodeRef> {
         .collect()
 }
 
-/// Build an ingress router whose view is `assignments`, with `opened` shards
-/// open in the fence and served locally.
-fn ingress(assignments: &[ShardAssignment], opened: &[u32]) -> IngressRouter {
+/// Build an ingress router whose view is `assignments`. No engine runs any
+/// of them, so none is served locally.
+fn ingress(assignments: &[ShardAssignment]) -> IngressRouter {
     let nodes = catalog();
     let router = Arc::new(ShardRouter::new(
         "broker-a",
@@ -81,18 +80,7 @@ fn ingress(assignments: &[ShardAssignment], opened: &[u32]) -> IngressRouter {
         .map(|a| (a.key.clone(), a.clone()))
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
-
-    let fence = Arc::new(ShardFence::default());
-    let mut servable = ServableShards::default();
-    for assignment in assignments {
-        if opened.contains(&assignment.key.shard) {
-            fence.open(&assignment.key, assignment.generation);
-            servable.insert(assignment.key.clone(), assignment.generation);
-        }
-    }
-    let ingress = IngressRouter::new(router, fence);
-    ingress.publish_servable(servable);
-    ingress
+    IngressRouter::new(router)
 }
 
 /// The property that must not regress: a broker with no cluster identity
@@ -109,18 +97,11 @@ async fn a_single_node_broker_always_serves_locally() {
     );
 }
 
-#[tokio::test]
-async fn an_owned_and_open_shard_is_served_locally() {
-    let ingress = ingress(&[assignment(0, "broker-a", 3)], &[0]);
-    assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 3 });
-}
-
-/// The reason ownership and readiness are two separate sources: the cluster
-/// says this shard is ours, but the log is not recovered, and acknowledging a
-/// write now would promise durability that is not set up.
+/// The cluster says this shard is ours, but no engine has opened it, and
+/// acknowledging a write now would promise durability that is not set up.
 #[tokio::test]
 async fn an_owned_shard_still_opening_is_not_served() {
-    let ingress = ingress(&[assignment(0, "broker-a", 3)], &[]);
+    let ingress = ingress(&[assignment(0, "broker-a", 3)]);
     assert_eq!(
         ingress.dispatch(&key(0)),
         Dispatch::Unavailable(Reason::NotReady),
@@ -131,7 +112,7 @@ async fn an_owned_shard_still_opening_is_not_served() {
 /// act on.
 #[tokio::test]
 async fn a_shard_owned_elsewhere_is_forwardable() {
-    let ingress = ingress(&[assignment(0, "broker-b", 2)], &[]);
+    let ingress = ingress(&[assignment(0, "broker-b", 2)]);
     assert_eq!(
         ingress.dispatch(&key(0)),
         Dispatch::Forward {
@@ -148,7 +129,7 @@ async fn a_shard_owned_elsewhere_is_forwardable() {
 /// locally, or a broker writes data nobody asked it to hold.
 #[tokio::test]
 async fn an_unassigned_shard_is_refused() {
-    let ingress = ingress(&[], &[]);
+    let ingress = ingress(&[]);
     assert_eq!(
         ingress.dispatch(&key(0)),
         Dispatch::Unavailable(Reason::NotAssigned),
@@ -174,7 +155,7 @@ async fn an_unavailable_owner_is_reported_with_its_reason() {
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
 
-    let ingress = IngressRouter::new(router, Arc::default());
+    let ingress = IngressRouter::new(router);
     match ingress.dispatch(&key(0)) {
         Dispatch::Unavailable(Reason::OwnerUnavailable(detail)) => {
             assert!(detail.contains("broker-dead"), "{detail}");
@@ -183,33 +164,30 @@ async fn an_unavailable_owner_is_reported_with_its_reason() {
     }
 }
 
-/// A shard moving away must stop being served here immediately, not on the next
-/// restart.
+/// A shard reassigned to another broker is forwarded there as soon as the
+/// routes say so.
 #[tokio::test]
-async fn losing_a_shard_stops_local_service() {
+async fn a_reassigned_shard_is_forwarded() {
     let nodes = catalog();
     let router = Arc::new(ShardRouter::new(
         "broker-a",
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let fence = Arc::new(ShardFence::default());
-    let mine = assignment(0, "broker-a", 1);
-    fence.open(&mine.key, 1);
-    let servable: ServableShards = [(mine.key.clone(), 1)].into_iter().collect();
+    let mine: HashMap<ShardKey, ShardAssignment> = [(key(0), assignment(0, "broker-a", 1))]
+        .into_iter()
+        .collect();
+    router.publish(routing_table_from(&mine, &nodes), &nodes);
+    let ingress = IngressRouter::new(Arc::clone(&router));
+    assert_eq!(
+        ingress.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::NotReady)
+    );
 
-    let owned: HashMap<ShardKey, ShardAssignment> = [(key(0), mine)].into_iter().collect();
-    router.publish(routing_table_from(&owned, &nodes), &nodes);
-    let ingress = IngressRouter::new(Arc::clone(&router), fence);
-    ingress.publish_servable(servable.clone());
-    assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 });
-
-    // Reassigned to broker-b. Local state has not caught up yet, and the new
-    // route alone decides.
     let moved: HashMap<ShardKey, ShardAssignment> = [(key(0), assignment(0, "broker-b", 2))]
         .into_iter()
         .collect();
-    ingress.publish(routing_table_from(&moved, &nodes), &nodes, servable);
+    ingress.publish(routing_table_from(&moved, &nodes), &nodes);
 
     assert!(
         matches!(ingress.dispatch(&key(0)), Dispatch::Forward { .. }),
@@ -217,53 +195,26 @@ async fn losing_a_shard_stops_local_service() {
     );
 }
 
-/// The router moved on before local state did. Serving at the old generation
-/// would be two brokers believing they lead the same shard.
-#[tokio::test]
-async fn a_local_route_at_a_newer_generation_is_not_served_until_reopened() {
-    let nodes = catalog();
-    let router = Arc::new(ShardRouter::new(
-        "broker-a",
-        "us-west-2",
-        RegionRouter::new("us-west-2".to_string()),
-    ));
-    let fence = Arc::new(ShardFence::default());
-    let first = assignment(0, "broker-a", 1);
-    fence.open(&first.key, 1);
-    let servable: ServableShards = [(first.key.clone(), 1)].into_iter().collect();
-
-    // The table now says generation 4; local state is still at 1.
-    let newer: HashMap<ShardKey, ShardAssignment> = [(key(0), assignment(0, "broker-a", 4))]
-        .into_iter()
-        .collect();
-    router.publish(routing_table_from(&newer, &nodes), &nodes);
-
-    let ingress = IngressRouter::new(router, fence);
-    ingress.publish_servable(servable);
-    assert_eq!(
-        ingress.dispatch(&key(0)),
-        Dispatch::Unavailable(Reason::NotReady),
-        "local state must catch up before serving the new generation",
-    );
-}
-
 #[tokio::test]
 async fn a_multi_shard_stream_dispatches_per_shard() {
-    let ingress = ingress(
-        &[
-            assignment(0, "broker-a", 1),
-            assignment(1, "broker-b", 1),
-            assignment(2, "broker-a", 1),
-        ],
-        &[0, 2],
-    );
+    let ingress = ingress(&[
+        assignment(0, "broker-a", 1),
+        assignment(1, "broker-b", 1),
+        assignment(2, "broker-a", 1),
+    ]);
 
-    assert_eq!(ingress.dispatch(&key(0)), Dispatch::Local { generation: 1 });
+    assert_eq!(
+        ingress.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::NotReady)
+    );
     assert!(matches!(
         ingress.dispatch(&key(1)),
         Dispatch::Forward { .. }
     ));
-    assert_eq!(ingress.dispatch(&key(2)), Dispatch::Local { generation: 1 });
+    assert_eq!(
+        ingress.dispatch(&key(2)),
+        Dispatch::Unavailable(Reason::NotReady)
+    );
 }
 
 /// Without a routing key on the wire there is only one shard to choose, and
@@ -332,8 +283,7 @@ fn a_failovers_storage_ids_reach_the_route() {
     );
 }
 
-/// The feed task: it keeps local shard state, the servable set, and the routing
-/// table in step, and it is the only thing that refreshes the address book.
+/// The feed task: it keeps the routing table current, and it is the only thing that refreshes the address book.
 mod feed {
     use super::*;
     use crate::shards::watch::ShardOwnership;
@@ -406,7 +356,7 @@ mod feed {
             "us-west-2",
             RegionRouter::new("us-west-2".to_string()),
         ));
-        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router), Arc::default()));
+        let ingress = Arc::new(IngressRouter::new(Arc::clone(&router)));
         (
             FeedState {
                 client_endpoints: None,
@@ -521,8 +471,8 @@ mod feed {
     }
 
     /// **The feed opens nothing itself.** A cache shard no engine took is
-    /// routed, but this broker does not serve it: no lifecycle is left to open
-    /// it and add it to the servable set.
+    /// routed, but this broker does not serve it: nothing else is left to open
+    /// it.
     #[tokio::test]
     async fn a_shard_no_engine_took_is_routed_but_never_opened() {
         let cache = ShardKey {
@@ -994,7 +944,7 @@ async fn a_leader_in_an_unbridged_region_is_refused_by_name() {
     let dispatch_with = |regions: RegionRouter<String>| {
         let router = Arc::new(ShardRouter::new("broker-a", "us-west-2", regions));
         router.publish(routing_table_from(&owned, &nodes), &nodes);
-        let ingress = IngressRouter::new(router, Arc::default());
+        let ingress = IngressRouter::new(router);
         ingress.dispatch(&key(0))
     };
 
@@ -1068,7 +1018,7 @@ async fn a_shard_whose_followers_have_no_address_is_still_replicated() {
     ));
     let empty = HashMap::default();
     router.publish(routing_table_from(&owned, &empty), &empty);
-    let ingress = crate::test_support::leader::serving(router, [&led]);
+    let ingress = IngressRouter::new(router);
 
     assert!(ingress.replicated(&key(0)));
     let route = ingress.route(&key(0)).expect("routed");
@@ -1156,7 +1106,7 @@ fn engine_ingress(
         RegionRouter::new("us-west-2".to_string()),
     ));
     router.publish(routing_table_from(&HashMap::default(), &nodes), &nodes);
-    let ingress = IngressRouter::new(router, Arc::default());
+    let ingress = IngressRouter::new(router);
     ingress.set_engine_shards(Arc::new(engine));
     ingress
 }
@@ -1458,9 +1408,9 @@ fn kafka_metadata_names_the_elected_leader_a_forward_cannot_reach() {
 #[tokio::test]
 async fn a_write_dispatch_names_the_engine_exactly_when_it_answers() {
     let routers = [
-        ingress(&[assignment(0, "broker-a", 3)], &[0]),
-        ingress(&[assignment(0, "broker-b", 2)], &[]),
-        ingress(&[], &[]),
+        ingress(&[assignment(0, "broker-a", 3)]),
+        ingress(&[assignment(0, "broker-b", 2)]),
+        ingress(&[]),
         engine_ingress(
             PlacedOn {
                 leader: "broker-b",
@@ -1479,9 +1429,9 @@ async fn a_write_dispatch_names_the_engine_exactly_when_it_answers() {
         ),
     ];
     for (n, ingress) in routers.iter().enumerate() {
-        let (expected, _) = ingress.dispatch_write(&key(0)).await;
+        let expected = ingress.dispatch_write(&key(0)).await;
         let expected_engine = ingress.engine_dispatch(&key(0)).is_some();
-        let (dispatch, _, other_engine) = ingress.dispatch_write_engine(&key(0)).await;
+        let (dispatch, other_engine) = ingress.dispatch_write_engine(&key(0)).await;
         assert_eq!(dispatch, expected, "router {n}");
         assert_eq!(other_engine, expected_engine, "router {n}");
     }

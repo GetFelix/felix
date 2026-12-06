@@ -396,7 +396,6 @@ impl Broker {
             claimed,
             None,
             self.log_capacity,
-            Arc::clone(&self.appended),
         ))
         .run_answering(answer)
         .await;
@@ -420,7 +419,6 @@ impl Broker {
             claimed,
             ring_applied,
             self.log_capacity,
-            Arc::clone(&self.appended),
         ))
         .run()
         .await;

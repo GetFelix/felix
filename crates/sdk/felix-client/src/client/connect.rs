@@ -427,7 +427,6 @@ impl Connection {
             &event_node,
             &credentials,
             &auth_tenant_id,
-            server_features_hi,
             &cache_request_counter,
             runtime_config,
         );
@@ -625,7 +624,6 @@ pub(super) fn stream_widths(
     event_node: &Arc<NodeConnections>,
     credentials: &Arc<Credentials>,
     auth_tenant_id: &str,
-    server_features_hi: u32,
     requests: &Arc<AtomicU64>,
     runtime_config: ClientRuntimeConfig,
 ) -> Arc<StreamWidths> {
@@ -675,13 +673,7 @@ pub(super) fn stream_widths(
                 .await
         })
     });
-    Arc::new(
-        StreamWidths::new(
-            learn,
-            felix_wire::supports_feature(server_features_hi, felix_wire::FEATURE_PUBLISH_WIDTH),
-        )
-        .rechecking_with(recheck),
-    )
+    Arc::new(StreamWidths::new(learn).rechecking_with(recheck))
 }
 
 /// Open one cache stream as `credentials` and start the worker that owns it.

@@ -18,7 +18,6 @@ use crate::serving::quic::handlers::publish::admission::{AdmissionPermit, Identi
 use crate::serving::quic::handlers::publish::commit_ack::PendingAck;
 use crate::serving::quic::handlers::publish::scheduler::{Rejected, Submitted, Waited};
 use crate::serving::quic::telemetry::{count_publish, count_publish_accepted, t_counter, t_gauge};
-use crate::shards::lifecycle::fence::FenceGuard;
 
 pub(crate) enum PublishTarget {
     Resolved {
@@ -27,12 +26,8 @@ pub(crate) enum PublishTarget {
         /// cluster. `None` on a single-node broker, which has no replica set
         /// and so nothing to wait for.
         shard: Option<crate::shards::ShardKey>,
-        /// The generation it was admitted at, which the fence checks at the
-        /// claim.
+        /// The generation it was admitted at.
         generation: u64,
-        /// Its place in the fence, when routing entered it. Moved to the job
-        /// when it is queued.
-        fenced: Option<FenceGuard>,
     },
     /// This broker leads the shard and the batch names its producer: appended
     /// once however many times it arrives. Never forwarded, because only the
@@ -41,7 +36,6 @@ pub(crate) enum PublishTarget {
         handle: StreamHandle,
         shard: Option<crate::shards::ShardKey>,
         generation: u64,
-        fenced: Option<FenceGuard>,
         producer_id: u64,
         sequence: u64,
         /// What a different batch under a sequence already held gets.
@@ -71,14 +65,6 @@ impl PublishTarget {
     pub(crate) fn shard(&self) -> Option<&crate::shards::ShardKey> {
         match self {
             Self::Resolved { shard, .. } | Self::Idempotent { shard, .. } => shard.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// The fence place routing entered for this write, if it did.
-    fn take_fence(&mut self) -> Option<FenceGuard> {
-        match self {
-            Self::Resolved { fenced, .. } | Self::Idempotent { fenced, .. } => fenced.take(),
             _ => None,
         }
     }
@@ -209,16 +195,10 @@ async fn enqueue(
         }
     };
     job.admission_permit = Some(permit);
-    // A write routed on a cluster member entered the fence when it was
-    // routed, and keeps that place until it is written.
-    if job.fenced.is_none() {
-        job.fenced = job.target.take_fence();
-    }
     // Nobody waits on this job, so its ack goes out before the write and a
-    // refusal at the claim would reach no one. It enters the fence now and
-    // keeps the guard until it is written; a move then waits for it instead.
-    if job.response.is_none() && job.fenced.is_none() {
-        job.fenced = fence_now(publish_ctx, &job.target)?;
+    // refusal at the claim would reach no one. It is checked now instead.
+    if job.response.is_none() {
+        fence_now(publish_ctx, &job.target)?;
     }
 
     let messages = job.payloads.len() as u64;
@@ -547,32 +527,21 @@ pub(crate) fn reset_local_depth_only(
     }
 }
 
-/// Enter the write fence for a local write at the generation it was admitted
-/// at. `Ok(None)` for a forward, which the owner fences, on a single-node
-/// broker, and for a shard a Raft group runs: the hybrid's fence never opens
-/// for it, and the term is checked when the write is proposed.
-fn fence_now(
-    publish_ctx: &PublishContext,
-    target: &PublishTarget,
-) -> Result<Option<crate::shards::lifecycle::fence::FenceGuard>> {
+/// Check a local write is still served here. Nothing to refuse for a forward,
+/// which the owner checks, on a single-node broker, and for a shard a Raft
+/// group runs: the term is checked when the write is proposed.
+fn fence_now(publish_ctx: &PublishContext, target: &PublishTarget) -> Result<()> {
     match target {
         PublishTarget::Resolved {
             shard: Some(shard), ..
         }
         | PublishTarget::Idempotent {
             shard: Some(shard), ..
-        } if publish_ctx.engine.on_raft(shard) => Ok(None),
-        PublishTarget::Resolved {
-            shard, generation, ..
-        }
-        | PublishTarget::Idempotent {
-            shard, generation, ..
-        } => Ok(crate::shards::lifecycle::fence::enter(
-            publish_ctx.ingress.as_deref(),
-            shard.as_ref(),
-            *generation,
-        )?),
-        _ => Ok(None),
+        } if publish_ctx.engine.on_raft(shard) => Ok(()),
+        PublishTarget::Resolved { shard, .. } | PublishTarget::Idempotent { shard, .. } => Ok(
+            crate::shards::lifecycle::fence::enter(publish_ctx.ingress.as_deref(), shard.as_ref())?,
+        ),
+        _ => Ok(()),
     }
 }
 

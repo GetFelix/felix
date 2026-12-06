@@ -12,7 +12,6 @@ use crate::serving::forward::ForwardTarget;
 use crate::serving::quic::STREAM_CACHE_TTL;
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::telemetry::count_publish;
-use crate::shards::lifecycle::fence::FenceGuard;
 use crate::shards::routing::{Dispatch, IngressRouter, StreamEngine};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -55,10 +54,7 @@ pub(crate) async fn resolve_route(
         engine,
     } = authority;
 
-    // Carried to the claim with the write's place in the fence, entered here
-    // so a fence that closes after this point still counts the write.
     let mut generation = 0;
-    let mut fenced = None;
     // A shard another engine runs is held by that engine's term, not by
     // this broker's lease.
     let mut other_engine = false;
@@ -84,12 +80,11 @@ pub(crate) async fn resolve_route(
     if let Some(ingress) = ingress {
         // Held here, before anything is queued or acknowledged, while the
         // shard is between its fence and its cut-over.
-        let (dispatched, guard, engine_runs) = ingress.dispatch_write_engine(key).await;
+        let (dispatched, engine_runs) = ingress.dispatch_write_engine(key).await;
         other_engine = engine_runs;
         match dispatched {
             Dispatch::Local { generation: at } => {
                 generation = at;
-                fenced = guard;
             }
             Dispatch::Forward {
                 node_id,
@@ -167,7 +162,7 @@ pub(crate) async fn resolve_route(
         && cached.expires > Instant::now()
         && cached.handle.as_ref().is_none_or(StreamHandle::is_active)
     {
-        return PublishRoute::local(cached.handle.clone(), generation, fenced);
+        return PublishRoute::local(cached.handle.clone(), generation);
     }
     let handle = match broker
         .resolve_stream_handle(tenant_id, namespace, stream, shard)
@@ -200,19 +195,17 @@ pub(crate) async fn resolve_route(
             );
         }
     }
-    PublishRoute::local(handle, generation, fenced)
+    PublishRoute::local(handle, generation)
 }
 
 /// Where a publish should be applied.
 #[derive(Debug)]
 pub(crate) enum PublishRoute {
     /// This broker owns the shard, at `generation`, and the stream resolved
-    /// here. `fenced` is the write's place in the shard's fence, on a cluster
-    /// member.
+    /// here.
     Local {
         handle: StreamHandle,
         generation: u64,
-        fenced: Option<FenceGuard>,
     },
     /// Another broker owns it.
     Forward(ForwardTarget),
@@ -222,13 +215,9 @@ pub(crate) enum PublishRoute {
 }
 
 impl PublishRoute {
-    fn local(handle: Option<StreamHandle>, generation: u64, fenced: Option<FenceGuard>) -> Self {
+    fn local(handle: Option<StreamHandle>, generation: u64) -> Self {
         match handle {
-            Some(handle) => Self::Local {
-                handle,
-                generation,
-                fenced,
-            },
+            Some(handle) => Self::Local { handle, generation },
             None => {
                 count_publish("error");
                 Self::Refused(ClientError::not_found("stream does not resolve"))
@@ -505,15 +494,10 @@ pub(crate) fn publish_target(
     credential: &crate::serving::forward::ForwardCredential,
 ) -> Result<PublishTarget, ClientError> {
     match route {
-        PublishRoute::Local {
-            handle,
-            generation,
-            fenced,
-        } => Ok(PublishTarget::Resolved {
+        PublishRoute::Local { handle, generation } => Ok(PublishTarget::Resolved {
             handle,
             shard: local_shard_key(publish_ctx, tenant_id, namespace, stream, shard),
             generation,
-            fenced,
         }),
         PublishRoute::Forward(target) => {
             if publish_ctx.peers.is_none() {

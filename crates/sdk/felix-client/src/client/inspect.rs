@@ -31,9 +31,7 @@ impl Connection {
     /// fence, its lease and tail, and, where it leads, every replica's
     /// position. Not forwarded: ask each broker for its own.
     ///
-    /// Needs `node.view:cluster:*`, and may name any tenant. Errors when the
-    /// broker did not advertise [`felix_wire::FEATURE_INSPECT`]; check
-    /// [`Connection::supports_inspect`] first to tell that apart.
+    /// Needs `node.view:cluster:*`, and may name any tenant.
     pub async fn inspect_shard(
         &self,
         kind: crate::ShardKind,
@@ -42,9 +40,6 @@ impl Connection {
         name: &str,
         shard: u32,
     ) -> Result<felix_wire::ShardInspection> {
-        if !self.supports_inspect() {
-            anyhow::bail!("broker does not support inspect");
-        }
         let request_id = self
             .cache_request_counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -84,9 +79,6 @@ impl Connection {
         limit: Option<u32>,
         cursor: Option<SubscriptionCursor>,
     ) -> Result<SubscriptionsPage> {
-        if !self.supports_inspect() {
-            anyhow::bail!("broker does not support inspect");
-        }
         let request_id = self
             .cache_request_counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

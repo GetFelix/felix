@@ -43,11 +43,6 @@ use crate::error::{BrokerError, Result};
 #[derive(Debug)]
 pub struct DeadLetters {
     entries: LogCache,
-    /// Where an earlier layout kept one log per `(stream, group)`. Read-only:
-    /// entries recorded before the per-shard layout are still listed and can
-    /// still be discarded, and nothing is ever written there again. `None`
-    /// once no legacy directory can exist.
-    legacy_root: PathBuf,
     /// One lock per shard, held across each read-then-write of an entry's
     /// state. Without it a discard racing a redrive could delete the entry the
     /// redrive had just flipped, and the record would be owed nowhere.
@@ -63,9 +58,6 @@ pub struct DeadLetters {
 pub(crate) struct Listed {
     pub(crate) dead: Vec<u64>,
     pub(crate) redriven: Vec<u64>,
-    /// The dead offsets each layout holds, for a caller deleting them.
-    in_shard: Vec<u64>,
-    in_legacy: Vec<u64>,
 }
 
 /// A seek's clear of one group's dead letters, begun and not yet finished.
@@ -132,7 +124,6 @@ impl DeadLetters {
         let root = root.into();
         Ok(Self {
             entries: LogCache::open(&root, config).map_err(BrokerError::from)?,
-            legacy_root: root,
             locks: SyncMutex::new(HashMap::default()),
             #[cfg(test)]
             fail_next_record: std::sync::atomic::AtomicBool::new(false),
@@ -184,10 +175,6 @@ impl DeadLetters {
     }
 
     /// Both of `group`'s lists from one read of its entries.
-    ///
-    /// An offset redriven out of the legacy layout is still in it until the
-    /// legacy delete lands, so a crash in between leaves it in both. It is
-    /// redriven: that write came first.
     pub(crate) async fn listed(&self, key: &GroupKey) -> Result<Listed> {
         let prefix = format!("{}\u{1f}", key.group);
         let mut dead = Vec::new();
@@ -212,33 +199,9 @@ impl DeadLetters {
             }
         }
         redriven.sort_unstable();
-        let mut in_legacy = Vec::new();
-        if let Some(legacy) = self.legacy(key) {
-            in_legacy.extend(
-                legacy
-                    .keys(
-                        &key.tenant_id,
-                        &key.namespace,
-                        &legacy_scope(key),
-                        key.shard,
-                    )
-                    .await
-                    .map_err(BrokerError::from)?
-                    .into_iter()
-                    .filter_map(|entry| entry.parse::<u64>().ok())
-                    .filter(|offset| redriven.binary_search(offset).is_err()),
-            );
-        }
-        let in_shard = dead.clone();
-        dead.extend_from_slice(&in_legacy);
         dead.sort_unstable();
         dead.dedup();
-        Ok(Listed {
-            dead,
-            redriven,
-            in_shard,
-            in_legacy,
-        })
+        Ok(Listed { dead, redriven })
     }
 
     /// Start a seek's clear of `group`'s dead letters at or above `from`, so
@@ -317,32 +280,9 @@ impl DeadLetters {
         }
         let listed = self.listed(key).await?;
         let mut cleared = 0;
-        for &offset in listed
-            .in_shard
-            .iter()
-            .filter(|&&offset| offset >= clear.from)
-        {
+        for &offset in listed.dead.iter().filter(|&&offset| offset >= clear.from) {
             self.delete(key, &entry_key(&key.group, offset)).await?;
             cleared += 1;
-        }
-        if let Some(legacy) = self.legacy(key) {
-            for &offset in listed
-                .in_legacy
-                .iter()
-                .filter(|&&offset| offset >= clear.from)
-            {
-                legacy
-                    .delete_checked(
-                        &key.tenant_id,
-                        &key.namespace,
-                        &legacy_scope(key),
-                        key.shard,
-                        &offset.to_string(),
-                    )
-                    .await
-                    .map_err(BrokerError::from)?;
-                cleared += 1;
-            }
         }
         self.delete(key, &clear_key(&key.group)).await?;
         Ok(cleared)
@@ -405,9 +345,7 @@ impl DeadLetters {
 
     /// Put a dead letter back in the queue: flip its entry to [`REDRIVEN`].
     ///
-    /// Returns whether it was listed as dead. A legacy entry is moved into the
-    /// per-shard log as redriven before it is deleted, so a crash between the
-    /// two leaves it listed twice rather than nowhere.
+    /// Returns whether it was listed as dead.
     pub async fn redrive(&self, key: &GroupKey, offset: u64) -> Result<bool> {
         let lock = self.lock_for(key);
         let _guard = lock.lock().await;
@@ -415,40 +353,10 @@ impl DeadLetters {
         match self.state(key, &entry).await? {
             Some(value) if value.is_empty() => {
                 self.put(key, &entry, REDRIVEN).await?;
-                return Ok(true);
+                Ok(true)
             }
-            Some(_) => return Ok(false),
-            None => {}
+            Some(_) | None => Ok(false),
         }
-        let Some(legacy) = self.legacy(key) else {
-            return Ok(false);
-        };
-        let listed = legacy
-            .get_checked(
-                &key.tenant_id,
-                &key.namespace,
-                &legacy_scope(key),
-                key.shard,
-                &offset.to_string(),
-            )
-            .await
-            .map_err(BrokerError::from)?
-            .is_some();
-        if !listed {
-            return Ok(false);
-        }
-        self.put(key, &entry, REDRIVEN).await?;
-        legacy
-            .delete_checked(
-                &key.tenant_id,
-                &key.namespace,
-                &legacy_scope(key),
-                key.shard,
-                &offset.to_string(),
-            )
-            .await
-            .map_err(BrokerError::from)?;
-        Ok(true)
     }
 
     /// A redriven record was finished: drop its entry. Leaves an entry that
@@ -496,28 +404,10 @@ impl DeadLetters {
                     )
                     .await
                     .map_err(BrokerError::from)?;
-                return Ok(true);
+                Ok(true)
             }
-            Some(_) => return Ok(false),
-            None => {}
+            Some(_) | None => Ok(false),
         }
-        // Recorded before the per-shard layout, perhaps. The legacy log is
-        // opened only when its directory already exists, so a miss costs a
-        // path check and never creates anything.
-        let Some(legacy) = self.legacy(key) else {
-            return Ok(false);
-        };
-        let removed = legacy
-            .delete_checked(
-                &key.tenant_id,
-                &key.namespace,
-                &legacy_scope(key),
-                key.shard,
-                &offset.to_string(),
-            )
-            .await
-            .map_err(BrokerError::from)?;
-        Ok(removed.is_some())
     }
 
     /// Drop every entry `group` has on this shard, dead or redriven, for a
@@ -549,20 +439,6 @@ impl DeadLetters {
                 .await
                 .map_err(BrokerError::from)?;
             removed += 1;
-        }
-        if let Some(legacy) = self.legacy(key) {
-            let scope = legacy_scope(key);
-            for entry in legacy
-                .keys(&key.tenant_id, &key.namespace, &scope, key.shard)
-                .await
-                .map_err(BrokerError::from)?
-            {
-                let deleted = legacy
-                    .delete_checked(&key.tenant_id, &key.namespace, &scope, key.shard, &entry)
-                    .await
-                    .map_err(BrokerError::from)?;
-                removed += usize::from(deleted.is_some());
-            }
         }
         Ok(removed)
     }
@@ -792,58 +668,6 @@ impl DeadLetters {
             .await
             .map_err(BrokerError::from)
     }
-
-    /// Delete the logs the layout before 0.6 kept per `(stream, group)`, for
-    /// each `(shard, group)` given. Their names hold the group, so only groups
-    /// someone can name are found.
-    pub async fn retire_legacy(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        groups: &[(u32, String)],
-    ) -> Result<()> {
-        for (shard, group) in groups {
-            let key = GroupKey {
-                tenant_id: tenant_id.to_string(),
-                namespace: namespace.to_string(),
-                stream: stream.to_string(),
-                shard: *shard,
-                group: group.clone(),
-            };
-            self.entries
-                .retire_shard(tenant_id, namespace, &legacy_scope(&key), *shard)
-                .await
-                .map_err(BrokerError::from)?;
-        }
-        Ok(())
-    }
-
-    /// The legacy per-`(stream, group)` log, if one is on disk for this key.
-    ///
-    /// Gated on the directory existing: [`LogCache`] creates a shard directory
-    /// on open, and probing for old data must not litter the root with empty
-    /// logs for every group that never had any.
-    fn legacy(&self, key: &GroupKey) -> Option<&LogCache> {
-        // The earlier layout predates incarnations, so its logs can only
-        // belong to a stream at incarnation 0. A later one is a stream created
-        // after that one was deleted.
-        if self
-            .entries
-            .incarnation(&key.tenant_id, &key.namespace, &key.stream)
-            .is_some_and(|incarnation| incarnation != 0)
-        {
-            return None;
-        }
-        let shard_key = felix_storage::log::ShardKey {
-            tenant: key.tenant_id.clone(),
-            namespace: key.namespace.clone(),
-            stream: legacy_scope(key),
-            shard: key.shard,
-        };
-        felix_storage::disk_log::layout::shard_path_exists(&self.legacy_root, &shard_key)
-            .then_some(&self.entries)
-    }
 }
 
 /// One group's claim on one offset, inside the shard's log.
@@ -853,11 +677,6 @@ fn clear_key(group: &str) -> String {
 
 fn entry_key(group: &str, offset: u64) -> String {
     format!("{group}\u{1f}{offset}")
-}
-
-/// How the earlier layout named a `(stream, group)` log.
-fn legacy_scope(key: &GroupKey) -> String {
-    format!("{}\u{1f}{}", key.stream, key.group)
 }
 
 #[cfg(test)]

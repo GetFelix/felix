@@ -416,6 +416,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$PACKAGES" ]; then task test:residual; exit 0; fi
+          # felix-sim runs in the sim job, built with tokio_unstable.
+          PACKAGES=$(echo " $PACKAGES " | sed 's/ -p felix-sim / /g; s/^ *//; s/ *$//')
+          if [ -z "$PACKAGES" ]; then exit 0; fi
           # Same two commands as test:residual, on the affected crates.
           cargo test $PACKAGES --doc
           cargo test $PACKAGES --lib --tests
@@ -1407,7 +1410,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
-      # Seventeen targets; keep the whole job inside a few minutes.
+      # Twenty-one targets; keep the whole job inside a few minutes.
       FUZZ_SECONDS: "30"
     steps:
       - name: Checkout
