@@ -59,6 +59,10 @@ on:
         description: "Run each selected cell in its own job (own runner, own paired rounds and A/A)"
         type: boolean
         default: false
+      capture:
+        description: "Keep each broker's log, a 1 s /metrics scrape and the data-file sizes of every trial (artifact gate-perf-capture), to chase a stall"
+        type: boolean
+        default: false
       cluster:
         description: "on: ingest publishes straight to shard leaders, and a side whose loadgen cannot fails the run. off: plain connections, forwarded through non-owners"
         type: choice
@@ -74,6 +78,7 @@ on:
       head_env: { type: string, default: "" }
       in_flight: { type: string, default: "" }
       parallel: { type: boolean, default: false }
+      capture: { type: boolean, default: false }
       cluster: { type: string, default: "on" }
 
 permissions:
@@ -272,6 +277,7 @@ jobs:
           FELIX_DURABLE_FSYNC_MODE: periodic
           FELIX_DURABLE_FSYNC_INTERVAL_MS: "250"
           UP_LOG_DIR: /tmp/felix-gate/up-logs
+          CAPTURE_DIR: ${{ inputs.capture && '/tmp/felix-gate/capture' || '' }}
         run: |
           set -euo pipefail
           results=/tmp/felix-gate/results.jsonl
@@ -361,6 +367,15 @@ jobs:
         with:
           name: gate-perf-cluster-logs-${{ matrix.id }}
           path: /tmp/felix-gate/up-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload the stall capture
+        if: always() && inputs.capture
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate-perf-capture-${{ matrix.id }}
+          path: /tmp/felix-gate/capture
           if-no-files-found: ignore
           retention-days: 14
 
