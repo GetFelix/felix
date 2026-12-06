@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796529710819,
+  "lastUpdate": 1796531745144,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81536,6 +81536,58 @@ window.BENCHMARK_DATA = {
             "range": "10353.21",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 837370.51\nmean: 837812.98\nstdev: 10353.21\ncv: 1.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "781fd4e09166f53761d3dd84b1a39bf576d539eb",
+          "message": "fix(storage): a simulated run no longer pauses inline appends on a write's wall time (#3698)\n\nA write over 10 ms on the wall clock paused inline appends for a second,\nso a loaded host handed appends to the append task and changed the seed's\nschedule. The Raft frame log already skipped this under a simulator; the\nrecord log did not (#3695).\n\nSpec-Unaffected: no protocol or model change",
+          "timestamp": "2026-12-06T04:26:35Z",
+          "tree_id": "c68a7a771c14c64a679c83c762a2f786c13c10ea",
+          "url": "https://github.com/GetFelix/felix/commit/781fd4e09166f53761d3dd84b1a39bf576d539eb"
+        },
+        "date": 1796531744375,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 396660.5,
+            "range": "25720.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 396660.50\nmean: 396847.10\nstdev: 25720.24\ncv: 6.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 396660.5,
+            "range": "25720.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 396660.50\nmean: 396847.10\nstdev: 25720.24\ncv: 6.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 98915.16,
+            "range": "1045.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 98915.16\nmean: 98773.53\nstdev: 1045.86\ncv: 1.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 989151.57,
+            "range": "10458.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 989151.57\nmean: 987735.25\nstdev: 10458.56\ncv: 1.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
