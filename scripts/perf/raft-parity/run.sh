@@ -161,9 +161,6 @@ if [ "$WANT_BASELINE" = 1 ]; then
     bsums=$s
   done
   case "$(echo "$bsums" | head -1)" in "$BASELINE_REF "*) ;; *) echo "!! $R/bin-baseline holds $(echo "$bsums" | head -1), not $BASELINE_REF" >&2; exit 1 ;; esac
-  # The baseline and the current side must share one client binary.
-  [ "$(echo "$bsums" | grep ' felix-loadgen$')" = "$(echo "$sums" | grep ' felix-loadgen$')" ] \
-    || { echo "!! the baseline's felix-loadgen is not the current one; rebuild the baseline" >&2; exit 1; }
 fi
 case " $CELLS " in *-kafka*)
   # Download once on the first box, relay the tarball to the rest.

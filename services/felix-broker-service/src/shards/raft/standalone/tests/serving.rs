@@ -367,6 +367,12 @@ async fn a_group_write_before_the_member_opens_is_refused() {
     assert_eq!(after, before, "a store made a directory for the shard");
 }
 
+/// A stream shard's group logs, dead letters first.
+const GROUP_LOGS: [felix_broker::LogKind; 2] = [
+    felix_broker::LogKind::GroupDeadLetters,
+    felix_broker::LogKind::GroupCursors,
+];
+
 /// **An in-memory stream keeps its group state on a Raft broker**: no engine
 /// serves it, so the hybrid stores still open its group and dead-letter logs,
 /// while a durable stream's stay refused. Stores left to engines first, as a
@@ -420,8 +426,7 @@ async fn an_in_memory_streams_group_state_opens_beside_the_engine() {
             .expect(stream);
     }
 
-    // What the hybrid lifecycle opens before it serves the shard.
-    for kind in crate::shards::lifecycle::GROUP_LOGS {
+    for kind in GROUP_LOGS {
         let log = broker
             .try_shard_log_off_runtime(kind, "t1", "ns", "presence", 0, None, Some(incarnation))
             .await
@@ -466,7 +471,7 @@ async fn an_in_memory_streams_group_state_opens_beside_the_engine() {
     dead.record(&key("orders"), 1)
         .await
         .expect_err("the hybrid store took a durable stream's dead letter");
-    for kind in crate::shards::lifecycle::GROUP_LOGS {
+    for kind in GROUP_LOGS {
         let opened = broker
             .try_shard_log_off_runtime(kind, "t1", "ns", "orders", 0, None, Some(incarnation))
             .await;

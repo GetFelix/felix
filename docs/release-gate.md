@@ -292,7 +292,7 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 | 12 | Move under load, write pause | One RF 3 stream moved 20 times per round while publishers write at a fixed rate. Six rounds at least | 0.95 on the longest gap between acknowledgements. No write fails for good | The same, against the hybrid |
 | 13 | First write after sleep. Deferred (#2167) | Not run | Not run | Not run |
 | 15 | `Quorum` on a `Periodic` stream, RF 3 | 1 KiB, batch 1 for p50 and p99, batch 64 for throughput. Default fsync policy | 0.97 against the v0.7 release. p99 1.10 | 0.90 and 1.20 |
-| 16 | Consumer-group drain, RF 3 `Quorum` | 1 KiB. Poll batch 1, 100 and 1000 (`queue-p1`, `queue-p100`, `queue-p1000`), one consumer, one shard, every record acked | 0.97 on records acked per second. Poll-to-ack p99 1.10 | Does not apply |
+| 16 | Consumer-group drain, RF 3 `Quorum` | 1 KiB. Poll batch 1, 100 and 1000 (`queue-p1`, `queue-p100`, `queue-p1000`), one consumer, one shard, every record acked | 0.97 on records acked per second. Poll-to-ack p99 1.10. `queue-p1` is reported, not gating: a one-record poll is not a typical consumer-group load | Does not apply |
 | 14 | The control plane's group | The cells of `metadata-raft-design.md`, "Perf gate" (#2224) | 0.97 against the v0.7 release, and against redb on the same openraft version | Does not apply |
 
 **Cell 16, consumer groups.** On Raft each poll that hands out records writes a claim

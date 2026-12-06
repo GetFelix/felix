@@ -301,6 +301,16 @@ impl GroupTracker {
         (to != self.committed).then_some(to)
     }
 
+    /// Where [`Self::ack`] of every one of `offsets` would move the cursor,
+    /// without settling anything.
+    pub(crate) fn acks_would_advance(&self, offsets: &[u64]) -> Option<u64> {
+        let mut to = self.committed;
+        while offsets.contains(&to) || self.acked_ahead.contains(&to) {
+            to += 1;
+        }
+        (to != self.committed).then_some(to)
+    }
+
     /// Whether settling `offset` would clear a durable redrive record.
     pub(crate) fn is_redriven(&self, offset: u64) -> bool {
         self.redriven.contains(&offset)

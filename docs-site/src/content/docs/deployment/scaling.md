@@ -231,13 +231,6 @@ Metrics on the control plane:
 | `felix_placement_writes_fenced_total` | passes and operator requests stopped because another placement write landed after they read the store, which is how the move limits hold across control-plane instances |
 | `felix_placement_lease_held` | 1 on the control-plane instance running placement's timed passes |
 
-Metrics on the destination broker:
-
-| Metric | Meaning |
-| --- | --- |
-| `felix_broker_shard_move_seconds` | histogram: from the broker first seeing itself named as the destination to serving the shard |
-| `felix_broker_shard_switchover_seconds` | histogram: from the fence to the destination serving the shard, the window clients see |
-
 Metrics on any broker a publish reaches during the switch-over:
 
 | Metric | Meaning |

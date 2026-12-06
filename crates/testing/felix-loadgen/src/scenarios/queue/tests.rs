@@ -6,6 +6,7 @@ fn cycle(started: Instant, end_ms: u64, took_ms: u64, acked: u64) -> Cycle {
     Cycle {
         end: started + Duration::from_millis(end_ms),
         took: Duration::from_millis(took_ms),
+        polled: Duration::from_millis(took_ms / 2),
         acked,
     }
 }

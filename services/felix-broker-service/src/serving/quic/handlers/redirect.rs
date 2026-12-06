@@ -105,7 +105,7 @@ pub(crate) fn redirect_for(
     if let crate::shards::routing::Dispatch::Local { .. } = dispatched
         && let Some(ingress) = ingress
         && ingress.engine_dispatch(&key).is_none()
-        && let Some(refusal) = read_refusal(ingress.fence())
+        && let Some(refusal) = read_refusal(ingress)
     {
         return Some(refusal);
     }
@@ -162,12 +162,11 @@ pub(crate) fn stopped_serving(
             _ => Some(moved_away(key)),
         };
     }
-    let fence = ingress.fence();
-    if fence.is_closed(key) {
+    if ingress.fence().is_closed(key) {
         return Some(moved_away(key));
     }
     match ingress.dispatch(key) {
-        crate::shards::routing::Dispatch::Local { .. } => read_refusal(fence),
+        crate::shards::routing::Dispatch::Local { .. } => read_refusal(ingress),
         // The routes trail the fence, which already answered for a release.
         _ => None,
     }
@@ -195,8 +194,8 @@ fn memory_read_refusal(
 }
 
 /// Why reads of a shard served here must be refused, if they must.
-fn read_refusal(fence: &crate::shards::lifecycle::fence::ShardFence) -> Option<Message> {
-    if !fence.lease_valid() {
+fn read_refusal(ingress: &crate::shards::routing::IngressRouter) -> Option<Message> {
+    if !ingress.lease_valid() {
         use crate::cluster::lease::metrics;
         metrics::record_refusal(metrics::BOUNDARY_READ);
         return Some(

@@ -150,7 +150,7 @@ describe the design.
 side (`quic/` decodes frames and holds the publish and subscribe handlers, plus
 `auth`, `forward`, `kafka` and `limits`). `cluster/` talks to the control plane
 (`lease`, `membership`, `credential`, `catalog_sync`). `node.rs` and `node/`
-wire it together and gate readiness on the control-plane seed. `shards/` covers shard lifecycle and
+wire it together and gate readiness on the control-plane seed. `shards/` covers the Raft engine's shards and
 routing, `restore.rs` is the `felix-broker restore-point` subcommand, and
 `observability/` serves metrics. It also builds the `demos/broker/*` binaries and the `soak` harness.
 

@@ -125,9 +125,7 @@ Progress:
   routing feed; the feed wakes replication after acting on a change, so the
   drained report goes out on the pass right after the fence. A broker named
   as `successor` opens the shard's log and in-memory state while it is still
-  copying. The feed publishes routes and the servable set in one swap. The
-  destination records `felix_broker_shard_move_seconds` and
-  `felix_broker_shard_switchover_seconds`.
+  copying. The feed publishes the routes in one swap.
   A test measured fence to first accepted publish with every broker on the
   2 s default interval: about 90 ms on a local debug build, against 8 s
   before. It went with the hybrid, and no Raft test measures the switch-over.

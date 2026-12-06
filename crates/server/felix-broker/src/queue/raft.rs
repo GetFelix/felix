@@ -182,7 +182,59 @@ struct Slots {
 
 struct Slot {
     cell: Arc<Mutex<Option<Tracked>>>,
+    /// Acks waiting for the slot, written as one proposal by whichever of
+    /// them takes it first.
+    acks: Arc<AckQueue>,
     last_used: Instant,
+}
+
+type AckQueue = parking_lot::Mutex<Vec<QueuedAck>>;
+
+/// An ack waiting for the slot, and where its answer goes.
+struct QueuedAck {
+    id: u64,
+    offset: u64,
+    verdict: tokio::sync::oneshot::Sender<AckVerdict>,
+}
+
+/// What the ack that took the slot decided for a queued one.
+enum AckVerdict {
+    /// Written in this proposal: wait for it to apply.
+    Written(Pending),
+    /// Not decided here. Ask again, so its own answer or error is its own.
+    Again,
+    /// The proposal that held it failed and may still commit.
+    Unsettled,
+}
+
+/// A queued ack leaves the queue when its future is dropped, unless a
+/// holder of the slot took it first.
+struct Waiting<'a> {
+    queue: &'a AckQueue,
+    id: u64,
+}
+
+impl Waiting<'_> {
+    /// Take the ack back out. False when a holder already took it.
+    fn withdraw(&self) -> bool {
+        let mut queue = self.queue.lock();
+        let before = queue.len();
+        queue.retain(|queued| queued.id != self.id);
+        queue.len() < before
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+fn ack_unsettled(offset: u64) -> BrokerError {
+    BrokerError::WriteUnsettled {
+        timed_out: false,
+        detail: format!("the ack of offset {offset} was taken into a write that failed"),
+    }
 }
 
 /// A group's tracker and the incarnation it serves.
@@ -519,9 +571,102 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// apart. Apply is in log order, and a later entry of a term commits only
     /// with every earlier one, so this ack's last entry applied means all the
     /// leader proposed before it did too. A cut entry fails the wait.
+    ///
+    /// Acks that wait for the slot together are written as one proposal by
+    /// the first of them to take it.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
-        let (fresh, mut guard, read) = self.current_with(key, Await::Own, deadline).await?;
-        let tracker = &guard.as_ref().expect("current hydrates").tracker;
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let queue = self.ack_queue(key);
+        loop {
+            // Queued before the slot is asked for, so whoever holds it next
+            // finds this ack and writes it with the others waiting.
+            let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (verdict, mut answer) = tokio::sync::oneshot::channel();
+            queue.lock().push(QueuedAck {
+                id,
+                offset,
+                verdict,
+            });
+            let waiting = Waiting { queue: &queue, id };
+            let taken = self.current_with(key, Await::Own, deadline).await;
+            let (fresh, mut guard, read) = match taken {
+                Ok(taken) => taken,
+                Err(err) => {
+                    if waiting.withdraw() {
+                        return Err(err);
+                    }
+                    // A holder took it, so it may have been written: answer
+                    // what became of that, never a definite refusal.
+                    return match answer.try_recv() {
+                        Ok(AckVerdict::Written(pending)) => {
+                            self.acked(key, &pending, offset, deadline).await
+                        }
+                        Ok(AckVerdict::Again) => Err(err),
+                        _ => Err(ack_unsettled(offset)),
+                    };
+                }
+            };
+            // An earlier holder of the slot may have written it already.
+            match answer.try_recv() {
+                Ok(AckVerdict::Written(pending)) => {
+                    drop(guard);
+                    return self.acked(key, &pending, offset, deadline).await;
+                }
+                Ok(AckVerdict::Unsettled) => return Err(ack_unsettled(offset)),
+                Ok(AckVerdict::Again) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    continue;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+            let batch = std::mem::take(&mut *queue.lock());
+            let written = self.write_acks(key, &fresh, &mut guard, batch, id).await;
+            let Some(pending) = written? else {
+                let done = self
+                    .answer_unwritten(key, &fresh, &guard, read, offset, deadline)
+                    .await;
+                return done;
+            };
+            drop(guard);
+            return self.acked(key, &pending, offset, deadline).await;
+        }
+    }
+
+    fn ack_queue(&self, key: &GroupKey) -> Arc<AckQueue> {
+        let mut slots = self.slots.lock();
+        let slot = slots.slots.entry(key.clone()).or_insert_with(|| Slot {
+            cell: Arc::default(),
+            acks: Arc::default(),
+            last_used: Instant::now(),
+        });
+        Arc::clone(&slot.acks)
+    }
+
+    /// Wait for the proposal that holds an ack to apply.
+    async fn acked(
+        &self,
+        key: &GroupKey,
+        pending: &Pending,
+        offset: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        let kept = self.applied_kept(key, pending, deadline).await?;
+        if kept {
+            Ok(())
+        } else {
+            // The next operation's `locked` finds the tracker gone and drops it.
+            Err(BrokerError::GroupClaimLapsed { offset })
+        }
+    }
+
+    /// Why an ack of `offset` cannot be taken.
+    fn ack_refusal(
+        &self,
+        key: &GroupKey,
+        fresh: &FreshGroups,
+        held: &Tracked,
+        offset: u64,
+    ) -> Result<()> {
+        let tracker = &held.tracker;
         check_handed_out(tracker, offset)?;
         // A dead letter is not settled by an ack: answering OK would let a
         // redrive hand out a record the consumer was told is settled. An ack
@@ -545,21 +690,95 @@ impl<C: GroupConsensus> RaftGroups<C> {
         if tracker.is_redriven(offset) && !tracker.delivered_since_redrive(offset) {
             return Err(BrokerError::GroupClaimLapsed { offset });
         }
-        let pending = self
-            .propose_settled(key, &mut guard, offset, Settled::Acked)
-            .await?;
-        let Some(pending) = pending else {
-            return self
-                .answer_unwritten(key, &fresh, &guard, read, offset, deadline)
-                .await;
-        };
-        drop(guard);
-        if self.applied_kept(key, &pending, deadline).await? {
-            Ok(())
-        } else {
-            // The next operation's `locked` finds the tracker gone and drops it.
-            Err(BrokerError::GroupClaimLapsed { offset })
+        Ok(())
+    }
+
+    /// Propose the acks of `batch` as one write, with the slot held, and
+    /// settle them. `mine` is the caller's: its refusal is returned to it.
+    /// Another ack that cannot be written here is told to ask again.
+    /// `None` when nothing needed writing.
+    ///
+    /// The tracker is settled only once the proposal is accepted, so a
+    /// refusal leaves it as it was.
+    async fn write_acks(
+        &self,
+        key: &GroupKey,
+        fresh: &FreshGroups,
+        guard: &mut OwnedMutexGuard<Option<Tracked>>,
+        batch: Vec<QueuedAck>,
+        mine: u64,
+    ) -> Result<Option<Pending>> {
+        let mut others: Vec<QueuedAck> = Vec::new();
+        let mut offsets: Vec<u64> = Vec::new();
+        let mut refused = None;
+        for queued in batch {
+            let held = guard.as_ref().expect("current hydrates");
+            let fine = self.ack_refusal(key, fresh, held, queued.offset);
+            if queued.id == mine {
+                match fine {
+                    Ok(()) => offsets.push(queued.offset),
+                    Err(err) => refused = Some(err),
+                }
+            } else if fine.is_ok() {
+                offsets.push(queued.offset);
+                others.push(queued);
+            } else {
+                let _ = queued.verdict.send(AckVerdict::Again);
+            }
         }
+        let again = |others: Vec<QueuedAck>| {
+            for other in others {
+                let _ = other.verdict.send(AckVerdict::Again);
+            }
+        };
+        if let Some(err) = refused {
+            again(others);
+            return Err(err);
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        let held = guard.as_ref().expect("current hydrates");
+        let cursor = held
+            .groups
+            .read()
+            .table()
+            .group(&key.group)
+            .map_or(0, |state| state.cursor);
+        let ops = ack_ops(held, cursor, &offsets);
+        let settle = |guard: &mut OwnedMutexGuard<Option<Tracked>>| {
+            let tracker = &mut guard.as_mut().expect("hydrated").tracker;
+            for &offset in &offsets {
+                tracker.ack(offset);
+                tracker.take_redriven(offset);
+            }
+        };
+        if ops.is_empty() {
+            settle(guard);
+            again(others);
+            return Ok(None);
+        }
+        // One proposal: appended together in this order, so the acks wait
+        // for one local write, not one per ack.
+        let pending = match self.propose_held(key, guard, ops).await {
+            Ok(pending) => pending,
+            Err(err) => {
+                // One that may still commit is unknown to every ack in it.
+                let unsettled = matches!(err, BrokerError::WriteUnsettled { .. });
+                for other in others {
+                    let _ = other.verdict.send(if unsettled {
+                        AckVerdict::Unsettled
+                    } else {
+                        AckVerdict::Again
+                    });
+                }
+                return Err(err);
+            }
+        };
+        settle(guard);
+        for other in others {
+            let _ = other.verdict.send(AckVerdict::Written(pending.clone()));
+        }
+        Ok(Some(pending))
     }
 
     /// Answer an ack of `offset` that had nothing new to write.
@@ -1385,6 +1604,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 .is_none_or(|last| now.saturating_duration_since(last) >= SWEEP_EVERY);
             let slot = slots.slots.entry(key.clone()).or_insert_with(|| Slot {
                 cell: Arc::default(),
+                acks: Arc::default(),
                 last_used: now,
             });
             slot.last_used = now;
@@ -1585,6 +1805,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         // operation, and a new slot beside it would be a second tracker.
         slots.slots.retain(|key, slot| {
             Arc::strong_count(&slot.cell) > 1
+                || Arc::strong_count(&slot.acks) > 1
                 || !slot
                     .cell
                     .try_lock()
@@ -1600,10 +1821,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let mut slots = self.slots.lock();
         drop(guard);
         if empty
-            && slots
-                .slots
-                .get(key)
-                .is_some_and(|slot| Arc::strong_count(&slot.cell) == 1)
+            && slots.slots.get(key).is_some_and(|slot| {
+                Arc::strong_count(&slot.cell) == 1 && Arc::strong_count(&slot.acks) == 1
+            })
         {
             slots.slots.remove(key);
         }
@@ -1645,6 +1865,7 @@ enum Read {
 }
 
 /// A proposed entry and the tracker that decided it.
+#[derive(Clone)]
 struct Pending {
     proposed: Proposed,
     cre: CreationToken,
@@ -1723,6 +1944,28 @@ fn millis_up(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos().div_ceil(1_000_000))
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+/// What acking `offsets` (sorted, distinct) writes: the redrives they finish,
+/// each ack the cursor's advance does not cover, and the advance.
+fn ack_ops(held: &Tracked, cursor: u64, offsets: &[u64]) -> Vec<GroupOp> {
+    let cre = held.cre;
+    let advanced = held.tracker.acks_would_advance(offsets);
+    let mut ops = Vec::new();
+    for &offset in offsets {
+        if held.tracker.is_redriven(offset) {
+            ops.push(GroupOp::FinishRedrive { cre, offset });
+        }
+    }
+    for &offset in offsets {
+        if offset >= cursor && advanced.is_none_or(|to| to <= offset) {
+            ops.push(GroupOp::Ack { cre, offset });
+        }
+    }
+    if let Some(to) = advanced {
+        ops.push(GroupOp::Advance { cre, to });
+    }
+    ops
 }
 
 /// Whether a poll's answer needs a read index. Skipping one is safe only
