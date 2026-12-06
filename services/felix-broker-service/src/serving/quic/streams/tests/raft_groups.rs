@@ -466,8 +466,17 @@ async fn a_raft_member_that_does_not_lead_refuses_group_operations() -> Result<(
     shard.gate.observe([RAFT_CONSUMER_GROUPS.name()]);
     let auth = auth_fixture("t1", group_perms(true));
     let refused = |message: Message| match message {
-        Message::Error { code, retry, .. } => {
-            assert!(code.is_some(), "no code: {code:?}");
+        Message::Error {
+            code,
+            retry,
+            detail,
+            ..
+        } => {
+            assert_eq!(code, Some(felix_wire::ErrorCode::ShardUnavailable));
+            assert_eq!(
+                detail.and_then(|detail| detail.reason).as_deref(),
+                Some(felix_wire::shard_unavailable_reason::NOT_READY)
+            );
             assert_eq!(retry, Some(felix_wire::RetryClass::Retry), "{code:?}");
         }
         other => panic!("served without a leader: {other:?}"),

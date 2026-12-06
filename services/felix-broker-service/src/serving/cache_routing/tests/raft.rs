@@ -512,6 +512,16 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
         let refused = refused.unwrap_or_else(|| panic!("a {what} was served without a leader"));
         let client = ClientError::from_anyhow(&refused);
         assert_eq!(
+            client.code(),
+            &felix_wire::ErrorCode::ShardUnavailable,
+            "{what}: {client:?}"
+        );
+        assert_eq!(
+            client.detail().and_then(|detail| detail.reason.as_deref()),
+            Some(felix_wire::shard_unavailable_reason::NOT_READY),
+            "{what}: {client:?}"
+        );
+        assert_eq!(
             client.retry(),
             felix_wire::RetryClass::Retry,
             "{what}: {client:?}"

@@ -176,17 +176,18 @@ stream starts empty and each group resumes with no committed position.
 write the cluster has lost.** It wakes still believing it leads; the lease and
 the generation are what stop it.
 
-The lease is checked on every write path, not only on a direct publish: a
-forwarded publish, a cache put or delete, a counter add, a consumer-group ack
-or nack, a dead-letter change and a Kafka produce all enter the same per-shard
-fence, which checks the generation and reads the lease against the clock. While
-the lease has lapsed every one of them is refused with `shard_unavailable`
-(reason `fenced`), which is safe to retry: nothing was written. A `Quorum`
-write that was waiting for its majority when the lease lapsed is answered as
-indeterminate (`leadership_lost`) rather than acknowledged, even if the
-majority then arrives.
+Every write path asks the shard's Raft group, not a broker lease. A member
+that is not the leader, or that knows no leader yet, answers a forwarded
+publish, a cache put or delete, a counter add and a consumer-group ack, nack or
+dead-letter change with `shard_unavailable` (reason `not_ready`, retryable):
+nothing was written. So is a write the leader's own lease refused before
+appending it. A member that knows the leader forwards the publish, cache
+and counter operations to it, and answers group operations with `not_leader`. A
+Kafka produce answers `NOT_LEADER_OR_FOLLOWER`. A write that was appended and
+then lost leadership while it waited for its majority is answered
+`leadership_lost`, and one that waited too long `quorum_timeout`. Neither is
+acknowledged, and the client cannot tell whether the write landed.
 
-> `a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason`,
 > `a_cache_write_refused_on_a_lapsed_lease_is_not_appended`,
 > `a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes`,
 > `a_raft_member_that_does_not_lead_refuses_group_operations`.
