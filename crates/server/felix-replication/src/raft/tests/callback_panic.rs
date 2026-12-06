@@ -5,44 +5,47 @@
 
 use super::*;
 
+/// No other test opens this group, so no parallel cluster can consume the
+/// panic trigger, which is keyed on the group's log label.
+const GROUP: u32 = 3709;
+
 /// **A panic in apply stops the member and says why.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_in_apply_stops_the_member() {
     let mut cluster = Cluster::new(true);
-    cluster.form(77).await;
-    let committed = cluster.write(77, b"before").await;
-    cluster.committed_everywhere(77, committed).await;
+    cluster.form(GROUP).await;
+    let committed = cluster.write(GROUP, b"before").await;
+    cluster.committed_everywhere(GROUP, committed).await;
 
-    // The log label the test cluster opens group 77's logs under.
-    *machine::PANIC_NEXT_APPLY.lock() = Some("t/ns/orders/77".to_owned());
-    let leader = cluster.elected(77).await;
+    // The log label the test cluster opens group GROUP's logs under.
+    *machine::PANIC_NEXT_APPLY.lock() = Some(format!("t/ns/orders/{GROUP}"));
+    let leader = cluster.elected(GROUP).await;
     let member = cluster
         .runtime(&leader.broker)
-        .group(&shard(77))
+        .group(&shard(GROUP))
         .expect("group");
-    let _ = member
-        .raft()
-        .client_write(Command {
-            timestamp_micros: 1_700_000_000,
-            payload: Bytes::from_static(b"panics"),
-            producer: None,
-            expected: None,
-            trim: None,
-            commit: false,
-            group: false,
-            publisher: None,
-            headers: None,
-            written: None,
-            cond: None,
-        })
-        .await;
+    let write = member.raft().client_write(Command {
+        timestamp_micros: 1_700_000_000,
+        payload: Bytes::from_static(b"panics"),
+        producer: None,
+        expected: None,
+        trim: None,
+        commit: false,
+        group: false,
+        publisher: None,
+        headers: None,
+        written: None,
+        cond: None,
+    });
+    // The core stops mid-apply, so the write never answers.
+    let _ = tokio::time::timeout(PATIENCE, write).await;
 
     let deadline = tokio::time::Instant::now() + PATIENCE;
     let failure = loop {
         let stopped = cluster
             .runtimes()
             .iter()
-            .find_map(|runtime| runtime.storage_failure(&shard(77)));
+            .find_map(|runtime| runtime.storage_failure(&shard(GROUP)));
         if let Some(failure) = stopped {
             break failure;
         }

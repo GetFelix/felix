@@ -771,6 +771,12 @@ impl RaftSnapshotBuilder<ShardTypes> for Builder {
     type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<ShardTypes, SnapshotData>> {
+        felix_storage::panic_guard::guard("snapshot build", self.build()).await
+    }
+}
+
+impl Builder {
+    async fn build(&mut self) -> io::Result<SnapshotOf<ShardTypes, SnapshotData>> {
         if let (Some((at, reader)), Some(log)) = (self.purge.take(), self.log.clone()) {
             return self.build_purge(at, reader, &log).await;
         }
@@ -802,9 +808,7 @@ impl RaftSnapshotBuilder<ShardTypes> for Builder {
             snapshot: SnapshotData::bytes(data),
         })
     }
-}
 
-impl Builder {
     /// A purge snapshot at entry `at`, at or below the applied one and below
     /// the floor: the group table and membership folded from the stored
     /// snapshot over the log up to `at`, the floor as of `at` for the
@@ -1228,6 +1232,29 @@ impl RaftStateMachine<ShardTypes> for Machine {
         meta: &SnapshotMetaOf<ShardTypes>,
         snapshot: SnapshotData,
     ) -> io::Result<()> {
+        felix_storage::panic_guard::guard("snapshot install", self.install(meta, snapshot)).await
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> io::Result<Option<SnapshotOf<ShardTypes, SnapshotData>>> {
+        let Some(stored) = self.snapshots.current().await? else {
+            return Ok(None);
+        };
+        let state = StoredMeta::state(&stored.meta)?;
+        Ok(Some(SnapshotOf::<ShardTypes, SnapshotData> {
+            meta: meta(&state),
+            snapshot: SnapshotData::bytes(stored.data),
+        }))
+    }
+}
+
+impl Machine {
+    async fn install(
+        &mut self,
+        meta: &SnapshotMetaOf<ShardTypes>,
+        snapshot: SnapshotData,
+    ) -> io::Result<()> {
         let SnapshotData {
             bytes: mut data,
             restored,
@@ -1318,18 +1345,5 @@ impl RaftStateMachine<ShardTypes> for Machine {
         };
         metrics::counter!(INSTALLED_TOTAL, "kind" => kind).increment(1);
         Ok(())
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> io::Result<Option<SnapshotOf<ShardTypes, SnapshotData>>> {
-        let Some(stored) = self.snapshots.current().await? else {
-            return Ok(None);
-        };
-        let state = StoredMeta::state(&stored.meta)?;
-        Ok(Some(SnapshotOf::<ShardTypes, SnapshotData> {
-            meta: meta(&state),
-            snapshot: SnapshotData::bytes(stored.data),
-        }))
     }
 }
