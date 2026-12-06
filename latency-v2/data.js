@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796588179161,
+  "lastUpdate": 1796597353291,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104940,6 +104940,72 @@ window.BENCHMARK_DATA = {
             "range": "938.88",
             "unit": "us",
             "extra": "trials: 5\nmedian: 529.00\nmean: 935.20\nstdev: 938.88\ncv: 100.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "781a698639e9dbd92eb6bf2cbae1646a4c349eba",
+          "message": "raft: count applied offsets apart from indexes (#3359 step 4b, part 1) (#3736)\n\n* raft: count applied offsets apart from indexes, decide conditionals at the base offset\n\nFirst slice of #3359 step 4b. Values do not change: every entry still\ntakes one offset. What changes is where an offset comes from.\n\n- The commit table counts the offsets applied entries take, entry by\n  entry, from where the member resumed (asked of the log, not derived\n  from the index). The read bound, an undecided batch's bound, the quiet\n  runs and skip counts, and the term of a record are all kept in offsets.\n- The applied queue is keyed by the applied end offset. A commit wait\n  waits for its write's end offset and asks the term of the record just\n  below it; read waits (confirm_read, applied_own_term, read_barrier,\n  lease_read, cache_fresh) wait for the applied end to reach the bound,\n  no longer for an index computed as bound - 1.\n- The storage codec hook and Command::blank_at decide a conditional at\n  the entry's base offset. A resumed member knows terms only from where\n  it resumed, so a wait on the record just below is an unknown outcome\n  instead of a guess.\n\nSpec-Unaffected: offsets still equal indexes; the models that assume it\n(FelixRaftStreamPurge, FelixRaftRestore) change with the switch.\n\nRefs #3359\n\n* docs: repoint line citations moved by the offset changes\n\nSpec-Unaffected: citation line numbers and wording only.\n\nRefs #3359\n\n* raft: open the commit table at the snapshot's end when the log is behind it\n\nA state machine can be ahead of its log at open: a crash between a\nsnapshot install and openraft's startup purge. The log's tail then says\nnothing about the snapshot's end, and asking it opened the commit table\nbehind, so conditionals were decided at the wrong offset and the read\nbound lagged. FrameStore::next_offset_after now answers only when the\nlog holds the entry or the one after it; otherwise the end comes from\nthe index, which the snapshot still implies.\n\nThe offset-keyed commit wait test now resumes with offsets above\nindexes, so a wait keyed by index fails it.\n\nSpec-Unaffected: offsets still equal indexes.\n\nRefs #3359",
+          "timestamp": "2026-12-06T22:41:52Z",
+          "tree_id": "3ed1991f8466f6e5fd436e2d7f52e19ee0768aac",
+          "url": "https://github.com/GetFelix/felix/commit/781a698639e9dbd92eb6bf2cbae1646a4c349eba"
+        },
+        "date": 1796597318469,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.60\nstdev: 0.89\ncv: 1.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 120,
+            "range": "14.11",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 127.00\nstdev: 14.11\ncv: 11.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 173,
+            "range": "21.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 173.00\nmean: 177.00\nstdev: 21.73\ncv: 12.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "2.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 121.00\nstdev: 2.92\ncv: 2.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 258,
+            "range": "27.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 258.00\nmean: 260.60\nstdev: 27.45\ncv: 10.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 513,
+            "range": "754.93",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 513.00\nmean: 837.40\nstdev: 754.93\ncv: 90.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
