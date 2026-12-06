@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796542714142,
+  "lastUpdate": 1796543606787,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -103818,6 +103818,72 @@ window.BENCHMARK_DATA = {
             "range": "33.23",
             "unit": "us",
             "extra": "trials: 5\nmedian: 550.00\nmean: 544.00\nstdev: 33.23\ncv: 6.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "44023f62f7b2a4d8b1a2699b121616d87ac8d9f3",
+          "message": "test(storage): fuzz the Raft log's records, purged-id file and snapshot file (#2254) (#3702)\n\nThree targets in the storage fuzz crate, with seeds the code writes. The\npurged-id file now refuses set reserved bytes, as the snapshot file does.\n\nSpec-Unaffected: decoder fuzzing and a stricter read of a file no writer sets those bytes in.",
+          "timestamp": "2026-12-06T07:32:54Z",
+          "tree_id": "9cbac4eaade4e91ff3558cf01639f3981d090493",
+          "url": "https://github.com/GetFelix/felix/commit/44023f62f7b2a4d8b1a2699b121616d87ac8d9f3"
+        },
+        "date": 1796543571190,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 87,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 87.00\nmean: 87.20\nstdev: 0.45\ncv: 0.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 120,
+            "range": "2.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 120.80\nstdev: 2.28\ncv: 1.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 210,
+            "range": "141.99",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 210.00\nmean: 258.40\nstdev: 141.99\ncv: 54.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 119.60\nstdev: 1.14\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 245,
+            "range": "10.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 245.00\nmean: 247.80\nstdev: 10.45\ncv: 4.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 428,
+            "range": "393.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 428.00\nmean: 628.00\nstdev: 393.88\ncv: 62.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
