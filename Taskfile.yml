@@ -152,7 +152,12 @@ tasks:
         diff "$out/trace1.txt" "$out/trace2.txt"
         cat "$out/trace1.txt"
 
+  # RUSTFLAGS makes felix-sim's tests seeded (see sim:determinism). Only
+  # felix-sim reads the cfg, and the one build covers the workspace, the C ABI
+  # and the Python runs, which take their flags from `llvm-cov show-env`.
   coverage:
+    env:
+      RUSTFLAGS: "--cfg tokio_unstable"
     cmds:
       # Same reason as `test`: felix-cluster's loadgen integration test shells
       # out to a prebuilt felix-loadgen, which the coverage run (like a plain
