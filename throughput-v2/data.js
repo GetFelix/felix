@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796547102926,
+  "lastUpdate": 1796551498784,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81848,6 +81848,58 @@ window.BENCHMARK_DATA = {
             "range": "7814.35",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 843396.26\nmean: 841264.08\nstdev: 7814.35\ncv: 0.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01ae40d5be8d693dbc91418dcc54384081dfe49f",
+          "message": "storage(raft): read the frame log's base, tail and tail offset as one snapshot; keep loadgen output on timeout (#3711)\n\nnext_offset_at and restore_to's pre-check paired the base atomic with the\ntail under separate reads, so a reader between moved's stores could see one\nmove's base with another's tail. The base now lives in the tail_at triple.\nThe loadgen harness keeps the child's stdout and stderr when it kills it on\nthe run limit.\n\nSpec-Unaffected: in-memory read consistency and test harness only.",
+          "timestamp": "2026-12-06T09:55:34Z",
+          "tree_id": "32a3e4810d205af9df324f0f5df10314607fc659",
+          "url": "https://github.com/GetFelix/felix/commit/01ae40d5be8d693dbc91418dcc54384081dfe49f"
+        },
+        "date": 1796551498156,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 511695.35,
+            "range": "34042.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 511695.35\nmean: 503366.14\nstdev: 34042.20\ncv: 6.76%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 511695.35,
+            "range": "34042.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 511695.35\nmean: 503366.14\nstdev: 34042.20\ncv: 6.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 123742.93,
+            "range": "2755.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 123742.93\nmean: 123479.41\nstdev: 2755.02\ncv: 2.23%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1237429.28,
+            "range": "27550.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1237429.28\nmean: 1234794.10\nstdev: 27550.22\ncv: 2.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
