@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796566148966,
+  "lastUpdate": 1796570058664,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82212,6 +82212,58 @@ window.BENCHMARK_DATA = {
             "range": "18684.15",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1248748.67\nmean: 1239699.72\nstdev: 18684.15\ncv: 1.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e7004178d97ed11bb245fb0269ea31ad57db918d",
+          "message": "shards: delete EngineMatch and trim the EngineShards seam (#3725)\n\n* shards: delete the write fence's gates, the shard guard and the servable set (Refs #3361)\n\nProduction never opened a gate or filled the servable set, so every\nguard was None and admit always refused. enter and answer stay as the\nmemory-group lease mapping. Tests that drove the dead hybrid cluster\npath are dropped or ported to a router-less broker.\n\nSpec-Unaffected\n\n* shards: serve the ported tests through a stand-in engine, and update the fence docs (Refs #3361)\n\nTests that need a served shard now get one from an engine stand-in\ninstead of the deleted servable set. Docs drop the gates, the servable\nset and the empty skipped list.\n\nSpec-Unaffected\n\n* docs: drop the stale fence claims, add a forwarded-write lease test (Refs #3361)\n\nSpec-Unaffected\n\n* Record that the TLA+ models are unaffected\n\nSpec-Unaffected: only Rust code and docs change, plus one comment in FelixRaftSwitch.tla. The deleted fence gates were never live (every guard was None and the servable set was always empty), so the modelled behaviour does not change.\n\n* shards: delete EngineMatch and the capabilities probe it used (#3719)\n\nRaft is the only engine, so asking peers which one they run guards\nnothing. The EngineShards trait keeps only the methods fakes vary and\ngives the rest defaults, which removes the boilerplate from the test fakes.\n\n* docs: fix the routing.rs citation after the trait defaults moved lines\n\n* docs: drop the engine-mismatch refusal from FELIX_SHARD_ENGINE\n\n* docs: re-point the RaftLog citation",
+          "timestamp": "2026-12-06T15:07:03Z",
+          "tree_id": "8d4a9c167c2511d6259d6b66329699995937be1f",
+          "url": "https://github.com/GetFelix/felix/commit/e7004178d97ed11bb245fb0269ea31ad57db918d"
+        },
+        "date": 1796570057651,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 508806.73,
+            "range": "38062.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508806.73\nmean: 532805.72\nstdev: 38062.56\ncv: 7.14%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 508806.73,
+            "range": "38062.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508806.73\nmean: 532805.72\nstdev: 38062.56\ncv: 7.14%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130102.36,
+            "range": "938.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130102.36\nmean: 130047.58\nstdev: 938.20\ncv: 0.72%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1301023.59,
+            "range": "9381.95",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1301023.59\nmean: 1300475.75\nstdev: 9381.95\ncv: 0.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
