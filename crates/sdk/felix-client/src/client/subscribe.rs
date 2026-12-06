@@ -289,9 +289,6 @@ impl Connection {
         shard: u32,
         at_micros: u64,
     ) -> Result<Option<u64>> {
-        if !self.supports_offset_for_time() {
-            anyhow::bail!("this broker cannot look up an offset by time");
-        }
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::OffsetForTime {
             tenant_id: tenant_id.to_string(),
@@ -325,11 +322,6 @@ impl Connection {
         }
     }
 
-    /// Whether the broker answers [`Connection::offset_for_time`].
-    pub fn supports_offset_for_time(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_RECORD_TIMESTAMPS)
-    }
-
     /// One page of a durable stream shard's committed records, from `from`
     /// and stopping before `end`, without subscribing. Read the next page from
     /// [`StreamPage::next_offset`]; the range is done once it reaches `end`.
@@ -353,9 +345,6 @@ impl Connection {
         end: Option<u64>,
         max_records: u32,
     ) -> Result<StreamPage> {
-        if !self.supports_read() {
-            anyhow::bail!("this broker cannot read a range of a stream");
-        }
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::StreamRead {
             tenant_id: tenant_id.to_string(),
@@ -396,11 +385,6 @@ impl Connection {
                 "unexpected answer to stream_read: {other:?}"
             )),
         }
-    }
-
-    /// Whether the broker answers [`Connection::read`].
-    pub fn supports_read(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_STREAM_READ)
     }
 }
 

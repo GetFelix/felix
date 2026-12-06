@@ -123,7 +123,6 @@ impl Broker {
                 stream: cache.to_string(),
                 incarnation,
                 retiring: false,
-                shards: None,
                 deleted: None,
             })
             .await?;
@@ -206,7 +205,6 @@ impl Broker {
                 .or(marker.as_ref().map(|marker| marker.incarnation))
                 .unwrap_or(through),
             retiring: true,
-            shards: None,
             deleted: Some(
                 marker
                     .as_ref()
@@ -343,7 +341,6 @@ impl Broker {
             stream: key.cache.clone(),
             incarnation: 0,
             retiring: true,
-            shards: None,
             deleted: None,
         };
         self.write_cache_marker(&pending).await?;
@@ -451,7 +448,6 @@ impl Broker {
             stream: key.cache.clone(),
             incarnation: incoming,
             retiring: false,
-            shards: None,
             deleted,
         };
         // A cache from before incarnations writes nothing new to disk.

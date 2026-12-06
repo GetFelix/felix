@@ -340,8 +340,9 @@ impl InMemoryStore {
         node_id: &str,
         incarnation: u64,
         at_millis: u64,
+        stamp_left: bool,
     ) -> StoreResult<Node> {
-        record_node_heartbeat(self, node_id, incarnation, at_millis, true).await
+        record_node_heartbeat(self, node_id, incarnation, at_millis, stamp_left).await
     }
 
     /// Mark exactly `nodes` down, each only while it still serves at the

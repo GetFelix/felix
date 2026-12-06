@@ -607,7 +607,6 @@ async fn a_delete_cut_short_by_a_crash_is_finished_at_start() {
                 stream: "orders".into(),
                 incarnation: 0,
                 retiring: true,
-                shards: None,
                 deleted: None,
             })
             .expect("marker");
@@ -620,33 +619,6 @@ async fn a_delete_cut_short_by_a_crash_is_finished_at_start() {
         .await
         .expect("register again");
     assert_eq!(next_offset(&broker, "orders").await, 0);
-}
-
-/// The layout before 0.6 kept dead letters per group; deleting the stream
-/// deletes those too.
-#[tokio::test]
-async fn a_deleted_stream_takes_its_legacy_dead_letters() {
-    let dir = tempdir().expect("dir");
-    let (broker, _storage) = broker(&dir).await;
-    broker
-        .register_stream("t1", "default", "orders", durable(1))
-        .await
-        .expect("register");
-    group_state(&broker, 0).await;
-    let legacy = felix_storage::disk_log::layout::shard_dir(
-        &dir.path().join("dead-letters"),
-        &felix_storage::log::ShardKey {
-            stream: "orders\u{1f}workers".into(),
-            ..shard_key(0)
-        },
-    );
-    std::fs::create_dir_all(&legacy).expect("legacy dir");
-
-    broker
-        .remove_stream("t1", "default", "orders")
-        .await
-        .expect("remove");
-    assert!(!legacy.exists(), "the legacy dead letters were kept");
 }
 
 /// A marker that no longer parses says nothing, so the broker starts and
@@ -868,22 +840,14 @@ async fn a_delete_naming_no_incarnation_keeps_the_data_for_a_create_at_0() {
 
 /// Once incarnations are finalized, deleting a stream from before them
 /// writes a tombstone for incarnation 0, and that deletes everything kept
-/// for it: records, group positions and the per-group dead letters of the
-/// layout before 0.6, whether the stream is registered, was kept after an
-/// earlier delete, was left by a broker that never wrote a marker, or sits
+/// for it: records and group positions, whether the stream is registered, was
+/// kept after an earlier delete, was left by a broker that never wrote a marker, or sits
 /// under a later incarnation registered since.
 #[tokio::test]
-async fn a_tombstone_for_0_takes_kept_data_and_legacy_dead_letters() {
+async fn a_tombstone_for_0_takes_kept_data() {
     for case in ["registered", "kept", "no marker", "under a later one"] {
         let dir = tempdir().expect("dir");
         let shard = felix_storage::disk_log::layout::shard_dir(dir.path(), &shard_key(0));
-        let legacy = felix_storage::disk_log::layout::shard_dir(
-            &dir.path().join("dead-letters"),
-            &felix_storage::log::ShardKey {
-                stream: "orders\u{1f}workers".into(),
-                ..shard_key(0)
-            },
-        );
         {
             let (broker, storage) = broker(&dir).await;
             broker
@@ -892,7 +856,6 @@ async fn a_tombstone_for_0_takes_kept_data_and_legacy_dead_letters() {
                 .expect("register");
             publish_three(&broker, "orders").await;
             group_state(&broker, 0).await;
-            std::fs::create_dir_all(&legacy).expect("legacy dir");
             if case == "kept" {
                 broker
                     .remove_stream_from_catalog("t1", "default", "orders", None)
@@ -918,16 +881,12 @@ async fn a_tombstone_for_0_takes_kept_data_and_legacy_dead_letters() {
                 .expect("register");
             publish_three(&broker, "orders").await;
         }
-        assert!(shard.exists() && legacy.exists(), "{case}: went early");
+        assert!(shard.exists(), "{case}: went early");
         broker
             .remove_stream_from_catalog("t1", "default", "orders", Some(0))
             .await
             .expect("the tombstone");
         assert!(!shard.exists(), "{case}: the records were kept");
-        assert!(
-            !legacy.exists(),
-            "{case}: the legacy dead letters were kept"
-        );
         assert_no_group_state_on_disk(&dir, case);
         if case == "under a later one" {
             assert_eq!(
@@ -955,47 +914,6 @@ fn assert_no_group_state_on_disk(dir: &TempDir, case: &str) {
             felix_storage::disk_log::layout::shard_dir(&dir.path().join(store), &shard_key(0));
         assert!(!cursors.exists(), "{case}: {store} kept");
     }
-}
-
-/// A delete cut short by a crash still finds the per-group dead letters of
-/// the layout before 0.6: the retiring marker keeps the shard count.
-#[tokio::test]
-async fn a_delete_cut_short_still_takes_the_legacy_dead_letters() {
-    let dir = tempdir().expect("dir");
-    let legacy = felix_storage::disk_log::layout::shard_dir(
-        &dir.path().join("dead-letters"),
-        &felix_storage::log::ShardKey {
-            stream: "orders\u{1f}workers".into(),
-            ..shard_key(0)
-        },
-    );
-    {
-        let (broker, storage) = broker(&dir).await;
-        broker
-            .register_stream("t1", "default", "orders", durable(1))
-            .await
-            .expect("register");
-        group_state(&broker, 0).await;
-        std::fs::create_dir_all(&legacy).expect("legacy dir");
-        storage.shutdown().await.expect("shutdown");
-        // As a delete leaves it the moment before it moves anything.
-        let provider =
-            felix_storage::DiskLogProvider::new(dir.path(), log_config()).expect("provider");
-        provider
-            .write_stream_marker(&felix_storage::StreamMarker {
-                tenant: "t1".into(),
-                namespace: "default".into(),
-                stream: "orders".into(),
-                incarnation: 0,
-                retiring: true,
-                shards: Some(1),
-                deleted: None,
-            })
-            .expect("marker");
-    }
-    let (broker, _storage) = broker(&dir).await;
-    broker.finish_pending_deletes().await.expect("finish");
-    assert!(!legacy.exists(), "the legacy dead letters were kept");
 }
 
 /// A catalog view older than one already applied (a control-plane member
