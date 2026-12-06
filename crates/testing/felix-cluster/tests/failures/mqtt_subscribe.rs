@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use felix_cluster::{Cluster, ClusterConfig, Fault, StreamSpec};
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::mqttbytes::v5::{Packet, PubAckReason};
+use rumqttc::v5::mqttbytes::v5::{Packet, PubAckReason, SubscribeReasonCode};
 use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
 use serial_test::serial;
 
@@ -145,6 +145,158 @@ async fn a_subscriber_is_not_sent_a_record_the_shard_has_not_committed() {
     );
     let _ = client.disconnect().await;
     cluster.shutdown().await;
+}
+
+/// **A QoS 1 subscriber on a new Raft leader gets every publish that leader
+/// acknowledges, and none twice.** A subscription is served by the broker
+/// the device connected to, and its session ends with the shard's leader, so
+/// the subscriber reconnects to whoever leads next. The old leader is killed
+/// after a subscriber has seen a committed record. The new subscription then
+/// starts at the new leader's tail: it is not replayed what came before, and
+/// each acknowledged publish after its SUBACK arrives. A publish that was
+/// answered only after a retry may be delivered once per try, which is what
+/// QoS 1 promises.
+#[serial]
+#[tokio::test]
+async fn a_qos1_subscriber_on_a_raft_shard_keeps_receiving_after_its_leader_changes() {
+    let mut cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![StreamSpec::quorum(STREAM, 1, 3).mounted_at("plant/")],
+        tcp_listeners: vec![(
+            "FELIX_MQTT_LISTEN".to_string(),
+            "127.0.0.1:{port}".to_string(),
+        )],
+        broker_env: vec![("FELIX_MQTT_TLS".to_string(), "false".to_string())],
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    cluster
+        .finalize_fleet_features(
+            &["record_headers", "raft_record_headers"],
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("finalize the headers features");
+    let nodes = cluster.node_ids();
+    let first = super::raft::leader_among(&cluster, &nodes).await;
+    let port_of = |cluster: &Cluster, node: &str| {
+        cluster
+            .node(node)
+            .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
+            .expect("an MQTT port")
+    };
+    let (tenant, token) = (cluster.tenant_id.clone(), cluster.client_token());
+
+    let mut options = MqttOptions::new("watcher-before", "127.0.0.1", port_of(&cluster, &first));
+    options.set_credentials(tenant.clone(), token.clone());
+    let (client, mut events) = AsyncClient::new(options, 10);
+    client
+        .subscribe("plant/#", QoS::AtLeastOnce)
+        .await
+        .expect("subscribe");
+    wait_for_suback(&mut events).await;
+    publish_qos1(
+        &tenant,
+        &token,
+        port_of(&cluster, &first),
+        "plant/line/1",
+        "before",
+    )
+    .await
+    .expect("publish before the change");
+    assert_eq!(
+        next_payload(&mut events, Duration::from_secs(20)).await,
+        Some("before".to_string()),
+        "a committed record reaches the subscriber on the first leader"
+    );
+
+    cluster.stop_node(&first).await.expect("kill the leader");
+    let live: Vec<String> = nodes.into_iter().filter(|node| *node != first).collect();
+    let second = super::raft::leader_among(&cluster, &live).await;
+    let port = port_of(&cluster, &second);
+
+    // The new leader may refuse a SUBSCRIBE until it serves its term.
+    let mut watcher = None;
+    for attempt in 0..30 {
+        let mut options = MqttOptions::new(format!("watcher-after-{attempt}"), "127.0.0.1", port);
+        options.set_credentials(tenant.clone(), token.clone());
+        let (client, mut events) = AsyncClient::new(options, 10);
+        if client.subscribe("plant/#", QoS::AtLeastOnce).await.is_ok()
+            && subscription_granted(&mut events).await
+        {
+            watcher = Some((client, events));
+            break;
+        }
+        let _ = client.disconnect().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (client, mut events) = watcher.expect("the new leader never granted a subscription");
+
+    // A publish is tried again until it is acknowledged, so a payload may be
+    // sent more than once; `tries` bounds how often it may arrive.
+    let mut tries: Vec<(String, usize)> = Vec::new();
+    for i in 0..5 {
+        let payload = format!("after-{i}");
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let sent = publish_qos1(&tenant, &token, port, "plant/line/2", &payload).await;
+            if sent.is_ok() {
+                break;
+            }
+            assert!(attempts < 30, "{payload} was never acknowledged: {sent:?}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tries.push((payload, attempts));
+    }
+    let mut seen = Vec::new();
+    while seen.len() < tries.len() {
+        let Some(payload) = next_payload(&mut events, Duration::from_secs(30)).await else {
+            break;
+        };
+        seen.push(payload);
+    }
+    // Anything still in flight settles before the count is taken.
+    while let Some(payload) = next_payload(&mut events, Duration::from_secs(2)).await {
+        seen.push(payload);
+    }
+    assert!(
+        !seen.iter().any(|payload| payload == "before"),
+        "the new subscription was replayed a record from before it: {seen:?}"
+    );
+    for (payload, attempts) in &tries {
+        let copies = seen.iter().filter(|seen| *seen == payload).count();
+        assert!(
+            copies >= 1,
+            "acknowledged {payload} never arrived: {seen:?}"
+        );
+        assert!(
+            copies <= *attempts,
+            "{payload} arrived {copies} times for {attempts} tries: {seen:?}"
+        );
+    }
+    let _ = client.disconnect().await;
+    cluster.shutdown().await;
+}
+
+/// Whether the broker's SUBACK to a subscription grants it at QoS 1.
+async fn subscription_granted(events: &mut EventLoop) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.poll().await {
+                Ok(Event::Incoming(Packet::SubAck(ack))) => {
+                    return ack.return_codes.iter().all(|code| {
+                        matches!(code, SubscribeReasonCode::Success(QoS::AtLeastOnce))
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Publish one QoS 1 message on a fresh connection. `Err` when the broker
