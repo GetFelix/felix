@@ -16,7 +16,7 @@ use super::{PublishResult, StreamHandleCache};
 use crate::cluster::lease::LeaseState;
 use crate::serving::forward::ForwardTarget;
 use crate::shards::ShardKey;
-use crate::shards::lifecycle::fence::{self, FenceGuard};
+use crate::shards::lifecycle::fence;
 use crate::shards::routing::{IngressRouter, StreamEngine};
 
 /// A stream this broker serves, at the generation it was admitted under.
@@ -25,8 +25,6 @@ pub struct LocalTarget {
     /// `None` on a single-node broker, which has no replica set.
     pub shard: Option<ShardKey>,
     pub generation: u64,
-    /// The write's place in the shard's fence, if routing entered it.
-    pub fenced: Option<FenceGuard>,
 }
 
 /// Where a publish goes.
@@ -101,26 +99,21 @@ pub async fn resolve_publish(
     )
     .await;
     match route {
-        PublishRoute::Local {
-            handle,
-            generation,
-            fenced,
-        } => Ok(Resolution::Local(LocalTarget {
+        PublishRoute::Local { handle, generation } => Ok(Resolution::Local(LocalTarget {
             handle,
             shard: shard_key_at(ingress, None, tenant_id, namespace, stream, shard),
             generation,
-            fenced,
         })),
         PublishRoute::Forward(owner) => Ok(Resolution::Forward(owner)),
         PublishRoute::Refused(err) => Err(refuse(err)),
     }
 }
 
-/// Enter the fence, claim the batch's offsets and wait for it to be durable
+/// Check the shard is still served here, claim the batch's offsets and wait for it to be durable
 /// and, on a `Quorum` stream, replicated. Returns the first record's offset.
 ///
 /// The same steps the publish worker runs for a durable publish, in the same
-/// order: the offsets are consumed after the fence and before any wait.
+/// order: the offsets are consumed after the check and before any wait.
 pub async fn publish_direct(
     broker: &Broker,
     ingress: Option<&IngressRouter>,
@@ -134,7 +127,6 @@ pub async fn publish_direct(
         handle,
         shard,
         generation,
-        fenced,
     } = target;
     if let Some(shard) = &shard
         && let Some(proposed) = engine.publish_on_raft(
@@ -160,8 +152,7 @@ pub async fn publish_direct(
             .expect("answered")
             .map_err(|err| DirectPublishError::OutcomeUnknown(err.into()));
     }
-    let mut held = fenced;
-    let fences = fence::enter_or_keep(&mut held, ingress, shard.as_ref(), generation)
+    fence::enter(ingress, shard.as_ref())
         .map_err(|refused| DirectPublishError::NotWritten(refused.into()))?;
     let turn = if handle.is_durable() {
         None
@@ -201,7 +192,6 @@ pub async fn publish_direct(
                 &handle,
                 shard.as_ref(),
                 claimed,
-                fences,
                 generation,
                 engine,
                 quorum_timeout,
@@ -227,17 +217,14 @@ pub async fn publish_direct(
 /// Complete a claimed publish and hand its result to `answer`.
 ///
 /// Anything but `Quorum` answers before the fanout, so the ack does not queue
-/// behind waking every subscriber. A `Quorum` stream releases the fence once
-/// the batch is committed, then waits for a majority before it answers.
-/// `fences` is held until the batch is durable and fanned out; `generation` is
-/// the one they were entered at.
+/// behind waking every subscriber. A `Quorum` stream waits for a majority
+/// before it answers; `generation` is the one the write was admitted at.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_claimed(
     broker: &Broker,
     handle: &StreamHandle,
     shard: Option<&ShardKey>,
     claimed: ClaimedPublish,
-    fences: impl Send,
     generation: u64,
     engine: &StreamEngine,
     quorum_timeout: Duration,
@@ -253,11 +240,9 @@ pub(crate) async fn finish_claimed(
                 );
             })
             .await;
-        drop(fences);
         return;
     }
     let completed = broker.complete_publish(claimed).await;
-    drop(fences);
     let result = match completed {
         // One wait for the last offset: the mark is monotonic, so it covers
         // every record in the claim.

@@ -58,14 +58,10 @@ On update:
 brokers no longer carry branches for a peer that predates a field or route of
 the 0.8 API. A broker without durable storage no longer checks that the
 control plane will keep durable shards off it (the `storage_placement` field is
-gone), and the migration switches below are retired: set, each is reported at
-start and changes nothing.
-
-| Variable | What always applies now |
-| --- | --- |
-| `FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE` | The API takes only `aud: felix-controlplane` tokens. |
-| `FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS` | IdP groups are linked only under their issuer-scoped name. |
-| `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS` | `/token/delegate` refuses a subject token with no `may_act`. |
+gone), and the migration switches that bridged it are gone. The API takes only
+`aud: felix-controlplane` tokens, IdP groups are linked only under their
+issuer-scoped name, and `/token/delegate` refuses a subject token with no
+`may_act`.
 
 Metadata levels between control-plane members (`raft/version.rs`) are a
 different mechanism and stay: they gate what one member proposes until every
@@ -1534,7 +1530,7 @@ does not run placement (a Raft follower) waits for the leader's next tick.
 | `shard_restore_after_ms` | `FELIX_SHARD_RESTORE_AFTER_MS` | 300000 (5 min); `0` never replaces a lost follower |
 | `placement_settle_ms` | `FELIX_PLACEMENT_SETTLE_MS` | 10000 (10 s); `0` places new shards on whatever is live |
 
-Nine config-file keys are retired: `max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms`, `shard_restore_stall_ms`, `shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms`, and the `FELIX_SHARD_*` variables of the same names. They are still accepted, each one set is logged once at start, and they have no effect: every durable shard is placed by its Raft group's rules (`cluster/placement/raft_leaders.rs`), which change one member at a time under the per-pass budgets in "Raft shards". See [Retired variables]See [Retired variables](../docs-site/src/content/docs/reference/environment-variables.md#retired-variables).
+Nine config-file keys are retired: `max_concurrent_shard_moves`, `max_shard_moves_per_node`, `shard_move_timeout_ms`, `shard_restore_stall_ms`, `shard_move_fence_max_lag_records`, `shard_fence_timeout_ms`, `shard_pending_set_timeout_ms`, `shard_election_hold_ms` and `shard_stuck_leader_ms`, and the `FELIX_SHARD_*` variables of the same names. They are still accepted, each one set is logged once at start, and they have no effect: every durable shard is placed by its Raft group's rules (`cluster/placement/raft_leaders.rs`), which change one member at a time under the per-pass budgets in "Raft shards". See [Retired settings](../docs-site/src/content/docs/release-notes/upgrading-to-0-8.md#retired-settings).
 
 #### Moving a shard
 
@@ -2234,8 +2230,9 @@ free: no lock a writer can hold, and no await added to the publish path. A
 single-node broker short-circuits on a null check before either.
 
 One task keeps the two views in step, in a fixed order: reconcile local shard
-state, publish what is servable, then publish the routes. Publishing routes
-first would advertise this node as the owner of a shard it has not opened.
+state, then publish the routes. A shard the routes name this broker for that
+no engine has taken yet is answered not ready, so the order only matters to
+the engine feed.
 
 **A shard this broker does not own is forwarded to the one that does**, and the
 publish is acknowledged only once the owner has written it. The owner does not

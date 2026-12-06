@@ -44,6 +44,8 @@ mod flush_queue;
 pub(crate) mod frame_copy;
 pub mod frame_log;
 pub(crate) mod frame_store;
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 pub(crate) mod held;
 mod hide;
 pub mod memory;

@@ -143,7 +143,6 @@ async fn a_consumer_group_claims_and_acknowledges() {
         group_ops::poll(
             &broker,
             &ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -163,7 +162,6 @@ async fn a_consumer_group_claims_and_acknowledges() {
         group_ops::settle(
             &broker,
             &ctx,
-            None,
             "t1",
             "ns",
             "orders",
@@ -330,7 +328,6 @@ async fn a_group_write_before_the_member_opens_is_refused() {
     let seek = group_ops::seek(
         &broker,
         &ctx,
-        None,
         "t1",
         "ns",
         "orders",
@@ -346,7 +343,6 @@ async fn a_group_write_before_the_member_opens_is_refused() {
     let commit = group_ops::settle(
         &broker,
         &ctx,
-        None,
         "t1",
         "ns",
         "orders",

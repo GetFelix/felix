@@ -257,27 +257,22 @@ impl Cluster for BrokerCluster {
 
     async fn admit_write(&self, shard: &ShardRef<'_>) -> Result<WritePermit, WriteError> {
         // The same gates as a QUIC publish (`route.rs`, then the worker's
-        // commit fence): the shard dispatched here, and a place in its fence
-        // so a move waits for this write. The fence checks the lease against
-        // the clock, except on a shard whose followers decide its acks.
+        // check): the shard dispatched here, and the lease against the clock,
+        // except on a shard whose followers decide its acks.
         let key = Self::key(shard);
-        // A Raft shard is written at the term this broker leads, and never
-        // enters the hybrid's fence; `produce` proposes it.
+        // A Raft shard is written at the term this broker leads;
+        // `produce` proposes it.
         let on_raft = self.replication.on_raft(&key);
         if on_raft && let Some(term) = self.replication.raft_term(&key) {
             return Ok(WritePermit::at(term));
         }
         let ingress = self.replication.serving().map(|ingress| &**ingress);
         match dispatch_write(ingress, &self.replication, &key).await {
-            (Dispatch::Local { .. }, _) if on_raft => Err(WriteError::NotLeader),
-            (Dispatch::Local { generation }, held) => {
-                let mut held = held;
-                match fence::enter_or_keep(&mut held, ingress, Some(&key), generation) {
-                    Ok(Some(guard)) => Ok(WritePermit::holding(guard, generation)),
-                    Ok(None) => Ok(WritePermit::default()),
-                    Err(_) => Err(WriteError::NotLeader),
-                }
-            }
+            Dispatch::Local { .. } if on_raft => Err(WriteError::NotLeader),
+            Dispatch::Local { .. } => match fence::enter(ingress, Some(&key)) {
+                Ok(()) => Ok(WritePermit::default()),
+                Err(_) => Err(WriteError::NotLeader),
+            },
             // A Kafka client goes to the leader itself, so nothing is
             // forwarded: it is sent back to Metadata.
             _ => Err(WriteError::NotLeader),

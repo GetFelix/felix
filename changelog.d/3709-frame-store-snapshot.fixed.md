@@ -1,0 +1,1 @@
+- The Raft frame log's base, tail and tail offset are read as one snapshot, so a restore or a bound lookup that lands during a move can no longer pair one move's base with another's tail and refuse a point the log holds.

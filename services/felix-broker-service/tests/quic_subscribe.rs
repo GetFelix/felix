@@ -1017,7 +1017,6 @@ async fn quic_subscribe_reports_record_times_to_a_client_that_asked() -> Result<
     asking.timestamps = true;
     let asking = Connection::connect(addr, "localhost", asking).await?;
     let plain = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
-    assert!(plain.supports_offset_for_time());
     let mut told = asking.subscribe("t1", "default", "inputs").await?;
     let mut untold = plain.subscribe("t1", "default", "inputs").await?;
 
@@ -1222,7 +1221,6 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
 
     let client =
         Connection::connect(addr, "localhost", build_client_config(cert.clone(), &auth)?).await?;
-    assert!(client.supports_read());
     let publisher = client.publisher().await?;
     for i in 0..10 {
         publisher

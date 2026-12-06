@@ -500,8 +500,7 @@ impl Broker {
             &self.ring_bytes,
             durable,
             metadata.consistency,
-        )
-        .for_shard(tenant_id, namespace, stream, shard);
+        );
         if engine_log {
             state = state.on_engine_log();
         }

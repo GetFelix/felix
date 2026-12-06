@@ -30,15 +30,14 @@ fn shard() -> ShardKey {
     }
 }
 
-/// This broker's view: `leader` leads the shard with one follower, and the
-/// shard is open here when this broker leads it.
+/// This broker's view: `leader` leads the shard with one follower.
 fn ingress(leader: &str) -> Arc<IngressRouter> {
     let router = Arc::new(ShardRouter::new(
         LOCAL,
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let ingress = Arc::new(IngressRouter::new(router, Arc::default()));
+    let ingress = Arc::new(IngressRouter::new(router));
     show(&ingress, leader, GENERATION);
     ingress
 }
@@ -89,13 +88,7 @@ fn show(ingress: &IngressRouter, leader: &str, generation: u64) {
     )]
     .into_iter()
     .collect();
-    let servable: HashMap<ShardKey, u64> = if leader == LOCAL {
-        ingress.fence().open(&shard(), generation);
-        [(shard(), generation)].into_iter().collect()
-    } else {
-        HashMap::default()
-    };
-    ingress.publish(routing_table_from(&assignments, &nodes), &nodes, servable);
+    ingress.publish(routing_table_from(&assignments, &nodes), &nodes);
 }
 
 /// An owner that answers forwards from a script and keeps what it was sent.
@@ -383,7 +376,6 @@ async fn a_shard_not_open_here_is_refused_as_not_owner() {
     let broker = broker(true, dir.path()).await;
     broker.record_headers_when(|| true);
     let ingress = ingress(LOCAL);
-    ingress.publish_servable(HashMap::default());
     let writes = BrokerWrites::new(
         Arc::clone(&broker),
         Arc::new(crate::shards::routing::StreamEngine::new(Some(ingress))),

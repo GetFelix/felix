@@ -41,7 +41,7 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
             ),
         ));
         let ingress = Arc::new(
-            shard_routing::IngressRouter::new(Arc::clone(&router), Arc::default()).with_move_hold(
+            shard_routing::IngressRouter::new(Arc::clone(&router)).with_move_hold(
                 shard_routing::hold::MoveHold::new(
                     Duration::from_millis(config.shard_move_hold_ms),
                     config.shard_move_hold_max,

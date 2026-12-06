@@ -24,7 +24,7 @@ sim = []
 fuzzing = []
 # `raft_log`: a `DiskLog` as an openraft log. Off for the broker library, so
 # it builds without openraft.
-raft = ["dep:openraft"]
+raft = ["dep:openraft", "openraft/tokio-rt"]
 
 [dependencies]
 bytes = { workspace = true }
