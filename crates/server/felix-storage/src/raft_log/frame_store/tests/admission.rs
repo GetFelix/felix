@@ -159,3 +159,38 @@ async fn a_skewed_rate_sample_holds_a_write_only_until_a_sync() {
     eprintln!("admitted {:?} after the sync", synced.elapsed());
     store.close().await.expect("close");
 }
+
+/// **A backlog the disk clears in a moment is not paced.** Under `Periodic`
+/// a disk that keeps up still has an interval's writes unsynced; pacing
+/// those would add latency for nothing. Only a backlog that would take the
+/// measured rate a while to sync is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backlog_a_fast_disk_clears_at_once_is_not_paced() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind(dir.path());
+    put(&store, 0, 1).await;
+    let records = (0..4)
+        .map(|_| AppendRecord {
+            payload: bytes::Bytes::from(vec![7_u8; 512 * 1024]),
+            timestamp_micros: 0,
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    store
+        .append_pending_at_timed(1, records, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append")
+        .expect("followed the log");
+    store.set_admission_for_tests(1e9, 0);
+    assert!(!store.paced(), "2 MiB at 1 GB/s was paced");
+    store.set_admission_for_tests(1e6, 0);
+    assert!(store.paced(), "2 MiB at 1 MB/s was not paced");
+    store.close().await.expect("close");
+}

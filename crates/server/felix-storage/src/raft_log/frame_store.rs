@@ -72,6 +72,18 @@ const APPEND_WAIT: Duration = Duration::from_millis(100);
 /// caught the log up.
 const ADMIT_STEP: Duration = Duration::from_millis(50);
 
+/// How far behind its disk a leader's log must be, in time to sync the
+/// backlog at the measured rate, before its writes are paced. A disk that
+/// keeps up but is synced only every interval (`Periodic`) builds a backlog
+/// in bytes that it clears in a moment; that is no reason to pace.
+const ADMIT_LAG: Duration = Duration::from_millis(500);
+
+/// A paced write owing less than this goes at once and carries the debt to
+/// the next: a timer cannot sleep that briefly, and the proposer drains
+/// writes one at a time, so rounding each share up to a timer tick would
+/// cap the drains and add latency on a disk that is barely behind.
+const ADMIT_LEAST: Duration = Duration::from_millis(2);
+
 /// The least a sync must cover for the rate it shows to count: a small
 /// sync's time is mostly the flush's fixed cost.
 const RATE_SAMPLE_BYTES: u64 = 1 << 20;
@@ -880,7 +892,7 @@ impl FrameStore {
     }
 
     /// Wait, before a leader proposes `bytes` more, while its log is ahead of
-    /// the disk: more than half the ceiling's overshoot is unsynced. Each write then
+    /// the disk: far enough ahead that syncing would take a while. Each write then
     /// waits its share, `bytes` over the rate syncs measured, so writes go
     /// at the disk's pace and each pays a little instead of a few paying a
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
@@ -889,7 +901,7 @@ impl FrameStore {
             return;
         }
         let wait = self.inner.admission(bytes);
-        if wait.is_zero() {
+        if wait < ADMIT_LEAST {
             return;
         }
         let began = tokio::time::Instant::now();
@@ -1373,15 +1385,22 @@ impl Inner {
     }
 
     /// Whether a leader's writes are paced: more than half the ceiling's
-    /// overshoot is unsynced. A seal then has about that much to flush, and
-    /// the active segment grows about as much meanwhile, so it stays short
-    /// of the ceiling.
+    /// overshoot is unsynced, and syncing it at the measured rate would take
+    /// longer than [`ADMIT_LAG`]. A seal then has about that much to flush,
+    /// and the active segment grows about as much meanwhile, so it stays
+    /// short of the ceiling. A test's fixed bound replaces both.
     fn paced(&self) -> bool {
-        let bound = match self.admit_backlog_fixed.load(Ordering::Relaxed) {
-            0 => self.overshoot.load(Ordering::Relaxed) / 2,
-            fixed => fixed,
-        };
-        self.writes_back() && self.backlog() >= bound
+        if !self.writes_back() {
+            return false;
+        }
+        let backlog = self.backlog();
+        match self.admit_backlog_fixed.load(Ordering::Relaxed) {
+            0 => {
+                backlog >= self.overshoot.load(Ordering::Relaxed) / 2
+                    && backlog as f64 >= self.sync_rate() * ADMIT_LAG.as_secs_f64()
+            }
+            fixed => backlog >= fixed,
+        }
     }
 
     /// How long a leader's append at the ceiling may still wait for `seal`:

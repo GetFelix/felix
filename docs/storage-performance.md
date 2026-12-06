@@ -346,10 +346,15 @@ and it has no Raft core to hold up: its stalls showed up as a p99 of about
 Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
 
 - A leader paces its own writes once more than half the ceiling's
-  overshoot is unsynced. Each drain of proposals waits its share, its bytes
+  overshoot is unsynced and syncing it at the measured rate would take
+  over 500 ms. Under `Periodic` a disk that keeps up builds a backlog of
+  one interval's writes and clears it in one quick sync, so it is never
+  paced. Each drain of proposals waits its share, its bytes
   over the rate its syncs measured (bytes made durable over the time the
   sync took), and books its slot after the drain before it, so the braking
-  is spread evenly across writes. It sleeps in steps of at most 50 ms and
+  is spread evenly across writes. A share under 2 ms is not slept but
+  carried to the next drain, since a timer tick would round it up and the
+  proposer drains one batch at a time. It sleeps in steps of at most 50 ms and
   stops once a sync brings the backlog back under the bound, so one rate
   sample far too low cannot hold a write for seconds. This runs on the shard's proposer task,
   not in the Raft core, so heartbeats and votes carry on while it waits. A

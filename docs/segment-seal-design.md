@@ -312,7 +312,7 @@ only for what is left of the 100 ms for that seal, and once it is spent
 write on at once until the seal lands, so a seal of several seconds does
 not cut the leader to ten appends a second. This wait is a
 backstop: a leader paces its writes to its disk before they reach openraft
-once half the overshoot is unsynced, so the active segment stays short of
+once half the overshoot is unsynced and would take over 500 ms to sync, so the active segment stays short of
 the ceiling, and the store starts writeback every 16 MiB written, so the
 seal's flush has less left to do. See `docs/storage-performance.md`, "A
 Raft leader paces its writes to its disk, off the Raft core".
