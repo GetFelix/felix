@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796556095282,
+  "lastUpdate": 1796559753954,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104214,6 +104214,72 @@ window.BENCHMARK_DATA = {
             "range": "303.82",
             "unit": "us",
             "extra": "trials: 5\nmedian: 285.00\nmean: 396.60\nstdev: 303.82\ncv: 76.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5387cdd0fb83ae573e75b0695534a0c11b4c232c",
+          "message": "controlplane: make the metadata command the store's seam (#3727)\n\n* controlplane: drop the single-variant ShardEngine, warn_if_hybrid and the third-backend wording (#3721)\n\n* docs: call RaftStore the Raft backend, not the third (#3721)\n\n* controlplane: one apply function and a propose port; tenants and namespaces write through it (#3721)\n\n* controlplane: streams and caches write through the propose port (#3721)\n\n* controlplane: nodes and shards write through the propose port (#3721)\n\n* controlplane: auth writes go through the propose port (#3721)\n\n* controlplane: a group and a standalone store end in the same state after the same writes (#3721)",
+          "timestamp": "2026-12-06T12:11:59Z",
+          "tree_id": "145e47f14fa42d6554069bdfd424f3c92af1b1be",
+          "url": "https://github.com/GetFelix/felix/commit/5387cdd0fb83ae573e75b0695534a0c11b4c232c"
+        },
+        "date": 1796559731833,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 141,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 140.80\nstdev: 0.84\ncv: 0.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 197,
+            "range": "4.18",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 197.00\nmean: 198.00\nstdev: 4.18\ncv: 2.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 254,
+            "range": "40.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 254.00\nmean: 268.20\nstdev: 40.16\ncv: 14.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 182,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 182.00\nmean: 182.00\nstdev: 0.71\ncv: 0.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 376,
+            "range": "10.50",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 376.00\nmean: 378.40\nstdev: 10.50\ncv: 2.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 509,
+            "range": "502.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 509.00\nmean: 745.80\nstdev: 502.03\ncv: 67.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
