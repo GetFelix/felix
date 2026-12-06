@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796587769525,
+  "lastUpdate": 1796588184148,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82576,6 +82576,58 @@ window.BENCHMARK_DATA = {
             "range": "6294.98",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1329159.38\nmean: 1327112.19\nstdev: 6294.98\ncv: 0.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dadb9e3b1e644ec4288f049f3fda92b7dbd1ac39",
+          "message": "perf(ipm): refresh the instructions-per-message baseline at 79aef9f0f (#3735)\n\nFive runs of main after #3683, #3726 and #3728. b64 moves from 11037 to\n11346 (x86_64) and from 10595 to 10924 (aarch64); most of the step came\nwith #3632 (see #3707). Throughput and latency are judged by the perf\ngates, not by this count.\n\nSpec-Unaffected: baseline numbers only",
+          "timestamp": "2026-12-06T12:08:19-08:00",
+          "tree_id": "0a047a26f6f30e08e0228cb72dfd8c020636e76e",
+          "url": "https://github.com/GetFelix/felix/commit/dadb9e3b1e644ec4288f049f3fda92b7dbd1ac39"
+        },
+        "date": 1796588183267,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 361344.55,
+            "range": "14306.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361344.55\nmean: 359326.56\nstdev: 14306.21\ncv: 3.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 361344.55,
+            "range": "14306.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361344.55\nmean: 359326.56\nstdev: 14306.21\ncv: 3.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83374.24,
+            "range": "929.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83374.24\nmean: 83105.48\nstdev: 929.54\ncv: 1.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 833742.38,
+            "range": "9295.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 833742.38\nmean: 831054.83\nstdev: 9295.35\ncv: 1.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
