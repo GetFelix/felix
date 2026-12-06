@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use felix_broker::{Attribution, Broker, BrokerError, PublishOutcome, SequenceReuse, StreamHandle};
 use felix_mqtt::{Refusal, Unwritten, WriteBatch, WriteError, Writes};
-use felix_replication::engine::{CommitError, Engine};
+use felix_replication::engine::CommitError;
 use felix_replication::peer::{PeerPool, PeerRequester};
 use felix_wire::internal::{AckMode, ErrorCode, ForwardProducer, PeerCapabilities};
 

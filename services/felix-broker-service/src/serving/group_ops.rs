@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use felix_broker::{Broker, GroupKey};
-use felix_replication::engine::Engine;
 use felix_replication::engine::Unreadable;
 use felix_wire::{GroupRecord, StartPosition};
 use tokio::sync::Notify;

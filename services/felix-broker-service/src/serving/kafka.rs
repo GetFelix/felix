@@ -34,7 +34,7 @@ use crate::shards::routing::{
     Dispatch, RaftRefusal, Reason, StreamEngine, dispatch, dispatch_write,
 };
 use crate::shards::{ShardKey, ShardKind};
-use felix_replication::engine::{CommitError, Engine};
+use felix_replication::engine::CommitError;
 
 /// A TLS handshake that has not finished by now is abandoned, so a client
 /// that connects and sends nothing does not hold a connection slot.

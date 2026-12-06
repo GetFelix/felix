@@ -13,7 +13,7 @@ use bytes::Bytes;
 use felix_broker::{
     Broker, BrokerError, PublishOutcome, StateOp, StateRead, StreamHandle, TrimFailed, TrimOutcome,
 };
-use felix_replication::engine::{CommitError, Engine};
+use felix_replication::engine::CommitError;
 use felix_wire::StateChange;
 
 use crate::serving::quic::client_error::ClientError;

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use felix_broker::{Broker, ClaimedPublish, ConsistencyLevel, PublishOutcome, StreamHandle};
-use felix_replication::engine::{CommitError, Engine};
+use felix_replication::engine::CommitError;
 
 use super::route::{Authority, PublishRoute, publish_shard_at, resolve_route, shard_key_at};
 use super::{PublishResult, StreamHandleCache};
