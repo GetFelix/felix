@@ -526,7 +526,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::InsertRefreshToken { token } => store
-            .insert_refresh_token(token)
+            .apply_insert_refresh_token(token)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -535,7 +535,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             token_id,
             now_secs,
         } => store
-            .take_refresh_token(&tenant_id, &token_id, now_secs)
+            .apply_take_refresh_token(&tenant_id, &token_id, now_secs)
             .await
             .map(|take| MetaResponse::RefreshTokenTake { take })
             .map_err(Into::into),
@@ -543,7 +543,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             tenant_id,
             family_id,
         } => store
-            .revoke_refresh_family(&tenant_id, &family_id)
+            .apply_revoke_refresh_family(&tenant_id, &family_id)
             .await
             .map(|count| MetaResponse::Count { count })
             .map_err(Into::into),
@@ -551,7 +551,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             tenant_id,
             principal_id,
         } => store
-            .revoke_refresh_tokens_for_principal(&tenant_id, &principal_id)
+            .apply_revoke_refresh_tokens_for_principal(&tenant_id, &principal_id)
             .await
             .map(|count| MetaResponse::Count { count })
             .map_err(Into::into),
@@ -560,7 +560,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             change,
             revocation,
         } => store
-            .change_auth(&tenant_id, change, Some(revocation))
+            .apply_change_auth(&tenant_id, change, Some(revocation))
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -570,7 +570,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             now_secs,
             next,
         } => store
-            .rotate_refresh_token(&tenant_id, &token_id, now_secs, next)
+            .apply_rotate_refresh_token(&tenant_id, &token_id, now_secs, next)
             .await
             .map(|take| MetaResponse::RefreshTokenTake { take })
             .map_err(Into::into),
@@ -581,17 +581,17 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             assertions,
         } => if assertions {
             store
-                .revoke_principals_explicitly(&tenant_id, principal_ids, revoked_at)
+                .apply_revoke_principals_explicitly(&tenant_id, principal_ids, revoked_at)
                 .await
         } else {
             store
-                .revoke_principals(&tenant_id, principal_ids, revoked_at)
+                .apply_revoke_principals(&tenant_id, principal_ids, revoked_at)
                 .await
         }
         .map(|()| MetaResponse::Unit)
         .map_err(Into::into),
         MetaCommand::PurgeExpiredRefreshTokens { before_secs } => store
-            .purge_expired_refresh_tokens(before_secs)
+            .apply_purge_expired_refresh_tokens(before_secs)
             .await
             .map(|count| MetaResponse::Count { count })
             .map_err(Into::into),
@@ -604,17 +604,17 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             claim: store.apply_claim_jti(&issuer, &jti, until, now_secs).await,
         }),
         MetaCommand::UpsertIdpIssuer { tenant_id, issuer } => store
-            .upsert_idp_issuer(&tenant_id, issuer)
+            .apply_upsert_idp_issuer(&tenant_id, issuer)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::DeleteIdpIssuer { tenant_id, issuer } => store
-            .delete_idp_issuer(&tenant_id, &issuer)
+            .apply_delete_idp_issuer(&tenant_id, &issuer)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::AddRbacPolicy { tenant_id, policy } => store
-            .add_rbac_policy(&tenant_id, policy)
+            .apply_add_rbac_policy(&tenant_id, policy)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -622,12 +622,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             tenant_id,
             grouping,
         } => store
-            .add_rbac_grouping(&tenant_id, grouping)
+            .apply_add_rbac_grouping(&tenant_id, grouping)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::RemoveRbacPolicy { tenant_id, policy } => store
-            .remove_rbac_policy(&tenant_id, policy)
+            .apply_remove_rbac_policy(&tenant_id, policy)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -635,27 +635,27 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             tenant_id,
             grouping,
         } => store
-            .remove_rbac_grouping(&tenant_id, grouping)
+            .apply_remove_rbac_grouping(&tenant_id, grouping)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::StageSigningKey { tenant_id, key } => store
-            .stage_signing_key(&tenant_id, key)
+            .apply_stage_signing_key(&tenant_id, key)
             .await
             .map(|keys| MetaResponse::SigningKeys { keys })
             .map_err(Into::into),
         MetaCommand::ActivateSigningKey { tenant_id, kid } => store
-            .activate_signing_key(&tenant_id, &kid)
+            .apply_activate_signing_key(&tenant_id, &kid)
             .await
             .map(|keys| MetaResponse::SigningKeys { keys })
             .map_err(Into::into),
         MetaCommand::RetireSigningKey { tenant_id, kid } => store
-            .retire_signing_key(&tenant_id, &kid)
+            .apply_retire_signing_key(&tenant_id, &kid)
             .await
             .map(|keys| MetaResponse::SigningKeys { keys })
             .map_err(Into::into),
         MetaCommand::SetTenantSigningKeys { tenant_id, keys } => store
-            .set_tenant_signing_keys(&tenant_id, keys)
+            .apply_set_tenant_signing_keys(&tenant_id, keys)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -665,7 +665,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         } => match store.get_tenant_signing_keys(&tenant_id).await {
             Ok(existing) => Ok(MetaResponse::SigningKeys { keys: existing }),
             Err(crate::store::StoreError::NotFound(_)) => store
-                .set_tenant_signing_keys(&tenant_id, candidate.clone())
+                .apply_set_tenant_signing_keys(&tenant_id, candidate.clone())
                 .await
                 .map(|()| MetaResponse::SigningKeys { keys: candidate })
                 .map_err(Into::into),
@@ -675,7 +675,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             tenant_id,
             bootstrapped,
         } => store
-            .set_tenant_auth_bootstrapped(&tenant_id, bootstrapped)
+            .apply_set_tenant_auth_bootstrapped(&tenant_id, bootstrapped)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
@@ -684,12 +684,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             policies,
             groupings,
         } => store
-            .seed_rbac_policies_and_groupings(&tenant_id, policies, groupings)
+            .apply_seed_rbac_policies_and_groupings(&tenant_id, policies, groupings)
             .await
             .map(|()| MetaResponse::Unit)
             .map_err(Into::into),
         MetaCommand::BootstrapTenantAuth { tenant_id, seed } => store
-            .bootstrap_tenant_auth(&tenant_id, seed)
+            .apply_bootstrap_tenant_auth(&tenant_id, seed)
             .await
             .map(|keys| MetaResponse::SigningKeys { keys })
             .map_err(Into::into),

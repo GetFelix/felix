@@ -398,13 +398,6 @@ impl RaftStore {
         result.map_err(StoreError::from)
     }
 
-    async fn propose_for_keys(&self, command: MetaCommand) -> StoreResult<TenantSigningKeys> {
-        match self.propose(command).await? {
-            MetaResponse::SigningKeys { keys } => Ok(keys),
-            _ => Err(unexpected_shape("signing keys")),
-        }
-    }
-
     /// Ask the leader, wherever it is. `None` when the leader predates
     /// leader-only requests, or declines them because some member predates
     /// the commands they propose; both only happen part-way through a rolling
@@ -1261,21 +1254,11 @@ impl AuthStore for RaftStore {
     }
 
     async fn upsert_idp_issuer(&self, tenant_id: &str, issuer: IdpIssuerConfig) -> StoreResult<()> {
-        self.propose(MetaCommand::UpsertIdpIssuer {
-            tenant_id: tenant_id.to_string(),
-            issuer,
-        })
-        .await
-        .map(|_| ())
+        writes::upsert_idp_issuer(self, tenant_id, issuer).await
     }
 
     async fn delete_idp_issuer(&self, tenant_id: &str, issuer: &str) -> StoreResult<()> {
-        self.propose(MetaCommand::DeleteIdpIssuer {
-            tenant_id: tenant_id.to_string(),
-            issuer: issuer.to_string(),
-        })
-        .await
-        .map(|_| ())
+        writes::delete_idp_issuer(self, tenant_id, issuer).await
     }
 
     async fn list_rbac_policies(&self, tenant_id: &str) -> StoreResult<Vec<PolicyRule>> {
@@ -1305,30 +1288,15 @@ impl AuthStore for RaftStore {
     }
 
     async fn add_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        self.propose(MetaCommand::AddRbacPolicy {
-            tenant_id: tenant_id.to_string(),
-            policy,
-        })
-        .await
-        .map(|_| ())
+        writes::add_rbac_policy(self, tenant_id, policy).await
     }
 
     async fn add_rbac_grouping(&self, tenant_id: &str, grouping: GroupingRule) -> StoreResult<()> {
-        self.propose(MetaCommand::AddRbacGrouping {
-            tenant_id: tenant_id.to_string(),
-            grouping,
-        })
-        .await
-        .map(|_| ())
+        writes::add_rbac_grouping(self, tenant_id, grouping).await
     }
 
     async fn remove_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        self.propose(MetaCommand::RemoveRbacPolicy {
-            tenant_id: tenant_id.to_string(),
-            policy,
-        })
-        .await
-        .map(|_| ())
+        writes::remove_rbac_policy(self, tenant_id, policy).await
     }
 
     async fn remove_rbac_grouping(
@@ -1336,12 +1304,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         grouping: GroupingRule,
     ) -> StoreResult<()> {
-        self.propose(MetaCommand::RemoveRbacGrouping {
-            tenant_id: tenant_id.to_string(),
-            grouping,
-        })
-        .await
-        .map(|_| ())
+        writes::remove_rbac_grouping(self, tenant_id, grouping).await
     }
 
     async fn change_auth(
@@ -1350,56 +1313,7 @@ impl AuthStore for RaftStore {
         change: crate::store::AuthChange,
         revocation: Option<crate::store::Revocation>,
     ) -> StoreResult<()> {
-        use crate::store::AuthChange;
-        let Some(revocation) = revocation else {
-            return match change {
-                AuthChange::RemovePolicy(policy) => {
-                    self.remove_rbac_policy(tenant_id, policy).await
-                }
-                AuthChange::RemoveGrouping(grouping) => {
-                    self.remove_rbac_grouping(tenant_id, grouping).await
-                }
-                AuthChange::UpsertIssuer(issuer) => self.upsert_idp_issuer(tenant_id, issuer).await,
-                AuthChange::DeleteIssuer(issuer) => {
-                    self.delete_idp_issuer(tenant_id, &issuer).await
-                }
-            };
-        };
-        let command = MetaCommand::ChangeAuthAndRevoke {
-            tenant_id: tenant_id.to_string(),
-            change,
-            revocation,
-        };
-        if self.handle.cluster_version().await < command.version() {
-            // Some member predates the combined entry: the change, then the
-            // revocation, as that member's build does.
-            let MetaCommand::ChangeAuthAndRevoke {
-                change, revocation, ..
-            } = command
-            else {
-                unreachable!("built above")
-            };
-            self.change_auth(tenant_id, change, None).await?;
-            return match self
-                .revoke_principals(tenant_id, revocation.principal_ids, revocation.revoked_at)
-                .await
-            {
-                // Below level 7 nothing can record a revocation; the change
-                // stands, as it did before revocations existed.
-                Err(StoreError::Conflict(what)) => {
-                    tracing::warn!(
-                        tenant_id,
-                        reason = %what,
-                        "made an auth change but cannot record its revocation until every \
-                         member is upgraded; the sessions it reached keep their rights \
-                         until their tokens expire",
-                    );
-                    Ok(())
-                }
-                other => other,
-            };
-        }
-        self.propose(command).await.map(|_| ())
+        writes::change_auth(self, tenant_id, change, revocation).await
     }
 
     async fn get_tenant_signing_keys(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
@@ -1411,11 +1325,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         key: SigningKey,
     ) -> StoreResult<TenantSigningKeys> {
-        self.propose_for_keys(MetaCommand::StageSigningKey {
-            tenant_id: tenant_id.to_string(),
-            key,
-        })
-        .await
+        writes::stage_signing_key(self, tenant_id, key).await
     }
 
     async fn activate_signing_key(
@@ -1423,11 +1333,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         kid: &str,
     ) -> StoreResult<TenantSigningKeys> {
-        self.propose_for_keys(MetaCommand::ActivateSigningKey {
-            tenant_id: tenant_id.to_string(),
-            kid: kid.to_string(),
-        })
-        .await
+        writes::activate_signing_key(self, tenant_id, kid).await
     }
 
     async fn retire_signing_key(
@@ -1435,11 +1341,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         kid: &str,
     ) -> StoreResult<TenantSigningKeys> {
-        self.propose_for_keys(MetaCommand::RetireSigningKey {
-            tenant_id: tenant_id.to_string(),
-            kid: kid.to_string(),
-        })
-        .await
+        writes::retire_signing_key(self, tenant_id, kid).await
     }
 
     async fn set_tenant_signing_keys(
@@ -1447,12 +1349,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         keys: TenantSigningKeys,
     ) -> StoreResult<()> {
-        self.propose(MetaCommand::SetTenantSigningKeys {
-            tenant_id: tenant_id.to_string(),
-            keys,
-        })
-        .await
-        .map(|_| ())
+        writes::set_tenant_signing_keys(self, tenant_id, keys).await
     }
 
     async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
@@ -1464,12 +1361,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         bootstrapped: bool,
     ) -> StoreResult<()> {
-        self.propose(MetaCommand::SetTenantAuthBootstrapped {
-            tenant_id: tenant_id.to_string(),
-            bootstrapped,
-        })
-        .await
-        .map(|_| ())
+        writes::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
     }
 
     /// Generation happens here — the propose side — and the candidate rides
@@ -1481,16 +1373,7 @@ impl AuthStore for RaftStore {
             return Ok(existing);
         }
         let candidate = crate::auth::keys::generate_signing_keys()?;
-        match self
-            .propose(MetaCommand::EnsureSigningKeys {
-                tenant_id: tenant_id.to_string(),
-                candidate,
-            })
-            .await?
-        {
-            MetaResponse::SigningKeys { keys } => Ok(keys),
-            _ => Err(unexpected_shape("signing keys")),
-        }
+        writes::ensure_signing_keys(self, tenant_id, candidate).await
     }
 
     async fn seed_rbac_policies_and_groupings(
@@ -1499,13 +1382,7 @@ impl AuthStore for RaftStore {
         policies: Vec<PolicyRule>,
         groupings: Vec<GroupingRule>,
     ) -> StoreResult<()> {
-        self.propose(MetaCommand::SeedRbac {
-            tenant_id: tenant_id.to_string(),
-            policies,
-            groupings,
-        })
-        .await
-        .map(|_| ())
+        writes::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
     }
 
     async fn bootstrap_tenant_auth(
@@ -1513,29 +1390,11 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         seed: TenantAuthSeed,
     ) -> StoreResult<TenantSigningKeys> {
-        match self
-            .propose(MetaCommand::BootstrapTenantAuth {
-                tenant_id: tenant_id.to_string(),
-                seed,
-            })
-            .await?
-        {
-            MetaResponse::SigningKeys { keys } => Ok(keys),
-            _ => Err(unexpected_shape("signing keys")),
-        }
+        writes::bootstrap_tenant_auth(self, tenant_id, seed).await
     }
 
-    async fn insert_refresh_token(&self, mut token: RefreshToken) -> StoreResult<()> {
-        // Settled at the level the write is gated on, read once: below
-        // `CHAIN_END_LEVEL` a new chain is written without its fixed end and
-        // slides, as every chain did before, rather than being refused.
-        let level = self.group_level().await?;
-        if level < command::CHAIN_END_LEVEL {
-            token.chain_expires_at_secs = None;
-        }
-        self.propose_at(level, MetaCommand::InsertRefreshToken { token })
-            .await
-            .map(|_| ())
+    async fn insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
+        writes::insert_refresh_token(self, token).await
     }
 
     async fn take_refresh_token(
@@ -1544,20 +1403,7 @@ impl AuthStore for RaftStore {
         token_id: &str,
         now_secs: i64,
     ) -> StoreResult<RefreshTokenTake> {
-        // A write, not a read of the local replica: spending a single-use token
-        // has to be agreed on. Answering from `local()` would let each replica
-        // spend the same token once.
-        match self
-            .propose(MetaCommand::TakeRefreshToken {
-                tenant_id: tenant_id.to_string(),
-                token_id: token_id.to_string(),
-                now_secs,
-            })
-            .await?
-        {
-            MetaResponse::RefreshTokenTake { take } => Ok(take),
-            _ => Err(unexpected_shape("refresh token take")),
-        }
+        writes::take_refresh_token(self, tenant_id, token_id, now_secs).await
     }
 
     async fn peek_refresh_token(
@@ -1587,48 +1433,11 @@ impl AuthStore for RaftStore {
         now_secs: i64,
         next: RefreshToken,
     ) -> StoreResult<RefreshTokenTake> {
-        // A fixed chain end is never dropped here: the token it replaces was
-        // written at `CHAIN_END_LEVEL` or later, and levels never go down. A
-        // lower reading is refused by the gate below, not settled.
-        let fixed_end = next.chain_expires_at_secs.is_some();
-        let level = self.group_level().await?;
-        let command = MetaCommand::RotateRefreshToken {
-            tenant_id: tenant_id.to_string(),
-            token_id: token_id.to_string(),
-            now_secs,
-            next,
-        };
-        if level < command.version() && !fixed_end {
-            // Some member predates the combined entry: spend, then insert, as
-            // that member's build does.
-            let MetaCommand::RotateRefreshToken { next, .. } = command else {
-                unreachable!("built above")
-            };
-            let take = self
-                .take_refresh_token(tenant_id, token_id, now_secs)
-                .await?;
-            if matches!(take, RefreshTokenTake::Taken(_)) {
-                self.insert_refresh_token(next).await?;
-            }
-            return Ok(take);
-        }
-        match self.propose_at(level, command).await? {
-            MetaResponse::RefreshTokenTake { take } => Ok(take),
-            _ => Err(unexpected_shape("refresh token take")),
-        }
+        writes::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
     }
 
     async fn revoke_refresh_family(&self, tenant_id: &str, family_id: &str) -> StoreResult<u64> {
-        match self
-            .propose(MetaCommand::RevokeRefreshFamily {
-                tenant_id: tenant_id.to_string(),
-                family_id: family_id.to_string(),
-            })
-            .await?
-        {
-            MetaResponse::Count { count } => Ok(count),
-            _ => Err(unexpected_shape("count")),
-        }
+        writes::revoke_refresh_family(self, tenant_id, family_id).await
     }
 
     async fn revoke_refresh_tokens_for_principal(
@@ -1636,16 +1445,7 @@ impl AuthStore for RaftStore {
         tenant_id: &str,
         principal_id: &str,
     ) -> StoreResult<u64> {
-        match self
-            .propose(MetaCommand::RevokeRefreshTokensForPrincipal {
-                tenant_id: tenant_id.to_string(),
-                principal_id: principal_id.to_string(),
-            })
-            .await?
-        {
-            MetaResponse::Count { count } => Ok(count),
-            _ => Err(unexpected_shape("count")),
-        }
+        writes::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
     }
 
     async fn claim_jti(
@@ -1656,23 +1456,7 @@ impl AuthStore for RaftStore {
         until: i64,
         now_secs: i64,
     ) -> StoreResult<crate::auth::jti::JtiClaim> {
-        // A write decided at apply, never a read of any replica's record:
-        // the log orders concurrent claims, and the record outlives restarts
-        // and leader changes, so the start-time check of a store serving
-        // alone is not needed. Below level 58 the proposal is refused, so
-        // the exchange is too.
-        match self
-            .propose(MetaCommand::ClaimJti {
-                issuer: issuer.to_string(),
-                jti: jti.to_string(),
-                until,
-                now_secs,
-            })
-            .await?
-        {
-            MetaResponse::JtiClaim { claim } => Ok(claim),
-            _ => Err(unexpected_shape("jti claim")),
-        }
+        writes::claim_jti(self, issuer, jti, until, now_secs).await
     }
 
     async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
@@ -1682,13 +1466,7 @@ impl AuthStore for RaftStore {
     }
 
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
-        match self
-            .propose(MetaCommand::PurgeExpiredRefreshTokens { before_secs })
-            .await?
-        {
-            MetaResponse::Count { count } => Ok(count),
-            _ => Err(unexpected_shape("count")),
-        }
+        writes::purge_expired_refresh_tokens(self, before_secs).await
     }
 
     async fn revoke_principals(
@@ -1697,14 +1475,7 @@ impl AuthStore for RaftStore {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()> {
-        self.propose(MetaCommand::RevokePrincipals {
-            tenant_id: tenant_id.to_string(),
-            principal_ids,
-            revoked_at,
-            assertions: false,
-        })
-        .await?;
-        Ok(())
+        writes::revoke_principals(self, tenant_id, principal_ids, revoked_at).await
     }
 
     async fn revoke_principals_explicitly(
@@ -1713,17 +1484,7 @@ impl AuthStore for RaftStore {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()> {
-        // Below the level a member would drop the assertion cutoff, so the
-        // revocation is the one older builds write.
-        let assertions = self.group_level().await? >= ASSERTION_CUTOFF_LEVEL;
-        self.propose(MetaCommand::RevokePrincipals {
-            tenant_id: tenant_id.to_string(),
-            principal_ids,
-            revoked_at,
-            assertions,
-        })
-        .await?;
-        Ok(())
+        writes::revoke_principals_explicitly(self, tenant_id, principal_ids, revoked_at).await
     }
 
     /// Read on the leader like [`AuthStore::principals_revoked_at`]. A leader

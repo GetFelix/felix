@@ -2,6 +2,11 @@
 //! [`Propose`] port. The flags a command carries come from the level the
 //! port reports, so a group below a level sends what its older members apply
 //! and a standalone store sends the newest form.
+use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
+use crate::auth::idp_registry::IdpIssuerConfig;
+use crate::auth::jti::JtiClaim;
+use crate::auth::rbac::policy_store::{GroupingRule, PolicyRule};
+use crate::auth::refresh_token::{RefreshToken, RefreshTokenTake};
 use crate::model::{
     AbandonEpochStart, Cache, CacheKey, CachePatchRequest, DeclaredDead, Namespace, NamespaceKey,
     Node, NodeLifecycle, NodePatchRequest, RaftFloorReport, ReformEpochStart, SealReport,
@@ -11,15 +16,18 @@ use crate::store::propose::{
     DeleteFlags, Propose, caches_decide_at, decides_at, drop_unstorable_fence_ids,
     honoured_at_least, require_mount_level, unexpected_shape,
 };
-use crate::store::raft::command::{MetaCommand, MetaResponse};
+use crate::store::raft::command::{CHAIN_END_LEVEL, MetaCommand, MetaResponse};
 use crate::store::raft::{
-    ABANDON_EPOCH_LEVEL, AUDIT_LEVEL, DECLARE_DEAD_LEVEL, DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL,
-    FORMED_SET_LEVEL, PATCH_FENCE_LEVEL, PLACED_LEVEL, PREVIOUS_GENERATION_LEVEL, RAFT_FLOOR_LEVEL,
-    RAFT_LEADER_LEVEL, RAFT_NATIVE_LEVEL, RAFT_TARGET_LEVEL, REFORM_ALONE_LEVEL,
-    REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL, SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL,
-    SWITCH_LEVEL, TARGET_COUNTER_LEVEL, VOUCHED_VOTERS_LEVEL,
+    ABANDON_EPOCH_LEVEL, ASSERTION_CUTOFF_LEVEL, AUDIT_LEVEL, DECLARE_DEAD_LEVEL,
+    DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL, FORMED_SET_LEVEL, PATCH_FENCE_LEVEL, PLACED_LEVEL,
+    PREVIOUS_GENERATION_LEVEL, RAFT_FLOOR_LEVEL, RAFT_LEADER_LEVEL, RAFT_NATIVE_LEVEL,
+    RAFT_TARGET_LEVEL, REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL,
+    SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL,
+    VOUCHED_VOTERS_LEVEL,
 };
-use crate::store::{AssignmentWrite, StoreError, StoreResult};
+use crate::store::{
+    AssignmentWrite, AuthChange, Revocation, StoreError, StoreResult, TenantAuthSeed,
+};
 
 pub(crate) async fn create_tenant(port: &dyn Propose, tenant: Tenant) -> StoreResult<Tenant> {
     match port.propose(MetaCommand::CreateTenant { tenant }).await? {
@@ -754,4 +762,469 @@ pub(crate) async fn set_moves_paused(port: &dyn Propose, paused: bool) -> StoreR
         MetaResponse::Unit => Ok(()),
         _ => Err(unexpected_shape("unit")),
     }
+}
+
+async fn unit(port: &dyn Propose, command: MetaCommand) -> StoreResult<()> {
+    port.propose(command).await.map(|_| ())
+}
+
+pub(crate) async fn upsert_idp_issuer(
+    port: &dyn Propose,
+    tenant_id: &str,
+    issuer: IdpIssuerConfig,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::UpsertIdpIssuer {
+            tenant_id: tenant_id.to_string(),
+            issuer,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn delete_idp_issuer(
+    port: &dyn Propose,
+    tenant_id: &str,
+    issuer: &str,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::DeleteIdpIssuer {
+            tenant_id: tenant_id.to_string(),
+            issuer: issuer.to_string(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn add_rbac_policy(
+    port: &dyn Propose,
+    tenant_id: &str,
+    policy: PolicyRule,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::AddRbacPolicy {
+            tenant_id: tenant_id.to_string(),
+            policy,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn add_rbac_grouping(
+    port: &dyn Propose,
+    tenant_id: &str,
+    grouping: GroupingRule,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::AddRbacGrouping {
+            tenant_id: tenant_id.to_string(),
+            grouping,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn remove_rbac_policy(
+    port: &dyn Propose,
+    tenant_id: &str,
+    policy: PolicyRule,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::RemoveRbacPolicy {
+            tenant_id: tenant_id.to_string(),
+            policy,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn remove_rbac_grouping(
+    port: &dyn Propose,
+    tenant_id: &str,
+    grouping: GroupingRule,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::RemoveRbacGrouping {
+            tenant_id: tenant_id.to_string(),
+            grouping,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn change_auth(
+    port: &dyn Propose,
+    tenant_id: &str,
+    change: AuthChange,
+    revocation: Option<Revocation>,
+) -> StoreResult<()> {
+    let Some(revocation) = revocation else {
+        return match change {
+            AuthChange::RemovePolicy(policy) => remove_rbac_policy(port, tenant_id, policy).await,
+            AuthChange::RemoveGrouping(grouping) => {
+                remove_rbac_grouping(port, tenant_id, grouping).await
+            }
+            AuthChange::UpsertIssuer(issuer) => upsert_idp_issuer(port, tenant_id, issuer).await,
+            AuthChange::DeleteIssuer(issuer) => delete_idp_issuer(port, tenant_id, &issuer).await,
+        };
+    };
+    let command = MetaCommand::ChangeAuthAndRevoke {
+        tenant_id: tenant_id.to_string(),
+        change,
+        revocation,
+    };
+    if port.cluster_version().await < command.version() {
+        // Some member predates the combined entry: the change, then the
+        // revocation, as that member's build does.
+        let MetaCommand::ChangeAuthAndRevoke {
+            change, revocation, ..
+        } = command
+        else {
+            unreachable!("built above")
+        };
+        Box::pin(change_auth(port, tenant_id, change, None)).await?;
+        return match revoke_principals(
+            port,
+            tenant_id,
+            revocation.principal_ids,
+            revocation.revoked_at,
+        )
+        .await
+        {
+            // Below level 7 nothing can record a revocation; the change
+            // stands, as it did before revocations existed.
+            Err(StoreError::Conflict(what)) => {
+                tracing::warn!(
+                    tenant_id,
+                    reason = %what,
+                    "made an auth change but cannot record its revocation until every \
+                     member is upgraded; the sessions it reached keep their rights \
+                     until their tokens expire",
+                );
+                Ok(())
+            }
+            other => other,
+        };
+    }
+    unit(port, command).await
+}
+
+async fn keys_of(port: &dyn Propose, command: MetaCommand) -> StoreResult<TenantSigningKeys> {
+    match port.propose(command).await? {
+        MetaResponse::SigningKeys { keys } => Ok(keys),
+        _ => Err(unexpected_shape("signing keys")),
+    }
+}
+
+pub(crate) async fn stage_signing_key(
+    port: &dyn Propose,
+    tenant_id: &str,
+    key: SigningKey,
+) -> StoreResult<TenantSigningKeys> {
+    keys_of(
+        port,
+        MetaCommand::StageSigningKey {
+            tenant_id: tenant_id.to_string(),
+            key,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn activate_signing_key(
+    port: &dyn Propose,
+    tenant_id: &str,
+    kid: &str,
+) -> StoreResult<TenantSigningKeys> {
+    keys_of(
+        port,
+        MetaCommand::ActivateSigningKey {
+            tenant_id: tenant_id.to_string(),
+            kid: kid.to_string(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn retire_signing_key(
+    port: &dyn Propose,
+    tenant_id: &str,
+    kid: &str,
+) -> StoreResult<TenantSigningKeys> {
+    keys_of(
+        port,
+        MetaCommand::RetireSigningKey {
+            tenant_id: tenant_id.to_string(),
+            kid: kid.to_string(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn set_tenant_signing_keys(
+    port: &dyn Propose,
+    tenant_id: &str,
+    keys: TenantSigningKeys,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::SetTenantSigningKeys {
+            tenant_id: tenant_id.to_string(),
+            keys,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn set_tenant_auth_bootstrapped(
+    port: &dyn Propose,
+    tenant_id: &str,
+    bootstrapped: bool,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::SetTenantAuthBootstrapped {
+            tenant_id: tenant_id.to_string(),
+            bootstrapped,
+        },
+    )
+    .await
+}
+
+/// Install `candidate` for the tenant unless keys are already there; the
+/// answer is the keys the tenant ends up with. The candidate is generated
+/// before proposing so apply stays deterministic, and one proposed off a
+/// stale read cannot clobber keys that committed in between.
+pub(crate) async fn ensure_signing_keys(
+    port: &dyn Propose,
+    tenant_id: &str,
+    candidate: TenantSigningKeys,
+) -> StoreResult<TenantSigningKeys> {
+    keys_of(
+        port,
+        MetaCommand::EnsureSigningKeys {
+            tenant_id: tenant_id.to_string(),
+            candidate,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn seed_rbac_policies_and_groupings(
+    port: &dyn Propose,
+    tenant_id: &str,
+    policies: Vec<PolicyRule>,
+    groupings: Vec<GroupingRule>,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::SeedRbac {
+            tenant_id: tenant_id.to_string(),
+            policies,
+            groupings,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn bootstrap_tenant_auth(
+    port: &dyn Propose,
+    tenant_id: &str,
+    seed: TenantAuthSeed,
+) -> StoreResult<TenantSigningKeys> {
+    keys_of(
+        port,
+        MetaCommand::BootstrapTenantAuth {
+            tenant_id: tenant_id.to_string(),
+            seed,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn insert_refresh_token(
+    port: &dyn Propose,
+    mut token: RefreshToken,
+) -> StoreResult<()> {
+    // Settled at the level the write is gated on, read once: below
+    // `CHAIN_END_LEVEL` a new chain is written without its fixed end and
+    // slides, as every chain did before, rather than being refused.
+    let level = port.group_level().await?;
+    if level < CHAIN_END_LEVEL {
+        token.chain_expires_at_secs = None;
+    }
+    port.propose_at(level, MetaCommand::InsertRefreshToken { token })
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn take_refresh_token(
+    port: &dyn Propose,
+    tenant_id: &str,
+    token_id: &str,
+    now_secs: i64,
+) -> StoreResult<RefreshTokenTake> {
+    // A write, not a read of the local replica: spending a single-use token
+    // has to be agreed on, or each replica would spend it once.
+    match port
+        .propose(MetaCommand::TakeRefreshToken {
+            tenant_id: tenant_id.to_string(),
+            token_id: token_id.to_string(),
+            now_secs,
+        })
+        .await?
+    {
+        MetaResponse::RefreshTokenTake { take } => Ok(take),
+        _ => Err(unexpected_shape("refresh token take")),
+    }
+}
+
+pub(crate) async fn rotate_refresh_token(
+    port: &dyn Propose,
+    tenant_id: &str,
+    token_id: &str,
+    now_secs: i64,
+    next: RefreshToken,
+) -> StoreResult<RefreshTokenTake> {
+    // A fixed chain end is never dropped here: the token it replaces was
+    // written at `CHAIN_END_LEVEL` or later, and levels never go down. A
+    // lower reading is refused by the gate below, not settled.
+    let fixed_end = next.chain_expires_at_secs.is_some();
+    let level = port.group_level().await?;
+    let command = MetaCommand::RotateRefreshToken {
+        tenant_id: tenant_id.to_string(),
+        token_id: token_id.to_string(),
+        now_secs,
+        next,
+    };
+    if level < command.version() && !fixed_end {
+        // Some member predates the combined entry: spend, then insert, as
+        // that member's build does.
+        let MetaCommand::RotateRefreshToken { next, .. } = command else {
+            unreachable!("built above")
+        };
+        let take = take_refresh_token(port, tenant_id, token_id, now_secs).await?;
+        if matches!(take, RefreshTokenTake::Taken(_)) {
+            insert_refresh_token(port, next).await?;
+        }
+        return Ok(take);
+    }
+    match port.propose_at(level, command).await? {
+        MetaResponse::RefreshTokenTake { take } => Ok(take),
+        _ => Err(unexpected_shape("refresh token take")),
+    }
+}
+
+async fn count_of(port: &dyn Propose, command: MetaCommand) -> StoreResult<u64> {
+    match port.propose(command).await? {
+        MetaResponse::Count { count } => Ok(count),
+        _ => Err(unexpected_shape("count")),
+    }
+}
+
+pub(crate) async fn revoke_refresh_family(
+    port: &dyn Propose,
+    tenant_id: &str,
+    family_id: &str,
+) -> StoreResult<u64> {
+    count_of(
+        port,
+        MetaCommand::RevokeRefreshFamily {
+            tenant_id: tenant_id.to_string(),
+            family_id: family_id.to_string(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn revoke_refresh_tokens_for_principal(
+    port: &dyn Propose,
+    tenant_id: &str,
+    principal_id: &str,
+) -> StoreResult<u64> {
+    count_of(
+        port,
+        MetaCommand::RevokeRefreshTokensForPrincipal {
+            tenant_id: tenant_id.to_string(),
+            principal_id: principal_id.to_string(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn purge_expired_refresh_tokens(
+    port: &dyn Propose,
+    before_secs: i64,
+) -> StoreResult<u64> {
+    count_of(port, MetaCommand::PurgeExpiredRefreshTokens { before_secs }).await
+}
+
+pub(crate) async fn claim_jti(
+    port: &dyn Propose,
+    issuer: &str,
+    jti: &str,
+    until: i64,
+    now_secs: i64,
+) -> StoreResult<JtiClaim> {
+    // A write decided at apply, never a read of any replica's record: the
+    // log orders concurrent claims, and the record outlives restarts and
+    // leader changes. Below level 58 the proposal is refused, so the
+    // exchange is too.
+    match port
+        .propose(MetaCommand::ClaimJti {
+            issuer: issuer.to_string(),
+            jti: jti.to_string(),
+            until,
+            now_secs,
+        })
+        .await?
+    {
+        MetaResponse::JtiClaim { claim } => Ok(claim),
+        _ => Err(unexpected_shape("jti claim")),
+    }
+}
+
+pub(crate) async fn revoke_principals(
+    port: &dyn Propose,
+    tenant_id: &str,
+    principal_ids: Vec<String>,
+    revoked_at: i64,
+) -> StoreResult<()> {
+    unit(
+        port,
+        MetaCommand::RevokePrincipals {
+            tenant_id: tenant_id.to_string(),
+            principal_ids,
+            revoked_at,
+            assertions: false,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn revoke_principals_explicitly(
+    port: &dyn Propose,
+    tenant_id: &str,
+    principal_ids: Vec<String>,
+    revoked_at: i64,
+) -> StoreResult<()> {
+    // Below the level a member would drop the assertion cutoff, so the
+    // revocation is the one older builds write.
+    let assertions = port.group_level().await? >= ASSERTION_CUTOFF_LEVEL;
+    unit(
+        port,
+        MetaCommand::RevokePrincipals {
+            tenant_id: tenant_id.to_string(),
+            principal_ids,
+            revoked_at,
+            assertions,
+        },
+    )
+    .await
 }

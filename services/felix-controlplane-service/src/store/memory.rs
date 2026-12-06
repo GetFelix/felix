@@ -1313,6 +1313,210 @@ impl ControlPlaneStore for InMemoryStore {
     }
 }
 
+impl InMemoryStore {
+    pub(crate) async fn apply_upsert_idp_issuer(
+        &self,
+        tenant_id: &str,
+        issuer: IdpIssuerConfig,
+    ) -> StoreResult<()> {
+        auth::upsert_idp_issuer(self, tenant_id, issuer).await
+    }
+
+    pub(crate) async fn apply_delete_idp_issuer(
+        &self,
+        tenant_id: &str,
+        issuer: &str,
+    ) -> StoreResult<()> {
+        auth::delete_idp_issuer(self, tenant_id, issuer).await
+    }
+
+    pub(crate) async fn apply_add_rbac_policy(
+        &self,
+        tenant_id: &str,
+        policy: PolicyRule,
+    ) -> StoreResult<()> {
+        auth::add_rbac_policy(self, tenant_id, policy).await
+    }
+
+    pub(crate) async fn apply_add_rbac_grouping(
+        &self,
+        tenant_id: &str,
+        grouping: GroupingRule,
+    ) -> StoreResult<()> {
+        auth::add_rbac_grouping(self, tenant_id, grouping).await
+    }
+
+    pub(crate) async fn apply_remove_rbac_policy(
+        &self,
+        tenant_id: &str,
+        policy: PolicyRule,
+    ) -> StoreResult<()> {
+        auth::remove_rbac_policy(self, tenant_id, &policy).await
+    }
+
+    pub(crate) async fn apply_remove_rbac_grouping(
+        &self,
+        tenant_id: &str,
+        grouping: GroupingRule,
+    ) -> StoreResult<()> {
+        auth::remove_rbac_grouping(self, tenant_id, &grouping).await
+    }
+
+    pub(crate) async fn apply_change_auth(
+        &self,
+        tenant_id: &str,
+        change: crate::store::AuthChange,
+        revocation: Option<crate::store::Revocation>,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        if revocation.is_some() {
+            Faults::take(&self.faults.revocation_writes)?;
+        }
+        auth::change_auth(self, tenant_id, change).await?;
+        // Nothing below can fail, so the pair is all or nothing.
+        if let Some(revocation) = revocation {
+            revocations::revoke_principals(
+                self,
+                tenant_id,
+                revocation.principal_ids,
+                revocation.revoked_at,
+                false,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_stage_signing_key(
+        &self,
+        tenant_id: &str,
+        key: SigningKey,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::stage_signing_key(self, tenant_id, key).await
+    }
+
+    pub(crate) async fn apply_activate_signing_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::activate_signing_key(self, tenant_id, kid).await
+    }
+
+    pub(crate) async fn apply_retire_signing_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::retire_signing_key(self, tenant_id, kid).await
+    }
+
+    pub(crate) async fn apply_set_tenant_signing_keys(
+        &self,
+        tenant_id: &str,
+        keys: TenantSigningKeys,
+    ) -> StoreResult<()> {
+        auth::set_tenant_signing_keys(self, tenant_id, keys).await
+    }
+
+    pub(crate) async fn apply_set_tenant_auth_bootstrapped(
+        &self,
+        tenant_id: &str,
+        bootstrapped: bool,
+    ) -> StoreResult<()> {
+        auth::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
+    }
+
+    pub(crate) async fn apply_seed_rbac_policies_and_groupings(
+        &self,
+        tenant_id: &str,
+        policies: Vec<PolicyRule>,
+        groupings: Vec<GroupingRule>,
+    ) -> StoreResult<()> {
+        auth::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
+    }
+
+    pub(crate) async fn apply_bootstrap_tenant_auth(
+        &self,
+        tenant_id: &str,
+        seed: crate::store::TenantAuthSeed,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::bootstrap_tenant_auth(self, tenant_id, seed).await
+    }
+
+    pub(crate) async fn apply_insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.refresh_writes)?;
+        refresh_tokens::insert_refresh_token(self, token).await
+    }
+
+    pub(crate) async fn apply_take_refresh_token(
+        &self,
+        tenant_id: &str,
+        token_id: &str,
+        now_secs: i64,
+    ) -> StoreResult<RefreshTokenTake> {
+        refresh_tokens::take_refresh_token(self, tenant_id, token_id, now_secs).await
+    }
+
+    pub(crate) async fn apply_rotate_refresh_token(
+        &self,
+        tenant_id: &str,
+        token_id: &str,
+        now_secs: i64,
+        next: RefreshToken,
+    ) -> StoreResult<RefreshTokenTake> {
+        #[cfg(test)]
+        Faults::take(&self.faults.refresh_writes)?;
+        refresh_tokens::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
+    }
+
+    pub(crate) async fn apply_revoke_refresh_family(
+        &self,
+        tenant_id: &str,
+        family_id: &str,
+    ) -> StoreResult<u64> {
+        refresh_tokens::revoke_refresh_family(self, tenant_id, family_id).await
+    }
+
+    pub(crate) async fn apply_revoke_refresh_tokens_for_principal(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+    ) -> StoreResult<u64> {
+        refresh_tokens::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
+    }
+
+    pub(crate) async fn apply_purge_expired_refresh_tokens(
+        &self,
+        before_secs: i64,
+    ) -> StoreResult<u64> {
+        refresh_tokens::purge_expired_refresh_tokens(self, before_secs).await
+    }
+
+    pub(crate) async fn apply_revoke_principals(
+        &self,
+        tenant_id: &str,
+        principal_ids: Vec<String>,
+        revoked_at: i64,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.revocation_writes)?;
+        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, false).await
+    }
+
+    pub(crate) async fn apply_revoke_principals_explicitly(
+        &self,
+        tenant_id: &str,
+        principal_ids: Vec<String>,
+        revoked_at: i64,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.revocation_writes)?;
+        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, true).await
+    }
+}
+
 #[async_trait]
 impl AuthStore for InMemoryStore {
     async fn list_idp_issuers(&self, tenant_id: &str) -> StoreResult<Vec<IdpIssuerConfig>> {
@@ -1320,11 +1524,11 @@ impl AuthStore for InMemoryStore {
     }
 
     async fn upsert_idp_issuer(&self, tenant_id: &str, issuer: IdpIssuerConfig) -> StoreResult<()> {
-        auth::upsert_idp_issuer(self, tenant_id, issuer).await
+        writes::upsert_idp_issuer(self, tenant_id, issuer).await
     }
 
     async fn delete_idp_issuer(&self, tenant_id: &str, issuer: &str) -> StoreResult<()> {
-        auth::delete_idp_issuer(self, tenant_id, issuer).await
+        writes::delete_idp_issuer(self, tenant_id, issuer).await
     }
 
     async fn list_rbac_policies(&self, tenant_id: &str) -> StoreResult<Vec<PolicyRule>> {
@@ -1354,15 +1558,15 @@ impl AuthStore for InMemoryStore {
     }
 
     async fn add_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        auth::add_rbac_policy(self, tenant_id, policy).await
+        writes::add_rbac_policy(self, tenant_id, policy).await
     }
 
     async fn add_rbac_grouping(&self, tenant_id: &str, grouping: GroupingRule) -> StoreResult<()> {
-        auth::add_rbac_grouping(self, tenant_id, grouping).await
+        writes::add_rbac_grouping(self, tenant_id, grouping).await
     }
 
     async fn remove_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        auth::remove_rbac_policy(self, tenant_id, &policy).await
+        writes::remove_rbac_policy(self, tenant_id, policy).await
     }
 
     async fn remove_rbac_grouping(
@@ -1370,7 +1574,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         grouping: GroupingRule,
     ) -> StoreResult<()> {
-        auth::remove_rbac_grouping(self, tenant_id, &grouping).await
+        writes::remove_rbac_grouping(self, tenant_id, grouping).await
     }
 
     async fn change_auth(
@@ -1379,23 +1583,7 @@ impl AuthStore for InMemoryStore {
         change: crate::store::AuthChange,
         revocation: Option<crate::store::Revocation>,
     ) -> StoreResult<()> {
-        #[cfg(test)]
-        if revocation.is_some() {
-            Faults::take(&self.faults.revocation_writes)?;
-        }
-        auth::change_auth(self, tenant_id, change).await?;
-        // Nothing below can fail, so the pair is all or nothing.
-        if let Some(revocation) = revocation {
-            revocations::revoke_principals(
-                self,
-                tenant_id,
-                revocation.principal_ids,
-                revocation.revoked_at,
-                false,
-            )
-            .await?;
-        }
-        Ok(())
+        writes::change_auth(self, tenant_id, change, revocation).await
     }
 
     async fn get_tenant_signing_keys(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
@@ -1407,7 +1595,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         key: SigningKey,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::stage_signing_key(self, tenant_id, key).await
+        writes::stage_signing_key(self, tenant_id, key).await
     }
 
     async fn activate_signing_key(
@@ -1415,7 +1603,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         kid: &str,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::activate_signing_key(self, tenant_id, kid).await
+        writes::activate_signing_key(self, tenant_id, kid).await
     }
 
     async fn retire_signing_key(
@@ -1423,7 +1611,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         kid: &str,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::retire_signing_key(self, tenant_id, kid).await
+        writes::retire_signing_key(self, tenant_id, kid).await
     }
 
     async fn set_tenant_signing_keys(
@@ -1431,7 +1619,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         keys: TenantSigningKeys,
     ) -> StoreResult<()> {
-        auth::set_tenant_signing_keys(self, tenant_id, keys).await
+        writes::set_tenant_signing_keys(self, tenant_id, keys).await
     }
 
     async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
@@ -1443,7 +1631,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         bootstrapped: bool,
     ) -> StoreResult<()> {
-        auth::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
+        writes::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
     }
 
     async fn ensure_signing_key_current(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
@@ -1456,7 +1644,7 @@ impl AuthStore for InMemoryStore {
         policies: Vec<PolicyRule>,
         groupings: Vec<GroupingRule>,
     ) -> StoreResult<()> {
-        auth::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
+        writes::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
     }
 
     async fn bootstrap_tenant_auth(
@@ -1464,13 +1652,11 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         seed: crate::store::TenantAuthSeed,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::bootstrap_tenant_auth(self, tenant_id, seed).await
+        writes::bootstrap_tenant_auth(self, tenant_id, seed).await
     }
 
     async fn insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
-        #[cfg(test)]
-        Faults::take(&self.faults.refresh_writes)?;
-        refresh_tokens::insert_refresh_token(self, token).await
+        writes::insert_refresh_token(self, token).await
     }
 
     async fn take_refresh_token(
@@ -1479,7 +1665,7 @@ impl AuthStore for InMemoryStore {
         token_id: &str,
         now_secs: i64,
     ) -> StoreResult<RefreshTokenTake> {
-        refresh_tokens::take_refresh_token(self, tenant_id, token_id, now_secs).await
+        writes::take_refresh_token(self, tenant_id, token_id, now_secs).await
     }
 
     async fn peek_refresh_token(
@@ -1497,13 +1683,11 @@ impl AuthStore for InMemoryStore {
         now_secs: i64,
         next: RefreshToken,
     ) -> StoreResult<RefreshTokenTake> {
-        #[cfg(test)]
-        Faults::take(&self.faults.refresh_writes)?;
-        refresh_tokens::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
+        writes::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
     }
 
     async fn revoke_refresh_family(&self, tenant_id: &str, family_id: &str) -> StoreResult<u64> {
-        refresh_tokens::revoke_refresh_family(self, tenant_id, family_id).await
+        writes::revoke_refresh_family(self, tenant_id, family_id).await
     }
 
     async fn revoke_refresh_tokens_for_principal(
@@ -1511,11 +1695,11 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         principal_id: &str,
     ) -> StoreResult<u64> {
-        refresh_tokens::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
+        writes::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
     }
 
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
-        refresh_tokens::purge_expired_refresh_tokens(self, before_secs).await
+        writes::purge_expired_refresh_tokens(self, before_secs).await
     }
 
     async fn claim_jti(
@@ -1531,7 +1715,7 @@ impl AuthStore for InMemoryStore {
         if issued_at < self.started_at {
             return Ok(JtiClaim::Replayed);
         }
-        Ok(self.apply_claim_jti(issuer, jti, until, now_secs).await)
+        writes::claim_jti(self, issuer, jti, until, now_secs).await
     }
 
     async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
@@ -1544,9 +1728,7 @@ impl AuthStore for InMemoryStore {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()> {
-        #[cfg(test)]
-        Faults::take(&self.faults.revocation_writes)?;
-        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, false).await
+        writes::revoke_principals(self, tenant_id, principal_ids, revoked_at).await
     }
 
     async fn revoke_principals_explicitly(
@@ -1555,9 +1737,7 @@ impl AuthStore for InMemoryStore {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()> {
-        #[cfg(test)]
-        Faults::take(&self.faults.revocation_writes)?;
-        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, true).await
+        writes::revoke_principals_explicitly(self, tenant_id, principal_ids, revoked_at).await
     }
 
     async fn principal_cutoffs(
