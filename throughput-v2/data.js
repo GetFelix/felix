@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796570058664,
+  "lastUpdate": 1796570773505,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82264,6 +82264,58 @@ window.BENCHMARK_DATA = {
             "range": "9381.95",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1301023.59\nmean: 1300475.75\nstdev: 9381.95\ncv: 0.72%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "807fa30c426dc30f81443accf3e51ccef2e416ab",
+          "message": "test_support: answer lease reads like a memory group, move durable and cache lease tests to Raft (#3713)\n\n* shards: delete the write fence's gates, the shard guard and the servable set (Refs #3361)\n\nProduction never opened a gate or filled the servable set, so every\nguard was None and admit always refused. enter and answer stay as the\nmemory-group lease mapping. Tests that drove the dead hybrid cluster\npath are dropped or ported to a router-less broker.\n\nSpec-Unaffected\n\n* shards: serve the ported tests through a stand-in engine, and update the fence docs (Refs #3361)\n\nTests that need a served shard now get one from an engine stand-in\ninstead of the deleted servable set. Docs drop the gates, the servable\nset and the empty skipped list.\n\nSpec-Unaffected\n\n* docs: drop the stale fence claims, add a forwarded-write lease test (Refs #3361)\n\nSpec-Unaffected\n\n* Record that the TLA+ models are unaffected\n\nSpec-Unaffected: only Rust code and docs change, plus one comment in FelixRaftSwitch.tla. The deleted fence gates were never live (every guard was None and the servable set was always empty), so the modelled behaviour does not change.\n\n* test_support: the stand-in engine answers lease reads like a memory group, and the lease tests for durable shards and caches move to Raft\n\nThe stand-in answered memory_reads for every led key. It now answers only for in-memory stream shards, and can answer NoGroup or Stopped, as shards/raft/memory.rs does. The lease tests that passed on a durable stream or cache through it are replaced by tests on the Raft paths (a member that does not lead refuses cache, counter and group operations), and the subscribe and watch lapse tests use an in-memory shard. A new test covers the memory group's not-ready refusal.\n\nSpec-Unaffected: test-only change\n\n* test_support: the router-only stand-in serves only the in-memory stream; sharper Raft lease-replacement assertions\n\nSpec-Unaffected: test-only change\n\n* docs: point the lease and memory-group citations at the tests and lines that exist\n\n* docs: cite the Raft tests that refuse cache, counter and group operations without leadership\n\n* docs: say what a Raft member that does not lead answers, and have the cited tests assert it\n\n* test: the integration stand-in answers memory reads for the streams each test names\n\nIt answered only a stream called \"events\", which no integration test uses,\nso the in-memory \"orders\" stream of cross_broker_forwarding was refused as\nnot served, and the shard_streams publish tests lost their admission too.",
+          "timestamp": "2026-12-06T15:19:04Z",
+          "tree_id": "47516ee58ac2ff849649e290ffdf0ca284237b0d",
+          "url": "https://github.com/GetFelix/felix/commit/807fa30c426dc30f81443accf3e51ccef2e416ab"
+        },
+        "date": 1796570772984,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 511967.76,
+            "range": "29448.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 511967.76\nmean: 508292.58\nstdev: 29448.35\ncv: 5.79%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 511967.76,
+            "range": "29448.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 511967.76\nmean: 508292.58\nstdev: 29448.35\ncv: 5.79%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130527.91,
+            "range": "1060.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130527.91\nmean: 130906.05\nstdev: 1060.31\ncv: 0.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1305279.07,
+            "range": "10603.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1305279.07\nmean: 1309060.51\nstdev: 10603.11\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
