@@ -534,6 +534,11 @@ its index, so index bounds still cover offsets.
    here: the `skipped_before` counts and their tests, the Kafka trailing-run
    test, and the `docs/protocol.md` and `docs/storage-format.md` text on
    skipped offsets.
+   Decided: the fixes that change no value land first, while every entry
+   still takes one offset. The commit table counts offsets entry by entry
+   instead of deriving them from the index, every wait on the apply is
+   keyed by offset, and a conditional is decided at the entry's base
+   offset. The switch itself follows in its own PR.
 5. **Re-form and restore in offsets.** Every bound in "Re-form and restore
    start in both numbers": `raft_copy/vouch.rs`, `raft-reserved` in
    offsets, the epoch's first offset and lost range, the restore time line

@@ -185,15 +185,15 @@ impl EntryCodec<ShardTypes> for ShardCodec {
         })
     }
 
-    fn blank_at(&self, data: &Command, index: u64) -> bool {
-        let blank = data.blank_at(index);
+    fn blank_at(&self, data: &Command, offset: u64) -> bool {
+        let blank = data.blank_at(offset);
         // Only the leader's own append of a proposed command carries a
         // token, and the propose task sends every conditional batch with a
         // log-id precondition. A blank here means that check let through a
         // write that misses its offset. Counted once per batch, at its first
         // piece, which a blanked batch always has.
         if blank && data.written.is_some() && data.cond.is_none_or(|cond| cond.position == 0) {
-            backstop_blanked(data, index);
+            backstop_blanked(data, offset);
         }
         blank
     }

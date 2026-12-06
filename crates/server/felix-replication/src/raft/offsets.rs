@@ -8,6 +8,17 @@
 
 use felix_storage::log::Offset;
 
+use super::commit::Holds;
+
+/// How many offsets an applied entry holding `holds` takes. One for every
+/// entry while a count-0 entry still advances the offset by one; the step
+/// that lets an offset differ from its index makes an entry that holds no
+/// record take none. Every member applies the same entries, so every member
+/// counts the same offsets.
+pub(crate) fn taken(_holds: Holds) -> u64 {
+    1
+}
+
 /// The offset after the entry at `index`: its next entry's base offset, and
 /// one past a read that must include it.
 pub fn after(index: u64) -> Offset {
@@ -18,6 +29,13 @@ pub fn after(index: u64) -> Offset {
 /// `None` for an `end` of 0, which has no entry below it.
 pub fn entry_below(end: Offset) -> Option<u64> {
     end.checked_sub(1)
+}
+
+/// The base offset of the entry at `index` in a log that starts with no
+/// snapshot below it: a group's first entries, where the first offset is the
+/// first index.
+pub(crate) fn genesis_offset(index: u64) -> Offset {
+    index
 }
 
 /// The index an entry must have to land at `offset`.

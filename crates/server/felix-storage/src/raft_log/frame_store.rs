@@ -857,6 +857,12 @@ impl FrameStore {
         RaftStore::base_offset(self)
     }
 
+    /// The offset after the entry at `index`, which the log holds and has
+    /// not cut.
+    pub fn next_offset_after(&self, index: u64) -> Offset {
+        RaftStore::next_offset_after(self, index)
+    }
+
     /// Whether the log was closed.
     pub fn is_closed(&self) -> bool {
         RaftStore::is_closed(self)

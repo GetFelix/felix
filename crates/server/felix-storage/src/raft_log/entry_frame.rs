@@ -40,7 +40,8 @@ where
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
     K: EntryCodec<C>,
 {
-    let (record, generation) = record_from_entry::<C, K>(codec, entry, timestamp_micros)?;
+    let (record, generation) =
+        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros)?;
     frame_from_record(record, generation, entry.log_id.index, base_offset)
 }
 

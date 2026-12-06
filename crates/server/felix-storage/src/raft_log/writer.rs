@@ -269,7 +269,11 @@ where
                 )));
             }
             next = Some(index + 1);
-            let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, now)?;
+            // Decided at the index, which is the base offset while every
+            // entry takes one offset. Must move to the derived base offset
+            // before an entry can take none.
+            let (record, generation) =
+                record_from_entry::<C, K>(&shared.codec, &entry, index, now)?;
             let bytes = record_header
                 + record.payload.len() as u64
                 + record
