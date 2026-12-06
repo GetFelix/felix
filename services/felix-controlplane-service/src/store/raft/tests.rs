@@ -2966,15 +2966,15 @@ fn a_cache_proposal_always_flags_its_entry() {
         incarnation: 0,
         ..proposed.clone()
     };
-    assert!(RaftStore::caches_decide_at(
+    assert!(crate::store::propose::caches_decide_at(
         13,
         std::slice::from_ref(&proposed)
     ));
-    assert!(!RaftStore::caches_decide_at(
+    assert!(!crate::store::propose::caches_decide_at(
         13,
         std::slice::from_ref(&unproposed)
     ));
-    assert!(RaftStore::caches_decide_at(
+    assert!(crate::store::propose::caches_decide_at(
         14,
         std::slice::from_ref(&unproposed)
     ));

@@ -433,6 +433,15 @@ impl InMemoryStore {
         delete_fences::stopped(self, node_id, kind, key, incarnation).await
     }
 
+    /// [`ControlPlaneStore::patch_cache`] as applied.
+    pub(crate) async fn apply_patch_cache(
+        &self,
+        key: &CacheKey,
+        patch: CachePatchRequest,
+    ) -> StoreResult<Cache> {
+        caches::patch_cache(self, key, patch).await
+    }
+
     /// [`ControlPlaneStore::delete_cache`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_cache(
         &self,
@@ -711,7 +720,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_stream(&self, stream: Stream) -> StoreResult<Stream> {
-        streams::create_stream(self, stream, Decide::Here).await
+        writes::create_stream(self, stream).await
     }
 
     async fn patch_stream(
@@ -719,11 +728,11 @@ impl ControlPlaneStore for InMemoryStore {
         key: &StreamKey,
         patch: StreamPatchRequest,
     ) -> StoreResult<Stream> {
-        streams::patch_stream(self, key, patch, true).await
+        writes::patch_stream(self, key, patch).await
     }
 
     async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        streams::delete_stream(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_stream(self, key).await
     }
 
     async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
@@ -737,7 +746,7 @@ impl ControlPlaneStore for InMemoryStore {
         key: &StreamKey,
         incarnation: u64,
     ) -> StoreResult<bool> {
-        Ok(delete_fences::stopped(self, node_id, kind, key, incarnation).await)
+        writes::record_stream_stopped(self, node_id, kind, key, incarnation).await
     }
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
@@ -770,15 +779,15 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_cache(&self, cache: Cache) -> StoreResult<Cache> {
-        caches::create_cache(self, cache, Decide::Here).await
+        writes::create_cache(self, cache).await
     }
 
     async fn patch_cache(&self, key: &CacheKey, patch: CachePatchRequest) -> StoreResult<Cache> {
-        caches::patch_cache(self, key, patch).await
+        writes::patch_cache(self, key, patch).await
     }
 
     async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        caches::delete_cache(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_cache(self, key).await
     }
 
     async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
@@ -806,7 +815,7 @@ impl ControlPlaneStore for InMemoryStore {
         streams: Vec<Stream>,
         caches: Vec<Cache>,
     ) -> StoreResult<(Vec<Stream>, Vec<Cache>)> {
-        resources::create_resources(self, streams, caches, Decide::Here).await
+        writes::create_resources(self, streams, caches).await
     }
 
     async fn register_node(&self, node: Node) -> StoreResult<Node> {

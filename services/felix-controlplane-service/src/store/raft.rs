@@ -78,7 +78,7 @@ const ASSERTION_CUTOFF_LEVEL: u16 = 53;
 
 /// The metadata level whose members advance the placement token when a
 /// stream's consistency or durability changes (#1253).
-const PATCH_FENCE_LEVEL: u16 = 19;
+pub(crate) const PATCH_FENCE_LEVEL: u16 = 19;
 
 /// The metadata level whose members store the storage identity each member of
 /// a shard's set registered with, on the assignment (#1009 S8).
@@ -90,7 +90,7 @@ const MEMBER_STORAGE_LEVEL: u16 = 22;
 const LEARNER_LEVEL: u16 = 23;
 
 /// The metadata level whose members store a stream's MQTT mount (#1690).
-const MOUNT_LEVEL: u16 = 24;
+pub(crate) const MOUNT_LEVEL: u16 = 24;
 
 /// The metadata level whose members store the ballot a leader's refusal
 /// carries and name it past that ballot (#1951).
@@ -106,7 +106,7 @@ const PLACED_LEVEL: u16 = 31;
 
 /// The metadata level whose members record the group's identity, and refuse
 /// stream and cache creates until it is recorded.
-const IDENTITY_LEVEL: u16 = 32;
+pub(crate) const IDENTITY_LEVEL: u16 = 32;
 
 /// The metadata level whose members keep each broker's root sequence
 /// (`ControlPlaneStore::root_sequence`).
@@ -195,7 +195,7 @@ pub(crate) const RAFT_LEADER_LEVEL: u16 = 52;
 pub(crate) const TARGET_COUNTER_LEVEL: u16 = 50;
 
 use crate::store::memory::InMemoryStore;
-use crate::store::propose::{Propose, decides_at, takes_shards_at, unexpected_shape};
+use crate::store::propose::{Propose, unexpected_shape};
 use crate::store::raft::command::{
     MetaCommand, MetaError, MetaResponse, decode_result, encode_command,
 };
@@ -240,6 +240,12 @@ impl Propose for RaftStore {
     }
     async fn propose_at(&self, level: u16, command: MetaCommand) -> StoreResult<MetaResponse> {
         RaftStore::propose_at(self, level, command).await
+    }
+    async fn needs_identity(&self, level: u16) -> StoreResult<bool> {
+        RaftStore::needs_identity(self, level).await
+    }
+    fn stamps_incarnations(&self) -> bool {
+        true
     }
 }
 
@@ -323,20 +329,6 @@ impl RaftStore {
         ))
     }
 
-    /// A mount is refused below [`MOUNT_LEVEL`] rather than dropped: a member
-    /// that does not know the field would store the stream unmounted, and its
-    /// copy would differ from the rest. Checked before anything is proposed.
-    fn require_mount_level(level: u16, mounting: bool) -> StoreResult<()> {
-        if mounting && level < MOUNT_LEVEL {
-            return Err(StoreError::Conflict(format!(
-                "a mount needs every control-plane member at metadata version {MOUNT_LEVEL}, \
-                 but the group is at {level}; {}",
-                crate::store::UPGRADE_HINT
-            )));
-        }
-        Ok(())
-    }
-
     /// Without the level an older member would drop the map and diverge, so
     /// the promoted leader's fence falls back to counting every answer, as
     /// before identities. Cleared before proposing.
@@ -381,15 +373,9 @@ impl RaftStore {
 
     #[cfg(test)]
     async fn deletes_take_shards(&self) -> bool {
-        self.group_level().await.is_ok_and(takes_shards_at)
-    }
-
-    /// [`Self::decides_at`] for an entry creating `caches`. A cache proposal
-    /// is a level-14 field, so an entry carrying one always decides from it,
-    /// and the level gate refuses it below 14 rather than sending it as an
-    /// older entry that would store the cache at 0.
-    fn caches_decide_at(level: u16, caches: &[Cache]) -> bool {
-        decides_at(level) || caches.iter().any(|cache| cache.incarnation != 0)
+        self.group_level()
+            .await
+            .is_ok_and(crate::store::propose::takes_shards_at)
     }
 
     /// Propose one command and decode its outcome. A command newer than
@@ -567,29 +553,8 @@ impl ControlPlaneStore for RaftStore {
         self.local()?.get_stream(key).await
     }
 
-    async fn create_stream(&self, mut stream: Stream) -> StoreResult<Stream> {
-        let level = self.group_level().await?;
-        Self::require_mount_level(level, stream.mount.is_some())?;
-        let needs_identity = self.needs_identity(level).await?;
-        let incarnations = decides_at(level);
-        if incarnations && stream.incarnation == 0 {
-            stream.incarnation = crate::model::proposed_incarnation();
-        }
-        match self
-            .propose_at(
-                level,
-                MetaCommand::CreateStream {
-                    stream,
-                    incarnations,
-                    names: level >= DELETED_NAMES_LEVEL,
-                    needs_identity,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Stream { stream } => Ok(stream),
-            _ => Err(unexpected_shape("stream")),
-        }
+    async fn create_stream(&self, stream: Stream) -> StoreResult<Stream> {
+        writes::create_stream(self, stream).await
     }
 
     async fn patch_stream(
@@ -597,42 +562,11 @@ impl ControlPlaneStore for RaftStore {
         key: &StreamKey,
         patch: StreamPatchRequest,
     ) -> StoreResult<Stream> {
-        // Only where it can matter, so other patches stay at level 0.
-        let level = self.group_level().await?;
-        Self::require_mount_level(level, patch.mount.is_some())?;
-        let fence =
-            (patch.consistency.is_some() || patch.durable.is_some()) && level >= PATCH_FENCE_LEVEL;
-        match self
-            .propose_at(
-                level,
-                MetaCommand::PatchStream {
-                    key: key.clone(),
-                    patch,
-                    fence,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Stream { stream } => Ok(stream),
-            _ => Err(unexpected_shape("stream")),
-        }
+        writes::patch_stream(self, key, patch).await
     }
 
     async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        let level = self.group_level().await?;
-        self.propose_at(
-            level,
-            MetaCommand::DeleteStream {
-                key: key.clone(),
-                take_reports: takes_shards_at(level),
-                incarnations: decides_at(level),
-                unassign: level >= SHARD_RENEWAL_LEVEL,
-                names: level >= DELETED_NAMES_LEVEL,
-                fence: level >= STREAM_FENCE_LEVEL,
-            },
-        )
-        .await
-        .map(|_| ())
+        writes::delete_stream(self, key).await
     }
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
@@ -659,16 +593,7 @@ impl ControlPlaneStore for RaftStore {
         key: &StreamKey,
         incarnation: u64,
     ) -> StoreResult<bool> {
-        let command = MetaCommand::RecordStreamStopped {
-            node_id: node_id.to_string(),
-            kind,
-            key: key.clone(),
-            incarnation,
-        };
-        match self.propose(command).await? {
-            MetaResponse::StreamStopped { fenced } => Ok(fenced),
-            _ => Err(unexpected_shape("stream stopped")),
-        }
+        writes::record_stream_stopped(self, node_id, kind, key, incarnation).await
     }
 
     async fn stream_tombstones(&self) -> StoreResult<Vec<crate::model::StreamTombstone>> {
@@ -698,58 +623,16 @@ impl ControlPlaneStore for RaftStore {
         self.local()?.get_cache(key).await
     }
 
-    async fn create_cache(&self, mut cache: Cache) -> StoreResult<Cache> {
-        let level = self.group_level().await?;
-        let needs_identity = self.needs_identity(level).await?;
-        let incarnations = Self::caches_decide_at(level, std::slice::from_ref(&cache));
-        if incarnations && cache.incarnation == 0 {
-            cache.incarnation = crate::model::proposed_incarnation();
-        }
-        match self
-            .propose_at(
-                level,
-                MetaCommand::CreateCache {
-                    cache,
-                    incarnations,
-                    names: level >= DELETED_NAMES_LEVEL,
-                    needs_identity,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Cache { cache } => Ok(cache),
-            _ => Err(unexpected_shape("cache")),
-        }
+    async fn create_cache(&self, cache: Cache) -> StoreResult<Cache> {
+        writes::create_cache(self, cache).await
     }
 
     async fn patch_cache(&self, key: &CacheKey, patch: CachePatchRequest) -> StoreResult<Cache> {
-        match self
-            .propose(MetaCommand::PatchCache {
-                key: key.clone(),
-                patch,
-            })
-            .await?
-        {
-            MetaResponse::Cache { cache } => Ok(cache),
-            _ => Err(unexpected_shape("cache")),
-        }
+        writes::patch_cache(self, key, patch).await
     }
 
     async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        let level = self.group_level().await?;
-        self.propose_at(
-            level,
-            MetaCommand::DeleteCache {
-                key: key.clone(),
-                take_reports: takes_shards_at(level),
-                incarnations: decides_at(level),
-                unassign: level >= SHARD_RENEWAL_LEVEL,
-                names: level >= DELETED_NAMES_LEVEL,
-                fence: level >= STREAM_FENCE_LEVEL,
-            },
-        )
-        .await
-        .map(|_| ())
+        writes::delete_cache(self, key).await
     }
 
     async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
@@ -777,57 +660,7 @@ impl ControlPlaneStore for RaftStore {
         streams: Vec<Stream>,
         caches: Vec<Cache>,
     ) -> StoreResult<(Vec<Stream>, Vec<Cache>)> {
-        let level = self.group_level().await?;
-        Self::require_mount_level(level, streams.iter().any(|s| s.mount.is_some()))?;
-        let needs_identity = self.needs_identity(level).await?;
-        let incarnations = Self::caches_decide_at(level, &caches);
-        let (mut streams, mut caches) = (streams, caches);
-        if incarnations {
-            for stream in streams.iter_mut().filter(|s| s.incarnation == 0) {
-                stream.incarnation = crate::model::proposed_incarnation();
-            }
-            for cache in caches.iter_mut().filter(|c| c.incarnation == 0) {
-                cache.incarnation = crate::model::proposed_incarnation();
-            }
-        }
-        // Before a finalize, everything in the batch is stored at 0, and the
-        // answer leaves out what has none.
-        let at_zero = |caches: Vec<Cache>| {
-            caches
-                .into_iter()
-                .map(|cache| Cache {
-                    incarnation: 0,
-                    ..cache
-                })
-                .collect::<Vec<_>>()
-        };
-        match self
-            .propose_at(
-                level,
-                MetaCommand::CreateResources {
-                    streams: streams.clone(),
-                    caches: caches.clone(),
-                    incarnations,
-                    names: level >= DELETED_NAMES_LEVEL,
-                    needs_identity,
-                },
-            )
-            .await?
-        {
-            MetaResponse::Resources { streams, caches } => Ok((streams, caches)),
-            MetaResponse::Streams { streams } => Ok((streams, at_zero(caches))),
-            MetaResponse::Unit => Ok((
-                streams
-                    .into_iter()
-                    .map(|stream| Stream {
-                        incarnation: 0,
-                        ..stream
-                    })
-                    .collect(),
-                at_zero(caches),
-            )),
-            _ => Err(unexpected_shape("streams")),
-        }
+        writes::create_resources(self, streams, caches).await
     }
 
     async fn takes_incarnation_proposals(&self) -> bool {

@@ -17,6 +17,10 @@ pub(crate) trait ApplyHooks: Send + Sync {
     fn raise_floor(&self, level: u16);
     /// Work the floor out again from the whole state, after it was replaced.
     async fn recompute_floor(&self);
+    /// What an entry's `incarnations` and `names` flags mean.
+    fn decide(&self, incarnations: bool, names: bool) -> Decide {
+        decide(incarnations, names)
+    }
 }
 
 /// A store with no group applies every command as the newest build does.
@@ -30,6 +34,11 @@ impl ApplyHooks for Standalone {
     fn node_reset(&self, _: Option<&str>) {}
     fn raise_floor(&self, _: u16) {}
     async fn recompute_floor(&self) {}
+    /// Incarnations and tombstones are settled here, from the finalizes as
+    /// they stand: nothing proposed them.
+    fn decide(&self, _: bool, _: bool) -> Decide {
+        Decide::Here
+    }
 }
 
 /// Whether an entry holds an unformed set and marks a group formed
@@ -111,7 +120,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .apply_delete_tenant(
                 &tenant_id,
                 cleanup(take_shards, unassign),
-                decide(incarnations, names),
+                hooks.decide(incarnations, names),
                 fence,
             )
             .await
@@ -133,7 +142,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .apply_delete_namespace(
                 &key,
                 cleanup(take_shards, unassign),
-                decide(incarnations, names),
+                hooks.decide(incarnations, names),
                 fence,
             )
             .await
@@ -147,7 +156,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         } => {
             require_identity(store, needs_identity).await?;
             store
-                .apply_create_stream(stream, decide(incarnations, names))
+                .apply_create_stream(stream, hooks.decide(incarnations, names))
                 .await
                 .map(|stream| MetaResponse::Stream { stream })
                 .map_err(Into::into)
@@ -168,7 +177,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .apply_delete_stream(
                 &key,
                 cleanup(take_reports, unassign),
-                decide(incarnations, names),
+                hooks.decide(incarnations, names),
                 fence,
             )
             .await
@@ -182,13 +191,13 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         } => {
             require_identity(store, needs_identity).await?;
             store
-                .apply_create_cache(cache, decide(incarnations, names))
+                .apply_create_cache(cache, hooks.decide(incarnations, names))
                 .await
                 .map(|cache| MetaResponse::Cache { cache })
                 .map_err(Into::into)
         }
         MetaCommand::PatchCache { key, patch } => store
-            .patch_cache(&key, patch)
+            .apply_patch_cache(&key, patch)
             .await
             .map(|cache| MetaResponse::Cache { cache })
             .map_err(Into::into),
@@ -203,7 +212,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             .apply_delete_cache(
                 &key,
                 cleanup(take_reports, unassign),
-                decide(incarnations, names),
+                hooks.decide(incarnations, names),
                 fence,
             )
             .await
@@ -234,7 +243,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
         } => {
             require_identity(store, needs_identity).await?;
             store
-                .apply_create_resources(streams, caches, decide(incarnations, names))
+                .apply_create_resources(streams, caches, hooks.decide(incarnations, names))
                 .await
                 .map(|(streams, caches)| {
                     if caches.iter().any(|cache| cache.incarnation != 0) {

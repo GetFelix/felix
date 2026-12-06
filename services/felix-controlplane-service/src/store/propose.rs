@@ -8,7 +8,8 @@ use crate::store::apply::{Standalone, apply};
 use crate::store::memory::InMemoryStore;
 use crate::store::raft::command::{MetaCommand, MetaResponse};
 use crate::store::raft::{
-    CACHE_INCARNATION_LEVEL, DELETED_NAMES_LEVEL, SHARD_RENEWAL_LEVEL, STREAM_FENCE_LEVEL,
+    CACHE_INCARNATION_LEVEL, DELETED_NAMES_LEVEL, MOUNT_LEVEL, SHARD_RENEWAL_LEVEL,
+    STREAM_FENCE_LEVEL,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -25,6 +26,12 @@ pub(crate) trait Propose: Send + Sync {
     /// `command` at a level the caller already read and built it from, so a
     /// refresh in between cannot gate it on another.
     async fn propose_at(&self, level: u16, command: MetaCommand) -> StoreResult<MetaResponse>;
+    /// Whether a create at `level` must carry the identity mark, so the
+    /// apply refuses it if it reaches the log before the group's record.
+    async fn needs_identity(&self, level: u16) -> StoreResult<bool>;
+    /// Whether creates carry the incarnation they propose. A store with no
+    /// log settles it at apply.
+    fn stamps_incarnations(&self) -> bool;
 }
 
 #[async_trait]
@@ -41,6 +48,14 @@ impl Propose for InMemoryStore {
         apply(self, &Standalone, command)
             .await
             .map_err(StoreError::from)
+    }
+
+    async fn needs_identity(&self, _level: u16) -> StoreResult<bool> {
+        Ok(false)
+    }
+
+    fn stamps_incarnations(&self) -> bool {
+        false
     }
 }
 
@@ -103,4 +118,26 @@ pub(crate) fn unexpected_shape(what: &'static str) -> StoreError {
     StoreError::Unexpected(anyhow::anyhow!(
         "raft response did not carry the expected {what}"
     ))
+}
+
+/// [`decides_at`] for an entry creating `caches`. A cache proposal
+/// is a level-14 field, so an entry carrying one always decides from it,
+/// and the level gate refuses it below 14 rather than sending it as an
+/// older entry that would store the cache at 0.
+pub(crate) fn caches_decide_at(level: u16, caches: &[crate::model::Cache]) -> bool {
+    decides_at(level) || caches.iter().any(|cache| cache.incarnation != 0)
+}
+
+/// A mount is refused below [`MOUNT_LEVEL`] rather than dropped: a member
+/// that does not know the field would store the stream unmounted, and its
+/// copy would differ from the rest. Checked before anything is proposed.
+pub(crate) fn require_mount_level(level: u16, mounting: bool) -> StoreResult<()> {
+    if mounting && level < MOUNT_LEVEL {
+        return Err(StoreError::Conflict(format!(
+            "a mount needs every control-plane member at metadata version {MOUNT_LEVEL}, \
+             but the group is at {level}; {}",
+            crate::store::UPGRADE_HINT
+        )));
+    }
+    Ok(())
 }
