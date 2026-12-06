@@ -7,7 +7,7 @@ use super::*;
 
 /// No other test opens this group, so no parallel cluster can consume the
 /// panic trigger, which is keyed on the group's log label.
-const GROUP: u32 = 3709;
+const GROUP: u32 = 77;
 
 /// **A panic in apply stops the member and says why.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17,7 +17,7 @@ async fn a_panic_in_apply_stops_the_member() {
     let committed = cluster.write(GROUP, b"before").await;
     cluster.committed_everywhere(GROUP, committed).await;
 
-    // The log label the test cluster opens group GROUP's logs under.
+    // The log label the test cluster opens the group's logs under.
     *machine::PANIC_NEXT_APPLY.lock() = Some(format!("t/ns/orders/{GROUP}"));
     let leader = cluster.elected(GROUP).await;
     let member = cluster
