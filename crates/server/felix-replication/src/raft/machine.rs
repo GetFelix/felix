@@ -437,9 +437,8 @@ async fn store(
     snapshots.install(stored).await.map(|_| ())
 }
 
-/// The snapshot a voter of a switch from the hybrid starts from: everything
-/// up to the base's entry applied, and `voters` as the membership, held at
-/// that entry.
+/// A snapshot at `base`'s entry with `voters` as the membership, for tests.
+#[cfg(test)]
 pub(crate) fn base_snapshot(
     base: LogPoint,
     voters: &std::collections::BTreeSet<super::types::MemberId>,

@@ -7322,12 +7322,10 @@ in memory, with one owner and no group.
 
 No running shard moves to Raft. There is no upgrade from 0.7 to 0.8, a 0.8
 cluster starts on empty directories, and the hybrid is gone
-([`hybrid-retirement.md`](hybrid-retirement.md)). Nothing in the broker
-service calls the in-place switch. Its pieces are still in the tree and are
-removed with the rest of the retirement: the seal order on the control
-plane, the seal messages, `disk_log::switch`, and `raft::switch::start_voter`
-(which starts a member from a base the hybrid recorded). Nothing here
-depends on them.
+([`hybrid-retirement.md`](hybrid-retirement.md)). The in-place switch
+(`disk_log::switch` and `raft::switch::start_voter`) is deleted. The seal
+order on the control plane and its seal messages are still there and
+are removed separately.
 
 ## Testing
 

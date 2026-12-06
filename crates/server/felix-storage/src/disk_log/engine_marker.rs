@@ -90,22 +90,8 @@ pub(crate) fn refuse_record_raft_log(dir: &Path) -> Result<()> {
     )))
 }
 
-/// Mark `dir`, which the hybrid wrote, as a Raft member's log that starts
-/// after the switch's base: generation `generation` at offset `offset`.
-///
-/// The caller has already written everything the member opens on (the
-/// purged id, the snapshot, the vote floor), so a marked directory is a
-/// started member and an unmarked one is redone from the start. The base
-/// is kept so a second start from another base is refused.
-#[cfg(feature = "raft")]
-pub(super) fn mark_switched(dir: &Path, generation: u64, offset: u64) -> Result<()> {
-    let mut bytes = RAFT.to_vec();
-    bytes.extend_from_slice(format!("base {generation} {offset}\n").as_bytes());
-    write(dir, &bytes)
-}
-
 /// The base a switched directory's member started from, as
-/// [`mark_switched`] wrote it: `None` for a directory not marked, or marked
+/// the switch wrote it: `None` for a directory not marked, or marked
 /// by [`claim_for_raft`].
 pub fn switched_base(dir: &Path, label: &str) -> Result<Option<(u64, u64)>> {
     Ok(read_marker(dir, label)?.flatten())
