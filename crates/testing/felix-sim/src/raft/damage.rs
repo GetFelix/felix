@@ -315,39 +315,36 @@ fn a_member_refuses_to_start_on_a_damaged_purged_or_snapshot_file() {
 /// lost without the open noticing.
 #[test]
 fn no_single_flipped_bit_of_either_file_starts_a_member() {
-    with_purged_group(12, |held, rng| async move {
-        let _ = rng;
+    with_purged_group(12, |held, mut rng| async move {
         let sim = held.sim;
         let victim = (0..sim.members.len())
             .find(|m| Some(*m) != sim.leader(0))
             .expect("a follower");
         sim.stop_for_repair(victim).await;
-        let dir = sim.dirs[victim].0.join(shard_dir(0));
         for file in FILES {
             let good = read_file(&sim, victim, file);
+            // The control: the bytes as written start the member, so a
+            // refusal below is the flipped bit and nothing else.
+            let opened = sim
+                .try_start(victim, &mut rng)
+                .await
+                .unwrap_or_else(|err| panic!("{file} as written did not start: {err:#}"));
+            opened.runtime.shutdown().await;
+            for log in &opened.logs {
+                let _ = log.close().await;
+            }
+            drop(opened.root.lock().take());
             for at in 0..good.len() {
                 let mut bytes = good.clone();
                 bytes[at] ^= 0x80;
                 write_file(&sim, victim, file, &bytes);
-                let opened = if file == "raft-purged" {
-                    FrameStore::open(
-                        &dir,
-                        "damaged",
-                        FrameStoreConfig::from(&LogConfig {
-                            raft_log: true,
-                            ..LogConfig::default()
-                        }),
-                    )
-                    .map(|_| ())
-                } else {
-                    felix_storage::raft_log::SnapshotStore::open(&dir)
-                        .map(|_| ())
-                        .map_err(Into::into)
-                };
-                assert!(
-                    opened.is_err(),
-                    "{file} with bit 7 of byte {at} flipped opened"
-                );
+                match sim.try_start(victim, &mut rng).await {
+                    Ok(_) => panic!("{file} with bit 7 of byte {at} flipped started a member"),
+                    Err(err) => assert!(
+                        format!("{err:#}").contains(file),
+                        "{file} with byte {at} flipped: the refusal does not name it: {err:#}"
+                    ),
+                }
             }
             write_file(&sim, victim, file, &good);
         }
