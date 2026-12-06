@@ -31,6 +31,9 @@ nightly and links libFuzzer:
 | | `cache_record` | a cache log record | disk, and replication peers |
 | | `counter_record` | a counter log record and a forwarded counter sum | disk, replication, peer brokers |
 | | `sidecar_state` | the durable mark, replica state, generation history, producer snapshot, storage id and run state | disk |
+| | `raft_record` | a segment record read as a Raft log entry: blank, membership, command, or below the log's first index | disk, and replication peers |
+| | `raft_purged` | the `raft-purged` file at open | disk |
+| | `raft_snapshot` | the `raft-snapshot` file at open, with its two header lengths | disk |
 
 Each target asserts more than "does not panic": decoded values re-encode to
 what they came from, lengths agree with the bytes present, and nothing
@@ -43,7 +46,7 @@ almost never get past the checksum.
 
 The `fuzz` job in `ci.yml` runs `task fuzz` with `FUZZ_SECONDS=30`: every target
 for 30 seconds. The wire, MQTT and Kafka targets start from their committed seeds;
-the storage targets have none and start from an empty corpus. That catches a decoder
+the storage targets start from an empty corpus, except the three Raft ones, which have seeds the code writes. That catches a decoder
 change that breaks something the seeds or a minute of mutation reaches. It is
 not meant to find anything deep.
 
@@ -100,8 +103,8 @@ cd crates/protocol/felix-wire/fuzz
 cargo +nightly fuzz run frame corpus/frame seeds/frame -- -max_total_time=300
 ```
 
-`seeds/` is committed and read-only. Only `felix-wire`, `felix-mqtt-wire` and
-`felix-kafka` have one. `corpus/` is libFuzzer's working directory and is git-ignored. Passing
+`seeds/` is committed and read-only. Only `felix-wire`, `felix-mqtt-wire`,
+`felix-kafka` and the Raft targets of `felix-storage` have one. `corpus/` is libFuzzer's working directory and is git-ignored. Passing
 `corpus/<target>` first is what keeps new inputs out of `seeds/`.
 
 ## Adding a target
