@@ -172,3 +172,17 @@ broker does not accept traffic for streams it does not yet know about.
 - Benchmarks: `throughput` is what publishers sent, `delivered_throughput` counts subscriber
   deliveries. They differ by the fanout factor. Batched runs (`batch > 1`) measure a
   throughput profile and say nothing about request latency.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on GetFelix/felix via `gh` (always pass `-R GetFelix/felix`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default roles; `ready-for-agent` maps to the existing `agent-ok` label. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root, created lazily. See `docs/agents/domain.md`.

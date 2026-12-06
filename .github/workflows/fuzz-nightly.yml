@@ -72,6 +72,9 @@ jobs:
           - { target: cache_record, dir: crates/server/felix-storage/fuzz }
           - { target: counter_record, dir: crates/server/felix-storage/fuzz }
           - { target: sidecar_state, dir: crates/server/felix-storage/fuzz }
+          - { target: raft_record, dir: crates/server/felix-storage/fuzz }
+          - { target: raft_purged, dir: crates/server/felix-storage/fuzz }
+          - { target: raft_snapshot, dir: crates/server/felix-storage/fuzz }
     env:
       TARGET: ${{ matrix.target }}
       SECONDS_PER_TARGET: ${{ inputs.seconds || '1500' }}
