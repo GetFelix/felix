@@ -1,0 +1,1 @@
+{"side":"head","engine":"raft","shards":2000,"replication_factor":3,"nodes":3,"up_secs":33,"avail_secs":69,"balanced_secs":104,"census":{"total":2000,"serving":2000,"placed":2000,"sweep_ms_max":992},"settle_secs":60,"settled":true,"window_secs":60,"rss_kb_start":[494256,474388,495600],"rss_kb":[502736,488848,479892],"cpu_percent":[26.367,25.550,25.717],"killed":null}

@@ -182,7 +182,7 @@ and every setting.
 | `rf3-mqtt-tail` | One shard. `TAIL_SUBS` MQTT subscribers (QoS 1, filter `bench/#`) sit on the shard's leader, because a broker serves a SUBSCRIBE only for a shard it leads, while `TAIL_PUBLISHERS` QoS 1 connections publish at a fixed rate (`MQTT_TAIL_RATE`, 15000 messages/s) for exactly the subscribers' window. Gates delivered throughput and the publisher's rate against 95% of the target. |
 | `rf3-resume` | A resume loop on the shard's leader: each pass subscribes at a seed-derived offset in the first `RESUME_HISTORY` records (20000, written before the window opens, the same on both engines), reads `RESUME_SPAN` records and drops the subscription, over `RESUME_WORKERS` loops. Gates replayed throughput and the p50 and p99 from the subscribe to the first record, which is where the leader's read check (a lease or a read index round on Raft) lands. A publisher runs beside it. |
 | `rf3-follower-tail` | `TAIL_SUBS` plain tail subscribers connect to a node that does not lead the shard, with a publisher beside them. Raft serves them from the follower's own log after the read index check, so this measures that read. An engine that does not serve followers answers `NotLeader` and the subscriber moves to the leader (one hop, host names resolved), so the cell compares what a client attached to a follower gets on each engine. The loadgen JSON says which happened (`served_directly`, `redirected`). Gates delivered throughput, delivery p50 and p99 and offset gaps. |
-| `rf3-idle-tput` | `rf3-oncommit-tput` (batch 16, 1 KiB, 6 shards, Quorum on_commit) with `IDLE_GROUPS` (2000) idle groups on the same three brokers: extra RF 3 streams that no publisher touches, so only their heartbeats, timers and tasks compete with the busy shards. Gated like the other throughput cells (throughput, ack p99, failed sends, broker CPU per message), so the busy shards must still match hybrid with the idle groups present. Both engines create the idle streams through the same control plane calls, `IDLE_BATCH` (200) groups at a time with `IDLE_SHARDS` (10) shards per stream, and each batch must have leaders (on Raft also an open member on every broker) within `IDLE_BATCH_WAIT_SECS` (180) before the next starts; forming 2000 groups at once never got leaders on a small box ([#2317](https://github.com/GetFelix/felix/issues/2317)). The cell fails with `idle-not-formed` otherwise. After the last batch `IDLE_SETTLE_SECS` (30) pass, then the window opens; the CPU reads bracket the window only, so formation CPU is not counted. The time from the first batch to the last leader is recorded in `idle.txt` and the results (`idle group formation`, reported, not gated). `IDLE_GROUPS=0` makes it plain `rf3-oncommit-tput`. |
+| `rf3-idle-tput` | `rf3-oncommit-tput` (batch 16, 1 KiB, 6 shards, Quorum on_commit) with `IDLE_GROUPS` (2000) idle groups on the same three brokers: extra RF 3 streams that no publisher touches, so only their heartbeats, timers and tasks compete with the busy shards. Gated like the other throughput cells (throughput, ack p99, failed sends, broker CPU per message), so the busy shards must still match hybrid with the idle groups present. Both engines create the idle streams through the same control plane calls, `IDLE_BATCH` (200) groups at a time with `IDLE_SHARDS` (10) shards per stream, and each batch must have leaders (on Raft also an open member on every broker) within `IDLE_BATCH_WAIT_SECS` (180) before the next starts; forming 2000 groups at once never got leaders on a small box ([#2317](https://github.com/GetFelix/felix/issues/2317)). The cell fails with `idle-not-formed` otherwise. After the last batch `IDLE_SETTLE_SECS` (30) pass, then a 64-record probe publish through the same loadgen must succeed within `IDLE_PROBE_SECS` (180), on both sides, or the cell fails with `idle-not-publishable` and keeps the probe's output in `probe.txt`; then the window opens; the CPU reads bracket the window only, so formation CPU is not counted. The time from the first batch to the last leader is recorded in `idle.txt` and the results (`idle group formation`, reported, not gated). `IDLE_GROUPS=0` makes it plain `rf3-oncommit-tput`. |
 | `single-resume` | The resume loop against one node, to check the harness on one box. Not in the default list. |
 
 The read cells run on a single shard stream so an offset or a follower names one place.
@@ -240,7 +240,7 @@ time.
 
 ## Against the last release
 
-The gate also asks that no cell regresses against the last release (v0.7.2). Add the release
+The gate also asks that no cell regresses against the last release (v0.7.3). Add the release
 as a third side:
 
 ```bash
@@ -256,10 +256,13 @@ SIDES="baseline hybrid raft" ROUNDS=6 task perf:raft-parity
 - The baseline side starts the release's own control plane and broker, with the same settings
   as the other sides except the engine variable, which v0.7.2 does not read (it has the hybrid
   engine only). The harness checks that the broker has no engine variable and no Raft marker.
-- Every side uses the current `felix-loadgen`. The v0.7.2 loadgen has no `mqtt-publish`,
-  `mqtt-subscribe`, `resume` or failover kill-file scenario, and one client for all sides is the
-  fairer comparison. `build.sh` copies it into `bin-baseline`, and `run.sh` refuses to start
-  if the two copies differ.
+- The baseline drives its own broker with its own `felix-loadgen`, built from the tag: a current
+  client refuses a broker that does not advertise the 0.8 baseline, so v0.7.3 cannot be driven
+  by it. That loadgen has no `mqtt-publish`, `mqtt-subscribe`, `resume`, `--rate`, `--direct` or
+  failover kill-file scenario, so name those cells in `BASELINE_NA` (`rf3-mqtt rf3-mqtt-lat
+  rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-failover`); they run on Raft only and are recorded
+  as n/a against the release. `node.sh` picks the baseline's loadgen when `--environment` names the
+  baseline side.
 - The sides rotate their starting order by round; use `ROUNDS` as a multiple of 6.
 - A cell the release cannot run goes in `BASELINE_NA="cell ..."`. It is recorded as `na`,
   leaves no cluster behind, and is left out of the baseline gate. Nothing is listed by default:
@@ -295,3 +298,44 @@ numbers. Run the matrix before the default switch and again on every release can
 
 On GCP the boxes are shared build machines, not release hardware, so read the ratios and not the
 absolute numbers. To check the gate arithmetic itself, `task perf:raft-parity:test`.
+
+## Result: main against v0.7.3, 2026-12-05
+
+Main (95401c3f3) against the v0.7.3 release, four paired rounds on three c2d-standard-16
+machines (pd-ssd, us-central1-a). The full report, the raw JSON, the conditions and the groups
+ladder are in `scripts/perf/raft-parity/results/2026-12-05-gcp-c2d16-v0.7.3/`. Ratios are Raft's
+standing, above 1 is better.
+
+Gate: failed against v0.7.3. Failing cells: `rf3-quorum-lat`, `rf3-quorum-tput`, `rf3-leader-tput`, `rf3-fanout` and the single-node `single-quorum-lat`, `single-quorum-tput`, `single-leader-lat`, `single-leader-tput` (informational). `rf3-idle-tput` has no v0.7.3 measurement and `rf3-mqtt-tail` has no Raft measurement in 4 rounds, so neither passes.
+
+The two sides use different loadgens: head's ingest runs a `learn_owners` warm-up before the window and v0.7.3's does not, and the `felix-client` versions differ. If anything this favors Raft. The RF 3 throughput and latency windows had 0 forwarded sends on both sides, so no effect shows, but it is not quantified. Four rounds do not balance the generator box, and failover and every ladder size are single trials.
+
+| cell | verdict | numbers |
+|---|---|---|
+| RF 3 on_commit, batch 1 latency | pass | p50 1.75, p99 1.97, p999 1.99 |
+| RF 3 on_commit, throughput | pass | 1.12, ack p99 1.03 |
+| RF 3 Quorum periodic, batch 1 latency | fail | p50 1.11, p99 0.28 (2.6 ms against 0.74 ms), p999 0.82 |
+| RF 3 Quorum periodic, throughput | fail | 0.79, ack p99 0.097 (70 ms against 6.9 ms) |
+| RF 3 Leader periodic, batch 1 latency | pass | p50 1.02, p99 1.01, p999 0.99 |
+| RF 3 Leader periodic, throughput | fail | 0.87, ack p99 0.68 |
+| RF 3 Kafka produce, Kafka tail | pass | 4.5 and 1.0 |
+| RF 3 fanout | fail | delivered throughput 1.91, delivery p99 0.46 |
+| single node, on_commit | pass | latency 0.93 to 0.98, throughput 1.16 |
+| single node, Quorum and Leader periodic | fail | throughput 0.85 to 0.89, batch 1 p50 0.91 to 0.94 |
+
+Failover, MQTT, resume and follower tail cannot run against v0.7.3 (its loadgen lacks the
+scenarios), so they ran on Raft only. The failover loadgen number (first ack after the kill, 0.06 to 1.4 ms) is the gap to the next ack on any shard, not a leader election time, so it is not reported; the raw JSON is in `loadgen-json/`. `rf3-mqtt-tail` did not measure on Raft in any round, and
+`rf3-idle-tput` did not measure on v0.7.3 in any round (its loadgen reported no publish for 30 s with 2,000 idle groups beside it; cause not determined, and v0.7.3's loadgen has no retry for shards still opening). The periodic-fsync RF 3 batched cells are a repeatable gap in all four
+rounds, not noise; their root cause is not measured here.
+
+Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size):
+
+| members per broker | Raft RSS MB | Raft idle CPU | v0.7.3 RSS MB | v0.7.3 idle CPU |
+|---|---|---|---|---|
+| 250 | 135 | 3.0% | 56 | 10.6% |
+| 1,000 | 302 | 12.3% | 126 | 45.3% |
+| 4,000 | 836 | 63.7% | 609 | 187.3% |
+| 5,000 (idle only) | 982 | 85.6% | not run | not run |
+
+Raft's resident memory fits about 98 MB plus 0.18 MB per member over 100 to 5,000. With one
+broker killed under load at 4,000 members the survivors peaked at 993,116 kB (970 MB in the table's units, one trial).

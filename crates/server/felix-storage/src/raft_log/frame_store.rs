@@ -1126,6 +1126,14 @@ impl Inner {
     }
 
     fn moved(&self, log: &FrameLog) {
+        // Every entry takes one offset until a later change lets an entry
+        // hold none or many. Checked here, where the log is one consistent
+        // view, not by readers pairing separately stored atomics.
+        debug_assert_eq!(
+            log.oldest_offset(),
+            log.oldest_index(),
+            "an offset is an index"
+        );
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
         *self.tail_at.lock() = (log.next_index(), log.next_offset());
@@ -1987,11 +1995,7 @@ impl RaftStore for FrameStore {
     }
 
     fn base_offset(&self) -> Offset {
-        let offset = self.inner.base_offset.load(Ordering::Acquire);
-        // Every entry takes one offset until a later change lets an entry
-        // hold none or many.
-        debug_assert_eq!(offset, self.base_index(), "an offset is an index");
-        offset
+        self.inner.base_offset.load(Ordering::Acquire)
     }
 
     fn tail_index_now(&self) -> u64 {
@@ -2004,8 +2008,10 @@ impl RaftStore for FrameStore {
     }
 
     fn tail_offset_now(&self) -> Offset {
-        let offset = self.inner.tail_at.lock().1;
-        debug_assert_eq!(offset, self.tail_index_now(), "an offset is an index");
+        // Index and offset from the one lock: `tail` is stored before
+        // `tail_at`, so comparing the two sources races an append.
+        let (index, offset) = *self.inner.tail_at.lock();
+        debug_assert_eq!(offset, index, "an offset is an index");
         offset
     }
 

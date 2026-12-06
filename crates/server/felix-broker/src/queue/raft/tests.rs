@@ -3173,3 +3173,18 @@ async fn a_seek_that_creates_a_group_records_its_setting() {
         Some(ClaimsSetting::Durable)
     );
 }
+
+/// A slot an ack made is stamped from the runtime's clock, as every other
+/// slot is. Read from the system clock it is already idle when a simulation's
+/// virtual time runs ahead of it.
+#[tokio::test(start_paused = true)]
+async fn a_slot_made_by_an_ack_is_stamped_from_the_runtime_clock() {
+    let fx = fixture(5);
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    drop(fx.groups.ack_queue(&key(G)));
+    assert_eq!(fx.groups.tracked(), 1);
+    let evicted = fx
+        .groups
+        .evict_idle(super::super::now() + Duration::from_secs(60));
+    assert_eq!(evicted, 0, "a new slot was idle at birth");
+}

@@ -1,0 +1,1 @@
+{"scenario": "kafka-tail", "consumed_records": 450000, "consumed_throughput_msg_s": 14989.507345, "fetch_throughput_msg_s": 10831.663020621158, "consumed_throughput_mb_s": 11.091622933116065, "produced_records": 450000, "window_s": 30.020999999716803, "publish_throughput_msg_s": 14989.507345, "publish_target_msg_s": 15000.0, "failed_sends": 0}

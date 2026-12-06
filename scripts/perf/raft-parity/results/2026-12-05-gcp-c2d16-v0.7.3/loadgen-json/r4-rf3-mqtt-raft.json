@@ -1,0 +1,1 @@
+{"acked_records":4407324,"batch_ack_latency_us":{"max":25462,"p50":7000,"p99":10042,"p999":11579},"connections":8,"duration_s":60.025286883,"environment":"azure-parity-raft","payload_bytes":1024,"scenario":"mqtt-publish","target_rate_msg_s":null,"throughput_mb_s":75.18664233620136,"throughput_msg_s":73424.45540644664,"window":64}
