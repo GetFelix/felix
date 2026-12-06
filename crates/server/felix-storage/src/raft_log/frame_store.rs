@@ -65,7 +65,7 @@ pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 /// and holds the leader's heartbeats and its answers to votes while it
 /// does, so the wait stays well under a heartbeat, and a slow seal costs
 /// it once rather than on every append. A follower does not wait at all.
-const APPEND_WAIT: Duration = Duration::from_millis(100);
+const APPEND_WAIT: Duration = Duration::ZERO;
 
 /// The longest one sleep of a paced write. The wait is rechecked after
 /// each, so a rate sample far too low cannot hold a write once a sync has
