@@ -52,7 +52,7 @@ const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const STORAGE_IDENTITY_LEVEL: u16 = 12;
 
 /// The metadata level whose members store a cache's incarnation.
-const CACHE_INCARNATION_LEVEL: u16 = 14;
+pub(crate) const CACHE_INCARNATION_LEVEL: u16 = 14;
 
 /// The metadata level whose members store the storage identities a
 /// promotion's assignment hands the promoted leader's fence.
@@ -61,12 +61,12 @@ const FENCE_STORAGE_LEVEL: u16 = 16;
 /// The metadata level whose members record an unassignment for each shard a
 /// delete takes, and start a shard's first generation at the change seq at
 /// any incarnation (#1435).
-const SHARD_RENEWAL_LEVEL: u16 = 17;
+pub(crate) const SHARD_RENEWAL_LEVEL: u16 = 17;
 
 /// The metadata level whose members record deleted stream and cache names
 /// and refuse to create one again before its incarnations are finalized
 /// (#1447).
-const DELETED_NAMES_LEVEL: u16 = 18;
+pub(crate) const DELETED_NAMES_LEVEL: u16 = 18;
 
 /// The metadata level whose members hold a deleted durable stream's name
 /// until its Raft groups stopped (#3433).
@@ -169,37 +169,39 @@ const RAFT_NATIVE_LEVEL: u16 = 41;
 
 /// The metadata level whose members hold a Raft shard's set until its group
 /// has formed, and mark it formed from a leader's floor report (#2794).
-const FIRST_FORM_LEVEL: u16 = 45;
+pub(crate) const FIRST_FORM_LEVEL: u16 = 45;
 
 /// The metadata level whose members keep a Raft group's reported voters
 /// and refuse a formed group's set change those voters do not keep a
 /// majority of (#2905).
-const FORMED_SET_LEVEL: u16 = 46;
+pub(crate) const FORMED_SET_LEVEL: u16 = 46;
 
 /// The metadata level whose members keep each Raft shard's epoch seed and
 /// re-form bases (`ShardAssignment::raft_seed`, `raft_bases`) and refuse a
 /// copy id reported from another group epoch (#2882).
-const REFORM_RECORD_LEVEL: u16 = 47;
+pub(crate) const REFORM_RECORD_LEVEL: u16 = 47;
 
 /// The metadata level whose members take a Raft group's voters only from a
 /// reporter its stored target vouches for, or a kept voter still placed
 /// while no target is stored (#2909).
-const VOUCHED_VOTERS_LEVEL: u16 = 48;
+pub(crate) const VOUCHED_VOTERS_LEVEL: u16 = 48;
 
 /// The metadata level whose members record the broker each Raft group
 /// elected from its leader's floor report (`ShardAssignment::raft_leader`).
-const RAFT_LEADER_LEVEL: u16 = 52;
+pub(crate) const RAFT_LEADER_LEVEL: u16 = 52;
 
 /// A Raft shard's set change keeps the dropped target's counter
 /// (`ShardAssignment::raft_target_counter`).
-const TARGET_COUNTER_LEVEL: u16 = 50;
+pub(crate) const TARGET_COUNTER_LEVEL: u16 = 50;
 
 use crate::store::memory::InMemoryStore;
+use crate::store::propose::{Propose, decides_at, takes_shards_at, unexpected_shape};
 use crate::store::raft::command::{
     MetaCommand, MetaError, MetaResponse, decode_result, encode_command,
 };
 use crate::store::raft::soft_state::{LeaderRequest, SoftState};
 use crate::store::raft::state_machine::MetadataStateMachine;
+use crate::store::writes;
 use crate::store::{
     AssignmentWrite, AuthStore, ChangeSet, ControlPlaneStore, Page, PageRequest, PlacementLease,
     Snapshot, StoreError, StoreResult, TenantAuthSeed,
@@ -225,6 +227,19 @@ impl OncePerLevel {
     fn first_at(&self, level: u16) -> bool {
         let marked = u32::from(level) + 1;
         self.0.swap(marked, std::sync::atomic::Ordering::Relaxed) != marked
+    }
+}
+
+#[async_trait]
+impl Propose for RaftStore {
+    async fn group_level(&self) -> StoreResult<u16> {
+        RaftStore::group_level(self).await
+    }
+    async fn propose(&self, command: MetaCommand) -> StoreResult<MetaResponse> {
+        RaftStore::propose(self, command).await
+    }
+    async fn propose_at(&self, level: u16, command: MetaCommand) -> StoreResult<MetaResponse> {
+        RaftStore::propose_at(self, level, command).await
     }
 }
 
@@ -364,38 +379,9 @@ impl RaftStore {
             .contains(felix_common::fleet::JOINT_FENCE.name()))
     }
 
-    /// Whether a delete takes the deleted resources' shard assignments and
-    /// replica reports. Only once every member applies the delete that way;
-    /// before then the entry leaves them, on every member, as older members
-    /// do. A recreated name may then pick up the leftovers until the group
-    /// reaches the level.
     #[cfg(test)]
     async fn deletes_take_shards(&self) -> bool {
-        self.group_level().await.is_ok_and(Self::takes_shards_at)
-    }
-
-    /// [`Self::deletes_take_shards`] at a level already read.
-    fn takes_shards_at(level: u16) -> bool {
-        let needs = MetaCommand::DeleteTenant {
-            tenant_id: String::new(),
-            take_shards: true,
-            incarnations: false,
-            unassign: false,
-            names: false,
-            fence: false,
-        }
-        .version();
-        level >= needs
-    }
-
-    /// Whether creates and deletes are proposed as level-14 entries, which
-    /// decide incarnations and tombstones from their own fields. Not before
-    /// every member applies them: a member at 13 would decide its own way
-    /// from the finalizes, and its copy would drift. A create then always
-    /// carries a proposal, so one proposing nothing still gets an incarnation
-    /// after the finalize.
-    fn decides_at(level: u16) -> bool {
-        level >= CACHE_INCARNATION_LEVEL
+        self.group_level().await.is_ok_and(takes_shards_at)
     }
 
     /// [`Self::decides_at`] for an entry creating `caches`. A cache proposal
@@ -403,7 +389,7 @@ impl RaftStore {
     /// and the level gate refuses it below 14 rather than sending it as an
     /// older entry that would store the cache at 0.
     fn caches_decide_at(level: u16, caches: &[Cache]) -> bool {
-        Self::decides_at(level) || caches.iter().any(|cache| cache.incarnation != 0)
+        decides_at(level) || caches.iter().any(|cache| cache.incarnation != 0)
     }
 
     /// Propose one command and decode its outcome. A command newer than
@@ -519,27 +505,11 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
-        match self.propose(MetaCommand::CreateTenant { tenant }).await? {
-            MetaResponse::Tenant { tenant } => Ok(tenant),
-            _ => Err(unexpected_shape("tenant")),
-        }
+        writes::create_tenant(self, tenant).await
     }
 
     async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        let level = self.group_level().await?;
-        self.propose_at(
-            level,
-            MetaCommand::DeleteTenant {
-                tenant_id: tenant_id.to_string(),
-                take_shards: Self::takes_shards_at(level),
-                incarnations: Self::decides_at(level),
-                unassign: level >= SHARD_RENEWAL_LEVEL,
-                names: level >= DELETED_NAMES_LEVEL,
-                fence: level >= STREAM_FENCE_LEVEL,
-            },
-        )
-        .await
-        .map(|_| ())
+        writes::delete_tenant(self, tenant_id).await
     }
 
     async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
@@ -563,30 +533,11 @@ impl ControlPlaneStore for RaftStore {
     }
 
     async fn create_namespace(&self, namespace: Namespace) -> StoreResult<Namespace> {
-        match self
-            .propose(MetaCommand::CreateNamespace { namespace })
-            .await?
-        {
-            MetaResponse::Namespace { namespace } => Ok(namespace),
-            _ => Err(unexpected_shape("namespace")),
-        }
+        writes::create_namespace(self, namespace).await
     }
 
     async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        let level = self.group_level().await?;
-        self.propose_at(
-            level,
-            MetaCommand::DeleteNamespace {
-                key: key.clone(),
-                take_shards: Self::takes_shards_at(level),
-                incarnations: Self::decides_at(level),
-                unassign: level >= SHARD_RENEWAL_LEVEL,
-                names: level >= DELETED_NAMES_LEVEL,
-                fence: level >= STREAM_FENCE_LEVEL,
-            },
-        )
-        .await
-        .map(|_| ())
+        writes::delete_namespace(self, key).await
     }
 
     async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
@@ -620,7 +571,7 @@ impl ControlPlaneStore for RaftStore {
         let level = self.group_level().await?;
         Self::require_mount_level(level, stream.mount.is_some())?;
         let needs_identity = self.needs_identity(level).await?;
-        let incarnations = Self::decides_at(level);
+        let incarnations = decides_at(level);
         if incarnations && stream.incarnation == 0 {
             stream.incarnation = crate::model::proposed_incarnation();
         }
@@ -673,8 +624,8 @@ impl ControlPlaneStore for RaftStore {
             level,
             MetaCommand::DeleteStream {
                 key: key.clone(),
-                take_reports: Self::takes_shards_at(level),
-                incarnations: Self::decides_at(level),
+                take_reports: takes_shards_at(level),
+                incarnations: decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
                 fence: level >= STREAM_FENCE_LEVEL,
@@ -790,8 +741,8 @@ impl ControlPlaneStore for RaftStore {
             level,
             MetaCommand::DeleteCache {
                 key: key.clone(),
-                take_reports: Self::takes_shards_at(level),
-                incarnations: Self::decides_at(level),
+                take_reports: takes_shards_at(level),
+                incarnations: decides_at(level),
                 unassign: level >= SHARD_RENEWAL_LEVEL,
                 names: level >= DELETED_NAMES_LEVEL,
                 fence: level >= STREAM_FENCE_LEVEL,
@@ -2368,15 +2319,6 @@ fn honoured_at_least(at_least: u64, level: u16, joint_fence: bool) -> u64 {
         REFUSED_BALLOT_LEVEL
     };
     if level >= needed { at_least } else { 0 }
-}
-
-/// The command answered with a payload its own definition rules out — a
-/// version-skew bug between proposer and applier, worth a loud error over a
-/// quiet wrong answer.
-fn unexpected_shape(what: &'static str) -> StoreError {
-    StoreError::Unexpected(anyhow::anyhow!(
-        "raft response did not carry the expected {what}"
-    ))
 }
 
 #[cfg(test)]

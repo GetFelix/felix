@@ -70,6 +70,7 @@ use crate::model::{
     ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream, StreamChange,
     StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
+use crate::store::writes;
 use change_log::ChangeLog;
 
 /// In-memory control-plane store.
@@ -332,6 +333,19 @@ impl InMemoryStore {
             shards.issued.clear();
         }
         shards.records_targets = on;
+    }
+
+    /// [`ControlPlaneStore::create_tenant`] as applied.
+    pub(crate) async fn apply_create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
+        tenants::create_tenant(self, tenant).await
+    }
+
+    /// [`ControlPlaneStore::create_namespace`] as applied.
+    pub(crate) async fn apply_create_namespace(
+        &self,
+        namespace: Namespace,
+    ) -> StoreResult<Namespace> {
+        namespaces::create_namespace(self, namespace).await
     }
 
     /// [`ControlPlaneStore::delete_tenant`], taking `cleanup` of its shards.
@@ -636,11 +650,11 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
-        tenants::create_tenant(self, tenant).await
+        writes::create_tenant(self, tenant).await
     }
 
     async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_tenant(self, tenant_id).await
     }
 
     async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
@@ -664,11 +678,11 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_namespace(&self, namespace: Namespace) -> StoreResult<Namespace> {
-        namespaces::create_namespace(self, namespace).await
+        writes::create_namespace(self, namespace).await
     }
 
     async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_namespace(self, key).await
     }
 
     async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {

@@ -10,6 +10,7 @@
 //! every run, rather than as two Raft replicas quietly disagreeing in
 //! production.
 use super::*;
+use crate::store::AuthStore;
 
 /// **The determinism harness.** Two state machines, one script, byte-equal
 /// snapshots. A clock read, a generated value, or a HashMap iteration order

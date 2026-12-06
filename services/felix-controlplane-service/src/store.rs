@@ -5,11 +5,14 @@
 //! run the same contract tests. Callers cannot tell which backend they
 //! are talking to, so change ordering, conflicts and not-found must behave
 //! the same on each.
+pub(crate) mod apply;
 pub mod export;
 pub mod identity;
 pub mod memory;
+pub(crate) mod propose;
 pub mod raft;
 pub mod reform;
+pub(crate) mod writes;
 
 #[cfg(test)]
 pub(crate) mod contract;
