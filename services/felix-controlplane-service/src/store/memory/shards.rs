@@ -22,12 +22,6 @@ pub(crate) struct SetHold {
 }
 
 impl SetHold {
-    /// Every hold, as a store that is not replicated applies.
-    pub(crate) const ALL: Self = Self {
-        unformed: true,
-        formed: true,
-        counter: true,
-    };
     /// No hold, for an entry proposed below the level that knows them.
     pub(crate) const NONE: Self = Self {
         unformed: false,

@@ -70,6 +70,7 @@ use crate::model::{
     ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, Stream, StreamChange,
     StreamKey, StreamPatchRequest, Tenant, TenantChange,
 };
+use crate::store::writes;
 use change_log::ChangeLog;
 
 /// In-memory control-plane store.
@@ -334,6 +335,19 @@ impl InMemoryStore {
         shards.records_targets = on;
     }
 
+    /// [`ControlPlaneStore::create_tenant`] as applied.
+    pub(crate) async fn apply_create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
+        tenants::create_tenant(self, tenant).await
+    }
+
+    /// [`ControlPlaneStore::create_namespace`] as applied.
+    pub(crate) async fn apply_create_namespace(
+        &self,
+        namespace: Namespace,
+    ) -> StoreResult<Namespace> {
+        namespaces::create_namespace(self, namespace).await
+    }
+
     /// [`ControlPlaneStore::delete_tenant`], taking `cleanup` of its shards.
     pub(crate) async fn apply_delete_tenant(
         &self,
@@ -417,6 +431,15 @@ impl InMemoryStore {
         incarnation: u64,
     ) -> bool {
         delete_fences::stopped(self, node_id, kind, key, incarnation).await
+    }
+
+    /// [`ControlPlaneStore::patch_cache`] as applied.
+    pub(crate) async fn apply_patch_cache(
+        &self,
+        key: &CacheKey,
+        patch: CachePatchRequest,
+    ) -> StoreResult<Cache> {
+        caches::patch_cache(self, key, patch).await
     }
 
     /// [`ControlPlaneStore::delete_cache`], taking `cleanup` of its shards.
@@ -625,6 +648,53 @@ impl InMemoryStore {
     }
 }
 
+impl InMemoryStore {
+    pub(crate) async fn apply_patch_node(
+        &self,
+        node_id: &str,
+        patch: NodePatchRequest,
+    ) -> StoreResult<Node> {
+        nodes::patch_node(self, node_id, patch).await
+    }
+
+    pub(crate) async fn apply_delete_node(&self, node_id: &str) -> StoreResult<()> {
+        nodes::delete_node(self, node_id).await
+    }
+
+    pub(crate) async fn apply_expire_stale_nodes(
+        &self,
+        expiry_before_millis: u64,
+    ) -> StoreResult<Vec<Node>> {
+        nodes::expire_stale_nodes(self, expiry_before_millis).await
+    }
+
+    pub(crate) async fn apply_set_node_lifecycle(
+        &self,
+        node_id: &str,
+        lifecycle: NodeLifecycle,
+    ) -> StoreResult<Option<Node>> {
+        nodes::set_node_lifecycle(self, node_id, lifecycle).await
+    }
+
+    pub(crate) async fn apply_set_moves_paused(&self, paused: bool) -> StoreResult<()> {
+        *self.moves_paused.write().await = paused;
+        Ok(())
+    }
+
+    pub(crate) async fn apply_delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
+        shards::delete_shard_assignment(self, key).await
+    }
+
+    pub(crate) async fn apply_finalize_fleet_feature(
+        &self,
+        feature: &str,
+    ) -> StoreResult<std::collections::BTreeSet<String>> {
+        #[cfg(test)]
+        Faults::take(&self.faults.fleet_finalizes)?;
+        nodes::finalize_fleet_feature(self, feature).await
+    }
+}
+
 #[async_trait]
 impl ControlPlaneStore for InMemoryStore {
     async fn list_tenants(&self) -> StoreResult<Vec<Tenant>> {
@@ -636,11 +706,11 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_tenant(&self, tenant: Tenant) -> StoreResult<Tenant> {
-        tenants::create_tenant(self, tenant).await
+        writes::create_tenant(self, tenant).await
     }
 
     async fn delete_tenant(&self, tenant_id: &str) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_tenant(self, tenant_id).await
     }
 
     async fn tenant_snapshot(&self) -> StoreResult<Snapshot<Tenant>> {
@@ -664,11 +734,11 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_namespace(&self, namespace: Namespace) -> StoreResult<Namespace> {
-        namespaces::create_namespace(self, namespace).await
+        writes::create_namespace(self, namespace).await
     }
 
     async fn delete_namespace(&self, key: &NamespaceKey) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_namespace(self, key).await
     }
 
     async fn namespace_snapshot(&self) -> StoreResult<Snapshot<Namespace>> {
@@ -697,7 +767,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_stream(&self, stream: Stream) -> StoreResult<Stream> {
-        streams::create_stream(self, stream, Decide::Here).await
+        writes::create_stream(self, stream).await
     }
 
     async fn patch_stream(
@@ -705,11 +775,11 @@ impl ControlPlaneStore for InMemoryStore {
         key: &StreamKey,
         patch: StreamPatchRequest,
     ) -> StoreResult<Stream> {
-        streams::patch_stream(self, key, patch, true).await
+        writes::patch_stream(self, key, patch).await
     }
 
     async fn delete_stream(&self, key: &StreamKey) -> StoreResult<()> {
-        streams::delete_stream(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_stream(self, key).await
     }
 
     async fn stream_delete_fences(&self) -> StoreResult<Vec<crate::model::StreamDeleteFence>> {
@@ -723,7 +793,7 @@ impl ControlPlaneStore for InMemoryStore {
         key: &StreamKey,
         incarnation: u64,
     ) -> StoreResult<bool> {
-        Ok(delete_fences::stopped(self, node_id, kind, key, incarnation).await)
+        writes::record_stream_stopped(self, node_id, kind, key, incarnation).await
     }
 
     async fn stream_snapshot(&self) -> StoreResult<Snapshot<Stream>> {
@@ -756,15 +826,15 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn create_cache(&self, cache: Cache) -> StoreResult<Cache> {
-        caches::create_cache(self, cache, Decide::Here).await
+        writes::create_cache(self, cache).await
     }
 
     async fn patch_cache(&self, key: &CacheKey, patch: CachePatchRequest) -> StoreResult<Cache> {
-        caches::patch_cache(self, key, patch).await
+        writes::patch_cache(self, key, patch).await
     }
 
     async fn delete_cache(&self, key: &CacheKey) -> StoreResult<()> {
-        caches::delete_cache(self, key, ShardCleanup::Unassign, Decide::Here, true).await
+        writes::delete_cache(self, key).await
     }
 
     async fn cache_snapshot(&self) -> StoreResult<Snapshot<Cache>> {
@@ -792,11 +862,13 @@ impl ControlPlaneStore for InMemoryStore {
         streams: Vec<Stream>,
         caches: Vec<Cache>,
     ) -> StoreResult<(Vec<Stream>, Vec<Cache>)> {
-        resources::create_resources(self, streams, caches, Decide::Here).await
+        writes::create_resources(self, streams, caches).await
     }
 
     async fn register_node(&self, node: Node) -> StoreResult<Node> {
-        nodes::register_node(self, node, nodes::FleetRule::Enforce).await
+        writes::register_node_in_fleet(self, node)
+            .await
+            .map(|(node, _)| node)
     }
 
     async fn enabled_fleet_features(&self) -> StoreResult<std::collections::BTreeSet<String>> {
@@ -804,7 +876,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn declare_node_dead(&self, node_id: &str) -> StoreResult<crate::model::DeclaredDead> {
-        nodes::declare_node_dead(self, node_id).await
+        writes::declare_node_dead(self, node_id).await
     }
 
     async fn declared_dead(&self) -> StoreResult<Vec<crate::model::DeclaredDead>> {
@@ -816,7 +888,7 @@ impl ControlPlaneStore for InMemoryStore {
         key: &ShardKey,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        switch::start_reformed_epoch(self, key, &start).await
+        writes::start_reformed_epoch(self, key, start).await
     }
 
     async fn start_alone_epoch(
@@ -825,7 +897,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        switch::start_alone_epoch(self, key, node_id, &start).await
+        writes::start_alone_epoch(self, key, node_id, start).await
     }
 
     async fn abandon_raft_epoch(
@@ -833,12 +905,11 @@ impl ControlPlaneStore for InMemoryStore {
         key: &ShardKey,
         start: crate::model::AbandonEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        switch::abandon_raft_epoch(self, key, &start).await
+        writes::abandon_raft_epoch(self, key, start).await
     }
 
     async fn record_audit(&self, entries: Vec<crate::audit::AuditEntry>) -> StoreResult<bool> {
-        self.apply_record_audit(entries).await;
-        Ok(true)
+        writes::record_audit(self, entries).await
     }
 
     async fn audit_records(
@@ -860,9 +931,7 @@ impl ControlPlaneStore for InMemoryStore {
         &self,
         feature: &str,
     ) -> StoreResult<std::collections::BTreeSet<String>> {
-        #[cfg(test)]
-        Faults::take(&self.faults.fleet_finalizes)?;
-        nodes::finalize_fleet_feature(self, feature).await
+        writes::finalize_fleet_feature(self, feature).await
     }
 
     async fn every_member_current(&self) -> bool {
@@ -888,11 +957,11 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn patch_node(&self, node_id: &str, patch: NodePatchRequest) -> StoreResult<Node> {
-        nodes::patch_node(self, node_id, patch).await
+        writes::patch_node(self, node_id, patch).await
     }
 
     async fn delete_node(&self, node_id: &str) -> StoreResult<()> {
-        nodes::delete_node(self, node_id).await
+        writes::delete_node(self, node_id).await
     }
 
     async fn record_node_heartbeat(
@@ -901,11 +970,11 @@ impl ControlPlaneStore for InMemoryStore {
         incarnation: u64,
         at_millis: u64,
     ) -> StoreResult<Node> {
-        nodes::record_node_heartbeat(self, node_id, incarnation, at_millis, false).await
+        writes::record_node_heartbeat(self, node_id, incarnation, at_millis).await
     }
 
     async fn expire_stale_nodes(&self, expiry_before_millis: u64) -> StoreResult<Vec<Node>> {
-        nodes::expire_stale_nodes(self, expiry_before_millis).await
+        writes::expire_stale_nodes(self, expiry_before_millis).await
     }
 
     async fn clamp_future_heartbeats(&self, now_millis: u64) -> StoreResult<u64> {
@@ -917,7 +986,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         lifecycle: NodeLifecycle,
     ) -> StoreResult<Option<Node>> {
-        nodes::set_node_lifecycle(self, node_id, lifecycle).await
+        writes::set_node_lifecycle(self, node_id, lifecycle).await
     }
 
     async fn node_snapshot(&self) -> StoreResult<Snapshot<Node>> {
@@ -932,7 +1001,7 @@ impl ControlPlaneStore for InMemoryStore {
         &self,
         assignment: ShardAssignment,
     ) -> StoreResult<ShardAssignment> {
-        shards::put_shard_assignment(self, assignment, true, true, SetHold::ALL).await
+        writes::put_shard_assignment(self, assignment).await
     }
 
     async fn put_shard_assignment_at_least(
@@ -942,16 +1011,12 @@ impl ControlPlaneStore for InMemoryStore {
         fence: u64,
         at_least: u64,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        shards::put_shard_assignment_if(
+        writes::put_shard_assignment_at_least(
             self,
             assignment,
             expected_generation,
-            Some(fence),
-            true,
+            fence,
             at_least,
-            true,
-            true,
-            SetHold::ALL,
         )
         .await
     }
@@ -961,7 +1026,7 @@ impl ControlPlaneStore for InMemoryStore {
         key: &ShardKey,
         expected_generation: u64,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        self.apply_seal_shard(key, expected_generation).await
+        writes::seal_shard(self, key, expected_generation).await
     }
 
     async fn accept_seal_report(
@@ -970,8 +1035,7 @@ impl ControlPlaneStore for InMemoryStore {
         report: crate::model::SealReport,
         sealer: &str,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        self.apply_accept_seal_report(key, report, sealer, true)
-            .await
+        writes::accept_seal_report(self, key, report, sealer).await
     }
 
     async fn record_raft_copy_id(
@@ -984,18 +1048,15 @@ impl ControlPlaneStore for InMemoryStore {
         shard_incarnation: Option<u64>,
         group_epoch: Option<u64>,
     ) -> StoreResult<bool> {
-        self.apply_record_raft_copy_id(
+        writes::record_raft_copy_id(
+            self,
             key,
             node_id,
             node_registered_at_millis,
             node_incarnation,
             copy_id,
-            true,
             shard_incarnation,
-            false,
-            true,
             group_epoch,
-            true,
         )
         .await
     }
@@ -1005,17 +1066,7 @@ impl ControlPlaneStore for InMemoryStore {
         node_id: &str,
         floors: Vec<crate::model::RaftFloorReport>,
     ) -> StoreResult<u32> {
-        Ok(self
-            .apply_record_raft_floors(
-                node_id,
-                &floors,
-                FloorRules {
-                    mark_formed: true,
-                    vouched_voters: true,
-                    note_leader: true,
-                },
-            )
-            .await)
+        writes::record_raft_floors(self, node_id, floors).await
     }
 
     async fn give_up_seal(
@@ -1024,7 +1075,7 @@ impl ControlPlaneStore for InMemoryStore {
         generation: u64,
         sealer: &str,
     ) -> StoreResult<crate::store::AssignmentWrite> {
-        self.apply_give_up_seal(key, generation, sealer).await
+        writes::give_up_seal(self, key, generation, sealer).await
     }
 
     async fn get_shard_assignment(&self, key: &ShardKey) -> StoreResult<ShardAssignment> {
@@ -1057,7 +1108,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn delete_shard_assignment(&self, key: &ShardKey) -> StoreResult<()> {
-        shards::delete_shard_assignment(self, key).await
+        writes::delete_shard_assignment(self, key).await
     }
 
     async fn shard_assignment_snapshot(&self) -> StoreResult<Snapshot<ShardAssignment>> {
@@ -1213,8 +1264,7 @@ impl ControlPlaneStore for InMemoryStore {
     }
 
     async fn set_moves_paused(&self, paused: bool) -> StoreResult<()> {
-        *self.moves_paused.write().await = paused;
-        Ok(())
+        writes::set_moves_paused(self, paused).await
     }
 
     async fn placement_token(&self) -> StoreResult<u64> {
@@ -1263,6 +1313,210 @@ impl ControlPlaneStore for InMemoryStore {
     }
 }
 
+impl InMemoryStore {
+    pub(crate) async fn apply_upsert_idp_issuer(
+        &self,
+        tenant_id: &str,
+        issuer: IdpIssuerConfig,
+    ) -> StoreResult<()> {
+        auth::upsert_idp_issuer(self, tenant_id, issuer).await
+    }
+
+    pub(crate) async fn apply_delete_idp_issuer(
+        &self,
+        tenant_id: &str,
+        issuer: &str,
+    ) -> StoreResult<()> {
+        auth::delete_idp_issuer(self, tenant_id, issuer).await
+    }
+
+    pub(crate) async fn apply_add_rbac_policy(
+        &self,
+        tenant_id: &str,
+        policy: PolicyRule,
+    ) -> StoreResult<()> {
+        auth::add_rbac_policy(self, tenant_id, policy).await
+    }
+
+    pub(crate) async fn apply_add_rbac_grouping(
+        &self,
+        tenant_id: &str,
+        grouping: GroupingRule,
+    ) -> StoreResult<()> {
+        auth::add_rbac_grouping(self, tenant_id, grouping).await
+    }
+
+    pub(crate) async fn apply_remove_rbac_policy(
+        &self,
+        tenant_id: &str,
+        policy: PolicyRule,
+    ) -> StoreResult<()> {
+        auth::remove_rbac_policy(self, tenant_id, &policy).await
+    }
+
+    pub(crate) async fn apply_remove_rbac_grouping(
+        &self,
+        tenant_id: &str,
+        grouping: GroupingRule,
+    ) -> StoreResult<()> {
+        auth::remove_rbac_grouping(self, tenant_id, &grouping).await
+    }
+
+    pub(crate) async fn apply_change_auth(
+        &self,
+        tenant_id: &str,
+        change: crate::store::AuthChange,
+        revocation: Option<crate::store::Revocation>,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        if revocation.is_some() {
+            Faults::take(&self.faults.revocation_writes)?;
+        }
+        auth::change_auth(self, tenant_id, change).await?;
+        // Nothing below can fail, so the pair is all or nothing.
+        if let Some(revocation) = revocation {
+            revocations::revoke_principals(
+                self,
+                tenant_id,
+                revocation.principal_ids,
+                revocation.revoked_at,
+                false,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_stage_signing_key(
+        &self,
+        tenant_id: &str,
+        key: SigningKey,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::stage_signing_key(self, tenant_id, key).await
+    }
+
+    pub(crate) async fn apply_activate_signing_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::activate_signing_key(self, tenant_id, kid).await
+    }
+
+    pub(crate) async fn apply_retire_signing_key(
+        &self,
+        tenant_id: &str,
+        kid: &str,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::retire_signing_key(self, tenant_id, kid).await
+    }
+
+    pub(crate) async fn apply_set_tenant_signing_keys(
+        &self,
+        tenant_id: &str,
+        keys: TenantSigningKeys,
+    ) -> StoreResult<()> {
+        auth::set_tenant_signing_keys(self, tenant_id, keys).await
+    }
+
+    pub(crate) async fn apply_set_tenant_auth_bootstrapped(
+        &self,
+        tenant_id: &str,
+        bootstrapped: bool,
+    ) -> StoreResult<()> {
+        auth::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
+    }
+
+    pub(crate) async fn apply_seed_rbac_policies_and_groupings(
+        &self,
+        tenant_id: &str,
+        policies: Vec<PolicyRule>,
+        groupings: Vec<GroupingRule>,
+    ) -> StoreResult<()> {
+        auth::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
+    }
+
+    pub(crate) async fn apply_bootstrap_tenant_auth(
+        &self,
+        tenant_id: &str,
+        seed: crate::store::TenantAuthSeed,
+    ) -> StoreResult<TenantSigningKeys> {
+        auth::bootstrap_tenant_auth(self, tenant_id, seed).await
+    }
+
+    pub(crate) async fn apply_insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.refresh_writes)?;
+        refresh_tokens::insert_refresh_token(self, token).await
+    }
+
+    pub(crate) async fn apply_take_refresh_token(
+        &self,
+        tenant_id: &str,
+        token_id: &str,
+        now_secs: i64,
+    ) -> StoreResult<RefreshTokenTake> {
+        refresh_tokens::take_refresh_token(self, tenant_id, token_id, now_secs).await
+    }
+
+    pub(crate) async fn apply_rotate_refresh_token(
+        &self,
+        tenant_id: &str,
+        token_id: &str,
+        now_secs: i64,
+        next: RefreshToken,
+    ) -> StoreResult<RefreshTokenTake> {
+        #[cfg(test)]
+        Faults::take(&self.faults.refresh_writes)?;
+        refresh_tokens::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
+    }
+
+    pub(crate) async fn apply_revoke_refresh_family(
+        &self,
+        tenant_id: &str,
+        family_id: &str,
+    ) -> StoreResult<u64> {
+        refresh_tokens::revoke_refresh_family(self, tenant_id, family_id).await
+    }
+
+    pub(crate) async fn apply_revoke_refresh_tokens_for_principal(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+    ) -> StoreResult<u64> {
+        refresh_tokens::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
+    }
+
+    pub(crate) async fn apply_purge_expired_refresh_tokens(
+        &self,
+        before_secs: i64,
+    ) -> StoreResult<u64> {
+        refresh_tokens::purge_expired_refresh_tokens(self, before_secs).await
+    }
+
+    pub(crate) async fn apply_revoke_principals(
+        &self,
+        tenant_id: &str,
+        principal_ids: Vec<String>,
+        revoked_at: i64,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.revocation_writes)?;
+        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, false).await
+    }
+
+    pub(crate) async fn apply_revoke_principals_explicitly(
+        &self,
+        tenant_id: &str,
+        principal_ids: Vec<String>,
+        revoked_at: i64,
+    ) -> StoreResult<()> {
+        #[cfg(test)]
+        Faults::take(&self.faults.revocation_writes)?;
+        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, true).await
+    }
+}
+
 #[async_trait]
 impl AuthStore for InMemoryStore {
     async fn list_idp_issuers(&self, tenant_id: &str) -> StoreResult<Vec<IdpIssuerConfig>> {
@@ -1270,11 +1524,11 @@ impl AuthStore for InMemoryStore {
     }
 
     async fn upsert_idp_issuer(&self, tenant_id: &str, issuer: IdpIssuerConfig) -> StoreResult<()> {
-        auth::upsert_idp_issuer(self, tenant_id, issuer).await
+        writes::upsert_idp_issuer(self, tenant_id, issuer).await
     }
 
     async fn delete_idp_issuer(&self, tenant_id: &str, issuer: &str) -> StoreResult<()> {
-        auth::delete_idp_issuer(self, tenant_id, issuer).await
+        writes::delete_idp_issuer(self, tenant_id, issuer).await
     }
 
     async fn list_rbac_policies(&self, tenant_id: &str) -> StoreResult<Vec<PolicyRule>> {
@@ -1304,15 +1558,15 @@ impl AuthStore for InMemoryStore {
     }
 
     async fn add_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        auth::add_rbac_policy(self, tenant_id, policy).await
+        writes::add_rbac_policy(self, tenant_id, policy).await
     }
 
     async fn add_rbac_grouping(&self, tenant_id: &str, grouping: GroupingRule) -> StoreResult<()> {
-        auth::add_rbac_grouping(self, tenant_id, grouping).await
+        writes::add_rbac_grouping(self, tenant_id, grouping).await
     }
 
     async fn remove_rbac_policy(&self, tenant_id: &str, policy: PolicyRule) -> StoreResult<()> {
-        auth::remove_rbac_policy(self, tenant_id, &policy).await
+        writes::remove_rbac_policy(self, tenant_id, policy).await
     }
 
     async fn remove_rbac_grouping(
@@ -1320,7 +1574,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         grouping: GroupingRule,
     ) -> StoreResult<()> {
-        auth::remove_rbac_grouping(self, tenant_id, &grouping).await
+        writes::remove_rbac_grouping(self, tenant_id, grouping).await
     }
 
     async fn change_auth(
@@ -1329,23 +1583,7 @@ impl AuthStore for InMemoryStore {
         change: crate::store::AuthChange,
         revocation: Option<crate::store::Revocation>,
     ) -> StoreResult<()> {
-        #[cfg(test)]
-        if revocation.is_some() {
-            Faults::take(&self.faults.revocation_writes)?;
-        }
-        auth::change_auth(self, tenant_id, change).await?;
-        // Nothing below can fail, so the pair is all or nothing.
-        if let Some(revocation) = revocation {
-            revocations::revoke_principals(
-                self,
-                tenant_id,
-                revocation.principal_ids,
-                revocation.revoked_at,
-                false,
-            )
-            .await?;
-        }
-        Ok(())
+        writes::change_auth(self, tenant_id, change, revocation).await
     }
 
     async fn get_tenant_signing_keys(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
@@ -1357,7 +1595,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         key: SigningKey,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::stage_signing_key(self, tenant_id, key).await
+        writes::stage_signing_key(self, tenant_id, key).await
     }
 
     async fn activate_signing_key(
@@ -1365,7 +1603,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         kid: &str,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::activate_signing_key(self, tenant_id, kid).await
+        writes::activate_signing_key(self, tenant_id, kid).await
     }
 
     async fn retire_signing_key(
@@ -1373,7 +1611,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         kid: &str,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::retire_signing_key(self, tenant_id, kid).await
+        writes::retire_signing_key(self, tenant_id, kid).await
     }
 
     async fn set_tenant_signing_keys(
@@ -1381,7 +1619,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         keys: TenantSigningKeys,
     ) -> StoreResult<()> {
-        auth::set_tenant_signing_keys(self, tenant_id, keys).await
+        writes::set_tenant_signing_keys(self, tenant_id, keys).await
     }
 
     async fn tenant_auth_is_bootstrapped(&self, tenant_id: &str) -> StoreResult<bool> {
@@ -1393,7 +1631,7 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         bootstrapped: bool,
     ) -> StoreResult<()> {
-        auth::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
+        writes::set_tenant_auth_bootstrapped(self, tenant_id, bootstrapped).await
     }
 
     async fn ensure_signing_key_current(&self, tenant_id: &str) -> StoreResult<TenantSigningKeys> {
@@ -1406,7 +1644,7 @@ impl AuthStore for InMemoryStore {
         policies: Vec<PolicyRule>,
         groupings: Vec<GroupingRule>,
     ) -> StoreResult<()> {
-        auth::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
+        writes::seed_rbac_policies_and_groupings(self, tenant_id, policies, groupings).await
     }
 
     async fn bootstrap_tenant_auth(
@@ -1414,13 +1652,11 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         seed: crate::store::TenantAuthSeed,
     ) -> StoreResult<TenantSigningKeys> {
-        auth::bootstrap_tenant_auth(self, tenant_id, seed).await
+        writes::bootstrap_tenant_auth(self, tenant_id, seed).await
     }
 
     async fn insert_refresh_token(&self, token: RefreshToken) -> StoreResult<()> {
-        #[cfg(test)]
-        Faults::take(&self.faults.refresh_writes)?;
-        refresh_tokens::insert_refresh_token(self, token).await
+        writes::insert_refresh_token(self, token).await
     }
 
     async fn take_refresh_token(
@@ -1429,7 +1665,7 @@ impl AuthStore for InMemoryStore {
         token_id: &str,
         now_secs: i64,
     ) -> StoreResult<RefreshTokenTake> {
-        refresh_tokens::take_refresh_token(self, tenant_id, token_id, now_secs).await
+        writes::take_refresh_token(self, tenant_id, token_id, now_secs).await
     }
 
     async fn peek_refresh_token(
@@ -1447,13 +1683,11 @@ impl AuthStore for InMemoryStore {
         now_secs: i64,
         next: RefreshToken,
     ) -> StoreResult<RefreshTokenTake> {
-        #[cfg(test)]
-        Faults::take(&self.faults.refresh_writes)?;
-        refresh_tokens::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
+        writes::rotate_refresh_token(self, tenant_id, token_id, now_secs, next).await
     }
 
     async fn revoke_refresh_family(&self, tenant_id: &str, family_id: &str) -> StoreResult<u64> {
-        refresh_tokens::revoke_refresh_family(self, tenant_id, family_id).await
+        writes::revoke_refresh_family(self, tenant_id, family_id).await
     }
 
     async fn revoke_refresh_tokens_for_principal(
@@ -1461,11 +1695,11 @@ impl AuthStore for InMemoryStore {
         tenant_id: &str,
         principal_id: &str,
     ) -> StoreResult<u64> {
-        refresh_tokens::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
+        writes::revoke_refresh_tokens_for_principal(self, tenant_id, principal_id).await
     }
 
     async fn purge_expired_refresh_tokens(&self, before_secs: i64) -> StoreResult<u64> {
-        refresh_tokens::purge_expired_refresh_tokens(self, before_secs).await
+        writes::purge_expired_refresh_tokens(self, before_secs).await
     }
 
     async fn claim_jti(
@@ -1481,7 +1715,7 @@ impl AuthStore for InMemoryStore {
         if issued_at < self.started_at {
             return Ok(JtiClaim::Replayed);
         }
-        Ok(self.apply_claim_jti(issuer, jti, until, now_secs).await)
+        writes::claim_jti(self, issuer, jti, until, now_secs).await
     }
 
     async fn used_jtis(&self) -> StoreResult<crate::auth::jti::UsedJtiState> {
@@ -1494,9 +1728,7 @@ impl AuthStore for InMemoryStore {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()> {
-        #[cfg(test)]
-        Faults::take(&self.faults.revocation_writes)?;
-        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, false).await
+        writes::revoke_principals(self, tenant_id, principal_ids, revoked_at).await
     }
 
     async fn revoke_principals_explicitly(
@@ -1505,9 +1737,7 @@ impl AuthStore for InMemoryStore {
         principal_ids: Vec<String>,
         revoked_at: i64,
     ) -> StoreResult<()> {
-        #[cfg(test)]
-        Faults::take(&self.faults.revocation_writes)?;
-        revocations::revoke_principals(self, tenant_id, principal_ids, revoked_at, true).await
+        writes::revoke_principals_explicitly(self, tenant_id, principal_ids, revoked_at).await
     }
 
     async fn principal_cutoffs(
