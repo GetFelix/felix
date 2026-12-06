@@ -1,4 +1,5 @@
-//! The Raft-backed store: the third backend behind the store traits.
+//! The Raft-backed store: writes are proposed to the metadata group, reads
+//! come from the applied state.
 //!
 //! Reads are served straight from the local applied state — the same
 //! `InMemoryStore` the state machine applies into — because the broker

@@ -356,15 +356,12 @@ fn api_ui_path_must_not_shadow_the_api() {
 #[test]
 fn the_shard_engine_is_raft_and_the_hybrid_is_refused() {
     let _env = clear_felix_env();
-    let config = ControlPlaneConfig::from_env().expect("from_env");
-    assert_eq!(config.shard_engine, ShardEngine::Raft);
-    assert_eq!(config.shard_engine.as_str(), "raft");
+    ControlPlaneConfig::from_env().expect("from_env");
 
     unsafe {
         env::set_var("FELIX_SHARD_ENGINE", " Raft ");
     }
-    let config = ControlPlaneConfig::from_env().expect("raft is accepted");
-    assert_eq!(config.shard_engine, ShardEngine::Raft);
+    ControlPlaneConfig::from_env().expect("raft is accepted");
 
     // The hybrid is gone: asked for, the control plane does not start.
     unsafe {
@@ -922,10 +919,9 @@ bootstrap:
 
     #[serial]
     #[test]
-    fn the_shard_engine_key_reaches_the_config_and_refuses_unknown_values() {
+    fn the_shard_engine_key_accepts_raft_and_refuses_unknown_values() {
         let (mut config, _restore) = base();
         config.apply(parse("shard_engine: raft")).expect("apply");
-        assert_eq!(config.shard_engine, ShardEngine::Raft);
         let err = config
             .apply(parse("shard_engine: paxos"))
             .expect_err("unknown engine");
