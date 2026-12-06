@@ -336,7 +336,9 @@ impl Workload {
     }
 
     /// What the leader at `addr` says the group holds, once nothing is handed
-    /// out or owed; otherwise why it is not settled.
+    /// out or owed; otherwise why it is not settled. Describing a group and
+    /// listing its dead letters are consumer actions, so this uses the
+    /// consumer's credential.
     async fn settled_group(
         &self,
         addr: SocketAddr,
@@ -345,11 +347,11 @@ impl Workload {
     ) -> Result<std::result::Result<Drained, String>> {
         let conn = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            client::connect(addr, &self.tenant_id, &self.operator_token),
+            client::connect(addr, &self.tenant_id, &self.token),
         )
         .await;
         let Ok(Ok(conn)) = conn else {
-            return Ok(Err("the operator connection failed".into()));
+            return Ok(Err("the connection failed".into()));
         };
         let info = tokio::time::timeout(
             self.op_timeout,
