@@ -356,22 +356,26 @@ fn sync_data_unmarked(site: IoSite, file: &File) -> io::Result<()> {
 /// next real sync to report. False where it is not available (other
 /// platforms, a file in memory), so the caller can fall back.
 #[cfg(feature = "raft")]
-pub(crate) fn start_writeback(file: &File) -> bool {
+pub(crate) fn start_writeback(file: &File, offset: u64, len: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
         let Some(file) = os_file(file) else {
             return false;
         };
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return false;
+        };
         // SAFETY: `fd` is a live descriptor owned by `file` for the duration
-        // of the call; offset 0 and length 0 cover the whole file.
-        let rc =
-            unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+        // of the call; a length of 0 runs to the end of the file.
+        let rc = unsafe {
+            libc::sync_file_range(file.as_raw_fd(), offset, len, libc::SYNC_FILE_RANGE_WRITE)
+        };
         rc == 0
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = file;
+        let _ = (file, offset, len);
         false
     }
 }
