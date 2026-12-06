@@ -341,6 +341,27 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     assert_eq!(RaftStore::next_offset_after(&store, 100), 101);
 }
 
+/// **A conditional is decided at the offset its entry lands at.** In a log
+/// whose offsets run behind its indexes, entry 10 lands at offset 4; decided
+/// at its index it would be stored as a blank.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_decides_a_conditional_at_the_derived_offset() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
+    let entries = [normal(1, 10, "at:4"), blank(1, 11), normal(1, 12, "at:6")];
+    append(&mut raft, &entries)
+        .await
+        .expect("append")
+        .await
+        .expect("flushed");
+    assert_eq!(all(&raft).await.expect("read"), entries);
+    assert_eq!(store.next_offset_after(12), Some(7));
+    assert_eq!(store.next_offset_after(10), Some(5));
+}
+
 /// **A truncation below the commit is refused**, as a record log refuses
 /// it, and the log keeps every entry. A cut at the commit is taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -36,7 +36,8 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_from_record, frame_ref, record_from_frame};
 use super::frame_log::{
-    EpochStart, FrameLog, FrameLogConfig, LogStart, Wrote, offset_after, remove_segments,
+    EpochStart, FrameLog, FrameLogConfig, LogStart, OffsetRuns, Wrote, offset_after,
+    remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
@@ -150,6 +151,12 @@ type CutLocks<'a> = (
 /// A hold on [`Inner::fence`], with the poison checked under it.
 type Fence<'a> = parking_lot::RwLockReadGuard<'a, ()>;
 
+/// What [`Inner::tail_at`] keeps.
+struct TailAt {
+    base: u64,
+    offsets: OffsetRuns,
+}
+
 struct Inner {
     label: String,
     dir: PathBuf,
@@ -158,9 +165,9 @@ struct Inner {
     /// The log's next index and oldest index, readable without the lock.
     tail: AtomicU64,
     base: AtomicU64,
-    /// The oldest index, next index and next offset together, so a reader
-    /// never pairs one move's base with another's tail.
-    tail_at: parking_lot::Mutex<(u64, u64, Offset)>,
+    /// The oldest index with the base offsets up to the tail together, so
+    /// a reader never pairs one move's base with another's tail.
+    tail_at: parking_lot::Mutex<TailAt>,
     base_offset: AtomicU64,
     cuts: AtomicU64,
     durable: watch::Sender<Durable>,
@@ -460,6 +467,8 @@ impl FrameStore {
         }
         let vote = VoteFile::open(dir)?;
         let committed = load_committed(dir, &log)?;
+        // Every mark starts at or above the committed index.
+        log.know_offsets_from(committed.0)?;
         let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
         let overshoot = log.overshoot_bytes();
@@ -469,11 +478,10 @@ impl FrameStore {
             config,
             tail: AtomicU64::new(tail),
             base: AtomicU64::new(log.oldest_index()),
-            tail_at: parking_lot::Mutex::new((
-                log.oldest_index(),
-                log.next_index(),
-                log.next_offset(),
-            )),
+            tail_at: parking_lot::Mutex::new(TailAt {
+                base: log.oldest_index(),
+                offsets: log.offset_runs().clone(),
+            }),
             base_offset: AtomicU64::new(log.oldest_offset()),
             log: parking_lot::RwLock::new(log),
             cuts: AtomicU64::new(0),
@@ -621,7 +629,10 @@ impl FrameStore {
         generation: Option<u64>,
         purged: Option<u64>,
     ) -> Result<()> {
-        let (base, tail, _) = *self.inner.tail_at.lock();
+        let (base, tail) = {
+            let at = self.inner.tail_at.lock();
+            (at.base, at.offsets.next().0)
+        };
         if point > tail || point < base {
             return Err(StorageError::OutsideLog {
                 offset: point,
@@ -1304,41 +1315,54 @@ impl Inner {
         result
     }
 
-    /// The offset that follows the entries below `next_index`, from the
-    /// tail's index and offset alone: one short lock and no read. It holds for
-    /// entries after the log's last epoch start, where each entry takes
-    /// one offset, so it is exact while an offset is an index shifted by a
-    /// constant. The change that lets an entry hold none or many replaces
-    /// this with a lookup.
+    /// The offset that follows the entries below `next_index`: the base
+    /// offset of the entry there, or the next offset at the tail. Kept in
+    /// memory from the committed index at open up, so a mark turns into an
+    /// offset under one short lock. Below that it reads the entry.
     fn next_offset_at(&self, next_index: u64) -> Offset {
-        let (base, tail, tail_offset) = *self.tail_at.lock();
+        let (base, tail) = {
+            let at = self.tail_at.lock();
+            if let Some(offset) = at.offsets.offset_at(next_index) {
+                return offset;
+            }
+            (at.base, at.offsets.next())
+        };
         // Below the log, where no frame says: a bound that was never held
         // here, such as a durable bound that starts at zero.
         if next_index < base {
             return next_index;
         }
-        match tail.checked_sub(next_index) {
-            Some(behind) => tail_offset - behind.min(tail_offset),
-            None => tail_offset,
+        if next_index > tail.0 {
+            return tail.1;
+        }
+        match self.log.read().offset_at(next_index) {
+            Ok(Some(offset)) => offset,
+            // The oldest offset is below any the entry could have, so a
+            // bound built on it holds readers back rather than passing them
+            // over an uncommitted record.
+            Ok(None) | Err(_) => {
+                tracing::warn!(
+                    log = %self.label,
+                    index = next_index,
+                    "no base offset for an entry the log should hold"
+                );
+                self.base_offset.load(Ordering::Acquire)
+            }
         }
     }
 
     fn moved(&self, log: &FrameLog) {
-        // Every entry takes one offset until a later change lets an entry
-        // hold none or many. Checked here, where the log is one consistent
-        // view, not by readers pairing separately stored atomics.
-        debug_assert_eq!(
-            log.oldest_offset(),
-            log.oldest_index(),
-            "an offset is an index"
-        );
         let overshoot = log.overshoot_bytes();
         if self.overshoot.load(Ordering::Relaxed) != overshoot {
             self.overshoot.store(overshoot, Ordering::Relaxed);
         }
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
-        *self.tail_at.lock() = (log.oldest_index(), log.next_index(), log.next_offset());
+        {
+            let mut at = self.tail_at.lock();
+            at.base = log.oldest_index();
+            at.offsets.copy_from(log.offset_runs());
+        }
         self.base_offset
             .store(log.oldest_offset(), Ordering::Release);
         let settled = log.settled();
@@ -2398,11 +2422,8 @@ impl RaftStore for FrameStore {
     }
 
     fn tail_offset_now(&self) -> Offset {
-        // Index and offset from the one lock: `tail` is stored before
-        // `tail_at`, so comparing the two sources races an append.
-        let (_, index, offset) = *self.inner.tail_at.lock();
-        debug_assert_eq!(offset, index, "an offset is an index");
-        offset
+        // From `tail_at`, which a move sets whole with the log held.
+        self.inner.tail_at.lock().offsets.next().1
     }
 
     async fn tail_offset(&self) -> Result<Offset> {
@@ -2412,6 +2433,17 @@ impl RaftStore for FrameStore {
 
     fn next_offset_after(&self, index: u64) -> Offset {
         self.inner.next_offset_at(index + 1)
+    }
+
+    fn offset_after_record(
+        &self,
+        index: u64,
+        base: Offset,
+        record: &AppendRecord,
+    ) -> io::Result<Offset> {
+        let frame = frame_ref(record, UNKNOWN_WRITER, index, base)?;
+        offset_after(base, frame.count())
+            .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))
     }
 
     fn cuts(&self) -> u64 {
@@ -2636,9 +2668,6 @@ impl RaftStore for FrameStore {
     }
 
     fn reset_to(&self, base: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
-        // An entry takes one offset until a later change lets it hold none
-        // or many, so a restart's offset is its index.
-        debug_assert_eq!(offset, base, "an offset is an index");
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
             let _seal = inner.seal.lock();

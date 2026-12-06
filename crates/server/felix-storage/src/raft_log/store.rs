@@ -53,6 +53,15 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// The offset after the entry at `index`, which the log holds and has
     /// not cut. Equal to `index + 1` while every entry takes one offset.
     fn next_offset_after(&self, index: u64) -> Offset;
+    /// The base offset of the entry after the one at `index` that holds
+    /// `record` from `base`: how many offsets the entry takes is the store's
+    /// to say.
+    fn offset_after_record(
+        &self,
+        index: u64,
+        base: Offset,
+        record: &AppendRecord,
+    ) -> io::Result<Offset>;
     /// Counts cuts and restarts: a read that sees it change may have joined
     /// records from before one to records from after it.
     fn cuts(&self) -> u64;
@@ -182,6 +191,15 @@ impl RaftStore for DiskLog {
 
     fn next_offset_after(&self, index: u64) -> Offset {
         index + 1
+    }
+
+    fn offset_after_record(
+        &self,
+        _index: u64,
+        base: Offset,
+        _record: &AppendRecord,
+    ) -> io::Result<Offset> {
+        Ok(base + 1)
     }
 
     fn cuts(&self) -> u64 {
