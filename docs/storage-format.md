@@ -141,18 +141,16 @@ retiring <0|1>
 tenant <hex of the UTF-8 bytes>
 namespace <hex>
 stream <hex>
-shards <decimal>       (optional)
 deleted <decimal>      (optional)
 ```
 
 `incarnation` is the one last registered here. `retiring 1` is a delete that
 started and has not finished; startup finishes it before anything registers.
-`shards` is the most shards the stream had here, which a delete of
-incarnation 0 reads to find the dead letters the layout before 0.6 kept per
-group. `deleted` records that the control plane said every incarnation of the
+`deleted` records that the control plane said every incarnation of the
 name up to and including this one is deleted: their data goes, and none of
-them is registered again. The optional lines appear at most once each, in this
-order. A marker that does not parse (damage) is logged and read as unknown:
+them is registered again. Markers written by older versions may carry a `shards N` line before
+`deleted`; it is read and ignored, and never written. The optional lines
+appear at most once each, in this order. A marker that does not parse (damage) is logged and read as unknown:
 nothing is deleted on its account, and a record without an incarnation is
 refused while an incarnated stream of the name has directories here. It never
 stops a start. See `docs/durable-storage.md`, "Deleting a stream".

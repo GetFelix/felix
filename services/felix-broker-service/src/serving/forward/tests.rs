@@ -690,30 +690,17 @@ async fn a_spent_budget_sends_nothing() {
 }
 
 /// **A forward carries the publisher's credential, on the kind an owner
-/// checks it on.** An owner from before that kind refuses it as unsupported;
-/// the forwarder then sends the legacy kind, which is all that owner can read,
-/// so a rolling upgrade keeps forwarding. Once, not on every answer: a second
-/// `UnsupportedKind` is a refusal like any other.
+/// checks it on.** An owner that refuses that kind as unsupported is refused,
+/// never resent the batch on a kind that carries no credential.
 #[tokio::test]
-async fn an_owner_that_predates_the_credentialed_kind_gets_the_legacy_one() {
+async fn an_owner_that_refuses_the_credentialed_kind_is_not_sent_a_credentialless_one() {
     use felix_wire::internal::Kind;
 
     let owner = ScriptedOwner::new([Ok(refused(ErrorCode::UnsupportedKind)), Ok(accepted(1, 1))]);
-    let offsets = forward(&owner).await.expect("accepted on the legacy kind");
-    assert_eq!(offsets, Some((1, 1)));
-    assert_eq!(
-        owner.kinds(),
-        vec![Kind::AuthorizedForwardPublish, Kind::ForwardPublish],
-    );
-
-    let owner = ScriptedOwner::new([
-        Ok(refused(ErrorCode::UnsupportedKind)),
-        Ok(refused(ErrorCode::UnsupportedKind)),
-    ]);
     forward(&owner)
         .await
-        .expect_err("an owner that knows neither kind is refused, not looped on");
-    assert_eq!(owner.attempts(), 2);
+        .expect_err("the unsupported kind is a refusal");
+    assert_eq!(owner.kinds(), vec![Kind::AuthorizedForwardPublish]);
 }
 
 /// A conditional write sent to an owner that predates the conditional kind is
@@ -908,11 +895,10 @@ async fn forward_with_headers(
 }
 
 /// A forward with header blocks goes as its own kind, to an owner that offers
-/// the capability, and is never taken back to the legacy kind: that kind has
-/// no room for the blocks, so an owner that refuses the headered one is
+/// the capability, and is never taken back to a kind without them: an owner that refuses the headered one is
 /// refused rather than sent the batch without them.
 #[tokio::test]
-async fn a_forward_with_headers_is_never_resent_on_the_legacy_kind() {
+async fn a_forward_with_headers_is_never_resent_without_it() {
     let owner = ScriptedOwner::new([Ok(accepted(10, 10))]);
     forward_with_headers(&owner).await.expect("accepted");
     assert_eq!(
@@ -943,11 +929,10 @@ async fn a_forward_with_headers_is_never_resent_on_the_legacy_kind() {
 }
 
 /// A sequenced forward with no headers travels as its own kind, and an owner
-/// that refuses it is not sent the batch again on the legacy kind: that kind
-/// has no room for the producer and sequence, so a resend would drop the
-/// idempotence the caller relies on.
+/// that refuses it is not sent the batch again without its producer and sequence, which would
+/// drop the idempotence the caller relies on.
 #[tokio::test]
-async fn a_sequenced_forward_without_headers_is_never_resent_on_the_legacy_kind() {
+async fn a_sequenced_forward_without_headers_is_never_resent_without_it() {
     let owner = ScriptedOwner::new([
         Ok(refused(ErrorCode::UnsupportedKind)),
         Ok(accepted(10, 10)),
