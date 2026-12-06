@@ -13,6 +13,7 @@
 //!
 //! Run with `cargo build -p felix-loadgen && cargo test -p felix-cluster --test loadgen`.
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use felix_cluster::{CacheSpec, Cluster, ClusterConfig, StreamSpec};
@@ -24,6 +25,9 @@ fn loadgen_binary() -> Result<PathBuf> {
         .map_err(|err| anyhow!("{err}; build it first with `cargo build -p felix-loadgen`"))
 }
 
+/// Several times a healthy run, which takes seconds even instrumented.
+const RUN_LIMIT: Duration = Duration::from_secs(300);
+
 /// Async so the test's runtime keeps serving the in-process control plane
 /// while loadgen runs: a blocking wait stalls heartbeats and every broker's
 /// lease lapses mid-run.
@@ -33,7 +37,11 @@ async fn run_loadgen(cluster: &Cluster, args: &[&str]) -> Result<(String, String
         .iter()
         .map(|node| node.client_addr.to_string())
         .collect();
-    let output = Command::new(loadgen_binary()?)
+    let mut command = Command::new(loadgen_binary()?);
+    // A wedged run must fail with its output, not hold the job to its
+    // timeout; the kill also keeps the child from outliving the test.
+    command
+        .kill_on_drop(true)
         .arg("--brokers")
         .arg(brokers.join(","))
         .arg("--tenant")
@@ -44,9 +52,10 @@ async fn run_loadgen(cluster: &Cluster, args: &[&str]) -> Result<(String, String
         .arg(cluster.client_token())
         .arg("--environment")
         .arg("local-harness")
-        .args(args)
-        .output()
+        .args(args);
+    let output = tokio::time::timeout(RUN_LIMIT, command.output())
         .await
+        .map_err(|_| anyhow!("felix-loadgen did not finish in {RUN_LIMIT:?}: {args:?}"))?
         .context("run felix-loadgen")?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
