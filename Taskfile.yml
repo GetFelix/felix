@@ -152,12 +152,9 @@ tasks:
         diff "$out/trace1.txt" "$out/trace2.txt"
         cat "$out/trace1.txt"
 
-  # RUSTFLAGS makes felix-sim's tests seeded (see sim:determinism). Only
-  # felix-sim reads the cfg, and the one build covers the workspace, the C ABI
-  # and the Python runs, which take their flags from `llvm-cov show-env`.
+  # felix-sim is left out: its tests need `--cfg tokio_unstable`, and that flag
+  # would rebuild every crate and miss the build cache. The sim job runs them.
   coverage:
-    env:
-      RUSTFLAGS: "--cfg tokio_unstable"
     cmds:
       # Same reason as `test`: felix-cluster's loadgen integration test shells
       # out to a prebuilt felix-loadgen, which the coverage run (like a plain
@@ -165,7 +162,7 @@ tasks:
       # target/llvm-cov-target, not target/debug, so build the binary straight
       # into that dir — the exact path the test resolves relative to itself.
       - "cargo build -p felix-loadgen --target-dir target/llvm-cov-target"
-      - "cargo llvm-cov --no-report --no-fail-fast --no-cfg-coverage --skip-functions --all-features --workspace"
+      - "cargo llvm-cov --no-report --no-fail-fast --no-cfg-coverage --skip-functions --all-features --workspace --exclude felix-sim"
       # The C ABI is only exercised by its conformance harness, so the
       # workspace tests alone leave felix-capi mostly uncovered. This run adds
       # its profiles before the report.
