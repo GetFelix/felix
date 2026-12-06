@@ -7,9 +7,13 @@ set -euo pipefail
 
 R=/mnt/build/raft-parity
 BIN=$R/bin
-# The release baseline's broker and control plane (build.sh BASELINE_REF); its loadgen is a
-# copy of the one in $BIN, which every side uses.
+# The release baseline's broker, control plane and loadgen (build.sh BASELINE_REF). A current
+# client refuses a pre-0.8 broker, so the baseline side drives its own with its own loadgen.
 BASE_BIN=$R/bin-baseline
+# loadgen_bin <loadgen args...>: the baseline's loadgen when --environment names the baseline side.
+loadgen_bin() {
+  case " $* " in *" --environment "*-baseline" "*) echo "$BASE_BIN/felix-loadgen" ;; *) echo "$BIN/felix-loadgen" ;; esac
+}
 TENANT=perf
 NS=default
 # Fixed ports, away from anything the lanes' tests bind (they pick ephemeral ports).
@@ -220,16 +224,17 @@ PY
   # loadgen <dir> <timeout-secs> <args...>: felix-loadgen with the client token; prints its output.
   loadgen)
     dir=$1 limit=$2; shift 2; in_run "$dir"
+    lg=$(loadgen_bin "$@")
     # exec keeps the pid file pointing at the process itself, so `stop` reaches it.
     bash -c 'echo $$ > "$0/loadgen.pid"; exec timeout -k 10 "$1" "$2" --tenant "$3" --token-file "$0/tokens/client.jwt" "${@:4}"' \
-      "$dir" "$limit" "$BIN/felix-loadgen" "$TENANT" "$@" 2>&1 | tee "$dir/loadgen.log"
+      "$dir" "$limit" "$lg" "$TENANT" "$@" 2>&1 | tee "$dir/loadgen.log"
     ;;
 
   # loadgen-bg <dir> <name> <timeout-secs> <args...>: the same loadgen, detached, for
   # a publisher that runs beside a measuring one. Output in <dir>/<name>.log.
   loadgen-bg)
     dir=$1 name=$2 limit=$3; shift 3; in_run "$dir"
-    start "$dir" "$name" timeout -k 10 "$limit" "$BIN/felix-loadgen" --tenant "$TENANT" \
+    start "$dir" "$name" timeout -k 10 "$limit" "$(loadgen_bin "$@")" --tenant "$TENANT" \
       --token-file "$dir/tokens/client.jwt" "$@"
     ;;
 

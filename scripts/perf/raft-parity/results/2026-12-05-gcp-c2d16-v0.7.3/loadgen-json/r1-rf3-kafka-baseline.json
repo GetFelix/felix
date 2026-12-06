@@ -1,0 +1,1 @@
+{"scenario": "kafka", "acked_records": 1000000, "throughput_msg_s": 41184.46522, "throughput_mb_s": 40.22, "failed_sends": 0, "batch_ack_latency_us": {"p50": 765000, "p99": 896000, "p999": 919000, "max": 945000.0}}
