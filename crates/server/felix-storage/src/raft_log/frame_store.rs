@@ -227,6 +227,10 @@ struct Inner {
     /// averaged; 0 until measured. Each sample is the bytes one sync covered
     /// over the time that sync took.
     sync_rate: AtomicU64,
+    /// The last sync that covered anything ended with at least as many
+    /// bytes newly written as it covered: the disk is falling behind the
+    /// log, not just an interval behind it.
+    behind: AtomicBool,
     /// Whether this log's member leads its group, as the group last said.
     /// Only a leader's append waits at the ceiling. True until told, for a
     /// log no group runs.
@@ -484,6 +488,7 @@ impl FrameStore {
             durable_bytes: AtomicU64::new(0),
             writeback_bytes: AtomicU64::new(WRITEBACK_BYTES),
             sync_rate: AtomicU64::new(0),
+            behind: AtomicBool::new(false),
             leading: AtomicBool::new(true),
             admit_at: parking_lot::Mutex::new(None),
             admit_backlog_fixed: AtomicU64::new(0),
@@ -1392,9 +1397,11 @@ impl Inner {
         next.saturating_duration_since(now)
     }
 
-    /// Whether a leader's writes are paced: more than half the ceiling's
-    /// overshoot is unsynced, and syncing it at the measured rate would take
-    /// longer than [`ADMIT_LAG`]. A seal then has about that much to flush,
+    /// Whether a leader's writes are paced: the last sync fell behind the
+    /// log, more than half the ceiling's overshoot is unsynced, and syncing
+    /// it at the measured rate would take longer than [`ADMIT_LAG`]. A disk
+    /// that keeps up is never paced, however much one interval leaves
+    /// unsynced: pacing would cap writes at a rate that undercounts it. A seal then has about that much to flush,
     /// and the active segment grows about as much meanwhile, so it stays
     /// short of the ceiling. A test's fixed bound replaces both.
     fn paced(&self) -> bool {
@@ -1404,7 +1411,8 @@ impl Inner {
         let backlog = self.backlog();
         match self.admit_backlog_fixed.load(Ordering::Relaxed) {
             0 => {
-                backlog >= self.overshoot.load(Ordering::Relaxed) / 2
+                self.behind.load(Ordering::Relaxed)
+                    && backlog >= self.overshoot.load(Ordering::Relaxed) / 2
                     && backlog as f64 >= self.sync_rate() * ADMIT_LAG.as_secs_f64()
             }
             fixed => backlog >= fixed,
@@ -1781,6 +1789,13 @@ impl Inner {
                 raised
             });
             self.note_synced(covered, started.elapsed());
+            if covered > 0 {
+                let during = self
+                    .bytes_written
+                    .load(Ordering::Acquire)
+                    .saturating_sub(bytes);
+                self.behind.store(during >= covered, Ordering::Relaxed);
+            }
             // The group-commit fan-in, as a record log counts it: records
             // this flush covered, when appends wait for it.
             let covered =

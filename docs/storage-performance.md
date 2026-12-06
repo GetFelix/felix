@@ -345,11 +345,14 @@ and it has no Raft core to hold up: its stalls showed up as a p99 of about
 
 Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
 
-- A leader paces its own writes once more than half the ceiling's
-  overshoot is unsynced and syncing it at the measured rate would take
-  over 500 ms. Under `Periodic` a disk that keeps up builds a backlog of
-  one interval's writes and clears it in one quick sync, so it is never
-  paced. Each drain of proposals waits its share, its bytes
+- A leader paces its own writes once its last sync fell behind (the log
+  took in at least as many bytes while it ran as it covered), more than
+  half the ceiling's overshoot is unsynced, and syncing it at the measured
+  rate would take over 500 ms. Under `Periodic` a disk that keeps up builds
+  a backlog of one interval's writes and clears it in one quick sync, so it
+  is never paced. The first condition matters because a sync's measured
+  rate counts fsync's fixed cost and reads low: pacing on the backlog alone
+  capped a healthy leader's writes and doubled p50 on `rf3-64k-b1`. Each drain of proposals waits its share, its bytes
   over the rate its syncs measured (bytes made durable over the time the
   sync took), and books its slot after the drain before it, so the braking
   is spread evenly across writes. A share under 2 ms is not slept but

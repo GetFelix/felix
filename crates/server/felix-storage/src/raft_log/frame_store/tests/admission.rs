@@ -17,6 +17,19 @@ fn open_behind(dir: &Path) -> FrameStore {
     store
 }
 
+/// Like [`open_behind`], with segments big enough that these tests'
+/// writes start no seal: a seal's own sync would land after a test's and
+/// show the disk caught up.
+fn open_behind_unsealed(dir: &Path) -> FrameStore {
+    let mut config = frame_config(FsyncMode::Periodic {
+        interval: Duration::from_secs(3600),
+    });
+    config.frames.segment_bytes = 16 << 20;
+    let store = FrameStore::open(dir, "t/ns/raft/0", config).expect("open");
+    store.set_writeback_for_tests(u64::MAX);
+    store
+}
+
 /// 2 MB/s: an 8 KiB write's share is about 4 ms.
 const RATE: f64 = 2_000_000.0;
 const WRITE: u64 = 8 * 1024;
@@ -160,15 +173,8 @@ async fn a_skewed_rate_sample_holds_a_write_only_until_a_sync() {
     store.close().await.expect("close");
 }
 
-/// **A backlog the disk clears in a moment is not paced.** Under `Periodic`
-/// a disk that keeps up still has an interval's writes unsynced; pacing
-/// those would add latency for nothing. Only a backlog that would take the
-/// measured rate a while to sync is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_backlog_a_fast_disk_clears_at_once_is_not_paced() {
-    let dir = tempdir().expect("dir");
-    let store = open_behind(dir.path());
-    put(&store, 0, 1).await;
+/// 2 MiB more at index `at`, in one append.
+async fn put_big(store: &FrameStore, at: u64) {
     let records = (0..4)
         .map(|_| AppendRecord {
             payload: bytes::Bytes::from(vec![7_u8; 512 * 1024]),
@@ -183,14 +189,69 @@ async fn a_backlog_a_fast_disk_clears_at_once_is_not_paced() {
         start_offset: 0,
     }]);
     store
-        .append_pending_at_timed(1, records, writers, None)
+        .append_pending_at_timed(at, records, writers, None)
         .await
         .map_err(|_| "refused")
         .expect("append")
         .expect("followed the log");
+}
+
+/// **A backlog the disk clears in a moment is not paced.** Under `Periodic`
+/// a disk that keeps up still has an interval's writes unsynced; pacing
+/// those would add latency for nothing. Only a backlog that would take the
+/// measured rate a while to sync is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backlog_a_fast_disk_clears_at_once_is_not_paced() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    put(&store, 0, 1).await;
+    put_big(&store, 1).await;
+    falls_behind(&store, 5).await;
     store.set_admission_for_tests(1e9, 0);
     assert!(!store.paced(), "2 MiB at 1 GB/s was paced");
     store.set_admission_for_tests(1e6, 0);
     assert!(store.paced(), "2 MiB at 1 MB/s was not paced");
     store.close().await.expect("close");
+}
+
+/// **A disk that keeps up is not paced, whatever an interval leaves
+/// unsynced.** Each sync measures a rate lower than the disk can take, so
+/// pacing a log whose syncs finish ahead of its writes capped throughput
+/// and added latency with nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_whose_syncs_keep_up_is_not_paced() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind_unsealed(dir.path());
+    put(&store, 0, 1).await;
+    put_big(&store, 1).await;
+    store.sync().await.expect("sync");
+    put_big(&store, 5).await;
+    store.set_admission_for_tests(1e6, 0);
+    assert!(
+        !store.paced(),
+        "paced after a sync that finished with nothing new written"
+    );
+
+    falls_behind(&store, 9).await;
+    store.set_admission_for_tests(1e6, 0);
+    assert!(store.paced(), "a sync outrun by its writes left pacing off");
+    store.close().await.expect("close");
+}
+
+/// Sync while 4 MiB more is written from `at`, more than the sync covers.
+async fn falls_behind(store: &FrameStore, at: u64) {
+    store.hold_fsyncs();
+    let started = store.fsyncs_started();
+    let sync = {
+        let store = store.clone();
+        tokio::spawn(async move { store.sync().await })
+    };
+    assert!(
+        until(|| store.fsyncs_started() > started).await,
+        "the sync never reached its fsync"
+    );
+    put_big(store, at).await;
+    put_big(store, at + 4).await;
+    store.release_fsyncs();
+    sync.await.expect("join").expect("sync");
 }
