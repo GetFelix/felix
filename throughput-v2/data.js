@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796583268459,
+  "lastUpdate": 1796587426533,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82472,6 +82472,58 @@ window.BENCHMARK_DATA = {
             "range": "90061.95",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1264835.36\nmean: 1222855.21\nstdev: 90061.95\ncv: 7.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7f850e67c9fc9624e4de4e11e2d21dceb4af8d08",
+          "message": "test(replication): don't poll a finished request in the busy group thread test (#3733)\n\nThe first poll can complete the request. Awaiting it again then panics\nwith 'async fn resumed after completion' (seen on #3683's CI).\n\nSpec-Unaffected: test-only change",
+          "timestamp": "2026-12-06T11:55:07-08:00",
+          "tree_id": "4b6f2a9b7f297b397beb1d8ecce1ff89c3f8e67c",
+          "url": "https://github.com/GetFelix/felix/commit/7f850e67c9fc9624e4de4e11e2d21dceb4af8d08"
+        },
+        "date": 1796587425660,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 356658.34,
+            "range": "5636.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 356658.34\nmean: 356678.85\nstdev: 5636.87\ncv: 1.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 356658.34,
+            "range": "5636.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 356658.34\nmean: 356678.85\nstdev: 5636.87\ncv: 1.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83969.99,
+            "range": "259.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83969.99\nmean: 83962.11\nstdev: 259.87\ncv: 0.31%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 839699.94,
+            "range": "2598.72",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 839699.94\nmean: 839621.06\nstdev: 2598.72\ncv: 0.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
