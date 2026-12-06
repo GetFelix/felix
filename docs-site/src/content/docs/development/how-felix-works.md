@@ -350,7 +350,9 @@ What an acknowledgement means depends on broker configuration:
 - Unset, a durable stream acknowledges after commit and an in-memory stream on
   enqueue. `PublishContext::ack_durable_on_commit` carries the durable half,
   and the handler adds it to `commit_ack` when the resolved target is durable.
-- With `ack_on_commit = false` (`FELIX_ACK_ON_COMMIT=0`), an acknowledgement means the broker accepted
+- A durable stream runs on a Raft group and is acknowledged after commit
+  whatever this setting says.
+- With `ack_on_commit = false` (`FELIX_ACK_ON_COMMIT=0`), an acknowledgement on an in-memory stream means the broker accepted
   the job into its ingress queue. It is sent before the write, so the record is
   lost if the broker crashes first, or if its lease lapses while the job is
   queued: the claim refuses a write once the lease is gone. A publish admitted

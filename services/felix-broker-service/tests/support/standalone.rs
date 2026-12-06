@@ -37,6 +37,16 @@ pub(crate) struct Standalone {
 impl Standalone {
     /// Start the groups for `broker`. Call it before anything registers.
     pub(crate) fn start(broker: &Arc<Broker>) -> Result<Self> {
+        Self::start_routed(broker, None)
+    }
+
+    /// [`Self::start`] for a broker that routes by shard, as a cluster member
+    /// does. A bare standalone broker takes every stream as one shard wide.
+    #[allow(dead_code)] // Only the multi-shard fixtures.
+    pub(crate) fn start_routed(
+        broker: &Arc<Broker>,
+        serving: Option<Arc<felix_broker_service::shards::routing::IngressRouter>>,
+    ) -> Result<Self> {
         // A lone broker has no older peer to hold these back, as the binary
         // starts it.
         broker.allow_raft_follower_reads_when(|| true);
@@ -44,7 +54,7 @@ impl Standalone {
         broker.allow_raft_conditional_batches_when(|| true);
         let stop = CancellationToken::new();
         let writers = TaskTracker::new();
-        let engine = start_standalone_engine(broker, None, &stop, &writers)?;
+        let engine = start_standalone_engine(broker, serving, None, &stop, &writers)?;
         Ok(Self {
             stop,
             writers,

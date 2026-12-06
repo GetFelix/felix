@@ -619,8 +619,10 @@ const IDENTITY_BUDGET: usize = 64 * KIB;
 /// quarter of another.
 const CONN_CEILING: usize = 80 * KIB;
 const CHUNK: usize = 16 * KIB;
-const OWN_BUDGET_REFUSAL: &str = "publish ingress per-connection byte budget exhausted";
-const CEILING_REFUSAL: &str = "across identities";
+/// What a publish over a budget is answered with: it waits for room, and gives
+/// up after the queue wait. An acked publish waits where an unacked one is
+/// refused at once, and it does not say which budget it was over.
+const OVER_BUDGET: &str = "publish admission timed out";
 
 /// A broker and one gateway connection on which alice holds her whole
 /// publish byte budget and keeps holding it.
@@ -629,14 +631,14 @@ const CEILING_REFUSAL: &str = "across identities";
 /// queue. Alice's subscriber never reads and every queue on the way to it
 /// blocks when full, so her stream's flushes stall in fanout, its flush
 /// slots run out, and her later publishes stay queued with their bytes held.
-/// Publishes are acknowledged on enqueue (`FELIX_ACK_ON_COMMIT=0`), so each
-/// refusal is the admission check answering, immediately.
+/// Raft acknowledges a publish at commit, so one over budget waits for room
+/// and is refused when the short queue wait set here runs out.
 async fn alice_at_her_byte_budget()
 -> Result<(Running, Connection, Connection, Connection, Subscription)> {
     let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
     config.pub_conn_inflight_bytes = IDENTITY_BUDGET;
     config.pub_conn_total_inflight_bytes = Some(CONN_CEILING);
-    config.ack_durable_on_commit = false;
+    config.publish_queue_wait_timeout_ms = 300;
     config.subscriber_lane_queue_depth = 1;
     config.subscriber_lane_queue_policy = felix_broker::SubQueuePolicy::Block;
     let running = Running::start_tuned(config, |broker| {
@@ -645,7 +647,6 @@ async fn alice_at_her_byte_budget()
     .await?;
     let gateway = running
         .gateway_with(|config| {
-            config.ack_on_commit = false;
             // One publish connection, so alice and bob share its budgets.
             config.publish_conn_pool = 1;
             config.event_conn_pool = 1;
@@ -671,7 +672,7 @@ async fn alice_at_her_byte_budget()
             Err(err) => {
                 let err = format!("{err:#}");
                 anyhow::ensure!(
-                    err.contains(OWN_BUDGET_REFUSAL) && !err.contains(CEILING_REFUSAL),
+                    err.contains(OVER_BUDGET),
                     "alice was refused by something other than her own budget: {err}"
                 );
                 // Refused for a moment while her queue drained is not the
@@ -716,10 +717,7 @@ async fn the_connection_ceiling_bounds_the_users_together() -> Result<()> {
         .await
         .err()
         .context("bob went past the connection's ceiling")?;
-    assert!(
-        format!("{refused:#}").contains(CEILING_REFUSAL),
-        "{refused:#}"
-    );
+    assert!(format!("{refused:#}").contains(OVER_BUDGET), "{refused:#}");
     // What is left under the ceiling is still his.
     publish_bytes(&bob, "bob-feed", CHUNK).await?;
     Ok(())

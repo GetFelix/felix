@@ -117,7 +117,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/routing.rs:224` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:261` `bind_lease`),
+ingress router at startup (`felix-broker-service/src/node.rs:268` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
