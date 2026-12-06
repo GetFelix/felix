@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796598319481,
+  "lastUpdate": 1796600688057,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82732,6 +82732,58 @@ window.BENCHMARK_DATA = {
             "range": "20369.26",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1243245.36\nmean: 1238266.12\nstdev: 20369.26\ncv: 1.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5bc1320af3afd56abe87a355ce160bdab1b89a63",
+          "message": "test(sim): run the planned-transfer flush test only with a seeded runtime (#3695) (#3743)\n\nUnseeded, select! picks branches at random, so about one run in six leaves\na group slot busy past the hand-over's drain and counts a failed flush. With\n--cfg tokio_unstable it passed 42 of 42; without it, 4 of 25 failed.\n\nSpec-Unaffected",
+          "timestamp": "2026-12-06T23:39:01Z",
+          "tree_id": "0a29e4bb5db8eda399d1b4189f7cd9975c6e343c",
+          "url": "https://github.com/GetFelix/felix/commit/5bc1320af3afd56abe87a355ce160bdab1b89a63"
+        },
+        "date": 1796600687374,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 482476.28,
+            "range": "42951.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 482476.28\nmean: 500878.56\nstdev: 42951.77\ncv: 8.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 482476.28,
+            "range": "42951.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 482476.28\nmean: 500878.56\nstdev: 42951.77\ncv: 8.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124515.56,
+            "range": "2099.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124515.56\nmean: 124270.99\nstdev: 2099.59\ncv: 1.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1245155.61,
+            "range": "20995.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1245155.61\nmean: 1242709.90\nstdev: 20995.97\ncv: 1.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
