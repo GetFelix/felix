@@ -862,7 +862,7 @@ async fn a_batch_of_one_record_shares_no_tally() {
     let applied = |index| {
         Ok(ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
-            data: super::super::types::Applied,
+            data: super::super::types::Applied::default(),
             membership: None,
         })
     };
@@ -901,7 +901,7 @@ async fn a_batch_written_in_part_is_told_so() {
     let applied = |index| {
         let applied = ClientWriteResponse::<ShardTypes> {
             log_id: LogIdOf::<ShardTypes>::new(3.into(), index),
-            data: super::super::types::Applied,
+            data: super::super::types::Applied::default(),
             membership: None,
         };
         Ok(applied)
@@ -1648,4 +1648,33 @@ fn a_written_batch_ends_at_the_offset_its_last_entry_reported() {
     let written = span.written(2).expect("one run");
     assert_eq!(written.end, 90);
     assert_eq!(written.generation, 3);
+}
+
+/// **An applied write's next offset is where the state machine says the
+/// entry ends, not one past its index.** Entry 9 here ends at offset 4.
+#[tokio::test]
+async fn an_applied_write_ends_where_the_machine_says() {
+    use openraft::raft::ClientWriteResponse;
+    use openraft::raft::responder::Responder;
+    let (one, told) = oneshot::channel();
+    let responder = respond(vec![(1, one)], true)
+        .into_iter()
+        .next()
+        .expect("a responder");
+    responder.on_complete(Ok(ClientWriteResponse::<ShardTypes> {
+        log_id: LogIdOf::<ShardTypes>::new(3.into(), 9),
+        data: super::super::types::Applied { end: Some(4) },
+        membership: None,
+    }));
+    let ends = WrittenPoint {
+        point: at(3, 9),
+        next_offset: 4,
+    };
+    assert_eq!(
+        told.await.expect("told"),
+        Ok(Span {
+            first: ends,
+            last: ends,
+        })
+    );
 }

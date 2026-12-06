@@ -1748,6 +1748,37 @@ batches. It travels in the snapshot message and is stored in
  .   -  groups       the group table, to the end
 ```
 
+### The stream snapshot with its next offset (`FLSO`)
+
+Once the fleet finalizes `raft_snapshot_offsets`, every stream snapshot a
+member writes carries the offset after its last entry, so a member that
+installs it, or restarts over it with a log that no longer holds that
+entry, resumes at that offset. A snapshot without one ends one past its
+last entry's index, which held for every snapshot written while an entry
+took one offset. Until the fleet finalizes the feature a member writes the
+older layouts byte for byte, and refuses to write a snapshot whose end is
+not one past its index, since an older member would read it that way. A
+build that predates the layout refuses it, as it refuses `FLSP`.
+
+```text
+ 0   4  magic        u32  "FLSO"
+ 4   4  crc          u32  crc32 over the body
+ 8   8  next_offset  u64  the offset after the snapshot's last entry
+16   1  has_floor    u8   1 when a carried floor follows, else 0
+ .   8  offset       u64  the carried trim's offset    } only when
+ .   8  floor        u64  the carried floor            } has_floor
+ .   4  headers_len  u32                               } is 1
+ .   n  headers      the carried trim's headers        }
+ .   4  cuts_len     u32
+ .   c  cuts         the cut batches, as `producers.forgotten` lays them out
+ .   -  groups       the group table, to the end
+```
+
+The snapshot's last entry and membership stay in openraft's snapshot
+metadata and in `raft-snapshot`'s JSON metadata, which have no offset:
+the next offset travels in the data, so the snapshot message and the
+stored file carry it the same way.
+
 ## `raft-epoch`: a Raft copy's group epoch
 
 A group re-formed by the operator starts a new group epoch, and every copy

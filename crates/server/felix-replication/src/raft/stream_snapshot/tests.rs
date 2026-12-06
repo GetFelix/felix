@@ -68,6 +68,46 @@ fn an_older_reader_refuses_a_purge_snapshot() {
     assert!(ForgottenCuts::decode(&bytes).is_none());
 }
 
+/// A member that predates next offsets refuses a snapshot that carries one,
+/// in every layout it knows, rather than take its end from the index.
+#[test]
+fn an_older_reader_refuses_a_snapshot_with_a_next_offset() {
+    for purge in [None, Some(floors())] {
+        let bytes = StreamSnapshot {
+            cuts: cuts(),
+            groups: groups(),
+            purge,
+            next_offset: Some(31),
+        }
+        .encode();
+        assert!(ForgottenCuts::decode(&bytes).is_none());
+        assert_ne!(bytes[..4], MAGIC.to_be_bytes());
+        assert_ne!(bytes[..4], PURGE_MAGIC.to_be_bytes());
+    }
+}
+
+/// A snapshot written before next offsets ends one past its last index.
+#[test]
+fn an_older_snapshot_ends_one_past_its_last_index() {
+    for purge in [None, Some(floors())] {
+        let old = StreamSnapshot {
+            cuts: cuts(),
+            groups: groups(),
+            purge,
+            next_offset: None,
+        }
+        .encode();
+        let read = StreamSnapshot::decode(&old).expect("decoded");
+        assert_eq!(read.next_offset, None);
+        assert_eq!(read.end_after(9), 10);
+    }
+    let new = StreamSnapshot {
+        next_offset: Some(31),
+        ..StreamSnapshot::default()
+    };
+    assert_eq!(new.end_after(9), 31);
+}
+
 /// Every combination of carried state loads back as it was built.
 #[test]
 fn a_stream_snapshot_round_trips() {
@@ -75,13 +115,16 @@ fn a_stream_snapshot_round_trips() {
     for cuts in [ForgottenCuts::default(), cuts(), cuts_and_tombstones()] {
         for groups in [GroupTable::default(), groups()] {
             for purge in [None, Some(floors())] {
-                let snapshot = StreamSnapshot {
-                    cuts: cuts.clone(),
-                    groups: groups.clone(),
-                    purge,
-                };
-                let decoded = StreamSnapshot::decode(&snapshot.encode()).expect("decoded");
-                assert_eq!(decoded, snapshot);
+                for next_offset in [None, Some(0), Some(31)] {
+                    let snapshot = StreamSnapshot {
+                        cuts: cuts.clone(),
+                        groups: groups.clone(),
+                        purge: purge.clone(),
+                        next_offset,
+                    };
+                    let decoded = StreamSnapshot::decode(&snapshot.encode()).expect("decoded");
+                    assert_eq!(decoded, snapshot);
+                }
             }
         }
     }
@@ -95,6 +138,7 @@ fn a_snapshot_without_groups_keeps_the_older_layout() {
         cuts: cuts(),
         groups: GroupTable::default(),
         purge: None,
+        next_offset: None,
     };
     assert_eq!(only_cuts.encode().as_ref(), cuts().encode().as_slice());
     assert!(StreamSnapshot::default().encode().is_empty());
@@ -105,15 +149,18 @@ fn a_snapshot_without_groups_keeps_the_older_layout() {
 #[test]
 fn a_damaged_stream_snapshot_is_refused() {
     for purge in [None, Some(floors())] {
-        refused_when_damaged(purge);
+        for next_offset in [None, Some(31)] {
+            refused_when_damaged(purge.clone(), next_offset);
+        }
     }
 }
 
-fn refused_when_damaged(purge: Option<CarriedFloor>) {
+fn refused_when_damaged(purge: Option<CarriedFloor>, next_offset: Option<u64>) {
     let bytes = StreamSnapshot {
         cuts: cuts(),
         groups: groups(),
         purge,
+        next_offset,
     }
     .encode();
     for at in 0..bytes.len() {

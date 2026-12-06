@@ -30,7 +30,7 @@ compares the entry's base offset with `expected` plus the record's place
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1164` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1240` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
 (`crates/server/felix-replication/src/raft/propose.rs:855` `WriteOption::expect_leader`).
@@ -121,7 +121,7 @@ WriteOption::expect_leader(T).with_last_log_id(LogId(T, X - 1))
 
 The term alone names the entry's leader because Felix declares openraft's
 `leader_id_std`, whose committed leader id is just the term
-(`crates/server/felix-replication/src/raft/types.rs:575` `leader_id_std`);
+(`crates/server/felix-replication/src/raft/types.rs:578` `leader_id_std`);
 under `leader_id_adv` it would carry the leader's node id too.
 
 By the previous section this is not an approximation: the precondition holds
@@ -204,7 +204,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1109` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:1112` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:

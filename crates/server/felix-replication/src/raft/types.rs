@@ -295,10 +295,13 @@ impl fmt::Display for Command {
     }
 }
 
-/// What applying an entry answers. A shard's state is its log, so there is
-/// nothing to say.
+/// What applying an entry answers: the offset after it, which the entry's
+/// index does not tell once an entry can take other than one offset. `None`
+/// from a group that keeps no offsets of its own.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Applied;
+pub(crate) struct Applied {
+    pub(crate) end: Option<u64>,
+}
 
 /// The voter sets and learners of a group, as openraft's own type holds them.
 pub(crate) type Sets = openraft::impls::Membership<MemberId, EmptyNode>;

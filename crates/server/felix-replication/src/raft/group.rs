@@ -742,6 +742,8 @@ pub(crate) struct Host {
     /// stand, take its old leadership back or take a transfer: its broker
     /// serves no client yet, so a group it led would serve nobody.
     pub(crate) stands_after: Option<CancellationToken>,
+    /// See [`machine::CarryOffsets`]. `None` never carries them.
+    pub(crate) carry_offsets: Option<machine::CarryOffsets>,
     /// The group thread its tasks run on. `None` runs them on the runtime
     /// the group is opened on.
     pub(crate) thread: Option<Placed>,
@@ -793,6 +795,7 @@ impl Group {
             acked,
             cache_changes,
             stands_after,
+            carry_offsets,
             thread,
         } = host;
         // Leader restore makes a member lead without an election, which a
@@ -871,6 +874,9 @@ impl Group {
             }),
         )
         .await?;
+        if let Some(gate) = carry_offsets {
+            machine.carry_offsets_when(gate);
+        }
         let purge_at = machine.purging(log.reader());
         #[cfg(test)]
         let apply_hold = Arc::clone(&machine.hold);
@@ -3813,13 +3819,14 @@ pub(super) fn stream_installable(
     {
         return Ok(());
     }
+    let end = snapshot.end_after(last.index);
     let Some(purge) = snapshot.purge else {
         return Err("taking it would purge records this member was not sent".into());
     };
-    if last.index >= purge.floor {
+    if end > purge.floor {
         return Err(format!(
-            "it ends at {} but carries floor {}, so it skips records still served",
-            last.index, purge.floor
+            "it ends at offset {end} but carries floor {}, so it skips records still served",
+            purge.floor
         ));
     }
     Ok(())

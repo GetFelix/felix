@@ -572,6 +572,16 @@ start.
 
 - A new cluster starts with it finalized.
 
+#### `raft_snapshot_offsets`
+
+Once finalized, a stream snapshot on a Raft shard carries the offset after
+its last entry, so a member that installs it resumes at that offset. A build
+older than this release refuses a snapshot laid out that way, so it waits for
+the whole fleet. Until then snapshots keep the older layout, which is right
+while every entry takes one offset. A single broker allows it from the start.
+
+- A new cluster starts with it finalized.
+
 A control plane older than fleet features sends none, so brokers keep them
 all off. Under the Raft backend a broker's features are kept, and a feature
 can be finalized, only once every control-plane member is at metadata
