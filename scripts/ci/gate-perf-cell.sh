@@ -275,6 +275,8 @@ if [ -n "$queue_total" ]; then
     '{side: $side, cell: $cell, round: $round, engine: $engine,
       msg_s: .acked_throughput_msg_s, p50_us: .poll_ack_latency_us.p50, p99_us: .poll_ack_latency_us.p99,
       poll_batch: .poll_batch, consumers: .consumers, shards: .shards, acked: .acked,
+      poll_phase_p99_us: .poll_phase_us.p99, ack_phase_p99_us: .ack_phase_us.p99,
+      poll_phase_p50_us: .poll_phase_us.p50, ack_phase_p50_us: .ack_phase_us.p50,
       published: .published, polls: .polls, redeliveries: .redeliveries, ack_failures: .ack_failures,
       foreign_records: .foreign_records, duplicate_records: .duplicate_records,
       group_tail: .group_tail, drain_msg_s: .drain_throughput_msg_s}' <<<"$line" >>"$results"

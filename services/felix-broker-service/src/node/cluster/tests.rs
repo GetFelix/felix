@@ -31,7 +31,7 @@ async fn every_component_holds_the_one_engine() {
         ..BrokerConfig::default()
     };
     let cluster = shard_state(&config);
-    let (router, ingress, _, _) = cluster.as_ref().expect("shard state");
+    let (router, ingress, _) = cluster.as_ref().expect("shard state");
     let engine = Arc::new(shard_routing::StreamEngine::new(Some(Arc::clone(ingress))));
     let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
     let auth = Arc::new(BrokerAuth::new("http://localhost".to_string()));
@@ -465,9 +465,7 @@ async fn the_backup_endpoint_sees_the_members_behind_the_engine_check() {
     let peers = connect_peers(&config, &shutdown).expect("peers").pool;
     assert!(peers.is_some(), "the engine check needs a peer pool");
     let cluster = shard_state(&config);
-    let ingress = cluster
-        .as_ref()
-        .map(|(_, ingress, _, _)| Arc::clone(ingress));
+    let ingress = cluster.as_ref().map(|(_, ingress, _)| Arc::clone(ingress));
     let engine = Arc::new(shard_routing::StreamEngine::new(ingress.clone()));
     let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
     let key = crate::shards::ShardKey {

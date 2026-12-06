@@ -394,9 +394,6 @@ struct ChangesResponse {
 #[derive(Debug, Default)]
 pub struct ShardOwnership {
     assignments: HashMap<ShardKey, ShardAssignment>,
-    /// How many times each shard was assigned afresh at an incarnation this
-    /// broker already held it at. See [`Self::renewals`].
-    renewals: HashMap<ShardKey, u64>,
     /// The set each shard had right before its current assignment, where this
     /// broker saw that step. A joint fence takes the set it leaves from here.
     priors: HashMap<ShardKey, felix_router::PriorSet>,
@@ -503,14 +500,11 @@ impl ShardOwnership {
     /// [`Self::apply`]'s order it would be stale, and this broker would keep
     /// leading a shard of a stream that no longer exists (#1435).
     pub(crate) fn assign_afresh(&mut self, key: &ShardKey, next: ShardAssignment) -> bool {
-        if let Some(current) = self.assignments.get(key) {
-            if next.incarnation < current.incarnation {
-                mm::record_stale_change();
-                return false;
-            }
-            if next.incarnation == current.incarnation {
-                *self.renewals.entry(key.clone()).or_default() += 1;
-            }
+        if let Some(current) = self.assignments.get(key)
+            && next.incarnation < current.incarnation
+        {
+            mm::record_stale_change();
+            return false;
         }
         // The control plane had no assignment: nothing came before this one,
         // unless the same incarnation's logs carry on from a deleted stream.
@@ -623,14 +617,6 @@ impl ShardOwnership {
             .iter()
             .map(|(key, prior)| (crate::shards::routing::to_router_key(key), prior.clone()))
             .collect()
-    }
-
-    /// How many times each shard was assigned afresh at the incarnation this
-    /// broker already held it at: its stream deleted and created again with
-    /// no incarnation to tell the two apart. Never decreases, so the lifecycle
-    /// can tell a renewed shard from an old generation delivered late.
-    pub(crate) fn renewals(&self) -> &HashMap<ShardKey, u64> {
-        &self.renewals
     }
 
     /// [`Self::reset_marked`] with a snapshot the control plane answered in

@@ -36,7 +36,7 @@ impl Serves for IngressRouter {
     }
 
     fn lease_valid(&self) -> bool {
-        self.fence().lease_valid()
+        self.lease_valid()
     }
 
     fn record_ack_refusal(&self) {

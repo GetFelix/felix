@@ -528,8 +528,8 @@ def markdown(res):
         out.append("")
     out.append("""Notes:
 - Hybrid and Raft ran the same binary on the same machines; FELIX_SHARD_ENGINE picks the engine.
-  A baseline side, when present, ran the release's own broker and control plane, and the same
-  loadgen as every other side.
+  A baseline side, when present, ran the release's own broker, control plane and loadgen
+  (a current client refuses a pre-0.8 broker); cells its loadgen cannot drive are n/a.
   The order of the sides rotates by round, each cell on a fresh cluster.
 - `throughput` is what the publishers sent and the brokers acknowledged; `delivered
   throughput` (fanout only) counts subscriber deliveries and differs by the fanout factor.

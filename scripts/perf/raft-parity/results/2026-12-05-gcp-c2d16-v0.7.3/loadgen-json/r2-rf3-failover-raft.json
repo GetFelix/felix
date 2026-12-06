@@ -1,0 +1,1 @@
+{"acked":22995,"caught_up_ms":1.3795490227039409,"delivered":22996,"duration_s":40.0,"environment":"azure-parity-raft","failed_sends":3,"first_commit_ms":1.393099022705428,"kill_at_s":15.030810832977295,"scenario":"failover","stream":"bench"}

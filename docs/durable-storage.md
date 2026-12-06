@@ -1257,9 +1257,9 @@ shard's slot, and the open, including the scan of the active segment, runs
 under that slot's own lock (`felix-storage/src/shard_slots.rs`).
 
 A shard is closed when the assignment feed shows this broker has no role left
-in it: not its leader, not one of its replicas, not the destination of a move
-(`ShardLifecycle::relinquished`). The close runs after the shard's release in
-the same pass, so its tail is already flushed and its readers ended. It closes
+in it: not a voter of its group, not the destination of a move, or its stream
+is gone. The close runs in the same pass as the Raft engine's take, so its
+tail is already flushed and its readers ended. It closes
 the stream log and the shard's group cursor and dead-letter logs, or a cache
 shard's log and its counters, and drops the broker's in-memory `StreamState`.
 `DiskLog::close` flushes, then fences the files:
@@ -1297,22 +1297,17 @@ for the system) fails with `StorageError::OpenFileLimit`, whose message says
 the open-file limit is exhausted. Nothing was opened, the files the open had
 already opened are closed, and the log is not poisoned.
 
-The shard lifecycle treats that failure as temporary, whichever step of the
-open hit it: the stream, group, cache or counter log, the ballot, the
-generation history or the generation-start record. The shard stays in
-`Opening`, so it does not serve, and it opens again on the next assignment
-pass, so it starts serving once descriptors free up. Until then `inspect`
-shows the error, and a write sent to the shard is refused at once rather than
-held as if the shard were moments from serving. A shard held for 60 seconds
-is reported to the control plane as failed to open, once, so it can move the
-shard to a broker that can open it; the broker keeps retrying and the shard
-still opens here if descriptors free up first. The warning for a held open is
-logged at most every 30 seconds per shard. Every other shard keeps serving. Any other open failure marks the shard `Failed` until its next
-assignment. A Raft shard that cannot open is tried again on the next pass
-too, and counts in the same metric. A Raft member that runs out of descriptors while it reads its
-kept copies fails its open the same way, rather than holding the group as if
-those copies were unreadable. `felix_broker_shard_open_file_limit_total`
-counts the opens put off this way. How to set the limit is in
+The Raft engine treats that failure as temporary, whichever step of the
+open hit it: the stream, group, cache or counter log, the ballot or a kept
+copy. The shard stays unopened, so it does not serve, and it is tried again on
+the next assignment pass, so it starts serving once descriptors free up. The
+warning for a held open is logged at most every 30 seconds per shard. Every
+other shard keeps serving. Any other open failure is tried again on the next
+pass too, and counts in `felix_broker_shard_open_failures_total`. A Raft member
+that runs out of descriptors while it reads its kept copies fails its open the
+same way, rather than holding the group as if those copies were unreadable.
+`felix_broker_shard_open_file_limit_total` counts the opens put off this way.
+How to set the limit is in
 [Open files](../docs-site/src/content/docs/deployment/production.md#open-files).
 
 `felix_storage::open_files::raise_soft_limit` raises the soft limit to the
