@@ -2519,7 +2519,7 @@ impl RaftStore for FrameStore {
                     // both. A seal still pending lets the segment grow.
                     self.request_flush();
                     let left = self.inner.ceiling_left(seal);
-                    let settled = if self.inner.leading.load(Ordering::Acquire) && !left.is_zero() {
+                    let settled = if !left.is_zero() {
                         let began = tokio::time::Instant::now();
                         let settled = tokio::time::timeout(left, self.wait_settled(seal))
                             .await
