@@ -1,8 +1,7 @@
-//! The replication engine as the broker sees it: what a write waits on before
-//! it is acknowledged, and how far a reader may see. The Raft engine
-//! (`crate::raft`) implements it. See `docs/replication-engine.md`.
+//! What the broker and the Raft engine exchange: the errors a commit wait
+//! refuses with, where a write landed, and the fence the broker gives the
+//! engine. See `docs/replication-engine.md`.
 
-use std::future::Future;
 use std::time::Duration;
 
 mod host;
@@ -12,8 +11,6 @@ pub(crate) use host::EngineHost;
 #[cfg(feature = "raft")]
 pub(crate) use host::Host;
 pub use host::{HandOver, WriteFence};
-
-use crate::ShardKey;
 
 /// Why the engine cannot say a write is committed. Unless the variant says
 /// otherwise the leader may have written it, so the client is told the
@@ -54,7 +51,7 @@ pub enum CommitError {
     TooLarge { bytes: usize, max: usize },
 }
 
-/// Why [`Engine::read_bound`] has no bound for a `Quorum` shard.
+/// Why a read bound is unavailable for a `Quorum` shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreadable {
     /// This broker does not serve the shard.
@@ -81,66 +78,6 @@ impl Written {
             generation,
         })
     }
-}
-
-/// The brokers the control plane placed a shard on, by node id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Placement {
-    pub nodes: Vec<String>,
-}
-
-impl Placement {
-    /// A placement on `nodes`.
-    pub fn new(nodes: Vec<String>) -> Self {
-        Self { nodes }
-    }
-}
-
-/// What a durable write and a read ask of a shard's replication.
-pub trait Engine: Send + Sync {
-    /// Wait until the batch in `outcome`, written at `generation`, is
-    /// committed: held by enough of the shard's replicas that no later leader
-    /// can lose it. Returns at once for a stream that does not acknowledge by
-    /// its replicas, or when `shard` is `None` (no replica set).
-    ///
-    /// An error means this broker cannot say the batch is committed, not that
-    /// it is lost.
-    fn await_commit(
-        &self,
-        handle: &felix_broker::StreamHandle,
-        shard: Option<&ShardKey>,
-        outcome: &felix_broker::PublishOutcome,
-        generation: u64,
-        timeout: Duration,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send;
-
-    /// Whether a write to `shard` at `generation` may be acknowledged on
-    /// local durability alone, as a `Leader` stream's is. On an error the
-    /// caller waits on [`Engine::await_commit`] instead. A refusal never
-    /// closes the shard.
-    fn admit_local_ack(&self, shard: &ShardKey, generation: u64) -> Result<(), CommitError>;
-
-    /// The end of what a reader of `shard` may see, or `None` when its reads
-    /// are not bounded by replication.
-    fn read_bound(
-        &self,
-        consistency: Option<felix_broker::ConsistencyLevel>,
-        shard: &ShardKey,
-    ) -> Result<Option<u64>, Unreadable>;
-
-    /// `end`, a bound of `shard`, less the offsets just below it that hold
-    /// no record. See `felix_broker::ReadBounds::records_end`.
-    fn records_end(&self, _shard: &ShardKey, end: u64) -> u64 {
-        end
-    }
-
-    /// Confirm, after a read of `shard`'s state took its value, that this
-    /// broker still leads `shard`.
-    fn confirm_read(&self, shard: &ShardKey) -> impl Future<Output = anyhow::Result<()>> + Send;
-
-    /// The control plane placed `shard` on `placement`. Safe to repeat.
-    fn placement_changed(&self, shard: &ShardKey, placement: &Placement);
 }
 
 #[cfg(test)]

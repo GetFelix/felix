@@ -153,7 +153,6 @@ impl Leader {
 
     /// Where `shard`'s committed records end.
     fn committed(&self, shard: &crate::shards::ShardKey) -> u64 {
-        use felix_replication::engine::Engine;
         self.ctx
             .engine
             .read_bound(None, shard)

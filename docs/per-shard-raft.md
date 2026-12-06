@@ -69,8 +69,8 @@ and an operator command for a group that lost its majority.
 
 ## The engine interface
 
-The trait in `crates/server/felix-replication/src/engine.rs` holds what
-Raft needs:
+What Raft needs from the broker is in `crates/server/felix-replication/src/engine.rs`
+and the broker service's `StreamEngine`:
 
 ```rust
 /// Where a write landed: the offset one past its last record, and the
@@ -80,35 +80,22 @@ pub struct Written {
     pub generation: u64,
 }
 
-pub trait Engine: Send + Sync {
+impl StreamEngine {
     /// Wait until the batch in `outcome` is committed. An error means this
     /// broker cannot say so, not that the write is lost.
-    fn await_commit(&self, handle: &StreamHandle, shard: Option<&ShardKey>,
+    pub async fn await_commit(&self, handle: &StreamHandle, shard: Option<&ShardKey>,
         outcome: &PublishOutcome, generation: u64, timeout: Duration)
-        -> impl Future<Output = anyhow::Result<()>> + Send;
-
-    /// May a write at `generation` be acknowledged on local durability
-    /// alone? On an error the caller waits on `await_commit`. A refusal
-    /// never closes the shard.
-    fn admit_local_ack(&self, shard: &ShardKey, generation: u64) -> Result<(), CommitError>;
+        -> anyhow::Result<()>;
 
     /// One past the highest committed offset, at every consistency level.
-    fn read_bound(&self, consistency: Option<ConsistencyLevel>, shard: &ShardKey)
+    pub fn read_bound(&self, consistency: Option<ConsistencyLevel>, shard: &ShardKey)
         -> Result<Option<u64>, Unreadable>;
 
     /// `end` less the offsets just below it that hold no record.
-    fn records_end(&self, shard: &ShardKey, end: u64) -> u64;
+    pub fn records_end(&self, shard: &ShardKey, end: u64) -> u64;
 
     /// Confirm this broker still leads `shard`, for a read of state.
-    fn confirm_read(&self, shard: &ShardKey)
-        -> impl Future<Output = anyhow::Result<()>> + Send;
-
-    /// The control plane placed `shard` on `placement`.
-    fn placement_changed(&self, shard: &ShardKey, placement: &Placement);
-
-    /// A peer's replication message.
-    fn handle(&self, from: Option<&str>, caller: PeerCapabilities, request: InternalMessage)
-        -> impl Future<Output = InternalMessage> + Send;
+    pub async fn confirm_read(&self, shard: &ShardKey) -> anyhow::Result<()>;
 }
 
 pub(crate) trait EngineHost: Send + Sync {
@@ -122,15 +109,15 @@ pub(crate) trait EngineHost: Send + Sync {
 `EngineHost` reaches the broker through `WriteFence` (`opened`, `deposed`,
 `quiesced`). A Raft shard writes through its group ("Writing through openraft").
 
-What the trait leaves out, and why:
+What the engine leaves out, and why:
 
 - A Raft shard writes through propose, so there is no `appended` call.
 - A cache shard has one log and one commit index, so the group's commit wait
   covers cache and counter writes (see "Cache and counters").
 - A Raft read is bounded by `read_bound`, so there are no control-plane
   lease reads. A cache read on an in-memory shard checks the lease.
-- `committed_bound` is a method of the broker service's `StreamEngine`, not
-  of the trait. For a Raft shard it is `read_bound`: a deposed leader's
+- `committed_bound` is a method of the broker service's `StreamEngine`, and
+  does not wait on a commit. For a Raft shard it is `read_bound`: a deposed leader's
   commit index is still a true lower bound on what is committed, so
   delivering up to it needs no lease. An in-memory shard's still refuses
   once the broker stops serving it, or once the lease lapses on one placed
@@ -7276,12 +7263,10 @@ in memory, with one owner and no group.
 
 No running shard moves to Raft. There is no upgrade from 0.7 to 0.8, a 0.8
 cluster starts on empty directories, and the hybrid is gone
-([`hybrid-retirement.md`](hybrid-retirement.md)). Nothing in the broker
-service calls the in-place switch. Its pieces are still in the tree and are
-removed with the rest of the retirement: the seal order on the control
-plane, the seal messages, `disk_log::switch`, and `raft::switch::start_voter`
-(which starts a member from a base the hybrid recorded). Nothing here
-depends on them.
+([`hybrid-retirement.md`](hybrid-retirement.md)). The in-place switch
+(`disk_log::switch` and `raft::switch::start_voter`) is deleted. The seal
+order on the control plane and its seal messages are still there and
+are removed separately.
 
 ## Testing
 
@@ -8115,7 +8100,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:103` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:805` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:804` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

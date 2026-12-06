@@ -2198,7 +2198,6 @@ async fn a_led_term_is_served_only_after_the_stream_is_at_the_committed_tail() {
 #[tokio::test]
 async fn a_publish_on_a_raft_shard_commits_through_its_group() {
     use crate::serving::direct_publish::{DirectPublishError, publish_direct};
-    use felix_replication::engine::Engine;
 
     let root = tempfile::tempdir().expect("tempdir");
     let broker = broker(root.path()).await;
@@ -3106,8 +3105,6 @@ pub(crate) async fn delivered(
 /// are bound by its own member's commit index.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readers_of_a_raft_shard_get_what_committed() {
-    use felix_replication::engine::Engine;
-
     let (_net, members, leader) = trio().await;
     let orders = key("orders", 0);
     let term = members[leader].shards.leading(&orders).expect("term");

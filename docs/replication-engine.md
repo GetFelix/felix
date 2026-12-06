@@ -75,13 +75,12 @@ rewrote this section.
 ### The seams
 
 The crate does not depend on the broker service. What it needs comes in
-through one trait the service implements, and what the service needs comes
-out through another:
+through one trait the service implements. What the service needs comes out
+as plain methods of `StreamEngine` and `RaftEngine`:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
 | `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `Leading`, `services/felix-broker-service/src/shards/raft.rs` | Is the shard quiet; callbacks for opened and deposed |
-| `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:954` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
 holds the Raft group runtime and answers the broker's `ReadBounds` trait
@@ -112,9 +111,9 @@ followers, which store it at the leader's offsets.
 
 The commit mark is openraft's commit index. `RaftEngine::await_commit`
 (`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
-`Engine::await_commit`:
+`StreamEngine::await_commit`:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:922` `await_commit` and `:1018` `await_commit`,
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:921` `await_commit` and `:1017` `await_commit`,
   `serving/quic/handlers/publish/direct.rs:250` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:465` `await_commit`
 - Kafka: `serving/kafka.rs:324` `await_commit`
@@ -152,8 +151,7 @@ target one membership entry at a time (`raft/membership.rs`), adding a
 learner that replicates without a vote before it becomes a voter. A follower
 too far behind to catch up from the log gets a snapshot (`raft/install.rs`).
 The broker learns of a change through the routing feed, so
-`Engine::placement_changed` has nothing left to do on `StreamEngine`
-(`services/felix-broker-service/src/shards/engine.rs:1005` `placement_changed`).
+`StreamEngine` has nothing to do on a placement change.
 
 ### 5. Read bound
 
@@ -165,36 +163,32 @@ core's readers take it through `StreamEngine::committed_bound`
 (`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`). A
 reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
-`confirm_read`, `raft/read_rounds.rs`). `Engine::confirm_read` checks the
+`confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:347` `read_bound`,
-`serving/group_ops.rs:287` `confirm_read_leader` and `:446` `confirm_read_leader`, `serving/commit_ops.rs:471` `confirm_read_leader`,
+`serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:471` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
 
-Two traits in `crates/server/felix-replication/src/engine.rs`. `Engine` is
-what the broker asks of replication. `WriteFence` (`engine/host.rs`) is what
-replication asks of the broker.
+`WriteFence` (`crates/server/felix-replication/src/engine/host.rs`) is what
+replication asks of the broker. What the broker asks of replication are the
+methods of `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs`).
 
-| Question | `Engine` method | What the service does |
+| Question | `StreamEngine` method | What the service does |
 | --- | --- | --- |
 | Commit mark | `await_commit(handle, shard, outcome, generation, timeout)` | Waits on the commit index for a `Quorum` stream, returns at once for a stream that does not acknowledge by its replicas |
-| Commit mark | `admit_local_ack(shard, generation)` | Always yes. The lease was checked when the write entered the write fence |
 | Read bound | `read_bound(consistency, shard)` | The commit index, at every level |
 | Leadership for a read | `confirm_read(shard)` | The lease check on the broker's serving state, for an in-memory shard. A Raft shard's reader takes a read-index round instead |
-| Membership change | `placement_changed(shard, Placement)` | Nothing. A Raft group follows its placement through the routing feed |
-| Peer messages | `handle(from, caller, request)` | Refused. Raft messages reach the runtime on their own path |
+
+A Raft group follows its placement through the routing feed, and the lease was
+checked when a write entered the write fence, so neither has a method here.
 
 `Written` is where a write landed: `end`, one past its last record, and the
 `generation` it was written at. `Written::of` builds it from a publish
-outcome. `Placement` is the brokers the control plane placed the shard on.
-`CommitError` is what a commit wait refuses with.
+outcome. `CommitError` is what a commit wait refuses with.
 
-`committed_bound`, the bound the broker core's readers take, is a method of
-the broker service's `StreamEngine` and not of the trait, because an
-in-memory shard's answer still checks the lease.
-[`per-shard-raft.md`](per-shard-raft.md), "The engine interface", has the
-trait as it is now.
+`committed_bound`, the bound the broker core's readers take, is also a method
+of `StreamEngine`, because an in-memory shard's answer still checks the lease.
 
 `WriteFence` has four methods:
 
@@ -254,13 +248,13 @@ engine that writes through `DiskLog` keeps all of them.
 
 | Raft storage operation (openraft 0.10) | `DiskLog` |
 | --- | --- |
-| `append`, then `IOFlushed` (`LogFlushed` in 0.9, which the control plane uses until it moves) | `append_pending_at` / `append_claimed_at` (`disk_log.rs:690` `append_pending_at`, `:661` `append_claimed_at`), then `disk_log.rs:773` `wait_durable`. Group commit is kept: the callback fires when the shared flush covers the offset. |
-| `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2287` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2302` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:933` `DiskLog::restore_to`) is the offline variant. |
-| `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:887` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
-| `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:905` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up from the leader. |
+| `append`, then `IOFlushed` (`LogFlushed` in 0.9, which the control plane uses until it moves) | `append_pending_at` / `append_claimed_at` (`disk_log.rs:688` `append_pending_at`, `:659` `append_claimed_at`), then `disk_log.rs:771` `wait_durable`. Group commit is kept: the callback fires when the shared flush covers the offset. |
+| `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2285` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2300` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:931` `DiskLog::restore_to`) is the offline variant. |
+| `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:885` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
+| `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:903` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up from the leader. |
 | Term of each entry (`LogId` with `leader_id_std::LeaderId`) | A generation field in every record's header, added in segment version 9 (see "Format version 9" under Decisions). The generation list in `disk_log/epochs.rs` stays a hint for finding truncation points and is never read as the term. |
 | `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:483` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
-| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2092` `DiskLog::save_committed`), written at most once a second on a Raft log. |
+| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2090` `DiskLog::save_committed`), written at most once a second on a Raft log. |
 
 The offset is the Raft index: one record is one entry. The startup scan, the
 torn-tail rule and the derived indexes keep working as they do; version 9
@@ -793,7 +787,7 @@ used by every shard group and by the control plane, tested once.
 - **Truncation is allowed.** The redb store's comments said the segment
   store forbids truncating an uncommitted suffix. It does not: records are never rewritten
   in place, but dropping a suffix above the commit offset is a supported
-  operation (`disk_log.rs:2287` `truncate`, and "Divergence and truncation" in
+  operation (`disk_log.rs:2285` `truncate`, and "Divergence and truncation" in
   `replication-design.md`).
 
 ### openraft version
@@ -1209,7 +1203,7 @@ past the last index openraft knew. On restart openraft reads the log's last
 that term. A new leader keeps them or truncates them. Either way no client
 was told they were committed, because `await_commit` returned only on the
 commit index. Truncation goes through `DiskLog`'s truncate, which refuses to
-go below the commit offset (`disk_log.rs:2302` `StorageError::BelowCommit`). Raft never asks it to, so a
+go below the commit offset (`disk_log.rs:2300` `StorageError::BelowCommit`). Raft never asks it to, so a
 refusal there is a bug to stop on, not a case to handle.
 
 One ordering rule matters. The broker and openraft must agree on the next
@@ -1226,7 +1220,7 @@ what the prototype measures. The gate's single-node and RF 3 steady cells at
 
 With the `client_write` fallback the payload `Bytes` move into the entry by
 reference, so nothing is copied. The adapter's `append` calls the same
-`append_claimed_at` and `wait_durable` (`disk_log.rs:661` `append_claimed_at`, `:773` `wait_durable`), so group
+`append_claimed_at` and `wait_durable` (`disk_log.rs:659` `append_claimed_at`, `:771` `wait_durable`), so group
 commit is kept and there is no second fsync. The costs are a channel hop to
 the group's Raft task before the append, and openraft's single task per group
 setting the order in place of `CommitSequencer`. The gate's p99 cells measure
@@ -1243,7 +1237,7 @@ broker library builds without openraft. The control plane and
 broker binary links openraft once the Raft engine lands, and does not before.
 Nothing in `DiskLog`'s append, flush or read path changes when the feature is
 on. The adapter calls `DiskLog`'s methods from inside the crate, including
-`pub(crate)` ones such as `trim_before` (`disk_log.rs:887` `DiskLog::trim_before`), and changes none
+`pub(crate)` ones such as `trim_before` (`disk_log.rs:885` `DiskLog::trim_before`), and changes none
 of them.
 
 **Safety.** The control plane gains a dependency on `felix-storage`, never on
@@ -1325,7 +1319,7 @@ can be elected, which is the job of the leader lease.
 **Every read path goes through `read_bound`.** The broker asks for a bound
 only for `Quorum` streams and for shards bounded at every level
 (`crates/server/felix-broker/src/stream/committed.rs:15-18` `ReadBounds`).
-On a Raft shard `Engine::read_bound` returns the commit offset for every
+On a Raft shard `StreamEngine::read_bound` returns the commit offset for every
 consistency level. Each read
 path takes its bound from it:
 
@@ -1338,7 +1332,7 @@ path takes its bound from it:
   `serving/commit_ops.rs` `state_get_on_raft`). Only an in-memory shard
   reaches the lease check (`serving/commit_ops.rs` `confirm_read_leader`).
 
-These callers go through `Engine::read_bound`, so the rule changes in one
+These callers go through `StreamEngine::read_bound`, so the rule changes in one
 place.
 
 **How the lease is checked.** At acknowledgement time, not by a background
@@ -1498,10 +1492,10 @@ for redb.
 does not. The rule is that bytes are never rewritten in place, so
 recovery can trust that valid bytes end at EOF. Cutting a suffix off is a
 separate, supported operation: `DiskLog`'s truncate
-(`crates/server/felix-storage/src/disk_log.rs:2287` `truncate`) cuts the log back to an
+(`crates/server/felix-storage/src/disk_log.rs:2285` `truncate`) cuts the log back to an
 offset under the append and segment locks, and refuses with `BelowCommit` only
-when the cut would reach below the commit offset (`disk_log.rs:2302` `StorageError::BelowCommit`). A
-diverged follower already uses it, and `restore_to` (`disk_log.rs:933` `DiskLog::restore_to`) goes
+when the cut would reach below the commit offset (`disk_log.rs:2300` `StorageError::BelowCommit`). A
+diverged follower already uses it, and `restore_to` (`disk_log.rs:931` `DiskLog::restore_to`) goes
 through the same path. Raft truncates only entries that are not committed,
 so the guard never refuses a correct Raft truncation; it is a backstop
 against a wrong one.

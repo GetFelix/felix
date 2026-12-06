@@ -99,6 +99,13 @@ pub struct LastEntry {
     pub generation: u64,
 }
 
+/// How far behind the tail writeback stops, so it never holds the pages
+/// appends are still filling.
+const WRITEBACK_TAIL_GAP: u64 = 1 << 20;
+
+/// Writeback ends on a page boundary.
+const WRITEBACK_ALIGN: u64 = 4096;
+
 /// See [`FrameLog::sync_point`].
 #[derive(Debug)]
 pub struct SyncPoint {
@@ -119,6 +126,27 @@ impl SyncPoint {
     /// segment's is, so a test fault aimed at segment flushes takes it.
     pub fn sync(&self) -> std::io::Result<()> {
         crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file)
+    }
+
+    /// Start writeback of the active segment, and of the segment a pending
+    /// seal retired, without waiting for it ([`crate::io::start_writeback`]).
+    /// Not a sync: nothing here may count as durable. False where the
+    /// platform cannot.
+    pub fn start_writeback(&self) -> bool {
+        let sealed = match &self.seal {
+            Some((_, file)) => crate::io::start_writeback(file, 0, 0),
+            None => true,
+        };
+        // Stop short of the tail: appends keep writing into the last pages,
+        // and a write to a page under writeback can wait for that I/O.
+        let end = self.size.saturating_sub(WRITEBACK_TAIL_GAP) & !(WRITEBACK_ALIGN - 1);
+        // Nothing that far back is fine where writeback works; elsewhere the
+        // caller falls back to a flush.
+        let active = match end {
+            0 => cfg!(target_os = "linux"),
+            end => crate::io::start_writeback(&self.file, 0, end),
+        };
+        active && sealed
     }
 
     /// The pending seal this point captured, if any.
@@ -143,6 +171,17 @@ pub enum Wrote {
     /// The first `frames`; the rest would need a second roll while seal
     /// `seal` is pending, so they wait for it.
     Until { frames: usize, seal: u64 },
+}
+
+/// What a roll does while the seal before it is pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Roll {
+    /// Finish the seal inline.
+    Inline,
+    /// Grow the active segment up to the ceiling, then stop.
+    UntilCeiling,
+    /// Grow the active segment as far as the append needs.
+    PastCeiling,
 }
 
 /// A directory of frame segments read and written as one Raft log.
@@ -173,6 +212,8 @@ pub struct FrameLog {
     seals: u64,
     settled: u64,
     overshoot: Overshoot,
+    /// Frame bytes written since the last [`Self::take_written`].
+    written: u64,
     /// Segment files a roll had to create because no spare was ready.
     #[cfg(test)]
     roll_creates: u64,
@@ -211,14 +252,16 @@ struct PendingSeal {
 #[derive(Debug, Default)]
 struct Overshoot {
     recent: std::collections::VecDeque<u64>,
+    /// The most in `recent`, kept so the ceiling costs no scan per append.
+    most: u64,
 }
 
 impl Overshoot {
     const SAMPLES: usize = 32;
 
     fn bytes(&self, segment_bytes: u64) -> u64 {
-        let most = self.recent.iter().copied().max().unwrap_or(0);
-        most.saturating_mul(2)
+        self.most
+            .saturating_mul(2)
             .clamp(segment_bytes / 4, segment_bytes.max(1))
     }
 
@@ -227,6 +270,7 @@ impl Overshoot {
             self.recent.pop_front();
         }
         self.recent.push_back(written);
+        self.most = self.recent.iter().copied().max().unwrap_or(0);
     }
 }
 
@@ -407,6 +451,7 @@ impl FrameLog {
             seals: 0,
             settled: 0,
             overshoot: Overshoot::default(),
+            written: 0,
             #[cfg(test)]
             roll_creates: 0,
             purged,
@@ -551,7 +596,7 @@ impl FrameLog {
     /// [`Self::sync`]. A caller with a flush of its own uses
     /// [`Self::append_until_sealed`].
     pub fn append<F: WriteFrame>(&mut self, frames: &[F]) -> Result<()> {
-        self.write_frames(frames, true).map(|_| ())
+        self.write_frames(frames, Roll::Inline).map(|_| ())
     }
 
     /// As [`Self::append`], but a roll syncs nothing: the segment it retires
@@ -561,10 +606,18 @@ impl FrameLog {
     /// ceiling. Frames that would pass it are not written, and the caller
     /// appends them once the seal settles.
     pub fn append_until_sealed<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
-        self.write_frames(frames, false)
+        self.write_frames(frames, Roll::UntilCeiling)
     }
 
-    fn write_frames<F: WriteFrame>(&mut self, frames: &[F], inline: bool) -> Result<Wrote> {
+    /// As [`Self::append_until_sealed`], but while a seal is pending every
+    /// frame goes into the active segment, past the ceiling if need be. For
+    /// an append that waited at the ceiling as long as it may: the frames
+    /// must be readable when the append returns, and a Raft core awaits it.
+    pub fn append_past_ceiling<F: WriteFrame>(&mut self, frames: &[F]) -> Result<Wrote> {
+        self.write_frames(frames, Roll::PastCeiling)
+    }
+
+    fn write_frames<F: WriteFrame>(&mut self, frames: &[F], roll: Roll) -> Result<Wrote> {
         self.check_usable()?;
         let jump = frames.first().and_then(|first| {
             let at = LogStart {
@@ -625,10 +678,10 @@ impl FrameLog {
                 at > from || self.active.next_index() > self.active.header().first_index;
             if size >= self.config.segment_bytes && holds_any {
                 if let Some(seal) = self.sealing() {
-                    if inline {
+                    if roll == Roll::Inline {
                         self.write(&frames[from..at])?;
                         self.seal_now()?;
-                    } else if size < self.ceiling() {
+                    } else if roll == Roll::PastCeiling || size < self.ceiling() {
                         size += frame.encoded_len();
                         continue;
                     } else {
@@ -664,6 +717,17 @@ impl FrameLog {
         self.active.size_bytes().saturating_add(bytes) <= self.config.segment_bytes
     }
 
+    /// How far past a segment the active one may grow while a seal is
+    /// pending.
+    pub(crate) fn overshoot_bytes(&self) -> u64 {
+        self.overshoot.bytes(self.config.segment_bytes)
+    }
+
+    /// Frame bytes written since the last call.
+    pub(crate) fn take_written(&mut self) -> u64 {
+        std::mem::take(&mut self.written)
+    }
+
     /// The most the active segment holds while a seal is pending.
     fn ceiling(&self) -> u64 {
         let segment = self.config.segment_bytes;
@@ -675,7 +739,9 @@ impl FrameLog {
             return Ok(());
         };
         // `write_frames` checked every frame before writing any.
+        let before = self.active.size_bytes();
         self.active.append_checked(frames)?;
+        self.written += self.active.size_bytes() - before;
         self.last = Some(LastEntry {
             index: last.index(),
             generation: last.generation(),

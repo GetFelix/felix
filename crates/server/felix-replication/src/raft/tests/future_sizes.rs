@@ -11,7 +11,7 @@ fn size5<A, B, C, D, E, R>(_: impl Fn(A, B, C, D, E) -> R) -> usize {
     std::mem::size_of::<R>()
 }
 
-fn size7<A, B, C, D, E, F, G, R>(_: impl Fn(A, B, C, D, E, F, G) -> R) -> usize {
+fn size8<A, B, C, D, E, F, G, H, R>(_: impl Fn(A, B, C, D, E, F, G, H) -> R) -> usize {
     std::mem::size_of::<R>()
 }
 
@@ -19,7 +19,7 @@ fn size7<A, B, C, D, E, F, G, R>(_: impl Fn(A, B, C, D, E, F, G) -> R) -> usize 
 fn per_group_futures_stay_small() {
     let lead = size4(crate::raft::lead::run);
     let driver = size5(crate::raft::group::driver::run::<Arc<crate::raft::group::Group>>);
-    let propose = size7(crate::raft::propose::run);
+    let propose = size8(crate::raft::propose::run);
     eprintln!("per-group futures: lead {lead} B, driver {driver} B, propose {propose} B");
     // Boxing a membership pass took the driver from 12.5 KB to 2.4 KB, and
     // boxing the renewal and the write took propose from 4.6 KB to 0.6 KB.

@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use felix_broker::Broker;
-use felix_replication::engine::Engine;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::task::TaskTracker;

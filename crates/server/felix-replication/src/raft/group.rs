@@ -899,6 +899,9 @@ impl Group {
             commit_hold: timers.commit_hold,
         };
         let lag_threshold = config.replication_lag_threshold;
+        // A follower until the leadership watcher says otherwise, so its
+        // core never waits at a segment's ceiling.
+        log.frame_store().set_leading(false);
         let started = Raft::new(member.clone(), config, network, log.clone(), machine);
         // Started on its group thread, openraft spawns all its tasks there.
         let started = match &thread {
@@ -937,7 +940,9 @@ impl Group {
             None => Hold::default(),
         };
         let stop = CancellationToken::new();
-        let leadership = Arc::new(Leadership::new(Arc::clone(&id.shard), host));
+        let leadership = Arc::new(
+            Leadership::new(Arc::clone(&id.shard), host).telling(log.frame_store().clone()),
+        );
         // Ends on `stop`, or when the group's core is gone.
         runtime.spawn(lead::run(
             Arc::clone(&leadership),
@@ -2785,6 +2790,7 @@ impl Group {
                     clock: Arc::clone(&self.clock),
                     last: 0,
                 }),
+                self.log.frame_store().clone(),
             );
             #[cfg(test)]
             let run = propose::Polled {
