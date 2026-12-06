@@ -29,7 +29,7 @@ into the same `GroupTable` (`queue/table.rs`).
 
 A poll does three things in order. It confirms the term with a read index and
 waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:50` `OnRaft::fresh`, which runs
-`felix-replication/src/raft/group.rs:3643` `ReadPolicy::ReadIndex`). A poll on
+`felix-replication/src/raft/group.rs:3645` `ReadPolicy::ReadIndex`). A poll on
 a tracker current in the term this member serves skips the round and only
 waits for this member's own applies, as described under acks below. On a
 new incarnation's first hand-out it writes the creation `Advance`
@@ -483,7 +483,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `delete`, `queue/raft.rs:1121` `written` | always, even when the write failed | Unsafe on failure. Forget only once the delete applied; on a refusal or an unsettled write, keep the tracker as for a seek. |
 | `locked`, `queue/raft.rs:1579` `locked` | new term, or the registry names another tracker | Safe only with the fold change below: `locked_with` keeps a tracker whose term is the one served and whose token the registry holds (`queue/raft.rs:751` `tracker`), and an applied seek or delete leaves the registry as it was. |
 | `ShardGroups::apply`, `queue/table.rs:590` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
-| `ShardGroups::reset`, `raft/machine.rs:158` `reset`, `:1297` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
+| `ShardGroups::reset`, `raft/machine.rs:158` `reset`, `:1324` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
 | `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. An entry the deposed leader proposed can still commit under its successor. Once it applies, the table's token decides the answer (`queue/raft.rs:1502` `kept`), so a write that took effect is answered OK. A lapsed answer would tell the consumer the record comes back, and a settled record never does. A retried ack with nothing to write falls back to the table only after waiting for its term's last entry: if the term moved on before that wait, the first ack's entry may have been cut, and the retry is answered lapsed. |
 | `step_down` from `deposed`, `shards/raft.rs:2715` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1784` `saw_term` | trackers of an older term | Safe. |
@@ -514,7 +514,7 @@ group's tracker while it counts a delivery of an unsettled record, since a
 first delivery's count exists only there.
 
 `release` (`queue/raft.rs:1819` `release`) drops only a slot whose tracker is already
-gone. The snapshot-build fold at `raft/machine.rs:849` `reset` resets a private
+gone. The snapshot-build fold at `raft/machine.rs:853` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 

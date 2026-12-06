@@ -127,7 +127,7 @@ impl Machine {
     fn panic_if_asked(&self) {
         let mut asked = PANIC_NEXT_APPLY.lock();
         let label = self.raft_log.as_ref().map(FrameStore::label);
-        if asked.as_deref() == label {
+        if asked.is_some() && asked.as_deref() == label {
             *asked = None;
             panic!("apply asked to panic");
         }
