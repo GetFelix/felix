@@ -6,6 +6,7 @@ mod commit_save;
 #[cfg(feature = "sim")]
 mod crash_points;
 mod flush_queue;
+mod fuzz_seeds;
 #[cfg(feature = "sim")]
 mod install_crash_points;
 mod machine;

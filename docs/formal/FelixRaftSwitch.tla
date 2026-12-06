@@ -563,7 +563,7 @@ LeaseLapse ==
                    fly, syn, side, lacked, lateAck>>
 
 \* The seal leader appends the record at N. The rule: only once the write in
-\* flight is answered or failed (ShardFence::quiesce).
+\* flight is answered or failed (the engine's `Leading` quiesce).
 SealClaim ==
     /\ ~seal.claimed
     /\ ~seal.void

@@ -72,13 +72,11 @@ async fn publish_through_workers(publishers: usize) -> (u64, u64) {
                             handle: handle.clone(),
                             shard: None,
                             generation: 0,
-                            fenced: None,
                         },
                         payloads: vec![Bytes::from(vec![b'x'; 4096]); 16],
                         response: Some(response.into()),
                         acked_on_enqueue: false,
                         admission_permit: None,
-                        fenced: None,
                         publisher: None,
                     })
                     .await;

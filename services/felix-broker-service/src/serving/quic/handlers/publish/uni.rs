@@ -121,7 +121,6 @@ pub(crate) async fn handle_binary_publish_batch_uni(
             response: None,
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: auth_ctx.publisher.clone(),
         },
         publish_ctx.overflow_policy(),

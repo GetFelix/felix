@@ -79,11 +79,10 @@ impl BrokerReads {
         // A leader not yet heard or a node still opening the shard is a
         // moment, as QUIC treats it: the reader waits and asks again, and no
         // read is served meanwhile.
-        if is_not_ready(&refusal) && !ingress.fence().is_closed(&key) {
+        if is_not_ready(&refusal) {
             return Err(ReadError::Unavailable);
         }
-        let elsewhere = ingress.fence().is_closed(&key)
-            || matches!(ingress.dispatch(&key), Dispatch::Forward { .. })
+        let elsewhere = matches!(ingress.dispatch(&key), Dispatch::Forward { .. })
             || matches!(
                 ingress.engine_dispatch(&key),
                 Some(Dispatch::Forward { .. })

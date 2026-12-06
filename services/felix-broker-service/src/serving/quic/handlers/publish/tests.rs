@@ -2,7 +2,6 @@
 //! accounting, ack handling, and the control/uni handler entry points.
 
 mod ack;
-mod ack_on_enqueue;
 mod admission;
 mod answer_lease;
 mod commit_ack;
@@ -111,7 +110,6 @@ fn make_job() -> PublishJob {
         response: None,
         acked_on_enqueue: false,
         admission_permit: None,
-        fenced: None,
         publisher: None,
     }
 }
@@ -176,11 +174,21 @@ fn watch_key() -> crate::shards::ShardKey {
     }
 }
 
-fn ingress_for(leader: &str, servable: bool) -> IngressRouter {
-    ingress_with_replicas(leader, servable, Vec::new())
+fn ingress_for(leader: &str) -> IngressRouter {
+    ingress_with_replicas(leader, Vec::new())
 }
 
-fn ingress_with_replicas(leader: &str, servable: bool, replicas: Vec<String>) -> IngressRouter {
+fn ingress_with_replicas(leader: &str, replicas: Vec<String>) -> IngressRouter {
+    IngressRouter::new(router_with_replicas(leader, replicas))
+}
+
+/// [`ingress_for`] with an engine serving the shards the routes name this
+/// broker the leader of.
+fn served_ingress_for(leader: &str) -> IngressRouter {
+    crate::test_support::served_engine::serving(router_with_replicas(leader, Vec::new()))
+}
+
+fn router_with_replicas(leader: &str, replicas: Vec<String>) -> Arc<felix_router::ShardRouter> {
     let router = Arc::new(felix_router::ShardRouter::new(
         "broker-a",
         "us-west-2",
@@ -239,10 +247,5 @@ fn ingress_with_replicas(leader: &str, servable: bool, replicas: Vec<String>) ->
         &nodes,
     );
 
-    let ingress = IngressRouter::new(router, Arc::default());
-    if servable {
-        ingress.fence().open(&watch_key(), 1);
-        ingress.publish_servable([(watch_key(), 1)].into_iter().collect());
-    }
-    ingress
+    router
 }

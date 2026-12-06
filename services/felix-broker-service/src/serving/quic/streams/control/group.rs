@@ -13,7 +13,6 @@ use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::{
     Outgoing, PublishContext, handle_ack_enqueue_result, send_outgoing_critical,
 };
-use crate::shards::lifecycle::fence::FenceGuard;
 use crate::shards::routing::{Dispatch, dispatch_write};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -99,7 +98,7 @@ pub(super) async fn group_poll(
             .map_or("", |auth| auth.subject.as_str());
         felix_broker::GroupConsumer::new(principal, &name, connection.info().id.0, reclaim)
     });
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -109,7 +108,7 @@ pub(super) async fn group_poll(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             crate::serving::quic::handlers::cache_watch::WatchResponder {
                 out_ack_tx,
@@ -122,11 +121,10 @@ pub(super) async fn group_poll(
             .await?;
             return Ok(Step::Next);
         }
-    };
+    }
     let polled = crate::serving::group_ops::poll(
         broker,
         publish_ctx,
-        admitted,
         &tenant_id,
         &namespace,
         &stream,
@@ -234,7 +232,7 @@ pub(super) async fn group_settle(
     {
         return Ok(Step::Close(false));
     }
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -244,12 +242,12 @@ pub(super) async fn group_settle(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             respond.send(answer).await?;
             return Ok(Step::Next);
         }
-    };
+    }
     let (action, refused) = match action {
         Settle::Ack => (Settle::Ack, "group ack not served"),
         Settle::Nack { delay, attempts } => (
@@ -264,7 +262,6 @@ pub(super) async fn group_settle(
     let answer = crate::serving::group_ops::settle(
         broker,
         publish_ctx,
-        admitted,
         &tenant_id,
         &namespace,
         &stream,
@@ -334,7 +331,7 @@ pub(super) async fn group_extend(
         respond.send(refusal.into_message()).await?;
         return Ok(Step::Next);
     }
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -344,17 +341,16 @@ pub(super) async fn group_extend(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             respond.send(answer).await?;
             return Ok(Step::Next);
         }
-    };
+    }
     let visible_ms = extend_ms.min(config.group_max_visibility_ms);
     let answer = crate::serving::group_ops::extend(
         broker,
         publish_ctx,
-        admitted,
         &tenant_id,
         &namespace,
         &stream,
@@ -410,7 +406,7 @@ pub(super) async fn group_dead_letters(
     {
         return Ok(Step::Close(false));
     }
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -420,7 +416,7 @@ pub(super) async fn group_dead_letters(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             crate::serving::quic::handlers::cache_watch::WatchResponder {
                 out_ack_tx,
@@ -433,9 +429,7 @@ pub(super) async fn group_dead_letters(
             .await?;
             return Ok(Step::Next);
         }
-    };
-    // A read does not hold the fence.
-    drop(admitted);
+    }
     let listed = crate::serving::group_ops::dead_letters(
         broker,
         publish_ctx,
@@ -526,7 +520,7 @@ pub(super) async fn group_discard(
     {
         return Ok(Step::Close(false));
     }
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -536,7 +530,7 @@ pub(super) async fn group_discard(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             crate::serving::quic::handlers::cache_watch::WatchResponder {
                 out_ack_tx,
@@ -549,11 +543,10 @@ pub(super) async fn group_discard(
             .await?;
             return Ok(Step::Next);
         }
-    };
+    }
     if let Err(reason) = crate::serving::group_ops::manage_dead_letter(
         broker,
         publish_ctx,
-        admitted,
         &tenant_id,
         &namespace,
         &stream,
@@ -634,7 +627,7 @@ pub(super) async fn group_redrive(
     {
         return Ok(Step::Close(false));
     }
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -644,7 +637,7 @@ pub(super) async fn group_redrive(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             crate::serving::quic::handlers::cache_watch::WatchResponder {
                 out_ack_tx,
@@ -657,11 +650,10 @@ pub(super) async fn group_redrive(
             .await?;
             return Ok(Step::Next);
         }
-    };
+    }
     if let Err(reason) = crate::serving::group_ops::manage_dead_letter(
         broker,
         publish_ctx,
-        admitted,
         &tenant_id,
         &namespace,
         &stream,
@@ -781,7 +773,7 @@ pub(super) async fn group_admin(
     {
         return Ok(Step::Close(false));
     }
-    let admitted = match group_admit(
+    match group_admit(
         publish_ctx,
         session.peer_features,
         &tenant_id,
@@ -791,17 +783,16 @@ pub(super) async fn group_admin(
     )
     .await
     {
-        Ok(admitted) => admitted,
+        Ok(()) => {}
         Err(answer) => {
             respond.send(answer).await?;
             return Ok(Step::Next);
         }
-    };
+    }
     let answer = match request {
         GroupAdmin::Seek { start, if_new } => crate::serving::group_ops::seek(
             broker,
             publish_ctx,
-            admitted,
             &tenant_id,
             &namespace,
             &stream,
@@ -818,34 +809,29 @@ pub(super) async fn group_admin(
             request_id,
         })
         .map_err(|reason| reason.prefixed("group seek not served")),
-        GroupAdmin::Describe => {
-            // A read does not hold the fence.
-            drop(admitted);
-            crate::serving::group_ops::describe(
-                broker,
-                publish_ctx,
-                &tenant_id,
-                &namespace,
-                &stream,
-                shard,
-                &group,
-            )
-            .await
-            .map(|(snapshot, tail)| Message::GroupInfo {
-                committed: snapshot.committed,
-                tail,
-                in_flight: snapshot.in_flight,
-                owed: snapshot.owed,
-                dead_letters: snapshot.dead_letters,
-                claims: wire_claims(snapshot.claims),
-                request_id,
-            })
-            .map_err(|reason| reason.prefixed("group describe not served"))
-        }
+        GroupAdmin::Describe => crate::serving::group_ops::describe(
+            broker,
+            publish_ctx,
+            &tenant_id,
+            &namespace,
+            &stream,
+            shard,
+            &group,
+        )
+        .await
+        .map(|(snapshot, tail)| Message::GroupInfo {
+            committed: snapshot.committed,
+            tail,
+            in_flight: snapshot.in_flight,
+            owed: snapshot.owed,
+            dead_letters: snapshot.dead_letters,
+            claims: wire_claims(snapshot.claims),
+            request_id,
+        })
+        .map_err(|reason| reason.prefixed("group describe not served")),
         GroupAdmin::Delete => crate::serving::group_ops::delete(
             broker,
             publish_ctx,
-            admitted,
             &tenant_id,
             &namespace,
             &stream,
@@ -861,7 +847,6 @@ pub(super) async fn group_admin(
         GroupAdmin::Configure { claims } => crate::serving::group_ops::configure(
             broker,
             publish_ctx,
-            admitted,
             &tenant_id,
             &namespace,
             &stream,
@@ -886,10 +871,9 @@ pub(super) async fn group_admin(
 }
 
 /// Hold a group operation while its shard moves, then say where it goes:
-/// here, with its place in the shard's write fence, or to the owner a
-/// redirect names.
+/// here, or to the owner a redirect names.
 ///
-/// `Ok(None)` leaves the answer to the group operation itself, which refuses
+/// `Ok(())` leaves the answer to the group operation itself, which refuses
 /// with the reason when this broker cannot serve the shard: a client that
 /// cannot decode a redirect gets the error it always did.
 #[allow(clippy::result_large_err)] // the Err is the reply frame to send
@@ -900,7 +884,7 @@ async fn group_admit(
     namespace: &str,
     stream: &str,
     shard: u32,
-) -> Result<Option<FenceGuard>, Message> {
+) -> Result<(), Message> {
     let key = ShardKey {
         tenant_id: tenant_id.to_string(),
         namespace: namespace.to_string(),
@@ -908,10 +892,10 @@ async fn group_admit(
         shard,
         kind: ShardKind::Stream,
     };
-    let (dispatched, fenced) =
+    let dispatched =
         dispatch_write(publish_ctx.ingress.as_deref(), &publish_ctx.engine, &key).await;
     if matches!(dispatched, Dispatch::Local { .. }) {
-        return Ok(fenced);
+        return Ok(());
     }
     match crate::serving::quic::handlers::redirect::redirect_from(
         dispatched,
@@ -920,7 +904,7 @@ async fn group_admit(
         peer_features,
     ) {
         Some(answer @ Message::NotLeader { .. }) => Err(answer),
-        _ => Ok(None),
+        _ => Ok(()),
     }
 }
 
