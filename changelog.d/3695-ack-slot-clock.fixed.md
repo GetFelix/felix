@@ -1,0 +1,1 @@
+- A consumer-group slot created by an ack is stamped from the runtime clock like every other slot, so a simulation whose virtual time runs ahead no longer sees it as idle at birth (#3695).
