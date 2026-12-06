@@ -114,7 +114,7 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 `StreamEngine::await_commit`:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:756` `await_commit` and `:852` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:246` `await_commit`
+  `serving/quic/handlers/publish/direct.rs:247` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:465` `await_commit`
 - Kafka: `serving/kafka.rs:324` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:418` `await_commit`
