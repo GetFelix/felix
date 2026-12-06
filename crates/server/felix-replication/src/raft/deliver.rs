@@ -997,16 +997,18 @@ pub(super) async fn settled(
 }
 
 /// A conditional batch openraft refused because the leader's log did not
-/// end right before its offset. Nothing was appended. The refusal names
-/// `tail`, one past the entry the log ended at, and is answered
-/// [`CommitError::OffsetMismatch`] only once that entry commits in the term
-/// the batch was sent at: a refusal is never reported on the strength of an
-/// entry a later leader cuts. If this member stops leading that term first,
-/// it is [`CommitError::NotAppended`]: nothing was written either way.
+/// end right before its offset. Nothing was appended. `after` is one past
+/// the index of the entry the log ended at. The refusal is answered
+/// [`CommitError::OffsetMismatch`] with the offset after that entry, and
+/// only once the entry commits in the term the batch was sent at: a refusal
+/// is never reported on the strength of an entry a later leader cuts. If
+/// this member stops leading that term first, or its log cannot say where
+/// the entry ends, it is [`CommitError::NotAppended`]: nothing was written
+/// either way.
 async fn mismatched(
     group: Option<&Arc<Group>>,
     term: Option<u64>,
-    tail: u64,
+    after: u64,
     refused: Option<&AtomicBool>,
 ) -> ProposalFailed<CommitError> {
     if let Some(refused) = refused {
@@ -1019,15 +1021,38 @@ async fn mismatched(
     let Some(term) = term else {
         return ProposalFailed::refused(unsettled);
     };
-    let met = Written {
-        end: tail,
-        generation: term,
-        index: None,
+    let end_of = group.map(|group| move |index| group.offset_after_entry(index));
+    let Some(met) = mismatch_met(end_of, term, after) else {
+        return ProposalFailed::refused(unsettled);
     };
     match await_commit_on(group, met).await {
-        Ok(()) => ProposalFailed::refused(CommitError::OffsetMismatch { tail }),
+        Ok(()) => ProposalFailed::refused(CommitError::OffsetMismatch { tail: met.end }),
         Err(_) => ProposalFailed::refused(unsettled),
     }
+}
+
+/// The entry a mismatch met, one before `after`, as a write to wait on.
+/// Its end is the offset after it as `end_of` reads it from the group's
+/// log, since an entry need not take one offset. Without a log to read (a
+/// memory group) offsets are indexes.
+pub(super) fn mismatch_met(
+    end_of: Option<impl Fn(u64) -> Option<u64>>,
+    term: u64,
+    after: u64,
+) -> Option<Written> {
+    let index = after.checked_sub(1)?;
+    Some(match end_of {
+        Some(end_of) => Written {
+            end: end_of(index)?,
+            generation: term,
+            index: Some(index),
+        },
+        None => Written {
+            end: after,
+            generation: term,
+            index: None,
+        },
+    })
 }
 
 const MISMATCH_UNSETTLED: &str = "the shard's next offset was not the expected one, but the entry there did not commit while this broker led, so nothing was written";

@@ -590,3 +590,24 @@ async fn a_restart_over_an_installed_snapshot_resumes_at_its_offset() {
     assert_eq!(commits.borrow().applied_end(), 8);
     log.close().await.expect("close");
 }
+
+/// **A refused conditional write names the offset after the entry it met,
+/// read from the log, and waits for that entry.** On a log whose offsets
+/// run behind its indexes, the leader ending at entry 11 has its next offset
+/// at 6; one past the index, 12, would send the publisher past records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
+    use crate::raft::commit::Commits;
+    use crate::raft::deliver::mismatch_met;
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_its_indexes(dir.path()).await;
+    let none = Commits::default();
+    let met = mismatch_met(Some(|index| end_after(&log, &none, index)), 3, 12).expect("met");
+    assert_eq!((met.end, met.index, met.generation), (6, Some(11), 3));
+    // A log that cannot say leaves the refusal unsettled.
+    assert!(mismatch_met(Some(|index| end_after(&log, &none, index)), 3, 31).is_none());
+    // A memory group counts in indexes.
+    let memory = mismatch_met(None::<fn(u64) -> Option<u64>>, 3, 12).expect("met");
+    assert_eq!((memory.end, memory.index), (12, None));
+    log.close().await.expect("close");
+}
