@@ -36,7 +36,7 @@
 #   shard another broker leads is forwarded; an anonymous connection is closed instead.
 #   rf3-mqtt-lat: one authenticated connection on the shard leader (one shard), one QoS 1
 #   publish in flight, PAYLOAD bytes, for LAT_SECS; publish-to-PUBACK p50/p99/p999.
-#   TAIL_SECS=30 TAIL_PUBLISHERS=4 TAIL_IN_FLIGHT=4 KAFKA_TAIL_RATE=15000 MQTT_TAIL_RATE=15000
+#   TAIL_SECS=30 TAIL_PUBLISHERS=4 TAIL_IN_FLIGHT=4 (the MQTT publisher uses MQTT_WINDOW) KAFKA_TAIL_RATE=15000 MQTT_TAIL_RATE=15000
 #   read cells: the window, and a background publisher held to KAFKA_TAIL_RATE records/s (the
 #   same rate for the Kafka producer and the Felix publisher; MQTT_TAIL_RATE for the MQTT one)
 #   for exactly that window. A cell fails if either engine publishes under 95% of it, if the
@@ -497,7 +497,9 @@ run_cell() {
         fi
         fg_common="--brokers $fb --environment $PARITY_ENV-$side --stream $STREAM_NAME"
         if [ "$KIND" = mqtt-tail ]; then
-          bg_args="--scenario mqtt-publish --payload-bytes $PAYLOAD --concurrency $TAIL_PUBLISHERS --in-flight $TAIL_IN_FLIGHT --rate $tail_rate --duration-secs $TAIL_SECS --mqtt-addrs $mqtt_addrs --mqtt-topic-prefix bench/"
+          # A QoS 1 window of 4 holds 4 connections to ~3200 msg/s at a 5 ms ack, so the paced
+          # publisher fell behind its rate and kept sending past the window (#3689).
+          bg_args="--scenario mqtt-publish --payload-bytes $PAYLOAD --concurrency $TAIL_PUBLISHERS --in-flight $MQTT_WINDOW --rate $tail_rate --duration-secs $TAIL_SECS --mqtt-addrs $mqtt_addrs --mqtt-topic-prefix bench/"
         else
           bg_args="--scenario ingest --payload-bytes $PAYLOAD --batch $BATCH --concurrency $TAIL_PUBLISHERS --in-flight $TAIL_IN_FLIGHT --rate $tail_rate --duration-secs $TAIL_SECS --keys 8 --shards 1 --cluster $stamp"
         fi
