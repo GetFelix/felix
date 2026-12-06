@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796597356929,
+  "lastUpdate": 1796598319481,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82680,6 +82680,58 @@ window.BENCHMARK_DATA = {
             "range": "6315.38",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1270359.31\nmean: 1269122.32\nstdev: 6315.38\ncv: 0.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d5ea3f7017a82af2d73dac142db287e008f50d33",
+          "message": "test(sim): restart a member onto a damaged raft-purged or raft-snapshot file (#3740)\n\n* test(sim): restart a member onto a damaged raft-purged or raft-snapshot file (#3704)\n\nThe simulator can now run a group on durable streams, which a trim and a\npurge need. Torn, bad-crc and unknown-reserved-byte files must fail the open\nand name the file; an emptied directory refills from peers.\n\nSpec-Unaffected: tests and simulator harness only\n\n* test(sim): drive the bit-flip test through the member's own start, with a control (#3704)\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-06T22:59:40Z",
+          "tree_id": "3ddae4e95127e30aeaad069e59e74e2bfbfcf4b6",
+          "url": "https://github.com/GetFelix/felix/commit/d5ea3f7017a82af2d73dac142db287e008f50d33"
+        },
+        "date": 1796598318946,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 516653.93,
+            "range": "25160.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 516653.93\nmean: 526169.73\nstdev: 25160.66\ncv: 4.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 516653.93,
+            "range": "25160.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 516653.93\nmean: 526169.73\nstdev: 25160.66\ncv: 4.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124324.54,
+            "range": "2036.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124324.54\nmean: 123826.61\nstdev: 2036.93\ncv: 1.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1243245.36,
+            "range": "20369.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1243245.36\nmean: 1238266.12\nstdev: 20369.26\ncv: 1.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
