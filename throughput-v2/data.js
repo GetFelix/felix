@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796556099540,
+  "lastUpdate": 1796559758356,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82056,6 +82056,58 @@ window.BENCHMARK_DATA = {
             "range": "10003.48",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1754906.33\nmean: 1757553.93\nstdev: 10003.48\ncv: 0.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5387cdd0fb83ae573e75b0695534a0c11b4c232c",
+          "message": "controlplane: make the metadata command the store's seam (#3727)\n\n* controlplane: drop the single-variant ShardEngine, warn_if_hybrid and the third-backend wording (#3721)\n\n* docs: call RaftStore the Raft backend, not the third (#3721)\n\n* controlplane: one apply function and a propose port; tenants and namespaces write through it (#3721)\n\n* controlplane: streams and caches write through the propose port (#3721)\n\n* controlplane: nodes and shards write through the propose port (#3721)\n\n* controlplane: auth writes go through the propose port (#3721)\n\n* controlplane: a group and a standalone store end in the same state after the same writes (#3721)",
+          "timestamp": "2026-12-06T12:11:59Z",
+          "tree_id": "145e47f14fa42d6554069bdfd424f3c92af1b1be",
+          "url": "https://github.com/GetFelix/felix/commit/5387cdd0fb83ae573e75b0695534a0c11b4c232c"
+        },
+        "date": 1796559757349,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 363778.74,
+            "range": "8529.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 363778.74\nmean: 363579.49\nstdev: 8529.22\ncv: 2.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 363778.74,
+            "range": "8529.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 363778.74\nmean: 363579.49\nstdev: 8529.22\ncv: 2.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83724.65,
+            "range": "3797.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83724.65\nmean: 82703.81\nstdev: 3797.16\ncv: 4.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 837246.5,
+            "range": "37971.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 837246.50\nmean: 827038.11\nstdev: 37971.58\ncv: 4.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
