@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796552425302,
+  "lastUpdate": 1796553205554,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81952,6 +81952,58 @@ window.BENCHMARK_DATA = {
             "range": "34706.96",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1275817.35\nmean: 1268098.72\nstdev: 34706.96\ncv: 2.74%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c968f0742188a893b7e9cf5868898bea12ceb888",
+          "message": "Remove compatibility-only leftovers (Refs #3362) (#3715)\n\n* Remove compatibility-only leftovers: retired-variable lists, legacy forward frames, legacy dead-letter layout, baseline feature probes\n\nRefs #3362\n\nSpec-Unaffected: no TLA+ model covers the retired-variable lists, the forward kind fallback, the dead-letter layout reader or the client feature probes.\n\n* storage: still read a legacy shards line in a stream marker; fix stale width, client and env docs\n\n* test(client): re-bless the generated rust docs examples",
+          "timestamp": "2026-12-06T10:22:23Z",
+          "tree_id": "9103060395f437ddbf3e2398dc00e689267f1aec",
+          "url": "https://github.com/GetFelix/felix/commit/c968f0742188a893b7e9cf5868898bea12ceb888"
+        },
+        "date": 1796553204834,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 538521.79,
+            "range": "32822.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 538521.79\nmean: 523703.81\nstdev: 32822.38\ncv: 6.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 538521.79,
+            "range": "32822.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 538521.79\nmean: 523703.81\nstdev: 32822.38\ncv: 6.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 120628.96,
+            "range": "3935.92",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 120628.96\nmean: 118687.08\nstdev: 3935.92\ncv: 3.32%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1206289.57,
+            "range": "39359.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1206289.57\nmean: 1186870.78\nstdev: 39359.15\ncv: 3.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
