@@ -27,6 +27,8 @@ fuzzing = []
 raft = ["dep:openraft", "dep:sha2", "openraft/tokio-rt"]
 
 [dependencies]
+# `FutureExt::catch_unwind` for `panic_guard`.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

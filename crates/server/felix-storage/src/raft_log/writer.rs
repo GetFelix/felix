@@ -156,6 +156,72 @@ where
         I: IntoIterator<Item = C::Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
+        // A panic here would leave openraft waiting on a task whose join
+        // handle it drops; as an error it stops the member instead.
+        crate::panic_guard::guard("log append", self.append_entries(entries, callback)).await
+    }
+
+    /// Cut every entry after `last_log_id`, or every entry with `None`. The
+    /// cut is on disk before this returns, newest segment first, so a crash
+    /// part way leaves a longer log and never a gap.
+    ///
+    /// Refused when the log holds another term's entry at that index: the
+    /// caller is not describing this log.
+    async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> io::Result<()> {
+        crate::panic_guard::guard("log truncate_after", self.truncate_entries(last_log_id)).await
+    }
+
+    /// Drop every entry up to and including `log_id`. The id is on disk
+    /// before anything is deleted, and from then on the log starts after
+    /// it. Segments wholly at or below it are deleted, oldest first, each
+    /// unlink made durable before the next, so a crash part way leaves a
+    /// log with no gap.
+    ///
+    /// An id past the log's end empties the log, which then starts right
+    /// after the id. openraft asks for that at startup when the state
+    /// machine is ahead of the log.
+    ///
+    /// Refused when the log holds another term's entry at that index, and,
+    /// under [`RaftLog::purge_within`], past the stored snapshot. Under
+    /// [`RaftLog::purge_hides_past`] an id past the stored snapshot is
+    /// removed up to the snapshot and hidden from there. An id at or below
+    /// the purged id removes nothing new.
+    async fn purge(&mut self, log_id: LogIdOf<C>) -> io::Result<()> {
+        crate::panic_guard::guard("log purge", self.purge_entries(log_id)).await
+    }
+}
+
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    /// Whether the log holds nothing a member could have voted from: no
+    /// vote, no record and no purged id. A member that never voted leaves
+    /// this, and so does a log directory that was emptied.
+    pub async fn is_blank(&self) -> io::Result<bool> {
+        let log = &self.shared.log;
+        let tail = log.tail_index().await.map_err(io_error)?;
+        Ok(matches!(log.accepted_vote(), (0, None, _))
+            && self.shared.bounds.lock().on_disk.is_none()
+            && tail == log.base_index())
+    }
+}
+
+/// The bodies of the [`RaftLogStorage`] writes, which the trait methods run
+/// under [`crate::panic_guard::guard`].
+impl<C, K, S: RaftStore> RaftLog<C, K, S>
+where
+    C: LogTypes,
+    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
+    K: EntryCodec<C>,
+{
+    async fn append_entries<I>(&mut self, entries: I, callback: IOFlushed<C>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = C::Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
         crate::hops::mark(crate::hops::Stage::AppendBegin);
         let shared = &self.shared;
         let mut timed = shared.slow.time(shared.log.label(), "append");
@@ -436,13 +502,7 @@ where
         Ok(())
     }
 
-    /// Cut every entry after `last_log_id`, or every entry with `None`. The
-    /// cut is on disk before this returns, newest segment first, so a crash
-    /// part way leaves a longer log and never a gap.
-    ///
-    /// Refused when the log holds another term's entry at that index: the
-    /// caller is not describing this log.
-    async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> io::Result<()> {
+    async fn truncate_entries(&mut self, last_log_id: Option<LogIdOf<C>>) -> io::Result<()> {
         let log = &self.shared.log;
         let _timed = self.shared.slow.time(log.label(), "truncate_after");
         let first = self.shared.first_index();
@@ -513,22 +573,7 @@ where
         Ok(())
     }
 
-    /// Drop every entry up to and including `log_id`. The id is on disk
-    /// before anything is deleted, and from then on the log starts after
-    /// it. Segments wholly at or below it are deleted, oldest first, each
-    /// unlink made durable before the next, so a crash part way leaves a
-    /// log with no gap.
-    ///
-    /// An id past the log's end empties the log, which then starts right
-    /// after the id. openraft asks for that at startup when the state
-    /// machine is ahead of the log.
-    ///
-    /// Refused when the log holds another term's entry at that index, and,
-    /// under [`RaftLog::purge_within`], past the stored snapshot. Under
-    /// [`RaftLog::purge_hides_past`] an id past the stored snapshot is
-    /// removed up to the snapshot and hidden from there. An id at or below
-    /// the purged id removes nothing new.
-    async fn purge(&mut self, log_id: LogIdOf<C>) -> io::Result<()> {
+    async fn purge_entries(&mut self, log_id: LogIdOf<C>) -> io::Result<()> {
         let shared = &self.shared;
         let log = &shared.log;
         let _timed = shared.slow.time(log.label(), "purge");
@@ -602,24 +647,6 @@ where
             return shared.store_purged(purged).await;
         }
         shared.remove_through(purged, true).await
-    }
-}
-
-impl<C, K, S: RaftStore> RaftLog<C, K, S>
-where
-    C: LogTypes,
-    CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
-    K: EntryCodec<C>,
-{
-    /// Whether the log holds nothing a member could have voted from: no
-    /// vote, no record and no purged id. A member that never voted leaves
-    /// this, and so does a log directory that was emptied.
-    pub async fn is_blank(&self) -> io::Result<bool> {
-        let log = &self.shared.log;
-        let tail = log.tail_index().await.map_err(io_error)?;
-        Ok(matches!(log.accepted_vote(), (0, None, _))
-            && self.shared.bounds.lock().on_disk.is_none()
-            && tail == log.base_index())
     }
 }
 

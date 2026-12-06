@@ -27,6 +27,7 @@ mod apply_read;
 mod base_pull;
 mod beats;
 mod cache;
+mod callback_panic;
 mod change;
 mod commit;
 mod core_stall;
