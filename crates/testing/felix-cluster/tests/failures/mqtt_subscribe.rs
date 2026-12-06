@@ -6,6 +6,7 @@
 //! `cargo build -p felix-broker-service --bin felix-broker`.
 use std::time::Duration;
 
+use felix_cluster::wait::budget;
 use felix_cluster::{Cluster, ClusterConfig, Fault, StreamSpec};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{Packet, PubAckReason, SubscribeReasonCode};
@@ -13,6 +14,9 @@ use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
 use serial_test::serial;
 
 const STREAM: &str = "plant";
+/// How many times a subscribe or publish is tried, a second apart, while the
+/// new leader settles.
+const RETRIES: usize = 30;
 
 /// **A subscriber is never sent a record above the commit mark.** The leader's
 /// followers are cut off, so a publish is written on the leader and not
@@ -76,7 +80,7 @@ async fn a_subscriber_is_not_sent_a_record_the_shard_has_not_committed() {
         .expect("publish while whole");
     assert_eq!(
         next_payload(&mut events, Duration::from_secs(20)).await,
-        Some("committed".to_string()),
+        Next::Payload("committed".to_string()),
         "a committed record reaches the subscriber"
     );
 
@@ -101,7 +105,7 @@ async fn a_subscriber_is_not_sent_a_record_the_shard_has_not_committed() {
     // delivered it by now.
     assert_eq!(
         next_payload(&mut events, Duration::from_secs(6)).await,
-        None,
+        Next::Quiet,
         "the subscriber was sent a record above the commit mark"
     );
 
@@ -132,7 +136,7 @@ async fn a_subscriber_is_not_sent_a_record_the_shard_has_not_committed() {
     sent.expect("a publish after the heal");
     // The cut record may arrive first, if the leader kept it.
     let mut seen = Vec::new();
-    while let Some(payload) = next_payload(&mut events, Duration::from_secs(30)).await {
+    while let Next::Payload(payload) = next_payload(&mut events, Duration::from_secs(30)).await {
         let done = payload == "after";
         seen.push(payload);
         if done {
@@ -207,7 +211,7 @@ async fn a_qos1_subscriber_on_a_raft_shard_keeps_receiving_after_its_leader_chan
     .expect("publish before the change");
     assert_eq!(
         next_payload(&mut events, Duration::from_secs(20)).await,
-        Some("before".to_string()),
+        Next::Payload("before".to_string()),
         "a committed record reaches the subscriber on the first leader"
     );
 
@@ -218,7 +222,7 @@ async fn a_qos1_subscriber_on_a_raft_shard_keeps_receiving_after_its_leader_chan
 
     // The new leader may refuse a SUBSCRIBE until it serves its term.
     let mut watcher = None;
-    for attempt in 0..30 {
+    for attempt in 0..RETRIES {
         let mut options = MqttOptions::new(format!("watcher-after-{attempt}"), "127.0.0.1", port);
         options.set_credentials(tenant.clone(), token.clone());
         let (client, mut events) = AsyncClient::new(options, 10);
@@ -229,9 +233,13 @@ async fn a_qos1_subscriber_on_a_raft_shard_keeps_receiving_after_its_leader_chan
             break;
         }
         let _ = client.disconnect().await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(budget(Duration::from_secs(1))).await;
     }
-    let (client, mut events) = watcher.expect("the new leader never granted a subscription");
+    let (client, events) = watcher.expect("the new leader never granted a subscription");
+
+    // The subscriber is polled the whole time, so it keeps its keepalive and
+    // acknowledges deliveries while the publishes below are made.
+    let mut delivered = collect(events);
 
     // A publish is tried again until it is acknowledged, so a payload may be
     // sent more than once; `tries` bounds how often it may arrive.
@@ -245,21 +253,33 @@ async fn a_qos1_subscriber_on_a_raft_shard_keeps_receiving_after_its_leader_chan
             if sent.is_ok() {
                 break;
             }
-            assert!(attempts < 30, "{payload} was never acknowledged: {sent:?}");
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                attempts < RETRIES,
+                "{payload} was never acknowledged: {sent:?}"
+            );
+            tokio::time::sleep(budget(Duration::from_secs(1))).await;
         }
         tries.push((payload, attempts));
     }
     let mut seen = Vec::new();
     while seen.len() < tries.len() {
-        let Some(payload) = next_payload(&mut events, Duration::from_secs(30)).await else {
-            break;
-        };
-        seen.push(payload);
+        match next_delivered(&mut delivered, Duration::from_secs(30)).await {
+            Next::Payload(payload) => seen.push(payload),
+            Next::Quiet => break,
+            Next::Disconnected => {
+                panic!("the new subscriber's connection dropped; saw {seen:?}")
+            }
+        }
     }
     // Anything still in flight settles before the count is taken.
-    while let Some(payload) = next_payload(&mut events, Duration::from_secs(2)).await {
-        seen.push(payload);
+    loop {
+        match next_delivered(&mut delivered, Duration::from_secs(2)).await {
+            Next::Payload(payload) => seen.push(payload),
+            Next::Quiet => break,
+            Next::Disconnected => {
+                panic!("the new subscriber's connection dropped; saw {seen:?}")
+            }
+        }
     }
     assert!(
         !seen.iter().any(|payload| payload == "before"),
@@ -282,7 +302,7 @@ async fn a_qos1_subscriber_on_a_raft_shard_keeps_receiving_after_its_leader_chan
 
 /// Whether the broker's SUBACK to a subscription grants it at QoS 1.
 async fn subscription_granted(events: &mut EventLoop) -> bool {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(budget(Duration::from_secs(20)), async {
         loop {
             match events.poll().await {
                 Ok(Event::Incoming(Packet::SubAck(ack))) => {
@@ -315,7 +335,7 @@ async fn publish_qos1(
         .publish(topic, QoS::AtLeastOnce, false, payload.to_string())
         .await
         .map_err(|err| err.to_string())?;
-    let answer = tokio::time::timeout(Duration::from_secs(20), async {
+    let answer = tokio::time::timeout(budget(Duration::from_secs(20)), async {
         loop {
             match events.poll().await {
                 Ok(Event::Incoming(Packet::PubAck(ack))) => {
@@ -336,7 +356,7 @@ async fn publish_qos1(
 }
 
 async fn wait_for_suback(events: &mut EventLoop) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(budget(Duration::from_secs(20)), async {
         loop {
             match events.poll().await {
                 Ok(Event::Incoming(Packet::SubAck(_))) => return,
@@ -349,19 +369,65 @@ async fn wait_for_suback(events: &mut EventLoop) {
     .expect("a SUBACK");
 }
 
-/// The payload of the next message delivered within `wait`, or `None`.
-async fn next_payload(events: &mut EventLoop, wait: Duration) -> Option<String> {
-    tokio::time::timeout(wait, async {
+/// What a subscriber's connection gave within a wait.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Payload(String),
+    /// Nothing came before the wait ended.
+    Quiet,
+    /// The connection failed, so silence says nothing about the broker.
+    Disconnected,
+}
+
+/// The next message delivered within `wait`.
+async fn next_payload(events: &mut EventLoop, wait: Duration) -> Next {
+    tokio::time::timeout(budget(wait), async {
         loop {
             match events.poll().await {
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    return Some(String::from_utf8_lossy(&publish.payload).into_owned());
+                    return Next::Payload(String::from_utf8_lossy(&publish.payload).into_owned());
                 }
                 Ok(_) => {}
-                Err(_) => return None,
+                Err(_) => return Next::Disconnected,
             }
         }
     })
     .await
-    .unwrap_or(None)
+    .unwrap_or(Next::Quiet)
+}
+
+/// Poll `events` on a task until the connection fails, handing every message
+/// to the returned channel. A failed connection is the last thing sent.
+fn collect(mut events: EventLoop) -> tokio::sync::mpsc::UnboundedReceiver<Next> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            match events.poll().await {
+                Ok(Event::Incoming(Packet::Publish(publish))) => {
+                    let payload = String::from_utf8_lossy(&publish.payload).into_owned();
+                    if sender.send(Next::Payload(payload)).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = sender.send(Next::Disconnected);
+                    return;
+                }
+            }
+        }
+    });
+    receiver
+}
+
+/// The next message from [`collect`] within `wait`.
+async fn next_delivered(
+    delivered: &mut tokio::sync::mpsc::UnboundedReceiver<Next>,
+    wait: Duration,
+) -> Next {
+    match tokio::time::timeout(budget(wait), delivered.recv()).await {
+        Ok(Some(next)) => next,
+        Ok(None) => Next::Disconnected,
+        Err(_) => Next::Quiet,
+    }
 }
