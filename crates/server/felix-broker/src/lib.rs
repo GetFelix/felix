@@ -54,12 +54,11 @@ pub mod timer_probe;
 pub mod timings;
 
 pub use broker::{
-    Appended, AppendedShards, Attribution, Broker, CacheMetadata, ClaimedPublish, CommittedOffsets,
-    ConsistencyLevel, EngineLogs, FollowerReads, IdempotentClaim, IdempotentOutcome,
-    IdempotentProposal, LogDelivery, LogKind, MountedStream, OwedRecords, OwedSequences,
-    ProducerTurn, ProposalCommitted, ProposalFailed, ProposedPublish, ProposedTrim, PublishOutcome,
-    RECORD_SEQUENCE_WRAP, RecordsClaim, SequenceReuse, StreamHandle, StreamMetadata, TrimFailed,
-    TrimOutcome, TrimStep,
+    Attribution, Broker, CacheMetadata, ClaimedPublish, CommittedOffsets, ConsistencyLevel,
+    EngineLogs, FollowerReads, IdempotentClaim, IdempotentOutcome, IdempotentProposal, LogDelivery,
+    LogKind, MountedStream, OwedRecords, OwedSequences, ProducerTurn, ProposalCommitted,
+    ProposalFailed, ProposedPublish, ProposedTrim, PublishOutcome, RECORD_SEQUENCE_WRAP,
+    RecordsClaim, SequenceReuse, StreamHandle, StreamMetadata, TrimFailed, TrimOutcome, TrimStep,
 };
 pub use error::{BrokerError, NotReadable, Result};
 pub use handoff::{ShardHandoff, ShardMoved};
