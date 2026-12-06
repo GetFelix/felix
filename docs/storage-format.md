@@ -148,8 +148,9 @@ deleted <decimal>      (optional)
 started and has not finished; startup finishes it before anything registers.
 `deleted` records that the control plane said every incarnation of the
 name up to and including this one is deleted: their data goes, and none of
-them is registered again. The optional lines appear at most once each, in this
-order. A marker that does not parse (damage) is logged and read as unknown:
+them is registered again. Markers written by older versions may carry a `shards N` line before
+`deleted`; it is read and ignored, and never written. The optional lines
+appear at most once each, in this order. A marker that does not parse (damage) is logged and read as unknown:
 nothing is deleted on its account, and a record without an incarnation is
 refused while an incarnated stream of the name has directories here. It never
 stops a start. See `docs/durable-storage.md`, "Deleting a stream".

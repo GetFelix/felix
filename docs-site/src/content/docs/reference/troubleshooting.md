@@ -168,7 +168,7 @@ FELIX_SHARD_ENGINE=hybrid is refused
 
 Raft is the only shard engine. A broker or control plane started with
 `FELIX_SHARD_ENGINE=hybrid` stops at start. Remove the variable, or set it to
-`raft`; any other set value is logged as retired and ignored. A cluster
+`raft`; any other set value is refused too. A cluster
 whose control plane recorded `hybrid` when it formed cannot be migrated: form a
 new cluster on empty data directories. See
 [Retired settings](/release-notes/upgrading-to-0-8/#retired-settings).

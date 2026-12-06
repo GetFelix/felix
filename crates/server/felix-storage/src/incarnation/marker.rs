@@ -311,14 +311,27 @@ fn decode(text: &str) -> Option<StreamMarker> {
     let tenant = unhex(&field("tenant")?)?;
     let namespace = unhex(&field("namespace")?)?;
     let stream = unhex(&field("stream")?)?;
-    // The optional line, at most once.
+    // Optional lines, each at most once and in this order. `shards` was
+    // written by earlier versions; it is read and ignored.
     let mut deleted = None;
+    let mut order = 0;
     for line in lines {
         let (name, value) = line.split_once(' ')?;
-        if name != "deleted" || deleted.is_some() {
+        let at = match name {
+            "shards" => {
+                value.parse::<u32>().ok()?;
+                1
+            }
+            "deleted" => {
+                deleted = Some(value.parse().ok()?);
+                2
+            }
+            _ => return None,
+        };
+        if at <= order {
             return None;
         }
-        deleted = Some(value.parse().ok()?);
+        order = at;
     }
     Some(StreamMarker {
         tenant,

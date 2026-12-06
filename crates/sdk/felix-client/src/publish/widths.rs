@@ -14,10 +14,10 @@
 //! gone (`forget`) is asked again: it may come back with another width, and
 //! nothing in flight to it can land meanwhile.
 //!
-//! A broker that advertises `FEATURE_PUBLISH_WIDTH` is told the width each
-//! keyed batch was routed by (`publish_width`), and refuses a batch routed by
+//! The broker is told the width each keyed batch was routed by
+//! (`publish_width`), and refuses a batch routed by
 //! one the stream no longer has. Nothing sent by a stale width lands there,
-//! so a changed answer is safe to take. Against such a broker a learned width
+//! so a changed answer is safe to take. A learned width
 //! is asked again every [`REVALIDATE_AFTER`] while the stream is published
 //! to, and dropped when a publish is refused with `stale_width`. That is how
 //! a client catches a stream deleted and created again at another width
