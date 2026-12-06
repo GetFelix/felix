@@ -12,6 +12,21 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+/// The log-backed cache a broker with durable storage keeps under `root`; a
+/// Raft broker refuses a cache that has no log.
+#[allow(dead_code)] // Not every fixture needs a cache of its own.
+pub(crate) fn log_cache(root: &std::path::Path) -> Result<Box<felix_storage::LogCache>> {
+    let cache = felix_storage::LogCache::open(
+        root.join("caches"),
+        felix_storage::log::LogConfig {
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            ..Default::default()
+        },
+    )?;
+    Ok(Box::new(cache))
+}
+
 /// The groups of a broker and what feeds them.
 pub(crate) struct Standalone {
     stop: CancellationToken,
@@ -22,6 +37,11 @@ pub(crate) struct Standalone {
 impl Standalone {
     /// Start the groups for `broker`. Call it before anything registers.
     pub(crate) fn start(broker: &Arc<Broker>) -> Result<Self> {
+        // A lone broker has no older peer to hold these back, as the binary
+        // starts it.
+        broker.allow_raft_follower_reads_when(|| true);
+        broker.allow_raft_record_headers_when(|| true);
+        broker.allow_raft_conditional_batches_when(|| true);
         let stop = CancellationToken::new();
         let writers = TaskTracker::new();
         let engine = start_standalone_engine(broker, None, &stop, &writers)?;
@@ -42,11 +62,20 @@ impl Standalone {
 
     /// Stop the groups and close their logs, so the directory can be opened
     /// again. Call it before `Broker::shutdown_storage`.
-    pub(crate) async fn shutdown(self) {
+    #[allow(dead_code)] // Only the fixtures that restart on a directory.
+    pub(crate) async fn shutdown(&self) {
         self.stop.cancel();
         self.writers.close();
         self.writers.wait().await;
         self.engine.shutdown().await;
+    }
+}
+
+/// Dropping the groups stops what feeds them, so a fixture that ends by
+/// aborting its server does not leave them running.
+impl Drop for Standalone {
+    fn drop(&mut self) {
+        self.stop.cancel();
     }
 }
 

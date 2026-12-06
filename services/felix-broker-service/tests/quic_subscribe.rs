@@ -42,12 +42,16 @@ use serial_test::serial;
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
+#[path = "support/standalone.rs"]
+mod standalone;
+
 const TEST_PRIVATE_KEY: [u8; 32] = [9u8; 32];
 
 struct AuthFixture {
     tenant_id: String,
     token: String,
     auth: Arc<BrokerAuth>,
+    issuer: FelixTokenIssuer,
 }
 
 fn auth_fixture(tenant_id: &str, perms: Vec<String>) -> AuthFixture {
@@ -88,6 +92,7 @@ fn auth_fixture(tenant_id: &str, perms: Vec<String>) -> AuthFixture {
         tenant_id: tenant_id.to_string(),
         token,
         auth,
+        issuer,
     }
 }
 
@@ -130,6 +135,67 @@ fn build_client_config(cert: CertificateDer<'static>, auth: &AuthFixture) -> Res
     config.auth_tenant_id = Some(auth.tenant_id.clone());
     config.auth_token = Some(auth.token.clone());
     Ok(config)
+}
+
+/// Serve `broker` with `groups` as its shard engine, and wait until each of
+/// `streams` has a leader. Returns the server task, which owns the groups, and
+/// where the first stream's log stands: a Raft log opens with entries that
+/// hold no record, so its first record does not land at offset 0.
+async fn serve_raft(
+    server: &Arc<QuicServer>,
+    broker: &Arc<Broker>,
+    config: felix_broker_service::config::BrokerConfig,
+    auth: &AuthFixture,
+    groups: standalone::Standalone,
+    cert: &CertificateDer<'static>,
+    streams: &[&str],
+) -> Result<(tokio::task::JoinHandle<Result<()>>, u64)> {
+    let addr = server.local_addr()?;
+    let limit =
+        felix_broker_service::serving::quic::ConnectionLimit::new(config.max_client_connections);
+    let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+    let cluster = groups.cluster();
+    let serve = felix_broker_service::serving::quic::serve_with_shutdown(
+        Arc::clone(server),
+        Arc::clone(broker),
+        config,
+        Arc::clone(&auth.auth),
+        tokio_util::sync::CancellationToken::new(),
+        tokio_util::task::TaskTracker::new(),
+        cluster,
+        limit,
+        limits,
+    );
+    let task = tokio::spawn(async move {
+        let _groups = groups;
+        serve.await
+    });
+    let token = auth.issuer.mint(
+        &TenantId::new(&auth.tenant_id),
+        "p:probe",
+        vec![format!("stream.subscribe:stream:{}/*/*", auth.tenant_id)],
+    )?;
+    let mut probe_config = build_client_config(cert.clone(), auth)?;
+    probe_config.auth_token = Some(token);
+    let probe = Connection::connect(addr, "localhost", probe_config).await?;
+    let mut base = 0;
+    for (index, stream) in streams.iter().enumerate() {
+        let tail = standalone::until(
+            "the stream's Raft group",
+            Duration::from_secs(30),
+            || async {
+                Ok(probe
+                    .read(&auth.tenant_id, "default", stream, 0, 0, None, 1)
+                    .await?
+                    .next_offset)
+            },
+        )
+        .await?;
+        if index == 0 {
+            base = tail;
+        }
+    }
+    Ok((task, base))
 }
 
 /// Waits until shard 0 of `t1/default/<stream>` holds `tail` records.
@@ -463,12 +529,13 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
         },
     )?;
     let broker = Arc::new(
-        Broker::new(EphemeralCache::new().into())
+        Broker::new(standalone::log_cache(dir.path())?)
             .with_durable_storage(storage)
             // A replay ring far smaller than the record count, so the resume
             // has to come off disk instead of out of memory.
             .with_log_capacity(4)?,
     );
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -479,6 +546,7 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -499,12 +567,8 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["orders"]).await?;
 
     const TOTAL: usize = 40;
     let client =
@@ -542,7 +606,7 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
     }
     drop(sub);
     let checkpoint = checkpoint.expect("checkpoint");
-    assert_eq!(checkpoint, 4, "five records occupy offsets 0..=4");
+    assert_eq!(checkpoint, base + 4, "five records occupy five offsets");
 
     // Phase 2: publish while nobody is subscribed. These are exactly the records
     // a tail-only reconnect loses, and there are far more than the ring holds.
@@ -560,7 +624,7 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
 
     // Phase 3: reconnect and resume from the offset after the last one handled.
     let client2 = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
-    wait_for_tail(&client2, "orders", TOTAL as u64).await?;
+    wait_for_tail(&client2, "orders", base + TOTAL as u64).await?;
     let mut resumed = client2
         .subscribe_from(
             "t1",
@@ -572,7 +636,7 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
     // Catch-up is exactly what was published while away; everything from the
     // tail at join is live.
     assert_eq!(resumed.start_offset(), Some(checkpoint + 1));
-    assert_eq!(resumed.live_offset(), Some(TOTAL as u64));
+    assert_eq!(resumed.live_offset(), Some(base + TOTAL as u64));
 
     while seen.len() < TOTAL {
         let Some(event) = timeout(Duration::from_secs(10), resumed.next_event()).await?? else {
@@ -581,7 +645,7 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
         let offset = event.offset.expect("resumed events carry offsets");
         assert_eq!(
             offset as usize,
-            seen.len(),
+            base as usize + seen.len(),
             "offsets must be contiguous and match position",
         );
         seen.push(String::from_utf8(event.payload.to_vec())?);
@@ -602,8 +666,8 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
             Some(felix_client::StartPosition::Latest),
         )
         .await?;
-    assert_eq!(latest.start_offset(), Some(TOTAL as u64));
-    assert_eq!(latest.live_offset(), Some(TOTAL as u64));
+    assert_eq!(latest.start_offset(), Some(base + TOTAL as u64));
+    assert_eq!(latest.live_offset(), Some(base + TOTAL as u64));
     drop(latest);
 
     // A new leader's generation-start records end the log. They are never
@@ -665,7 +729,9 @@ async fn quic_subscribe_rejects_a_cursor_past_the_tail() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -676,6 +742,7 @@ async fn quic_subscribe_rejects_a_cursor_past_the_tail() -> Result<()> {
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -696,12 +763,8 @@ async fn quic_subscribe_rejects_a_cursor_past_the_tail() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["orders"]).await?;
 
     let client = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
     let err = client
@@ -719,7 +782,7 @@ async fn quic_subscribe_rejects_a_cursor_past_the_tail() -> Result<()> {
         .expect("a typed cursor error, not a formatted string");
     assert_eq!(typed.reason, felix_client::CursorErrorReason::InFuture);
     assert_eq!(typed.requested, 9_999);
-    assert_eq!(typed.available, 0);
+    assert_eq!(typed.available, base);
 
     server_task.abort();
     Ok(())
@@ -743,7 +806,9 @@ async fn quic_subscribe_replays_a_long_history_without_loss() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -754,6 +819,7 @@ async fn quic_subscribe_replays_a_long_history_without_loss() -> Result<()> {
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -774,12 +840,8 @@ async fn quic_subscribe_replays_a_long_history_without_loss() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["orders"]).await?;
 
     // Far past both the replay ring and every queue between the log and the
     // reader, so most of it comes off disk and none of it fits in a buffer.
@@ -811,7 +873,7 @@ async fn quic_subscribe_replays_a_long_history_without_loss() -> Result<()> {
             Some(felix_client::StartPosition::Offset(0)),
         )
         .await?;
-    assert_eq!(sub.live_offset(), Some(TOTAL as u64));
+    assert_eq!(sub.live_offset(), Some(base + TOTAL as u64));
 
     // The reader takes each event as soon as it is there, and yields between
     // them the way an application doing any work at all does.
@@ -825,7 +887,11 @@ async fn quic_subscribe_replays_a_long_history_without_loss() -> Result<()> {
             panic!("replay ended after {next} of {TOTAL} records");
         };
         let offset = event.offset.expect("durable events carry offsets");
-        assert_eq!(offset, next, "replay skipped from {next} to {offset}");
+        assert_eq!(
+            offset,
+            base + next,
+            "replay skipped from {next} to {offset}"
+        );
         assert_eq!(event.payload.as_ref(), format!("r{next:05}").as_bytes());
         next += 1;
         tokio::task::yield_now().await;
@@ -855,12 +921,13 @@ async fn quic_subscribe_reports_the_publisher_to_a_client_that_asked() -> Result
         },
     )?;
     let broker = Arc::new(
-        Broker::new(EphemeralCache::new().into())
+        Broker::new(standalone::log_cache(dir.path())?)
             .with_durable_storage(storage)
             // Smaller than the record count, so the resume reads disk too.
             .with_log_capacity(2)?,
     );
     broker.record_publishers_when(|| true);
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -871,6 +938,7 @@ async fn quic_subscribe_reports_the_publisher_to_a_client_that_asked() -> Result
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -891,12 +959,8 @@ async fn quic_subscribe_reports_the_publisher_to_a_client_that_asked() -> Result
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["inputs"]).await?;
 
     let mut asking = build_client_config(cert.clone(), &auth)?;
     asking.publishers = true;
@@ -943,7 +1007,7 @@ async fn quic_subscribe_reports_the_publisher_to_a_client_that_asked() -> Result
             .expect("event");
         assert_eq!(
             (event.offset, event.publisher.as_deref()),
-            (Some(offset), Some("p:test"))
+            (Some(base + offset), Some("p:test"))
         );
     }
 
@@ -971,11 +1035,12 @@ async fn quic_subscribe_reports_record_times_to_a_client_that_asked() -> Result<
         },
     )?;
     let broker = Arc::new(
-        Broker::new(EphemeralCache::new().into())
+        Broker::new(standalone::log_cache(dir.path())?)
             .with_durable_storage(storage)
             // Smaller than the record count, so the resume reads disk too.
             .with_log_capacity(2)?,
     );
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -986,6 +1051,7 @@ async fn quic_subscribe_reports_record_times_to_a_client_that_asked() -> Result<
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -1006,12 +1072,8 @@ async fn quic_subscribe_reports_record_times_to_a_client_that_asked() -> Result<
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["inputs"]).await?;
 
     let mut asking = build_client_config(cert.clone(), &auth)?;
     asking.timestamps = true;
@@ -1069,14 +1131,14 @@ async fn quic_subscribe_reports_record_times_to_a_client_that_asked() -> Result<
             .expect("event");
         assert_eq!(
             (event.offset, event.timestamp_micros),
-            (Some(offset as u64), Some(*time))
+            (Some(base + offset as u64), Some(*time))
         );
     }
 
     let lookup = |at| plain.offset_for_time("t1", "default", "inputs", 0, at);
-    assert_eq!(lookup(0).await?, Some(0));
-    assert_eq!(lookup(times[2]).await?, Some(2));
-    assert_eq!(lookup(times[2] + 1).await?, Some(3));
+    assert_eq!(lookup(0).await?, Some(base));
+    assert_eq!(lookup(times[2]).await?, Some(base + 2));
+    assert_eq!(lookup(times[2] + 1).await?, Some(base + 3));
     assert_eq!(lookup(after + 1_000_000).await?, None);
 
     drop((told, untold, resumed));
@@ -1179,7 +1241,9 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     for (stream, durable) in [("matches", true), ("chatter", false)] {
@@ -1191,6 +1255,7 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
                 StreamMetadata {
                     durable,
                     shards: 1,
+                    replication_factor: Some(1),
                     ..Default::default()
                 },
             )
@@ -1212,12 +1277,8 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["matches"]).await?;
 
     let client =
         Connection::connect(addr, "localhost", build_client_config(cert.clone(), &auth)?).await?;
@@ -1233,28 +1294,28 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
             )
             .await?;
     }
-    wait_for_tail(&client, "matches", 10).await?;
+    wait_for_tail(&client, "matches", base + 10).await?;
 
     let mut seen = Vec::new();
-    let mut from = 2;
-    while from < 8 {
+    let mut from = base + 2;
+    while from < base + 8 {
         let page = client
-            .read("t1", "default", "matches", 0, from, Some(8), 4)
+            .read("t1", "default", "matches", 0, from, Some(base + 8), 4)
             .await?;
         assert!(page.records.len() <= 4);
         assert!(page.next_offset > from);
         for record in &page.records {
             assert_eq!(
                 record.payload.as_ref(),
-                format!("move-{}", record.offset).as_bytes()
+                format!("move-{}", record.offset - base).as_bytes()
             );
             assert!(record.timestamp_micros > 0);
         }
         seen.extend(page.records.iter().map(|record| record.offset));
         from = page.next_offset;
     }
-    assert_eq!(from, 8);
-    assert_eq!(seen, (2..8).collect::<Vec<_>>());
+    assert_eq!(from, base + 8);
+    assert_eq!(seen, (base + 2..base + 8).collect::<Vec<_>>());
     assert_eq!(
         broker
             .registered_subscribers("t1", "default", "matches", 0)
@@ -1264,19 +1325,19 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
     );
 
     let tail = client
-        .read("t1", "default", "matches", 0, 10, None, 0)
+        .read("t1", "default", "matches", 0, base + 10, None, 0)
         .await?;
     assert!(tail.records.is_empty());
-    assert_eq!(tail.next_offset, 10);
+    assert_eq!(tail.next_offset, base + 10);
     let past = client
-        .read("t1", "default", "matches", 0, 11, None, 0)
+        .read("t1", "default", "matches", 0, base + 11, None, 0)
         .await
         .expect_err("past the tail");
     let cursor = past
         .downcast_ref::<felix_client::SubscribeCursorError>()
         .expect("a cursor error");
     assert_eq!(cursor.reason, felix_wire::CursorErrorReason::InFuture);
-    assert_eq!(cursor.available, 10);
+    assert_eq!(cursor.available, base + 10);
     assert!(
         client
             .read("t1", "default", "chatter", 0, 0, None, 0)
@@ -1328,7 +1389,9 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     for (stream, durable) in [("matches", true), ("chatter", false)] {
@@ -1340,6 +1403,7 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
                 StreamMetadata {
                     durable,
                     shards: 1,
+                    replication_factor: Some(1),
                     ..Default::default()
                 },
             )
@@ -1361,12 +1425,8 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["matches"]).await?;
 
     let client = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
     let publisher = client.publisher().await?;
@@ -1388,7 +1448,7 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
         }
     };
     publish(0, 10).await?;
-    wait_for_tail(&client, "matches", 10).await?;
+    wait_for_tail(&client, "matches", base + 10).await?;
 
     // Below the tail: read from disk, never joined to fanout.
     let mut range = client
@@ -1397,19 +1457,19 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
             "default",
             "matches",
             0,
-            felix_client::StartPosition::Offset(2),
-            8,
+            felix_client::StartPosition::Offset(base + 2),
+            base + 8,
         )
         .await?;
     let mut offsets = Vec::new();
     while let Some(event) = timeout(Duration::from_secs(10), range.next_event()).await?? {
         assert_eq!(
             event.payload.as_ref(),
-            format!("move-{}", event.offset.expect("offset")).as_bytes()
+            format!("move-{}", event.offset.expect("offset") - base).as_bytes()
         );
         offsets.push(event.offset.expect("offset"));
     }
-    assert_eq!(offsets, (2..8).collect::<Vec<_>>());
+    assert_eq!(offsets, (base + 2..base + 8).collect::<Vec<_>>());
     assert!(range.reached_end());
     assert_eq!(
         broker
@@ -1426,8 +1486,8 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
             "default",
             "matches",
             0,
-            felix_client::StartPosition::Offset(5),
-            5,
+            felix_client::StartPosition::Offset(base + 5),
+            base + 5,
         )
         .await?;
     assert!(
@@ -1444,17 +1504,17 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
             "default",
             "matches",
             0,
-            felix_client::StartPosition::Offset(7),
-            14,
+            felix_client::StartPosition::Offset(base + 7),
+            base + 14,
         )
         .await?;
     publish(10, 20).await?;
-    wait_for_tail(&client, "matches", 20).await?;
+    wait_for_tail(&client, "matches", base + 20).await?;
     let mut offsets = Vec::new();
     while let Some(event) = timeout(Duration::from_secs(10), live.next_event()).await?? {
         offsets.push(event.offset.expect("offset"));
     }
-    assert_eq!(offsets, (7..14).collect::<Vec<_>>());
+    assert_eq!(offsets, (base + 7..base + 14).collect::<Vec<_>>());
     assert!(live.reached_end());
 
     // A subscription that is simply closed has not reached its end.
@@ -1463,7 +1523,7 @@ async fn quic_subscribe_range_stops_at_its_end() -> Result<()> {
             "t1",
             "default",
             "matches",
-            Some(felix_client::StartPosition::Offset(18)),
+            Some(felix_client::StartPosition::Offset(base + 18)),
         )
         .await?;
     assert!(
@@ -1537,7 +1597,9 @@ async fn quic_subscribe_range_is_exact_while_publishing() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     for (stream, durable) in [("matches", true), ("chatter", false)] {
@@ -1549,6 +1611,7 @@ async fn quic_subscribe_range_is_exact_while_publishing() -> Result<()> {
                 StreamMetadata {
                     durable,
                     shards: 1,
+                    replication_factor: Some(1),
                     ..Default::default()
                 },
             )
@@ -1570,12 +1633,8 @@ async fn quic_subscribe_range_is_exact_while_publishing() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
-        config,
-        Arc::clone(&auth.auth),
-    ));
+    let (server_task, base) =
+        serve_raft(&server, &broker, config, &auth, groups, &cert, &["matches"]).await?;
 
     let client = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
     let publisher = client.publisher().await?;
@@ -1599,7 +1658,7 @@ async fn quic_subscribe_range_is_exact_while_publishing() -> Result<()> {
     publish(0, 10).await?;
 
     // `end` at the tail the subscriber saw, then five records beyond it.
-    let mut tail = 10usize;
+    let mut tail = base as usize + 10;
     for ahead in [0usize, 5, 0, 5] {
         wait_for_tail(&client, "matches", tail as u64).await?;
         let end = tail + ahead;

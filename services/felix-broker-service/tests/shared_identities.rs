@@ -33,6 +33,8 @@ use quinn::ClientConfig as QuinnClientConfig;
 use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 const PRIVATE_KEY: [u8; 32] = [11u8; 32];
 const KID: &str = "k1";
@@ -40,6 +42,9 @@ const TENANT: &str = "t1";
 const NS: &str = "default";
 const CACHE: &str = "sessions";
 const QUEUE: &str = "jobs";
+
+#[path = "support/standalone.rs"]
+mod standalone;
 
 /// What each user may do: its own feed, its own keys in the shared cache, and
 /// its own group on the shared queue.
@@ -59,6 +64,7 @@ struct Running {
     cert: CertificateDer<'static>,
     issuer: FelixTokenIssuer,
     task: tokio::task::JoinHandle<Result<()>>,
+    _groups: standalone::Standalone,
     _dir: tempfile::TempDir,
 }
 
@@ -96,10 +102,21 @@ impl Running {
                     3,
                 ),
         ));
+        // Every shard runs as a Raft group of one, as a standalone broker
+        // runs them.
+        let groups = standalone::Standalone::start(&broker)?;
         broker.register_tenant(TENANT).await?;
         broker.register_namespace(TENANT, NS).await?;
         broker
-            .register_cache(TENANT, NS, CACHE, CacheMetadata::default())
+            .register_cache(
+                TENANT,
+                NS,
+                CACHE,
+                CacheMetadata {
+                    replication_factor: Some(1),
+                    ..CacheMetadata::default()
+                },
+            )
             .await?;
         for stream in ["alice-feed", "bob-feed", "carol-feed", QUEUE] {
             broker
@@ -110,6 +127,7 @@ impl Running {
                     StreamMetadata {
                         durable: true,
                         shards: 1,
+                        replication_factor: Some(1),
                         ..Default::default()
                     },
                 )
@@ -165,14 +183,62 @@ impl Running {
             TransportConfig::default(),
         )?);
         let addr = server.local_addr()?;
-        let task = tokio::spawn(quic::serve(server, broker, config, auth));
-        Ok(Self {
+        let limit = quic::ConnectionLimit::new(config.max_client_connections);
+        let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+        let task = tokio::spawn(quic::serve_with_shutdown(
+            server,
+            broker,
+            config,
+            auth,
+            CancellationToken::new(),
+            TaskTracker::new(),
+            groups.cluster(),
+            limit,
+            limits,
+        ));
+        let running = Self {
             addr,
             cert: cert_der,
             issuer,
             task,
+            _groups: groups,
             _dir: dir,
+        };
+        running.until_the_groups_serve().await?;
+        Ok(running)
+    }
+
+    /// Until the cache and every stream have a leader: before that the broker
+    /// refuses their operations as retryable, as it does at startup.
+    async fn until_the_groups_serve(&self) -> Result<()> {
+        let probe = self.issuer.mint(
+            &TenantId::new(TENANT),
+            "probe",
+            vec![
+                format!("stream.subscribe:stream:{TENANT}/{NS}/*"),
+                format!("cache.read:cache:{TENANT}/{NS}/{CACHE}/*"),
+            ],
+        )?;
+        let gateway = self.gateway().await?;
+        let probe = gateway.with_identity_token(TENANT, probe).await?;
+        let wait = Duration::from_secs(30);
+        standalone::until("the cache's Raft group", wait, || async {
+            probe
+                .cache_get(TENANT, NS, CACHE, "probe")
+                .await
+                .map(|_| ())
         })
+        .await?;
+        for stream in ["alice-feed", "bob-feed", "carol-feed", QUEUE] {
+            standalone::until("a stream's Raft group", wait, || async {
+                probe
+                    .read(TENANT, NS, stream, 0, 0, None, 1)
+                    .await
+                    .map(|_| ())
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     fn token(&self, user: &str) -> Result<String> {
