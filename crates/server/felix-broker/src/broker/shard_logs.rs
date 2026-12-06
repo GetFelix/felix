@@ -116,17 +116,6 @@ impl Broker {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Signalled when a durable append marks a shard that was not already
-    /// marked since replication last took the set, so one wake can stand for
-    /// many appends.
-    ///
-    /// Replication waits on it so shipping starts when a record lands rather
-    /// than on its next tick — which is most of a `Quorum` publish's latency
-    /// when the tick is seconds and the shipping is milliseconds.
-    pub fn appended(&self) -> Arc<tokio::sync::Notify> {
-        self.appended.wake()
-    }
-
     /// The log for one shard, whichever kind of thing it belongs to.
     ///
     /// The single place replication resolves a shard's log. A stream's lives in
@@ -606,7 +595,6 @@ impl Broker {
         let offset = log.append_generation_start(generation).await?;
         let run = offset + 1 - log.event_end(0, offset + 1).await?;
         handle.state.skip_generation_start(offset, run);
-        self.appended.mark(handle.state.append_slot);
         Ok(offset)
     }
 
