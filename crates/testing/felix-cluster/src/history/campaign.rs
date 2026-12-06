@@ -59,6 +59,11 @@ const PLACEMENT_INTERVAL: Duration = Duration::from_millis(500);
 /// How long taking a list's base or final read may take, faults healed.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Group clients per list, and the process number the first one runs as, above
+/// the publishers' and the harness's own.
+const GROUP_CLIENTS_PER_LIST: usize = 2;
+const GROUP_PROCESS_BASE: usize = 1000;
+
 /// What to run.
 #[derive(Debug, Clone)]
 pub struct Campaign {
@@ -90,6 +95,9 @@ pub struct Campaign {
     pub quiet: (Duration, Duration),
     /// How long a fault stays in effect before it is healed.
     pub hold: (Duration, Duration),
+    /// Run a consumer group on every list, its claims held this way, beside
+    /// the publishers, and drain it after the heal. `None` runs no groups.
+    pub groups: Option<felix_wire::GroupClaims>,
 }
 
 impl Campaign {
@@ -125,7 +133,14 @@ impl Campaign {
             op_timeout: Duration::from_secs(10),
             quiet: (Duration::from_secs(1), Duration::from_secs(4)),
             hold: (Duration::from_secs(2), Duration::from_secs(6)),
+            groups: None,
         })
+    }
+
+    /// A consumer group on every list, its claims held as `claims` says.
+    pub fn with_groups(mut self, claims: felix_wire::GroupClaims) -> Self {
+        self.groups = Some(claims);
+        self
     }
 
     /// Four brokers rather than three, so a drain replaces follower copies
@@ -331,7 +346,10 @@ impl Campaign {
             }),
         );
 
-        let clients: Vec<_> = (0..self.clients)
+        if let Some(claims) = self.groups {
+            workload.configure_groups(claims).await?;
+        }
+        let mut clients: Vec<_> = (0..self.clients)
             .map(|process| {
                 let kind = if process % 2 == 0 {
                     ClientKind::Plain
@@ -342,6 +360,14 @@ impl Campaign {
                 tokio::spawn(Arc::clone(workload).run_client(process, kind, client_rng))
             })
             .collect();
+        if self.groups.is_some() {
+            for process in 0..GROUP_CLIENTS_PER_LIST * self.lists.len() {
+                let client_rng = rng.fork();
+                clients.push(tokio::spawn(
+                    Arc::clone(workload).run_group_client(GROUP_PROCESS_BASE + process, client_rng),
+                ));
+            }
+        }
 
         let result = self
             .unleash(cluster, nemesis, workload, &mut rng, &mut opens)
@@ -364,6 +390,9 @@ impl Campaign {
             .iter()
             .filter_map(|(list, elements)| Some((list.clone(), elements.last()?.offset)))
             .collect();
+        if let Some(claims) = self.groups {
+            workload.drain_groups(claims).await?;
+        }
         subscribers.catch_up(&ends, SETTLE_TIMEOUT).await;
         let subscriptions = subscribers.stop().await;
         if election {
@@ -383,7 +412,7 @@ impl Campaign {
             subscriptions,
             opens,
             exact_tails: false,
-            groups: Default::default(),
+            groups: workload.take_groups(),
         })
     }
 

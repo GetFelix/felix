@@ -10,7 +10,7 @@
 //! Every client also puts to and gets keys of one `Quorum` cache, through a
 //! random broker, which is what exercises `Quorum` cache reads.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,8 +20,11 @@ use anyhow::{Context, Result, anyhow};
 use felix_client::{BrokerError, Client, IdempotentProducer, NotLeaderError, RetryClass};
 use felix_wire::AckMode;
 
+mod groups;
+
 use super::campaign::Campaign;
 use super::commit::{CommitRead, STATE_KEY, StateSeen};
+use super::group::{ClaimTerms, Drained, GroupHistory, GroupName, GroupOp};
 use super::model::{Action, AppendOutcome, Element, FOREIGN_PAYLOAD, FaultEvent, Op};
 use super::register::{RegisterAction, RegisterOp};
 use super::rng::Rng;
@@ -84,6 +87,8 @@ pub(super) struct Workload {
     tenant_id: String,
     namespace: String,
     token: String,
+    /// A token that may configure groups, for the group workload.
+    operator_token: String,
     lists: Vec<String>,
     /// The `Quorum` cache, and the keys of it the clients use as registers.
     cache: String,
@@ -107,6 +112,7 @@ impl Workload {
             tenant_id: cluster.tenant_id.clone(),
             namespace: cluster.namespace.clone(),
             token: cluster.client_token(),
+            operator_token: cluster.group_operator_token(),
             cache: campaign.cache.clone(),
             keys: campaign.keys.clone(),
             bases: RwLock::new(Vec::new()),
@@ -149,6 +155,17 @@ impl Workload {
             std::mem::take(&mut *self.recorder.commit_values.lock().expect("history lock")),
             std::mem::take(&mut *self.recorder.commit_reads.lock().expect("history lock")),
         )
+    }
+
+    /// What the group clients saw, in completion order.
+    pub(super) fn take_groups(&self) -> GroupHistory {
+        GroupHistory {
+            ops: std::mem::take(&mut *self.recorder.group_ops.lock().expect("history lock")),
+            drained: std::mem::take(
+                &mut *self.recorder.group_drained.lock().expect("history lock"),
+            ),
+            claims: std::mem::take(&mut *self.recorder.group_claims.lock().expect("history lock")),
+        }
     }
 
     /// Everything recorded, in completion order.
@@ -413,6 +430,9 @@ struct Recorder {
     commit_values: Mutex<BTreeSet<u64>>,
     commit_reads: Mutex<Vec<CommitRead>>,
     faults: Mutex<Vec<FaultEvent>>,
+    group_ops: Mutex<Vec<GroupOp>>,
+    group_drained: Mutex<BTreeMap<GroupName, Drained>>,
+    group_claims: Mutex<BTreeMap<GroupName, ClaimTerms>>,
 }
 
 impl Recorder {
@@ -424,6 +444,9 @@ impl Recorder {
             commit_values: Mutex::new(BTreeSet::new()),
             commit_reads: Mutex::new(Vec::new()),
             faults: Mutex::new(Vec::new()),
+            group_ops: Mutex::new(Vec::new()),
+            group_drained: Mutex::new(BTreeMap::new()),
+            group_claims: Mutex::new(BTreeMap::new()),
         }
     }
 

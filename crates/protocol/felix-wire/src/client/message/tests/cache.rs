@@ -79,6 +79,7 @@ fn message_cache_operations() {
                 skipped_before: 0,
                 publisher: None,
                 timestamp_micros: None,
+                term: None,
             },
             crate::GroupRecord {
                 offset: 9,
@@ -87,6 +88,7 @@ fn message_cache_operations() {
                 skipped_before: 1,
                 publisher: None,
                 timestamp_micros: None,
+                term: None,
             },
         ],
         request_id: 42,
@@ -415,6 +417,7 @@ fn a_group_record_with_nothing_skipped_omits_the_field() {
         skipped_before: 0,
         publisher: None,
         timestamp_micros: None,
+        term: None,
     };
     let json = serde_json::to_string(&record).expect("encode");
     assert!(!json.contains("skipped_before"), "{json}");
@@ -437,6 +440,7 @@ fn a_group_record_time_is_left_out_unless_set() {
         skipped_before: 0,
         publisher: None,
         timestamp_micros: None,
+        term: None,
     };
     assert_eq!(
         serde_json::to_string(&record).expect("encode"),
@@ -874,4 +878,29 @@ fn claim_control_fields_are_left_out_at_their_defaults() {
         Message::GroupPoll { visibility_ms, .. } => assert_eq!(visibility_ms, 0),
         other => panic!("expected a group poll, got {other:?}"),
     }
+}
+
+/// A group record with no term is byte for byte the record an older client
+/// gets, and a term round-trips.
+#[test]
+fn a_group_record_term_is_left_out_unless_set() {
+    let record = crate::GroupRecord {
+        offset: 7,
+        payload: Bytes::from_static(b"one"),
+        attempts: 1,
+        skipped_before: 0,
+        publisher: None,
+        timestamp_micros: None,
+        term: None,
+    };
+    let json = serde_json::to_string(&record).expect("encode");
+    assert!(!json.contains("term"), "{json}");
+    let served = crate::GroupRecord {
+        term: Some(4),
+        ..record
+    };
+    let json = serde_json::to_string(&served).expect("encode");
+    assert!(json.contains("\"term\":4"), "{json}");
+    let back: crate::GroupRecord = serde_json::from_str(&json).expect("decode");
+    assert_eq!(back.term, Some(4));
 }

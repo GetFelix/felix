@@ -233,6 +233,7 @@ fn record(claimed: felix_broker::Claimed) -> GroupRecord {
             .publisher
             .map(|publisher| String::from_utf8_lossy(&publisher).into_owned()),
         timestamp_micros: Some(claimed.timestamp_micros),
+        term: claimed.term,
     }
 }
 

@@ -193,6 +193,11 @@ pub struct GroupRecord {
     /// any other client gets the frame it always got.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_micros: Option<u64>,
+    /// The term of the shard's leadership the broker served this poll in, on a
+    /// Raft shard. Clients ignore it; the history checker records it with each
+    /// delivery to tell whether two holders of one record shared a term.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
 }
 
 /// One record a `stream_read` returns.

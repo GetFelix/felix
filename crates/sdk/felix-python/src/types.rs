@@ -94,6 +94,7 @@ impl GroupRecord {
             skipped_before: self.skipped_before,
             publisher: self.publisher.clone(),
             timestamp_micros: self.timestamp_micros,
+            term: None,
         }
     }
 }

@@ -488,8 +488,60 @@ fn a_group_run_passes_the_group_rules() {
             let at = format!("{claims:?} seed {seed}\n{outcome}");
             assert!(!outcome.report.has(Rule::GroupNoLoss), "{at}");
             assert!(!outcome.report.has(Rule::GroupNoRegress), "{at}");
+            assert!(!outcome.report.has(Rule::GroupOneHolderPerTerm), "{at}");
+            assert!(!outcome.report.has(Rule::GroupDurableExclusive), "{at}");
             assert!(outcome.history.groups.drained.len() == 2, "{at}");
         }
+    }
+}
+
+/// A leader that drops its groups' trackers while its term lasts forgets the
+/// claims it holds in memory, and hands the records out again in the same
+/// term. The one-holder rule must report it.
+#[test]
+fn a_leader_that_forgets_its_claims_mid_term_is_reported() {
+    use felix_cluster::history::checker::Rule;
+    let mut last = None;
+    for seed in 1..=16 {
+        let config = RaftSimConfig {
+            groups: Some(ClaimsSetting::Leader),
+            forget_claims_mid_term: true,
+            nemesis: Duration::from_secs(20),
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        if outcome.report.has(Rule::GroupOneHolderPerTerm) {
+            return;
+        }
+        last = Some(outcome);
+    }
+    panic!(
+        "no seed reported a record handed to two holders in one term\n{}",
+        last.expect("seeds ran")
+    );
+}
+
+/// The same drops cost a `durable` group nothing: its claims are in the log,
+/// so the next poll finds them standing and neither holder rule reports.
+#[test]
+fn a_durable_group_keeps_its_claims_through_a_forgotten_tracker() {
+    use felix_cluster::history::checker::Rule;
+    for seed in [1, 3, 5] {
+        let config = RaftSimConfig {
+            groups: Some(ClaimsSetting::Durable),
+            forget_claims_mid_term: true,
+            nemesis: Duration::from_secs(20),
+            ..RaftSimConfig::default()
+        };
+        let outcome = run_seed(seed, config);
+        assert!(
+            !outcome.report.has(Rule::GroupOneHolderPerTerm),
+            "{outcome}"
+        );
+        assert!(
+            !outcome.report.has(Rule::GroupDurableExclusive),
+            "{outcome}"
+        );
     }
 }
 
