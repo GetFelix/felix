@@ -171,7 +171,7 @@ Raft is the only shard engine. A broker or control plane started with
 `raft`; any other set value is logged as retired and ignored. A cluster
 whose control plane recorded `hybrid` when it formed cannot be migrated: form a
 new cluster on empty data directories. See
-[Retired variables](/reference/environment-variables/#retired-variables).
+[Retired settings](/release-notes/upgrading-to-0-8/#retired-settings).
 
 ### This broker cannot run Raft
 

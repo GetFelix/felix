@@ -898,7 +898,7 @@ impl PublisherInner {
         open: OpenWorker,
         learn: LearnWidth,
     ) -> Self {
-        Self::with_stream_widths(workers, cap, open, StreamWidths::new(learn, true))
+        Self::with_stream_widths(workers, cap, open, StreamWidths::new(learn))
     }
 
     /// [`Self::with_shard_streams`] that keeps stream widths in `widths`.

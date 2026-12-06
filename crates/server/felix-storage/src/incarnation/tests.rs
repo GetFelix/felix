@@ -52,7 +52,6 @@ fn a_marker_reads_back_as_written() {
         stream: "s".into(),
         incarnation: 42,
         retiring: false,
-        shards: None,
         deleted: None,
     };
     marker::write(root.path(), &written).expect("write");
@@ -72,7 +71,6 @@ fn a_marker_reads_back_as_written() {
     let deleted = StreamMarker {
         incarnation: 0,
         retiring: false,
-        shards: Some(3),
         deleted: Some(17),
         ..written
     };
@@ -149,7 +147,6 @@ fn a_damaged_marker_reads_as_unreadable_and_is_never_taken_as_a_delete() {
         stream: "s".into(),
         incarnation: 42,
         retiring: true,
-        shards: None,
         deleted: None,
     };
     marker::write(root.path(), &marker).expect("write");
@@ -188,7 +185,6 @@ fn markers_and_retired_directories_survive_a_power_loss() {
         stream: "s".into(),
         incarnation: 5,
         retiring: false,
-        shards: None,
         deleted: None,
     };
     marker::write(root.path(), &marker).expect("write");

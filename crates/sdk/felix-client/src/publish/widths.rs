@@ -66,9 +66,9 @@ pub(crate) type LearnWidth = Arc<
 pub(crate) struct Width {
     pub(crate) shards: u32,
     pub(crate) routing: ShardRouting,
-    /// The framed `publish_width` for it, when the broker takes one and this
-    /// is the broker's answer rather than the one-shard fallback. The
-    /// fallback keeps the stream on one writer, which needs no check.
+    /// The framed `publish_width` for it, when this is the broker's answer
+    /// rather than the one-shard fallback. The fallback keeps the stream on
+    /// one writer, which needs no check.
     pub(crate) declaration: Option<Bytes>,
     /// The broker's answer, not the fallback for a width that could not be
     /// learned.
@@ -85,21 +85,17 @@ impl Width {
         }
     }
 
-    fn learned(key: StreamKeyRef<'_>, shards: u32, routing: ShardRouting, declare: bool) -> Self {
-        let declaration = declare
-            .then(|| {
-                Message::PublishWidth {
-                    tenant_id: key.tenant_id.to_string(),
-                    namespace: key.namespace.to_string(),
-                    stream: key.stream.to_string(),
-                    shards,
-                    routing: (!routing.is_modulo()).then_some(routing),
-                }
-                .encode()
-                .ok()
-            })
-            .flatten()
-            .map(|frame| frame.encode());
+    fn learned(key: StreamKeyRef<'_>, shards: u32, routing: ShardRouting) -> Self {
+        let declaration = Message::PublishWidth {
+            tenant_id: key.tenant_id.to_string(),
+            namespace: key.namespace.to_string(),
+            stream: key.stream.to_string(),
+            shards,
+            routing: (!routing.is_modulo()).then_some(routing),
+        }
+        .encode()
+        .ok()
+        .map(|frame| frame.encode());
         Self {
             shards,
             routing,
@@ -128,8 +124,6 @@ pub(crate) struct StreamWidths {
     /// cheaper way to ask (one long-lived stream instead of one per ask).
     recheck: LearnWidth,
     known: Arc<RwLock<HashMap<StreamKey, Arc<Entry>, RandomState>>>,
-    /// The broker advertised `FEATURE_PUBLISH_WIDTH`.
-    declare: bool,
     /// [`REVALIDATE_AFTER`] and [`REVALIDATE_TIMEOUT`], but for tests.
     check_after: Duration,
     check_timeout: Duration,
@@ -137,21 +131,15 @@ pub(crate) struct StreamWidths {
 }
 
 impl StreamWidths {
-    pub(crate) fn new(learn: LearnWidth, declare: bool) -> Self {
+    pub(crate) fn new(learn: LearnWidth) -> Self {
         Self {
             recheck: Arc::clone(&learn),
             learn,
             known: Arc::new(RwLock::new(HashMap::with_hasher(RandomState::new()))),
-            declare,
             check_after: REVALIDATE_AFTER,
             check_timeout: REVALIDATE_TIMEOUT,
             origin: Instant::now(),
         }
-    }
-
-    /// Whether the broker behind these widths checks declared ones.
-    pub(crate) fn declares(&self) -> bool {
-        self.declare
     }
 
     /// What this uses to ask a width again, for another cache that should
@@ -224,9 +212,7 @@ impl StreamWidths {
         )
         .await
         {
-            Ok((shards, routing)) if shards > 0 => {
-                Width::learned(key, shards, routing, self.declare)
-            }
+            Ok((shards, routing)) if shards > 0 => Width::learned(key, shards, routing),
             Ok(_) => Width::fallback(),
             Err(err) => {
                 tracing::debug!(
@@ -282,7 +268,6 @@ impl StreamWidths {
                         StreamKeyRef::new(&tenant_id, &namespace, &stream),
                         shards,
                         routing,
-                        true,
                     );
                     let fresh = Arc::new(Entry {
                         width: OnceCell::new_with(Some(Arc::new(width))),

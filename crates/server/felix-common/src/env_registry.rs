@@ -289,6 +289,7 @@ pub const KNOWN_VARS: &[&str] = &[
     "FELIX_REPLAY_RING_MAX_BYTES_TOTAL",
     "FELIX_SERVER_NAME",
     "FELIX_SERVICE_INSTANCE_ID",
+    "FELIX_SHARD_ENGINE",
     "FELIX_SHARD_MOVE_HOLD_MAX",
     "FELIX_SHARD_MOVE_HOLD_MS",
     "FELIX_SHARD_RAFT_CACHE_LOG_KEEP",
@@ -360,42 +361,6 @@ pub const KNOWN_VARS: &[&str] = &[
     "FELIX_WORKER_THREADS",
 ];
 
-/// Variables the hybrid shard engine read, retired with it
-/// (`docs/hybrid-retirement.md`). Set, each is reported at start by name and
-/// changes nothing, so an old manifest still starts. The one exception is
-/// `FELIX_SHARD_ENGINE=hybrid`, which brokers and control planes refuse.
-pub const RETIRED_VARS: &[&str] = &[
-    "FELIX_ELECTION_DEFER_FOR_MS",
-    "FELIX_INTERNAL_ELECTION",
-    "FELIX_INTERNAL_FENCE",
-    "FELIX_LEADER_SUSPECT_AFTER_MS",
-    "FELIX_REPLICATION_REBUILD_BYTES_PER_SEC",
-    "FELIX_REPLICATION_REBUILD_MAX_CONCURRENT",
-    "FELIX_SHARD_ELECTION_HOLD_MS",
-    "FELIX_SHARD_ENGINE",
-    "FELIX_SHARD_FENCE_TIMEOUT_MS",
-    "FELIX_SHARD_MOVES_MAX_CONCURRENT",
-    "FELIX_SHARD_MOVES_MAX_PER_NODE",
-    "FELIX_SHARD_MOVE_BYTES_PER_SEC",
-    "FELIX_SHARD_MOVE_FENCE_MAX_LAG_RECORDS",
-    "FELIX_SHARD_MOVE_TIMEOUT_MS",
-    "FELIX_SHARD_PENDING_SET_TIMEOUT_MS",
-    "FELIX_SHARD_RESTORE_STALL_MS",
-    "FELIX_SHARD_STUCK_LEADER_MS",
-    "FELIX_SHARD_SUSPECT_AFTER_MS",
-    "FELIX_UNIFIED_FENCE",
-];
-
-/// Switches that kept a peer or caller from before the 0.8 baseline working,
-/// retired with it (`docs/control-plane.md`, "The 0.8 API baseline"). Set,
-/// each is reported at start by name and changes nothing: the secure
-/// behaviour it relaxed always applies.
-pub const RETIRED_AT_BASELINE: &[&str] = &[
-    "FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE",
-    "FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS",
-    "FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS",
-];
-
 /// Known names worth suggesting for `name`, best first.
 ///
 /// Empty when nothing is close enough — suggesting the nearest arbitrary string
@@ -443,8 +408,6 @@ pub fn unrecognised() -> Vec<(String, Vec<&'static str>)> {
         .map(|(name, _)| name)
         .filter(|name| name.starts_with("FELIX_"))
         .filter(|name| !KNOWN_VARS.contains(&name.as_str()))
-        .filter(|name| !RETIRED_VARS.contains(&name.as_str()))
-        .filter(|name| !RETIRED_AT_BASELINE.contains(&name.as_str()))
         .map(|name| {
             let suggestions = suggestions(&name);
             (name, suggestions)
@@ -460,22 +423,9 @@ pub fn unrecognised() -> Vec<(String, Vec<&'static str>)> {
 /// dependency so a library consumer that never runs a process does not pull
 /// one in, the same reason `lifecycle` is feature-gated. The binaries log.
 pub fn unrecognised_warnings() -> Vec<String> {
-    let retired = std::env::vars().filter_map(|(name, _)| {
-        let with = if RETIRED_VARS.contains(&name.as_str()) {
-            "the hybrid shard engine"
-        } else if RETIRED_AT_BASELINE.contains(&name.as_str()) {
-            "the 0.8 API baseline"
-        } else {
-            return None;
-        };
-        Some(format!(
-            "{name} is retired with {with} and has no effect; unset it"
-        ))
-    });
-    let mut found: Vec<String> = retired.collect();
-    found.sort();
-    found.extend(unrecognised().into_iter().map(
-        |(name, suggestions)| match suggestions.as_slice() {
+    unrecognised()
+        .into_iter()
+        .map(|(name, suggestions)| match suggestions.as_slice() {
             [] => format!("{name} is set and nothing reads it"),
             [known] => format!(
                 "{name} is set and nothing reads it — did you mean {known}? \
@@ -486,9 +436,8 @@ pub fn unrecognised_warnings() -> Vec<String> {
                  Those settings are using their defaults",
                 many.join(", "),
             ),
-        },
-    ));
-    found
+        })
+        .collect()
 }
 
 /// Levenshtein distance, bounded — only used to suggest a name for a typo.
