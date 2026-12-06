@@ -187,7 +187,9 @@ indeterminate (`leadership_lost`) rather than acknowledged, even if the
 majority then arrives.
 
 > `a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason`,
-> `a_cache_write_refused_on_a_lapsed_lease_is_not_appended`.
+> `a_cache_write_refused_on_a_lapsed_lease_is_not_appended`,
+> `a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes`,
+> `a_raft_member_that_does_not_lead_refuses_group_operations`.
 
 **A cut-off leader acknowledges nothing the group loses.** A leader cut off
 from its peers stops serving once its leader lease runs out, which is before
