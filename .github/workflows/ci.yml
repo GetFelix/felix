@@ -1407,7 +1407,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
-      # Seventeen targets; keep the whole job inside a few minutes.
+      # Twenty-one targets; keep the whole job inside a few minutes.
       FUZZ_SECONDS: "30"
     steps:
       - name: Checkout
