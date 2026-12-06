@@ -10,10 +10,11 @@
 #
 # BASELINE_REF=v0.7.2 builds the release baseline instead: felix-broker and felix-controlplane from
 # that tag (a separate worktree, no raft feature) into /mnt/build/raft-parity/bin-baseline, leaving
-# bin alone. The loadgen there is a copy of the current one in bin, so run the normal build first:
-# v0.7.2's loadgen has no mqtt-publish, mqtt-subscribe, resume or failover kill-file scenarios, and
-# one client for every side is the fairer comparison.
-#   BASELINE_REF=v0.7.2 scripts/perf/raft-parity/build.sh
+# bin alone, together with that tag's own felix-loadgen: a current client refuses a broker that
+# does not advertise the 0.8 baseline, so a release before 0.8 needs its own. That loadgen has no
+# mqtt-publish, mqtt-subscribe, resume or failover kill-file scenarios; name those cells in
+# BASELINE_NA. Run the normal build first (the baseline check below reads bin/SHA256SUMS).
+#   BASELINE_REF=v0.7.3 scripts/perf/raft-parity/build.sh
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -40,7 +41,8 @@ rev="$(git -C "$top" rev-parse HEAD)"
 if [ -n "${BASELINE_REF:-}" ]; then
   if [ "${SKIP_BUILD:-0}" != 1 ]; then
     host_build "$top" cargo build --release \
-      -p felix-controlplane-service --bin felix-controlplane -p felix-broker-service --bin felix-broker
+      -p felix-controlplane-service --bin felix-controlplane -p felix-broker-service --bin felix-broker \
+      -p felix-loadgen --bin felix-loadgen
   fi
 elif [ "${SKIP_BUILD:-0}" != 1 ]; then
   # The broker gets its own invocation: next to the other packages,
@@ -58,7 +60,7 @@ else
   # sides cannot be the same binary.
   on 3 "! strings /mnt/build/$lane/target/release/felix-broker | grep -q openraft" \
     || { echo "!! the baseline broker contains the Raft engine" >&2; exit 1; }
-  loadgen_src=/mnt/build/raft-parity/bin/felix-loadgen
+  loadgen_src=/mnt/build/$lane/target/release/felix-loadgen
 fi
 
 on 3 "set -e; mkdir -p $BIN; cd $BIN

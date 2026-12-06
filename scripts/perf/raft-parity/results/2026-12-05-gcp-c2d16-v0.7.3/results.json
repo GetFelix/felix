@@ -1,0 +1,4180 @@
+{
+  "sides": [
+    "baseline",
+    "raft"
+  ],
+  "env": {
+    "runid": "20261205T182716Z",
+    "rev": "95401c3f3d91ce344b2ea0b63d0498f8dd8ef713",
+    "sha256": "aeb5b16bd6dc56e10625d7d656b3ed734dbfa16bb83f8c49743558f30238c03e  felix-loadgen",
+    "baseline_ref": "v0.7.3",
+    "baseline_rev": "v0.7.3 d4981b52a3136a3b4682596721803ede4bb20f87",
+    "baseline_sha256": "8d861798f0a6d761b157e6e727416e08d33391d2a7ebd4d3eb82dd7e43204c21  felix-loadgen",
+    "baseline_na": "rf3-mqtt rf3-mqtt-lat rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-failover",
+    "box1": "10.128.0.18 c2d-standard-16 host=felix-parity-1 cpus=16 mem_kb=65836472 kernel=7.0.0-1021-gcp cpu=\"AMD EPYC 7B13\" disk=\"/dev/root 96G\"",
+    "box2": "10.128.0.20 c2d-standard-16 host=felix-parity-2 cpus=16 mem_kb=65836472 kernel=7.0.0-1021-gcp cpu=\"AMD EPYC 7B13\" disk=\"/dev/root 96G\"",
+    "box3": "10.128.0.19 c2d-standard-16 host=felix-parity-3 cpus=16 mem_kb=65836464 kernel=7.0.0-1021-gcp cpu=\"AMD EPYC 7B13\" disk=\"/dev/root 96G\"",
+    "control": "plane on parity-1",
+    "config": "SIDES=\"raft baseline\" ROUNDS=4 CELLS=\"single-oncommit-lat single-oncommit-tput single-quorum-lat single-quorum-tput single-leader-lat single-leader-tput rf3-oncommit-lat rf3-oncommit-tput rf3-quorum-lat rf3-quorum-tput rf3-leader-lat rf3-leader-tput rf3-failover rf3-kafka rf3-mqtt rf3-mqtt-lat rf3-fanout rf3-kafka-tail rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-idle-tput\" SECS=60 LAT_SECS=30 FAIL_SECS=40 PAYLOAD=1024 BATCH=16 PUBLISHERS=8 IN_FLIGHT=4 LAT_PUBLISHERS=1 SHARDS=6 KEYS=48 FANOUT=4 FANOUT_TOTAL=200000 KAFKA_RECORDS=1000000 MQTT_CONNS=8 MQTT_WINDOW=64 TAIL_SECS=30 TAIL_PUBLISHERS=4 TAIL_IN_FLIGHT=4 KAFKA_TAIL_RATE=15000 MQTT_TAIL_RATE=15000 RESUME_HISTORY=20000 RESUME_SPAN=100 RESUME_WORKERS=4 TAIL_SUBS=4 IDLE_GROUPS=2000 IDLE_SHARDS=10 IDLE_BATCH=200 IDLE_BATCH_WAIT_SECS=180 IDLE_SETTLE_SECS=30",
+    "quiet_at_start": " box1:load=0.60 busy=0 run=1 box2:load=0.75 busy=0 run=1 box3:load=0.50 busy=0 run=1",
+    "rounds": "4"
+  },
+  "noise_floor": 0.03,
+  "noise_k": 2.0,
+  "verdict": "N/A",
+  "cells": [
+    {
+      "id": "single-oncommit-lat",
+      "title": "single node, Quorum, fsync on_commit, batch 1 latency",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9798602548294287,
+              "tolerance": 0.06596143280662506,
+              "noise": 0.06596143280662506,
+              "rounds": 4,
+              "current": {
+                "mean": 1216.5,
+                "sd": 64.96409264611746,
+                "min": 1168.0,
+                "max": 1306.0,
+                "values": [
+                  1306.0,
+                  1169.0,
+                  1168.0,
+                  1223.0
+                ]
+              },
+              "baseline": {
+                "mean": 1192.0,
+                "sd": 46.151923036857305,
+                "min": 1125.0,
+                "max": 1224.0,
+                "values": [
+                  1221.0,
+                  1125.0,
+                  1224.0,
+                  1198.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9331789229878402,
+              "tolerance": 0.1,
+              "noise": 0.1536915786112799,
+              "rounds": 4,
+              "current": {
+                "mean": 2158.75,
+                "sd": 274.0247859835554,
+                "min": 1856.0,
+                "max": 2487.0,
+                "values": [
+                  2487.0,
+                  2259.0,
+                  1856.0,
+                  2033.0
+                ]
+              },
+              "baseline": {
+                "mean": 2014.5,
+                "sd": 174.55562628190094,
+                "min": 1815.0,
+                "max": 2240.0,
+                "values": [
+                  2240.0,
+                  1815.0,
+                  2016.0,
+                  1987.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9294983383446748,
+              "tolerance": 0.1,
+              "noise": 0.18971767413581345,
+              "rounds": 4,
+              "current": {
+                "mean": 3159.5,
+                "sd": 526.8076815435908,
+                "min": 2592.0,
+                "max": 3820.0,
+                "values": [
+                  3820.0,
+                  3300.0,
+                  2592.0,
+                  2926.0
+                ]
+              },
+              "baseline": {
+                "mean": 2936.75,
+                "sd": 265.79362294833186,
+                "min": 2681.0,
+                "max": 3282.0,
+                "values": [
+                  3282.0,
+                  2681.0,
+                  2784.0,
+                  3000.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.961017370207034,
+              "tolerance": 0.07375861655206158,
+              "noise": 0.07375861655206158,
+              "rounds": 4,
+              "current": {
+                "mean": 781.023463886502,
+                "sd": 46.588667770600146,
+                "min": 715.1474517035224,
+                "max": 824.1899338111893,
+                "values": [
+                  715.1474517035224,
+                  797.4109843754154,
+                  824.1899338111893,
+                  787.3454856558807
+                ]
+              },
+              "baseline": {
+                "mean": 812.7048356246094,
+                "sd": 35.25787272233354,
+                "min": 787.6076253741301,
+                "max": 864.2544147944233,
+                "values": [
+                  787.6076253741301,
+                  864.2544147944233,
+                  792.6867522754984,
+                  806.2705500543859
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.1685535622160905,
+              "tolerance": 0.1,
+              "noise": 0.01639690407508542,
+              "rounds": 4,
+              "current": {
+                "mean": 235.83905494670077,
+                "sd": 0.9873959544608708,
+                "min": 234.9753296125536,
+                "max": 237.24073642507574,
+                "values": [
+                  237.24073642507574,
+                  235.75638506876228,
+                  234.9753296125536,
+                  235.3837686804115
+                ]
+              },
+              "baseline": {
+                "mean": 275.5905677676435,
+                "sd": 4.3690423793353625,
+                "min": 271.1354520209812,
+                "max": 279.4658729174418,
+                "values": [
+                  272.5464471623852,
+                  271.1354520209812,
+                  279.21449896976577,
+                  279.4658729174418
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "single-oncommit-tput",
+      "title": "single node, Quorum, fsync on_commit, batched throughput",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.161660279774482,
+              "tolerance": 0.03,
+              "noise": 0.016705880817526077,
+              "rounds": 4,
+              "current": {
+                "mean": 106494.70932125606,
+                "sd": 1160.9325701319938,
+                "min": 104939.10176568173,
+                "max": 107477.6890501764,
+                "values": [
+                  104939.10176568173,
+                  107477.6890501764,
+                  107277.60050390895,
+                  106284.44596525712
+                ]
+              },
+              "baseline": {
+                "mean": 91674.57231294017,
+                "sd": 1160.4992268546478,
+                "min": 90431.4791930538,
+                "max": 92746.83540851816,
+                "values": [
+                  92746.83540851816,
+                  90944.31114328543,
+                  90431.4791930538,
+                  92575.6635069033
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.1505787872133513,
+              "tolerance": 0.09272904001648609,
+              "noise": 0.09272904001648609,
+              "rounds": 4,
+              "current": {
+                "mean": 7969.25,
+                "sd": 619.2196029412075,
+                "min": 7454.0,
+                "max": 8757.0,
+                "values": [
+                  8757.0,
+                  7496.0,
+                  8170.0,
+                  7454.0
+                ]
+              },
+              "baseline": {
+                "mean": 9169.25,
+                "sd": 464.04121584186896,
+                "min": 8842.0,
+                "max": 9856.0,
+                "values": [
+                  8842.0,
+                  9026.0,
+                  8953.0,
+                  9856.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.1657962054998934,
+              "tolerance": 0.03,
+              "noise": 0.01383540115880126,
+              "rounds": 4,
+              "current": {
+                "mean": 4691.0,
+                "sd": 50.153098940477584,
+                "min": 4626.0,
+                "max": 4732.0,
+                "values": [
+                  4732.0,
+                  4677.0,
+                  4626.0,
+                  4729.0
+                ]
+              },
+              "baseline": {
+                "mean": 5468.75,
+                "sd": 48.023431780746364,
+                "min": 5400.0,
+                "max": 5510.0,
+                "values": [
+                  5475.0,
+                  5490.0,
+                  5510.0,
+                  5400.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0486784895617083,
+              "tolerance": 0.1,
+              "noise": 0.010305498966594728,
+              "rounds": 4,
+              "current": {
+                "mean": 14.124108263236105,
+                "sd": 0.12959029819991896,
+                "min": 13.940647267819218,
+                "max": 14.228957952284537,
+                "values": [
+                  14.127084360372631,
+                  13.940647267819218,
+                  14.199743472468034,
+                  14.228957952284537
+                ]
+              },
+              "baseline": {
+                "mean": 14.81164851989648,
+                "sd": 0.06950530615939364,
+                "min": 14.723087208177196,
+                "max": 14.877823257796814,
+                "values": [
+                  14.791059881599642,
+                  14.723087208177196,
+                  14.854623732012268,
+                  14.877823257796814
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "single-quorum-lat",
+      "title": "single node, Quorum, fsync periodic, batch 1 latency",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.9369369369369369,
+              "tolerance": 0.046103886567561606,
+              "noise": 0.046103886567561606,
+              "rounds": 4,
+              "current": {
+                "mean": 194.25,
+                "sd": 6.075908711186061,
+                "min": 189.0,
+                "max": 200.0,
+                "values": [
+                  200.0,
+                  199.0,
+                  189.0,
+                  189.0
+                ]
+              },
+              "baseline": {
+                "mean": 182.0,
+                "sd": 6.164414002968976,
+                "min": 178.0,
+                "max": 191.0,
+                "values": [
+                  191.0,
+                  178.0,
+                  181.0,
+                  178.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.8881632653061224,
+              "tolerance": 0.1,
+              "noise": 0.10091567066929542,
+              "rounds": 4,
+              "current": {
+                "mean": 306.25,
+                "sd": 15.305227865013967,
+                "min": 287.0,
+                "max": 320.0,
+                "values": [
+                  320.0,
+                  317.0,
+                  287.0,
+                  301.0
+                ]
+              },
+              "baseline": {
+                "mean": 272.0,
+                "sd": 23.84673283002656,
+                "min": 254.0,
+                "max": 305.0,
+                "values": [
+                  305.0,
+                  274.0,
+                  254.0,
+                  255.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9341834635952283,
+              "tolerance": 0.07578918540999188,
+              "noise": 0.07578918540999188,
+              "rounds": 4,
+              "current": {
+                "mean": 607.75,
+                "sd": 36.28934646238021,
+                "min": 574.0,
+                "max": 643.0,
+                "values": [
+                  643.0,
+                  635.0,
+                  579.0,
+                  574.0
+                ]
+              },
+              "baseline": {
+                "mean": 567.75,
+                "sd": 26.5,
+                "min": 549.0,
+                "max": 607.0,
+                "values": [
+                  607.0,
+                  549.0,
+                  556.0,
+                  559.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.9412763918158995,
+              "tolerance": 0.04856167110325051,
+              "noise": 0.04856167110325051,
+              "rounds": 4,
+              "current": {
+                "mean": 4831.610707696973,
+                "sd": 155.74450469286737,
+                "min": 4691.513295254515,
+                "max": 4967.805116531458,
+                "values": [
+                  4691.513295254515,
+                  4702.060814951983,
+                  4967.805116531458,
+                  4965.063604049934
+                ]
+              },
+              "baseline": {
+                "mean": 5133.04142089008,
+                "sd": 186.43426813287488,
+                "min": 4857.52452356494,
+                "max": 5253.533311618729,
+                "values": [
+                  4857.52452356494,
+                  5240.794428686137,
+                  5180.313419690517,
+                  5253.533311618729
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0402058778784997,
+              "tolerance": 0.1,
+              "noise": 0.029247418379694422,
+              "rounds": 4,
+              "current": {
+                "mean": 146.52488462356803,
+                "sd": 4.0042178501301775,
+                "min": 141.65637252269187,
+                "max": 151.35188782237597,
+                "values": [
+                  147.28660139542154,
+                  151.35188782237597,
+                  145.80467675378267,
+                  141.65637252269187
+                ]
+              },
+              "baseline": {
+                "mean": 152.41604624090445,
+                "sd": 1.5883272706014822,
+                "min": 150.9311555487712,
+                "max": 154.2621083403099,
+                "values": [
+                  154.2621083403099,
+                  150.9311555487712,
+                  153.20764429573387,
+                  151.26327677880283
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft ack_p50",
+        "raft ack_p99"
+      ]
+    },
+    {
+      "id": "single-quorum-tput",
+      "title": "single node, Quorum, fsync periodic, batched throughput",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.8870395162046513,
+              "tolerance": 0.03134102611219317,
+              "noise": 0.03134102611219317,
+              "rounds": 4,
+              "current": {
+                "mean": 198691.52939910328,
+                "sd": 3817.375467705781,
+                "min": 193930.6105902563,
+                "max": 203247.57170933823,
+                "values": [
+                  203247.57170933823,
+                  199162.89159545003,
+                  193930.6105902563,
+                  198425.04370136856
+                ]
+              },
+              "baseline": {
+                "mean": 223994.00000716836,
+                "sd": 5546.450421718383,
+                "min": 216194.65540069083,
+                "max": 229268.51076761432,
+                "values": [
+                  229268.51076761432,
+                  216194.65540069083,
+                  224781.17814070225,
+                  225731.655719666
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9564893828140504,
+              "tolerance": 0.06829430653774957,
+              "noise": 0.06829430653774957,
+              "rounds": 4,
+              "current": {
+                "mean": 5039.0,
+                "sd": 138.24615727028365,
+                "min": 4897.0,
+                "max": 5219.0,
+                "values": [
+                  4975.0,
+                  5219.0,
+                  4897.0,
+                  5065.0
+                ]
+              },
+              "baseline": {
+                "mean": 4819.75,
+                "sd": 301.4336577092877,
+                "min": 4523.0,
+                "max": 5231.0,
+                "values": [
+                  4696.0,
+                  5231.0,
+                  4829.0,
+                  4523.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.008237643534698,
+              "tolerance": 0.053162009581486556,
+              "noise": 0.053162009581486556,
+              "rounds": 4,
+              "current": {
+                "mean": 2003.0,
+                "sd": 85.1625895958235,
+                "min": 1925.0,
+                "max": 2123.0,
+                "values": [
+                  1925.0,
+                  2123.0,
+                  1996.0,
+                  1968.0
+                ]
+              },
+              "baseline": {
+                "mean": 2019.5,
+                "sd": 64.44894620291838,
+                "min": 1963.0,
+                "max": 2097.0,
+                "values": [
+                  2048.0,
+                  2097.0,
+                  1970.0,
+                  1963.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9116992781006001,
+              "tolerance": 0.1,
+              "noise": 0.011765322226467605,
+              "rounds": 4,
+              "current": {
+                "mean": 14.332087147809567,
+                "sd": 0.09609436964881514,
+                "min": 14.236973030275994,
+                "max": 14.427578848076253,
+                "values": [
+                  14.236973030275994,
+                  14.40095250974401,
+                  14.427578848076253,
+                  14.26284420314201
+                ]
+              },
+              "baseline": {
+                "mean": 13.066553506332871,
+                "sd": 0.1263258758430285,
+                "min": 12.910529132343925,
+                "max": 13.202591241731227,
+                "values": [
+                  13.125664424971445,
+                  13.202591241731227,
+                  13.02742922628489,
+                  12.910529132343925
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft msg_s"
+      ]
+    },
+    {
+      "id": "single-leader-lat",
+      "title": "single node, Leader, fsync periodic, batch 1 latency",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.9071246819338422,
+              "tolerance": 0.03,
+              "noise": 0.021143789571401183,
+              "rounds": 4,
+              "current": {
+                "mean": 196.5,
+                "sd": 3.1091263510296048,
+                "min": 192.0,
+                "max": 199.0,
+                "values": [
+                  199.0,
+                  197.0,
+                  198.0,
+                  192.0
+                ]
+              },
+              "baseline": {
+                "mean": 178.25,
+                "sd": 2.5,
+                "min": 177.0,
+                "max": 182.0,
+                "values": [
+                  177.0,
+                  182.0,
+                  177.0,
+                  177.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.8728881737731295,
+              "tolerance": 0.039372896856672494,
+              "noise": 0.039372896856672494,
+              "rounds": 4,
+              "current": {
+                "mean": 310.75,
+                "sd": 4.924428900898052,
+                "min": 305.0,
+                "max": 317.0,
+                "values": [
+                  311.0,
+                  305.0,
+                  317.0,
+                  310.0
+                ]
+              },
+              "baseline": {
+                "mean": 271.25,
+                "sd": 9.776672917374976,
+                "min": 262.0,
+                "max": 285.0,
+                "values": [
+                  268.0,
+                  285.0,
+                  262.0,
+                  270.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9611872146118722,
+              "tolerance": 0.1,
+              "noise": 0.19132390698312163,
+              "rounds": 4,
+              "current": {
+                "mean": 657.0,
+                "sd": 88.6303183641655,
+                "min": 592.0,
+                "max": 788.0,
+                "values": [
+                  625.0,
+                  592.0,
+                  623.0,
+                  788.0
+                ]
+              },
+              "baseline": {
+                "mean": 631.5,
+                "sd": 85.67574530363498,
+                "min": 562.0,
+                "max": 755.0,
+                "values": [
+                  620.0,
+                  562.0,
+                  589.0,
+                  755.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.9119302628560237,
+              "tolerance": 0.03,
+              "noise": 0.01939643035284216,
+              "rounds": 4,
+              "current": {
+                "mean": 4767.790347600139,
+                "sd": 60.4892267981895,
+                "min": 4721.649474826152,
+                "max": 4851.304104549524,
+                "values": [
+                  4721.649474826152,
+                  4773.341744731195,
+                  4724.866066293685,
+                  4851.304104549524
+                ]
+              },
+              "baseline": {
+                "mean": 5228.240076898162,
+                "sd": 76.70740514498506,
+                "min": 5116.493077043767,
+                "max": 5289.982212082146,
+                "values": [
+                  5246.088785261134,
+                  5116.493077043767,
+                  5289.982212082146,
+                  5260.3962332056035
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0089862636806661,
+              "tolerance": 0.1,
+              "noise": 0.02206357164430572,
+              "rounds": 4,
+              "current": {
+                "mean": 147.3189174504534,
+                "sd": 1.8244456095964543,
+                "min": 145.85245322979173,
+                "max": 149.92912060669968,
+                "values": [
+                  145.85245322979173,
+                  149.92912060669968,
+                  146.3180618853442,
+                  147.17603407997802
+                ]
+              },
+              "baseline": {
+                "mean": 148.64276408781345,
+                "sd": 2.7142251947107763,
+                "min": 146.62885948330182,
+                "max": 152.64998859402326,
+                "values": [
+                  147.6652497410775,
+                  147.62695853285123,
+                  146.62885948330182,
+                  152.64998859402326
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft ack_p50",
+        "raft ack_p99"
+      ]
+    },
+    {
+      "id": "single-leader-tput",
+      "title": "single node, Leader, fsync periodic, batched throughput",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.851752897296955,
+              "tolerance": 0.03562989779842355,
+              "noise": 0.03562989779842355,
+              "rounds": 4,
+              "current": {
+                "mean": 194470.57981757604,
+                "sd": 6319.782811927476,
+                "min": 185280.33476302426,
+                "max": 199302.66592472373,
+                "values": [
+                  195528.82715514454,
+                  199302.66592472373,
+                  185280.33476302426,
+                  197770.49142741167
+                ]
+              },
+              "baseline": {
+                "mean": 228318.0725709652,
+                "sd": 3335.4013312672582,
+                "min": 224420.78221609333,
+                "max": 232339.0037355474,
+                "values": [
+                  227253.67971075836,
+                  229258.82462146165,
+                  224420.78221609333,
+                  232339.0037355474
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.43120153126664956,
+              "tolerance": 0.1,
+              "noise": 1.1098532441199684,
+              "rounds": 4,
+              "current": {
+                "mean": 12669.25,
+                "sd": 13295.940768394941,
+                "min": 4650.0,
+                "max": 32500.0,
+                "values": [
+                  32500.0,
+                  4650.0,
+                  5534.0,
+                  7993.0
+                ]
+              },
+              "baseline": {
+                "mean": 5463.0,
+                "sd": 1972.7133598168791,
+                "min": 4459.0,
+                "max": 8422.0,
+                "values": [
+                  4479.0,
+                  4492.0,
+                  8422.0,
+                  4459.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.963344930417495,
+              "tolerance": 0.035521672713854376,
+              "noise": 0.035521672713854376,
+              "rounds": 4,
+              "current": {
+                "mean": 2012.0,
+                "sd": 65.05894762956643,
+                "min": 1935.0,
+                "max": 2093.0,
+                "values": [
+                  2000.0,
+                  1935.0,
+                  2093.0,
+                  2020.0
+                ]
+              },
+              "baseline": {
+                "mean": 1938.25,
+                "sd": 28.5,
+                "min": 1914.0,
+                "max": 1977.0,
+                "values": [
+                  1942.0,
+                  1920.0,
+                  1914.0,
+                  1977.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.8892210833696684,
+              "tolerance": 0.1,
+              "noise": 0.016421455605993198,
+              "rounds": 4,
+              "current": {
+                "mean": 14.360220293153985,
+                "sd": 0.19875215013860908,
+                "min": 14.081522473571326,
+                "max": 14.529277321374085,
+                "values": [
+                  14.470915309899377,
+                  14.081522473571326,
+                  14.529277321374085,
+                  14.35916606777115
+                ]
+              },
+              "baseline": {
+                "mean": 12.769410646505484,
+                "sd": 0.11285275917589288,
+                "min": 12.668992598813345,
+                "max": 12.87400390918659,
+                "values": [
+                  12.859991762564729,
+                  12.668992598813345,
+                  12.674654315457271,
+                  12.87400390918659
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft msg_s",
+        "raft ack_p99",
+        "raft cpu_kmsg"
+      ]
+    },
+    {
+      "id": "rf3-oncommit-lat",
+      "title": "RF 3, Quorum, fsync on_commit, batch 1 latency",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.7492315159359326,
+              "tolerance": 0.047272636342914814,
+              "noise": 0.047272636342914814,
+              "rounds": 4,
+              "current": {
+                "mean": 1545.25,
+                "sd": 48.45874534075351,
+                "min": 1476.0,
+                "max": 1587.0,
+                "values": [
+                  1587.0,
+                  1567.0,
+                  1476.0,
+                  1551.0
+                ]
+              },
+              "baseline": {
+                "mean": 2703.0,
+                "sd": 95.61380653441218,
+                "min": 2566.0,
+                "max": 2773.0,
+                "values": [
+                  2709.0,
+                  2764.0,
+                  2566.0,
+                  2773.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.9724782067247821,
+              "tolerance": 0.1,
+              "noise": 0.15047331617246054,
+              "rounds": 4,
+              "current": {
+                "mean": 2007.5,
+                "sd": 271.28521276816156,
+                "min": 1709.0,
+                "max": 2291.0,
+                "values": [
+                  2291.0,
+                  2175.0,
+                  1709.0,
+                  1855.0
+                ]
+              },
+              "baseline": {
+                "mean": 3959.75,
+                "sd": 262.07807360911875,
+                "min": 3590.0,
+                "max": 4191.0,
+                "values": [
+                  3973.0,
+                  4085.0,
+                  3590.0,
+                  4191.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.9915727764037738,
+              "tolerance": 0.1,
+              "noise": 0.2730427411146378,
+              "rounds": 4,
+              "current": {
+                "mean": 2729.25,
+                "sd": 621.7418408525091,
+                "min": 2085.0,
+                "max": 3439.0,
+                "values": [
+                  3439.0,
+                  3042.0,
+                  2085.0,
+                  2351.0
+                ]
+              },
+              "baseline": {
+                "mean": 5435.5,
+                "sd": 818.1534085976785,
+                "min": 4425.0,
+                "max": 6426.0,
+                "values": [
+                  5392.0,
+                  5499.0,
+                  4425.0,
+                  6426.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.7725240395501745,
+              "tolerance": 0.05515794117038872,
+              "noise": 0.05515794117038872,
+              "rounds": 4,
+              "current": {
+                "mean": 636.4841022241169,
+                "sd": 24.498584254169792,
+                "min": 614.051394062267,
+                "max": 670.1162877416825,
+                "values": [
+                  614.051394062267,
+                  623.6914000856019,
+                  670.1162877416825,
+                  638.0773270069162
+                ]
+              },
+              "baseline": {
+                "mean": 359.08348096968086,
+                "sd": 14.186664151642876,
+                "min": 348.5896861723783,
+                "max": 379.6894523156089,
+                "values": [
+                  357.0215935588824,
+                  351.03319183185374,
+                  379.6894523156089,
+                  348.5896861723783
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.641042152202983,
+              "tolerance": 0.1,
+              "noise": 0.019085224079779427,
+              "rounds": 4,
+              "current": {
+                "mean": 1335.4077763903058,
+                "sd": 21.041716025494626,
+                "min": 1319.5446528779862,
+                "max": 1364.6726739767669,
+                "values": [
+                  1364.6726739767669,
+                  1319.5446528779862,
+                  1320.6327099084758,
+                  1336.781068797994
+                ]
+              },
+              "baseline": {
+                "mean": 2191.460451436147,
+                "sd": 23.59969000467349,
+                "min": 2164.8670002633658,
+                "max": 2216.484987569325,
+                "values": [
+                  2205.2095976099336,
+                  2179.2802203019655,
+                  2164.8670002633658,
+                  2216.484987569325
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-oncommit-tput",
+      "title": "RF 3, Quorum, fsync on_commit, batched throughput",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.1207047199735511,
+              "tolerance": 0.03,
+              "noise": 0.025635333468687068,
+              "rounds": 4,
+              "current": {
+                "mean": 106199.86479752953,
+                "sd": 1254.1039182074883,
+                "min": 104649.64852169187,
+                "max": 107716.30493463848,
+                "values": [
+                  106303.35052248978,
+                  107716.30493463848,
+                  104649.64852169187,
+                  106130.15521129801
+                ]
+              },
+              "baseline": {
+                "mean": 94761.68245283724,
+                "sd": 2156.1565394017925,
+                "min": 92521.81032025703,
+                "max": 97571.83094096805,
+                "values": [
+                  93816.82319357673,
+                  95136.26535654713,
+                  97571.83094096805,
+                  92521.81032025703
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0271756150179199,
+              "tolerance": 0.06644650786919407,
+              "noise": 0.06644650786919407,
+              "rounds": 4,
+              "current": {
+                "mean": 7184.75,
+                "sd": 117.88801183043734,
+                "min": 7021.0,
+                "max": 7294.0,
+                "values": [
+                  7239.0,
+                  7021.0,
+                  7294.0,
+                  7185.0
+                ]
+              },
+              "baseline": {
+                "mean": 7380.0,
+                "sd": 475.18908517206773,
+                "min": 6875.0,
+                "max": 8022.0,
+                "values": [
+                  7332.0,
+                  7291.0,
+                  6875.0,
+                  8022.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.1214711624716374,
+              "tolerance": 0.03,
+              "noise": 0.023479260477187718,
+              "rounds": 4,
+              "current": {
+                "mean": 4737.75,
+                "sd": 58.99929378108408,
+                "min": 4671.0,
+                "max": 4814.0,
+                "values": [
+                  4725.0,
+                  4671.0,
+                  4814.0,
+                  4741.0
+                ]
+              },
+              "baseline": {
+                "mean": 5313.25,
+                "sd": 105.75876638211447,
+                "min": 5170.0,
+                "max": 5409.0,
+                "values": [
+                  5374.0,
+                  5300.0,
+                  5170.0,
+                  5409.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0315992850791145,
+              "tolerance": 0.1,
+              "noise": 0.023251236172998412,
+              "rounds": 4,
+              "current": {
+                "mean": 46.204705035495195,
+                "sd": 0.3803793297145604,
+                "min": 45.83578830624199,
+                "max": 46.66784306430775,
+                "values": [
+                  45.95881047046871,
+                  45.83578830624199,
+                  46.66784306430775,
+                  46.356378300962334
+                ]
+              },
+              "baseline": {
+                "mean": 47.6647406819082,
+                "sd": 1.0364711283202028,
+                "min": 46.51832563458607,
+                "max": 48.6030259799179,
+                "values": [
+                  47.05940036837437,
+                  46.51832563458607,
+                  48.6030259799179,
+                  48.47821074475444
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-quorum-lat",
+      "title": "RF 3, Quorum, fsync periodic, batch 1 latency",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.1103202846975089,
+              "tolerance": 0.03454329158134893,
+              "noise": 0.03454329158134893,
+              "rounds": 4,
+              "current": {
+                "mean": 491.75,
+                "sd": 11.87083260208258,
+                "min": 483.0,
+                "max": 509.0,
+                "values": [
+                  509.0,
+                  485.0,
+                  490.0,
+                  483.0
+                ]
+              },
+              "baseline": {
+                "mean": 546.0,
+                "sd": 13.490737563232042,
+                "min": 537.0,
+                "max": 566.0,
+                "values": [
+                  566.0,
+                  537.0,
+                  542.0,
+                  539.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.2822033087883714,
+              "tolerance": 0.032409614917586795,
+              "noise": 0.032409614917586795,
+              "rounds": 4,
+              "current": {
+                "mean": 2614.25,
+                "sd": 29.10183270288431,
+                "min": 2584.0,
+                "max": 2654.0,
+                "values": [
+                  2610.0,
+                  2584.0,
+                  2609.0,
+                  2654.0
+                ]
+              },
+              "baseline": {
+                "mean": 737.75,
+                "sd": 22.45551157288562,
+                "min": 716.0,
+                "max": 769.0,
+                "values": [
+                  769.0,
+                  736.0,
+                  716.0,
+                  730.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.817556084296397,
+              "tolerance": 0.1,
+              "noise": 0.14635994367579874,
+              "rounds": 4,
+              "current": {
+                "mean": 2942.0,
+                "sd": 62.1181669615795,
+                "min": 2900.0,
+                "max": 3034.0,
+                "values": [
+                  2900.0,
+                  2924.0,
+                  3034.0,
+                  2910.0
+                ]
+              },
+              "baseline": {
+                "mean": 2405.25,
+                "sd": 348.34980024873465,
+                "min": 1892.0,
+                "max": 2644.0,
+                "values": [
+                  2644.0,
+                  2488.0,
+                  1892.0,
+                  2597.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.7714173597033761,
+              "tolerance": 0.03636308692851952,
+              "noise": 0.03636308692851952,
+              "rounds": 4,
+              "current": {
+                "mean": 1371.1007041858716,
+                "sd": 33.51383463277578,
+                "min": 1321.913409057858,
+                "max": 1397.1849405818366,
+                "values": [
+                  1381.4525911843605,
+                  1397.1849405818366,
+                  1383.8518759194317,
+                  1321.913409057858
+                ]
+              },
+              "baseline": {
+                "mean": 1777.3785966044172,
+                "sd": 47.85121509928258,
+                "min": 1706.4542359439033,
+                "max": 1811.418652872003,
+                "values": [
+                  1706.4542359439033,
+                  1811.418652872003,
+                  1795.825128028741,
+                  1795.816369573022
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0829618250301212,
+              "tolerance": 0.1,
+              "noise": 0.034355437639687104,
+              "rounds": 4,
+              "current": {
+                "mean": 961.0789980048721,
+                "sd": 25.11731026295297,
+                "min": 931.4640173483282,
+                "max": 988.052798920898,
+                "values": [
+                  974.3268024321976,
+                  950.4723733180647,
+                  988.052798920898,
+                  931.4640173483282
+                ]
+              },
+              "baseline": {
+                "mean": 1040.8118656774766,
+                "sd": 23.20997588720676,
+                "min": 1021.8097447795824,
+                "max": 1072.195960464117,
+                "values": [
+                  1072.195960464117,
+                  1024.7870010856964,
+                  1044.4547563805104,
+                  1021.8097447795824
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft ack_p99",
+        "raft ack_p999"
+      ]
+    },
+    {
+      "id": "rf3-quorum-tput",
+      "title": "RF 3, Quorum, fsync periodic, batched throughput",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.7870619487244374,
+              "tolerance": 0.03,
+              "noise": 0.029606720978046806,
+              "rounds": 4,
+              "current": {
+                "mean": 160386.3497797983,
+                "sd": 3216.38458032644,
+                "min": 155883.63619786396,
+                "max": 163348.29978950528,
+                "values": [
+                  155883.63619786396,
+                  163348.29978950528,
+                  161789.51733218462,
+                  160523.9457996393
+                ]
+              },
+              "baseline": {
+                "mean": 203778.55903176442,
+                "sd": 4438.425338418239,
+                "min": 197155.12264608676,
+                "max": 206582.32696203774,
+                "values": [
+                  206582.32696203774,
+                  205497.4734627118,
+                  197155.12264608676,
+                  205879.3130562214
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.09719417410941632,
+              "tolerance": 0.1,
+              "noise": 0.5897892349408347,
+              "rounds": 4,
+              "current": {
+                "mean": 71182.25,
+                "sd": 2972.0263990527856,
+                "min": 68327.0,
+                "max": 74316.0,
+                "values": [
+                  74316.0,
+                  68983.0,
+                  68327.0,
+                  73103.0
+                ]
+              },
+              "baseline": {
+                "mean": 6918.5,
+                "sd": 4070.219363457781,
+                "min": 4100.0,
+                "max": 12871.0,
+                "values": [
+                  4100.0,
+                  12871.0,
+                  6192.0,
+                  4511.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.3796296296296295,
+              "tolerance": 0.03,
+              "noise": 0.019937477867265564,
+              "rounds": 4,
+              "current": {
+                "mean": 1593.0,
+                "sd": 18.83259585576738,
+                "min": 1569.0,
+                "max": 1609.0,
+                "values": [
+                  1607.0,
+                  1569.0,
+                  1609.0,
+                  1587.0
+                ]
+              },
+              "baseline": {
+                "mean": 2197.75,
+                "sd": 35.28337663357444,
+                "min": 2160.0,
+                "max": 2245.0,
+                "values": [
+                  2245.0,
+                  2160.0,
+                  2189.0,
+                  2197.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9445837448685974,
+              "tolerance": 0.1,
+              "noise": 0.01894606091032608,
+              "rounds": 4,
+              "current": {
+                "mean": 47.5043410010705,
+                "sd": 0.6452516027001782,
+                "min": 46.80130860009501,
+                "max": 48.36124737734793,
+                "values": [
+                  47.36157393785539,
+                  46.80130860009501,
+                  47.49323408898368,
+                  48.36124737734793
+                ]
+              },
+              "baseline": {
+                "mean": 44.87182832030603,
+                "sd": 0.5926738887839373,
+                "min": 44.035971036308425,
+                "max": 45.41332662097097,
+                "values": [
+                  45.41332662097097,
+                  44.035971036308425,
+                  45.1154069846079,
+                  44.92260863933683
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft msg_s",
+        "raft ack_p99"
+      ]
+    },
+    {
+      "id": "rf3-leader-lat",
+      "title": "RF 3, Leader, fsync periodic, batch 1 latency",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0225385527876631,
+              "tolerance": 0.03,
+              "noise": 0.01774608019023311,
+              "rounds": 4,
+              "current": {
+                "mean": 210.75,
+                "sd": 0.9574271077563381,
+                "min": 210.0,
+                "max": 212.0,
+                "values": [
+                  212.0,
+                  210.0,
+                  211.0,
+                  210.0
+                ]
+              },
+              "baseline": {
+                "mean": 215.5,
+                "sd": 3.696845502136472,
+                "min": 211.0,
+                "max": 220.0,
+                "values": [
+                  220.0,
+                  211.0,
+                  215.0,
+                  216.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0124542124542124,
+              "tolerance": 0.07756001399862492,
+              "noise": 0.07756001399862492,
+              "rounds": 4,
+              "current": {
+                "mean": 341.25,
+                "sd": 9.287087810503355,
+                "min": 333.0,
+                "max": 352.0,
+                "values": [
+                  352.0,
+                  346.0,
+                  333.0,
+                  334.0
+                ]
+              },
+              "baseline": {
+                "mean": 345.5,
+                "sd": 25.09315975852118,
+                "min": 326.0,
+                "max": 382.0,
+                "values": [
+                  382.0,
+                  341.0,
+                  333.0,
+                  326.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9930394431554525,
+              "tolerance": 0.04720346776655931,
+              "noise": 0.04720346776655931,
+              "rounds": 4,
+              "current": {
+                "mean": 646.5,
+                "sd": 16.901676445449624,
+                "min": 633.0,
+                "max": 669.0,
+                "values": [
+                  650.0,
+                  669.0,
+                  634.0,
+                  633.0
+                ]
+              },
+              "baseline": {
+                "mean": 642.0,
+                "sd": 25.232254490367417,
+                "min": 621.0,
+                "max": 678.0,
+                "values": [
+                  678.0,
+                  640.0,
+                  629.0,
+                  621.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0444326864470765,
+              "tolerance": 0.03,
+              "noise": 0.02551324084201024,
+              "rounds": 4,
+              "current": {
+                "mean": 4608.9586177115325,
+                "sd": 39.46788037275383,
+                "min": 4570.057802430218,
+                "max": 4661.882899902731,
+                "values": [
+                  4590.53288284904,
+                  4613.360885664141,
+                  4570.057802430218,
+                  4661.882899902731
+                ]
+              },
+              "baseline": {
+                "mean": 4412.8823978021655,
+                "sd": 106.0557499414854,
+                "min": 4266.514018113287,
+                "max": 4516.217021811234,
+                "values": [
+                  4266.514018113287,
+                  4516.217021811234,
+                  4453.31708644505,
+                  4415.481464839089
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.766316599137018,
+              "tolerance": 0.1,
+              "noise": 0.020577112944780165,
+              "rounds": 4,
+              "current": {
+                "mean": 595.0397380678082,
+                "sd": 7.1473521117325625,
+                "min": 587.1711819930357,
+                "max": 604.367551166285,
+                "values": [
+                  593.0320369455982,
+                  595.5881821663138,
+                  604.367551166285,
+                  587.1711819930357
+                ]
+              },
+              "baseline": {
+                "mean": 1051.028566495313,
+                "sd": 17.560046712086436,
+                "min": 1028.6490771147096,
+                "max": 1068.1583799493735,
+                "values": [
+                  1068.1583799493735,
+                  1046.0044137075881,
+                  1061.302395209581,
+                  1028.6490771147096
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-leader-tput",
+      "title": "RF 3, Leader, fsync periodic, batched throughput",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.8677620120809807,
+              "tolerance": 0.042410509541661666,
+              "noise": 0.042410509541661666,
+              "rounds": 4,
+              "current": {
+                "mean": 195760.10711770845,
+                "sd": 8203.862951816183,
+                "min": 187444.82870372484,
+                "max": 205182.15730678535,
+                "values": [
+                  187444.82870372484,
+                  205182.15730678535,
+                  190549.53617650928,
+                  199863.90628381434
+                ]
+              },
+              "baseline": {
+                "mean": 225591.9300365039,
+                "sd": 1468.8261944622056,
+                "min": 224227.55398616812,
+                "max": 227103.88918593727,
+                "values": [
+                  227103.88918593727,
+                  226593.7588444141,
+                  224442.5181294962,
+                  224227.55398616812
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.6778929327228691,
+              "tolerance": 0.1,
+              "noise": 0.10531615845122691,
+              "rounds": 4,
+              "current": {
+                "mean": 62138.5,
+                "sd": 5738.507442416248,
+                "min": 55608.0,
+                "max": 68668.0,
+                "values": [
+                  68668.0,
+                  59540.0,
+                  64738.0,
+                  55608.0
+                ]
+              },
+              "baseline": {
+                "mean": 42123.25,
+                "sd": 2132.501875731883,
+                "min": 39765.0,
+                "max": 44935.0,
+                "values": [
+                  39765.0,
+                  44935.0,
+                  41706.0,
+                  42087.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9977106227106227,
+              "tolerance": 0.07958153441100356,
+              "noise": 0.07958153441100356,
+              "rounds": 4,
+              "current": {
+                "mean": 1092.0,
+                "sd": 72.54423937616734,
+                "min": 985.0,
+                "max": 1145.0,
+                "values": [
+                  1113.0,
+                  985.0,
+                  1145.0,
+                  1125.0
+                ]
+              },
+              "baseline": {
+                "mean": 1089.5,
+                "sd": 47.738873049120045,
+                "min": 1018.0,
+                "max": 1117.0,
+                "values": [
+                  1111.0,
+                  1018.0,
+                  1117.0,
+                  1112.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9938927127002746,
+              "tolerance": 0.1,
+              "noise": 0.032284716154899064,
+              "rounds": 4,
+              "current": {
+                "mean": 39.171558626089684,
+                "sd": 0.8524994192894431,
+                "min": 37.98359594720343,
+                "max": 39.9607363359604,
+                "values": [
+                  39.9607363359604,
+                  37.98359594720343,
+                  39.18833913162734,
+                  39.553563089567575
+                ]
+              },
+              "baseline": {
+                "mean": 38.93232666358212,
+                "sd": 0.9284074010658988,
+                "min": 37.705917381204,
+                "max": 39.96245537119876,
+                "values": [
+                  39.0048447644019,
+                  37.705917381204,
+                  39.96245537119876,
+                  39.05608913752382
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft msg_s",
+        "raft ack_p99"
+      ]
+    },
+    {
+      "id": "rf3-idle-tput",
+      "title": "RF 3, Quorum on_commit, batched throughput with idle groups on the same brokers",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "idle_form",
+          "label": "idle group formation (s)",
+          "higher_is_better": false,
+          "gates": false
+        }
+      ],
+      "notes": [
+        "baseline not measured: r1 loadgen-failed, r2 loadgen-failed, r3 loadgen-failed, r4 loadgen-failed"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "baseline had an unmeasured round"
+      ]
+    },
+    {
+      "id": "rf3-failover",
+      "title": "RF 3, Quorum on_commit, leader kill recovery",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "first_commit",
+          "label": "leader kill to first commit (ms)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "caught_up",
+          "label": "leader kill to subscriber caught up (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [
+        "baseline n/a: the release cannot run this cell"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "N/A",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-kafka",
+      "title": "RF 3, Quorum on_commit, Kafka produce",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 4.517746892026199,
+              "tolerance": 0.03,
+              "noise": 0.026910820326772267,
+              "rounds": 4,
+              "current": {
+                "mean": 193437.41878775,
+                "sd": 1073.4789611107187,
+                "min": 192492.781521,
+                "max": 194476.857254,
+                "values": [
+                  192492.781521,
+                  194250.19425,
+                  192529.842126,
+                  194476.857254
+                ]
+              },
+              "baseline": {
+                "mean": 42817.232441500004,
+                "sd": 1127.4805932399292,
+                "min": 41184.46522,
+                "max": 43696.744593,
+                "values": [
+                  41184.46522,
+                  42981.174246,
+                  43406.545707,
+                  43696.744593
+                ]
+              }
+            }
+          },
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 6.228406909788868,
+              "tolerance": 0.1,
+              "noise": 0.4235779088822908,
+              "rounds": 4,
+              "current": {
+                "mean": 130250.0,
+                "sd": 54414.30571703242,
+                "min": 50000.0,
+                "max": 165000.0,
+                "values": [
+                  165000.0,
+                  143000.0,
+                  50000.0,
+                  163000.0
+                ]
+              },
+              "baseline": {
+                "mean": 811250.0,
+                "sd": 56717.86902437949,
+                "min": 776000.0,
+                "max": 896000.0,
+                "values": [
+                  896000.0,
+                  787000.0,
+                  786000.0,
+                  776000.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 19.22077922077922,
+              "tolerance": 0.1,
+              "noise": 0.6123539758586888,
+              "rounds": 4,
+              "current": {
+                "mean": 38500.0,
+                "sd": 23558.437978779493,
+                "min": 14000.0,
+                "max": 62000.0,
+                "values": [
+                  62000.0,
+                  23000.0,
+                  14000.0,
+                  55000.0
+                ]
+              },
+              "baseline": {
+                "mean": 740000.0,
+                "sd": 17301.252363147974,
+                "min": 727000.0,
+                "max": 765000.0,
+                "values": [
+                  765000.0,
+                  738000.0,
+                  730000.0,
+                  727000.0
+                ]
+              }
+            }
+          },
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0,
+              "tolerance": 0.0,
+              "noise": null,
+              "rounds": 4,
+              "current": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "baseline": {
+                "mean": 0.0,
+                "sd": null,
+                "min": 0,
+                "max": 0,
+                "values": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              }
+            }
+          },
+          "id": "failed",
+          "label": "failed sends",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.7798895899053628,
+              "tolerance": 0.1,
+              "noise": 0.01925572674841539,
+              "rounds": 4,
+              "current": {
+                "mean": 31.7,
+                "sd": 0.5582711408148066,
+                "min": 31.23,
+                "max": 32.51,
+                "values": [
+                  31.52,
+                  31.23,
+                  32.51,
+                  31.54
+                ]
+              },
+              "baseline": {
+                "mean": 56.4225,
+                "sd": 0.43934610502427224,
+                "min": 55.97,
+                "max": 56.87,
+                "values": [
+                  56.72,
+                  55.97,
+                  56.87,
+                  56.13
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-mqtt",
+      "title": "RF 3, Quorum on_commit, MQTT QoS 1 publish",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [
+        "baseline n/a: the release cannot run this cell"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "N/A",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-fanout",
+      "title": "RF 3, Quorum on_commit, consumer fanout",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.9092308918974314,
+              "tolerance": 0.1,
+              "noise": 0.21880177229824418,
+              "rounds": 4,
+              "current": {
+                "mean": 584346.0020086569,
+                "sd": 23208.22867094765,
+                "min": 570262.7976969217,
+                "max": 619046.3059861866,
+                "values": [
+                  619046.3059861866,
+                  574702.8449151609,
+                  570262.7976969217,
+                  573372.0594363583
+                ]
+              },
+              "baseline": {
+                "mean": 306063.5591475907,
+                "sd": 65854.75678609525,
+                "min": 231148.78187796252,
+                "max": 391015.3192133116,
+                "values": [
+                  309142.94002011453,
+                  231148.78187796252,
+                  292947.1954789742,
+                  391015.3192133116
+                ]
+              }
+            }
+          },
+          "id": "deliv_msg_s",
+          "label": "delivered throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 0.9213991420062242,
+              "tolerance": 0.1,
+              "noise": 0.39455845818133645,
+              "rounds": 4,
+              "current": {
+                "mean": 246715.67302918626,
+                "sd": 67933.46792081132,
+                "min": 171860.20769893148,
+                "max": 320779.0023426205,
+                "values": [
+                  320779.0023426205,
+                  209991.41633057152,
+                  171860.20769893148,
+                  284232.06574462156
+                ]
+              },
+              "baseline": {
+                "mean": 267761.9956233036,
+                "sd": 75667.31728449553,
+                "min": 193900.5107959552,
+                "max": 347743.6182775471,
+                "values": [
+                  316205.91572178126,
+                  213197.93769793079,
+                  193900.5107959552,
+                  347743.6182775471
+                ]
+              }
+            }
+          },
+          "id": "pub_msg_s",
+          "label": "publish throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "N/A",
+              "reason": "no baseline data (baseline has none)",
+              "ratio": null,
+              "tolerance": null
+            }
+          },
+          "id": "pubsub_ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "FAIL",
+              "ratio": 0.45492357958369534,
+              "tolerance": 0.1,
+              "noise": 0.31383579905066705,
+              "rounds": 4,
+              "current": {
+                "mean": 817190.0,
+                "sd": 248074.36053866323,
+                "min": 611641.0,
+                "max": 1111413.0,
+                "values": [
+                  1111413.0,
+                  611641.0,
+                  933902.0,
+                  611804.0
+                ]
+              },
+              "baseline": {
+                "mean": 371759.0,
+                "sd": 29596.708859826515,
+                "min": 338479.0,
+                "max": 406566.0,
+                "values": [
+                  383398.0,
+                  358593.0,
+                  338479.0,
+                  406566.0
+                ]
+              }
+            }
+          },
+          "id": "deliv_p99",
+          "label": "delivery p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.3883507952155574,
+              "tolerance": 0.1,
+              "noise": 0.16943400882077908,
+              "rounds": 4,
+              "current": {
+                "mean": 13.55280464937676,
+                "sd": 0.37176411762270484,
+                "min": 13.185437530783123,
+                "max": 13.994318724338775,
+                "values": [
+                  13.185437530783123,
+                  13.313266959944432,
+                  13.994318724338775,
+                  13.71819538244071
+                ]
+              },
+              "baseline": {
+                "mean": 18.81604711236333,
+                "sd": 3.146020299140062,
+                "min": 15.453296703296703,
+                "max": 22.96719754529515,
+                "values": [
+                  17.773231791298713,
+                  22.96719754529515,
+                  19.070462409562754,
+                  15.453296703296703
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "FAIL",
+      "baseline_failures": [
+        "raft deliv_p99"
+      ]
+    },
+    {
+      "id": "rf3-kafka-tail",
+      "title": "RF 3, Quorum on_commit, Kafka consumer tailing a steady produce",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0000916168986111,
+              "tolerance": 0.03,
+              "noise": 0.00013009822790247517,
+              "rounds": 4,
+              "current": {
+                "mean": 14992.7535565,
+                "sd": 1.0398275566585626,
+                "min": 14991.504814,
+                "max": 14994.002399,
+                "values": [
+                  14994.002399,
+                  14993.003265,
+                  14991.504814,
+                  14992.503748
+                ]
+              },
+              "baseline": {
+                "mean": 14991.38009275,
+                "sd": 1.6500998776345457,
+                "min": 14989.507345,
+                "max": 14993.003265,
+                "values": [
+                  14990.506013,
+                  14992.503748,
+                  14989.507345,
+                  14993.003265
+                ]
+              }
+            }
+          },
+          "id": "consume_msg_s",
+          "label": "consumed throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": null,
+              "tolerance": null,
+              "rule": ">= 1",
+              "rounds": 4,
+              "current": {
+                "mean": 1.0,
+                "sd": null,
+                "min": 1.0,
+                "max": 1.0,
+                "values": [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              },
+              "baseline": {
+                "mean": 1.0,
+                "sd": null,
+                "min": 1.0,
+                "max": 1.0,
+                "values": [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              }
+            }
+          },
+          "id": "completeness",
+          "label": "consumed / produced records",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": null,
+              "tolerance": null,
+              "rule": ">= 0.95",
+              "rounds": 4,
+              "current": {
+                "mean": 0.9995169037666667,
+                "sd": null,
+                "min": 0.9994336542666666,
+                "max": 0.9996001599333334,
+                "values": [
+                  0.9996001599333334,
+                  0.999533551,
+                  0.9994336542666666,
+                  0.9995002498666666
+                ]
+              },
+              "baseline": {
+                "mean": 0.9994253395166667,
+                "sd": null,
+                "min": 0.9993004896666666,
+                "max": 0.999533551,
+                "values": [
+                  0.9993670675333334,
+                  0.9995002498666666,
+                  0.9993004896666666,
+                  0.999533551
+                ]
+              }
+            }
+          },
+          "id": "rate_attain",
+          "label": "publisher rate / target",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.0000916168986111,
+              "tolerance": 0.03,
+              "noise": 0.00013009822790247517,
+              "rounds": 4,
+              "current": {
+                "mean": 14992.7535565,
+                "sd": 1.0398275566585626,
+                "min": 14991.504814,
+                "max": 14994.002399,
+                "values": [
+                  14994.002399,
+                  14993.003265,
+                  14991.504814,
+                  14992.503748
+                ]
+              },
+              "baseline": {
+                "mean": 14991.38009275,
+                "sd": 1.6500998776345457,
+                "min": 14989.507345,
+                "max": 14993.003265,
+                "values": [
+                  14990.506013,
+                  14992.503748,
+                  14989.507345,
+                  14993.003265
+                ]
+              }
+            }
+          },
+          "id": "pub_msg_s",
+          "label": "publish throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "vs_baseline": {
+            "raft": {
+              "verdict": "PASS",
+              "ratio": 1.380474934036939,
+              "tolerance": 0.1,
+              "noise": 0.025103973374660606,
+              "rounds": 4,
+              "current": {
+                "mean": 42.111111111111114,
+                "sd": 0.8183090062009735,
+                "min": 41.111111111111114,
+                "max": 42.84444444444444,
+                "values": [
+                  42.71111111111111,
+                  41.111111111111114,
+                  41.77777777777778,
+                  42.84444444444444
+                ]
+              },
+              "baseline": {
+                "mean": 58.13333333333333,
+                "sd": 0.9239386080472726,
+                "min": 57.0,
+                "max": 59.022222222222226,
+                "values": [
+                  58.733333333333334,
+                  57.0,
+                  57.77777777777778,
+                  59.022222222222226
+                ]
+              }
+            }
+          },
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [],
+      "verdict": "N/A",
+      "baseline_verdict": "PASS",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-mqtt-lat",
+      "title": "RF 3, Quorum on_commit, MQTT QoS 1 publish, one connection, one in flight",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "ack_p50",
+          "label": "ack p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "ack_p99",
+          "label": "ack p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "ack_p999",
+          "label": "ack p999 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "msg_s",
+          "label": "throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [
+        "baseline n/a: the release cannot run this cell"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "N/A",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-mqtt-tail",
+      "title": "RF 3, Quorum on_commit, MQTT subscribers tailing a steady QoS 1 publish",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "deliv_msg_s",
+          "label": "delivered throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "rate_attain",
+          "label": "publisher rate / target",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "pub_msg_s",
+          "label": "publish throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [
+        "raft not measured: r1 publisher-failed, r2 publisher-failed, r3 publisher-failed, r4 publisher-failed",
+        "baseline n/a: the release cannot run this cell",
+        "incomplete: a cell with an unmeasured round fails"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "N/A",
+      "baseline_failures": [
+        "raft had an unmeasured round"
+      ]
+    },
+    {
+      "id": "rf3-resume",
+      "title": "RF 3, Quorum on_commit, resume and replay on the leader under steady produce",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "replay_msg_s",
+          "label": "replayed throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "resume_p50",
+          "label": "resume to first record p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "resume_p99",
+          "label": "resume to first record p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "replay_p99",
+          "label": "resume to last record p99 (us)",
+          "higher_is_better": false,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "resume_errors",
+          "label": "failed resumes",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "short_reads",
+          "label": "short reads",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "bad_first",
+          "label": "first records below the resume offset",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "rate_attain",
+          "label": "publisher rate / target",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "pub_msg_s",
+          "label": "publish throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [
+        "baseline n/a: the release cannot run this cell"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "N/A",
+      "baseline_failures": []
+    },
+    {
+      "id": "rf3-follower-tail",
+      "title": "RF 3, Quorum on_commit, tail subscribe on a follower under steady produce",
+      "metrics": [
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "deliv_msg_s",
+          "label": "delivered throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "deliv_p50",
+          "label": "delivery p50 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "deliv_p99",
+          "label": "delivery p99 (us)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "gaps",
+          "label": "offset gaps (dropped records)",
+          "higher_is_better": false,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "rate_attain",
+          "label": "publisher rate / target",
+          "higher_is_better": true,
+          "gates": true
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "pub_msg_s",
+          "label": "publish throughput (msg/s)",
+          "higher_is_better": true,
+          "gates": false
+        },
+        {
+          "verdict": "N/A",
+          "reason": "hybrid not in this run",
+          "ratio": null,
+          "tolerance": null,
+          "id": "cpu_kmsg",
+          "label": "broker CPU per 1000 messages (ms)",
+          "higher_is_better": false,
+          "gates": true
+        }
+      ],
+      "notes": [
+        "baseline n/a: the release cannot run this cell"
+      ],
+      "verdict": "N/A",
+      "baseline_verdict": "N/A",
+      "baseline_failures": []
+    }
+  ],
+  "warnings": [
+    "ROUNDS=4 is not a multiple of 6: generator placement not balanced (the loadgen box and the side order rotate by round)"
+  ],
+  "baseline_verdict": "FAIL"
+}
