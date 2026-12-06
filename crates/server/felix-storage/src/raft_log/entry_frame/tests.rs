@@ -46,6 +46,21 @@ fn a_conditional_that_misses_its_index_is_a_blank() {
     assert_eq!(missed, frame);
 }
 
+/// **A conditional is decided at the entry's base offset, not its index.**
+/// Entry 9 based at offset 4: `expected` 4 lands, `expected` 9 does not.
+/// Deciding at the index would store a record at an offset the publisher
+/// did not ask for and refuse the one it did.
+#[test]
+fn a_conditional_is_decided_at_its_base_offset_not_its_index() {
+    let landed =
+        frame_from_entry::<Types, Codec>(&Codec, &normal(2, 9, "at:4"), 4, 7).expect("frame");
+    assert_eq!(landed.kind, FrameKind::Data { producer: None });
+    assert_eq!((landed.index, landed.base_offset), (9, 4));
+    let missed =
+        frame_from_entry::<Types, Codec>(&Codec, &normal(2, 9, "at:9"), 4, 7).expect("frame");
+    assert_eq!(missed.kind, FrameKind::Blank);
+}
+
 #[test]
 fn a_frame_below_the_first_index_or_with_a_foreign_blank_is_refused() {
     let frame = frame_from_entry::<Types, Codec>(&Codec, &blank(2, 5), 5, 7).expect("frame");

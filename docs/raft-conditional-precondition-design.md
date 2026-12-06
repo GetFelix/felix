@@ -23,14 +23,14 @@ log stores as a `CondPiece` mark
 (`crates/server/felix-replication/src/raft/codec.rs:146` `CondPiece`).
 
 **Where the condition is checked.** Only where the leader's log appends the
-entry, at its final index. The Raft log codec asks `blank_at`
-(`crates/server/felix-storage/src/raft_log/codec.rs:132` `blank_at`), which
-compares the index with `expected` plus the record's place
+entry, at its final place. The Raft log codec asks `blank_at`
+(`crates/server/felix-storage/src/raft_log/codec.rs:133` `blank_at`), which
+compares the entry's base offset with `expected` plus the record's place
 (`crates/server/felix-replication/src/raft/types.rs:273` `blank_at`). Off
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1148` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1160` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
 (`crates/server/felix-replication/src/raft/propose.rs:852` `WriteOption::expect_leader`).

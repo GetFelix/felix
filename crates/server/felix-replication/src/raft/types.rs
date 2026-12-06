@@ -265,22 +265,22 @@ impl PartialEq for Command {
 impl Eq for Command {}
 
 impl Command {
-    /// Whether the command, written at `index`, holds no record: a
-    /// conditional publish that did not land at its expected offset. It
-    /// depends on the entry and its final index alone, so the leader's
-    /// append cannot store the record elsewhere, and an entry a later
-    /// leader cuts takes its outcome with it.
-    pub(crate) fn blank_at(&self, index: u64) -> bool {
+    /// Whether the command, as an entry whose base offset is `offset`,
+    /// holds no record: a conditional publish that did not land at its
+    /// expected offset. It depends on the entry and the log below it alone,
+    /// so the leader's append cannot store the record elsewhere, and an
+    /// entry a later leader cuts takes its outcome with it.
+    pub(crate) fn blank_at(&self, offset: u64) -> bool {
         let position = self.cond.map_or(0, |cond| u64::from(cond.position));
         self.expected
-            .is_some_and(|expected| expected.checked_add(position) != Some(index))
+            .is_some_and(|expected| expected.checked_add(position) != Some(offset))
     }
 
-    /// Whether the command, written at `index`, holds a client record. A
-    /// trim holds only its floor and headers, and a group's write only the
-    /// group's.
-    pub(crate) fn holds_record_at(&self, index: u64) -> bool {
-        self.trim.is_none() && !self.group && !self.blank_at(index)
+    /// Whether the command, as an entry whose base offset is `offset`,
+    /// holds a client record. A trim holds only its floor and headers, and
+    /// a group's write only the group's.
+    pub(crate) fn holds_record_at(&self, offset: u64) -> bool {
+        self.trim.is_none() && !self.group && !self.blank_at(offset)
     }
 }
 

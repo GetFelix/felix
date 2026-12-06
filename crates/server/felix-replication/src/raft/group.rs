@@ -2343,8 +2343,7 @@ impl Group {
             what: "read",
             timeout: patience,
         };
-        self.applied_through(bound - 1, deadline, unanswered)
-            .await?;
+        self.applied_through(bound, deadline, unanswered).await?;
         // The wait can outlast the term: a member deposed during it still
         // applies the index as a follower.
         if self.open_term() != Some(term) {
@@ -2378,15 +2377,13 @@ impl Group {
                 .map_or(0, |id| offsets::after(id.index))
         };
         let bound = committed.max(self.answered_end(term));
-        if let Some(last) = bound.checked_sub(1) {
-            let patience = Duration::from_millis(self.pace.timers.election_max);
-            let timed_out = CommitError::TimedOut {
-                what: "read",
-                timeout: patience,
-            };
-            self.applied_through(last, tokio::time::Instant::now() + patience, timed_out)
-                .await?;
-        }
+        let patience = Duration::from_millis(self.pace.timers.election_max);
+        let timed_out = CommitError::TimedOut {
+            what: "read",
+            timeout: patience,
+        };
+        self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
+            .await?;
         if self.open_term() != Some(term) {
             return Err(lost("the shard closed while the read waited for its apply"));
         }
@@ -2446,14 +2443,11 @@ impl Group {
             Ok(Ok(_)) => return Err("the leader gave no read index"),
             Ok(Err(_)) | Err(_) => return Err("the leader did not answer in time"),
         };
-        let Some(last) = index.checked_sub(1) else {
-            return Ok(());
-        };
         let timed_out = CommitError::TimedOut {
             what: "read",
             timeout: patience,
         };
-        self.applied_through(last, deadline, timed_out)
+        self.applied_through(index, deadline, timed_out)
             .await
             .map_err(|_| "the read index was not applied in time")
     }
@@ -2486,16 +2480,14 @@ impl Group {
     /// Wait to apply `bound` from [`Group::leased_index`], then check the
     /// term is still open, as [`Group::confirm_read`] does.
     async fn lease_read(&self, term: u64, bound: u64) -> Result<(), &'static str> {
-        if let Some(last) = bound.checked_sub(1) {
-            let patience = Duration::from_millis(self.pace.timers.election_max);
-            let timed_out = CommitError::TimedOut {
-                what: "read",
-                timeout: patience,
-            };
-            self.applied_through(last, tokio::time::Instant::now() + patience, timed_out)
-                .await
-                .map_err(|_| "the read index was not applied in time")?;
-        }
+        let patience = Duration::from_millis(self.pace.timers.election_max);
+        let timed_out = CommitError::TimedOut {
+            what: "read",
+            timeout: patience,
+        };
+        self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
+            .await
+            .map_err(|_| "the read index was not applied in time")?;
         if self.open_term() != Some(term) {
             return Err("the shard closed while the read waited for its apply");
         }
@@ -2606,21 +2598,18 @@ impl Group {
         }
     }
 
-    /// Wait until this member has applied `index`. A write can be answered
-    /// after it commits but before it is applied here, and a value taken
-    /// from below the read index would miss it. `timed_out` once `deadline`
-    /// passes.
+    /// Wait until this member has applied every entry below the offset
+    /// `end`, a read bound. A write can be answered after it commits but
+    /// before it is applied here, and a value taken from below the read
+    /// bound would miss it. `timed_out` once `deadline` passes.
     async fn applied_through(
         &self,
-        index: u64,
+        end: u64,
         deadline: tokio::time::Instant,
         timed_out: CommitError,
     ) -> Result<(), CommitError> {
-        let applied = self.applied.wait_for(&self.commits, index, |commits| {
-            commits
-                .applied()
-                .is_some_and(|applied| applied.index >= index)
-                .then_some(())
+        let applied = self.applied.wait_for(&self.commits, end, |commits| {
+            (commits.applied_end() >= end).then_some(())
         });
         tokio::select! {
             biased;
@@ -2877,9 +2866,7 @@ impl Group {
         };
         let term = self.open_term().ok_or(lost)?;
         let bound = self.read_index(term).await?;
-        // Applied through `bound - 1`; a bound of 0 holds at once.
-        let index = offsets::entry_below(bound).unwrap_or(0);
-        let applied = self.applied.wait_for(&self.commits, index, |commits| {
+        let applied = self.applied.wait_for(&self.commits, bound, |commits| {
             (commits.applied_end() >= bound).then_some(())
         });
         tokio::select! {

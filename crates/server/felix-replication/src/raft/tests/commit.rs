@@ -207,7 +207,7 @@ fn a_claimed_skip_count_outlives_any_number_of_runs() {
     for run in 0..200 {
         let record = 2 * run + 1;
         skips.applied(bound, &[(record, 1)], || {
-            commits.advance(at(1, record));
+            commits.advance(at(1, record), 1);
             published.send_replace(commits.clone());
             true
         });
@@ -234,7 +234,7 @@ fn the_commit_table_knows_the_term_at_every_applied_index() {
     assert_eq!(commits.read_bound(), 0);
     assert_eq!(commits.term_at(0), TermAt::Pending);
     for point in [at(1, 0), at(1, 1), at(2, 2), at(2, 3), at(4, 4)] {
-        commits.advance(point);
+        commits.advance(point, 1);
     }
     assert_eq!(commits.read_bound(), 5);
     let terms: Vec<_> = (0..6).map(|index| commits.term_at(index)).collect();
@@ -244,23 +244,82 @@ fn the_commit_table_knows_the_term_at_every_applied_index() {
         [term(1), term(1), term(2), term(2), term(4), TermAt::Pending]
     );
     // An entry applied twice moves nothing.
-    commits.advance(at(9, 3));
+    commits.advance(at(9, 3), 1);
     assert_eq!(commits.term_at(3), term(2));
     assert_eq!(commits.applied(), Some(at(4, 4)));
 
     // Only the last few changes of term are kept.
     for step in 0..8 {
-        commits.advance(at(10 + step, 5 + step));
+        commits.advance(at(10 + step, 5 + step), 1);
     }
     assert_eq!(commits.term_at(4), TermAt::Forgotten);
     assert_eq!(commits.term_at(5), term(10));
     assert_eq!(commits.term_at(12), term(17));
 
-    // A member that resumes knows the term of its last applied entry only.
-    let resumed = Commits::resumed(Some(at(3, 10)));
+    // A member that resumes knows no term below where it resumed: where
+    // the last applied entry's records start is not known there.
+    let mut resumed = Commits::resumed(Some(at(3, 10)), 11);
     assert_eq!(resumed.read_bound(), 11);
-    assert_eq!(resumed.term_at(9), TermAt::Forgotten);
-    assert_eq!(resumed.term_at(10), term(3));
+    assert_eq!(resumed.term_at(10), TermAt::Forgotten);
+    assert_eq!(resumed.term_at(11), TermAt::Pending);
+    resumed.advance(at(3, 11), 1);
+    assert_eq!(resumed.term_at(11), term(3));
+}
+
+/// **The commit table counts offsets from where the member resumed, never
+/// from the index.** A member resumed at index 10 with offset 4 next, as a
+/// log whose entries took fewer offsets than indexes leaves it: the read
+/// bound, the term of a record and an undecided batch's bound are all in
+/// offsets. Deriving any of them from the index reads offsets that were
+/// never given out, or answers a write for a record not yet committed.
+#[test]
+fn the_commit_table_counts_offsets_apart_from_indexes() {
+    let mut commits = Commits::resumed(Some(at(3, 10)), 4);
+    assert_eq!(commits.read_bound(), 4);
+    assert_eq!(commits.term_at(4), TermAt::Pending);
+    let mut quiet = 0..0;
+    let mut skipped = Vec::new();
+    commits.apply(at(3, 11), Holds::Record, &mut quiet, &mut skipped);
+    assert_eq!((commits.read_bound(), commits.applied_end()), (5, 5));
+    assert_eq!(commits.term_at(4), TermAt::Term(3));
+    assert_eq!(commits.term_at(5), TermAt::Pending);
+    assert_eq!(commits.term_at(11), TermAt::Pending);
+
+    // A new term's blank, then a batch of two: the bound waits at the
+    // batch's first offset, and the skip is counted below that offset.
+    commits.apply(at(4, 12), Holds::Nothing, &mut quiet, &mut skipped);
+    commits.apply(at(4, 13), piece(0, 2), &mut quiet, &mut skipped);
+    assert_eq!(commits.read_bound(), 6);
+    assert_eq!(commits.applied_end(), 7);
+    commits.apply(at(4, 14), piece(1, 2), &mut quiet, &mut skipped);
+    assert_eq!(commits.read_bound(), 8);
+    assert_eq!(skipped, [(6, 1)]);
+    assert_eq!(commits.records_end(6), 5);
+    assert_eq!(commits.term_at(5), TermAt::Term(4));
+    assert_eq!(commits.term_at(7), TermAt::Term(4));
+}
+
+/// **A commit wait asks about the offset its write ended at.** Resumed at
+/// index 10 with offset 20 next, a write of term 2 ending at offset 21 is
+/// answered once the entry that took offset 20 is applied, though the
+/// applied index is far below 20. A wait keyed by index would sit until
+/// index 20.
+#[tokio::test(flavor = "current_thread")]
+async fn a_commit_wait_is_keyed_by_offset_not_index() {
+    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20));
+    let mut wait = machine.wait_end(21);
+    assert!(wait.as_mut().now_or_never().is_none());
+    machine.apply(&[at(2, 11)]);
+    assert_eq!(wait.as_mut().now_or_never(), Some(Ok(())));
+    let mut later = machine.wait_end(23);
+    machine.apply(&[at(2, 12)]);
+    assert!(later.as_mut().now_or_never().is_none());
+    machine.apply(&[at(3, 13)]);
+    let refused = later.as_mut().now_or_never().expect("answered");
+    assert_eq!(
+        lost(&refused),
+        "another leader's entry committed at the offset"
+    );
 }
 
 /// Whether the member leads, at which term, as a test says.
@@ -286,8 +345,12 @@ struct Applying {
 
 impl Applying {
     fn new() -> Self {
+        Self::resumed(Commits::default())
+    }
+
+    fn resumed(commits: Commits) -> Self {
         Self {
-            commits: Commits::default(),
+            commits,
             published: tokio::sync::watch::Sender::default(),
             queue: Queue::new(),
             leads: tokio::sync::watch::Sender::new((true, 2)),
@@ -296,10 +359,12 @@ impl Applying {
 
     /// A write at `index` in term 2, waiting for its commit.
     fn wait(&self, index: u64) -> Wait {
-        let written = Written {
-            end: index + 1,
-            generation: 2,
-        };
+        self.wait_end(index + 1)
+    }
+
+    /// A write in term 2 ending at offset `end`, waiting for its commit.
+    fn wait_end(&self, end: u64) -> Wait {
+        let written = Written { end, generation: 2 };
         Box::pin(super::super::commit::committed(
             written,
             self.published.subscribe(),
@@ -313,11 +378,10 @@ impl Applying {
     /// One run of entries applied, published once as the machine does.
     fn apply(&mut self, run: &[LogPoint]) {
         for point in run {
-            self.commits.advance(*point);
+            self.commits.advance(*point, 1);
         }
         self.published.send_replace(self.commits.clone());
-        let applied = self.commits.applied().map(|at| at.index);
-        self.queue.advance(applied);
+        self.queue.advance(Some(self.commits.applied_end()));
     }
 }
 
@@ -464,23 +528,23 @@ async fn a_write_whose_index_commits_under_another_term_is_refused() {
 #[test]
 fn records_end_below_a_trailing_membership_change_and_term_blank() {
     let mut commits = Commits::default();
-    commits.advance(at(1, 0));
-    commits.holds_no_record(0);
-    commits.advance(at(1, 1));
+    commits.advance(at(1, 0), 1);
+    commits.holds_no_record(0..1);
+    commits.advance(at(1, 1), 1);
     assert_eq!(commits.records_end(commits.read_bound()), 2);
 
     // A membership change in the same term.
-    commits.advance(at(1, 2));
-    commits.holds_no_record(2);
+    commits.advance(at(1, 2), 1);
+    commits.holds_no_record(2..3);
     assert_eq!(commits.records_end(commits.read_bound()), 2);
     // The next term's blank joins the run, and the older bound is still known.
-    commits.advance(at(2, 3));
-    commits.holds_no_record(3);
+    commits.advance(at(2, 3), 1);
+    commits.holds_no_record(3..4);
     assert_eq!(commits.records_end(4), 2);
     assert_eq!(commits.records_end(3), 2);
 
     // A record after the run: the bound is the record's.
-    commits.advance(at(2, 4));
+    commits.advance(at(2, 4), 1);
     assert_eq!(commits.records_end(5), 5);
     assert_eq!(commits.records_end(4), 2);
 }
@@ -612,7 +676,7 @@ fn resolved(from: u64, marks: &[Holds]) -> Vec<u64> {
 #[test]
 fn a_batch_applied_from_mid_way_is_counted_as_resolve_reads_it() {
     let whole = [piece(1, 4), piece(2, 4), piece(3, 4), Holds::Record];
-    let mut commits = Commits::resumed(Some(at(1, 10)));
+    let mut commits = Commits::resumed(Some(at(1, 10)), 11);
     let mut quiet = 0..0;
     let skipped = apply_run(&mut commits, &mut quiet, 11, &whole[..2]);
     assert!(skipped.is_empty());
@@ -623,7 +687,7 @@ fn a_batch_applied_from_mid_way_is_counted_as_resolve_reads_it() {
     assert_eq!(resolved(11, &whole), [11, 12, 13, 14]);
 
     let cut = [piece(1, 4), piece(2, 4), Holds::Nothing, Holds::Record];
-    let mut commits = Commits::resumed(Some(at(1, 10)));
+    let mut commits = Commits::resumed(Some(at(1, 10)), 11);
     let mut quiet = 0..0;
     let skipped = apply_run(&mut commits, &mut quiet, 11, &cut);
     assert_eq!(skipped, [(14, 3)]);
@@ -640,7 +704,7 @@ fn a_member_resumed_inside_a_batch_keeps_its_bound_there() {
         next: 2,
         len: 3,
     };
-    let mut commits = Commits::resumed(Some(at(1, 8))).in_batch(Some(batch));
+    let mut commits = Commits::resumed(Some(at(1, 8)), 9).in_batch(Some(batch));
     assert_eq!(commits.read_bound(), 7);
     assert_eq!(commits.applied_end(), 9);
     let mut quiet = 0..0;
@@ -1352,6 +1416,31 @@ mod skipped_counts {
         Machine::open(snapshots, ShardKind::Stream, Some(&log), None)
             .await
             .expect("open")
+    }
+
+    /// **A state machine ahead of its log opens at its snapshot's end.** A
+    /// crash between a snapshot install and openraft's startup purge leaves
+    /// a snapshot at index 100 over a log that ends lower. Asking the log's
+    /// tail would open the commit table 100 offsets behind, deciding every
+    /// later conditional at the wrong offset and holding the read bound
+    /// back.
+    #[tokio::test]
+    async fn a_machine_ahead_of_its_log_opens_at_the_snapshot_end() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = open_log(dir.path(), "m", 0, log_config());
+        let snapshots = felix_storage::raft_log::SnapshotStore::open(dir.path()).expect("store");
+        let base = LogPoint {
+            term: 1,
+            index: 100,
+        };
+        let voters = std::collections::BTreeSet::new();
+        let stored = super::super::super::machine::base_snapshot(base, &voters).expect("snapshot");
+        snapshots.install(stored).await.expect("install");
+        let Opened { commits, .. } = Machine::open(snapshots, ShardKind::Stream, Some(&log), None)
+            .await
+            .expect("open");
+        assert_eq!(commits.borrow().applied_end(), 101);
+        assert_eq!(commits.borrow().read_bound(), 101);
     }
 
     fn id(index: u64) -> LogIdOf<ShardTypes> {

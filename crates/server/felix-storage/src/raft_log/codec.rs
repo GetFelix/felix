@@ -28,11 +28,11 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     /// memory and not from a segment, so a command must not depend on it.
     fn decode_data(&self, record: LogRecord) -> io::Result<C::D>;
 
-    /// Whether `data`, written at `index`, is stored as a blank entry instead
-    /// of its record. It must depend on `data` and `index` alone: the
-    /// leader's append decides at the entry's final index, and followers
-    /// copy what it stored.
-    fn blank_at(&self, _data: &C::D, _index: Offset) -> bool {
+    /// Whether `data`, as an entry whose base offset is `offset`, is stored
+    /// as a blank entry instead of its record. It must depend on `data` and
+    /// `offset` alone: the leader's append decides at the entry's final
+    /// place, and followers copy what it stored.
+    fn blank_at(&self, _data: &C::D, _offset: Offset) -> bool {
         false
     }
 
@@ -102,11 +102,12 @@ pub(crate) type LogEntry<C> = Entry<
     EntryPayload<<C as RaftTypeConfig>::D, <C as RaftTypeConfig>::Membership>,
 >;
 
-/// The record that holds `entry`, and the generation to stamp it with. The
-/// record goes at offset `entry.log_id.index`.
+/// The record that holds `entry`, whose base offset is `base_offset`, and
+/// the generation to stamp it with.
 pub(crate) fn record_from_entry<C, K>(
     codec: &K,
     entry: &LogEntry<C>,
+    base_offset: Offset,
     timestamp_micros: u64,
 ) -> io::Result<(AppendRecord, u64)>
 where
@@ -129,7 +130,7 @@ where
         )
     };
     let record = match &entry.payload {
-        EntryPayload::Normal(data) if codec.blank_at(data, entry.log_id.index) => blank(generation),
+        EntryPayload::Normal(data) if codec.blank_at(data, base_offset) => blank(generation),
         EntryPayload::Blank => blank(generation),
         EntryPayload::Membership(membership) => {
             internal(RecordMark::Membership, codec.encode_membership(membership)?)
