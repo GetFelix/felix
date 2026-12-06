@@ -8,8 +8,7 @@
 //!
 //! Only Raft writes one. A directory with segments and no marker is the
 //! hybrid's, which is every directory from before the marker existed. A
-//! directory the hybrid wrote becomes a Raft log only through the switch,
-//! whose marker also names the base the member started from.
+//! directory the hybrid wrote is never converted to a Raft log.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -63,13 +62,9 @@ pub(crate) fn claim_for_raft_holding(
 /// (0.8.0-preview.2 and older): it holds record segments or a `replica`
 /// file. This build reads a Raft copy's log from frames only, so it would
 /// open that copy empty, with its vote and copy id kept and its records
-/// gone. A directory the switch started passes: it keeps the hybrid's
-/// records below its base on purpose, and no released build ran the switch.
+/// gone.
 pub(crate) fn refuse_record_raft_log(dir: &Path) -> Result<()> {
     let label = dir.display().to_string();
-    if switched_base(dir, &label)?.is_some() {
-        return Ok(());
-    }
     let segments = match discover_segment_ids(dir) {
         Ok(ids) => !ids.is_empty(),
         Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -88,13 +83,6 @@ pub(crate) fn refuse_record_raft_log(dir: &Path) -> Result<()> {
          directory aside and start this build on an empty one (see \"Upgrading from \
          0.8.0-preview.2\" in docs/durable-storage.md)"
     )))
-}
-
-/// The base a switched directory's member started from, as
-/// the switch wrote it: `None` for a directory not marked, or marked
-/// by [`claim_for_raft`].
-pub fn switched_base(dir: &Path, label: &str) -> Result<Option<(u64, u64)>> {
-    Ok(read_marker(dir, label)?.flatten())
 }
 
 fn write(dir: &Path, bytes: &[u8]) -> Result<()> {
