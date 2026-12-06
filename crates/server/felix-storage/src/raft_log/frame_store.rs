@@ -158,9 +158,9 @@ struct Inner {
     /// The log's next index and oldest index, readable without the lock.
     tail: AtomicU64,
     base: AtomicU64,
-    /// The next index and next offset together, so a reader never pairs
-    /// one append's index with another's offset. Offset form of `base` too.
-    tail_at: parking_lot::Mutex<(u64, Offset)>,
+    /// The oldest index, next index and next offset together, so a reader
+    /// never pairs one move's base with another's tail.
+    tail_at: parking_lot::Mutex<(u64, u64, Offset)>,
     base_offset: AtomicU64,
     cuts: AtomicU64,
     durable: watch::Sender<Durable>,
@@ -469,7 +469,11 @@ impl FrameStore {
             config,
             tail: AtomicU64::new(tail),
             base: AtomicU64::new(log.oldest_index()),
-            tail_at: parking_lot::Mutex::new((log.next_index(), log.next_offset())),
+            tail_at: parking_lot::Mutex::new((
+                log.oldest_index(),
+                log.next_index(),
+                log.next_offset(),
+            )),
             base_offset: AtomicU64::new(log.oldest_offset()),
             log: parking_lot::RwLock::new(log),
             cuts: AtomicU64::new(0),
@@ -617,10 +621,7 @@ impl FrameStore {
         generation: Option<u64>,
         purged: Option<u64>,
     ) -> Result<()> {
-        let (base, tail) = (
-            self.inner.base.load(Ordering::Acquire),
-            self.inner.tail.load(Ordering::Acquire),
-        );
+        let (base, tail, _) = *self.inner.tail_at.lock();
         if point > tail || point < base {
             return Err(StorageError::OutsideLog {
                 offset: point,
@@ -1294,16 +1295,16 @@ impl Inner {
     }
 
     /// The offset that follows the entries below `next_index`, from the
-    /// tail's index and offset alone: no lock and no read. It holds for
+    /// tail's index and offset alone: one short lock and no read. It holds for
     /// entries after the log's last epoch start, where each entry takes
     /// one offset, so it is exact while an offset is an index shifted by a
     /// constant. The change that lets an entry hold none or many replaces
     /// this with a lookup.
     fn next_offset_at(&self, next_index: u64) -> Offset {
-        let (tail, tail_offset) = *self.tail_at.lock();
+        let (base, tail, tail_offset) = *self.tail_at.lock();
         // Below the log, where no frame says: a bound that was never held
         // here, such as a durable bound that starts at zero.
-        if next_index < self.base.load(Ordering::Acquire) {
+        if next_index < base {
             return next_index;
         }
         match tail.checked_sub(next_index) {
@@ -1327,7 +1328,7 @@ impl Inner {
         }
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
-        *self.tail_at.lock() = (log.next_index(), log.next_offset());
+        *self.tail_at.lock() = (log.oldest_index(), log.next_index(), log.next_offset());
         self.base_offset
             .store(log.oldest_offset(), Ordering::Release);
         let settled = log.settled();
@@ -2389,7 +2390,7 @@ impl RaftStore for FrameStore {
     fn tail_offset_now(&self) -> Offset {
         // Index and offset from the one lock: `tail` is stored before
         // `tail_at`, so comparing the two sources races an append.
-        let (index, offset) = *self.inner.tail_at.lock();
+        let (_, index, offset) = *self.inner.tail_at.lock();
         debug_assert_eq!(offset, index, "an offset is an index");
         offset
     }

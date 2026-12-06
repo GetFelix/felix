@@ -24,7 +24,6 @@ use bytes::Bytes;
 use felix_storage::log::LogRecord;
 
 use super::{ClaimedDurable, ClaimedPublish, PublishOutcome};
-use crate::broker::AppendedShards;
 use crate::broker::shards::StreamHandle;
 use crate::commit::{CommitRecord, StateOp};
 use crate::error::{BrokerError, Result};
@@ -55,8 +54,6 @@ pub(super) struct Completion {
     durable: Option<ClaimedDurable>,
     sample: bool,
     log_capacity: usize,
-    /// The broker's replication wake-up.
-    replication: Arc<AppendedShards>,
     /// Set once the batch is in the ring: from then on only the fanout is
     /// left, and appending again would duplicate it.
     delivery: Option<Delivery>,
@@ -101,7 +98,6 @@ impl Completion {
         claimed: ClaimedPublish,
         ring_applied: Option<tokio::sync::oneshot::Sender<()>>,
         log_capacity: usize,
-        replication: Arc<AppendedShards>,
     ) -> Self {
         let ClaimedPublish {
             handle,
@@ -126,7 +122,6 @@ impl Completion {
             durable,
             sample,
             log_capacity,
-            replication,
             delivery: None,
             released_at: None,
             skipped_before: 0,
@@ -148,7 +143,6 @@ impl Completion {
             durable: None,
             sample: false,
             log_capacity,
-            replication: Arc::default(),
             delivery: None,
             released_at: Some(batch.first_offset),
             skipped_before: batch.skipped_before,
@@ -345,11 +339,6 @@ impl Completion {
             .map_err(|_| BrokerError::PublishSuperseded {
                 first_offset: claimed.pending.first_offset(),
             })?;
-        // Replication waits on this. Under `Quorum` the publish is about to
-        // block on a majority, so the shipping that produces it should already
-        // be under way rather than waiting out a tick. The mark names the shard,
-        // so the driver passes it and not every shard it leads.
-        self.replication.mark(self.handle.state.append_slot);
         // `notify_waiters` here, unlike above: an offset reader registers
         // before it reads the tail, so it cannot miss this, and one that is not
         // waiting has nothing to be told.

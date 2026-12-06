@@ -89,13 +89,12 @@ pub(crate) async fn engine_served_as(local: &str) -> EngineServed {
     ));
     lease.renew();
     shards.follow_lease(Arc::clone(&lease));
-    let fence = Arc::new(crate::shards::lifecycle::fence::ShardFence::default());
     let router = Arc::new(felix_router::ShardRouter::new(
         local,
         "us-west-2",
         felix_router::RegionRouter::new("us-west-2".to_string()),
     ));
-    let ingress = Arc::new(crate::shards::routing::IngressRouter::new(router, fence));
+    let ingress = Arc::new(crate::shards::routing::IngressRouter::new(router));
     ingress.bind_lease(Arc::clone(&lease));
     ingress.set_engine_shards(Arc::clone(&shards) as Arc<dyn EngineShards>);
     let engine = Arc::new(StreamEngine::new(Some(Arc::clone(&ingress))));

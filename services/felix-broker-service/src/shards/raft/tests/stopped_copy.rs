@@ -159,12 +159,10 @@ async fn assert_refused(shards: &Arc<RaftShards>, key: &ShardKey, error: &str) {
         "this broker's copy of the shard was stopped by a storage error"
     );
     let ingress = ingress(shards);
-    let (dispatch, fenced) =
-        tokio::time::timeout(Duration::from_millis(100), ingress.dispatch_write(key))
-            .await
-            .expect("the write was held");
+    let dispatch = tokio::time::timeout(Duration::from_millis(100), ingress.dispatch_write(key))
+        .await
+        .expect("the write was held");
     assert_eq!(dispatch, Dispatch::Unavailable(Reason::CopyStopped));
-    assert!(fenced.is_none());
     let refusal = crate::serving::quic::handlers::redirect::redirect_for(
         Some(&ingress),
         None,

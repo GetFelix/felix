@@ -51,13 +51,11 @@ async fn filler(broker: &Broker, stream: &str) -> Result<PublishJob> {
                 .await?,
             shard: None,
             generation: 0,
-            fenced: None,
         },
         payloads: vec![Bytes::from_static(b"filler")],
         response: None,
         acked_on_enqueue: false,
         admission_permit: None,
-        fenced: None,
         publisher: None,
     })
 }

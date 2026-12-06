@@ -50,6 +50,10 @@ impl Purged {
         if magic != MAGIC || version != VERSION {
             return None;
         }
+        // A later version may give these bytes a meaning this build would ignore.
+        if bytes[6..8] != [0, 0] {
+            return None;
+        }
         if crate::segment::format::crc32(&[&bytes[0..24]]) != crc {
             return None;
         }

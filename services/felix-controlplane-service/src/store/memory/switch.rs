@@ -579,8 +579,8 @@ impl InMemoryStore {
         // every member applies the same; one with none recorded holds no
         // shard started on Raft.
         let raft_streams = match self.recorded_identity().await {
-            Some(identity) => identity.shard_engine == crate::config::ShardEngine::Raft.as_str(),
-            None => !in_group && self.shard_engine == crate::config::ShardEngine::Raft.as_str(),
+            Some(identity) => identity.shard_engine == crate::config::RAFT_ENGINE,
+            None => !in_group && self.shard_engine == crate::config::RAFT_ENGINE,
         };
         let native = shard_incarnation.map(|shard_incarnation| NativeShard {
             shard_incarnation,

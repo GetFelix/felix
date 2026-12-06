@@ -31,7 +31,7 @@ use felix_router::{Resolution, ShardRouter, Unavailable};
 
 use crate::cluster::lease::LeaseState;
 use crate::cluster::lease::metrics as lease_metrics;
-use crate::shards::lifecycle::fence::{FenceGuard, Fenced, ShardFence};
+use crate::shards::lifecycle::fence::Fenced;
 use crate::shards::routing::hold::MoveHold;
 use crate::shards::{ShardKey, ShardKind};
 
@@ -136,14 +136,6 @@ impl std::fmt::Display for Reason {
     }
 }
 
-/// Shards this broker has opened, and the generation each was opened at.
-///
-/// Published as an immutable snapshot for the same reason routes are: the
-/// publish path reads this on every request, and it must not take a lock a
-/// writer can hold -- least of all an async one, which would put an await into
-/// the hot path for a lookup that is two loads.
-pub type ServableShards = HashMap<ShardKey, u64>;
-
 pub(crate) use super::engine::RaftShard;
 pub(crate) use super::engine::leave_stores_to_engines;
 pub use super::engine::{
@@ -161,7 +153,9 @@ pub use super::engine::{
 pub struct IngressRouter {
     router: Arc<ShardRouter>,
     view: ArcSwap<View>,
-    fence: Arc<ShardFence>,
+    /// Woken on every new routing view, for writes held while their shard
+    /// moves.
+    changed: tokio::sync::Notify,
     /// The broker's control-plane lease, once membership has one. Unset only
     /// where there is no control plane to grant one.
     lease: std::sync::OnceLock<Arc<LeaseState>>,
@@ -182,28 +176,20 @@ pub struct IngressRouter {
 #[cfg(test)]
 type PublishHook = Box<dyn FnMut(&IngressRouter) + Send>;
 
-/// Routes and the servable set, published as one value.
-///
-/// Two swaps would leave a moment where one is updated and the other is not:
-/// a new owner that has opened a shard but still routes it to the old leader,
-/// or an old leader that has stopped serving but still routes it to itself.
+/// The routes last published, behind one pointer.
 struct View {
     routes: Arc<felix_router::Routes>,
-    servable: ServableShards,
 }
 
 impl IngressRouter {
-    /// `fence` is the one the shard lifecycle opens and closes; see
-    /// [`crate::shards::lifecycle::ShardLifecycle::fence`].
-    pub fn new(router: Arc<ShardRouter>, fence: Arc<ShardFence>) -> Self {
+    pub fn new(router: Arc<ShardRouter>) -> Self {
         let view = ArcSwap::from_pointee(View {
             routes: router.routes(),
-            servable: ServableShards::default(),
         });
         Self {
             router,
             view,
-            fence,
+            changed: tokio::sync::Notify::new(),
             lease: std::sync::OnceLock::new(),
             hold: MoveHold::disabled(),
             engine_shards: std::sync::OnceLock::new(),
@@ -241,14 +227,6 @@ impl IngressRouter {
         }
         lease_metrics::record_refusal(lease_metrics::BOUNDARY_COMMIT);
         Err(Fenced::LeaseLapsed)
-    }
-
-    /// Enter the shard's write fence for a write admitted at `generation`,
-    /// then check the lease; see [`ShardFence::admit`].
-    pub(crate) fn admit(&self, key: &ShardKey, generation: u64) -> Result<FenceGuard, Fenced> {
-        let guard = self.fence.admit(key, generation)?;
-        self.require_lease()?;
-        Ok(guard)
     }
 
     /// Refuse to acknowledge a write once the lease has lapsed, read against
@@ -378,42 +356,23 @@ impl IngressRouter {
         self
     }
 
-    /// The write fence every local write enters when it claims its place in
-    /// the log. Here because every write path already holds this router.
-    pub fn fence(&self) -> &Arc<ShardFence> {
-        &self.fence
-    }
-
     /// The limits writes to a moving shard are held under.
     pub fn move_hold(&self) -> &MoveHold {
         &self.hold
     }
 
-    /// Publish new routes and the shards this broker can serve, together.
-    ///
-    /// The feed calls this after each lifecycle reconcile, which is the only
-    /// thing that changes the servable set.
+    /// Publish new routes and wake the writes held for a move.
     pub fn publish(
         &self,
         table: felix_router::RoutingTable,
         nodes: &HashMap<String, felix_router::NodeRef>,
-        servable: ServableShards,
     ) {
         let routes = self.router.publish(table, nodes);
         #[cfg(test)]
         if let Some(hook) = self.before_publish.lock().unwrap().as_mut() {
             hook(self);
         }
-        self.store(View { routes, servable });
-    }
-
-    /// Replace the servable set, keeping the routes last published to the
-    /// router.
-    pub fn publish_servable(&self, servable: ServableShards) {
-        self.store(View {
-            routes: self.router.routes(),
-            servable,
-        });
+        self.store(View { routes });
     }
 
     /// The generation this broker currently leads `key` at, if it does.
@@ -447,19 +406,6 @@ impl IngressRouter {
             .table()
             .get(&to_router_key(key))
             .cloned()
-    }
-
-    /// Every shard this broker leads and has opened, with the generation it
-    /// leads each at.
-    pub(crate) fn led_shards(&self) -> Vec<(ShardKey, u64)> {
-        let view = self.view.load();
-        view.servable
-            .keys()
-            .filter_map(|key| match self.dispatch_in(&view, key) {
-                Dispatch::Local { generation } => Some((key.clone(), generation)),
-                _ => None,
-            })
-            .collect()
     }
 
     /// How many shards this stream or cache was placed with.
@@ -540,11 +486,10 @@ impl IngressRouter {
 
     /// Decide what to do with a request for `key`.
     ///
-    /// Two sources have to agree. The routes say who the cluster believes owns
-    /// the shard; the servable set says whether this broker has actually opened
-    /// it. Trusting only the routes would serve writes during recovery;
-    /// trusting only local state would keep serving a shard that has been
-    /// reassigned.
+    /// The engine that runs the shard here answers for it. Otherwise the
+    /// routes say who the cluster believes owns it, and a shard they name this
+    /// broker for that no engine has taken is not ready: serving it would
+    /// acknowledge writes before it is open.
     pub fn dispatch(&self, key: &ShardKey) -> Dispatch {
         if let Some(dispatch) = self.engine_dispatch(key) {
             return dispatch;
@@ -555,46 +500,35 @@ impl IngressRouter {
     /// [`Self::dispatch`] for a write, waiting out a planned move.
     ///
     /// A shard between its fence and its cut-over is held until the routes
-    /// show where it went, then dispatched there; see [`hold`]. So is one this
-    /// broker has just taken and is still opening. A local answer
-    /// comes with the write's place in the fence, entered here so a fence that
-    /// closes before the write claims its offsets still counts it and the move
-    /// waits for it.
-    pub(crate) async fn dispatch_write(&self, key: &ShardKey) -> (Dispatch, Option<FenceGuard>) {
-        let (dispatch, fenced, _) = self.dispatch_write_by(key).await;
-        (dispatch, fenced)
+    /// show where it went, then dispatched there; see [`hold`].
+    pub(crate) async fn dispatch_write(&self, key: &ShardKey) -> Dispatch {
+        self.dispatch_write_by(key).await.0
     }
 
     /// [`Self::dispatch_write`], and whether another engine runs `key` here:
     /// what [`Self::engine_dispatch`]`.is_some()` would answer right after,
     /// without a second dispatch when the first already asked the engine.
-    pub(crate) async fn dispatch_write_engine(
-        &self,
-        key: &ShardKey,
-    ) -> (Dispatch, Option<FenceGuard>, bool) {
-        let (dispatch, fenced, by) = self.dispatch_write_by(key).await;
+    pub(crate) async fn dispatch_write_engine(&self, key: &ShardKey) -> (Dispatch, bool) {
+        let (dispatch, by) = self.dispatch_write_by(key).await;
         let other_engine = match by {
             AnsweredBy::Engine => true,
             AnsweredBy::View { waited: false } => false,
             // The engine may have taken the shard during the wait.
             AnsweredBy::View { waited: true } => self.engine_dispatch(key).is_some(),
         };
-        (dispatch, fenced, other_engine)
+        (dispatch, other_engine)
     }
 
-    async fn dispatch_write_by(
-        &self,
-        key: &ShardKey,
-    ) -> (Dispatch, Option<FenceGuard>, AnsweredBy) {
+    async fn dispatch_write_by(&self, key: &ShardKey) -> (Dispatch, AnsweredBy) {
         // Not held through an election: the group answers who leads next,
         // and the client's retry finds it.
         if let Some(dispatch) = self.engine_dispatch(key) {
-            return (dispatch, None, AnsweredBy::Engine);
+            return (dispatch, AnsweredBy::Engine);
         }
         let mut held = None;
         let mut waited = false;
         loop {
-            let changed = self.fence.changed().notified();
+            let changed = self.changed.notified();
             tokio::pin!(changed);
             // Registered before the view is read, so a view published in
             // between still wakes this.
@@ -602,23 +536,6 @@ impl IngressRouter {
             let view = self.view.load();
             let dispatch = self.dispatch_in(&view, key);
             let moving = match &dispatch {
-                Dispatch::Local { generation } => match self.admit(key, *generation) {
-                    Ok(fenced) => {
-                        return (
-                            settled(held, dispatch),
-                            Some(fenced),
-                            AnsweredBy::View { waited },
-                        );
-                    }
-                    // No move to wait out: the write goes on without a place
-                    // in the fence and is refused when it tries to enter it.
-                    Err(Fenced::LeaseLapsed) => {
-                        return (settled(held, dispatch), None, AnsweredBy::View { waited });
-                    }
-                    // The lifecycle closed the fence and the view that says
-                    // why is a moment behind it.
-                    Err(Fenced::NotServing) => true,
-                },
                 Dispatch::Unavailable(Reason::Moving) => true,
                 // The write waits for a takeover as it waits out a move,
                 // rather than failing the cut-over it arrived at.
@@ -628,12 +545,12 @@ impl IngressRouter {
                 _ => draining(&view, key),
             };
             if !moving {
-                return (settled(held, dispatch), None, AnsweredBy::View { waited });
+                return (settled(held, dispatch), AnsweredBy::View { waited });
             }
             if held.is_none() {
                 match self.hold.begin() {
                     Ok(hold) => held = Some(hold),
-                    Err(_) => return (gave_up(dispatch), None, AnsweredBy::View { waited }),
+                    Err(_) => return (gave_up(dispatch), AnsweredBy::View { waited }),
                 }
             }
             let deadline = held.as_ref().map(hold::Held::deadline).expect("held");
@@ -642,7 +559,7 @@ impl IngressRouter {
                 if let Some(hold) = held.take() {
                     hold.timed_out();
                 }
-                return (gave_up(dispatch), None, AnsweredBy::View { waited });
+                return (gave_up(dispatch), AnsweredBy::View { waited });
             }
         }
     }
@@ -663,7 +580,7 @@ impl IngressRouter {
     pub(crate) async fn settle(&self, key: &ShardKey, generation: u64, incarnation: Option<u64>) {
         let mut held = None;
         loop {
-            let changed = self.fence.changed().notified();
+            let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let view = self.view.load();
@@ -701,13 +618,9 @@ impl IngressRouter {
 
     fn dispatch_in(&self, view: &View, key: &ShardKey) -> Dispatch {
         match self.router.resolve_with(&view.routes, &to_router_key(key)) {
-            Resolution::Local { generation } => {
-                // The cluster says ours. Local readiness has the deciding vote,
-                // and only at this exact generation: an older one means we have
-                // not caught up with a reassignment that already happened.
-                if view.servable.get(key) == Some(&generation) {
-                    Dispatch::Local { generation }
-                } else if draining(view, key) {
+            Resolution::Local { .. } => {
+                // The cluster says ours, but no engine has taken the shard.
+                if draining(view, key) {
                     Dispatch::Unavailable(Reason::Moving)
                 } else {
                     Dispatch::Unavailable(Reason::NotReady)
@@ -741,7 +654,7 @@ impl IngressRouter {
 
     fn store(&self, view: View) {
         self.view.store(Arc::new(view));
-        self.fence.changed().notify_waiters();
+        self.changed.notify_waiters();
     }
 }
 
@@ -769,15 +682,10 @@ fn settled(held: Option<hold::Held<'_>>, dispatch: Dispatch) -> Dispatch {
     dispatch
 }
 
-/// What a write is told when the hold gives up on a moving shard. Anything
-/// but a local answer is refused as moving: forwarding to a fenced leader
-/// would only be refused there. A local answer whose fence closed is left for
-/// the claim to refuse, as it always did.
-fn gave_up(dispatch: Dispatch) -> Dispatch {
-    match dispatch {
-        Dispatch::Local { .. } => dispatch,
-        _ => Dispatch::Unavailable(Reason::Moving),
-    }
+/// What a write is told when the hold gives up on a moving shard: refused as
+/// moving, because forwarding to a fenced leader would only be refused there.
+fn gave_up(_dispatch: Dispatch) -> Dispatch {
+    Dispatch::Unavailable(Reason::Moving)
 }
 
 /// Decide what to do with a request, for a broker that may or may not be in a
@@ -806,9 +714,9 @@ pub(crate) async fn dispatch_write(
     ingress: Option<&IngressRouter>,
     engine: &StreamEngine,
     key: &ShardKey,
-) -> (Dispatch, Option<FenceGuard>) {
+) -> Dispatch {
     match ingress {
-        None => (dispatch(None, engine, key), None),
+        None => dispatch(None, engine, key),
         Some(ingress) => ingress.dispatch_write(key).await,
     }
 }
@@ -1088,7 +996,7 @@ fn take_stream_shards(
 /// Keep local shard state and the routing table in step with the watch.
 ///
 /// One task owns the sequence, so the two never disagree: reconcile local state
-/// first, then publish what is servable and the routes together.
+/// first, then publish the routes.
 ///
 /// Runs on a tick, whenever the watch reports a change, and whenever a node
 /// catalog refresh brings a different catalog. An assignment names an owner by
@@ -1215,7 +1123,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                         .iter()
                         .map(|(key, routing)| (to_router_key(key), *routing)),
                 );
-            ingress.publish(table, &catalog.nodes, ServableShards::default());
+            ingress.publish(table, &catalog.nodes);
             crate::shards::watch::metrics::set_catalog_nodes(catalog.nodes.len());
             // After the publish, so a lease held back for the routes serves
             // only on routes at least as new as the renewal.

@@ -92,7 +92,7 @@ async fn an_unacked_batch_routed_by_a_stale_width_is_not_written() {
         async move {
             let (mut publish_ctx, mut rx, _tx) = make_publish_context(4);
             // One modulo shard, led and served here.
-            publish_ctx.ingress = Some(Arc::new(ingress_for("broker-a", true)));
+            publish_ctx.ingress = Some(Arc::new(served_ingress_for("broker-a")));
             handle_binary_publish_batch_control(
                 broker,
                 &mut HashMap::default(),

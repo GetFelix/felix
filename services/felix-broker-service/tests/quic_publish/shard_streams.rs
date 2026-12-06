@@ -4,6 +4,7 @@
 //! stream either. And what that must not cost: each shard's records still
 //! land in the order one client sent them.
 
+use super::served_engine;
 use super::*;
 use felix_broker_service::shards::routing::{IngressRouter, routing_table_from};
 use felix_broker_service::shards::watch::ShardAssignment;
@@ -31,7 +32,6 @@ fn leading_both_shards() -> Arc<IngressRouter> {
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let ingress = Arc::new(IngressRouter::new(Arc::clone(&router), Arc::default()));
     let assignments: std::collections::HashMap<ShardKey, ShardAssignment> = (0..2)
         .map(|shard| {
             (
@@ -65,11 +65,7 @@ fn leading_both_shards() -> Arc<IngressRouter> {
         .collect();
     let nodes = std::collections::HashMap::new();
     router.publish(routing_table_from(&assignments, &nodes), &nodes);
-    for shard in 0..2 {
-        ingress.fence().open(&shard_key(shard), 1);
-    }
-    ingress.publish_servable((0..2).map(|shard| (shard_key(shard), 1)).collect());
-    ingress
+    served_engine::serving(router)
 }
 
 /// A broker leading both shards of the durable stream `orders`.

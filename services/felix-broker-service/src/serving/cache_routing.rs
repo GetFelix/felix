@@ -10,7 +10,7 @@ use felix_wire::internal::{ForwardCacheOutcome, ForwardLease};
 use crate::serving::forward::{CacheRequest, ForwardCredential, ForwardKey, ForwardTarget};
 use crate::serving::lease::LeaseMint;
 use crate::serving::quic::client_error::ClientError;
-use crate::shards::lifecycle::fence::{self, FenceGuard};
+use crate::shards::lifecycle::fence;
 use crate::shards::routing::{Dispatch, IngressRouter, StreamEngine, shard_for};
 use crate::shards::{ShardKey, ShardKind};
 
@@ -18,13 +18,7 @@ use crate::shards::{ShardKey, ShardKind};
 #[derive(Debug)]
 pub(crate) enum CacheRoute {
     /// This broker owns the shard the key falls in, at `generation`.
-    /// `fenced` is the operation's place in the shard's write fence, on a
-    /// cluster member whose fence was open.
-    Local {
-        shard: u32,
-        generation: u64,
-        fenced: Option<FenceGuard>,
-    },
+    Local { shard: u32, generation: u64 },
     /// Another broker owns it.
     Forward {
         key: ForwardKey,
@@ -66,7 +60,6 @@ pub(crate) async fn resolve_cache_route(
         return CacheRoute::Local {
             shard: 0,
             generation,
-            fenced: None,
         };
     };
 
@@ -82,13 +75,9 @@ pub(crate) async fn resolve_cache_route(
         kind: ShardKind::Cache,
     };
 
-    let (dispatched, fenced) = router.dispatch_write(&shard_key).await;
+    let dispatched = router.dispatch_write(&shard_key).await;
     match dispatched {
-        Dispatch::Local { generation } => CacheRoute::Local {
-            shard,
-            generation,
-            fenced,
-        },
+        Dispatch::Local { generation } => CacheRoute::Local { shard, generation },
         Dispatch::Forward {
             node_id,
             advertise_addr,
@@ -183,14 +172,10 @@ pub(crate) async fn apply_cache_request(
         return Err(ClientError::internal("only a conditional put mints a lease token").into());
     }
     match resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await {
-        CacheRoute::Local {
-            shard,
-            generation,
-            fenced,
-        } => {
+        CacheRoute::Local { shard, generation } => {
             apply_cache_local(
                 broker, quorum, ingress, tenant_id, namespace, cache, key, request, lease, shard,
-                generation, fenced,
+                generation,
             )
             .await
         }
@@ -249,8 +234,7 @@ pub(crate) async fn apply_cache_request(
 /// Apply a cache operation to a shard this broker owns, at `generation`.
 ///
 /// What [`apply_cache_request`] does once routing says the key is local: the
-/// fence, then the store. `fenced` is the
-/// operation's place in the fence if routing entered it.
+/// lease check, then the store.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_local(
     broker: &felix_broker::Broker,
@@ -264,7 +248,6 @@ pub(crate) async fn apply_cache_local(
     lease: Option<&LeaseMint>,
     shard: u32,
     generation: u64,
-    mut fenced: Option<FenceGuard>,
 ) -> anyhow::Result<CacheAnswer> {
     let cache_store = broker.cache();
     let written = ShardKey {
@@ -293,7 +276,6 @@ pub(crate) async fn apply_cache_local(
             return Err(raft::not_open(&written));
         }
         if let Some(answered) = on_raft {
-            drop(fenced);
             let answered = answered.map_err(raft::NotServed::into_anyhow)?;
             let lease = lease.map(|mint| match answered.outcome {
                 Some(ForwardCacheOutcome {
@@ -309,25 +291,20 @@ pub(crate) async fn apply_cache_local(
             });
         }
     }
-    let write = |fenced: &mut Option<FenceGuard>| {
-        fence::enter_or_keep(fenced, ingress, Some(&written), generation).map_err(ClientError::from)
-    };
+    let write = || fence::enter(ingress, Some(&written)).map_err(ClientError::from);
     let writes = !matches!(request, CacheRequest::Get | CacheRequest::GetVersioned);
     let answer = match request {
         CacheRequest::Put { value, ttl_ms } => {
             let ttl = (ttl_ms > 0).then(|| std::time::Duration::from_millis(ttl_ms));
-            let fenced = fence::enter_or_keep(&mut fenced, ingress, Some(&written), generation)
-                .map_err(ClientError::from)?;
+            write()?;
             cache_store
                 .put(tenant_id, namespace, cache, shard, key, value, ttl)
                 .await
                 .map_err(storage)?;
-            drop(fenced);
             CacheAnswer::default()
         }
         CacheRequest::Get => {
-            // A read does not hold the fence, but it follows the lease.
-            drop(fenced);
+            // A read follows the lease.
             refuse_read_on_lapse(ingress)?;
             let value = cache_store
                 .get(tenant_id, namespace, cache, shard, key)
@@ -340,13 +317,11 @@ pub(crate) async fn apply_cache_local(
             }
         }
         CacheRequest::Delete => {
-            let fenced = fence::enter_or_keep(&mut fenced, ingress, Some(&written), generation)
-                .map_err(ClientError::from)?;
+            write()?;
             let removed = cache_store
                 .delete(tenant_id, namespace, cache, shard, key)
                 .await
                 .map_err(storage)?;
-            drop(fenced);
             CacheAnswer {
                 value: removed,
                 outcome: None,
@@ -362,14 +337,13 @@ pub(crate) async fn apply_cache_local(
             // Taken before the write, so a token never outlives the
             // entry the store expires from its own later clock.
             let entry_expires_at = ttl.map(|ttl| felix_common::clock::system_time() + ttl);
-            let fenced = write(&mut fenced)?;
+            write()?;
             let written_if = cache_store
                 .put_if(
                     tenant_id, namespace, cache, shard, key, value, ttl, condition,
                 )
                 .await
                 .map_err(storage)?;
-            drop(fenced);
             let lease = lease.map(|mint| match written_if {
                 felix_storage::ConditionalWrite {
                     applied: true,
@@ -384,12 +358,11 @@ pub(crate) async fn apply_cache_local(
             }
         }
         CacheRequest::DeleteIf { version } => {
-            let fenced = write(&mut fenced)?;
+            write()?;
             let deleted = cache_store
                 .delete_if(tenant_id, namespace, cache, shard, key, version)
                 .await
                 .map_err(storage)?;
-            drop(fenced);
             CacheAnswer {
                 value: None,
                 outcome: Some(outcome(deleted)),
@@ -397,7 +370,6 @@ pub(crate) async fn apply_cache_local(
             }
         }
         CacheRequest::GetVersioned => {
-            drop(fenced);
             refuse_read_on_lapse(ingress)?;
             let found = cache_store
                 .get_versioned(tenant_id, namespace, cache, shard, key)
@@ -423,7 +395,7 @@ pub(crate) async fn apply_cache_local(
         }
     };
     // The write is in the store, but a broker whose lease lapsed since the
-    // fence may already have been replaced by an owner that lacks it.
+    // check may already have been replaced by an owner that lacks it.
     if writes {
         fence::answer_lease(ingress)?;
     }
@@ -453,13 +425,9 @@ pub(crate) async fn apply_counter_op(
     request: CacheRequest,
 ) -> anyhow::Result<Option<i64>> {
     match resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await {
-        CacheRoute::Local {
-            shard,
-            generation,
-            mut fenced,
-        } => {
+        CacheRoute::Local { shard, generation } => {
             let (engine, quorum_timeout) = quorum;
-            // A counter lives on its cache's shard, so it is fenced by it.
+            // A counter lives on its cache's shard, so it is checked against it.
             let shard_key = ShardKey {
                 tenant_id: tenant_id.to_string(),
                 namespace: namespace.to_string(),
@@ -481,7 +449,6 @@ pub(crate) async fn apply_counter_op(
                 return Err(raft::not_open(&shard_key));
             }
             if let Some(answered) = on_raft {
-                drop(fenced);
                 return Ok(answered.map_err(raft::NotServed::into_anyhow)?.sum);
             }
             let Some(counters) = broker.counters() else {
@@ -493,20 +460,16 @@ pub(crate) async fn apply_counter_op(
             };
             match request {
                 CacheRequest::CounterAdd { delta } => {
-                    let fenced =
-                        fence::enter_or_keep(&mut fenced, ingress, Some(&shard_key), generation)
-                            .map_err(ClientError::from)?;
+                    fence::enter(ingress, Some(&shard_key)).map_err(ClientError::from)?;
                     let (sum, _) = counters
                         .add(tenant_id, namespace, cache, shard, key, delta)
                         .await
                         .map_err(storage)?;
-                    drop(fenced);
                     // As for a cache write: see `apply_cache_local`.
                     fence::answer_lease(ingress)?;
                     Ok(Some(sum))
                 }
                 CacheRequest::CounterGet => {
-                    drop(fenced);
                     refuse_read_on_lapse(ingress)?;
                     let sum = counters
                         .get(tenant_id, namespace, cache, shard, key)

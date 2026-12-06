@@ -43,13 +43,11 @@ async fn a_claimed_publish_whose_lease_lapses_before_the_answer_is_not_acknowled
                 handle,
                 shard: Some(leader::stream_key(DURABLE)),
                 generation: leader::GENERATION,
-                fenced: None,
             },
             payloads: vec![Bytes::from_static(b"late")],
             response: Some(response.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         })
         .await;

@@ -293,7 +293,7 @@ fence and its tests are in `services/felix-broker-service/src/shards/lifecycle/f
 
 ## Tuning
 
-The move limits, move timeouts and fence settings of 0.7 are retired; see [Retired variables](/reference/environment-variables/#retired-variables).
+The move limits, move timeouts and fence settings of 0.7 are retired; see [Retired settings](/release-notes/upgrading-to-0-8/#retired-settings).
 
 | Setting | Default | Effect |
 | --- | --- | --- |

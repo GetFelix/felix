@@ -82,6 +82,7 @@ pub mod log;
 pub mod metadata_store;
 pub mod metrics_names;
 pub mod open_files;
+pub mod panic_guard;
 #[cfg(feature = "raft")]
 pub mod raft_copy;
 #[cfg(feature = "raft")]

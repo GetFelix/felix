@@ -8,7 +8,7 @@ use super::*;
 #[tokio::test]
 async fn an_owned_shard_resolves() {
     let broker = broker_with_stream().await;
-    let ingress = ingress_for("broker-a", true);
+    let ingress = served_ingress_for("broker-a");
     let mut cache = HashMap::default();
     let mut key = String::new();
 
@@ -39,7 +39,7 @@ async fn an_owned_shard_resolves() {
 #[tokio::test]
 async fn a_shard_owned_elsewhere_is_forwarded_not_served_locally() {
     let broker = broker_with_stream().await;
-    let ingress = ingress_for("broker-b", false);
+    let ingress = ingress_for("broker-b");
     let mut cache = HashMap::default();
     let mut key = String::new();
 
@@ -69,7 +69,7 @@ async fn a_shard_owned_elsewhere_is_forwarded_not_served_locally() {
 #[tokio::test]
 async fn an_owned_but_unopened_shard_is_refused() {
     let broker = broker_with_stream().await;
-    let ingress = ingress_for("broker-a", false);
+    let ingress = ingress_for("broker-a");
     let mut cache = HashMap::default();
     let mut key = String::new();
 
@@ -102,7 +102,7 @@ async fn an_owned_but_unopened_shard_is_refused() {
 /// A subscribe to a shard nobody can serve names the reason, not only prose.
 #[tokio::test]
 async fn an_unservable_subscribe_is_shard_unavailable() {
-    let ingress = ingress_for("broker-a", false);
+    let ingress = ingress_for("broker-a");
     let answer = crate::serving::quic::handlers::redirect::redirect_for(
         Some(&ingress),
         None,
@@ -132,7 +132,7 @@ async fn an_unservable_subscribe_is_shard_unavailable() {
 #[tokio::test]
 async fn losing_a_shard_takes_effect_without_waiting_for_the_cache() {
     let broker = broker_with_stream().await;
-    let ingress = ingress_for("broker-a", true);
+    let ingress = served_ingress_for("broker-a");
     let mut cache = HashMap::default();
     let mut key = String::new();
 
@@ -160,7 +160,7 @@ async fn losing_a_shard_takes_effect_without_waiting_for_the_cache() {
 
     // The shard moves away. The stream handle is still cached and valid, so
     // only the gate can notice.
-    let moved = ingress_for("broker-b", false);
+    let moved = served_ingress_for("broker-b");
     assert!(
         matches!(
             resolve_route(
@@ -250,12 +250,7 @@ async fn a_raft_shard_led_here_resolves_without_the_broker_lease() {
     .await;
 
     match route {
-        PublishRoute::Local {
-            generation, fenced, ..
-        } => {
-            assert_eq!(generation, term);
-            assert!(fenced.is_none(), "a Raft write entered the hybrid's fence");
-        }
+        PublishRoute::Local { generation, .. } => assert_eq!(generation, term),
         other => panic!("a Raft leader must take the publish: {other:?}"),
     }
     EngineShards::shutdown(&*shards).await;

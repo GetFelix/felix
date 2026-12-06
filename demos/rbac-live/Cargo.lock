@@ -1106,6 +1106,7 @@ dependencies = [
  "crc",
  "crc32fast",
  "felix-common",
+ "futures-util",
  "io-uring",
  "libc",
  "metrics",

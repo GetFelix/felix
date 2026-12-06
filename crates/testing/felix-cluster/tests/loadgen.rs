@@ -53,19 +53,51 @@ async fn run_loadgen(cluster: &Cluster, args: &[&str]) -> Result<(String, String
         .arg("--environment")
         .arg("local-harness")
         .args(args);
-    let output = tokio::time::timeout(RUN_LIMIT, command.output())
-        .await
-        .map_err(|_| anyhow!("felix-loadgen did not finish in {RUN_LIMIT:?}: {args:?}"))?
-        .context("run felix-loadgen")?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().context("spawn felix-loadgen")?;
+    // Drained beside the wait, so a kill on the limit still leaves what it
+    // printed.
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let waited = tokio::time::timeout(RUN_LIMIT, child.wait()).await;
+    // Killed unless it exited on its own, so the drains below end even when
+    // the wait itself failed.
+    if !matches!(waited, Ok(Ok(_))) {
+        let _ = child.kill().await;
+    }
+    let stdout = out.await.unwrap_or_default();
+    let stderr = err.await.unwrap_or_default();
+    let status = match waited {
+        Ok(status) => status.context("wait for felix-loadgen")?,
+        Err(_) => {
+            return Err(anyhow!(
+                "felix-loadgen did not finish in {RUN_LIMIT:?}: {args:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+        }
+    };
+    if !status.success() {
         return Err(anyhow!(
             "felix-loadgen failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            output.status,
+            status,
         ));
     }
     Ok((stdout, stderr))
+}
+
+/// Everything a child pipe yields until it closes.
+fn drain<R>(pipe: Option<R>) -> tokio::task::JoinHandle<String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut bytes).await;
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
 }
 
 /// The one JSON line a run must emit, parsed.

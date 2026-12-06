@@ -1105,3 +1105,20 @@ async fn a_reader_between_an_appends_stores_sees_one_tail() {
     assert_eq!(RaftStore::tail_offset_now(&store), 3);
     store.inner.tail.store(3, Ordering::Release);
 }
+
+/// **A restore between a move's stores checks against one base and tail.**
+/// `moved` stores the base atomic before the lock-held triple, so a reader
+/// can land in between; the pre-check must not pair the new base with the
+/// old tail and refuse a point the log still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_between_a_moves_stores_checks_one_base() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 3).await;
+    // The state `moved` leaves for a moment: a new base is out, the triple
+    // is not yet.
+    store.inner.base.store(2, Ordering::Release);
+    let restored = store.restore_to(1, None, None).await;
+    store.inner.base.store(0, Ordering::Release);
+    restored.expect("point 1 is inside the log");
+}

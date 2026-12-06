@@ -1,0 +1,1 @@
+The write fence's gates, the servable set and the shard guard are deleted: nothing opened them on a cluster member, so a write that reached them was always refused. `GET /backup/offsets` no longer carries an always-empty `skipped` list.

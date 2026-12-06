@@ -147,7 +147,7 @@ Connections").
     on the least-loaded connection, and kept. Shards past the cap use the
     pool. Only with `hash_stream`. A plain `Connection` learns a stream's width
     from the broker on its first keyed publish to it; a `Client`
-    already knows it. Against a broker with `FEATURE_PUBLISH_WIDTH` the
+    already knows it. The
     width is declared ahead of keyed batches and checked by the broker, and
     asked again every 5 s, so a stream created again at another width is
     picked up.
