@@ -831,22 +831,22 @@ pub struct BackupMember {
     pub end_term: Option<u64>,
 }
 
-/// Shards an engine other than the hybrid runs on this broker.
+/// Shards the Raft engine runs on this broker.
 ///
-/// No method has a default: a wrapper such as `EngineMatch` that left one
-/// out would answer for the engine it wraps with nothing, and the caller
-/// could not tell that from an engine with nothing to say.
+/// [`RaftShards`](crate::shards::raft::RaftShards) is the only engine; the
+/// trait exists so the routing feed and the handlers' tests can stand in a
+/// small fake. Only `take` has no default: every other method answers "this
+/// engine has nothing to say", which a fake overrides where a test varies it.
 pub trait EngineShards: Send + Sync {
     /// Take this engine's shards out of `assignments` and bring its members
-    /// here in line with them. What is left is the hybrid's. Returns every
-    /// shard taken with its stream's key mapping, whether or not this
-    /// broker holds a member of it.
+    /// here in line with them. What is left is the in-memory streams'.
+    /// Returns every shard taken with its stream's key mapping, whether or
+    /// not this broker holds a member of it.
     ///
-    /// The feed calls it first in every pass, so the hybrid lifecycle, its
-    /// replica handler and the routes never see a shard taken here: one
-    /// shard is never opened by two engines. The routing table still learns
-    /// the taken streams' width and key mapping, which every broker answers
-    /// clients with and maps keys by.
+    /// The feed calls it first in every pass, so the lifecycle, its replica
+    /// handler and the routes never see a shard taken here. The routing
+    /// table still learns the taken streams' width and key mapping, which
+    /// every broker answers clients with and maps keys by.
     fn take<'a>(
         &'a self,
         assignments: &'a mut HashMap<ShardKey, crate::shards::watch::ShardAssignment>,
@@ -861,7 +861,10 @@ pub trait EngineShards: Send + Sync {
         &self,
         key: &ShardKey,
         nodes: &dyn Fn(&str) -> Option<SocketAddr>,
-    ) -> Option<Dispatch>;
+    ) -> Option<Dispatch> {
+        let _ = (key, nodes);
+        None
+    }
 
     /// The other broker the member of `key` here follows as its group's
     /// elected leader, for a client that connects to the leader itself
@@ -869,37 +872,58 @@ pub trait EngineShards: Send + Sync {
     /// filtered by whether this broker may forward there or knows its
     /// address, and never a hop through a broker that only knows the leader.
     /// `None` when no member here follows another broker.
-    fn elected_leader(&self, key: &ShardKey) -> Option<String>;
+    fn elected_leader(&self, key: &ShardKey) -> Option<String> {
+        let _ = key;
+        None
+    }
 
     /// Whether `key`'s subscribers and readers are served on this broker
     /// although it does not lead the shard: from the engine's log, up to
     /// what the engine committed here.
-    fn serves_reads(&self, key: &ShardKey) -> bool;
+    fn serves_reads(&self, key: &ShardKey) -> bool {
+        let _ = key;
+        false
+    }
 
     /// Whether this broker holds a member of `key`'s group. A broker with
     /// none routes by placement alone.
-    fn holds(&self, key: &ShardKey) -> bool;
+    fn holds(&self, key: &ShardKey) -> bool {
+        let _ = key;
+        false
+    }
 
     /// Whether this broker leads `key` but no majority answered it lately.
     /// Its commit index has stopped, so it serves no reader.
-    fn leads_unheard(&self, key: &ShardKey) -> bool;
+    fn leads_unheard(&self, key: &ShardKey) -> bool {
+        let _ = key;
+        false
+    }
 
     /// Whether this broker holds a member of `key` that hears no leader while
     /// placement names only other brokers. Requests for it are routed by
     /// placement, as on a broker that holds no member.
-    fn placed_elsewhere(&self, key: &ShardKey) -> bool;
+    fn placed_elsewhere(&self, key: &ShardKey) -> bool {
+        let _ = key;
+        false
+    }
 
     /// Every member this engine runs here, for a backup point: its term, and
     /// its committed end while it leads and serves that term.
-    fn backup_members(&self) -> Vec<BackupMember>;
+    fn backup_members(&self) -> Vec<BackupMember> {
+        Vec::new()
+    }
 
     /// Hands over the feed's wake, for an engine that learns something
     /// between passes that the next pass must act on.
-    fn wake_with(&self, wake: Arc<tokio::sync::Notify>);
+    fn wake_with(&self, wake: Arc<tokio::sync::Notify>) {
+        let _ = wake;
+    }
 
     /// Hands over the broker's lease, whose heartbeats bring the
     /// assignment feed's head.
-    fn follow_lease(&self, lease: Arc<crate::cluster::lease::LeaseState>);
+    fn follow_lease(&self, lease: Arc<crate::cluster::lease::LeaseState>) {
+        let _ = lease;
+    }
 
     /// Serve the in-memory stream shards in `assignments`, every one of
     /// this pass's feed, and close any other it serves. Called every pass.
@@ -935,12 +959,16 @@ pub trait EngineShards: Send + Sync {
     /// Called after each [`Self::take`] with the view it was given: the
     /// instant the request that fetched it started, and the feed sequence
     /// it reached.
-    fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>);
+    fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>) {
+        let _ = (as_of, checkpoint);
+    }
 
     /// Stop every member and close its log. The broker calls it once, when
     /// it stops, before storage is flushed. False when a log failed to
     /// close, here or earlier, so the stop may have left it unsynced.
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(std::future::ready(true))
+    }
 }
 
 /// The cluster state one task keeps in step. Grouped because they are only ever

@@ -582,36 +582,12 @@ pub(super) fn write_alone_reforms<L: ControlPlaneLink>(
     }));
 }
 
-/// Put the engine check in front of `shards` and route by the result: a
-/// durable stream shard placed with a peer on the other engine is refused
-/// here, whichever engine this broker runs. Call it before the routing feed
-/// starts. A broker outside a cluster has no peer to disagree with.
-pub(super) fn match_engines(
-    config: &BrokerConfig,
-    cluster: &Option<ShardState>,
-    peers: &Option<Arc<PeerPool>>,
-    broker: &Arc<Broker>,
-    engine: &Arc<shard_routing::StreamEngine>,
-    raft: bool,
-    mut shards: RaftShards,
-) -> RaftShards {
-    if let (Some(membership), Some(pool), Some((router, _, _))) =
-        (&config.membership, peers, cluster)
-    {
-        let router = Arc::clone(router);
-        shards.engine_shards = Some(crate::shards::engine_match::EngineMatch::new(
-            Arc::clone(broker),
-            Arc::clone(pool),
-            Arc::new(move |broker: &str| router.node_addr(broker)),
-            membership.node_id.clone(),
-            raft,
-            shards.engine_shards.take(),
-        ));
-    }
+/// Route the shards `shards` runs by what it says. Call it before the
+/// routing feed starts.
+pub(super) fn route_engine_shards(engine: &Arc<shard_routing::StreamEngine>, shards: &RaftShards) {
     if let (Some(ingress), Some(engine_shards)) = (engine.serving(), &shards.engine_shards) {
         ingress.set_engine_shards(Arc::clone(engine_shards));
     }
-    shards
 }
 
 /// Bind and serve the broker-internal listener, when this broker is in a

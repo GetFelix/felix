@@ -230,8 +230,9 @@ covers puts, deletes and counter adds.
 A `Quorum` operation that cannot reach a majority in time fails with
 `quorum_timeout`, and one whose owner loses the shard mid-operation fails with
 `leadership_lost`. Neither means the write failed. The broker just cannot
-vouch for it, so retry. An owner whose lease has lapsed refuses operations with
-`shard_unavailable`.
+vouch for it, so retry. A member that does not lead the shard refuses
+operations with `shard_unavailable` (reason `not_ready`) until a leader is
+known.
 
 A `Quorum` read on a Raft shard confirms leadership with a read-index round
 answered by a majority, which makes the read linearizable without clocks.

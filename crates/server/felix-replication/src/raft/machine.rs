@@ -35,6 +35,7 @@ use tokio::sync::{Semaphore, watch};
 use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
 use super::codec::{ShardCodec, StoredMembership, invalid};
 use super::commit::{Commits, Holds, OpenBatch, Skips};
+use super::offsets;
 use super::stream_snapshot::StreamSnapshot;
 use super::types::{Applied, CondPlace, ShardTypes};
 use crate::ShardKind;
@@ -235,23 +236,24 @@ async fn open_batch(
     let (Some(log), Some(applied)) = (log, applied) else {
         return Ok(None);
     };
-    let end = applied.index + 1;
+    let end = offsets::after(applied.index);
+    // The applied entry's record, which is the one just below `end`.
+    let at = end - 1;
     let last = log
         .read_range_with_trims(ReadRange {
-            start: applied.index.max(log.base_offset()),
+            start: at.max(log.base_offset()),
             max_bytes: 1,
         })
         .await
         .map_err(io::Error::other)?;
     let Some(RecordMark::CondPiece(piece)) = last
         .first()
-        .filter(|record| record.offset == applied.index)
+        .filter(|record| record.offset == at)
         .map(|record| record.mark)
     else {
         return Ok(None);
     };
-    let from = applied
-        .index
+    let from = at
         .saturating_sub(u64::from(piece.position))
         .max(log.base_offset());
     let mut records = Vec::new();
@@ -616,7 +618,7 @@ async fn fold_through(
         return cpu(move || cache.cut().snapshot()).await;
     }
     let cuts = log
-        .forgotten_cuts_from(gap_end.index + 1)
+        .forgotten_cuts_from(offsets::after(gap_end.index))
         .await
         .map_err(io::Error::other)?;
     let purge = log
@@ -933,7 +935,7 @@ impl Builder {
 /// installed, never only the bytes it was sent: a member that installs from
 /// it skips the trim records too.
 async fn stream_data(log: &FrameStore, state: &State, groups: GroupTable) -> io::Result<Bytes> {
-    let base = state.last_applied.map_or(0, |id| id.index + 1);
+    let base = state.last_applied.map_or(0, |id| offsets::after(id.index));
     let cuts = log
         .forgotten_cuts_from(base)
         .await
@@ -1300,7 +1302,7 @@ impl Machine {
                     }
                     .encode();
                 }
-                let base = meta.last_log_id.map_or(0, |id| id.index + 1);
+                let base = meta.last_log_id.map_or(0, |id| offsets::after(id.index));
                 log.remember_forgotten_cuts(base, cuts)
                     .await
                     .map_err(io::Error::other)?;

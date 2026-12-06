@@ -1878,9 +1878,7 @@ async fn metric(cluster: &Cluster, node: &str, series: &str) -> f64 {
 /// brokers comes back with `FELIX_SHARD_ENGINE=hybrid` and an empty disk, as
 /// an old manifest would start a replaced broker. The hybrid was removed, so
 /// the broker exits before it opens anything and says why, and the Raft pair
-/// keeps serving the shard. (Brokers of an older build, under a control plane
-/// with no identity route, refuse each other instead:
-/// `shards/engine_match.rs`.)
+/// keeps serving the shard.
 #[tokio::test]
 #[serial]
 async fn a_broker_asked_for_the_hybrid_is_refused_at_start() {
@@ -3773,14 +3771,23 @@ fn a_counter_add_applied_twice_is_seen_in_its_sum() {
 #[tokio::test]
 #[serial]
 async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
+    if !opted_in() {
+        return;
+    }
+    // A write the brokers never answer would hold the join below forever,
+    // and the job would time out with no broker logs. Fail instead.
+    tokio::time::timeout(Duration::from_secs(12 * 60), hand_over_keeps_every_kind())
+        .await
+        .expect("the hand-over test finished");
+}
+
+async fn hand_over_keeps_every_kind() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use felix_controlplane_service::model::ShardKind;
 
     const GROUP: &str = "workers";
-    if !opted_in() {
-        return;
-    }
+    let began = std::time::Instant::now();
     let converged_within = Duration::from_secs(180);
     let config = ClusterConfig {
         nodes: 3,
@@ -3829,6 +3836,7 @@ async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         for to in [&others[0], &others[1], &others[0], &first] {
             lead_both(&cluster, to, converged_within).await;
+            eprintln!("{:?}: both shards led by {to}", began.elapsed());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         stop.store(true, Ordering::Release);
@@ -3842,6 +3850,7 @@ async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
         }
         consumed
     };
+    eprintln!("{:?}: writes and hand-overs start", began.elapsed());
     let ((), cache_a, cache_b, adds_a, adds_b, jobs, mut consumed) = tokio::join!(
         mover,
         cache_writes_until(&cluster, &nodes[0], &stop),
@@ -3851,6 +3860,7 @@ async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
         publish_jobs_until(&cluster, &nodes[0], &stop),
         consumer,
     );
+    eprintln!("{:?}: writes stopped", began.elapsed());
     let caches = [&cache_a, &cache_b];
     let adds = [&adds_a, &adds_b];
     println!(
@@ -3880,6 +3890,7 @@ async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
     }
     assert!(!jobs.acked.is_empty(), "no publish was acknowledged");
 
+    eprintln!("{:?}: cache reads start", began.elapsed());
     let reader = &nodes[2];
     let read = |key: String| {
         let cluster = &cluster;
@@ -3915,6 +3926,7 @@ async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
         }
     }
 
+    eprintln!("{:?}: counter reads start", began.elapsed());
     let mut by_key: BTreeMap<&str, Vec<(u32, bool)>> = BTreeMap::new();
     for counted in adds {
         for (key, digit, acked) in &counted.adds {
@@ -3949,6 +3961,7 @@ async fn a_raft_hand_over_keeps_every_kind_of_acknowledged_write() {
         }
     }
 
+    eprintln!("{:?}: finishing the group", began.elapsed());
     // Finish what the consumer had not got to, the claims of polls in doubt
     // once they lapse. Every acknowledged publish is finished once.
     let deadline =

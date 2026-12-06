@@ -30,6 +30,7 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
+use super::offsets;
 use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
@@ -246,21 +247,22 @@ impl From<CommitError> for Unacknowledged {
 /// Where a batch's first and last record are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Span {
-    pub(crate) first: LogPoint,
-    pub(crate) last: LogPoint,
+    pub(crate) first: WrittenPoint,
+    pub(crate) last: WrittenPoint,
 }
 
 impl Span {
     /// Where a batch of `records` landed, if this is one run of that many
     /// entries of one term. Anything else is not the batch as proposed.
-    fn written(self, records: u64) -> Result<Written, CommitError> {
+    pub(super) fn written(self, records: u64) -> Result<Written, CommitError> {
         let Self { first, last } = self;
+        let (first, last) = (first.point, last.point);
         if first.term != last.term || last.index.checked_sub(first.index) != Some(records - 1) {
             tracing::error!(?first, ?last, records, "a proposed batch is not one run");
             return Err(lost(UNKNOWN));
         }
         Ok(Written {
-            end: last.index + 1,
+            end: self.last.next_offset,
             generation: last.term,
         })
     }
@@ -268,7 +270,7 @@ impl Span {
     /// One past the furthest record reported written, whether or not the
     /// span is one run.
     fn end(self) -> u64 {
-        self.first.index.max(self.last.index) + 1
+        self.first.next_offset.max(self.last.next_offset)
     }
 }
 
@@ -864,7 +866,7 @@ pub(super) async fn write(
 /// decides. With `expected` 0 no entry can land there: term 0 is never a
 /// leader's, so nothing matches.
 pub(super) fn expected_last(term: u64, expected: u64) -> LogIdOf<ShardTypes> {
-    match expected.checked_sub(1) {
+    match offsets::entry_below(expected) {
         Some(index) => LogIdOf::<ShardTypes>::new(term.into(), index),
         None => LogIdOf::<ShardTypes>::new(0_u64.into(), 0),
     }
@@ -995,7 +997,7 @@ pub(crate) struct Respond<T> {
     at: usize,
     /// What openraft's answer, or none, says of the record. Takes the
     /// call's `bound`.
-    outcome: fn(Option<T>, bool) -> Result<LogPoint, CommitError>,
+    outcome: fn(Option<T>, bool) -> Result<WrittenPoint, CommitError>,
     done: bool,
 }
 
@@ -1055,7 +1057,7 @@ impl<T> Drop for Respond<T> {
 
 /// What a batch's records have been answered so far.
 struct Tally {
-    entries: Vec<Option<Result<LogPoint, CommitError>>>,
+    entries: Vec<Option<Result<WrittenPoint, CommitError>>>,
     left: usize,
     bound: bool,
     to: Option<oneshot::Sender<Result<Span, Unacknowledged>>>,
@@ -1066,13 +1068,18 @@ struct Tally {
 fn write_outcome(
     result: Option<ClientWriteResult<ShardTypes>>,
     bound: bool,
-) -> Result<LogPoint, CommitError> {
+) -> Result<WrittenPoint, CommitError> {
     match result {
         Some(Ok(applied)) => {
             felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-            Ok(LogPoint {
-                term: **applied.log_id.committed_leader_id(),
-                index: applied.log_id.index,
+            // An applied answer names the entry's id only, so its next
+            // offset comes from the index.
+            Ok(WrittenPoint {
+                point: LogPoint {
+                    term: **applied.log_id.committed_leader_id(),
+                    index: applied.log_id.index,
+                },
+                next_offset: offsets::after(applied.log_id.index),
             })
         }
         // Refused before anything was appended: openraft answers an
@@ -1093,7 +1100,7 @@ fn write_outcome(
                 ..
             },
         ))) => Err(CommitError::OffsetMismatch {
-            tail: actual.index + 1,
+            tail: offsets::after(actual.index),
         }),
         Some(Err(ClientWriteError::PreconditionFailed(_))) => Err(lost(NO_TERM)),
         Some(Err(_)) => Err(lost(DISCARDED)),
@@ -1103,7 +1110,7 @@ fn write_outcome(
 
 /// Note one record's answer, and once every record of the batch has one,
 /// tell the batch.
-fn settle_write(tally: &mut Tally, at: usize, applied: Result<LogPoint, CommitError>) {
+fn settle_write(tally: &mut Tally, at: usize, applied: Result<WrittenPoint, CommitError>) {
     let Some(slot @ None) = tally.entries.get_mut(at) else {
         return;
     };
@@ -1122,14 +1129,14 @@ fn settle_write(tally: &mut Tally, at: usize, applied: Result<LogPoint, CommitEr
 
 /// A batch's answer from its records', in the order they went in.
 fn told(
-    entries: impl Iterator<Item = Result<LogPoint, CommitError>>,
+    entries: impl Iterator<Item = Result<WrittenPoint, CommitError>>,
 ) -> Result<Span, Unacknowledged> {
     let mut span: Result<Option<Span>, CommitError> = Ok(None);
     // One past the last record of the batch openraft applied.
     let mut written_end = None;
     for applied in entries {
         if let Ok(at) = &applied {
-            written_end = Some(at.index + 1);
+            written_end = Some(at.next_offset);
         }
         span = match (span, applied) {
             (Err(err), _) | (Ok(_), Err(err)) => Err(err),
@@ -1228,11 +1235,16 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send
         }
     }
     let written = async {
-        let last = last.await?.point;
+        let last = last.await?;
         let first = match first {
-            Some(first) => first.await?.point,
+            Some(first) => first.await?,
             None => last,
         };
+        debug_assert_eq!(
+            last.next_offset,
+            offsets::after(last.point.index),
+            "an entry takes one offset"
+        );
         Some(Span { first, last })
     };
     let span = tokio::select! {
@@ -1275,7 +1287,7 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send
     }
     // A later term at the flushed position means another leader wrote
     // there, and whether this batch is still under it is not known here.
-    let last = span.last;
+    let last = span.last.point;
     let flushed = async {
         let reached = |at: &LogPositions| {
             at.flushed.filter(|flushed| {
