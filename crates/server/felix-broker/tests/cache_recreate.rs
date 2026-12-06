@@ -322,7 +322,6 @@ async fn a_delete_cut_short_is_finished_at_start() {
         stream: CACHE.into(),
         incarnation: 6,
         retiring: true,
-        shards: None,
         deleted: Some(6),
     };
     store(&broker).write_marker(&pending).await.expect("marker");

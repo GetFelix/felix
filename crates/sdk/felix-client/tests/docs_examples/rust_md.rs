@@ -1626,7 +1626,7 @@ mod when_an_event_was_written_and_replaying_from_a_time_1 {
     }
 }
 
-/// rust/subscribing.md line 145: "Reading a range and stopping", block 1.
+/// rust/subscribing.md line 144: "Reading a range and stopping", block 1.
 mod reading_a_range_and_stopping_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1651,7 +1651,7 @@ mod reading_a_range_and_stopping_1 {
     }
 }
 
-/// rust/subscribing.md line 174: "Subscribing to a range", block 1.
+/// rust/subscribing.md line 172: "Subscribing to a range", block 1.
 mod subscribing_to_a_range_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1675,7 +1675,7 @@ mod subscribing_to_a_range_1 {
     }
 }
 
-/// rust/subscribing.md line 208: "Offsets are how you notice a drop", block 1.
+/// rust/subscribing.md line 206: "Offsets are how you notice a drop", block 1.
 mod offsets_are_how_you_notice_a_drop_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1699,7 +1699,7 @@ mod offsets_are_how_you_notice_a_drop_1 {
     }
 }
 
-/// rust/subscribing.md line 232: "A consumer that survives a restart", block 1.
+/// rust/subscribing.md line 230: "A consumer that survives a restart", block 1.
 mod a_consumer_that_survives_a_restart_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1761,7 +1761,7 @@ mod a_consumer_that_survives_a_restart_1 {
     }
 }
 
-/// rust/subscribing.md line 289: "Where a subscription joined", block 1.
+/// rust/subscribing.md line 287: "Where a subscription joined", block 1.
 mod where_a_subscription_joined_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1776,7 +1776,7 @@ mod where_a_subscription_joined_1 {
     }
 }
 
-/// rust/subscribing.md line 322: "When a shard moves", block 1.
+/// rust/subscribing.md line 320: "When a shard moves", block 1.
 mod when_a_shard_moves_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1797,7 +1797,7 @@ mod when_a_shard_moves_1 {
     }
 }
 
-/// rust/subscribing.md line 350: "When a subscription falls behind", block 1.
+/// rust/subscribing.md line 348: "When a subscription falls behind", block 1.
 mod when_a_subscription_falls_behind_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1829,7 +1829,7 @@ mod when_a_subscription_falls_behind_1 {
     }
 }
 
-/// rust/subscribing.md line 382: "Multiple Subscriptions", block 1.
+/// rust/subscribing.md line 380: "Multiple Subscriptions", block 1.
 mod multiple_subscriptions_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1865,7 +1865,7 @@ mod multiple_subscriptions_1 {
     }
 }
 
-/// rust/subscribing.md line 415: "Async Event Processing", block 1.
+/// rust/subscribing.md line 413: "Async Event Processing", block 1.
 mod async_event_processing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1895,7 +1895,7 @@ mod async_event_processing_1 {
     }
 }
 
-/// rust/subscribing.md line 441: "Subscription Lifecycle", block 1.
+/// rust/subscribing.md line 439: "Subscription Lifecycle", block 1.
 mod subscription_lifecycle_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

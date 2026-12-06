@@ -1619,7 +1619,7 @@ async fn under_joint_fence_a_ballot_floor_waits_for_every_member() {
 /// with or without `joint_fence`; below it only without.
 #[test]
 fn a_ballot_floor_is_carried_from_the_level_its_fence_needs() {
-    use super::honoured_at_least;
+    use crate::store::propose::honoured_at_least;
     assert_eq!(honoured_at_least(8, PREVIOUS_GENERATION_LEVEL, true), 8);
     assert_eq!(honoured_at_least(8, PREVIOUS_GENERATION_LEVEL - 1, true), 0);
     assert_eq!(honoured_at_least(8, REFUSED_BALLOT_LEVEL, false), 8);
@@ -2966,15 +2966,15 @@ fn a_cache_proposal_always_flags_its_entry() {
         incarnation: 0,
         ..proposed.clone()
     };
-    assert!(RaftStore::caches_decide_at(
+    assert!(crate::store::propose::caches_decide_at(
         13,
         std::slice::from_ref(&proposed)
     ));
-    assert!(!RaftStore::caches_decide_at(
+    assert!(!crate::store::propose::caches_decide_at(
         13,
         std::slice::from_ref(&unproposed)
     ));
-    assert!(RaftStore::caches_decide_at(
+    assert!(crate::store::propose::caches_decide_at(
         14,
         std::slice::from_ref(&unproposed)
     ));
@@ -4425,4 +4425,25 @@ async fn a_refresh_refused_for_the_level_is_a_conflict_and_keeps_the_token() {
     version.store(59, std::sync::atomic::Ordering::SeqCst);
     store.handle.forget_reported_versions();
     refresh_chain(&state, presented).await;
+}
+
+/// A standalone store and a one-member group end in the same state after the
+/// same writes: both run the one apply function.
+#[tokio::test]
+async fn a_group_and_a_standalone_store_apply_the_same_writes_alike() {
+    use crate::store::contract::parity::{comparable_state, run_write_sequence};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let group = single_node_store(dir.path()).await;
+    let alone = InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    });
+    let from_group = run_write_sequence(group.as_ref()).await;
+    let from_alone = run_write_sequence(&alone).await;
+    assert_eq!(from_group, from_alone);
+    assert_eq!(
+        comparable_state(group.as_ref()).await,
+        comparable_state(&alone).await
+    );
 }

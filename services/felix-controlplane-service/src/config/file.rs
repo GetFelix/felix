@@ -128,7 +128,7 @@ impl ControlPlaneConfig {
             config.region_id = value;
         }
         if let Some(value) = override_cfg.shard_engine {
-            config.shard_engine = value.parse()?;
+            super::shard_engine::refuse_retired_shard_engine(&value)?;
         }
         if let Some(value) = override_cfg.changes_limit {
             config.changes_limit = value;

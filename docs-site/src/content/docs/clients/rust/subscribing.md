@@ -131,8 +131,7 @@ let replay = client
 The answer is the first record on that shard appended at or after the time,
 or the oldest record when the time is older than all of them. Times come from
 the leading broker's clock, so the search is exact while that clock only moves
-forward, and close otherwise. `client.supports_offset_for_time()` tells you
-whether the broker answers it. `Client::offset_for_time` asks whichever broker
+forward, and close otherwise. `Client::offset_for_time` asks whichever broker
 leads the shard, following redirects. The [Python](/clients/python/#replay-from-an-offset-or-a-time) and
 [TypeScript](/clients/typescript/#replay-from-an-offset-or-a-time) bindings wrap it.
 
@@ -162,8 +161,7 @@ Continue from `next_offset`, not the last offset plus one, since offsets
 that hold no record are passed over. A page holds at most `max_records` (`0`
 for the broker's cap), and the broker also caps its size. A start below what
 retention kept, or past the tail, fails with `SubscribeCursorError`.
-`Client::read` does the same against whichever broker leads the shard,
-and `client.supports_read()` tells you whether the broker answers it.
+`Client::read` does the same against whichever broker leads the shard.
 
 ### Subscribing to a range
 

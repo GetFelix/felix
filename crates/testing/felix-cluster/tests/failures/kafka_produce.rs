@@ -358,6 +358,50 @@ async fn kafka_fetch_and_list_offsets_hold_through_a_failover() {
     cluster.shutdown().await;
 }
 
+/// **A Kafka fetch sent to a follower of a Raft shard is refused, and the
+/// leader serves it.** Felix does not serve fetches from followers: the
+/// client is told `NOT_LEADER_OR_FOLLOWER` and goes to the leader Metadata
+/// names, even when the follower already holds every record. The records are
+/// replicated first, so a refusal is the broker's decision and not a lagging
+/// log.
+#[serial]
+#[tokio::test]
+async fn a_kafka_fetch_to_a_follower_of_a_raft_shard_is_sent_to_the_leader() {
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![StreamSpec::quorum(STREAM, 1, 3)],
+        kafka: true,
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    let topic = format!("{}.{STREAM}", cluster.namespace);
+    let nodes = cluster.node_ids();
+
+    let leader = super::raft::leader_among(&cluster, &nodes).await;
+    let mut producer = Producer::connect(&cluster, &leader, &topic).await;
+    let first = producer.send_ok(0).await;
+    producer.send_ok(1).await;
+    wait_until_replicated(&cluster, &leader).await;
+
+    let follower = nodes
+        .iter()
+        .find(|node| **node != leader)
+        .expect("follower");
+    let mut reader = Producer::connect(&cluster, follower, &topic).await;
+    assert_eq!(
+        reader.fetch_error(first).await,
+        NOT_LEADER_OR_FOLLOWER,
+        "a follower served a fetch"
+    );
+    assert_eq!(
+        producer.fetch_until_served(first).await.len(),
+        2,
+        "the leader serves the same fetch"
+    );
+    cluster.shutdown().await;
+}
+
 /// A Kafka connection speaking as one idempotent producer.
 struct Producer {
     stream: TcpStream,
@@ -508,27 +552,36 @@ impl Producer {
         }
     }
 
+    fn fetch_request(&self, offset: i64) -> FetchRequest {
+        FetchRequest::default()
+            .with_max_wait_ms(500)
+            .with_min_bytes(0)
+            .with_max_bytes(1 << 24)
+            .with_session_epoch(-1)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_string(self.topic.clone())))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(offset)
+                            .with_partition_max_bytes(1 << 20),
+                    ]),
+            ])
+    }
+
+    /// The error code of one fetch from `offset`, with no retry.
+    async fn fetch_error(&mut self, offset: i64) -> i16 {
+        let response = self.call(&self.fetch_request(offset), 11).await;
+        response.responses[0].partitions[0].error_code
+    }
+
     /// Records from `offset` on, as `(offset, value)`, retried while the
     /// broker is still taking the shard on.
     async fn fetch_until_served(&mut self, offset: i64) -> Vec<(i64, String)> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let request = FetchRequest::default()
-                .with_max_wait_ms(500)
-                .with_min_bytes(0)
-                .with_max_bytes(1 << 24)
-                .with_session_epoch(-1)
-                .with_topics(vec![
-                    FetchTopic::default()
-                        .with_topic(TopicName(StrBytes::from_string(self.topic.clone())))
-                        .with_partitions(vec![
-                            FetchPartition::default()
-                                .with_partition(0)
-                                .with_fetch_offset(offset)
-                                .with_partition_max_bytes(1 << 20),
-                        ]),
-                ]);
-            let response = self.call(&request, 11).await;
+            let response = self.call(&self.fetch_request(offset), 11).await;
             let partition = &response.responses[0].partitions[0];
             if partition.error_code == 0 {
                 let Some(bytes) = partition.records.clone().filter(|b| !b.is_empty()) else {

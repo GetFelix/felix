@@ -12,6 +12,7 @@ pub(crate) mod incarnations;
 pub(crate) mod mounts;
 pub(crate) mod nodes;
 pub(crate) mod pagination;
+pub(crate) mod parity;
 pub(crate) mod placement;
 pub(crate) mod placement_acks;
 pub(crate) mod raft_floors;

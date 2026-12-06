@@ -98,17 +98,12 @@ impl Broker {
         incarnation: u64,
     ) -> Result<()> {
         let key = StreamKey::new(tenant_id, namespace, stream);
-        let shards = match self.stream_marker(&key).await? {
-            MarkerRead::Valid(marker) => marker.shards,
-            _ => None,
-        };
         self.write_marker(&StreamMarker {
             tenant: key.tenant_id.clone(),
             namespace: key.namespace.clone(),
             stream: key.stream.clone(),
             incarnation,
             retiring: false,
-            shards,
             deleted: None,
         })
         .await?;
@@ -170,10 +165,8 @@ impl Broker {
             .read()
             .await
             .get(&key)
-            .map(|existing| (existing.incarnation, existing.shards));
-        let covered = registered
-            .map(|(incarnation, _)| incarnation)
-            .filter(|incarnation| *incarnation <= through);
+            .map(|existing| existing.incarnation);
+        let covered = registered.filter(|incarnation| *incarnation <= through);
         if covered.is_none()
             && let Some(marker) = &marker
             && !marker.retiring
@@ -188,14 +181,9 @@ impl Broker {
             namespace: key.namespace.clone(),
             stream: key.stream.clone(),
             incarnation: registered
-                .map(|(incarnation, _)| incarnation)
                 .or(marker.as_ref().map(|marker| marker.incarnation))
                 .unwrap_or(through),
             retiring: true,
-            shards: max_shards(
-                marker.as_ref().and_then(|marker| marker.shards),
-                registered.map(|(_, shards)| shards),
-            ),
             deleted: Some(
                 marker
                     .as_ref()
@@ -381,8 +369,8 @@ impl Broker {
             .read()
             .await
             .get(key)
-            .map(|existing| (existing.incarnation, existing.shards));
-        let Some((incarnation, shards)) = registered else {
+            .map(|existing| existing.incarnation);
+        let Some(incarnation) = registered else {
             // A delete that stopped part-way, asked again.
             if let Some(marker) = marker.filter(|marker| marker.retiring) {
                 self.finish_delete(key, &marker).await?;
@@ -400,7 +388,6 @@ impl Broker {
             stream: key.stream.clone(),
             incarnation: 0,
             retiring: true,
-            shards: max_shards(marker.and_then(|marker| marker.shards), Some(shards)),
             deleted: None,
         };
         self.write_marker(&pending).await?;
@@ -509,10 +496,6 @@ impl Broker {
             stream: key.stream.clone(),
             incarnation: incoming,
             retiring: false,
-            shards: max_shards(
-                marker.as_ref().and_then(|marker| marker.shards),
-                Some(metadata.shards),
-            ),
             deleted,
         };
         // An ephemeral stream from before incarnations keeps nothing a marker
@@ -577,21 +560,13 @@ impl Broker {
                 first_error.get_or_insert(err);
             }
         };
-        // The per-group dead letters of the layout before 0.6 first: they
-        // are found through the cursors, so the cursors stay until they are
-        // gone.
-        let legacy = self.retire_legacy_dead_letters(key, marker).await;
-        let legacy_done = legacy.is_ok();
-        note(legacy);
         if let Some(storage) = &self.durable_storage {
             note(
                 self.retire_through(key, through, Store::Records(storage))
                     .await,
             );
         }
-        if let Some(groups) = &self.consumer_groups
-            && legacy_done
-        {
+        if let Some(groups) = &self.consumer_groups {
             note(
                 self.retire_through(key, through, Store::Cursors(groups))
                     .await,
@@ -665,54 +640,6 @@ impl Broker {
             }
         }
         Ok(())
-    }
-
-    /// Delete the dead letters the layout before 0.6 kept per group, for a
-    /// delete that covers incarnation 0. They are found from the groups with
-    /// a position in incarnation 0's cursors.
-    async fn retire_legacy_dead_letters(
-        &self,
-        key: &StreamKey,
-        marker: &StreamMarker,
-    ) -> Result<()> {
-        let (Some(groups), Some(reader)) = (&self.consumer_groups, &self.group_reader) else {
-            return Ok(());
-        };
-        let on_disk = groups
-            .dirs_on_disk(&key.tenant_id, &key.namespace, &key.stream)
-            .await?;
-        let Some(shards) = on_disk
-            .iter()
-            .filter(|(_, incarnation)| *incarnation == 0)
-            .map(|(shard, _)| shard + 1)
-            .max()
-        else {
-            return Ok(());
-        };
-        let shards = shards.max(marker.shards.unwrap_or(0));
-        let found = if self
-            .stream_incarnation(&key.tenant_id, &key.namespace, &key.stream)
-            .is_some()
-        {
-            // A tombstone for 0 while a later incarnation is registered:
-            // switching the group stores to 0 would close the live stream's.
-            groups
-                .legacy_groups_beside(&key.tenant_id, &key.namespace, &key.stream, shards)
-                .await
-        } else {
-            // The group stores open incarnation 0 to read them, and stop
-            // again before anything moves.
-            self.set_group_incarnation(key, Some(0));
-            let found = groups
-                .legacy_groups(&key.tenant_id, &key.namespace, &key.stream, shards)
-                .await;
-            self.set_group_incarnation(key, None);
-            found
-        };
-        reader
-            .dead_letters()
-            .retire_legacy(&key.tenant_id, &key.namespace, &key.stream, &found?)
-            .await
     }
 
     /// Which incarnation of `key` the group stores still open once left to
@@ -821,11 +748,4 @@ enum Store<'a> {
     Records(&'a crate::DurableStorage),
     Cursors(&'a crate::queue::ConsumerGroups),
     DeadLetters(&'a crate::queue::DeadLetters),
-}
-
-fn max_shards(a: Option<u32>, b: Option<u32>) -> Option<u32> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    }
 }

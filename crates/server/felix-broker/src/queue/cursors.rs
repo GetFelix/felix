@@ -469,62 +469,6 @@ impl ConsumerGroups {
         self.cursors.incarnation(tenant_id, namespace, stream)
     }
 
-    /// Every group with a position on shards `0..shards` of a stream at
-    /// incarnation 0, as `(shard, group)`. Only shards with cursors on disk
-    /// are read, so this creates nothing.
-    ///
-    /// For finding the dead-letter logs the layout before 0.6 kept per group.
-    pub async fn legacy_groups(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        shards: u32,
-    ) -> Result<Vec<(u32, String)>> {
-        let mut groups = Vec::new();
-        for shard in 0..shards {
-            let key = felix_storage::log::ShardKey {
-                tenant: tenant_id.to_string(),
-                namespace: namespace.to_string(),
-                stream: stream.to_string(),
-                shard,
-            };
-            if !felix_storage::disk_log::layout::shard_dir_exists(self.cursors.root(), &key) {
-                continue;
-            }
-            for entry in self
-                .cursors
-                .live_entries_checked(tenant_id, namespace, stream, shard)
-                .await
-                .map_err(BrokerError::from)?
-            {
-                groups.push((shard, entry.key));
-            }
-        }
-        Ok(groups)
-    }
-
-    /// [`Self::legacy_groups`] for a stream now registered at a later
-    /// incarnation, read through a store of its own so the live one's cursors
-    /// stay open.
-    pub async fn legacy_groups_beside(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        shards: u32,
-    ) -> Result<Vec<(u32, String)>> {
-        let apart = Self::open(self.cursors.root(), self.cursors.config().clone())?;
-        apart.set_incarnation(tenant_id, namespace, stream, Some(0));
-        let found = apart
-            .legacy_groups(tenant_id, namespace, stream, shards)
-            .await;
-        apart
-            .close_incarnation(tenant_id, namespace, stream, 0)
-            .await?;
-        found
-    }
-
     /// The shard and incarnation of every directory of a stream's cursors
     /// here.
     pub async fn dirs_on_disk(

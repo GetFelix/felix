@@ -858,9 +858,7 @@ sequenceDiagram
 ```
 
 A subject token without `may_act` is refused too, as is one whose `may_act`
-names another actor. `FELIX_CONTROLPLANE_DELEGATE_UNBOUND_TOKENS`, which let a
-`may_act`-less token through, is retired with the 0.8 baseline and changes
-nothing.
+names another actor.
 
 Under the Raft store the actor is kept with the refresh token as a metadata
 version 6 field. Until every control-plane member reports that version, an
@@ -1690,10 +1688,7 @@ the holder's next refresh, since refresh re-evaluates RBAC.
 Groupings name IdP groups by their scoped form, `group:<issuer>#<name>`, and
 every caller of the API, each broker's node credential included
 (`FELIX_NODE_TOKEN` / `FELIX_NODE_TOKEN_FILE`), needs a `felix-controlplane`
-token. A bare `group:ops` grouping matches no one. The switches that bridged a
-migration to both (`FELIX_CONTROLPLANE_LEGACY_UNSCOPED_GROUPS`,
-`FELIX_CONTROLPLANE_ACCEPT_BROKER_AUDIENCE`) are retired with the 0.8 baseline:
-set, each is reported at start and changes nothing.
+token. A bare `group:ops` grouping matches no one.
 
 Rule removal and key rotation add Raft commands. On the Raft backend, those
 routes answer 409 until every control-plane member runs a build that has
