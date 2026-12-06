@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796535344201,
+  "lastUpdate": 1796542717850,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81692,6 +81692,58 @@ window.BENCHMARK_DATA = {
             "range": "7004.35",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 840736.68\nmean: 840748.37\nstdev: 7004.35\ncv: 0.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31a1422543228ab1ca4faef596cac2b40753e68d",
+          "message": "broker: drop AppendedShards, which nothing read (#3700)\n\nThe set was marked on every durable publish and group write, but its\nonly readers were its own tests: no replication code takes the set or\nwaits on the wake. Removes the set, the per-stream slot hash and the\nmarking from the publish path.\n\nRefs #3362\nSpec-Unaffected: no replication or ordering behaviour changes",
+          "timestamp": "2026-12-06T07:18:24Z",
+          "tree_id": "b931a076b3e9c6500e82afe3a37c3fc5314f3485",
+          "url": "https://github.com/GetFelix/felix/commit/31a1422543228ab1ca4faef596cac2b40753e68d"
+        },
+        "date": 1796542716854,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 358787.3,
+            "range": "8203.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358787.30\nmean: 359679.81\nstdev: 8203.96\ncv: 2.28%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 358787.3,
+            "range": "8203.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358787.30\nmean: 359679.81\nstdev: 8203.96\ncv: 2.28%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83063.34,
+            "range": "5979.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83063.34\nmean: 80462.90\nstdev: 5979.45\ncv: 7.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 830633.41,
+            "range": "59794.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 830633.41\nmean: 804629.01\nstdev: 59794.51\ncv: 7.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
