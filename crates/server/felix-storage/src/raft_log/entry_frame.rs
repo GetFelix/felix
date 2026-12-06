@@ -230,6 +230,60 @@ pub(crate) fn record_from_frame(frame: Frame) -> io::Result<LogRecord> {
     }
 }
 
+/// Every record `frame` holds, as [`record_from_frame`] returns one. A
+/// data frame of more than one record is a batch entry: its records take
+/// offsets one after another from the frame's base, and a producer's batch
+/// reads as the opening record and its pieces, as an entry per record does.
+pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
+    let (index, base, generation) = (frame.index, frame.base_offset, frame.generation);
+    let (producer, records) = match (frame.kind, frame.body) {
+        (FrameKind::Data { producer }, FrameBody::Records(records)) if records.len() > 1 => {
+            (producer, records)
+        }
+        (kind, body) => {
+            let frame = Frame {
+                kind,
+                index,
+                generation,
+                base_offset: base,
+                body,
+            };
+            return record_from_frame(frame).map(|record| vec![record]);
+        }
+    };
+    let len = u32::try_from(records.len())
+        .map_err(|_| invalid(format!("the frame at index {index} holds too many records")))?;
+    (0..len)
+        .zip(records)
+        .map(|(position, record)| {
+            let mark = match producer {
+                None => RecordMark::None,
+                Some(tag) if position == 0 => RecordMark::Opens(ProducerBatch {
+                    producer_id: tag.producer_id,
+                    sequence: tag.first_sequence,
+                    len,
+                }),
+                Some(tag) => RecordMark::Piece(BatchPiece {
+                    producer_id: tag.producer_id,
+                    sequence: tag.first_sequence,
+                    position,
+                    len,
+                }),
+            };
+            Ok(LogRecord {
+                offset: base + u64::from(position),
+                timestamp_micros: record.timestamp_micros,
+                checksum: 0,
+                payload: record.payload,
+                mark,
+                publisher: record.publisher,
+                headers: record.headers.map(Box::new),
+                generation,
+            })
+        })
+        .collect()
+}
+
 /// A command's frame as the record [`EntryCodec::decode_data`] reads.
 fn record_of(
     kind: FrameKind,

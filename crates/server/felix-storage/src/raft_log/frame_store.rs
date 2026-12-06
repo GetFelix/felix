@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::entry_frame::{frame_from_record, frame_ref, record_from_frame};
+use super::entry_frame::{frame_from_record, frame_ref, records_from_frame};
 use super::frame_log::{
     EpochStart, FrameLog, FrameLogConfig, LogStart, OffsetRuns, Wrote, offset_after,
     remove_segments,
@@ -758,12 +758,13 @@ impl FrameStore {
                     };
                     let Some(last) = frames.last() else { break };
                     from = last.index + 1;
-                    for frame in frames {
-                        let record = record_from_frame(frame).map_err(StorageError::Io)?;
-                        if record.offset >= base {
-                            break;
+                    'frames: for frame in frames {
+                        for record in records_from_frame(frame).map_err(StorageError::Io)? {
+                            if record.offset >= base {
+                                break 'frames;
+                            }
+                            carried.observe(record.offset, record.mark, &record.payload);
                         }
-                        carried.observe(record.offset, record.mark, &record.payload);
                     }
                 }
                 return Ok(carried.finish(base));
@@ -2150,24 +2151,29 @@ impl Inner {
                     break;
                 }
             }
-            for frame in frames {
+            'frames: for frame in frames {
                 from = frame.index + 1;
                 // Every entry takes max(count, 1) offsets, so one that holds
                 // no record (a trim, a blank) still moves the read past it.
-                seen = seen.max(
-                    frame
-                        .base_offset
-                        .saturating_add(u64::from(frame.count().max(1))),
-                );
-                let record = record_from_frame(frame).map_err(StorageError::Io)?;
-                if skip && record.mark.is_trim() {
-                    continue;
+                let frame_end = frame
+                    .base_offset
+                    .saturating_add(u64::from(frame.count().max(1)));
+                for record in records_from_frame(frame).map_err(StorageError::Io)? {
+                    // A batch entry holding the start has records before it.
+                    if record.offset < range.start {
+                        continue;
+                    }
+                    seen = seen.max(record.offset.saturating_add(1));
+                    if skip && record.mark.is_trim() {
+                        continue;
+                    }
+                    bytes += record.payload.len();
+                    records.push(record);
+                    if bytes >= range.max_bytes || records.len() >= cap {
+                        break 'frames;
+                    }
                 }
-                bytes += record.payload.len();
-                records.push(record);
-                if bytes >= range.max_bytes || records.len() >= cap {
-                    break;
-                }
+                seen = seen.max(frame_end);
             }
         }
         Ok((records, seen))
@@ -2179,11 +2185,11 @@ impl Inner {
             return Ok(None);
         };
         let frame = self.log.read().read_held(last, next)?.into_iter().next();
-        frame
-            .filter(|frame| frame.index == last)
-            .map(|frame| record_from_frame(frame).map(|record| record.timestamp_micros))
-            .transpose()
-            .map_err(StorageError::Io)
+        let Some(frame) = frame.filter(|frame| frame.index == last) else {
+            return Ok(None);
+        };
+        let records = records_from_frame(frame).map_err(StorageError::Io)?;
+        Ok(records.last().map(|record| record.timestamp_micros))
     }
 
     /// Keep the trims of what `log` still holds.
@@ -3293,10 +3299,7 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
         if let Some(last) = frames.last() {
             from = last.index + 1;
         }
-        let records = frames
-            .into_iter()
-            .map(|frame| record_from_frame(frame).map_err(StorageError::Io))
-            .collect::<Result<Vec<_>>>()?;
+        let records = records_of(frames)?;
         trims.extend(
             records
                 .iter()
@@ -3325,11 +3328,17 @@ fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
         if let Some(last) = frames.last() {
             from = last.index + 1;
         }
-        frames
-            .into_iter()
-            .map(|frame| record_from_frame(frame).map_err(StorageError::Io))
-            .collect()
+        records_of(frames)
     })
+}
+
+/// Every record `frames` hold, in order.
+fn records_of(frames: Vec<crate::segment::frame::Frame>) -> Result<Vec<LogRecord>> {
+    let mut records = Vec::with_capacity(frames.len());
+    for frame in frames {
+        records.extend(records_from_frame(frame).map_err(StorageError::Io)?);
+    }
+    Ok(records)
 }
 
 /// A few entries from index `from` on, below the purged id too; none past
