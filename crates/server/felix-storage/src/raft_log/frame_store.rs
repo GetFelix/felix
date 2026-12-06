@@ -894,6 +894,15 @@ impl FrameStore {
         self.inner.exact_offset_at(next)
     }
 
+    /// The index of the entry holding `offset`, or of the first entry
+    /// after it: where a read from `offset` starts. The log's next index
+    /// when nothing at or past `offset` is held. May read the segment
+    /// holding `offset`.
+    pub fn index_at_offset(&self, offset: Offset) -> Result<u64> {
+        let log = self.inner.log.read();
+        first_index_at(&log, offset)
+    }
+
     /// Whether the log was closed.
     pub fn is_closed(&self) -> bool {
         RaftStore::is_closed(self)
@@ -1055,6 +1064,13 @@ impl FrameStore {
     #[doc(hidden)]
     pub async fn reset_to_for_tests(&self, base: Offset) -> Result<()> {
         RaftStore::reset_to(self, base, base).await
+    }
+
+    /// Cut the log's entries and start again at index `base`, whose entry
+    /// takes `offset`. Not an API.
+    #[doc(hidden)]
+    pub async fn reset_to_at_for_tests(&self, base: u64, offset: Offset) -> Result<()> {
+        RaftStore::reset_to(self, base, offset).await
     }
 
     /// Fail this log's next sync, as a failed fsync would: the log is
@@ -3199,7 +3215,15 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
 /// Offsets skip over a re-form's gap while indexes do not, so a read at an
 /// offset cannot start at the same number as an index.
 fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
-    let direct = log.read_held(offset, offset.saturating_add(1))?;
+    // The entry at index `offset` is only worth a look when the log holds
+    // that index: below it the look fails as trimmed though the offset may
+    // be held at a higher index.
+    let held = log.oldest_index()..log.next_index();
+    let direct = if held.contains(&offset) {
+        log.read_held(offset, offset.saturating_add(1))?
+    } else {
+        Vec::new()
+    };
     if direct
         .first()
         .is_some_and(|frame| frame.index == offset && frame.base_offset == offset)

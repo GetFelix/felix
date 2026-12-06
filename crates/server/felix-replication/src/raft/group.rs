@@ -36,7 +36,6 @@ use super::network::{
     Addressee, Ask, Beat, Network, RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request,
     Router, term_of,
 };
-use super::offsets;
 use super::propose::{
     self, AckAt, Batch, Clock, Heard, Proposal, Stamper, Unacknowledged, Unstamped, Waiting,
 };
@@ -676,7 +675,7 @@ pub(crate) enum Round {
     /// A majority answered this member as leader of this term.
     Leads {
         term: u64,
-        /// One past the commit index a majority confirmed.
+        /// The commit index a majority confirmed.
         index: u64,
     },
     /// This member leads but its lease lapsed: ask again after a heartbeat.
@@ -1443,8 +1442,9 @@ impl Group {
             return None;
         }
         let floor = self.log.frame_store().head_trim()?.floor;
+        let below = below_floor(self.log.frame_store(), floor)?;
         let metrics = self.raft.metrics().borrow_watched().clone();
-        let mut at = metrics.last_applied?.index.min(floor.checked_sub(1)?);
+        let mut at = metrics.last_applied?.index.min(below);
         if metrics.state == ServerState::Leader {
             let live = self.pace.live(metrics.current_term);
             for (id, matched) in metrics.replication.as_ref()?.iter() {
@@ -1963,13 +1963,10 @@ impl Group {
         let [entry] = entries.as_slice() else {
             return None;
         };
-        (entry.log_id.index == last.index && entry.log_id.leader_id.term == last.term).then(|| {
-            HeldBase {
-                first: self.log.frame_store().base_offset(),
-                end: offsets::after(last.index),
-                first_index: base.first_index,
-            }
-        })
+        if entry.log_id.index != last.index || entry.log_id.leader_id.term != last.term {
+            return None;
+        }
+        held_base_in(self.log.frame_store(), last.index, base.first_index)
     }
 
     /// The gap snapshot was refused although this copy holds a base, which
@@ -2050,10 +2047,7 @@ impl Group {
         // The oldest entry on disk, not the log's first index: a re-formed
         // voter's purged id sits at the gap's end, with the base below it.
         let disk = self.log.frame_store().clone();
-        // The trim floor and the log's base are offsets; the chunk's floor is
-        // the index a learner restarts pulling at.
-        let floor =
-            move |base: u64| offsets::index_at(disk.base_offset().max(disk.floor_as_of(base)));
+        let floor = move |last: u64| base_floor(&disk, last);
         let mut reader = self.log.reader();
         let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
             .await
@@ -2368,9 +2362,11 @@ impl Group {
         let committed = {
             let metrics = self.raft.metrics();
             let metrics = metrics.borrow_watched();
-            metrics
-                .local_committed
-                .map_or(0, |id| offsets::after(id.index))
+            metrics.local_committed.map(|id| id.index)
+        };
+        let committed = match committed {
+            Some(index) => self.end_after(index)?,
+            None => 0,
         };
         let bound = committed.max(self.answered_end(term));
         let patience = Duration::from_millis(self.pace.timers.election_max);
@@ -2463,9 +2459,13 @@ impl Group {
         let committed = {
             let metrics = self.raft.metrics();
             let metrics = metrics.borrow_watched();
-            metrics
-                .local_committed
-                .map_or(0, |id| offsets::after(id.index))
+            metrics.local_committed.map(|id| id.index)
+        };
+        // A log that cannot say where the entry ends leaves the read to a
+        // round, which fails it the same way.
+        let committed = match committed {
+            Some(index) => self.end_after(index).ok()?,
+            None => 0,
         };
         let answered = self.answered_end(term);
         #[cfg(test)]
@@ -2497,6 +2497,19 @@ impl Group {
     async fn confirmed_index(&self, term: u64) -> Result<u64, CommitError> {
         let bound = self.read_index(term).await?;
         Ok(bound.max(self.answered_end(term)))
+    }
+
+    /// The offset after the committed entry at `index`, a read bound, as
+    /// this member's log counts it. Every member counts the same offsets
+    /// for the same entries, so a follower can wait for a bound its leader
+    /// read. See [`end_after`].
+    fn end_after(&self, index: u64) -> Result<u64, CommitError> {
+        end_after(self.log.frame_store(), &self.commits.borrow(), index).ok_or(
+            CommitError::LeadershipLost {
+                what: "read",
+                detail: "this member could not read where the read index ends in its log",
+            },
+        )
     }
 
     /// One past the last write of `term` a publisher was told was taken,
@@ -2570,7 +2583,9 @@ impl Group {
                 },
             };
             match round {
-                Round::Leads { term: leads, index } if leads == term => return Ok(index),
+                Round::Leads { term: leads, index } if leads == term => {
+                    return self.end_after(index);
+                }
                 Round::Leads { .. } => {
                     return Err(lost(
                         "this broker leads a later term than the read began in",
@@ -3639,7 +3654,7 @@ async fn read_round(raft: Raft<ShardTypes, Machine>, stop: CancellationToken) ->
     match round {
         Ok((read, _)) => Round::Leads {
             term: **read.committed_leader_id(),
-            index: read.index() + 1,
+            index: read.index(),
         },
         Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(forward)))
             if forward.reason == ForwardReason::LeaseExpired =>
@@ -3652,6 +3667,57 @@ async fn read_round(raft: Raft<ShardTypes, Machine>, stop: CancellationToken) ->
         }
         Err(RaftError::Fatal(_)) => Round::Stopped,
     }
+}
+
+/// The offset after the entry at `index` in `store`, or `None` when the
+/// log cannot say. An entry already purged below what `commits` applied
+/// ends at or below the applied end, a bound already reached.
+pub(super) fn end_after(store: &FrameStore, commits: &Commits, index: u64) -> Option<u64> {
+    match store.next_offset_after(index) {
+        Ok(Some(end)) => Some(end),
+        Ok(None) => commits
+            .applied()
+            .filter(|at| at.index >= index)
+            .map(|_| commits.applied_end()),
+        Err(_) => None,
+    }
+}
+
+/// The last entry of `store` wholly below the offset `floor`, the highest a
+/// purge may reach. Found in the log, as an entry need not take one offset.
+/// `None` when nothing is below the floor or the log cannot say.
+pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
+    store.index_at_offset(floor).ok()?.checked_sub(1)
+}
+
+/// What `store` holds of a re-form base whose last entry is at `last`, its
+/// epoch starting at `first_index`. `None` when the log cannot say where
+/// that entry ends: no install is accepted over a guess.
+pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> Option<HeldBase> {
+    Some(HeldBase {
+        first: store.base_offset(),
+        end: store.next_offset_after(last).ok()??,
+        first_index,
+    })
+}
+
+/// A base chunk's floor for a base ending at the entry `last`: the index a
+/// learner restarts pulling at. The trim floor in force as of that entry
+/// and the log's base are offsets, found as the entries that hold them.
+/// While an entry takes one offset this is the offset itself, so the wire
+/// carries what it always did.
+pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
+    let as_of = match store.next_offset_after(last) {
+        Ok(Some(end)) => end.checked_sub(1).map_or(0, |at| store.floor_as_of(at)),
+        // No floor is better known than the log's base, which a learner
+        // must not pull below either.
+        Ok(None) | Err(_) => 0,
+    };
+    // A floor the log cannot place raises nothing: a pull below it finds
+    // no entry and is refused, and the learner asks again.
+    store
+        .index_at_offset(store.base_offset().max(as_of))
+        .unwrap_or(0)
 }
 
 /// What a purge pass to `at` still has to do.

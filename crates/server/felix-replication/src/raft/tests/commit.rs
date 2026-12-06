@@ -322,6 +322,50 @@ async fn a_commit_wait_is_keyed_by_offset_not_index() {
     );
 }
 
+/// **A commit wait for a write that names its entry checks that entry.**
+/// Resumed at index 10 with offset 20 next, a write of term 2 at entry 11
+/// whose end offset is 5 past what that entry took, as an entry taking
+/// other than one offset leaves it. Read through the record below its end,
+/// the wait would find entry 16, which another leader committed, and refuse
+/// a write that is committed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_commit_wait_for_a_named_entry_checks_that_entry() {
+    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20));
+    machine.apply(&[
+        at(2, 11),
+        at(3, 12),
+        at(3, 13),
+        at(3, 14),
+        at(3, 15),
+        at(3, 16),
+    ]);
+    let mut wait = machine.wait_written(Written {
+        end: 26,
+        generation: 2,
+        index: Some(11),
+    });
+    assert_eq!(wait.as_mut().now_or_never(), Some(Ok(())));
+    let mut discarded = machine.wait_written(Written {
+        end: 21,
+        generation: 2,
+        index: Some(12),
+    });
+    let refused = discarded.as_mut().now_or_never().expect("answered");
+    assert_eq!(
+        lost(&refused),
+        "another leader's entry committed at the offset"
+    );
+    machine.leads.send_replace((true, 3));
+    let mut pending = machine.wait_written(Written {
+        end: 21,
+        generation: 3,
+        index: Some(17),
+    });
+    assert!(pending.as_mut().now_or_never().is_none());
+    machine.apply(&[at(3, 17)]);
+    assert_eq!(pending.as_mut().now_or_never(), Some(Ok(())));
+}
+
 /// Whether the member leads, at which term, as a test says.
 struct Leads(tokio::sync::watch::Receiver<(bool, u64)>);
 
@@ -364,11 +408,15 @@ impl Applying {
 
     /// A write in term 2 ending at offset `end`, waiting for its commit.
     fn wait_end(&self, end: u64) -> Wait {
-        let written = Written {
+        self.wait_written(Written {
             end,
             generation: 2,
             index: None,
-        };
+        })
+    }
+
+    /// `written`, waiting for its commit.
+    fn wait_written(&self, written: Written) -> Wait {
         Box::pin(super::super::commit::committed(
             written,
             self.published.subscribe(),

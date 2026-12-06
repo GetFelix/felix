@@ -1243,11 +1243,6 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send
             Some(first) => first.await?,
             None => last,
         };
-        debug_assert_eq!(
-            last.next_offset,
-            offsets::after(last.point.index),
-            "an entry takes one offset"
-        );
         Some(Span { first, last })
     };
     let span = tokio::select! {

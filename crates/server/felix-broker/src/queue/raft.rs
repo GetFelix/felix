@@ -135,6 +135,9 @@ pub struct Proposed {
     pub term: u64,
     /// The entry's index in the shard's log.
     pub index: u64,
+    /// The offset after the entry, as the log counted it: the wait for its
+    /// apply is woken at this offset, which need not be one past `index`.
+    pub end: u64,
 }
 
 /// The consumer groups of this broker's Raft stream shards.

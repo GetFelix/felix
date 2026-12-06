@@ -38,11 +38,6 @@ pub(crate) fn genesis_offset(index: u64) -> Offset {
     index
 }
 
-/// The index an entry must have to land at `offset`.
-pub(crate) fn index_at(offset: Offset) -> u64 {
-    offset
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +48,5 @@ mod tests {
         assert_eq!(after(41), 42);
         assert_eq!(entry_below(after(41)), Some(41));
         assert_eq!(entry_below(0), None);
-        assert_eq!(index_at(7), 7);
     }
 }
