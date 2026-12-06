@@ -383,7 +383,7 @@ No wire change. A refusal is `publish_refused` with `offset_mismatch` and
 `tail`, the frame every client already handles, mapped from
 `CommitError::OffsetMismatch`
 (`crates/server/felix-replication/src/engine.rs:48` `OffsetMismatch`,
-`services/felix-broker-service/src/serving/commit_ops.rs:173` `OffsetMismatch`).
+`services/felix-broker-service/src/serving/commit_ops.rs:172` `OffsetMismatch`).
 No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
 

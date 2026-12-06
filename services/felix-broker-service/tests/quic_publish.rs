@@ -1123,6 +1123,9 @@ async fn a_reused_sequence_is_refused_over_json() -> Result<()> {
     Ok(())
 }
 
+#[path = "support/served_engine.rs"]
+mod served_engine;
+
 #[path = "quic_publish/pipeline.rs"]
 mod pipeline;
 

@@ -272,15 +272,12 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             return None;
         }
         let ingress = self.engine.serving().map(|ingress| &**ingress);
-        let (
-            Dispatch::Forward {
-                node_id,
-                advertise_addr,
-                generation,
-                incarnation,
-            },
-            _,
-        ) = dispatch_write(ingress, &self.engine, key).await
+        let Dispatch::Forward {
+            node_id,
+            advertise_addr,
+            generation,
+            incarnation,
+        } = dispatch_write(ingress, &self.engine, key).await
         else {
             return None;
         };
@@ -389,23 +386,18 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             return self.send_on_raft(batch, key, handle, term, deadline).await;
         }
         let ingress = self.engine.serving().map(|ingress| &**ingress);
-        let (permit, generation) = match dispatch_write(ingress, &self.engine, key).await {
-            (Dispatch::Local { .. }, _) if on_raft => return Sent::Leaderless,
-            (Dispatch::Local { generation }, mut held) => {
-                match fence::enter_or_keep(&mut held, ingress, Some(key), generation) {
-                    Ok(permit) => (permit, generation),
-                    Err(_) => return Sent::Refused(Refusal::NotOwner),
-                }
-            }
-            (
-                Dispatch::Forward {
-                    node_id,
-                    advertise_addr,
-                    generation,
-                    incarnation,
-                },
-                _,
-            ) => {
+        let generation = match dispatch_write(ingress, &self.engine, key).await {
+            Dispatch::Local { .. } if on_raft => return Sent::Leaderless,
+            Dispatch::Local { generation } => match fence::enter(ingress, Some(key)) {
+                Ok(()) => generation,
+                Err(_) => return Sent::Refused(Refusal::NotOwner),
+            },
+            Dispatch::Forward {
+                node_id,
+                advertise_addr,
+                generation,
+                incarnation,
+            } => {
                 let target = ForwardTarget {
                     node_id,
                     advertise_addr,
@@ -416,8 +408,8 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     .forward(batch, &target, payloads, headers, false, deadline)
                     .await;
             }
-            (Dispatch::Unavailable(_), _) if on_raft => return Sent::Leaderless,
-            (Dispatch::Unavailable(_), _) => return Sent::Refused(Refusal::NotOwner),
+            Dispatch::Unavailable(_) if on_raft => return Sent::Leaderless,
+            Dispatch::Unavailable(_) => return Sent::Refused(Refusal::NotOwner),
         };
         // Held through the fanout and asked before the answer, when the Raft
         // engine serves the shard in memory.
@@ -453,8 +445,6 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             Err(err) => return claim_failure(err),
         };
         let written = self.broker.complete_idempotent(claimed).await;
-        // Held until the records are durable, so a move waits for them.
-        drop(permit);
         let written = match written {
             Ok(written) => written,
             Err(err) => {

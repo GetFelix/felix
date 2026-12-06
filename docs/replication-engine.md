@@ -80,7 +80,7 @@ out through another:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
-| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
+| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `Leading`, `services/felix-broker-service/src/shards/raft.rs` | Is the shard quiet; callbacks for opened and deposed |
 | `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:954` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
@@ -114,12 +114,12 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 (`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
 `Engine::await_commit`:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:967` `await_commit` and `:1074` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:265` `await_commit`
-- MQTT: `serving/mqtt/writes.rs:475` `await_commit`
-- Kafka: `serving/kafka.rs:329` `await_commit`
-- Atomic commits: `serving/commit_ops.rs:441` `await_commit`
-- Forwarded writes: `serving/forward/owner.rs:287` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:922` `await_commit` and `:1018` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:250` `await_commit`
+- MQTT: `serving/mqtt/writes.rs:465` `await_commit`
+- Kafka: `serving/kafka.rs:324` `await_commit`
+- Atomic commits: `serving/commit_ops.rs:418` `await_commit`
+- Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
 `RaftEngine::admit_local_ack` (`raft/engine.rs:143` `admit_local_ack`) says the lease holds;
@@ -166,8 +166,8 @@ core's readers take it through `StreamEngine::committed_bound`
 reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
 `confirm_read`, `raft/read_rounds.rs`). `Engine::confirm_read` checks the
-lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:352` `read_bound`,
-`serving/group_ops.rs:292` `confirm_read_leader` and `:455` `confirm_read_leader`, `serving/commit_ops.rs:494` `confirm_read_leader`,
+lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:347` `read_bound`,
+`serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:471` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -1298,7 +1298,7 @@ different points after a failover.
    lease does. It is still there as a second gate. It is the time since the
    broker's last accepted control-plane heartbeat (`cluster/lease.rs`), and a
    write is refused with `LeaseLapsed` when it has lapsed
-   (`shards/routing.rs:231` `lease_valid`). A read on a Raft shard
+   (`shards/routing.rs:225` `lease_valid`). A read on a Raft shard
    does not use it: the read bound is the commit index, and a state read
    confirms leadership with a read-index round. The lease check on reads runs
    only for a shard with no Raft group, which is an in-memory shard
@@ -1331,7 +1331,7 @@ path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
-- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:352` `read_bound`).
+- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:347` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
 - Group reads and atomic-commit state reads take a read-index round on a
   Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,

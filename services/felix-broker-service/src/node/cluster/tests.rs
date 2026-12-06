@@ -497,7 +497,6 @@ async fn the_backup_endpoint_sees_the_members_behind_the_engine_check() {
 
     let offsets = crate::observability::backup::BackupOffsets {
         node_id: Some("broker-a".to_string()),
-        broker,
         ingress,
     };
     let answer = serde_json::to_value(offsets.collect().await).expect("json");

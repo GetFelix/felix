@@ -2234,8 +2234,9 @@ free: no lock a writer can hold, and no await added to the publish path. A
 single-node broker short-circuits on a null check before either.
 
 One task keeps the two views in step, in a fixed order: reconcile local shard
-state, publish what is servable, then publish the routes. Publishing routes
-first would advertise this node as the owner of a shard it has not opened.
+state, then publish the routes. A shard the routes name this broker for that
+no engine has taken yet is answered not ready, so the order only matters to
+the engine feed.
 
 **A shard this broker does not own is forwarded to the one that does**, and the
 publish is acknowledged only once the owner has written it. The owner does not

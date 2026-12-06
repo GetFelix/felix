@@ -703,7 +703,7 @@ async fn handle_publish_batch_message_ack_waiters_exhausted() {
 async fn refused_batch(encoding: AckEncoding) -> Outgoing {
     let broker = broker_with_stream().await;
     let (mut publish_ctx, _rx, _tx) = make_publish_context(1);
-    publish_ctx.ingress = Some(Arc::new(ingress_for("broker-a", false)));
+    publish_ctx.ingress = Some(Arc::new(ingress_for("broker-a")));
     let mut cache = HashMap::default();
     let mut key = String::new();
     let (out_tx, mut out_rx) = mpsc::channel(1);
