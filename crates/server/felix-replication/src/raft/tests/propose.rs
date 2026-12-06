@@ -841,10 +841,9 @@ async fn a_batch_of_one_record_shares_no_tally() {
         responder.on_complete(applied(index));
     }
     drop(responders);
-    let at = |index| LogPoint { term: 3, index };
     let span = |first, last| Span {
-        first: at(first),
-        last: at(last),
+        first: sent(3, first),
+        last: sent(3, last),
     };
     assert_eq!(one_told.await.expect("told"), Ok(span(7, 7)));
     assert_eq!(two_told.await.expect("told"), Ok(span(8, 9)));
@@ -905,10 +904,9 @@ async fn a_batch_written_in_part_is_told_so() {
             None
         )
     );
-    let at = LogPoint { term: 3, index: 8 };
     let whole = Span {
-        first: at,
-        last: at,
+        first: sent(3, 8),
+        last: sent(3, 8),
     };
     assert_eq!(third_told.await.expect("told"), Ok(whole));
 }
@@ -1051,7 +1049,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
     let mut indexes = Vec::new();
     for told in told {
         let span = told.await.expect("told").expect("applied");
-        indexes.push(span.first.index);
+        indexes.push(span.first.point.index);
     }
     assert_eq!(indexes.len() as u64, RECORDS);
     let gap = indexes.windows(2).find(|pair| pair[1] != pair[0] + 1);
@@ -1387,8 +1385,8 @@ async fn a_committed_batch_is_acknowledged_whatever_its_log_says() {
         }
         assert_eq!(signals.now(), None);
         let applied = Span {
-            first: at(TERM, 5),
-            last: at(TERM, 7),
+            first: sent(TERM, 5),
+            last: sent(TERM, 7),
         };
         let _ = signals.answer.take().expect("once").send(Ok(applied));
         assert_eq!(signals.now(), Some(Ok(LANDED)), "{ack:?}");
@@ -1403,8 +1401,8 @@ async fn a_publisher_heard_at_the_apply_is_not_woken_by_the_write() {
     signals.written(at(TERM, 5), at(TERM, 7));
     assert_eq!(signals.now(), None);
     let applied = Span {
-        first: at(TERM, 5),
-        last: at(TERM, 7),
+        first: sent(TERM, 5),
+        last: sent(TERM, 7),
     };
     let _ = signals.answer.take().expect("once").send(Ok(applied));
     assert_eq!(signals.now(), Some(Ok(LANDED)));
@@ -1601,4 +1599,21 @@ fn only_an_unappended_refusal_is_told_as_not_appended() {
     ] {
         assert_eq!(told(detail, None), lost(detail));
     }
+}
+
+/// A batch's end is the offset its last entry's token reported, not a
+/// number worked out from the entry's index.
+#[test]
+fn a_written_batch_ends_at_the_offset_its_last_entry_reported() {
+    let at = |index, next_offset| WrittenPoint {
+        point: LogPoint { term: 3, index },
+        next_offset,
+    };
+    let span = Span {
+        first: at(10, 40),
+        last: at(11, 90),
+    };
+    let written = span.written(2).expect("one run");
+    assert_eq!(written.end, 90);
+    assert_eq!(written.generation, 3);
 }
