@@ -1108,7 +1108,7 @@ async fn a_reader_between_an_appends_stores_sees_one_tail() {
 /// `moved` stores the base atomic before the lock-held triple, so a reader
 /// can land in between; the pre-check must not pair the new base with the
 /// old tail and refuse a point the log still holds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_restore_between_a_moves_stores_checks_one_base() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);

@@ -117,6 +117,23 @@ pub(crate) struct Machine {
     pub(crate) fold_gate: FoldGate,
 }
 
+/// The raft log label whose next apply a test makes panic.
+#[cfg(test)]
+pub(crate) static PANIC_NEXT_APPLY: parking_lot::Mutex<Option<String>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+impl Machine {
+    fn panic_if_asked(&self) {
+        let mut asked = PANIC_NEXT_APPLY.lock();
+        let label = self.raft_log.as_ref().map(FrameStore::label);
+        if asked.as_deref() == label {
+            *asked = None;
+            panic!("apply asked to panic");
+        }
+    }
+}
+
 impl Machine {
     /// The state machine over the snapshot `snapshots` holds, if any, and
     /// what it has applied as that changes. `log` is the group's, which a
@@ -1039,22 +1056,17 @@ impl Machine {
     }
 }
 
-impl RaftStateMachine<ShardTypes> for Machine {
-    type SnapshotData = SnapshotData;
-    type SnapshotBuilder = Builder;
-
-    async fn applied_state(
-        &mut self,
-    ) -> io::Result<(Option<LogIdOf<ShardTypes>>, StoredMembershipOf<ShardTypes>)> {
-        Ok((self.state.last_applied, self.state.membership.clone()))
-    }
-
-    async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
+impl Machine {
+    /// The body of [`RaftStateMachine::apply`], which answers a panic in
+    /// it as an error.
+    async fn apply_entries<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
     where
         Strm: Stream<Item = io::Result<EntryResponder<ShardTypes>>> + Unpin + OptionalSend,
     {
         #[cfg(test)]
         let _held = Arc::clone(&self.hold).lock_owned().await;
+        #[cfg(test)]
+        self.panic_if_asked();
         let mut applied = Ok(());
         let mut written = 0;
         #[cfg(test)]
@@ -1165,6 +1177,26 @@ impl RaftStateMachine<ShardTypes> for Machine {
         // After the publish and the answers, so neither is held by it.
         self.fold_back(written);
         applied
+    }
+}
+
+impl RaftStateMachine<ShardTypes> for Machine {
+    type SnapshotData = SnapshotData;
+    type SnapshotBuilder = Builder;
+
+    async fn applied_state(
+        &mut self,
+    ) -> io::Result<(Option<LogIdOf<ShardTypes>>, StoredMembershipOf<ShardTypes>)> {
+        Ok((self.state.last_applied, self.state.membership.clone()))
+    }
+
+    async fn apply<Strm>(&mut self, entries: Strm) -> io::Result<()>
+    where
+        Strm: Stream<Item = io::Result<EntryResponder<ShardTypes>>> + Unpin + OptionalSend,
+    {
+        // A panic here would leave openraft waiting on a worker whose join
+        // handle it drops; as an error it stops the member instead.
+        felix_storage::panic_guard::guard("state machine apply", self.apply_entries(entries)).await
     }
 
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
