@@ -771,9 +771,10 @@ pub(crate) async fn run(
             // Paced here, off the Raft core: a leader whose log is ahead of
             // its disk spreads the wait across writes, and the core keeps
             // sending heartbeats. Followers append what they are sent.
-            if until_stopped(log.admit(bytes as u64), &stop)
-                .await
-                .is_none()
+            if log.paced()
+                && until_stopped(log.admit(bytes as u64), &stop)
+                    .await
+                    .is_none()
             {
                 return;
             }

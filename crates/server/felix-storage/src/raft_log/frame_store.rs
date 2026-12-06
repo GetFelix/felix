@@ -204,8 +204,11 @@ struct Inner {
     bytes_written: AtomicU64,
     /// A writeback is on its way.
     writeback_asked: AtomicBool,
-    /// [`Inner::bytes_written`] when the last writeback started.
+    /// [`Inner::bytes_written`] when the last writeback started, or as far
+    /// as the last sync covered if that is later.
     written_back: AtomicU64,
+    /// [`Durable::bytes`], read without the watch's lock.
+    durable_bytes: AtomicU64,
     /// [`WRITEBACK_BYTES`], which a test may lower.
     writeback_bytes: AtomicU64,
     /// The rate syncs make data durable, in bytes a second (`f64` bits),
@@ -466,6 +469,7 @@ impl FrameStore {
             bytes_written: AtomicU64::new(0),
             writeback_asked: AtomicBool::new(false),
             written_back: AtomicU64::new(0),
+            durable_bytes: AtomicU64::new(0),
             writeback_bytes: AtomicU64::new(WRITEBACK_BYTES),
             sync_rate: AtomicU64::new(0),
             leading: AtomicBool::new(true),
@@ -881,6 +885,9 @@ impl FrameStore {
     /// at the disk's pace and each pays a little instead of a few paying a
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
     pub async fn admit(&self, bytes: u64) {
+        if !self.paced() {
+            return;
+        }
         let wait = self.inner.admission(bytes);
         if wait.is_zero() {
             return;
@@ -902,6 +909,13 @@ impl FrameStore {
         }
         metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
             .record(began.elapsed().as_secs_f64());
+    }
+
+    /// Whether [`Self::admit`] would pace a write now: the log is far enough
+    /// ahead of its disk. A few relaxed loads and no lock, for a caller to
+    /// skip [`Self::admit`] on the common path.
+    pub fn paced(&self) -> bool {
+        self.inner.paced() && self.inner.sync_rate() > 0.0
     }
 
     /// Say whether this log's member leads its group. Only a leader's
@@ -1271,8 +1285,10 @@ impl Inner {
     }
 
     fn moved(&self, log: &FrameLog) {
-        self.overshoot
-            .store(log.overshoot_bytes(), Ordering::Relaxed);
+        let overshoot = log.overshoot_bytes();
+        if self.overshoot.load(Ordering::Relaxed) != overshoot {
+            self.overshoot.store(overshoot, Ordering::Relaxed);
+        }
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
         *self.tail_at.lock() = (log.next_index(), log.next_offset());
@@ -1295,8 +1311,11 @@ impl Inner {
 
     /// Count frame bytes just written. Called under `log`, so a sync that
     /// reads the count under it covers exactly that many.
-    fn note_bytes(&self, bytes: u64) {
-        self.bytes_written.fetch_add(bytes, Ordering::Release);
+    fn note_bytes(&self, log: &mut FrameLog) {
+        let bytes = log.take_written();
+        if bytes > 0 {
+            self.bytes_written.fetch_add(bytes, Ordering::Release);
+        }
     }
 
     /// Whether appends start writeback and a leader paces its writes. Not
@@ -1333,8 +1352,8 @@ impl Inner {
     /// Bytes written that no finished sync has covered.
     fn backlog(&self) -> u64 {
         self.bytes_written
-            .load(Ordering::Acquire)
-            .saturating_sub(self.durable.borrow().bytes)
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.durable_bytes.load(Ordering::Relaxed))
     }
 
     /// How long a write of `bytes` should wait before it goes to the log.
@@ -1522,7 +1541,7 @@ impl Inner {
             Wrote::Until { frames: done, .. } => done,
         };
         self.note_records(frames[..done].iter().map(|frame| frame.kind));
-        self.note_bytes(frames[..done].iter().map(WriteFrame::encoded_len).sum());
+        self.note_bytes(log);
         // The frames a pending seal held back, owned, since the wait for it
         // outlives this borrow of the records.
         let rest = match wrote {
@@ -1604,7 +1623,7 @@ impl Inner {
                 Wrote::Until { frames: done, .. } => done,
             };
             self.note_records(rest[..done].iter().map(|frame| frame.kind));
-            self.note_bytes(rest[..done].iter().map(WriteFrame::encoded_len).sum());
+            self.note_bytes(&mut log);
             self.moved(&log);
             self.note_extensions(&mut log);
             let written = Written {
@@ -1728,6 +1747,10 @@ impl Inner {
                 covered = bytes.saturating_sub(durable.bytes);
                 durable.through = durable.through.max(through);
                 durable.bytes = durable.bytes.max(bytes);
+                self.durable_bytes.store(durable.bytes, Ordering::Release);
+                if self.written_back.load(Ordering::Relaxed) < durable.bytes {
+                    self.written_back.fetch_max(durable.bytes, Ordering::AcqRel);
+                }
                 raised
             });
             self.note_synced(covered, started.elapsed());
@@ -2075,10 +2098,7 @@ impl FrameStore {
             return;
         }
         let written = inner.bytes_written.load(Ordering::Acquire);
-        let since = inner
-            .written_back
-            .load(Ordering::Acquire)
-            .max(inner.durable.borrow().bytes);
+        let since = inner.written_back.load(Ordering::Acquire);
         if written.saturating_sub(since) < inner.writeback_bytes.load(Ordering::Relaxed)
             || inner.writeback_asked.swap(true, Ordering::AcqRel)
         {

@@ -196,6 +196,8 @@ pub struct FrameLog {
     seals: u64,
     settled: u64,
     overshoot: Overshoot,
+    /// Frame bytes written since the last [`Self::take_written`].
+    written: u64,
     /// Segment files a roll had to create because no spare was ready.
     #[cfg(test)]
     roll_creates: u64,
@@ -234,14 +236,16 @@ struct PendingSeal {
 #[derive(Debug, Default)]
 struct Overshoot {
     recent: std::collections::VecDeque<u64>,
+    /// The most in `recent`, kept so the ceiling costs no scan per append.
+    most: u64,
 }
 
 impl Overshoot {
     const SAMPLES: usize = 32;
 
     fn bytes(&self, segment_bytes: u64) -> u64 {
-        let most = self.recent.iter().copied().max().unwrap_or(0);
-        most.saturating_mul(2)
+        self.most
+            .saturating_mul(2)
             .clamp(segment_bytes / 4, segment_bytes.max(1))
     }
 
@@ -250,6 +254,7 @@ impl Overshoot {
             self.recent.pop_front();
         }
         self.recent.push_back(written);
+        self.most = self.recent.iter().copied().max().unwrap_or(0);
     }
 }
 
@@ -430,6 +435,7 @@ impl FrameLog {
             seals: 0,
             settled: 0,
             overshoot: Overshoot::default(),
+            written: 0,
             #[cfg(test)]
             roll_creates: 0,
             purged,
@@ -701,6 +707,11 @@ impl FrameLog {
         self.overshoot.bytes(self.config.segment_bytes)
     }
 
+    /// Frame bytes written since the last call.
+    pub(crate) fn take_written(&mut self) -> u64 {
+        std::mem::take(&mut self.written)
+    }
+
     /// The most the active segment holds while a seal is pending.
     fn ceiling(&self) -> u64 {
         let segment = self.config.segment_bytes;
@@ -712,7 +723,9 @@ impl FrameLog {
             return Ok(());
         };
         // `write_frames` checked every frame before writing any.
+        let before = self.active.size_bytes();
         self.active.append_checked(frames)?;
+        self.written += self.active.size_bytes() - before;
         self.last = Some(LastEntry {
             index: last.index(),
             generation: last.generation(),
