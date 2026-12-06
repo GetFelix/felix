@@ -1,7 +1,18 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 use super::*;
+
+const READS_EACH: u64 = 20_000;
+
+/// Counts a reader as finished even when it panics, so the writer stops.
+struct Finished(Arc<AtomicU64>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
 
 /// Every update keeps `base + 1 == tail == tail_offset`, so a pair taken
 /// from two updates breaks it.
@@ -9,31 +20,37 @@ use super::*;
 fn a_reader_never_sees_values_from_two_updates() {
     let bounds = Arc::new(LogBounds::new(0, 1, 1));
     let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicU64::new(0));
+    let start = Arc::new(Barrier::new(4));
     let readers: Vec<_> = (0..3)
         .map(|_| {
-            let (bounds, stop) = (bounds.clone(), stop.clone());
+            let (bounds, stop, done, start) =
+                (bounds.clone(), stop.clone(), done.clone(), start.clone());
             std::thread::spawn(move || {
-                let mut reads = 0u64;
-                while !stop.load(Ordering::Relaxed) {
-                    let (base, tail, offset) = read(&bounds);
+                start.wait();
+                let finished = Finished(done);
+                for _ in 0..READS_EACH {
+                    let (base, tail, offset) = bounds.read();
                     assert_eq!((base + 1, base + 1), (tail, offset), "torn read");
-                    reads += 1;
                 }
-                reads
+                drop(finished);
+                while !stop.load(Ordering::Relaxed) {
+                    let (base, tail, offset) = bounds.read();
+                    assert_eq!((base + 1, base + 1), (tail, offset), "torn read");
+                }
             })
         })
         .collect();
-    for next in 1..300_000u64 {
+    start.wait();
+    let mut next = 1u64;
+    while done.load(Ordering::Acquire) < 3 {
         bounds.set(next, next + 1, next + 1);
+        next += 1;
     }
     stop.store(true, Ordering::Relaxed);
     for reader in readers {
-        assert!(reader.join().unwrap() > 0);
+        reader.join().unwrap();
     }
-}
-
-fn read(bounds: &LogBounds) -> (u64, u64, Offset) {
-    bounds.read()
 }
 
 #[test]

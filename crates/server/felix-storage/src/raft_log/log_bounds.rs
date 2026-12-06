@@ -36,14 +36,17 @@ impl LogBounds {
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         // The data stores must not move above the odd mark.
         fence(Ordering::Release);
-        self.base.store(base, Ordering::Relaxed);
-        self.tail.store(tail, Ordering::Relaxed);
+        // Release, so a `base()` or `tail()` reader that sees the value also
+        // sees what the caller stored before this move.
+        self.base.store(base, Ordering::Release);
+        self.tail.store(tail, Ordering::Release);
         self.tail_offset.store(tail_offset, Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     /// The oldest index, next index and next offset of one update.
     pub(super) fn read(&self) -> (u64, u64, Offset) {
+        let mut spins = 0u32;
         loop {
             let before = self.seq.load(Ordering::Acquire);
             if before & 1 == 0 {
@@ -58,7 +61,13 @@ impl LogBounds {
                     return bounds;
                 }
             }
-            std::hint::spin_loop();
+            // A writer preempted mid-update must not pin this thread.
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
