@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796597353291,
+  "lastUpdate": 1796598315884,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -105006,6 +105006,72 @@ window.BENCHMARK_DATA = {
             "range": "754.93",
             "unit": "us",
             "extra": "trials: 5\nmedian: 513.00\nmean: 837.40\nstdev: 754.93\ncv: 90.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d5ea3f7017a82af2d73dac142db287e008f50d33",
+          "message": "test(sim): restart a member onto a damaged raft-purged or raft-snapshot file (#3740)\n\n* test(sim): restart a member onto a damaged raft-purged or raft-snapshot file (#3704)\n\nThe simulator can now run a group on durable streams, which a trim and a\npurge need. Torn, bad-crc and unknown-reserved-byte files must fail the open\nand name the file; an emptied directory refills from peers.\n\nSpec-Unaffected: tests and simulator harness only\n\n* test(sim): drive the bit-flip test through the member's own start, with a control (#3704)\n\nSpec-Unaffected: tests only",
+          "timestamp": "2026-12-06T22:59:40Z",
+          "tree_id": "3ddae4e95127e30aeaad069e59e74e2bfbfcf4b6",
+          "url": "https://github.com/GetFelix/felix/commit/d5ea3f7017a82af2d73dac142db287e008f50d33"
+        },
+        "date": 1796598285586,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.00\nstdev: 0.71\ncv: 1.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 116,
+            "range": "6.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 116.00\nmean: 118.00\nstdev: 6.04\ncv: 5.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 150,
+            "range": "608.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 150.00\nmean: 470.00\nstdev: 608.89\ncv: 129.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 80.80\nstdev: 0.84\ncv: 1.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 176,
+            "range": "6.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 176.00\nmean: 178.00\nstdev: 6.12\ncv: 3.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 269,
+            "range": "120.05",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 269.00\nmean: 315.40\nstdev: 120.05\ncv: 38.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
