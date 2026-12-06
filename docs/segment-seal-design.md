@@ -295,11 +295,28 @@ append or a truncate on the same log while this one is outstanding, so
 the split is invisible to it. A failure in the second half is handled as a
 partial append today: the log is poisoned.
 
-The worst-case wait is the rest of that flush: N's remaining dirty data
-plus N+1's dirty data up to its point, at most about
-`segment_bytes x (2 + overshoot)`. That can be longer than today's 2.0 to
-3.3 s seal, so the overshoot sizing is there to make it rare. The stall it
-replaces is paid on every roll.
+The wait is bounded at 100 ms per pending seal, and only a leader waits
+(#3666). openraft's
+core awaits the append, so a wait as long as the seal's flush, about 7 s
+on `rf3-64k-b1` when the disk fell behind, held back the leader's
+heartbeats and cost it the leadership. A follower's core waiting the same
+way stops answering the leader, so a follower does not wait at all: the
+group tells its log whether it leads (`FrameStore::set_leading`). If the
+seal is still pending when the wait ends, or at once on a follower, the second
+half writes every remaining frame into the active segment, past the
+ceiling (`FrameLog::append_past_ceiling`), and counts in
+`felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
+second time while a seal is pending, so the live-name rule and the
+recovery rule are unchanged. Once an append has written past for a seal,
+later appends write past it inline, without stopping at the ceiling,
+until that seal lands (`Inner::passed_seal`). So a seal of several seconds
+costs the leader one wait of at most 100 ms, not a wait or a flush request
+on every append. This wait is a
+backstop: a leader paces its writes to its disk before they reach openraft
+once half the overshoot is unsynced and would take over 500 ms to sync, so the active segment stays short of
+the ceiling, and the store starts writeback every 16 MiB written, so the
+seal's flush has less left to do. See `docs/storage-performance.md`, "A
+Raft leader paces its writes to its disk, off the Raft core".
 
 ### Truncate, purge, reset, epochs
 

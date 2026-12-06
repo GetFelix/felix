@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use felix_storage::raft_log::FrameStore;
 use openraft::metrics::RaftServerMetrics;
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::{Raft, ServerState};
@@ -50,6 +51,9 @@ pub(crate) struct Leadership {
     /// them in order from the watcher and from a transfer.
     changing: parking_lot::Mutex<()>,
     lead: watch::Sender<Lead>,
+    /// The member's log, told whether it leads: only a leader's append
+    /// waits at a segment's ceiling.
+    log: Option<FrameStore>,
     /// Looks the watcher has taken.
     #[cfg(test)]
     pub(crate) looks: std::sync::atomic::AtomicU64,
@@ -75,9 +79,16 @@ impl Leadership {
             host,
             changing: parking_lot::Mutex::new(()),
             lead: watch::Sender::default(),
+            log: None,
             #[cfg(test)]
             looks: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Tell `log` whether this member leads, on every change.
+    pub(crate) fn telling(mut self, log: FrameStore) -> Self {
+        self.log = Some(log);
+        self
     }
 
     pub(crate) fn lead(&self) -> Lead {
@@ -113,6 +124,9 @@ impl Leadership {
     fn observe(&self, leads: Option<u64>, committed: Option<u64>, gone: bool) {
         let _changing = self.changing.lock();
         let was = self.lead();
+        if let Some(log) = &self.log {
+            log.set_leading(leads.is_some());
+        }
         let term = leads.filter(|term| was.void != Some(*term));
         let mut open = was.open && was.term == term;
         if was.open
