@@ -657,48 +657,216 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
     }
 }
 
-/// **The ceiling waits without a lock or a blocking worker.** With one
-/// blocking thread and every flush held back, an append past the ceiling
-/// waits, syncs nothing itself, and finishes once the seal can run.
+/// **A leader's append at the ceiling waits a little, without a lock or a
+/// blocking worker, and then lets the segment grow** (#3666). openraft's
+/// core awaits the append, so an append that waited for the seal as long as
+/// a slow fsync takes would hold back the leader's heartbeats and lose it
+/// the leadership. With one blocking thread and every flush held back, an
+/// append past the ceiling waits about [`APPEND_WAIT`], syncs nothing
+/// itself, and writes on into the active segment with no second roll. The
+/// seal then finishes as usual, and the log reads back whole.
 #[test]
-fn an_append_at_the_ceiling_waits_for_the_seal_off_the_blocking_pool() {
+fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
+    let (waited, _) = at_the_ceiling("ceiling", true, APPEND_WAIT);
+    assert!(
+        waited >= APPEND_WAIT / 2,
+        "the append did not wait at the ceiling ({waited:?})"
+    );
+}
+
+/// **A follower's append at the ceiling does not wait on the seal at all.**
+/// Its core awaits the append too, and a follower's core that waits on the
+/// disk stops answering the leader and its votes. The append writes on past
+/// the ceiling at once, as the leader's does after its wait.
+#[test]
+fn a_follower_append_at_the_ceiling_writes_on_at_once() {
+    // A long budget, so a follower that waited would plainly show it.
+    let (waited, _) = at_the_ceiling("ceiling-follower", false, Duration::from_secs(2));
+    assert!(
+        waited < Duration::from_millis(500),
+        "a follower's append waited {waited:?} on a pending seal"
+    );
+}
+
+/// **A leader's appends share one wait per pending seal.** Once they have
+/// waited the budget, later appends at the ceiling write on at once until
+/// that seal lands, so a seal that takes seconds does not hold every
+/// append for the budget and cut the leader to a few appends a second.
+#[test]
+fn a_leader_waits_at_the_ceiling_once_per_seal() {
+    let budget = Duration::from_secs(1);
+    let (first, second) = at_the_ceiling("ceiling-budget", true, budget);
+    assert!(
+        first >= budget / 2,
+        "the first append did not wait at the ceiling ({first:?})"
+    );
+    assert!(
+        second < budget / 2,
+        "a second append waited {second:?} on a seal whose budget was spent"
+    );
+}
+
+/// Roll with the seal's sync held, append past the ceiling twice on a log
+/// that leads (or not) and waits at most `budget` per seal, and return how
+/// long each append took. Checks they synced nothing and rolled no second
+/// time, that only the first stopped at the ceiling, and that the log reads
+/// back whole once the seal lands.
+fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Duration) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
         .enable_all()
         .build()
         .expect("runtime");
-    runtime.block_on(async {
-        let sim = Sim::new("ceiling", 0);
+    let waited = runtime.block_on(async {
+        let sim = Sim::new(name, 0);
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
+        store.set_leading(leading);
+        store.set_ceiling_wait_for_tests(budget);
         let _release = Releasing(store.clone());
-        let written = history(0..60);
+        let written = history(0..80);
         append_flushed(&mut raft, &written[..2]).await;
         spare_ready(&store).await;
         let turn = store.hold_syncs().await;
         let appended = 2 + roll_to(&mut raft, &written[2..], Stop::Rolled).await;
         store.release_fsyncs();
-        let (syncs, fsyncs) = (store.syncs(), store.fsyncs_started());
-        let mut past = std::pin::pin!(append(&mut raft, &written[appended..appended + 10]));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut past)
-                .await
-                .is_err(),
-            "an append past the ceiling did not wait for the seal"
+        let (syncs, fsyncs, seals) = (store.syncs(), store.fsyncs_started(), store.seals());
+        let sealing = store.sealing();
+        assert!(sealing.is_some(), "no seal pending");
+        let mut waited = Vec::new();
+        let mut stops = Vec::new();
+        for at in [appended, appended + 5] {
+            let stopped = store.ceiling_stops();
+            let asked = std::time::Instant::now();
+            drop(
+                tokio::time::timeout(BOUND, append(&mut raft, &written[at..at + 5]))
+                    .await
+                    .expect("an append past the ceiling returned while the seal was held")
+                    .expect("append"),
+            );
+            waited.push(asked.elapsed());
+            stops.push(store.ceiling_stops() - stopped);
+        }
+        assert_eq!(
+            stops,
+            [1, 0],
+            "appends after one passed the ceiling still stopped there"
         );
         assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
-        drop(turn);
-        drop(
-            tokio::time::timeout(BOUND, past)
-                .await
-                .expect("the append finished once the seal ran")
-                .expect("append"),
-        );
+        assert_eq!((store.seals(), store.sealing()), (seals, sealing));
         assert_eq!(store.tail_index_now(), appended as u64 + 10);
+        drop(turn);
+        until("the seal", || store.sealing().is_none()).await;
+        let more = appended + 10;
+        append_flushed(&mut raft, &written[more..more + 10]).await;
+        assert_eq!(all(&raft).await.expect("read"), written[..more + 10]);
         release(&store);
+        (waited[0], waited[1])
     });
     runtime.shutdown_background();
+    waited
+}
+
+/// Fill the active segment past the ceiling while its predecessor's seal is
+/// held unsynced: roll, then append three batches of ten, which wait at
+/// the ceiling for the seal's budget and write on. Returns how many entries are
+/// written, the held sync turn, and the appends' flush callbacks.
+async fn past_the_ceiling<'a>(
+    raft: &mut Raft,
+    store: &'a FrameStore,
+    written: &[TestEntry],
+) -> (
+    usize,
+    tokio::sync::MutexGuard<'a, ()>,
+    Vec<std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>>,
+) {
+    append_flushed(raft, &written[..2]).await;
+    spare_ready(store).await;
+    let turn = store.hold_syncs().await;
+    let mut appended = 2 + roll_to(raft, &written[2..], Stop::Rolled).await;
+    store.release_fsyncs();
+    let seals = store.seals();
+    let mut waiting = Vec::new();
+    for _ in 0..3 {
+        waiting.push(
+            append(raft, &written[appended..appended + 10])
+                .await
+                .expect("append"),
+        );
+        appended += 10;
+    }
+    assert_eq!(
+        store.seals(),
+        seals,
+        "a second roll while the seal was held"
+    );
+    assert!(store.sealing().is_some(), "the seal finished");
+    (appended, turn, waiting)
+}
+
+/// **A power cut with the active segment past the ceiling and its
+/// predecessor unsynced keeps what was promised** (#3666). The cut tears an
+/// append into the provisional segment. The open settles it, cuts the torn
+/// tail and keeps a prefix no shorter than the durable bound, which under
+/// `OnCommit` is everything acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix() {
+    for mode in &MODES[..2] {
+        for seed in 0..SEEDS {
+            let at = format!("{mode:?} seed {seed}");
+            let sim = Sim::new(&format!("past-{}", mode == &MODES[0]), seed);
+            let mut raft = sim.open_in(*mode);
+            let store = raft.frame_store().clone();
+            let _release = Releasing(store.clone());
+            let written = history(0..120);
+            let (appended, turn, waiting) = past_the_ceiling(&mut raft, &store, &written).await;
+            let durable = store.durable_through() as usize;
+            let landed = arm(&sim, seed);
+            let torn = append(&mut raft, &written[appended..appended + 10])
+                .await
+                .expect("append");
+            store.poison("cut".to_owned());
+            store.crash_for_tests();
+            drop(turn);
+            release(&store);
+            drop((raft, store, waiting, torn));
+            reboot_short(&sim, &landed, &at);
+
+            settled(&sim, &at).await;
+            let kept = recover(&sim, durable, &written[..appended + 10], &at).await;
+            assert!(
+                kept < appended + 10,
+                "{at}: the torn append came back whole"
+            );
+        }
+    }
+}
+
+/// **A process crash with the active segment past the ceiling loses no
+/// written entry** (#3666). Under written commit those entries count once
+/// written, so the open must keep the provisional segment however far past
+/// the ceiling it grew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_crash_past_the_ceiling_keeps_every_written_entry() {
+    let sim = Sim::new("died-past", 0);
+    let mut raft = sim.open_written(MODES[1]);
+    let store = raft.frame_store().clone();
+    let _release = Releasing(store.clone());
+    let written = history(0..120);
+    let (appended, turn, waiting) = past_the_ceiling(&mut raft, &store, &written).await;
+    sim_fs::process_died(&sim.0);
+    // The dead process's seal stays held while the new one opens.
+    let dead = Dead(store.clone());
+    let reopened = sim.open_written(MODES[1]);
+    assert_eq!(
+        all(&reopened).await.expect("read"),
+        written[..appended],
+        "a written entry was lost"
+    );
+    drop(dead);
+    drop(turn);
+    drop((raft, store, waiting, reopened));
 }
 
 /// **A roll syncs nothing on the append path** (#3452). With every file

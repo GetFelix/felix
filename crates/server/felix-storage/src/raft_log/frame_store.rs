@@ -10,6 +10,11 @@
 //! background task syncs once per interval; under `None` only an explicit
 //! [`RaftStore::sync`] does, and the flush a segment roll asks for.
 //!
+//! Under `Periodic` and `OnCommit` an append starts the kernel's writeback
+//! every [`WRITEBACK_BYTES`] written, so a disk slower than the writes is
+//! kept busy while a segment fills instead of left with seconds of writes
+//! for one fsync, such as a seal's, while openraft's core awaits the append.
+//!
 //! The vote is kept in a ballot file, with [`DiskLog::save_vote`]'s rules,
 //! and the commit id in `raft-committed`, written at most once per
 //! [`COMMIT_PERSIST_INTERVAL`].
@@ -54,6 +59,38 @@ const MAX_RECORDS_PER_READ: usize = 10_000;
 
 /// The file the commit id is kept in.
 pub(crate) const COMMITTED_FILE: &str = "raft-committed";
+
+/// The most a leader's appends wait at the ceiling for one pending seal,
+/// all together, before they write on. openraft's core awaits each append,
+/// and holds the leader's heartbeats and its answers to votes while it
+/// does, so the wait stays well under a heartbeat, and a slow seal costs
+/// it once rather than on every append. A follower does not wait at all.
+const APPEND_WAIT: Duration = Duration::from_millis(100);
+
+/// The longest one sleep of a paced write. The wait is rechecked after
+/// each, so a rate sample far too low cannot hold a write once a sync has
+/// caught the log up.
+const ADMIT_STEP: Duration = Duration::from_millis(50);
+
+/// How far behind its disk a leader's log must be, in time to sync the
+/// backlog at the measured rate, before its writes are paced. A disk that
+/// keeps up but is synced only every interval (`Periodic`) builds a backlog
+/// in bytes that it clears in a moment; that is no reason to pace.
+const ADMIT_LAG: Duration = Duration::from_millis(500);
+
+/// A paced write owing less than this goes at once and carries the debt to
+/// the next: a timer cannot sleep that briefly, and the proposer drains
+/// writes one at a time, so rounding each share up to a timer tick would
+/// cap the drains and add latency on a disk that is barely behind.
+const ADMIT_LEAST: Duration = Duration::from_millis(2);
+
+/// The least a sync must cover for the rate it shows to count: a small
+/// sync's time is mostly the flush's fixed cost.
+const RATE_SAMPLE_BYTES: u64 = 1 << 20;
+
+/// Bytes written since the last writeback at which an append starts the
+/// next, so the disk works while a segment fills instead of at the sync.
+const WRITEBACK_BYTES: u64 = 16 << 20;
 
 /// How a [`FrameStore`] lays out and syncs its log.
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +210,51 @@ struct Inner {
     /// fan-in counts records, as a record log's does.
     records_written: AtomicU64,
     records_flushed: AtomicU64,
+    /// Frame bytes appended since the open. A sync notes how far it covered
+    /// in [`Durable::bytes`], and writeback counts from there or from the
+    /// last writeback, whichever is later.
+    bytes_written: AtomicU64,
+    /// A writeback is on its way.
+    writeback_asked: AtomicBool,
+    /// [`Inner::bytes_written`] when the last writeback started, or as far
+    /// as the last sync covered if that is later.
+    written_back: AtomicU64,
+    /// [`Durable::bytes`], read without the watch's lock.
+    durable_bytes: AtomicU64,
+    /// [`WRITEBACK_BYTES`], which a test may lower.
+    writeback_bytes: AtomicU64,
+    /// The rate syncs make data durable, in bytes a second (`f64` bits),
+    /// averaged; 0 until measured. Each sample is the bytes one sync covered
+    /// over the time that sync took.
+    sync_rate: AtomicU64,
+    /// The last sync that covered anything ended with at least as many
+    /// bytes newly written as it covered: the disk is falling behind the
+    /// log, not just an interval behind it.
+    behind: AtomicBool,
+    /// Whether this log's member leads its group, as the group last said.
+    /// Only a leader's append waits at the ceiling. True until told, for a
+    /// log no group runs.
+    leading: AtomicBool,
+    /// When the next admitted write may go, while pacing.
+    admit_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// The backlog at which pacing starts, fixed by a test (0 when not).
+    admit_backlog_fixed: AtomicU64,
+    /// [`FrameLog::overshoot_bytes`] as of the last append, so admission
+    /// takes no lock on the log.
+    overshoot: AtomicU64,
+    /// [`APPEND_WAIT`], which a test may raise (nanoseconds).
+    ceiling_wait: AtomicU64,
+    /// The seal a leader's appends last waited on at the ceiling, and how
+    /// long they have waited on it in all.
+    ceiling_spent: parking_lot::Mutex<(u64, Duration)>,
+    /// The pending seal an append has written past the ceiling for, or
+    /// `u64::MAX`. Later appends go past it inline until that seal settles:
+    /// stopping each at the ceiling cost every one a flush request and a
+    /// second trip to a blocking worker.
+    passed_seal: AtomicU64,
+    /// Appends that stopped at the ceiling.
+    #[cfg(test)]
+    ceiling_stops: AtomicU64,
     #[cfg(test)]
     extensions_applied: AtomicU64,
     failed: parking_lot::Mutex<Option<String>>,
@@ -211,6 +293,9 @@ struct Inner {
     /// Appends written on their caller's thread.
     #[cfg(test)]
     inline_appends: AtomicU64,
+    /// Writebacks started, by either path.
+    #[cfg(test)]
+    writebacks: AtomicU64,
     /// Stops fsyncs just before they start, for a test.
     #[cfg(test)]
     fsync_gate: (parking_lot::Mutex<FsyncGate>, parking_lot::Condvar),
@@ -298,6 +383,8 @@ struct FsyncGate {
 struct Durable {
     through: Offset,
     stopped: bool,
+    /// [`Inner::bytes_written`] as of the last sync that raised `through`.
+    bytes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -375,6 +462,7 @@ impl FrameStore {
         let committed = load_committed(dir, &log)?;
         let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
+        let overshoot = log.overshoot_bytes();
         let inner = Arc::new(Inner {
             label: label.to_owned(),
             dir: dir.to_path_buf(),
@@ -393,6 +481,7 @@ impl FrameStore {
             durable: watch::Sender::new(Durable {
                 through: tail,
                 stopped: false,
+                bytes: 0,
             }),
             sync_turn: Arc::new(tokio::sync::Mutex::new(())),
             trims: Arc::default(),
@@ -405,6 +494,22 @@ impl FrameStore {
             extension_due: AtomicBool::new(false),
             records_written: AtomicU64::new(0),
             records_flushed: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            writeback_asked: AtomicBool::new(false),
+            written_back: AtomicU64::new(0),
+            durable_bytes: AtomicU64::new(0),
+            writeback_bytes: AtomicU64::new(WRITEBACK_BYTES),
+            sync_rate: AtomicU64::new(0),
+            behind: AtomicBool::new(false),
+            leading: AtomicBool::new(true),
+            admit_at: parking_lot::Mutex::new(None),
+            admit_backlog_fixed: AtomicU64::new(0),
+            overshoot: AtomicU64::new(overshoot),
+            ceiling_wait: AtomicU64::new(APPEND_WAIT.as_nanos() as u64),
+            ceiling_spent: parking_lot::Mutex::new((0, Duration::ZERO)),
+            passed_seal: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            ceiling_stops: AtomicU64::new(0),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
@@ -433,6 +538,8 @@ impl FrameStore {
             inline: InlineWrites::default(),
             #[cfg(test)]
             inline_appends: AtomicU64::new(0),
+            #[cfg(test)]
+            writebacks: AtomicU64::new(0),
             #[cfg(test)]
             fsync_gate: Default::default(),
             #[cfg(test)]
@@ -801,6 +908,86 @@ impl FrameStore {
         self.inner.syncs.load(Ordering::Relaxed)
     }
 
+    /// Wait, before a leader proposes `bytes` more, while its log is ahead of
+    /// the disk: far enough ahead that syncing would take a while. Each write then
+    /// waits its share, `bytes` over the rate syncs measured, so writes go
+    /// at the disk's pace and each pays a little instead of a few paying a
+    /// seal. Not on the Raft core, where a wait would hold up heartbeats.
+    pub async fn admit(&self, bytes: u64) {
+        if !self.paced() {
+            return;
+        }
+        let wait = self.inner.admission(bytes);
+        if wait < ADMIT_LEAST {
+            return;
+        }
+        let began = tokio::time::Instant::now();
+        let until = began + wait;
+        // In steps, rechecking the backlog after each: one skewed rate
+        // sample must not hold a write long after a sync caught the log up.
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(left.min(ADMIT_STEP)).await;
+            if !self.inner.paced() {
+                *self.inner.admit_at.lock() = None;
+                break;
+            }
+        }
+        metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
+            .record(began.elapsed().as_secs_f64());
+    }
+
+    /// Whether [`Self::admit`] would pace a write now: the log is far enough
+    /// ahead of its disk. A few relaxed loads and no lock, for a caller to
+    /// skip [`Self::admit`] on the common path.
+    pub fn paced(&self) -> bool {
+        self.inner.paced() && self.inner.sync_rate() > 0.0
+    }
+
+    /// Say whether this log's member leads its group. Only a leader's
+    /// append waits at the ceiling for a pending seal; a follower's writes
+    /// past it at once, since openraft's core awaits every append.
+    pub fn set_leading(&self, leading: bool) {
+        self.inner.leading.store(leading, Ordering::Release);
+    }
+
+    /// The rate syncs have measured, in bytes a second; 0 until measured.
+    pub fn sync_rate(&self) -> f64 {
+        self.inner.sync_rate()
+    }
+
+    /// Set the most a leader's appends wait at the ceiling for one seal.
+    /// For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub fn set_ceiling_wait_for_tests(&self, wait: Duration) {
+        self.inner
+            .ceiling_wait
+            .store(wait.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Fix the sync rate and the backlog at which [`Self::admit`] paces.
+    /// For tests, in this crate and outside.
+    #[doc(hidden)]
+    pub fn set_admission_for_tests(&self, rate_bytes_per_sec: f64, backlog: u64) {
+        let inner = &self.inner;
+        inner
+            .sync_rate
+            .store(rate_bytes_per_sec.to_bits(), Ordering::Relaxed);
+        inner.admit_backlog_fixed.store(backlog, Ordering::Relaxed);
+    }
+
+    /// Set how many bytes written start a writeback. For tests, in this
+    /// crate and outside.
+    #[doc(hidden)]
+    pub fn set_writeback_for_tests(&self, writeback_bytes: u64) {
+        self.inner
+            .writeback_bytes
+            .store(writeback_bytes, Ordering::Relaxed);
+    }
+
     /// Hold every sync of this log until the guard is dropped. Writes still
     /// land. For tests, in this crate and outside.
     #[doc(hidden)]
@@ -1135,6 +1322,10 @@ impl Inner {
             log.oldest_index(),
             "an offset is an index"
         );
+        let overshoot = log.overshoot_bytes();
+        if self.overshoot.load(Ordering::Relaxed) != overshoot {
+            self.overshoot.store(overshoot, Ordering::Relaxed);
+        }
         self.tail.store(log.next_index(), Ordering::Release);
         self.base.store(log.oldest_index(), Ordering::Release);
         *self.tail_at.lock() = (log.oldest_index(), log.next_index(), log.next_offset());
@@ -1153,6 +1344,110 @@ impl Inner {
     fn note_records(&self, kinds: impl Iterator<Item = FrameKind>) {
         let records = kinds.filter(|kind| kind.holds_records()).count() as u64;
         self.records_written.fetch_add(records, Ordering::Release);
+    }
+
+    /// Count frame bytes just written. Called under `log`, so a sync that
+    /// reads the count under it covers exactly that many.
+    fn note_bytes(&self, log: &mut FrameLog) {
+        let bytes = log.take_written();
+        if bytes > 0 {
+            self.bytes_written.fetch_add(bytes, Ordering::Release);
+        }
+    }
+
+    /// Whether appends start writeback and a leader paces its writes. Not
+    /// under `None`, which syncs only when asked.
+    fn writes_back(&self) -> bool {
+        self.config.fsync_mode != FsyncMode::None
+    }
+
+    fn sync_rate(&self) -> f64 {
+        f64::from_bits(self.sync_rate.load(Ordering::Relaxed))
+    }
+
+    /// Fold a sync that made `covered` more bytes durable in `took` into
+    /// the rate. Timed over the sync alone, so a disk that keeps up shows
+    /// what it can take rather than what it was given.
+    fn note_synced(&self, covered: u64, took: Duration) {
+        let took = took.as_secs_f64();
+        if covered < RATE_SAMPLE_BYTES || took <= 0.0 {
+            return;
+        }
+        self.fold_rate(covered as f64 / took);
+    }
+
+    fn fold_rate(&self, sample: f64) {
+        let old = self.sync_rate();
+        let rate = if old == 0.0 {
+            sample
+        } else {
+            (old * 3.0 + sample) / 4.0
+        };
+        self.sync_rate.store(rate.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Bytes written that no finished sync has covered.
+    fn backlog(&self) -> u64 {
+        self.bytes_written
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.durable_bytes.load(Ordering::Relaxed))
+    }
+
+    /// How long a write of `bytes` should wait before it goes to the log.
+    /// Zero while the backlog is under its bound. Each write reserves its
+    /// share after the last one's, so concurrent writes are spread evenly.
+    fn admission(&self, bytes: u64) -> Duration {
+        let rate = self.sync_rate();
+        let now = tokio::time::Instant::now();
+        let mut at = self.admit_at.lock();
+        if rate <= 0.0 || !self.paced() {
+            *at = None;
+            return Duration::ZERO;
+        }
+        let next = at.map_or(now, |at| at.max(now)) + Duration::from_secs_f64(bytes as f64 / rate);
+        *at = Some(next);
+        next.saturating_duration_since(now)
+    }
+
+    /// Whether a leader's writes are paced: the last sync fell behind the
+    /// log, more than half the ceiling's overshoot is unsynced, and syncing
+    /// it at the measured rate would take longer than [`ADMIT_LAG`]. A disk
+    /// that keeps up is never paced, however much one interval leaves
+    /// unsynced: pacing would cap writes at a rate that undercounts it. A seal then has about that much to flush,
+    /// and the active segment grows about as much meanwhile, so it stays
+    /// short of the ceiling. A test's fixed bound replaces both.
+    fn paced(&self) -> bool {
+        if !self.writes_back() {
+            return false;
+        }
+        let backlog = self.backlog();
+        match self.admit_backlog_fixed.load(Ordering::Relaxed) {
+            0 => {
+                self.behind.load(Ordering::Relaxed)
+                    && backlog >= self.overshoot.load(Ordering::Relaxed) / 2
+                    && backlog as f64 >= self.sync_rate() * ADMIT_LAG.as_secs_f64()
+            }
+            fixed => backlog >= fixed,
+        }
+    }
+
+    /// How long a leader's append at the ceiling may still wait for `seal`:
+    /// what is left of [`APPEND_WAIT`] for that seal.
+    fn ceiling_left(&self, seal: u64) -> Duration {
+        let budget = Duration::from_nanos(self.ceiling_wait.load(Ordering::Relaxed));
+        let mut spent = self.ceiling_spent.lock();
+        if spent.0 != seal {
+            *spent = (seal, Duration::ZERO);
+        }
+        budget.saturating_sub(spent.1)
+    }
+
+    /// Charge `waited` to `seal`'s ceiling budget.
+    fn ceiling_waited(&self, seal: u64, waited: Duration) {
+        let mut spent = self.ceiling_spent.lock();
+        if spent.0 == seal {
+            spent.1 += waited;
+        }
     }
 
     /// Keep the reservation steps the last write left, for
@@ -1266,7 +1561,12 @@ impl Inner {
         let first = log.next_index();
         let first_offset = log.next_offset();
         let sealing = log.sealing();
-        let wrote = match log.append_until_sealed(frames) {
+        let passed = sealing.is_some_and(|seal| seal == self.passed_seal.load(Ordering::Acquire));
+        let wrote = match if passed {
+            log.append_past_ceiling(frames)
+        } else {
+            log.append_until_sealed(frames)
+        } {
             Ok(wrote) => wrote,
             // Refused before anything was written: the log is as it was,
             // and the same append would be refused again.
@@ -1293,6 +1593,7 @@ impl Inner {
             Wrote::Until { frames: done, .. } => done,
         };
         self.note_records(frames[..done].iter().map(|frame| frame.kind));
+        self.note_bytes(log);
         // The frames a pending seal held back, owned, since the wait for it
         // outlives this borrow of the records.
         let rest = match wrote {
@@ -1344,11 +1645,14 @@ impl Inner {
     /// Append what an append left at the ceiling, once the seal it waited
     /// for settled. Part of the append is written already, so a failure
     /// here poisons the log.
+    /// With `past_ceiling`, the seal did not settle in time and every frame
+    /// goes into the active segment, past the ceiling if need be.
     fn append_rest(
         &self,
         mut rest: Vec<crate::segment::frame::Frame>,
         records: Vec<AppendRecord>,
         holds_trim: bool,
+        past_ceiling: bool,
     ) -> std::result::Result<AppendStep, Refused> {
         let step = (|| {
             let _fence = self.fenced()?;
@@ -1362,12 +1666,19 @@ impl Inner {
                 )));
             }
             let sealing = log.sealing();
-            let wrote = log.append_until_sealed(&rest)?;
+            if past_ceiling && let Some(seal) = sealing {
+                self.passed_seal.store(seal, Ordering::Release);
+            }
+            let wrote = match past_ceiling {
+                true => log.append_past_ceiling(&rest)?,
+                false => log.append_until_sealed(&rest)?,
+            };
             let done = match wrote {
                 Wrote::All => rest.len(),
                 Wrote::Until { frames: done, .. } => done,
             };
             self.note_records(rest[..done].iter().map(|frame| frame.kind));
+            self.note_bytes(&mut log);
             self.moved(&log);
             self.note_extensions(&mut log);
             let written = Written {
@@ -1402,7 +1713,7 @@ impl Inner {
     /// `docs/storage-format.md`, "A Raft log of frames".
     fn sync_now(&self) -> Result<bool> {
         self.check_usable()?;
-        let (point, through, cuts, written) = {
+        let (point, through, cuts, written, bytes) = {
             let log = self.log.read();
             let point = self.poison_on("a sync", log.sync_point())?;
             let written = self.records_written.load(Ordering::Acquire);
@@ -1411,6 +1722,7 @@ impl Inner {
                 log.next_index(),
                 self.cuts.load(Ordering::Acquire),
                 written,
+                self.bytes_written.load(Ordering::Acquire),
             )
         };
         #[cfg(test)]
@@ -1484,11 +1796,26 @@ impl Inner {
                 self.moved(&log);
             }
             log.synced_by(&point);
+            let mut covered = 0;
             self.durable.send_if_modified(|durable| {
-                let raised = through > durable.through;
+                let raised = through > durable.through || bytes > durable.bytes;
+                covered = bytes.saturating_sub(durable.bytes);
                 durable.through = durable.through.max(through);
+                durable.bytes = durable.bytes.max(bytes);
+                self.durable_bytes.store(durable.bytes, Ordering::Release);
+                if self.written_back.load(Ordering::Relaxed) < durable.bytes {
+                    self.written_back.fetch_max(durable.bytes, Ordering::AcqRel);
+                }
                 raised
             });
+            self.note_synced(covered, started.elapsed());
+            if covered > 0 {
+                let during = self
+                    .bytes_written
+                    .load(Ordering::Acquire)
+                    .saturating_sub(bytes);
+                self.behind.store(during >= covered, Ordering::Relaxed);
+            }
             // The group-commit fan-in, as a record log counts it: records
             // this flush covered, when appends wait for it.
             let covered =
@@ -1818,6 +2145,49 @@ impl FrameStore {
         });
     }
 
+    /// Start writeback once the writeback size has been written since the
+    /// last one and since the last sync, unless one is on its way. Off the
+    /// append path: the append does not wait for it.
+    ///
+    /// On Linux this only starts the kernel's writeback of the segments
+    /// (`sync_file_range`). It is not a sync: it takes no sync turn, forces
+    /// no journal commit, and moves neither the durable bound nor any sync
+    /// point, so it never competes with the syncs acknowledgements wait on.
+    /// Elsewhere it falls back to a flush.
+    fn write_back(&self) {
+        let inner = &self.inner;
+        if !inner.writes_back() {
+            return;
+        }
+        let written = inner.bytes_written.load(Ordering::Acquire);
+        let since = inner.written_back.load(Ordering::Acquire);
+        if written.saturating_sub(since) < inner.writeback_bytes.load(Ordering::Relaxed)
+            || inner.writeback_asked.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let point = match inner.log.read().sync_point() {
+            Ok(point) => point,
+            Err(_) => {
+                inner.writeback_asked.store(false, Ordering::Release);
+                return;
+            }
+        };
+        inner.written_back.fetch_max(written, Ordering::AcqRel);
+        #[cfg(test)]
+        inner.writebacks.fetch_add(1, Ordering::Relaxed);
+        let store = self.clone();
+        tokio::spawn(async move {
+            let started = felix_common::blocking::spawn(move || point.start_writeback())
+                .await
+                .unwrap_or(false);
+            if !started {
+                let _ = store.sync_through(store.tail_index_now()).await;
+            }
+            store.inner.writeback_asked.store(false, Ordering::Release);
+        });
+    }
+
     /// Wait for seal `seal` to settle, or for the log to stop.
     async fn wait_settled(&self, seal: u64) {
         let mut sealed = self.inner.sealed.subscribe();
@@ -1866,6 +2236,11 @@ impl FrameStore {
         let (gate, opened) = &self.inner.fsync_gate;
         gate.lock().held = false;
         opened.notify_all();
+    }
+
+    /// How many appends have stopped at the ceiling.
+    pub(crate) fn ceiling_stops(&self) -> u64 {
+        self.inner.ceiling_stops.load(Ordering::Relaxed)
     }
 
     /// How many fsyncs have reached the point [`Self::hold_fsyncs`] stops at.
@@ -1932,6 +2307,10 @@ impl FrameStore {
 
     pub(crate) fn sealing(&self) -> Option<u64> {
         self.inner.log.read().sealing()
+    }
+
+    pub(crate) fn writebacks(&self) -> u64 {
+        self.inner.writebacks.load(Ordering::Relaxed)
     }
 
     /// How many seals were begun.
@@ -2100,6 +2479,7 @@ impl RaftStore for FrameStore {
         writers: WrittenBy,
         _clock: Option<&Arc<WriteClock>>,
     ) -> Appended<FramePending> {
+        self.write_back();
         let mut step = match self.inner.append_inline(first, records, writers) {
             Ok(step) => step,
             Err((records, writers)) => {
@@ -2121,6 +2501,7 @@ impl RaftStore for FrameStore {
                     if rolled {
                         self.request_flush();
                     }
+                    self.write_back();
                     return Ok(Some((pending, records)));
                 }
                 AppendStep::Waiting {
@@ -2129,13 +2510,39 @@ impl RaftStore for FrameStore {
                     records,
                     holds_trim,
                 } => {
-                    // At the ceiling. The wait holds no lock and no blocking
-                    // worker: the flush that settles the seal needs both.
+                    #[cfg(test)]
+                    self.inner.ceiling_stops.fetch_add(1, Ordering::Relaxed);
+                    // At the ceiling. The core awaits this append, so only a
+                    // leader waits, as a backstop to its pacing, and only
+                    // for what is left of the seal's budget; a follower
+                    // writes on at once. The wait holds no lock and no
+                    // blocking worker: the flush that settles the seal needs
+                    // both. A seal still pending lets the segment grow.
                     self.request_flush();
-                    self.wait_settled(seal).await;
+                    let left = self.inner.ceiling_left(seal);
+                    let settled = if self.inner.leading.load(Ordering::Acquire) && !left.is_zero() {
+                        let began = tokio::time::Instant::now();
+                        let settled = tokio::time::timeout(left, self.wait_settled(seal))
+                            .await
+                            .is_ok();
+                        let waited = began.elapsed();
+                        self.inner.ceiling_waited(seal, waited);
+                        metrics::histogram!(metrics_names::RAFT_LOG_CEILING_WAIT_SECONDS)
+                            .record(waited.as_secs_f64());
+                        settled
+                    } else {
+                        // Polled once: settled already, or not waited for.
+                        tokio::time::timeout(Duration::ZERO, self.wait_settled(seal))
+                            .await
+                            .is_ok()
+                    };
+                    if !settled {
+                        metrics::counter!(metrics_names::RAFT_LOG_CEILING_PASSED_TOTAL)
+                            .increment(1);
+                    }
                     let inner = Arc::clone(&self.inner);
                     step = felix_common::blocking::spawn(move || {
-                        inner.append_rest(rest, records, holds_trim)
+                        inner.append_rest(rest, records, holds_trim, !settled)
                     })
                     .await
                     .unwrap_or_else(|err| {

@@ -83,8 +83,17 @@ pub const RAFT_LOG_MARK_AGE_SECONDS: &str = "felix_storage_raft_log_mark_age_sec
 /// `save_vote`, `save_committed`, `get_log_state`).
 pub const RAFT_LOG_SLOW_CALLS_TOTAL: &str = "felix_storage_raft_log_slow_calls_total";
 /// Raft log appends that filled a segment to its ceiling while the seal of
-/// the one before it was still pending, and waited for that seal.
+/// the one before it was still pending.
 pub const RAFT_LOG_SEAL_CEILING_TOTAL: &str = "felix_storage_raft_log_seal_ceiling_total";
+/// Raft log appends that wrote on past the ceiling with the seal still
+/// pending: a leader's after waiting as long as it may, a follower's at once.
+pub const RAFT_LOG_CEILING_PASSED_TOTAL: &str = "felix_storage_raft_log_ceiling_passed_total";
+/// How long each leader's Raft log append at the ceiling waited for the
+/// seal, at most 100 ms. A follower's does not wait.
+pub const RAFT_LOG_CEILING_WAIT_SECONDS: &str = "felix_storage_raft_log_ceiling_wait_seconds";
+/// How long a Raft leader held a write back before proposing it, while its
+/// log was ahead of the disk.
+pub const RAFT_LOG_ADMIT_WAIT_SECONDS: &str = "felix_storage_raft_log_admit_wait_seconds";
 /// Raft log segment rolls that found no spare segment ready and created the
 /// file under the log's lock.
 pub const RAFT_LOG_ROLL_FALLBACK_TOTAL: &str = "felix_storage_raft_log_roll_fallback_total";
