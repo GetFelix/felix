@@ -46,6 +46,7 @@ pub mod frame_log;
 pub(crate) mod frame_store;
 pub(crate) mod held;
 mod hide;
+mod log_bounds;
 pub mod memory;
 pub(crate) mod purged;
 mod reader;

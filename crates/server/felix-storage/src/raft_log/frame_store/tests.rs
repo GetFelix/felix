@@ -1088,35 +1088,17 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
     );
 }
 
-/// **A reader between an append's two stores sees a consistent tail.**
-/// `moved` stores the tail index before the index and offset pair, so a
-/// reader can land in between; it must not pair one append's index with
-/// another's offset and trip the offset-is-an-index check.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reader_between_an_appends_stores_sees_one_tail() {
-    let dir = tempdir().expect("dir");
-    let store = open_store(dir.path(), FsyncMode::OnCommit);
-    put(&store, 0, 3).await;
-    // The state `moved` leaves for a moment: the new tail index is out, the
-    // pair is not yet.
-    store.inner.tail.store(5, Ordering::Release);
-    assert_eq!(RaftStore::tail_offset_now(&store), 3);
-    store.inner.tail.store(3, Ordering::Release);
-}
-
-/// **A restore between a move's stores checks against one base and tail.**
-/// `moved` stores the base atomic before the lock-held triple, so a reader
-/// can land in between; the pre-check must not pair the new base with the
-/// old tail and refuse a point the log still holds.
+/// The tail index, offset and a restore's bounds all come from `bounds`,
+/// which `log_bounds` tests for torn reads; here they follow real appends.
 #[tokio::test]
-async fn a_restore_between_a_moves_stores_checks_one_base() {
+async fn the_bounds_follow_appends_and_a_restore_inside_the_log_succeeds() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     put(&store, 0, 3).await;
-    // The state `moved` leaves for a moment: a new base is out, the triple
-    // is not yet.
-    store.inner.base.store(2, Ordering::Release);
-    let restored = store.restore_to(1, None, None).await;
-    store.inner.base.store(0, Ordering::Release);
-    restored.expect("point 1 is inside the log");
+    assert_eq!(RaftStore::tail_offset_now(&store), 3);
+    assert_eq!(RaftStore::tail_index_now(&store), 3);
+    store
+        .restore_to(1, None, None)
+        .await
+        .expect("point 1 is inside the log");
 }
