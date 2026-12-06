@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796587421418,
+  "lastUpdate": 1796587765292,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104808,6 +104808,72 @@ window.BENCHMARK_DATA = {
             "range": "1034.57",
             "unit": "us",
             "extra": "trials: 5\nmedian: 529.00\nmean: 1016.60\nstdev: 1034.57\ncv: 101.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f1ed6953e267f7c7c1b7a8f5055d9f08fa9e33d",
+          "message": "test(groups): G3 and G4 group rules, poll term, group workload in the history campaign (#3693)\n\n* test(groups): group rules G3 and G4, poll term on the wire, group workload in the history campaign (#3640)\n\nSpec-Unaffected: the FelixRaftSessions comment and config already say a leader-mode poll is a read; this adds checks and one optional wire field.\n\n* test(groups): only settles that took effect end a claim window (#3640)\n\nSpec-Unaffected: checker and doc change only.\n\n* test(groups): the history drain waits longer and says why a group is not settled (#3640)\n\nSpec-Unaffected: harness change only.\n\n* test(groups): log how long the drain takes to settle; refresh stale doc line citations (#3640)\n\nSpec-Unaffected: harness and docs only.\n\n* test(groups): the drain reports what each broker last said and keeps its 30s bound (#3640)\n\nSpec-Unaffected: harness only.\n\n* test(groups): the drain describes the group with the consumer's credential (#3640)\n\nSpec-Unaffected: harness only.",
+          "timestamp": "2026-12-06T11:55:29-08:00",
+          "tree_id": "918223d9a873e69c7c054828f4856913054065be",
+          "url": "https://github.com/GetFelix/felix/commit/6f1ed6953e267f7c7c1b7a8f5055d9f08fa9e33d"
+        },
+        "date": 1796587733960,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 59,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 59.00\nmean: 58.80\nstdev: 0.45\ncv: 0.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 108,
+            "range": "2.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 108.00\nmean: 107.00\nstdev: 2.35\ncv: 2.19%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 134,
+            "range": "208.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 134.00\nmean: 227.20\nstdev: 208.97\ncv: 91.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 75,
+            "range": "5.37",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 75.00\nmean: 77.60\nstdev: 5.37\ncv: 6.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 169,
+            "range": "513.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 169.00\nmean: 409.60\nstdev: 513.59\ncv: 125.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 334,
+            "range": "1235.05",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 334.00\nmean: 1172.40\nstdev: 1235.05\ncv: 105.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
