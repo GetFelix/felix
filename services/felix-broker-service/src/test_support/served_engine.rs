@@ -28,6 +28,11 @@ use crate::shards::watch::ShardAssignment;
 
 pub(crate) const GENERATION: u64 = 1;
 
+/// The stream a router-only stand-in serves as in memory: the others are
+/// durable, and run on a Raft group in production. Matches
+/// `leader::EPHEMERAL`.
+const MEMORY_STREAM: &str = "events";
+
 /// Which shards `memory_reads` answers for.
 #[derive(Default)]
 enum Memory {
@@ -35,8 +40,11 @@ enum Memory {
     /// of the hybrid store that make no claim about the lease.
     #[default]
     Anything,
-    /// Every stream shard, as a memory group does.
+    /// The streams named [`MEMORY_STREAM`], the in-memory stream of the
+    /// fixtures.
     Streams,
+    /// Every stream shard, durable or not.
+    AnyStream,
     /// Only these stream shards: the rest run on Raft groups in production.
     Only(Vec<ShardKey>),
 }
@@ -51,11 +59,23 @@ pub(crate) struct ServedEngine {
 }
 
 /// An ingress router over `router` whose engine serves what the routes name
-/// this broker the leader of.
+/// this broker the leader of, in memory for the stream [`MEMORY_STREAM`]
+/// only.
 pub(crate) fn serving(router: Arc<ShardRouter>) -> IngressRouter {
+    serving_as(router, Memory::Streams)
+}
+
+/// [`serving`] for tests of routing and shard selection on a hybrid
+/// publish path a Raft cluster does not take: every stream the routes name
+/// is admitted, durable or not.
+pub(crate) fn serving_every_stream(router: Arc<ShardRouter>) -> IngressRouter {
+    serving_as(router, Memory::AnyStream)
+}
+
+fn serving_as(router: Arc<ShardRouter>, memory: Memory) -> IngressRouter {
     let engine = ServedEngine {
         router: Some(Arc::clone(&router)),
-        memory: Memory::Streams,
+        memory,
         ..ServedEngine::default()
     };
     let ingress = IngressRouter::new(router);
@@ -81,7 +101,8 @@ impl ServedEngine {
     fn is_in_memory(&self, key: &ShardKey) -> bool {
         match &self.memory {
             Memory::Anything => true,
-            Memory::Streams => key.kind == ShardKind::Stream,
+            Memory::AnyStream => key.kind == ShardKind::Stream,
+            Memory::Streams => key.kind == ShardKind::Stream && key.stream == MEMORY_STREAM,
             Memory::Only(keys) => keys.contains(key),
         }
     }

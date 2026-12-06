@@ -497,7 +497,7 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
     for (what, refused) in [
         (
             "put",
-            cache(put_request(Bytes::from_static(b"v"), None))
+            cache(put_request(Bytes::from_static(b"refused"), None))
                 .await
                 .err(),
         ),
@@ -505,7 +505,7 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
         ("get", cache(CacheRequest::Get).await.err()),
         (
             "counter add",
-            counter(CacheRequest::CounterAdd { delta: 5 }).await.err(),
+            counter(CacheRequest::CounterAdd { delta: 7 }).await.err(),
         ),
         ("counter get", counter(CacheRequest::CounterGet).await.err()),
     ] {
@@ -520,14 +520,12 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
 
     fixture::take_formed(&shards, assigned).await;
     fixture::until("the term is served", || shards.leading(&key).is_some()).await;
+    let before = cache(CacheRequest::Get).await.expect("a get on the leader");
+    assert_eq!(before.value, None, "a refused put landed");
     let put = cache(put_request(Bytes::from_static(b"v"), None)).await;
     put.expect("a put on the leader");
     let got = cache(CacheRequest::Get).await.expect("a get on the leader");
-    assert_eq!(
-        got.value,
-        Some(Bytes::from_static(b"v")),
-        "a refused put landed"
-    );
+    assert_eq!(got.value, Some(Bytes::from_static(b"v")));
     let added = counter(CacheRequest::CounterAdd { delta: 5 }).await;
     assert_eq!(
         added.expect("a counter add on the leader"),
