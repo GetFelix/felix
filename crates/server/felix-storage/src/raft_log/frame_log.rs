@@ -579,7 +579,7 @@ impl FrameLog {
             return Ok(None);
         }
         let mut found = None;
-        self.each_base(index, index + 1, |at, base| {
+        self.each_base(index, index + 1, |at, base, _| {
             if at == index {
                 found = Some(base);
             }
@@ -604,7 +604,7 @@ impl FrameLog {
         // Headers only, folded into runs as they are read: with no commit
         // to start from this walks every retained segment.
         let mut below = None;
-        self.each_base(from, known, |index, base| {
+        self.each_base(from, known, |index, base, _| {
             OffsetRuns::collect(&mut below, index, base);
         })?;
         self.offsets.extend_down_with(below);
@@ -1398,9 +1398,64 @@ impl FrameLog {
             .min()
     }
 
-    /// Each held entry's index and base offset in `from..until`, from the
-    /// frame headers.
-    fn each_base(&self, from: u64, until: u64, mut each: impl FnMut(u64, Offset)) -> Result<()> {
+    /// The offset after the entry at `index`, from its own frame header,
+    /// below the purged id too. `None` for an entry no segment holds. The
+    /// index after a re-form's base is a gap, so only the entry itself can
+    /// say where the base ends.
+    pub(crate) fn end_offset_of(&self, index: u64) -> Result<Option<Offset>> {
+        if index < self.oldest_index() {
+            return Ok(None);
+        }
+        let mut found = None;
+        self.each_base(index, index.saturating_add(1), |at, base, count| {
+            if at == index {
+                found = Some(offset_after(base, count));
+            }
+        })?;
+        found
+            .map(|end| {
+                end.ok_or_else(|| {
+                    refused(format!(
+                        "{}: entry {index} ends past the largest offset",
+                        self.label
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    /// The index of the first entry not wholly below `offset`, below the
+    /// purged id too: a re-formed copy's base is held below it. `None` when
+    /// every entry is below `offset`. Headers only.
+    pub(crate) fn held_index_at_offset(&self, offset: Offset) -> Result<Option<u64>> {
+        self.check_usable()?;
+        let segments = self.segments();
+        // The newest segment starting below `offset`: an earlier one ends
+        // at or below it.
+        let from = segments
+            .iter()
+            .rposition(|s| s.header.base_offset < offset)
+            .unwrap_or(0);
+        for segment in &segments[from..] {
+            if segment.next_index <= segment.header.first_index {
+                continue;
+            }
+            let reader = FrameReader::open(&segment.path, segment.header.first_index, &self.label)?;
+            if let Some(index) = reader.index_at_offset(segment.index, offset, segment.end)? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Each held entry's index, base offset and record count in
+    /// `from..until`, from the frame headers.
+    fn each_base(
+        &self,
+        from: u64,
+        until: u64,
+        mut each: impl FnMut(u64, Offset, u32),
+    ) -> Result<()> {
         self.check_usable()?;
         let until = until.min(self.next_index());
         for segment in self.segments() {

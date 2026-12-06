@@ -3696,7 +3696,7 @@ pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
 pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> Option<HeldBase> {
     Some(HeldBase {
         first: store.base_offset(),
-        end: store.next_offset_after(last).ok()??,
+        end: store.end_offset_of(last).ok()??,
         first_index,
     })
 }
@@ -3707,7 +3707,9 @@ pub(super) fn held_base_in(store: &FrameStore, last: u64, first_index: u64) -> O
 /// While an entry takes one offset this is the offset itself, so the wire
 /// carries what it always did.
 pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
-    let as_of = match store.next_offset_after(last) {
+    // From the entry's own frame: on a re-formed copy the index after the
+    // base's last entry is a gap.
+    let as_of = match store.end_offset_of(last) {
         Ok(Some(end)) => end.checked_sub(1).map_or(0, |at| store.floor_as_of(at)),
         // No floor is better known than the log's base, which a learner
         // must not pull below either.

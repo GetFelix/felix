@@ -102,16 +102,16 @@ impl FrameReader {
         Ok(frames)
     }
 
-    /// Each frame's Raft index and base offset in `from..until`, in order,
-    /// looking no further than byte `end`. Reads verified headers only, no
-    /// bodies.
+    /// Each frame's Raft index, base offset and record count in
+    /// `from..until`, in order, looking no further than byte `end`. Reads
+    /// verified headers only, no bodies.
     pub fn index_bases(
         &self,
         index: &FrameIndex,
         from: u64,
         until: u64,
         end: u64,
-        mut each: impl FnMut(u64, Offset),
+        mut each: impl FnMut(u64, Offset, u32),
     ) -> Result<()> {
         let mut cursor = SegmentCursor::ending_at(&self.file, end);
         let mut position = self.start(&mut cursor, index.seek_index(from), end);
@@ -121,11 +121,37 @@ impl FrameReader {
                 break;
             }
             if header.index >= from {
-                each(header.index, header.base_offset);
+                each(header.index, header.base_offset, header.count);
             }
             position += header.total_len;
         }
         Ok(())
+    }
+
+    /// The Raft index of the first frame not wholly below `offset`: the one
+    /// holding it, or the first at or past it, a frame holding no record
+    /// included. `None` when no frame below byte `end` is. Headers only.
+    pub fn index_at_offset(
+        &self,
+        index: &FrameIndex,
+        offset: Offset,
+        end: u64,
+    ) -> Result<Option<u64>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        // Seeks below `offset`: a frame holding no record shares its base
+        // offset with the next, and the index may name that next one.
+        let seek = offset
+            .checked_sub(1)
+            .and_then(|below| index.seek_offset(below));
+        let mut position = self.start(&mut cursor, seek, end);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.base_offset >= offset || header.end_offset().is_none_or(|at| at > offset) {
+                return Ok(Some(header.index));
+            }
+            position += header.total_len;
+        }
+        Ok(None)
     }
 
     /// Where the frame with Raft index `raft_index` starts, or `None` when
