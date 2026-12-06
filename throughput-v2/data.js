@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796534760836,
+  "lastUpdate": 1796535344201,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81640,6 +81640,58 @@ window.BENCHMARK_DATA = {
             "range": "11119.85",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1261184.36\nmean: 1267122.54\nstdev: 11119.85\ncv: 0.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d1f7f8f1d526cb3dbf7f9bd12ff19c00768a8bdc",
+          "message": "storage(raft): the frame log's tail offset is read from one lock, not paired with the tail atomic (#3708)\n\nmoved() stores the tail index before the index and offset pair, so a reader\nbetween the two stores tripped the offset-is-an-index debug assertion and\npanicked a worker, wedging the shard in debug (coverage) builds. The check now\nreads the pair under its lock and the cross-check lives in moved. The loadgen\nharness also bounds each child with a timeout and kills it on drop.\n\nSpec-Unaffected: debug assertion and test harness only.",
+          "timestamp": "2026-12-05T21:20:24-08:00",
+          "tree_id": "e78885b60ace43c0d006c0e6e56e049fbc5528b4",
+          "url": "https://github.com/GetFelix/felix/commit/d1f7f8f1d526cb3dbf7f9bd12ff19c00768a8bdc"
+        },
+        "date": 1796535343473,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 361330.13,
+            "range": "11300.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361330.13\nmean: 355133.42\nstdev: 11300.70\ncv: 3.18%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 361330.13,
+            "range": "11300.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361330.13\nmean: 355133.42\nstdev: 11300.70\ncv: 3.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84073.67,
+            "range": "700.43",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84073.67\nmean: 84074.84\nstdev: 700.43\ncv: 0.83%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 840736.68,
+            "range": "7004.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 840736.68\nmean: 840748.37\nstdev: 7004.35\ncv: 0.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
