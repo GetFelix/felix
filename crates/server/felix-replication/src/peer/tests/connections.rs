@@ -123,11 +123,15 @@ async fn a_request_from_a_busy_group_thread_does_not_hold_up_the_peer() {
                 .expect("runtime");
             runtime.block_on(async {
                 let mut request = Box::pin(sender.request(PEER, addr, forward()));
-                let _ = futures::poll!(&mut request);
+                // The first poll can finish the request, and a finished
+                // future must not be polled again.
+                let first = futures::poll!(&mut request);
                 let _ = polled_tx.send(());
                 // Busy: the request is not polled again until released.
                 let _ = release_rx.recv();
-                let _ = request.await;
+                if first.is_pending() {
+                    let _ = request.await;
+                }
             });
         })
         .expect("spawn group thread");
