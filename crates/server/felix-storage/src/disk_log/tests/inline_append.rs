@@ -225,3 +225,20 @@ async fn a_slow_write_keeps_appends_on_the_thread() {
         "an append went inline right after a slow write"
     );
 }
+
+/// Under a simulator a slow write is the host's load, not the log's, so it
+/// must not move appends off the caller: that would change the seed's
+/// schedule from one machine to the next.
+#[tokio::test]
+async fn a_slow_write_under_a_simulator_leaves_appends_inline() {
+    let dir = tempdir().expect("dir");
+    let log = open_led(&dir).await;
+
+    log.inner.note_write_in(Duration::from_secs(61), true);
+    log.append_pending(&records(&["a"])).await.expect("append");
+    assert_eq!(
+        log.inner.inline_appends.load(Ordering::Relaxed),
+        1,
+        "a write's wall time paused inline appends in a simulation"
+    );
+}
