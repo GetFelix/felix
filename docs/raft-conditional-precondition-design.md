@@ -212,7 +212,7 @@ wire:
 | What happened | Engine error | Client sees | Safe to resend as is |
 | --- | --- | --- | --- |
 | last log id not `(T, X - 1)` | `OffsetMismatch { tail }` | `publish_refused`, `offset_mismatch` with `tail` | no: re-read, then write at `tail` |
-| not leading `T`, or lease lapsed | `NotAppended` | `shard_unavailable` / `not_leader` | yes |
+| not leading `T`, or lease lapsed | `NotAppended` | `shard_unavailable` / `not_ready` | yes |
 | refused, but `actual` did not commit before the deadline | `NotAppended` | `shard_unavailable` | yes |
 | appended, then lost or timed out | `LeadershipLost`, `TimedOut` | `unacknowledged` | no: read at `X` to learn |
 

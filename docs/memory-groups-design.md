@@ -72,11 +72,11 @@ as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
 (`shards/raft/memory.rs:209` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:312` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:326` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
 owner if one is known (`shards/raft/memory.rs:255` `close`,
-`shards/raft/memory.rs:327` `handoff`). A new owner starts empty.
+`shards/raft/memory.rs:341` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -349,7 +349,7 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:312` `continues_to`),
+(`shards/raft/memory.rs:326` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
 empty one, as `apply` does (`shards/raft/memory.rs:127` `closes`). A
