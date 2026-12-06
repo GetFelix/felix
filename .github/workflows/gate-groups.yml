@@ -73,6 +73,10 @@ on:
         description: "Instead of the gate: heaptrack one idle broker at small_members (issue 3272)"
         type: boolean
         default: false
+      idle_ingest:
+        description: "Instead of the gate: publish into 6 shards of a cluster that also holds 2,000 idle ones, on each side, and keep each loadgen's output (issue 3690)"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       baseline_ref: { type: string, default: "v0.7.3" }
@@ -112,6 +116,67 @@ jobs:
           for i in 1 2 3; do
             cargo test --locked -p felix-replication --test raft_memory 2>&1 | grep -E "raft_memory:|test result|panicked|budget" | tee -a "$GITHUB_STEP_SUMMARY"
           done
+
+  idle-ingest:
+    if: ${{ inputs.idle_ingest }}
+    runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+      - name: Build both sides
+        env:
+          BASELINE: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --quiet origin
+          git worktree add /tmp/felix-gate-baseline "$BASELINE"
+          if ! grep -q -- '--replication-factor' /tmp/felix-gate-baseline/crates/testing/felix-cluster/src/bin/felix-cluster/lifecycle.rs; then
+            git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-up-flags.patch"
+          fi
+          census_dir=crates/testing/felix-cluster/src/bin/felix-cluster
+          if ! grep -q -- '--census' "/tmp/felix-gate-baseline/$census_dir/lifecycle.rs"; then
+            cp "$census_dir/census.rs" "/tmp/felix-gate-baseline/$census_dir/census.rs"
+            mkdir -p "/tmp/felix-gate-baseline/$census_dir/census"
+            cp scripts/ci/gate-baseline-census-seat.rs "/tmp/felix-gate-baseline/$census_dir/census/seat.rs"
+            git -C /tmp/felix-gate-baseline apply "$GITHUB_WORKSPACE/scripts/ci/gate-baseline-census.patch"
+          fi
+          (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
+            cargo build --locked --release -p felix-broker-service --bin felix-broker \
+            -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
+          CARGO_TARGET_DIR="$CARGO_TARGET_DIR_HEAD" cargo build --locked --release \
+            -p felix-broker-service --bin felix-broker -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen
+          for side in baseline head; do
+            dir=$(echo "$side" | tr a-z A-Z); target=CARGO_TARGET_DIR_$dir
+            mkdir -p /tmp/felix-gate/$side
+            cp "${!target}/release/felix-cluster" "${!target}/release/felix-loadgen" "${!target}/release/felix-broker" /tmp/felix-gate/$side/
+          done
+      - name: Publish beside 2,000 idle groups
+        env:
+          BASELINE_ENGINE: ${{ inputs.baseline_engine }}
+        run: |
+          set -uo pipefail
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          export FELIX_TEST_TIMEOUT_SCALE=10
+          mkdir -p out
+          # side, engine, loadgen binary dir: the baseline's own loadgen, then head's on the baseline.
+          for run in "baseline|$BASELINE_ENGINE|baseline" "baseline-headgen|$BASELINE_ENGINE|head" "head|raft|head"; do
+            IFS='|' read -r name eng gen <<<"$run"; side=${name%%-*}
+            echo "== $name"
+            scripts/ci/gate-idle-ingest.sh "/tmp/felix-gate/$side" "/tmp/felix-gate/$gen" "$eng" "out/$name" 2>&1 | tee "out/$name.log" || true
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: idle-ingest
+          path: out
+          retention-days: 14
 
   heap:
     if: ${{ inputs.heap_profile }}
@@ -157,7 +222,7 @@ jobs:
           retention-days: 14
 
   measure:
-    if: ${{ !inputs.heap_profile && !inputs.member_memory }}
+    if: ${{ !inputs.heap_profile && !inputs.member_memory && !inputs.idle_ingest }}
     runs-on: ${{ vars.FELIX_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 300
     steps:

@@ -1089,3 +1089,19 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
         "the pool made the reservation"
     );
 }
+
+/// **A reader between an append's two stores sees a consistent tail.**
+/// `moved` stores the tail index before the index and offset pair, so a
+/// reader can land in between; it must not pair one append's index with
+/// another's offset and trip the offset-is-an-index check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_between_an_appends_stores_sees_one_tail() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 3).await;
+    // The state `moved` leaves for a moment: the new tail index is out, the
+    // pair is not yet.
+    store.inner.tail.store(5, Ordering::Release);
+    assert_eq!(RaftStore::tail_offset_now(&store), 3);
+    store.inner.tail.store(3, Ordering::Release);
+}

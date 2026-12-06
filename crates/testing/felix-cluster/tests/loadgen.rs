@@ -13,6 +13,7 @@
 //!
 //! Run with `cargo build -p felix-loadgen && cargo test -p felix-cluster --test loadgen`.
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use felix_cluster::{CacheSpec, Cluster, ClusterConfig, StreamSpec};
@@ -24,6 +25,9 @@ fn loadgen_binary() -> Result<PathBuf> {
         .map_err(|err| anyhow!("{err}; build it first with `cargo build -p felix-loadgen`"))
 }
 
+/// Several times a healthy run, which takes seconds even instrumented.
+const RUN_LIMIT: Duration = Duration::from_secs(300);
+
 /// Async so the test's runtime keeps serving the in-process control plane
 /// while loadgen runs: a blocking wait stalls heartbeats and every broker's
 /// lease lapses mid-run.
@@ -33,7 +37,11 @@ async fn run_loadgen(cluster: &Cluster, args: &[&str]) -> Result<(String, String
         .iter()
         .map(|node| node.client_addr.to_string())
         .collect();
-    let output = Command::new(loadgen_binary()?)
+    let mut command = Command::new(loadgen_binary()?);
+    // A wedged run must fail with its output, not hold the job to its
+    // timeout; the kill also keeps the child from outliving the test.
+    command
+        .kill_on_drop(true)
         .arg("--brokers")
         .arg(brokers.join(","))
         .arg("--tenant")
@@ -44,9 +52,10 @@ async fn run_loadgen(cluster: &Cluster, args: &[&str]) -> Result<(String, String
         .arg(cluster.client_token())
         .arg("--environment")
         .arg("local-harness")
-        .args(args)
-        .output()
+        .args(args);
+    let output = tokio::time::timeout(RUN_LIMIT, command.output())
         .await
+        .map_err(|_| anyhow!("felix-loadgen did not finish in {RUN_LIMIT:?}: {args:?}"))?
         .context("run felix-loadgen")?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -540,4 +549,93 @@ async fn subscribe_counts_what_another_generator_published() {
         row["delivery_latency_us"]["p50"].is_u64(),
         "stamped records must yield a delivery latency: {row}",
     );
+}
+
+/// The perf suite's MQTT tail cell: a fixed-rate QoS 1 publisher spread over
+/// every broker beside tail subscribers on the shard's leader. The publisher
+/// must finish with a row and no refused publish, whichever broker owns the
+/// shard.
+#[tokio::test]
+#[serial]
+async fn mqtt_tail_publisher_finishes_beside_leader_subscribers() {
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: vec![StreamSpec::quorum("mbench", 1, 3).mounted_at("bench/")],
+        tcp_listeners: vec![(
+            "FELIX_MQTT_LISTEN".to_string(),
+            "127.0.0.1:{port}".to_string(),
+        )],
+        broker_env: vec![("FELIX_MQTT_TLS".to_string(), "false".to_string())],
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    let leader = cluster
+        .serving_leader("mbench", std::time::Duration::from_secs(30))
+        .await
+        .expect("serving leader");
+    let addr_of = |id: &str| {
+        let port = cluster
+            .node(id)
+            .and_then(|node| node.tcp_port("FELIX_MQTT_LISTEN"))
+            .expect("an MQTT port");
+        format!("127.0.0.1:{port}")
+    };
+    let all = cluster
+        .node_ids()
+        .iter()
+        .map(|id| addr_of(id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let start_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64()
+        + 5.0;
+    let start_at = format!("{start_at:.3}");
+    let leader_addr = addr_of(&leader);
+    let publish_args = [
+        "--scenario",
+        "mqtt-publish",
+        "--payload-bytes",
+        "256",
+        "--concurrency",
+        "4",
+        "--in-flight",
+        "4",
+        "--rate",
+        "400",
+        "--duration-secs",
+        "6",
+        "--mqtt-addrs",
+        &all,
+        "--mqtt-topic-prefix",
+        "bench/",
+        "--start-at",
+        &start_at,
+    ];
+    let subscribe_args = [
+        "--scenario",
+        "mqtt-subscribe",
+        "--fanout",
+        "2",
+        "--duration-secs",
+        "6",
+        "--mqtt-addrs",
+        &leader_addr,
+        "--mqtt-topic-prefix",
+        "bench/",
+        "--start-at",
+        &start_at,
+    ];
+    let (publish, subscribe) = tokio::join!(
+        run_loadgen(&cluster, &publish_args),
+        run_loadgen(&cluster, &subscribe_args),
+    );
+    let row = result_json(&publish.expect("mqtt publisher").0).expect("publisher row");
+    assert!(
+        row["acked_records"].as_u64().unwrap_or(0) > 0,
+        "nothing was acknowledged: {row}",
+    );
+    subscribe.expect("mqtt subscriber");
 }
