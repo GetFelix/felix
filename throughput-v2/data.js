@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796570773505,
+  "lastUpdate": 1796572630137,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82316,6 +82316,58 @@ window.BENCHMARK_DATA = {
             "range": "10603.11",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1305279.07\nmean: 1309060.51\nstdev: 10603.11\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ffbc911cbb14e8fd3ffda24da91179531b9db347",
+          "message": "replication(raft): index and offset kept apart in the publish, read and snapshot paths (Refs #3359 step 4a) (#3685)\n\n* replication(raft): index and offset kept apart in the publish, read and snapshot paths (Refs #3359 step 4a)\n\nA batch's span carries the next offset each entry's token reported, so a\nwritten batch ends at that offset and not at index + 1. The conversions\nthat remain between an entry index and a record offset go through\nraft/offsets.rs: the precondition and its mismatch tail, the read bound,\nthe answered and applied ends, the open batch read back at resume, the\ncarried cuts' base, the held base's end, the base pull floor and the\ngroup table's proposed index. Values are unchanged; a debug assertion\nchecks the token's next offset equals index + 1 until 4b.\n\nSpec-Unaffected: no model, wire or stored-bytes change; offsets still equal indexes.\n\n* test(cluster): the Raft hand-over test fails with logs instead of hanging\n\nThe hand-over test held the Raft shards job until its 45 minute limit on\nboth CI attempts of this PR, leaving no broker logs. Bound it at 12\nminutes, which keeps the brokers' logs and shows which phase it was in.\n\nSpec-Unaffected: test harness only.\n\n* test(cluster): the voter-change kill test names short only while its Raft log is stale (#3703)\n\nThe test asserted that `short` never leads once the killed brokers are\nback. But the cut on `short` was healed before the restarts, so the\nrestarted old leader replicated to it, and a later election `short` won\nwith a complete log (every voter at last log 3.19 in the failed run) was\nlegal. Under `Survivor` no one leads before the restarts, so `short` is\nnow cut off again until a leader is named, which keeps its Raft log where\nthe cut left it. Under `Destination` `kept` has already replicated to it,\nso only the acknowledged-records check applies.\n\nSpec-Unaffected: test-only change",
+          "timestamp": "2026-12-06T15:48:18Z",
+          "tree_id": "8bdc24ffcf6157d70800aa0e66be4b465bef8c22",
+          "url": "https://github.com/GetFelix/felix/commit/ffbc911cbb14e8fd3ffda24da91179531b9db347"
+        },
+        "date": 1796572629196,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 368451.31,
+            "range": "18276.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 368451.31\nmean: 366509.69\nstdev: 18276.39\ncv: 4.99%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 368451.31,
+            "range": "18276.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 368451.31\nmean: 366509.69\nstdev: 18276.39\ncv: 4.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84251,
+            "range": "615.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84251.00\nmean: 84394.50\nstdev: 615.13\ncv: 0.73%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 842510,
+            "range": "6151.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 842510.00\nmean: 843945.02\nstdev: 6151.32\ncv: 0.73%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
