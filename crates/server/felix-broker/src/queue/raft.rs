@@ -636,7 +636,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let slot = slots.slots.entry(key.clone()).or_insert_with(|| Slot {
             cell: Arc::default(),
             acks: Arc::default(),
-            last_used: Instant::now(),
+            last_used: super::now(),
         });
         Arc::clone(&slot.acks)
     }
