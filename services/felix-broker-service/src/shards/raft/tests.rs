@@ -2108,7 +2108,7 @@ pub(crate) fn routes(
         })
         .collect();
     router.publish(RoutingTable::default(), &nodes);
-    let ingress = crate::shards::routing::IngressRouter::new(Arc::clone(&router), Arc::default());
+    let ingress = crate::shards::routing::IngressRouter::new(Arc::clone(&router));
     ingress.bind_lease(Arc::new(crate::cluster::lease::LeaseState::new(
         Duration::from_secs(10),
     )));
@@ -2129,7 +2129,6 @@ fn target(
         handle,
         shard: Some(key.clone()),
         generation: term,
-        fenced: None,
     }
 }
 

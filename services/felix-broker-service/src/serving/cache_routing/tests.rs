@@ -91,7 +91,7 @@ fn ingress(assignments: &[ShardAssignment]) -> IngressRouter {
         .collect();
     router.publish(routing_table_from(&owned, &nodes), &nodes);
 
-    crate::test_support::leader::serving(router, assignments)
+    crate::test_support::served_engine::serving(router)
 }
 
 /// The property that must not regress: a broker with no cluster identity keeps
@@ -244,10 +244,8 @@ async fn resolution_is_deterministic() {
     }
 }
 
-/// The write fence, on the local cache path. Admission still says the shard is
-/// served here -- the servable set has not caught up -- but the lifecycle has
-/// closed the fence for a move, so every cache write is refused and the cache
-/// is left as it was.
+/// The lease, on the local cache path. Once it lapses every cache write is
+/// refused and the cache is left as it was.
 mod fence {
     use bytes::Bytes;
 
@@ -319,54 +317,6 @@ mod fence {
         )
         .await
         .map_err(|err| ClientError::from_anyhow(&err))
-    }
-
-    #[tokio::test]
-    async fn cache_writes_after_the_fence_are_refused() {
-        let mut leader = Leader::start().await;
-        cache_op(&leader, put_request(Bytes::from_static(b"v1"), None))
-            .await
-            .expect("served before the move");
-
-        leader.fence_move(&leader::cache_key());
-        assert_fenced(
-            cache_op(&leader, put_request(Bytes::from_static(b"v2"), None))
-                .await
-                .expect_err("a put landed after the fence closed"),
-            "put",
-        );
-        assert_fenced(
-            cache_op(&leader, CacheRequest::Delete)
-                .await
-                .expect_err("a delete landed after the fence closed"),
-            "delete",
-        );
-        assert_eq!(
-            cache_op(&leader, CacheRequest::Get).await,
-            Ok(Some(Bytes::from_static(b"v1"))),
-            "reads are not fenced, and the value is untouched"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_counter_add_after_the_fence_is_refused() {
-        let mut leader = Leader::start().await;
-        assert_eq!(
-            counter_op(&leader, CacheRequest::CounterAdd { delta: 5 }).await,
-            Ok(Some(5))
-        );
-
-        leader.fence_move(&leader::cache_key());
-        assert_fenced(
-            counter_op(&leader, CacheRequest::CounterAdd { delta: 5 })
-                .await
-                .expect_err("a counter add landed after the fence closed"),
-            "counter add",
-        );
-        assert_eq!(
-            counter_op(&leader, CacheRequest::CounterGet).await,
-            Ok(Some(5))
-        );
     }
 
     /// A broker whose lease lapsed may already have been replaced as leader,
@@ -447,44 +397,6 @@ mod fence {
             .await
             .expect_err("a counter add acknowledged after the lease lapsed");
         assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
-    }
-
-    /// A cache write to the old owner between the fence and the cut-over is
-    /// held, then sent to the new owner rather than refused.
-    #[tokio::test]
-    async fn a_cache_write_during_a_move_follows_the_cut_over() {
-        let hold =
-            crate::shards::routing::hold::MoveHold::new(std::time::Duration::from_secs(5), 16);
-        let mut leader = Leader::start_holding(hold).await;
-        leader.fence_move(&leader::cache_key());
-
-        let ingress = Arc::clone(&leader.ingress);
-        let route = tokio::spawn(async move {
-            match resolve_cache_route(
-                Some(&ingress),
-                None,
-                leader::TENANT,
-                leader::NAMESPACE,
-                leader::CACHE,
-                "session:abc",
-            )
-            .await
-            {
-                CacheRoute::Forward { target, .. } => (target.node_id, target.generation),
-                other => panic!("expected a forward, got {other:?}"),
-            }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !route.is_finished(),
-            "the write is held while the shard moves"
-        );
-
-        leader.cut_over(&leader::cache_key());
-        assert_eq!(
-            route.await.expect("route"),
-            (leader::SUCCESSOR.to_string(), leader::GENERATION + 1)
-        );
     }
 }
 

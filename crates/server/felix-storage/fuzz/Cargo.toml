@@ -10,6 +10,7 @@
 #     cargo +nightly fuzz run segment_recovery -- -max_total_time=300
 #     cargo +nightly fuzz run sidecar_state    -- -max_total_time=300
 #     cargo +nightly fuzz run segment_frame    -- -max_total_time=300
+#     cargo +nightly fuzz run raft_record      -- -max_total_time=300
 [package]
 name = "felix-storage-fuzz"
 version = "0.0.0"
@@ -23,7 +24,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 tempfile = "3"
 bytes = "1"
-felix-storage = { path = "..", features = ["fuzzing"] }
+felix-storage = { path = "..", features = ["fuzzing", "raft"] }
 
 [[bin]]
 name = "segment_record"
@@ -70,6 +71,27 @@ bench = false
 [[bin]]
 name = "sidecar_state"
 path = "fuzz_targets/sidecar_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_record"
+path = "fuzz_targets/raft_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_purged"
+path = "fuzz_targets/raft_purged.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_snapshot"
+path = "fuzz_targets/raft_snapshot.rs"
 test = false
 doc = false
 bench = false

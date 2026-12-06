@@ -348,7 +348,7 @@ error, and the entry still commits, so the next leader restores a claim
 nobody was told of (#3653). If the previous leader did deliver the record,
 refusing that consumer's ack costs one more delivery once the claim lapses,
 which at-least-once allows. Memory groups refuse the same ack
-(`queue/reader.rs:483` `delivered_since_redrive`).
+(`queue/reader.rs:462` `delivered_since_redrive`).
 `RefuseStaleRedrive` in the model; `FelixRaftGroupsStaleAckFinishesRedrive`
 fails `RedriveDelivered` without it. `CountOwnDeliveries` covers restored
 claims: the model has a poll give up after its entry is appended, and

@@ -29,7 +29,6 @@ fn handler() -> BrokerPeerHandler {
     ));
     let engine = Arc::new(StreamEngine::new(Some(Arc::new(IngressRouter::new(
         Arc::clone(&router),
-        Arc::default(),
     )))));
     let forwarding = ForwardingHandler::new(
         Arc::clone(&broker),

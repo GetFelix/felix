@@ -186,10 +186,9 @@ write that was waiting for its majority when the lease lapsed is answered as
 indeterminate (`leadership_lost`) rather than acknowledged, even if the
 majority then arrives.
 
-> `a_lapsed_lease_refuses_every_write_until_it_is_renewed`,
+> `a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason`,
 > `cache_and_counter_reads_and_writes_after_the_lease_lapses_are_refused`,
-> `an_ack_after_the_lease_lapses_is_refused`,
-> `forwarded_writes_after_the_lease_lapses_are_refused`.
+> `an_ack_after_the_lease_lapses_is_refused`.
 
 **A cut-off leader acknowledges nothing the group loses.** A leader cut off
 from its peers stops serving once its leader lease runs out, which is before
@@ -330,8 +329,7 @@ group's log, so the member that leads next holds them.
 > `a_subscription_follows_its_shard_to_the_new_owner`,
 > `a_moved_shard_keeps_its_group_state_and_counters`,
 > `a_shard_moved_away_and_back_hands_out_nothing_already_acked`,
-> `a_producer_keeps_its_sequence_across_a_planned_move`,
-> `a_durable_publish_claimed_after_the_fence_is_refused`.
+> `a_producer_keeps_its_sequence_across_a_planned_move`.
 
 A broker stopped with SIGTERM hands the shards it leads to followers as
 planned moves before it exits, for up to `FELIX_SHUTDOWN_HANDOFF_TIMEOUT_MS`

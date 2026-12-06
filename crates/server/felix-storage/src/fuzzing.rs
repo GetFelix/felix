@@ -68,3 +68,23 @@ fn storage_id(bytes: &[u8]) {
 pub fn recovery_plan_agrees(dir: &std::path::Path, repair_checksum_tail: bool) {
     crate::disk_log::fuzzing::recovery_plan_agrees(dir, repair_checksum_tail);
 }
+
+/// Turn `bytes` into a record that is not necessarily an entry and read it
+/// as one, the way the log's reader does. A decode may refuse the record and
+/// must not panic; an entry it returns must sit at the record's offset.
+#[cfg(feature = "raft")]
+pub fn raft_record(bytes: &[u8]) {
+    crate::raft_log::fuzzing::record(bytes);
+}
+
+/// Read `bytes` as the purged-id file of the log directory `dir`.
+#[cfg(feature = "raft")]
+pub fn raft_purged(dir: &std::path::Path, bytes: &[u8]) {
+    crate::raft_log::fuzzing::purged(dir, bytes);
+}
+
+/// Read `bytes` as the snapshot file of the directory `dir`, as startup does.
+#[cfg(feature = "raft")]
+pub fn raft_snapshot(dir: &std::path::Path, bytes: &[u8]) {
+    crate::raft_log::fuzzing::snapshot(dir, bytes);
+}

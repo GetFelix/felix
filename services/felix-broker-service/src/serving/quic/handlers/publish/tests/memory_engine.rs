@@ -53,7 +53,6 @@ async fn send(ctx: &PublishContext, target: PublishTarget) -> anyhow::Result<Opt
             response: Some(response.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         })
         .await;
@@ -76,7 +75,6 @@ async fn a_publish_to_an_engine_served_in_memory_shard_lands_in_its_group() {
         handle,
         shard: Some(ticks()),
         generation: 5,
-        fenced: None,
     };
     let answer = send(&ctx, target).await;
     assert!(answer.is_ok(), "refused: {answer:?}");

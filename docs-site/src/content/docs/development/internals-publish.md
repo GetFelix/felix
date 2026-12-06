@@ -246,9 +246,6 @@ do not mean more concurrent callers contending on shared stream state.
    > `no_publish_in_a_claim_is_answered_before_an_earlier_one`: when the
    > last publish of a claim is answered, every earlier one already is.
 
-   > `a_publish_the_fence_refuses_is_left_out_of_the_claim`: the refused
-   > publish gets `ShardUnavailable`, and the others are written at 0, 1, 2.
-
    > `a_claim_whose_quorum_wait_times_out_leaves_every_member_unknown`: both
    > members of a claim whose quorum wait timed out get `QuorumTimeout` with
    > retry class `OutcomeUnknown`.

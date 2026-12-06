@@ -55,7 +55,6 @@ async fn send(ctx: &PublishContext, target: PublishTarget) -> anyhow::Result<Opt
             response: Some(response.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         })
         .await;
@@ -69,7 +68,6 @@ async fn a_worker_publish_to_an_in_memory_shard_without_a_group_is_refused() {
         handle: handle(&leader).await,
         shard: Some(leader::stream_key(EPHEMERAL)),
         generation: leader::GENERATION,
-        fenced: None,
     };
     let answer = send(&ctx, target).await;
     assert!(
@@ -85,7 +83,6 @@ async fn an_idempotent_publish_to_an_in_memory_shard_without_a_group_is_refused(
         handle: handle(&leader).await,
         shard: Some(leader::stream_key(EPHEMERAL)),
         generation: leader::GENERATION,
-        fenced: None,
         producer_id: 7,
         sequence: 0,
         reuse: felix_broker::SequenceReuse::Refuse,
