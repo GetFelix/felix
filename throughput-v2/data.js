@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796587426533,
+  "lastUpdate": 1796587769525,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82524,6 +82524,58 @@ window.BENCHMARK_DATA = {
             "range": "2598.72",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 839699.94\nmean: 839621.06\nstdev: 2598.72\ncv: 0.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f1ed6953e267f7c7c1b7a8f5055d9f08fa9e33d",
+          "message": "test(groups): G3 and G4 group rules, poll term, group workload in the history campaign (#3693)\n\n* test(groups): group rules G3 and G4, poll term on the wire, group workload in the history campaign (#3640)\n\nSpec-Unaffected: the FelixRaftSessions comment and config already say a leader-mode poll is a read; this adds checks and one optional wire field.\n\n* test(groups): only settles that took effect end a claim window (#3640)\n\nSpec-Unaffected: checker and doc change only.\n\n* test(groups): the history drain waits longer and says why a group is not settled (#3640)\n\nSpec-Unaffected: harness change only.\n\n* test(groups): log how long the drain takes to settle; refresh stale doc line citations (#3640)\n\nSpec-Unaffected: harness and docs only.\n\n* test(groups): the drain reports what each broker last said and keeps its 30s bound (#3640)\n\nSpec-Unaffected: harness only.\n\n* test(groups): the drain describes the group with the consumer's credential (#3640)\n\nSpec-Unaffected: harness only.",
+          "timestamp": "2026-12-06T11:55:29-08:00",
+          "tree_id": "918223d9a873e69c7c054828f4856913054065be",
+          "url": "https://github.com/GetFelix/felix/commit/6f1ed6953e267f7c7c1b7a8f5055d9f08fa9e33d"
+        },
+        "date": 1796587768751,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 548787.63,
+            "range": "35898.36",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 548787.63\nmean: 544841.27\nstdev: 35898.36\ncv: 6.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 548787.63,
+            "range": "35898.36",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 548787.63\nmean: 544841.27\nstdev: 35898.36\ncv: 6.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 132915.94,
+            "range": "629.50",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 132915.94\nmean: 132711.22\nstdev: 629.50\ncv: 0.47%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1329159.38,
+            "range": "6294.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1329159.38\nmean: 1327112.19\nstdev: 6294.98\ncv: 0.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
