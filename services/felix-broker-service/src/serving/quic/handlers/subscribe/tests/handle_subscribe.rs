@@ -831,7 +831,7 @@ async fn generation_starts_are_reported_on_the_next_event() -> Result<()> {
 }
 
 /// Whether the routing check made before a subscribe registers would let
-/// one for the durable stream through.
+/// one for the in-memory stream through.
 fn admitted(fixture: &crate::test_support::leader::Leader) -> bool {
     use crate::test_support::leader;
     crate::serving::quic::handlers::redirect::redirect_for(
@@ -839,7 +839,7 @@ fn admitted(fixture: &crate::test_support::leader::Leader) -> bool {
         None,
         leader::TENANT,
         leader::NAMESPACE,
-        leader::DURABLE,
+        leader::EPHEMERAL,
         0,
         crate::shards::ShardKind::Stream,
         0,
@@ -847,7 +847,7 @@ fn admitted(fixture: &crate::test_support::leader::Leader) -> bool {
     .is_none()
 }
 
-/// Register a subscriber on the durable stream, as the control stream does
+/// Register a subscriber on the in-memory stream, as the control stream does
 /// once [`admitted`] said yes, and return the first answer to it.
 async fn subscribe_after_admission(
     fixture: &crate::test_support::leader::Leader,
@@ -885,7 +885,7 @@ async fn subscribe_after_admission(
             &cancel_tx,
             leader::TENANT.to_string(),
             leader::NAMESPACE.to_string(),
-            leader::DURABLE.to_string(),
+            leader::EPHEMERAL.to_string(),
             Some(13),
             Some(StartPosition::Offset(0)),
             None,
@@ -929,7 +929,7 @@ async fn assert_refused(
     assert_eq!(
         fixture
             .broker
-            .registered_subscribers(leader::TENANT, leader::NAMESPACE, leader::DURABLE, 0)
+            .registered_subscribers(leader::TENANT, leader::NAMESPACE, leader::EPHEMERAL, 0)
             .await?,
         0,
         "the refused subscribe left a registration behind"
@@ -956,7 +956,7 @@ async fn a_subscribe_registered_after_a_lease_lapse_is_refused() -> Result<()> {
         .end_subscriptions(
             leader::TENANT,
             leader::NAMESPACE,
-            leader::DURABLE,
+            leader::EPHEMERAL,
             0,
             Some(felix_broker::ShardHandoff {
                 node_id: None,

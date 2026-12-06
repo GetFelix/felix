@@ -52,7 +52,7 @@ fn a_gap_snapshot_installs_only_over_the_held_base() {
     let held = |first| {
         Some(HeldBase {
             first,
-            last: 7,
+            end: 8,
             first_index: 20,
         })
     };
@@ -72,7 +72,7 @@ fn a_gap_snapshot_installs_only_over_the_held_base() {
 fn a_refusal_over_a_held_base_says_why() {
     let held = |first| HeldBase {
         first,
-        last: 7,
+        end: 8,
         first_index: 20,
     };
     assert_eq!(

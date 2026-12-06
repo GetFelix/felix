@@ -49,7 +49,7 @@ async fn connection() -> Result<(
 async fn a_watch_registered_after_its_shard_stopped_serving_is_let_go() {
     use super::super::redirect::stopped_serving;
 
-    let key = leader::cache_key();
+    let key = leader::stream_key(leader::EPHEMERAL);
     let lapsed = Leader::start().await;
     let lease = lapsed.hold_lease();
     assert!(stopped_serving(Some(&lapsed.ingress), &key).is_none());

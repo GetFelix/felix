@@ -65,7 +65,10 @@ fn leading_both_shards() -> Arc<IngressRouter> {
         .collect();
     let nodes = std::collections::HashMap::new();
     router.publish(routing_table_from(&assignments, &nodes), &nodes);
-    served_engine::serving(router)
+    // These tests are of routing and shard selection on the publish path, not
+    // the lease, so the engine admits the durable `orders` as it would an
+    // in-memory stream.
+    served_engine::serving(router, &["orders"])
 }
 
 /// A broker leading both shards of the durable stream `orders`.

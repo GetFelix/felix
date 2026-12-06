@@ -1198,7 +1198,7 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
     let told = write_each(&raft, vec![off], Some(led.term)).await;
     for answer in told {
         let span = answer.await.expect("answered").expect("written");
-        assert_eq!(span.first.index, at);
+        assert_eq!(span.first.point.index, at);
     }
     for marks in marks_on_every_member(&led, at, 1).await {
         assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
@@ -1243,7 +1243,7 @@ async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
         .await
         .expect("running");
     let span = told.await.expect("answered").expect("written");
-    assert_eq!(span.first.index, at);
+    assert_eq!(span.first.point.index, at);
     for marks in marks_on_every_member(&led, at, 1).await {
         assert!(marks.iter().all(|mark| !mark.is_data()), "{marks:?}");
     }

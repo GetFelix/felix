@@ -189,7 +189,7 @@ impl Owner {
             RegionRouter::new("us-west-2".to_string()),
         ));
         let ingress = if served {
-            served_engine::serving(Arc::clone(&router))
+            served_engine::serving(Arc::clone(&router), &[STREAM])
         } else {
             Arc::new(IngressRouter::new(Arc::clone(&router)))
         };
