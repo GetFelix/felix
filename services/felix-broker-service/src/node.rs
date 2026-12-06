@@ -487,15 +487,7 @@ where
         let _ = shard_raft;
         cluster::RaftShards::default()
     };
-    let raft_shards = cluster::match_engines(
-        &config,
-        &cluster,
-        &peers,
-        &broker,
-        &engine,
-        shard_engine == crate::config::ShardEngine::Raft,
-        raft_shards,
-    );
+    cluster::route_engine_shards(&engine, &raft_shards);
     run.engine_shards(raft_shards.engine_shards.clone());
     tracing::info!("broker started");
     let controlplane_url = config

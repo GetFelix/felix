@@ -1075,10 +1075,8 @@ mechanism:
   the ones its copy id report holds (a member off placement or at an
   unproven epoch can still lead), and the collector decides which shards
   are Raft ones again on every round (#2995). The list reaches
-  `/backup/offsets` through the engine check that wraps the Raft engine in
-  every cluster (`shards/engine_match.rs`), so `EngineShards` has no default
-  methods: a wrapper that forgot one would answer with nothing, as this one
-  once did for `backup_members`. The point is read only from a member serving its term
+  `/backup/offsets` through the ingress router's `engine_backup_members`.
+  The point is read only from a member serving its term
   at the newest term any member reports: a leader at an older term may be
   deposed without knowing it, and a new one knows the commit index only
   once it has committed in its own term. That check means something only
@@ -5798,56 +5796,12 @@ majority of the next set`.
 > `FelixRaftFirstFormDisjoint.cfg` and `FelixRaftFirstFormSingle.cfg` check
 > sets that share no broker.
 
-**Every broker that holds a shard must run it on the same engine.** A
-broker on a different engine placed in a Raft shard would keep a log of its own that no
-quorum covers, and a Raft group would run short of a member that never
-votes. So each broker asks the peers it shares a durable stream shard with
-which engine they run, and refuses the shard when one answers with the
-other engine, whichever side it is on. The question goes over a connection
-of its own that is closed after, so it leaves nothing behind for other
-requests to that peer to trip over once the peer restarts. Once a peer has
-answered it is not asked again: an open connection to it answers each time,
-and without one its last answer stands. A peer that restarted on the other
-engine is noticed when a connection to it opens again. The exception is a
-peer whose shards are refused: they are closed, so no request opens a
-connection to it, and the broker keeps asking it on every routing pass.
-
-- It closes the shard and stops serving it. Nothing is acknowledged.
-- Every request for it is refused with "the shard's brokers run different
-  shard engines", both engines and the name of the odd broker.
-- It logs the refusal once at error level and counts it in
-  `felix_broker_shard_engine_refused_total{engine}`, where `engine` is the
-  refusing broker's own.
-
-Every 0.8 broker runs Raft, so this refusal needs a peer from an older release;
-the fix is to replace the odd one. The refusal ends on its own at the first routing pass after
-the restarted broker answers with the matching engine. Durable cache
-shards are checked the same way. Streams in memory are not: each runs as a
-memory group with one voter and no peers to disagree with (#3361).
-
-A broker asks without waiting for the answer, and asks again on every
-routing pass until the peer answers, and after that only while the peer's
-shards are refused. A peer that has not answered yet refuses nothing, because a
-peer that is down says nothing about its engine and waiting for it would
-keep a shard closed through an ordinary outage. When an answer arrives
-that differs, the shard closes at once.
-
-Until then, a stream acknowledged by a quorum is still safe: a Raft group
-commits on a majority of members, and an older broker's acknowledgement
-needs followers that the Raft brokers never give it. A stream acknowledged
-by its leader alone is not covered in that window. An older broker the
-control plane names as its leader can acknowledge into its own log until a
-Raft peer answers.
-
-A broker restarted on the other engine over its old data does not get this
-far. The shard directory shows which engine wrote it, and the broker
-refuses to open it under the other one.
-
-> `services/felix-broker-service/src/shards/engine_match/tests.rs`,
-> `a_hybrid_broker_refuses_a_shard_shared_with_a_raft_broker`,
-> `a_raft_broker_refuses_a_shard_shared_with_a_hybrid_broker`,
-> `a_peer_reached_late_closes_the_shard_it_shares`,
-> `a_refusal_ends_once_the_engines_match`.
+**Every broker that holds a shard must run it on the same engine.** Raft is the
+only engine, so a broker does not ask its peers which one they run. A broker
+restarted on another engine over its old data is stopped by the shard
+directory, which shows which engine wrote it, and the broker refuses to open
+it under the other one. A peer from an older release can acknowledge a
+stream into its own log until it is replaced.
 
 Under a control plane, a broker on the other engine does not get that far:
 the control plane's identity names the cluster's engine, and a broker that
