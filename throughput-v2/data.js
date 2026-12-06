@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796531745144,
+  "lastUpdate": 1796534760836,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81588,6 +81588,58 @@ window.BENCHMARK_DATA = {
             "range": "10458.56",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 989151.57\nmean: 987735.25\nstdev: 10458.56\ncv: 1.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "97a504bf0a6a8f90041d0e34d45755da0dea1e2a",
+          "message": "Reproduce the rf3-mqtt-tail publisher failure (#3689) (#3691)\n\n* test(loadgen): the MQTT tail cell's publisher beside leader subscribers on a 3-node cluster\n\nSpec-Unaffected: test only\n\n* ci(gate-groups): an idle_ingest dispatch that publishes into a cluster with 2,000 idle shards on each side\n\nSpec-Unaffected: CI only\n\n* perf-parity: probe that the busy stream takes a publish before the idle cell's window opens\n\nSpec-Unaffected: perf harness only\n\n* perf-parity: the MQTT tail publisher uses the QoS 1 window, not the 4 in flight that capped it at 3200 msg/s (Refs #3689)\n\nSpec-Unaffected",
+          "timestamp": "2026-12-05T21:18:48-08:00",
+          "tree_id": "113832d09ef3def1ec7239a7e307e77bce745c68",
+          "url": "https://github.com/GetFelix/felix/commit/97a504bf0a6a8f90041d0e34d45755da0dea1e2a"
+        },
+        "date": 1796534760260,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 555171.58,
+            "range": "41208.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 555171.58\nmean: 553205.86\nstdev: 41208.28\ncv: 7.45%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 555171.58,
+            "range": "41208.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 555171.58\nmean: 553205.86\nstdev: 41208.28\ncv: 7.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126118.44,
+            "range": "1111.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126118.44\nmean: 126712.26\nstdev: 1111.98\ncv: 0.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1261184.36,
+            "range": "11119.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1261184.36\nmean: 1267122.54\nstdev: 11119.85\ncv: 0.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
