@@ -349,7 +349,9 @@ Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
   overshoot is unsynced. Each drain of proposals waits its share, its bytes
   over the rate its syncs measured (bytes made durable over the time the
   sync took), and books its slot after the drain before it, so the braking
-  is spread evenly across writes. This runs on the shard's proposer task,
+  is spread evenly across writes. It sleeps in steps of at most 50 ms and
+  stops once a sync brings the backlog back under the bound, so one rate
+  sample far too low cannot hold a write for seconds. This runs on the shard's proposer task,
   not in the Raft core, so heartbeats and votes carry on while it waits. A
   seal then has about that much to flush, and the active segment grows
   about as much meanwhile, so it stays short of the ceiling. A disk that
@@ -361,17 +363,20 @@ Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
   compete with the syncs acknowledgements wait on, and it moves no durable
   bound. Elsewhere it falls back to a flush. Either way the disk works while
   a segment fills, so a seal has less left to write.
-- A leader's append at the seal's ceiling waits up to 100 ms for the
-  seal, then writes on into the active segment. This is a backstop for the
-  pacing. A follower's append writes on past the ceiling at once: its core
-  awaits the append too, and a follower core waiting on its disk stops
-  answering the leader. A slow follower still holds the leader back,
-  through replication lag and the quorum wait.
+- A leader's appends at the seal's ceiling wait up to 100 ms in all for
+  that seal, then write on into the active segment until it lands. This is
+  a backstop for the pacing. The budget is per seal, not per append, so a
+  seal that takes seconds costs the leader one short wait rather than
+  100 ms on every append. A follower's append writes on past the ceiling
+  at once: its core awaits the append too, and a follower core waiting on
+  its disk stops answering the leader.
 
-A follower's active segment can then grow past the ceiling for as long as
-its seal's sync takes, at the rate the leader sends, which pacing holds
-near the leader's disk rate. Only a sync that never returns lets it grow
-without bound, and then the follower's acknowledgements stop too.
+Pacing looks only at the leader's own backlog, so it does not bound a
+slow follower. A follower whose disk is slower than the leader's writes
+past the ceiling for as long as its seal's sync takes, and what bounds it
+then is the kernel's dirty-page throttling, which blocks its writes once
+enough is unwritten. Under `Periodic` the leader is not held back by one
+slow follower: the other follower makes the quorum.
 
 `felix_storage_raft_log_admit_wait_seconds` records each paced wait.
 `felix_storage_raft_log_seal_ceiling_total` counts the appends that reached

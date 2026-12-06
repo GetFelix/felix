@@ -315,8 +315,8 @@ async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
 
 /// #3666: a follower's core never waits on a pending seal. With one
 /// follower's flushes held, the writes it is sent fill segments past their
-/// ceiling, and its core keeps answering at once: it writes past the
-/// ceiling instead of waiting, as a leader does only after a brief wait.
+/// ceiling, and its core keeps answering: it writes past the ceiling
+/// instead of waiting, as a leader does only after a brief wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_core_never_waits_on_a_pending_seal() {
     const SEGMENT: u64 = 64 * 1024;
@@ -350,6 +350,9 @@ async fn a_follower_core_never_waits_on_a_pending_seal() {
     };
     let before = last();
 
+    // A budget as long as the hold, so a follower that waited at the
+    // ceiling would stall its core for the whole hold.
+    log.set_ceiling_wait_for_tests(SLOW_FLUSH);
     hold_flushes_a_while(log.clone()).await;
     let writing = Arc::new(AtomicBool::new(true));
     let writers: Vec<_> = (0..4)
@@ -387,7 +390,7 @@ async fn a_follower_core_never_waits_on_a_pending_seal() {
         "the follower never passed the ceiling ({written} bytes)"
     );
     assert!(
-        longest < Duration::from_millis(60),
+        longest < Duration::from_millis(500),
         "the follower's core answered nothing for {longest:?} while a seal was held"
     );
     assert_eq!(cluster.elected(0).await, leader, "the leadership moved");

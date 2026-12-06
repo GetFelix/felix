@@ -667,7 +667,7 @@ async fn a_poison_waits_for_a_truncation_it_raced() {
 /// seal then finishes as usual, and the log reads back whole.
 #[test]
 fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
-    let waited = at_the_ceiling("ceiling", true);
+    let (waited, _) = at_the_ceiling("ceiling", true, APPEND_WAIT);
     assert!(
         waited >= APPEND_WAIT / 2,
         "the append did not wait at the ceiling ({waited:?})"
@@ -680,18 +680,37 @@ fn an_append_at_the_ceiling_waits_briefly_then_grows_the_segment() {
 /// the ceiling at once, as the leader's does after its wait.
 #[test]
 fn a_follower_append_at_the_ceiling_writes_on_at_once() {
-    let waited = at_the_ceiling("ceiling-follower", false);
+    // A long budget, so a follower that waited would plainly show it.
+    let (waited, _) = at_the_ceiling("ceiling-follower", false, Duration::from_secs(2));
     assert!(
-        waited < APPEND_WAIT / 4,
+        waited < Duration::from_millis(500),
         "a follower's append waited {waited:?} on a pending seal"
     );
 }
 
-/// Roll with the seal's sync held, append past the ceiling on a log that
-/// leads (or not), and return how long that append took. Checks it synced
-/// nothing and rolled no second time, and that the log reads back whole
-/// once the seal lands.
-fn at_the_ceiling(name: &str, leading: bool) -> Duration {
+/// **A leader's appends share one wait per pending seal.** Once they have
+/// waited the budget, later appends at the ceiling write on at once until
+/// that seal lands, so a seal that takes seconds does not hold every
+/// append for the budget and cut the leader to a few appends a second.
+#[test]
+fn a_leader_waits_at_the_ceiling_once_per_seal() {
+    let budget = Duration::from_secs(1);
+    let (first, second) = at_the_ceiling("ceiling-budget", true, budget);
+    assert!(
+        first >= budget / 2,
+        "the first append did not wait at the ceiling ({first:?})"
+    );
+    assert!(
+        second < budget / 2,
+        "a second append waited {second:?} on a seal whose budget was spent"
+    );
+}
+
+/// Roll with the seal's sync held, append past the ceiling twice on a log
+/// that leads (or not) and waits at most `budget` per seal, and return how
+/// long each append took. Checks they synced nothing and rolled no second
+/// time, and that the log reads back whole once the seal lands.
+fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Duration) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
@@ -703,6 +722,7 @@ fn at_the_ceiling(name: &str, leading: bool) -> Duration {
         let mut raft = sim.open_written(FsyncMode::None);
         let store = raft.frame_store().clone();
         store.set_leading(leading);
+        store.set_ceiling_wait_for_tests(budget);
         let _release = Releasing(store.clone());
         let written = history(0..80);
         append_flushed(&mut raft, &written[..2]).await;
@@ -713,14 +733,17 @@ fn at_the_ceiling(name: &str, leading: bool) -> Duration {
         let (syncs, fsyncs, seals) = (store.syncs(), store.fsyncs_started(), store.seals());
         let sealing = store.sealing();
         assert!(sealing.is_some(), "no seal pending");
-        let asked = std::time::Instant::now();
-        drop(
-            tokio::time::timeout(BOUND, append(&mut raft, &written[appended..appended + 10]))
-                .await
-                .expect("an append past the ceiling returned while the seal was held")
-                .expect("append"),
-        );
-        let waited = asked.elapsed();
+        let mut waited = Vec::new();
+        for at in [appended, appended + 5] {
+            let asked = std::time::Instant::now();
+            drop(
+                tokio::time::timeout(BOUND, append(&mut raft, &written[at..at + 5]))
+                    .await
+                    .expect("an append past the ceiling returned while the seal was held")
+                    .expect("append"),
+            );
+            waited.push(asked.elapsed());
+        }
         assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
         assert_eq!((store.seals(), store.sealing()), (seals, sealing));
         assert_eq!(store.tail_index_now(), appended as u64 + 10);
@@ -730,15 +753,15 @@ fn at_the_ceiling(name: &str, leading: bool) -> Duration {
         append_flushed(&mut raft, &written[more..more + 10]).await;
         assert_eq!(all(&raft).await.expect("read"), written[..more + 10]);
         release(&store);
-        waited
+        (waited[0], waited[1])
     });
     runtime.shutdown_background();
     waited
 }
 
 /// Fill the active segment past the ceiling while its predecessor's seal is
-/// held unsynced: roll, then append three batches of ten, each of which
-/// waits at the ceiling and writes on. Returns how many entries are
+/// held unsynced: roll, then append three batches of ten, which wait at
+/// the ceiling for the seal's budget and write on. Returns how many entries are
 /// written, the held sync turn, and the appends' flush callbacks.
 async fn past_the_ceiling<'a>(
     raft: &mut Raft,

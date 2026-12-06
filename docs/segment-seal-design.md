@@ -295,7 +295,8 @@ append or a truncate on the same log while this one is outstanding, so
 the split is invisible to it. A failure in the second half is handled as a
 partial append today: the log is poisoned.
 
-The wait is bounded at 100 ms, and only a leader waits (#3666). openraft's
+The wait is bounded at 100 ms per pending seal, and only a leader waits
+(#3666). openraft's
 core awaits the append, so a wait as long as the seal's flush, about 7 s
 on `rf3-64k-b1` when the disk fell behind, held back the leader's
 heartbeats and cost it the leadership. A follower's core waiting the same
@@ -306,8 +307,10 @@ half writes every remaining frame into the active segment, past the
 ceiling (`FrameLog::append_past_ceiling`), and counts in
 `felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
 second time while a seal is pending, so the live-name rule and the
-recovery rule are unchanged. Each later leader append at the ceiling waits
-again, which slows the writes until the seal lands. This wait is a
+recovery rule are unchanged. Later leader appends at the ceiling wait
+only for what is left of the 100 ms for that seal, and once it is spent
+write on at once until the seal lands, so a seal of several seconds does
+not cut the leader to ten appends a second. This wait is a
 backstop: a leader paces its writes to its disk before they reach openraft
 once half the overshoot is unsynced, so the active segment stays short of
 the ceiling, and the store starts writeback every 16 MiB written, so the

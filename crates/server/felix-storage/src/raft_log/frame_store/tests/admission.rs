@@ -134,3 +134,28 @@ async fn syncs_measure_the_rate_admission_paces_at() {
     assert!(store.sync_rate() > 0.0, "a 2 MiB sync measured no rate");
     store.close().await.expect("close");
 }
+
+/// **A rate sample far too low holds a write only until a sync catches the
+/// log up.** The wait it asks for is days, but a paced write sleeps in short
+/// steps and rechecks the backlog, so it goes soon after the sync lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skewed_rate_sample_holds_a_write_only_until_a_sync() {
+    let dir = tempdir().expect("dir");
+    let store = open_behind(dir.path());
+    store.set_admission_for_tests(1.0, 1);
+    put(&store, 0, 1).await;
+    let admitting = {
+        let store = store.clone();
+        tokio::spawn(async move { store.admit(1 << 20).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!admitting.is_finished(), "the write was not paced");
+    let synced = tokio::time::Instant::now();
+    store.sync().await.expect("sync");
+    tokio::time::timeout(Duration::from_secs(2), admitting)
+        .await
+        .expect("a paced write still waited 2 s after a sync caught the log up")
+        .expect("admit");
+    eprintln!("admitted {:?} after the sync", synced.elapsed());
+    store.close().await.expect("close");
+}
