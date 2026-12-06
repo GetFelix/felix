@@ -80,7 +80,7 @@ out through another:
 
 | Seam | Defined | Implemented by | What it gives the engine |
 | --- | --- | --- | --- |
-| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `ShardFence`, `services/felix-broker-service/src/shards/lifecycle/fence.rs` | Is the shard quiet; callbacks for opened and deposed |
+| `engine::WriteFence` | `engine/host.rs:24` `WriteFence` | `Leading`, `services/felix-broker-service/src/shards/raft.rs` | Is the shard quiet; callbacks for opened and deposed |
 | `engine::Engine` | `felix-replication/src/engine.rs:101` `Engine` | `StreamEngine`, `services/felix-broker-service/src/shards/engine.rs:954` | What the broker asks of replication: commit waits, read bounds, read confirmation, placement, peer messages |
 
 `StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)

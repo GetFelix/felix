@@ -649,6 +649,7 @@ impl ForwardingHandler {
 
         let cache = self.broker.cache();
         let writes = matches!(op.op, CacheOpKind::Put | CacheOpKind::Delete);
+        // Safe to enter here only because the `runs_raft` refusal above stops a Raft shard.
         if writes && let Err(refused) = fence::enter(Some(&self.ingress), Some(&key)) {
             return self
                 .fenced(correlation_id, &key, &op.shard, refused)
@@ -1139,6 +1140,7 @@ impl ForwardingHandler {
                         });
                     }
                 };
+                // Safe to enter here only because of the `runs_raft` refusal in `apply_cache`.
                 if let Err(refused) = fence::enter(Some(&self.ingress), Some(key)) {
                     return self
                         .fenced(correlation_id, key, &op.shard, refused)

@@ -244,10 +244,8 @@ async fn resolution_is_deterministic() {
     }
 }
 
-/// The write fence, on the local cache path. Admission still says the shard is
-/// served here -- the servable set has not caught up -- but the lifecycle has
-/// closed the fence for a move, so every cache write is refused and the cache
-/// is left as it was.
+/// The lease, on the local cache path. Once it lapses every cache write is
+/// refused and the cache is left as it was.
 mod fence {
     use bytes::Bytes;
 

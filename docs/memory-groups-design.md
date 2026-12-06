@@ -84,8 +84,7 @@ A publish to an in-memory shard is dispatched by the engine that serves it
 (`shards/routing.rs` `dispatch_write_by`), checks its group's lease through
 `fence::enter`, and is written by `publish_in_memory`
 (`publish/worker.rs` `publish_in_memory`). It checks again at its claim, which
-is where the lease is read from the clock (`publish/worker.rs`
-`enter_or_keep`). It is answered once it is in
+is where the lease is read from the clock (`publish/worker.rs`). It is answered once it is in
 the stream's ring, before the fanout, and the lane is held until the fanout is
 done.
 

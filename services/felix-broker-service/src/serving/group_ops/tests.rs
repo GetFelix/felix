@@ -1,10 +1,7 @@
-//! The write fence on consumer-group operations.
+//! Consumer-group operations on a served shard, and the lease on them.
 //!
-//! Admission here is the ownership check, which reads the servable set; the
-//! lifecycle closes the fence before that set catches up. Each test takes a
-//! record while the shard is served, lets a move close the fence, and shows
-//! every group write is then refused -- group state moves with the shard, so
-//! a write landing after the fence would be left behind on the old leader.
+//! Group state moves with the shard, so a group write after the lease lapses
+//! is refused rather than left behind on the old leader.
 use std::sync::Arc;
 use std::time::Duration;
 

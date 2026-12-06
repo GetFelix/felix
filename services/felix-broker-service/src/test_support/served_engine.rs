@@ -1,10 +1,11 @@
-//! A stand-in engine that serves every shard it is asked about in memory.
+//! A stand-in engine that serves shards in memory.
 //!
 //! It answers what the Raft engine answers for a shard it leads: `Local`
 //! from dispatch, and the lease's verdict from `memory_reads`. For tests
 //! about what a handler does once a shard is served here, which do not need
-//! a real group. Built [`ServedEngine::following`] a router, it serves only
-//! the shards the router's routes name this broker the leader of.
+//! a real group. Built by [`serving`] over a router, it serves only the
+//! shards the router's routes name this broker the leader of; the `Default`
+//! engine serves every key.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
