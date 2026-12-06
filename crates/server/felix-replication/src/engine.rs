@@ -66,6 +66,11 @@ pub enum Unreadable {
 pub struct Written {
     pub end: u64,
     pub generation: u64,
+    /// The Raft index of the entry holding the last record, when the write
+    /// came from a propose on this member. `None` for one rebuilt from an
+    /// offset: an offset does not name an index, so such a write can wait
+    /// for its commit but is never acknowledged before it.
+    pub index: Option<u64>,
 }
 
 impl Written {
@@ -76,6 +81,7 @@ impl Written {
         Some(Self {
             end: last + 1,
             generation,
+            index: None,
         })
     }
 }

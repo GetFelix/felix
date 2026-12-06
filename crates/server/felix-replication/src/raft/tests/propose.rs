@@ -109,7 +109,15 @@ async fn batches_queued_together_go_to_openraft_in_one_call() {
     for (place, written) in written.into_iter().enumerate() {
         let end = committed + 1 + 2 * (place as u64 + 1);
         let generation = term;
-        assert_eq!(written, Ok(Written { end, generation }));
+        let index = Some(end - 1);
+        assert_eq!(
+            written,
+            Ok(Written {
+                end,
+                generation,
+                index
+            })
+        );
     }
     assert_eq!(status(&cluster, &leader).client_writes, 1);
     cluster.stop().await;
@@ -243,13 +251,29 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
         .await;
     let end = committed + 3;
     let generation = term;
-    assert_eq!(written, Ok(Written { end, generation }));
+    let index = Some(end - 1);
+    assert_eq!(
+        written,
+        Ok(Written {
+            end,
+            generation,
+            index
+        })
+    );
 
     let flushed = engine
         .propose(&shard(0), batch(&[b"q0"], AckAt::Flushed))
         .await;
     let end = committed + 4;
-    assert_eq!(flushed, Ok(Written { end, generation }));
+    let index = Some(end - 1);
+    assert_eq!(
+        flushed,
+        Ok(Written {
+            end,
+            generation,
+            index
+        })
+    );
     let now = status(&cluster, &leader);
     assert!(now.flushed.is_some_and(|at| at.index >= end - 1));
     assert_eq!(now.committed, Some(committed));
@@ -276,8 +300,15 @@ async fn a_write_after_a_silence_renews_the_lease_first() {
     let written = engine
         .propose(&shard(0), batch(&[b"heard"], AckAt::Flushed))
         .await;
-    let (end, generation) = (committed + 2, term);
-    assert_eq!(written, Ok(Written { end, generation }));
+    let (end, generation, index) = (committed + 2, term, Some(committed + 1));
+    assert_eq!(
+        written,
+        Ok(Written {
+            end,
+            generation,
+            index
+        })
+    );
     cluster.stop().await;
 }
 
@@ -1350,6 +1381,7 @@ impl Signals {
 const LANDED: Written = Written {
     end: 8,
     generation: TERM,
+    index: Some(7),
 };
 
 /// A stream that does not fsync on commit acknowledges once written.

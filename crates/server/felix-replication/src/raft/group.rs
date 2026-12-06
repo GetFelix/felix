@@ -95,11 +95,11 @@ pub(crate) struct Group {
     reports: Arc<Reports>,
     /// The furthest entry acknowledged on `reports` before its commit,
     /// which a confirmed read must wait to have applied.
-    answered: Arc<parking_lot::Mutex<Option<LogPoint>>>,
+    answered: Arc<parking_lot::Mutex<Option<Acked>>>,
     /// The furthest entry acknowledged on the leader lease before its
     /// commit. `answered_end` counts it with `answered`, so a confirmed read
     /// also waits for a lease-acked write to be applied.
-    acked_on_lease: parking_lot::Mutex<Option<LogPoint>>,
+    acked_on_lease: parking_lot::Mutex<Option<Acked>>,
     /// The data root's mark log, when the member has one. Its
     /// vouched-unsynced marker is synced before a strict log's unsynced write
     /// is told to a leader or counted here, so a power cut rotates the copy.
@@ -2274,13 +2274,12 @@ impl Group {
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
         let commit = self.await_commit(written, timeout);
+        // The majority is counted at the entry's index, which a write
+        // rebuilt from an offset does not know: that one waits for the
+        // commit.
         let early = (ack == AckAt::Written)
-            .then(|| written.end.checked_sub(1))
-            .flatten()
-            .map(|index| LogPoint {
-                term: written.generation,
-                index,
-            });
+            .then(|| Acked::of(written))
+            .flatten();
         let reports = Arc::clone(&self.reports);
         if early.is_some() {
             // Here, not in the arm below: the commit is polled first and
@@ -2292,7 +2291,7 @@ impl Group {
         let me = self.member.clone();
         let root = self.root.clone();
         async move {
-            let Some(at) = early else {
+            let Some(early) = early else {
                 return commit.await;
             };
             // The written count includes this leader's own unsynced write,
@@ -2304,7 +2303,7 @@ impl Group {
                 {
                     std::future::pending::<()>().await;
                 }
-                reports.majority(&raft, &me, at).await;
+                reports.majority(&raft, &me, early.at).await;
             };
             tokio::select! {
                 biased;
@@ -2314,10 +2313,7 @@ impl Group {
                 () = majority => {
                     // Before the caller is told, so a read that starts
                     // after the answer waits for this entry.
-                    let mut answered = answered.lock();
-                    if answered.is_none_or(|was| (was.term, was.index) < (at.term, at.index)) {
-                        *answered = Some(at);
-                    }
+                    early.raise(&mut answered.lock());
                     Ok(())
                 }
             }
@@ -2508,9 +2504,9 @@ impl Group {
     /// A read that starts after that answer waits for the entry: it commits
     /// unless this member stops leading `term`, and then the read fails.
     fn answered_end(&self, term: u64) -> u64 {
-        let ours = |mark: Option<LogPoint>| {
-            mark.filter(|at| at.term == term)
-                .map_or(0, |at| offsets::after(at.index))
+        let ours = |mark: Option<Acked>| {
+            mark.filter(|mark| mark.at.term == term)
+                .map_or(0, |mark| mark.end)
         };
         ours(*self.answered.lock()).max(ours(*self.acked_on_lease.lock()))
     }
@@ -2730,18 +2726,12 @@ impl Group {
     /// [`Self::admit_local_ack`] for `written`, which once admitted is
     /// noted before the caller answers on it, as `await_quorum` notes a
     /// written majority.
+    /// A write rebuilt from an offset is refused, since its mark needs the
+    /// entry's index.
     pub(crate) fn admit_local_ack_of(&self, written: Written) -> Result<(), CommitError> {
+        let acked = Acked::of(written).ok_or_else(|| propose::lost(propose::NO_INDEX))?;
         self.admit_local_ack(written.generation)?;
-        if let Some(index) = written.end.checked_sub(1) {
-            let at = LogPoint {
-                term: written.generation,
-                index,
-            };
-            let mut acked = self.acked_on_lease.lock();
-            if acked.is_none_or(|was| (was.term, was.index) < (at.term, at.index)) {
-                *acked = Some(at);
-            }
-        }
+        acked.raise(&mut self.acked_on_lease.lock());
         Ok(())
     }
 
@@ -3393,7 +3383,7 @@ impl Group {
         // Read after the commit, so a mark set before it is seen. A commit
         // answers on the apply watch, which the metrics may trail.
         let applied = self.commits.borrow().applied();
-        let ours = |mark: Option<LogPoint>| mark.filter(|at| at.term == term);
+        let ours = |mark: Option<Acked>| mark.map(|mark| mark.at).filter(|at| at.term == term);
         let furthest = [
             applied,
             ours(*self.answered.lock()),
@@ -3765,6 +3755,37 @@ pub(super) fn stream_installable(
         ));
     }
     Ok(())
+}
+
+/// A write of this leader acknowledged before its commit: its last entry,
+/// and the offset after its last record. A read bound takes the offset, a
+/// backup point the entry, and the two differ once an entry can take other
+/// than one offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Acked {
+    at: LogPoint,
+    end: u64,
+}
+
+impl Acked {
+    /// `None` for a write that does not know its entry's index.
+    fn of(written: Written) -> Option<Self> {
+        let index = written.index?;
+        Some(Self {
+            at: LogPoint {
+                term: written.generation,
+                index,
+            },
+            end: written.end,
+        })
+    }
+
+    /// Keep the later of `mark` and `self`.
+    fn raise(self, mark: &mut Option<Self>) {
+        if mark.is_none_or(|was| (was.at.term, was.at.index) < (self.at.term, self.at.index)) {
+            *mark = Some(self);
+        }
+    }
 }
 
 /// Where a sender stands in a member's membership, for [`Group::outsider`].

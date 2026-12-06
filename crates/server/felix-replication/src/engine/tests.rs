@@ -8,7 +8,8 @@ fn written_ends_one_past_the_batch() {
         super::Written::of(&outcome, 4),
         Some(super::Written {
             end: 7,
-            generation: 4
+            generation: 4,
+            index: None,
         })
     );
     let ephemeral = felix_broker::PublishOutcome {
