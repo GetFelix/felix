@@ -109,11 +109,12 @@ pub async fn resolve_publish(
     }
 }
 
-/// Check the shard is still served here, claim the batch's offsets and wait for it to be durable
-/// and, on a `Quorum` stream, replicated. Returns the first record's offset.
+/// Write the batch to the shard's Raft group, or, for an in-memory stream, check
+/// the shard is still served here, claim the batch's offsets and wait for the
+/// quorum on a `Quorum` stream. Returns the first record's offset.
 ///
-/// The same steps the publish worker runs for a durable publish, in the same
-/// order: the offsets are consumed after the check and before any wait.
+/// A durable stream whose shard has no Raft group here is refused with
+/// nothing written, whether or not the broker is in a cluster.
 pub async fn publish_direct(
     broker: &Broker,
     ingress: Option<&IngressRouter>,
