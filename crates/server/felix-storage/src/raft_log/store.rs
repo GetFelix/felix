@@ -52,7 +52,9 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send;
     /// The offset after the entry at `index`, which the log holds and has
     /// not cut. Equal to `index + 1` while every entry takes one offset.
-    fn next_offset_after(&self, index: u64) -> Offset;
+    /// An error when the log cannot say, never a guess: a writer derives the
+    /// offsets it stores from this.
+    fn next_offset_after(&self, index: u64) -> Result<Offset>;
     /// The base offset of the entry after the one at `index` that holds
     /// `record` from `base`: how many offsets the entry takes is the store's
     /// to say.
@@ -189,8 +191,8 @@ impl RaftStore for DiskLog {
         AppendOnlyLog::tail_offset(self)
     }
 
-    fn next_offset_after(&self, index: u64) -> Offset {
-        index + 1
+    fn next_offset_after(&self, index: u64) -> Result<Offset> {
+        Ok(index + 1)
     }
 
     fn offset_after_record(

@@ -321,6 +321,12 @@ struct Inner {
     /// The next sync of a sealed segment fails, for a test.
     #[cfg(test)]
     fail_seal_sync: AtomicBool,
+    /// Reads of an entry's base offset from disk fail, for a test.
+    #[cfg(test)]
+    fail_offset_reads: AtomicBool,
+    /// Added to what `offset_after_record` says, for a test.
+    #[cfg(test)]
+    skew_offset_after_record: AtomicU64,
 }
 
 /// The steps of a flush that finishes a seal, where a test can stop it.
@@ -560,6 +566,10 @@ impl FrameStore {
             seal_gate: Default::default(),
             #[cfg(test)]
             fail_seal_sync: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_offset_reads: AtomicBool::new(false),
+            #[cfg(test)]
+            skew_offset_after_record: AtomicU64::new(0),
         });
         build_spare(&inner);
         if let FsyncMode::Periodic { interval } = config.fsync_mode {
@@ -871,11 +881,17 @@ impl FrameStore {
     /// The offset after the entry at `index`, or `None` when the log
     /// cannot say: neither that entry nor the one after it is in the log
     /// (a state machine ahead of a log not yet purged up to it, or one
-    /// behind a log already purged past it).
-    pub fn next_offset_after(&self, index: u64) -> Option<Offset> {
-        let next = index.checked_add(1)?;
-        (RaftStore::base_index(self) <= next && next <= RaftStore::tail_index_now(self))
-            .then(|| RaftStore::next_offset_after(self, index))
+    /// behind a log already purged past it). An error when the log holds
+    /// the entry and could not read it: a caller that resumes from this
+    /// must not guess.
+    pub fn next_offset_after(&self, index: u64) -> Result<Option<Offset>> {
+        let Some(next) = index.checked_add(1) else {
+            return Ok(None);
+        };
+        if next < RaftStore::base_index(self) || next > RaftStore::tail_index_now(self) {
+            return Ok(None);
+        }
+        self.inner.exact_offset_at(next)
     }
 
     /// Whether the log was closed.
@@ -1315,39 +1331,63 @@ impl Inner {
         result
     }
 
-    /// The offset that follows the entries below `next_index`: the base
-    /// offset of the entry there, or the next offset at the tail. Kept in
-    /// memory from the committed index at open up, so a mark turns into an
-    /// offset under one short lock. Below that it reads the entry.
+    /// The offset that follows the entries below `next_index`, for a
+    /// reader's bound: [`Self::exact_offset_at`], with the index below the
+    /// log, where no frame says (a bound never held here, such as a durable
+    /// bound that starts at zero, or one a purge just passed).
     fn next_offset_at(&self, next_index: u64) -> Offset {
-        let (base, tail) = {
-            let at = self.tail_at.lock();
-            if let Some(offset) = at.offsets.offset_at(next_index) {
-                return offset;
-            }
-            (at.base, at.offsets.next())
-        };
-        // Below the log, where no frame says: a bound that was never held
-        // here, such as a durable bound that starts at zero.
-        if next_index < base {
-            return next_index;
-        }
-        if next_index > tail.0 {
-            return tail.1;
-        }
-        match self.log.read().offset_at(next_index) {
+        match self.exact_offset_at(next_index) {
             Ok(Some(offset)) => offset,
+            Ok(None) => next_index,
             // The oldest offset is below any the entry could have, so a
             // bound built on it holds readers back rather than passing them
-            // over an uncommitted record.
-            Ok(None) | Err(_) => {
+            // over an uncommitted record. Only for a reader: anything that
+            // derives an offset it keeps uses `exact_offset_at`.
+            Err(error) => {
                 tracing::warn!(
                     log = %self.label,
                     index = next_index,
+                    %error,
                     "no base offset for an entry the log should hold"
                 );
                 self.base_offset.load(Ordering::Acquire)
             }
+        }
+    }
+
+    /// The base offset of the entry at `next_index`, or the next offset at
+    /// or past the tail. `None` below the oldest entry the log holds. Kept
+    /// in memory from the committed index at open up, so a mark turns into
+    /// an offset under one short lock. Below that it reads the entry's
+    /// header, and fails rather than guess when it cannot.
+    fn exact_offset_at(&self, next_index: u64) -> Result<Option<Offset>> {
+        let (base, tail) = {
+            let at = self.tail_at.lock();
+            if let Some(offset) = at.offsets.offset_at(next_index) {
+                return Ok(Some(offset));
+            }
+            (at.base, at.offsets.next())
+        };
+        if next_index < base {
+            return Ok(None);
+        }
+        if next_index > tail.0 {
+            return Ok(Some(tail.1));
+        }
+        let log = self.log.read();
+        #[cfg(test)]
+        if self.fail_offset_reads.load(Ordering::Acquire) {
+            return Err(StorageError::Io(io::Error::other("an offset read failed")));
+        }
+        match log.offset_at(next_index)? {
+            Some(offset) => Ok(Some(offset)),
+            // A purge between `tail_at` and the read took the entry: it is
+            // below the log now, as if `base` had said so.
+            None if next_index < log.oldest_index() => Ok(None),
+            None => Err(StorageError::Io(io::Error::other(format!(
+                "{}: no frame at index {next_index}, which the log holds",
+                self.label
+            )))),
         }
     }
 
@@ -2321,6 +2361,18 @@ impl FrameStore {
         self.inner.fail_seal_sync.store(true, Ordering::Release);
     }
 
+    /// Fail every read of an entry's base offset from disk while `fail`.
+    pub(crate) fn fail_offset_reads(&self, fail: bool) {
+        self.inner.fail_offset_reads.store(fail, Ordering::Release);
+    }
+
+    /// Make `offset_after_record` say `by` more offsets than the log takes.
+    pub(crate) fn skew_offset_after_record(&self, by: u64) {
+        self.inner
+            .skew_offset_after_record
+            .store(by, Ordering::Release);
+    }
+
     pub(crate) fn release_seals(&self) {
         let (gate, opened) = &self.inner.seal_gate;
         gate.lock().held.clear();
@@ -2431,8 +2483,16 @@ impl RaftStore for FrameStore {
         Ok(self.tail_offset_now())
     }
 
-    fn next_offset_after(&self, index: u64) -> Offset {
-        self.inner.next_offset_at(index + 1)
+    fn next_offset_after(&self, index: u64) -> Result<Offset> {
+        // `None` is below the log, where a caller that derives offsets has
+        // nothing to derive from.
+        self.inner
+            .exact_offset_at(index + 1)?
+            .ok_or(StorageError::Trimmed {
+                requested: index + 1,
+                oldest: RaftStore::base_index(self),
+                trim_headers: None,
+            })
     }
 
     fn offset_after_record(
@@ -2442,6 +2502,8 @@ impl RaftStore for FrameStore {
         record: &AppendRecord,
     ) -> io::Result<Offset> {
         let frame = frame_ref(record, UNKNOWN_WRITER, index, base)?;
+        #[cfg(test)]
+        let base = base + self.inner.skew_offset_after_record.load(Ordering::Acquire);
         offset_after(base, frame.count())
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))
     }

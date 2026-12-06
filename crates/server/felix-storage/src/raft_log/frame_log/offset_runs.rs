@@ -113,17 +113,29 @@ impl OffsetRuns {
 
     /// Learn the base offsets of the entries just below what is known, read
     /// from the log in index order and ending where the runs begin.
+    #[cfg(test)]
     pub(crate) fn extend_down(&mut self, entries: impl IntoIterator<Item = (u64, Offset)>) {
         let mut below: Option<Self> = None;
         for (index, base) in entries {
             if index >= self.known_from() {
                 break;
             }
-            match &mut below {
-                Some(below) => below.wrote_unchecked(index, base),
-                None => below = Some(Self::starting_at(index, base)),
-            }
+            Self::collect(&mut below, index, base);
         }
+        self.extend_down_with(below);
+    }
+
+    /// Add the entry at `index`, read in index order, to the runs `below`
+    /// builds for [`Self::extend_down_with`].
+    pub(crate) fn collect(below: &mut Option<Self>, index: u64, base: Offset) {
+        match below {
+            Some(below) => below.wrote_unchecked(index, base),
+            None => *below = Some(Self::starting_at(index, base)),
+        }
+    }
+
+    /// Put the runs `below`, which end where these begin, under these.
+    pub(crate) fn extend_down_with(&mut self, below: Option<Self>) {
         let Some(mut below) = below else { return };
         for &(index, base) in &self.runs {
             below.wrote_unchecked(index, base);

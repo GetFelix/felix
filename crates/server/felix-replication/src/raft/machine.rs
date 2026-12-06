@@ -166,7 +166,7 @@ impl Machine {
             }
         };
         let applied = state.last_applied.as_ref().map(point);
-        let end = applied_end(log, applied);
+        let end = applied_end(log, applied)?;
         let commits = Commits::resumed(applied, end)
             .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
         let (published, watched) = watch::channel(commits.clone());
@@ -229,11 +229,15 @@ impl Machine {
 /// runs at startup), and then the log's tail says nothing about the
 /// snapshot's end. The snapshot carries no offset yet, so that end comes
 /// from the index, which every member computes the same while an entry
-/// takes one offset.
-fn applied_end(log: Option<&FrameStore>, applied: Option<LogPoint>) -> u64 {
-    let Some(at) = applied else { return 0 };
-    log.and_then(|log| log.next_offset_after(at.index))
-        .unwrap_or_else(|| offsets::after(at.index))
+/// takes one offset. A log that holds the entry and cannot read it fails
+/// the open: resuming at a guessed offset would set this member apart.
+fn applied_end(log: Option<&FrameStore>, applied: Option<LogPoint>) -> io::Result<u64> {
+    let Some(at) = applied else { return Ok(0) };
+    let held = match log {
+        Some(log) => log.next_offset_after(at.index).map_err(io::Error::other)?,
+        None => None,
+    };
+    Ok(held.unwrap_or_else(|| offsets::after(at.index)))
 }
 
 /// The conditional batch a stream shard's log holds the applied entries

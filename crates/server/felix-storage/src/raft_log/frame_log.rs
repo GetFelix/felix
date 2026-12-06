@@ -578,11 +578,13 @@ impl FrameLog {
         if index < self.oldest_index() || index > self.next_index() {
             return Ok(None);
         }
-        Ok(self
-            .read_held(index, index + 1)?
-            .first()
-            .filter(|frame| frame.index == index)
-            .map(|frame| frame.base_offset))
+        let mut found = None;
+        self.each_base(index, index + 1, |at, base| {
+            if at == index {
+                found = Some(base);
+            }
+        })?;
+        Ok(found)
     }
 
     /// The base offsets memory keeps, for a reader that does not take the
@@ -599,9 +601,13 @@ impl FrameLog {
         if from >= known {
             return Ok(());
         }
-        let frames = self.read_held(from, known)?;
-        self.offsets
-            .extend_down(frames.iter().map(|frame| (frame.index, frame.base_offset)));
+        // Headers only, folded into runs as they are read: with no commit
+        // to start from this walks every retained segment.
+        let mut below = None;
+        self.each_base(from, known, |index, base| {
+            OffsetRuns::collect(&mut below, index, base);
+        })?;
+        self.offsets.extend_down_with(below);
         Ok(())
     }
 
@@ -1390,6 +1396,24 @@ impl FrameLog {
             .filter(|s| s.next_index > s.header.first_index && s.next_index > index)
             .map(|s| s.header.first_index.max(index))
             .min()
+    }
+
+    /// Each held entry's index and base offset in `from..until`, from the
+    /// frame headers.
+    fn each_base(&self, from: u64, until: u64, mut each: impl FnMut(u64, Offset)) -> Result<()> {
+        self.check_usable()?;
+        let until = until.min(self.next_index());
+        for segment in self.segments() {
+            if from >= until {
+                break;
+            }
+            if segment.next_index <= from {
+                continue;
+            }
+            let reader = FrameReader::open(&segment.path, segment.header.first_index, &self.label)?;
+            reader.index_bases(segment.index, from, until, segment.end, &mut each)?;
+        }
+        Ok(())
     }
 
     fn read_from(&self, first: u64, from: u64, until: u64) -> Result<Vec<Frame>> {
