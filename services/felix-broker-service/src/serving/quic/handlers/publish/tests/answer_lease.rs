@@ -12,7 +12,7 @@ use super::*;
 
 #[tokio::test]
 async fn a_claimed_publish_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
-    let leader = Leader::start().await;
+    let leader = Leader::start_admitting_every_shard().await;
     let _lease = leader.hold_lease();
     let ctx = build_publish_context(
         Arc::clone(&leader.broker),

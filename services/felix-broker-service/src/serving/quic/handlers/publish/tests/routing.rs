@@ -207,7 +207,7 @@ pub(super) fn ingress_with_routing(
         crate::shards::routing::routing_table_from(&assignments, &nodes),
         &nodes,
     );
-    crate::test_support::served_engine::serving(router)
+    crate::test_support::served_engine::serving_every_stream(router)
 }
 
 /// A publish lands on the shard the stream's own mapping picks, which is the

@@ -15,6 +15,7 @@ use felix_storage::waiters::Waiters;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::offsets;
 use super::propose::{self, Leading, Lost};
 use crate::engine::{CommitError, Written};
 
@@ -227,7 +228,8 @@ impl Commits {
     /// applied an index. A batch holding the read bound back must not hold
     /// that wait.
     pub(crate) fn applied_end(&self) -> u64 {
-        self.applied.map_or(0, |applied| applied.index + 1)
+        self.applied
+            .map_or(0, |applied| offsets::after(applied.index))
     }
 
     /// The entry at `at`, holding `holds`, was applied, after every entry
@@ -379,7 +381,7 @@ pub(crate) async fn committed(
     stop: CancellationToken,
     timeout: Option<Duration>,
 ) -> Result<(), CommitError> {
-    let Some(index) = written.end.checked_sub(1) else {
+    let Some(index) = offsets::entry_below(written.end) else {
         return Err(propose::lost(NO_RECORD));
     };
     let term = written.generation;

@@ -14,7 +14,6 @@
 //! them; they are defined in `felix-replication`, which keys on them too.
 
 mod engine;
-pub(crate) mod engine_match;
 pub mod lifecycle;
 #[cfg(feature = "raft")]
 pub(crate) mod raft;

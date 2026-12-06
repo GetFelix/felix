@@ -63,7 +63,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1008` `durable_rf`,
 `shards/raft.rs:1034` `Durable`), and `take` skips it
 (`shards/raft.rs:1676` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1109` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1128` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -72,11 +72,11 @@ as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
 (`shards/raft/memory.rs:209` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:312` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:326` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
 owner if one is known (`shards/raft/memory.rs:255` `close`,
-`shards/raft/memory.rs:327` `handoff`). A new owner starts empty.
+`shards/raft/memory.rs:341` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -141,7 +141,7 @@ one is seeded from the restore incarnation and the change sequence
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:141-142` `reader_and_log`, `serving/group_ops.rs:730` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2361` `placement`) | Kept, reduced (see "The fence") |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2355` `head`, `shards/raft.rs:2362` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -349,7 +349,7 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:312` `continues_to`),
+(`shards/raft/memory.rs:326` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
 empty one, as `apply` does (`shards/raft/memory.rs:127` `closes`). A
@@ -373,7 +373,7 @@ So a memory group is a **replaceable** group: it may admit or answer a write
 only while the broker's control-plane lease holds. The check moves from the
 fence into the engine, at the two places every Raft write already passes:
 admission into `propose` (next to the term check) and the answer
-(`raft/group.rs:2724` `admit`).
+(`raft/group.rs:2733` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
@@ -647,9 +647,9 @@ members toward the 5,000 gate. Today the same shards cost their ring and a
 few map entries.
 
 Each member also runs its own tasks: the leadership task
-(`raft/group.rs:940` `lead`), the target driver
-(`raft/group.rs:1034` `driver`), the propose queue
-(`raft/group.rs:2785` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:942` `lead`), the target driver
+(`raft/group.rs:1032` `driver`), the propose queue
+(`raft/group.rs:2794` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no
