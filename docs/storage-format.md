@@ -1751,7 +1751,8 @@ batches. It travels in the snapshot message and is stored in
 ### The stream snapshot with its next offset (`FLSO`)
 
 Once the fleet finalizes `raft_snapshot_offsets`, every stream snapshot a
-member writes carries the offset after its last entry, so a member that
+member builds from its log carries the offset after its last entry (the
+gap snapshot a re-form writes still uses the older layout), so a member that
 installs it, or restarts over it with a log that no longer holds that
 entry, resumes at that offset. A snapshot without one ends one past its
 last entry's index, which held for every snapshot written while an entry
