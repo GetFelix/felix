@@ -99,13 +99,6 @@ pub struct LastEntry {
     pub generation: u64,
 }
 
-/// How far behind the tail writeback stops, so it never holds the pages
-/// appends are still filling.
-const WRITEBACK_TAIL_GAP: u64 = 1 << 20;
-
-/// Writeback ends on a page boundary.
-const WRITEBACK_ALIGN: u64 = 4096;
-
 /// See [`FrameLog::sync_point`].
 #[derive(Debug)]
 pub struct SyncPoint {
@@ -126,27 +119,6 @@ impl SyncPoint {
     /// segment's is, so a test fault aimed at segment flushes takes it.
     pub fn sync(&self) -> std::io::Result<()> {
         crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file)
-    }
-
-    /// Start writeback of the active segment, and of the segment a pending
-    /// seal retired, without waiting for it ([`crate::io::start_writeback`]).
-    /// Not a sync: nothing here may count as durable. False where the
-    /// platform cannot.
-    pub fn start_writeback(&self) -> bool {
-        let sealed = match &self.seal {
-            Some((_, file)) => crate::io::start_writeback(file, 0, 0),
-            None => true,
-        };
-        // Stop short of the tail: appends keep writing into the last pages,
-        // and a write to a page under writeback can wait for that I/O.
-        let end = self.size.saturating_sub(WRITEBACK_TAIL_GAP) & !(WRITEBACK_ALIGN - 1);
-        // Nothing that far back is fine where writeback works; elsewhere the
-        // caller falls back to a flush.
-        let active = match end {
-            0 => cfg!(target_os = "linux"),
-            end => crate::io::start_writeback(&self.file, 0, end),
-        };
-        active && sealed
     }
 
     /// The pending seal this point captured, if any.

@@ -365,12 +365,12 @@ Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
   about as much meanwhile, so it stays short of the ceiling. A disk that
   keeps up is never paced.
 
-- Every 16 MiB written an append starts writeback and goes on. On Linux this
-  is `sync_file_range(SYNC_FILE_RANGE_WRITE)` on the blocking pool: it forces
-  no journal commit or device flush and takes no sync turn, so it does not
-  compete with the syncs acknowledgements wait on, and it moves no durable
-  bound. Elsewhere it falls back to a flush. Either way the disk works while
-  a segment fills, so a seal has less left to write.
+- Appends start no writeback of their own. Starting it every 16 MiB
+  written (`sync_file_range` on Linux) was meant to leave a seal less to
+  flush. On `rf3-64k-b1` under `Periodic`, each paired against the build
+  before it, p99 was 1.30 times the baseline's with writeback and 1.02
+  times without, with p50 level in both. The ceiling budget below already
+  keeps a slow seal off the Raft core (#3732).
 - A leader's appends at the seal's ceiling wait up to 100 ms in all for
   that seal, then write on into the active segment until it lands. Once
   one append has written past, later appends go straight past without
