@@ -98,7 +98,8 @@ impl GroupConsensus for OnRaft {
             .map_err(proposal_error)?;
         Ok(Proposed {
             term: written.generation,
-            index: written.end - 1,
+            // A write that landed ends past offset 0.
+            index: felix_replication::raft::entry_below_offset(written.end).unwrap_or(0),
         })
     }
 
@@ -109,7 +110,7 @@ impl GroupConsensus for OnRaft {
         deadline: Instant,
     ) -> felix_broker::Result<()> {
         let written = Written {
-            end: proposed.index + 1,
+            end: felix_replication::raft::offset_after(proposed.index),
             generation: proposed.term,
         };
         let timeout = deadline.saturating_duration_since(Instant::now());

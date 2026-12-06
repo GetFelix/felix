@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use felix_storage::log::Offset;
 use felix_storage::raft_copy::{CopyMarks, LogMarkMode, MarkLog};
 use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{LogPoint, LogPositions, RaftLog, SnapshotStore, TailBudget};
@@ -35,6 +36,7 @@ use super::network::{
     Addressee, Ask, Beat, Network, RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request,
     Router, term_of,
 };
+use super::offsets;
 use super::propose::{
     self, AckAt, Batch, Clock, Heard, Proposal, Stamper, Unacknowledged, Unstamped, Waiting,
 };
@@ -1959,7 +1961,7 @@ impl Group {
         (entry.log_id.index == last.index && entry.log_id.leader_id.term == last.term).then(|| {
             HeldBase {
                 first: self.log.frame_store().base_offset(),
-                last: last.index,
+                end: offsets::after(last.index),
                 first_index: base.first_index,
             }
         })
@@ -2043,7 +2045,10 @@ impl Group {
         // The oldest entry on disk, not the log's first index: a re-formed
         // voter's purged id sits at the gap's end, with the base below it.
         let disk = self.log.frame_store().clone();
-        let floor = move |base: u64| disk.base_offset().max(disk.floor_as_of(base));
+        // The trim floor and the log's base are offsets; the chunk's floor is
+        // the index a learner restarts pulling at.
+        let floor =
+            move |base: u64| offsets::index_at(disk.base_offset().max(disk.floor_as_of(base)));
         let mut reader = self.log.reader();
         let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
             .await
@@ -2363,7 +2368,9 @@ impl Group {
         let committed = {
             let metrics = self.raft.metrics();
             let metrics = metrics.borrow_watched();
-            metrics.local_committed.map_or(0, |id| id.index + 1)
+            metrics
+                .local_committed
+                .map_or(0, |id| offsets::after(id.index))
         };
         let bound = committed.max(self.answered_end(term));
         if let Some(last) = bound.checked_sub(1) {
@@ -2461,7 +2468,9 @@ impl Group {
         let committed = {
             let metrics = self.raft.metrics();
             let metrics = metrics.borrow_watched();
-            metrics.local_committed.map_or(0, |id| id.index + 1)
+            metrics
+                .local_committed
+                .map_or(0, |id| offsets::after(id.index))
         };
         let answered = self.answered_end(term);
         #[cfg(test)]
@@ -2504,7 +2513,7 @@ impl Group {
     fn answered_end(&self, term: u64) -> u64 {
         let ours = |mark: Option<LogPoint>| {
             mark.filter(|at| at.term == term)
-                .map_or(0, |at| at.index + 1)
+                .map_or(0, |at| offsets::after(at.index))
         };
         ours(*self.answered.lock()).max(ours(*self.acked_on_lease.lock()))
     }
@@ -2863,7 +2872,7 @@ impl Group {
         let term = self.open_term().ok_or(lost)?;
         let bound = self.read_index(term).await?;
         // Applied through `bound - 1`; a bound of 0 holds at once.
-        let index = bound.saturating_sub(1);
+        let index = offsets::entry_below(bound).unwrap_or(0);
         let applied = self.applied.wait_for(&self.commits, index, |commits| {
             (commits.applied_end() >= bound).then_some(())
         });
@@ -3688,10 +3697,10 @@ pub(super) fn purge_step(snapshot: Option<u64>, purged: Option<u64>, at: u64) ->
 /// last entry, in the base's term, so nothing in it is above the base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct HeldBase {
-    /// The log's first index.
-    pub(super) first: u64,
-    /// The base's last index.
-    pub(super) last: u64,
+    /// The log's first offset.
+    pub(super) first: Offset,
+    /// The offset after the base's last entry.
+    pub(super) end: Offset,
     /// The epoch's first index: the gap runs from `last + 1` to below it.
     pub(super) first_index: u64,
 }
@@ -3749,7 +3758,7 @@ pub(super) fn stream_installable(
     if let Some(held) = held
         && held.first_index.checked_sub(1) == Some(last.index)
         && held.first <= floor
-        && floor <= held.last.saturating_add(1)
+        && floor <= held.end
     {
         return Ok(());
     }

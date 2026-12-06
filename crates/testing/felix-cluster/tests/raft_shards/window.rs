@@ -63,13 +63,29 @@ async fn publish_in_window(cluster: &Cluster, node: &str, payload: &[u8], sent: 
     }
 }
 
+/// Every other broker refuses its own requests to `short`, so no append
+/// reaches it. Its requests, votes included, still get answers.
+async fn cut_off(cluster: &Cluster, short: &str) {
+    for node in cluster.node_ids().into_iter().filter(|node| node != short) {
+        cluster
+            .inject(&Fault::Refuse {
+                node,
+                peers: vec![short.to_string()],
+            })
+            .await
+            .expect("cut the short follower off");
+    }
+}
+
 /// Five brokers, one three-copy shard led by `old`. One follower, `short`,
 /// gets nothing past the first record, so it lacks records a majority
 /// acknowledged; the other, `kept`, holds them all. An operator move to
 /// `destination` grows the voters to four, and the leader sends that set to
 /// one of `kept` and `destination` only, so it stays uncommitted. A publish
 /// goes in while it is, then `old` and `destination` are killed, the
-/// withholding and the cut are healed, and the two come back.
+/// withholding and the cut are healed, and the two come back. Under
+/// `Survivor`, `short` is cut off again until a leader is named, which must
+/// not be `short`.
 ///
 /// Throughout, any broker that leads holds every acknowledged record once,
 /// and no group stops. The two killed brokers rejoin and the shard ends at
@@ -102,15 +118,7 @@ async fn kill_inside_the_voter_change(reached: Reached) {
         .expect("every member holds it");
     // No broker reaches `short` from here on. Its own requests still go, so
     // it can stand for election with its short log.
-    for node in cluster.node_ids().into_iter().filter(|node| *node != short) {
-        cluster
-            .inject(&Fault::Refuse {
-                node,
-                peers: vec![short.clone()],
-            })
-            .await
-            .expect("cut the short follower off");
-    }
+    cut_off(&cluster, &short).await;
     for i in 0..10 {
         publish_tried(&cluster, &old, &format!("acknowledged-{i}"), &mut sent).await;
     }
@@ -192,6 +200,13 @@ async fn kill_inside_the_voter_change(reached: Reached) {
         // `kept`'s vote. A leader here was elected by a minority.
         Reached::Survivor => assert_eq!(led, None, "a survivor led without a majority"),
     }
+    // `short` is missing records only until a leader replicates to it. Under
+    // `Destination`, `kept` already has, so `short` may now win fairly. Under
+    // `Survivor` no one has led since the cut; cutting it off again keeps its
+    // Raft log where the cut left it until the leader below is named.
+    if reached == Reached::Survivor {
+        cut_off(&cluster, &short).await;
+    }
 
     cluster
         .restart_node(&destination)
@@ -208,8 +223,11 @@ async fn kill_inside_the_voter_change(reached: Reached) {
         old.clone(),
     ];
     let leader = leader_among(&cluster, &everyone).await;
-    assert_ne!(leader, short, "the follower missing records leads");
+    if reached == Reached::Survivor {
+        assert_ne!(leader, short, "the follower missing records leads");
+    }
     assert_holds_acknowledged(&cluster, &leader, &sent).await;
+    cluster.heal_all().await.expect("heal the cut");
 
     // The move may finish, or be given up while the destination was down;
     // either way it settles at three voters, both survivors among them.
