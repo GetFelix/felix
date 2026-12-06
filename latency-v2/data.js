@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796572625861,
+  "lastUpdate": 1796582930715,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104610,6 +104610,72 @@ window.BENCHMARK_DATA = {
             "range": "496.75",
             "unit": "us",
             "extra": "trials: 5\nmedian: 710.00\nmean: 979.80\nstdev: 496.75\ncv: 50.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1749ec078ba824127e3a120215b0d9124d4f5f27",
+          "message": "storage(raft): bound a frame log's unsynced backlog and the wait at a seal's ceiling (#3683)\n\n* perf(loadgen): count failed sends by kind and retry a shard still opening (#3666)\n\n* perf(gate): opt-in capture of broker logs and 1 s metrics for a stalled trial (#3666)\n\n* perf(gate): capture the brokers' logs before the cluster stops (#3666)\n\n* storage(raft): bound a frame log's unsynced backlog and the wait at a seal's ceiling (#3666)\n\nOn rf3-64k-b1 three brokers on one disk write faster than it takes. Nothing\npaced the Raft frame log, so the first seal's flush had about 7 s of writes\nto push out, the append at the ceiling waited for it, and openraft's core\nwaited on the append: no heartbeats, an election, and 32 publishes past the\n5 s quorum timeout.\n\n- An append starts a flush once 16 MiB are written and not synced, and\n  waits up to 100 ms for one past 64 MiB (Periodic and OnCommit; None\n  syncs only when asked).\n- An append at a pending seal's ceiling waits at most 100 ms, then writes\n  on into the active segment. Still no second roll while a seal is\n  pending, so the live-name and recovery rules are unchanged.\n- New counters felix_storage_raft_log_paced_total and\n  felix_storage_raft_log_ceiling_passed_total.\n\nAcks keep their meaning in every fsync mode: flushes only come earlier.\n\nSpec-Unaffected: no spec models frame segments or flush timing; the log's\nwritten and synced promises are unchanged.\n\n* storage(raft): write back with sync_file_range and size the pace from the sync rate (#3666)\n\nReview follow-up on the backlog bound:\n\n- Every 16 MiB written, start the kernel's writeback with\n  sync_file_range(SYNC_FILE_RANGE_WRITE) on Linux, on the blocking pool.\n  It takes no sync turn, forces no journal commit or device flush, and\n  moves neither the durable bound nor a sync point. Elsewhere it falls\n  back to a flush.\n- The backlog at which an append waits is about 250 ms of the rate the\n  log's syncs measured (1 MiB samples, averaged), between 32 MiB and\n  1 GiB, shown in felix_storage_raft_log_pace_bytes.\n- Power-cut and process-crash tests with the active segment past the\n  ceiling and its predecessor unsynced.\n- Put the seals() doc comment back.\n\nSpec-Unaffected: writeback is not a sync and no spec models flush timing.\n\n* storage(raft): pace in 20 ms steps and record each wait (#3666)\n\nA paced append looks at the backlog every 20 ms, still for at most\n100 ms, and goes on once it is under the pace size. Each wait is recorded\nin felix_storage_raft_log_pace_wait_seconds.\n\nSpec-Unaffected: flush timing only; no spec models it.\n\n* perf(gate): let the workflow test read the capture input's && expression (#3666)\n\nThe run step's CAPTURE_DIR is `inputs.capture && '...' || ''`, which the\ntest's expression filler could not evaluate.\n\n* storage(raft): drop the backlog pace wait; keep writeback and the bounded ceiling wait (#3666)\n\nOn the paired run every pace wait ran its full 100 ms, since one sync on\nthat disk takes about a second, and p99 sat at two or three of them. The\nsync_file_range writeback and the 100 ms wait at a seal's ceiling stay.\nThe pace counter, histogram and gauge go; each ceiling wait is now\nrecorded in felix_storage_raft_log_ceiling_wait_seconds.\n\nSpec-Unaffected: flush timing only; no spec models it.\n\n* storage(raft): a leader paces its writes to its disk before openraft, so no publish waits a seal (#3666)\n\nOnce the log is more than a segment ahead of its last sync, the shard's\nproposer waits each drain's bytes over the measured sync rate (at most\n50 ms at once) before handing it to openraft. Followers never wait. The\nceiling wait stays as a backstop.\n\nSpec-Unaffected: pacing delays proposals before they reach openraft; what\nis appended, synced and acknowledged is unchanged.\n\n* storage(raft): only a leader waits at the ceiling; brake earlier and spread it evenly (#3666)\n\nA follower's append at a seal's ceiling writes on at once: its core awaits\nthe append, and a follower core waiting on the disk stops answering the\nleader. The group tells its log whether it leads. A leader starts pacing\nonce half the ceiling's overshoot is unsynced, with no per-drain cap, and\nthe sync rate is timed over each sync.\n\nSpec-Unaffected: who waits at the ceiling and how proposals are paced\nchange no appended, synced or acknowledged state.\n\n* storage(raft): a per-seal ceiling budget, stepped pacing, and honest follower bounds (#3666)\n\nA leader's appends wait at most 100 ms in all for one pending seal, then\nwrite on until it lands, so a slow seal no longer costs 100 ms per append.\nA paced write sleeps in 50 ms steps and stops once a sync brings the\nbacklog under the bound, so one skewed rate sample cannot hold it for\nseconds. Admission reads the overshoot from an atomic instead of the log\nlock. Docs now say a slow follower is bounded by dirty-page throttling,\nnot pacing. Follower stall tests use looser bounds with a long budget.\n\nSpec-Unaffected: how long appends and proposals wait changes no appended,\nsynced or acknowledged state.\n\n* storage(raft): keep pacing and writeback off the common append path (#3666)\n\nA leader skips admit() unless its backlog is past the bound, read from two\nrelaxed loads with no lock. The overshoot is kept rather than scanned per\nappend and stored only when it changes. Written bytes come from the\nsegment's size instead of a second pass over the frames, and writeback\nreads how far syncs covered from its own counter, not the watch lock.\n\nSpec-Unaffected: no change to what is appended, synced or acknowledged.\n\n* storage(raft): pace only a log that is really behind its disk (#3666)\n\nUnder Periodic a disk that keeps up still holds an interval's writes\nunsynced, often past half the overshoot, so steady writes were paced and\neach b1 drain slept a timer tick on the one proposer task: p50 doubled at\nrf3-64k-b1. A leader now paces only when syncing its backlog at the\nmeasured rate would take over 500 ms, and a share under 2 ms is carried\nto the next drain instead of slept.\n\nSpec-Unaffected: pacing changes no appended, synced or acknowledged state.\n\n* storage(raft): writeback stops 1 MiB short of the tail (#3666)\n\nA paired ladder with writeback off matched main's p50 at rf3-64k-b1, so\nwriteback was what cost it. Starting writeback over the whole active\nsegment put the pages appends were still filling under I/O, and a write\nto such a page waits for it. Writeback now covers the segment up to 1 MiB\nbefore the tail, page-aligned.\n\nSpec-Unaffected: writeback is not a sync and moves no durable bound.\n\n* storage(raft): pace a leader only when its syncs fall behind its writes\n\nPacing on backlog alone switched on under Periodic fsync with a disk that\nkept up: a sync's measured rate includes fsync's fixed cost, so admission\ncapped writes below what the disk takes. Bisecting rf3-64k-b1 put the p50\ncost on pacing alone. Now the last sync must end with at least as many\nbytes newly written as it covered.\n\n* storage(raft): appends after one passes the ceiling write past it inline\n\nBisecting rf3-64k-b1 put the p50/p99 cost on the ceiling path: once one\nappend wrote past a pending seal's ceiling, every later append still\nstopped there, asked for a flush and took a second blocking-pool trip\nuntil the seal landed. Remember the seal passed and write past it inline.\n\n* test(storage): rolling frame-store tests wait out a slow seal at the ceiling\n\nOn a busy machine a seal's sync can outlast the leader's 100 ms ceiling\nbudget, so appends write on past it and the store keeps fewer segments\nthan a purge test counts on. Seen on f95a11824 alone (1 of 3 runs), so\nthis is load, not the merge with main.",
+          "timestamp": "2026-12-06T10:41:33-08:00",
+          "tree_id": "0aaa3b6eb802bd2f24595542c5f6b023c4a6c667",
+          "url": "https://github.com/GetFelix/felix/commit/1749ec078ba824127e3a120215b0d9124d4f5f27"
+        },
+        "date": 1796582913254,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.40\nstdev: 0.55\ncv: 0.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 122,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 121.80\nstdev: 1.10\ncv: 0.90%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 163,
+            "range": "3.54",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 163.00\nmean: 164.00\nstdev: 3.54\ncv: 2.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 121,
+            "range": "7.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 124.40\nstdev: 7.60\ncv: 6.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 251,
+            "range": "88.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 251.00\nmean: 288.40\nstdev: 88.17\ncv: 30.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 769,
+            "range": "602.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 769.00\nmean: 842.60\nstdev: 602.49\ncv: 71.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
