@@ -27,12 +27,8 @@ async fn an_in_memory_shard_runs_as_a_raft_member() {
         Some(Dispatch::Local { generation: 5 }),
     );
     assert_eq!(served.ingress.engine_memory_reads(&ticks()), Some(Ok(5)));
-    // No fence entry: the group is the gate.
-    let entered = fence::enter(Some(&served.ingress), Some(&ticks()), 5);
-    assert!(
-        matches!(entered, Ok(None)),
-        "a write to an engine-served shard was sent through the fence: {entered:?}",
-    );
+    // The group is the gate.
+    assert_eq!(fence::enter(Some(&served.ingress), Some(&ticks())), Ok(()));
 }
 
 /// **A release stops the group admitting at once, waits for a write still
@@ -100,7 +96,7 @@ async fn a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason() {
         Some(Err(MemoryRefusal::LeaseLapsed)),
     );
     assert_eq!(
-        fence::enter(Some(&served.ingress), Some(&ticks()), 5).map(|_| ()),
+        fence::enter(Some(&served.ingress), Some(&ticks())),
         Err(Fenced::LeaseLapsed),
     );
     assert!(

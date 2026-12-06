@@ -59,8 +59,8 @@ fn fixture_checking(every: Option<std::time::Duration>) -> Fixture {
                 16,
                 open,
                 match every {
-                    Some(every) => StreamWidths::new(learn, true).checking_every(every),
-                    None => StreamWidths::new(learn, true),
+                    Some(every) => StreamWidths::new(learn).checking_every(every),
+                    None => StreamWidths::new(learn),
                 },
             )),
         },
@@ -392,7 +392,7 @@ async fn a_re_ask_that_hangs_does_not_stop_the_checks() {
             })
         })
     };
-    let widths = StreamWidths::new(learn, true)
+    let widths = StreamWidths::new(learn)
         .checking_every(std::time::Duration::ZERO)
         .giving_up_after(std::time::Duration::from_millis(20));
     let key = key_on(1, 0);

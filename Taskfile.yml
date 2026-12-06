@@ -48,14 +48,16 @@ tasks:
       # Build it up front (the felix-broker bin needs no such help: services/felix-broker-service
       # has its own integration tests, so cargo builds it).
       - "cargo build -p felix-loadgen"
-      - "cargo test --workspace"
+      # felix-sim is left out: its tests need `--cfg tokio_unstable` to be
+      # seeded, so `task sim:determinism` runs them.
+      - "cargo test --workspace --exclude felix-sim"
   # `task test` in two halves, so CI can run them on separate runners: every
   # crate but felix-cluster, then the cluster suites. `task test:cluster
   # SUITE=routing` runs one suite; SUITE=rest runs every suite not named in
   # CLUSTER_OWN_JOB, so a new suite is never left out.
   test:workspace:
     cmds:
-      - "cargo test --workspace --exclude felix-cluster"
+      - "cargo test --workspace --exclude felix-cluster --exclude felix-sim"
   # A pull request's fast test run: doctests (llvm-cov skips them), then every
   # lib and integration test target on default features, which also runs the
   # tests behind `cfg(not(feature = ...))` that coverage's --all-features
@@ -63,8 +65,8 @@ tasks:
   # failure in minutes.
   test:residual:
     cmds:
-      - "cargo test --workspace --exclude felix-cluster --doc"
-      - "cargo test --workspace --exclude felix-cluster --lib --tests"
+      - "cargo test --workspace --exclude felix-cluster --exclude felix-sim --doc"
+      - "cargo test --workspace --exclude felix-cluster --exclude felix-sim --lib --tests"
   test:cluster:
     vars:
       # The suites that each get a CI job of their own (ci.yml, `cluster`).
@@ -124,7 +126,9 @@ tasks:
           cargo test -p felix-sim --release --test raft_seeds -- --ignored --exact raft_seeds --nocapture
   # Runs each Raft group seed twice in one process and fails on the first
   # event that differs, then the pinned seeds (`raft_seed_*`) and the other
-  # tests of tests/raft_seeds.rs. FELIX_SIM_SEEDS and FELIX_SIM_SEED_START
+  # tests of tests/raft_seeds.rs, then felix-sim's lib and doc tests, which the
+  # plain test jobs skip because their runs are unseeded without tokio_unstable.
+  # FELIX_SIM_SEEDS and FELIX_SIM_SEED_START
   # pick the seeds the replay check runs. It then runs seed
   # FELIX_SIM_REPLAY_SEED (default 1) in two separate processes and compares
   # the trace hash and event count each prints, which catches anything that
@@ -135,7 +139,7 @@ tasks:
     cmds:
       - |
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tokio-unstable" \
-          cargo test -p felix-sim --release --test raft_seeds -- --nocapture
+          cargo test -p felix-sim --release -- --nocapture
       - |
         out="$(mktemp -d)"
         for run in 1 2; do
@@ -148,6 +152,8 @@ tasks:
         diff "$out/trace1.txt" "$out/trace2.txt"
         cat "$out/trace1.txt"
 
+  # felix-sim is left out: its tests need `--cfg tokio_unstable`, and that flag
+  # would rebuild every crate and miss the build cache. The sim job runs them.
   coverage:
     cmds:
       # Same reason as `test`: felix-cluster's loadgen integration test shells
@@ -156,7 +162,7 @@ tasks:
       # target/llvm-cov-target, not target/debug, so build the binary straight
       # into that dir — the exact path the test resolves relative to itself.
       - "cargo build -p felix-loadgen --target-dir target/llvm-cov-target"
-      - "cargo llvm-cov --no-report --no-fail-fast --no-cfg-coverage --skip-functions --all-features --workspace"
+      - "cargo llvm-cov --no-report --no-fail-fast --no-cfg-coverage --skip-functions --all-features --workspace --exclude felix-sim"
       # The C ABI is only exercised by its conformance harness, so the
       # workspace tests alone leave felix-capi mostly uncovered. This run adds
       # its profiles before the report.

@@ -30,7 +30,7 @@ compares the index with `expected` plus the record's place
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1131` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1147` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
 (`crates/server/felix-replication/src/raft/propose.rs:832` `WriteOption::expect_leader`).
@@ -383,7 +383,7 @@ No wire change. A refusal is `publish_refused` with `offset_mismatch` and
 `tail`, the frame every client already handles, mapped from
 `CommitError::OffsetMismatch`
 (`crates/server/felix-replication/src/engine.rs:48` `OffsetMismatch`,
-`services/felix-broker-service/src/serving/commit_ops.rs:173` `OffsetMismatch`).
+`services/felix-broker-service/src/serving/commit_ops.rs:172` `OffsetMismatch`).
 No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
 

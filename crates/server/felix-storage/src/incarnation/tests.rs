@@ -52,7 +52,6 @@ fn a_marker_reads_back_as_written() {
         stream: "s".into(),
         incarnation: 42,
         retiring: false,
-        shards: None,
         deleted: None,
     };
     marker::write(root.path(), &written).expect("write");
@@ -72,7 +71,6 @@ fn a_marker_reads_back_as_written() {
     let deleted = StreamMarker {
         incarnation: 0,
         retiring: false,
-        shards: Some(3),
         deleted: Some(17),
         ..written
     };
@@ -149,7 +147,6 @@ fn a_damaged_marker_reads_as_unreadable_and_is_never_taken_as_a_delete() {
         stream: "s".into(),
         incarnation: 42,
         retiring: true,
-        shards: None,
         deleted: None,
     };
     marker::write(root.path(), &marker).expect("write");
@@ -165,6 +162,50 @@ fn a_damaged_marker_reads_as_unreadable_and_is_never_taken_as_a_delete() {
             MarkerRead::Unreadable
         );
         assert!(marker::retiring(root.path()).expect("list").is_empty());
+    }
+}
+
+/// Markers written before the shard count was dropped still carry a `shards`
+/// line; they must read, not turn unreadable.
+#[test]
+fn a_marker_with_a_legacy_shards_line_still_reads() {
+    let root = tempfile::tempdir().expect("dir");
+    let marker = StreamMarker {
+        tenant: "t".into(),
+        namespace: "n".into(),
+        stream: "s".into(),
+        incarnation: 7,
+        retiring: false,
+        deleted: Some(5),
+    };
+    marker::write(root.path(), &marker).expect("write");
+    let path = marker::path(root.path(), "t", "n", "s");
+    let current = std::fs::read_to_string(&path).expect("read file");
+    let (head, tail) = current.split_at(current.find("deleted").expect("deleted line"));
+    let read = |text: &str| {
+        std::fs::write(&path, text).expect("write file");
+        marker::read(root.path(), "t", "n", "s").expect("read")
+    };
+    assert_eq!(
+        read(&format!("{head}shards 3\n{tail}")),
+        MarkerRead::Valid(marker.clone())
+    );
+    assert_eq!(
+        read(&format!("{head}shards 3\n")),
+        MarkerRead::Valid(StreamMarker {
+            deleted: None,
+            ..marker.clone()
+        })
+    );
+    // Other damage is unchanged: out of order, repeated, unknown or malformed.
+    for bad in [
+        format!("{head}{tail}shards 3\n"),
+        format!("{head}shards 3\nshards 3\n{tail}"),
+        format!("{head}shards x\n{tail}"),
+        format!("{head}other 1\n{tail}"),
+        format!("{head}{tail}{tail}"),
+    ] {
+        assert_eq!(read(&bad), MarkerRead::Unreadable, "{bad}");
     }
 }
 
@@ -188,7 +229,6 @@ fn markers_and_retired_directories_survive_a_power_loss() {
         stream: "s".into(),
         incarnation: 5,
         retiring: false,
-        shards: None,
         deleted: None,
     };
     marker::write(root.path(), &marker).expect("write");

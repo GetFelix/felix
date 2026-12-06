@@ -386,7 +386,6 @@ fn poll_now(
         let polled = crate::serving::group_ops::poll(
             &broker,
             &publish_ctx,
-            None,
             "t1",
             "ns",
             "orders",

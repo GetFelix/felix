@@ -162,9 +162,6 @@ pub(crate) fn stopped_serving(
             _ => Some(moved_away(key)),
         };
     }
-    if ingress.fence().is_closed(key) {
-        return Some(moved_away(key));
-    }
     match ingress.dispatch(key) {
         crate::shards::routing::Dispatch::Local { .. } => read_refusal(ingress),
         // The routes trail the fence, which already answered for a release.

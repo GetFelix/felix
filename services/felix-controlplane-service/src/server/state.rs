@@ -11,7 +11,7 @@ use crate::api::readiness::StoreProbe;
 use crate::api::types::{FeatureFlags, Region};
 use crate::auth::oidc::UpstreamOidcValidator;
 use crate::cluster::placement::PlacementWakes;
-use crate::config::{ControlPlaneConfig, RaftBackendConfig, StorageBackend};
+use crate::config::{ControlPlaneConfig, RAFT_ENGINE, RaftBackendConfig, StorageBackend};
 use crate::raft::{AppStateMachine, InitialClusterState, RaftHandle, RaftMember, RaftSettings};
 use crate::store::memory::InMemoryStore;
 use crate::store::raft::RaftStore;
@@ -101,15 +101,9 @@ async fn open_store(
         changes_limit: config.changes_limit,
         change_retention_max_rows: config.change_retention_max_rows,
     };
-    // A Raft group warns once its record is known, since the record wins.
-    if config.storage == StorageBackend::Memory {
-        crate::config::warn_if_hybrid(config.shard_engine.as_str());
-    }
     match config.storage {
         StorageBackend::Memory => Ok((
-            Arc::new(
-                InMemoryStore::new(store_config).with_shard_engine(config.shard_engine.as_str()),
-            ),
+            Arc::new(InMemoryStore::new(store_config).with_shard_engine(RAFT_ENGINE)),
             None,
         )),
         StorageBackend::Raft => {
@@ -138,10 +132,9 @@ async fn open_store(
                 }
             };
             let store = Arc::new(RaftStore::new(handle.clone(), machine));
-            drop(store.spawn_identity_recorder(
-                config.shard_engine.as_str().to_string(),
-                api_shutdown.child_token(),
-            ));
+            drop(
+                store.spawn_identity_recorder(RAFT_ENGINE.to_string(), api_shutdown.child_token()),
+            );
             drop(store.spawn_target_history_start(api_shutdown.child_token()));
             let parts = RaftParts {
                 handle,

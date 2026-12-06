@@ -39,7 +39,6 @@ async fn build_publish_context_clamps_executor_and_queue_minimums() -> Result<()
             response: Some(response_tx.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         })
         .await;
@@ -69,7 +68,6 @@ async fn build_publish_context_worker_returns_publish_error() -> Result<()> {
             response: Some(response_tx.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         })
         .await;
@@ -96,7 +94,6 @@ fn named_job(stream: &str, response: Option<oneshot::Sender<Result<Option<u64>>>
         acked_on_enqueue: response.is_none(),
         response: response.map(Into::into),
         admission_permit: None,
-        fenced: None,
         publisher: None,
     }
 }
@@ -258,13 +255,11 @@ async fn the_tracker_waits_for_queued_publishes_and_their_completions() -> Resul
                     handle: handle.clone(),
                     shard: None,
                     generation: 0,
-                    fenced: None,
                 },
                 payloads: vec![Bytes::from_static(b"acked on enqueue")],
                 response: None,
                 acked_on_enqueue: true,
                 admission_permit: None,
-                fenced: None,
                 publisher: None,
             })
             .await;
@@ -289,191 +284,6 @@ async fn the_tracker_waits_for_queued_publishes_and_their_completions() -> Resul
     Ok(())
 }
 
-/// The write fence, at the claim. Each of these admits a publish while the
-/// shard is served here, lets a move close the fence while the job waits in
-/// the queue, and then lets it be claimed -- which must refuse it and write
-/// nothing, since the drained report may already have gone out.
-mod fence {
-    use felix_common::random::HashMap;
-
-    use super::*;
-    use crate::serving::quic::handlers::publish::route::{
-        Authority, PublishRoute, local_shard_key, publish_target, resolve_route,
-    };
-    use crate::test_support::leader::{DURABLE, EPHEMERAL, Leader, NAMESPACE, TENANT, stream_key};
-
-    #[derive(Clone, Copy)]
-    enum Kind {
-        Plain,
-        Idempotent,
-    }
-
-    async fn admitted_then_fenced(stream: &str, kind: Kind) {
-        let mut leader = Leader::start().await;
-        let publish_ctx = build_publish_context(
-            Arc::clone(&leader.broker),
-            &BrokerConfig::default(),
-            ClusterContext {
-                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
-                    Arc::clone(&leader.ingress),
-                ))),
-                ..ClusterContext::default()
-            },
-        );
-
-        let route = resolve_route(
-            &leader.broker,
-            Authority {
-                ingress: Some(&leader.ingress),
-                lease: None,
-                engine: None,
-            },
-            &mut HashMap::default(),
-            &mut String::new(),
-            TENANT,
-            NAMESPACE,
-            stream,
-            0,
-        )
-        .await;
-        let target = match (kind, route) {
-            (Kind::Plain, route) => publish_target(
-                route,
-                &publish_ctx,
-                TENANT,
-                NAMESPACE,
-                stream,
-                0,
-                felix_wire::internal::AckMode::OnCommit,
-                &Default::default(),
-            )
-            .expect("admitted"),
-            (
-                Kind::Idempotent,
-                PublishRoute::Local {
-                    handle,
-                    generation,
-                    fenced,
-                },
-            ) => PublishTarget::Idempotent {
-                handle,
-                shard: local_shard_key(&publish_ctx, TENANT, NAMESPACE, stream, 0),
-                generation,
-                fenced,
-                producer_id: leader.broker.new_producer_id(),
-                sequence: 0,
-                reuse: felix_broker::SequenceReuse::Refuse,
-            },
-            (_, other) => panic!("admission should serve it here: {other:?}"),
-        };
-
-        // The move lands while the job sits in the queue.
-        leader.fence_move(&stream_key(stream));
-
-        let (response_tx, response_rx) = oneshot::channel();
-        publish_ctx
-            .scheduler
-            .send(PublishJob {
-                headers: None,
-                target,
-                payloads: vec![Bytes::from_static(b"late")],
-                response: Some(response_tx.into()),
-                acked_on_enqueue: false,
-                admission_permit: None,
-                fenced: None,
-                publisher: None,
-            })
-            .await;
-        let answer = response_rx.await.expect("worker response");
-        let refused =
-            answer.expect_err("a publish claimed after the fence closed was acknowledged");
-        // Nothing was written, so the client is told it may retry elsewhere.
-        let refused = crate::serving::quic::client_error::ClientError::from_anyhow(&refused);
-        assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-        assert_eq!(refused.retry(), felix_wire::RetryClass::Retry);
-        let tail = leader.tail(stream).await;
-        assert_eq!(tail, 0, "the refused publish was written anyway");
-    }
-
-    #[tokio::test]
-    async fn a_durable_publish_claimed_after_the_fence_is_refused() {
-        admitted_then_fenced(DURABLE, Kind::Plain).await;
-    }
-
-    #[tokio::test]
-    async fn an_ephemeral_publish_claimed_after_the_fence_is_refused() {
-        admitted_then_fenced(EPHEMERAL, Kind::Plain).await;
-    }
-
-    #[tokio::test]
-    async fn an_idempotent_publish_claimed_after_the_fence_is_refused() {
-        admitted_then_fenced(DURABLE, Kind::Idempotent).await;
-    }
-
-    /// The control: the same path with no move in between is acknowledged,
-    /// so the refusals above are the fence and not a broken fixture.
-    #[tokio::test]
-    async fn a_publish_with_no_move_in_between_is_written() {
-        let leader = Leader::start().await;
-        let publish_ctx = build_publish_context(
-            Arc::clone(&leader.broker),
-            &BrokerConfig::default(),
-            ClusterContext {
-                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
-                    Arc::clone(&leader.ingress),
-                ))),
-                ..ClusterContext::default()
-            },
-        );
-        let route = resolve_route(
-            &leader.broker,
-            Authority {
-                ingress: Some(&leader.ingress),
-                lease: None,
-                engine: None,
-            },
-            &mut HashMap::default(),
-            &mut String::new(),
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-        )
-        .await;
-        let target = publish_target(
-            route,
-            &publish_ctx,
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            felix_wire::internal::AckMode::OnCommit,
-            &Default::default(),
-        )
-        .expect("admitted");
-        let (response_tx, response_rx) = oneshot::channel();
-        publish_ctx
-            .scheduler
-            .send(PublishJob {
-                headers: None,
-                target,
-                payloads: vec![Bytes::from_static(b"on time")],
-                response: Some(response_tx.into()),
-                acked_on_enqueue: false,
-                admission_permit: None,
-                fenced: None,
-                publisher: None,
-            })
-            .await;
-        response_rx
-            .await
-            .expect("worker response")
-            .expect("acknowledged");
-        let tail = leader.tail(DURABLE).await;
-        assert_eq!(tail, 1);
-    }
-}
-
 /// Durable publishes queued on one lane are claimed together: one append,
 /// with each publish answered with its own offsets, in lane order.
 mod lane_claim {
@@ -481,7 +291,6 @@ mod lane_claim {
     use felix_storage::log::{FsyncMode, LogConfig};
 
     use super::*;
-    use crate::test_support::leader::{DURABLE, GENERATION, Leader, NAMESPACE, TENANT, stream_key};
 
     type Answer = oneshot::Receiver<Result<Option<u64>>>;
 
@@ -528,7 +337,6 @@ mod lane_claim {
                 handle: handle.clone(),
                 shard,
                 generation,
-                fenced: None,
             },
             payloads: (0..records)
                 .map(|n| Bytes::from(format!("record {n}")))
@@ -536,7 +344,6 @@ mod lane_claim {
             response: Some(response_tx.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         };
         (job, response_rx)
@@ -705,49 +512,6 @@ mod lane_claim {
         assert_eq!(tail, 4);
         Ok(())
     }
-
-    /// The fence is checked per publish. One it refuses is answered with the
-    /// refusal and left out of the claim; the rest are written around it
-    /// with contiguous offsets, and none of them is failed for it.
-    #[tokio::test]
-    async fn a_publish_the_fence_refuses_is_left_out_of_the_claim() {
-        let leader = Leader::start().await;
-        let handle = leader
-            .broker
-            .resolve_stream_handle(TENANT, NAMESPACE, DURABLE, 0)
-            .await
-            .expect("handle");
-        let publish_ctx = context(
-            &leader.broker,
-            ClusterContext {
-                engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
-                    Arc::clone(&leader.ingress),
-                ))),
-                ..ClusterContext::default()
-            },
-        );
-        let key = Some(stream_key(DURABLE));
-        let mut answers = Vec::new();
-        for n in 0..4 {
-            // Admitted at a generation the shard is not served at.
-            let generation = if n == 2 { GENERATION + 1 } else { GENERATION };
-            let (job, answer) = job(&handle, key.clone(), generation, 1);
-            publish_ctx.scheduler.send(job).await;
-            answers.push(answer);
-        }
-        let mut answers = futures::future::join_all(answers).await.into_iter();
-        assert_eq!(offset(answers.next().expect("first")), Some(0));
-        assert_eq!(offset(answers.next().expect("second")), Some(1));
-        let refused = answers
-            .next()
-            .expect("third")
-            .expect("worker response")
-            .expect_err("a fenced publish was acknowledged");
-        let refused = crate::serving::quic::client_error::ClientError::from_anyhow(&refused);
-        assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-        assert_eq!(offset(answers.next().expect("fourth")), Some(2));
-        assert_eq!(leader.tail(DURABLE).await, 3);
-    }
 }
 
 /// Queue a single tenant's one-byte jobs without letting the executors run, until the queue
@@ -860,7 +624,6 @@ fn forward_job(headers: Option<Vec<Option<Bytes>>>) -> PublishJob {
         response: None,
         acked_on_enqueue: false,
         admission_permit: None,
-        fenced: None,
         publisher: None,
     }
 }
@@ -938,13 +701,11 @@ mod on_raft {
                 handle: handle.clone(),
                 shard: Some(shard.clone()),
                 generation: term,
-                fenced: None,
             },
             payloads: vec![Bytes::from_static(payload)],
             response: Some(response_tx.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         };
         (job, response_rx)
@@ -1143,7 +904,6 @@ mod on_raft {
             handle: handle.clone(),
             shard: Some(shard.clone()),
             generation: term,
-            fenced: None,
             producer_id: 9,
             sequence,
             reuse: felix_broker::SequenceReuse::Refuse,

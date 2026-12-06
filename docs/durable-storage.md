@@ -1434,11 +1434,7 @@ data on a `Deleted` change carrying `deleted_through` (or, without it, a
 payload naming a non-zero incarnation), a tombstone in the catalog snapshot,
 or an operator's or tool's `Broker::remove_stream`. Each names an
 incarnation, and every incarnation of the name up to it goes from every store:
-records, group cursors and dead letters. When incarnation 0 is covered, the
-dead letters the layout before 0.6 kept per group go too, found through the
-cursors before those are deleted. If a later incarnation is registered by
-then, incarnation 0's cursors are read through a second store, so the live
-stream's stay open.
+records, group cursors and dead letters.
 
 The order is fixed. The broker first writes the marker with `retiring 1` and
 the deleted incarnation; that write is the commit point. If the registered
@@ -1495,7 +1491,7 @@ when a tombstone covering incarnation 0 arrives, which can happen only after
 the finalize, when nothing is created at 0 any more. A delete without
 `deleted_through` delivered again therefore deletes nothing
 (`a_delete_naming_no_incarnation_keeps_the_data_for_a_create_at_0`,
-`a_tombstone_for_0_takes_kept_data_and_legacy_dead_letters`).
+`a_tombstone_for_0_takes_kept_data`).
 
 **A broker that was down still deletes.** The catalog snapshot carries the
 tombstones, and the broker applies them before the snapshot's streams. One
@@ -2575,7 +2571,7 @@ only trims neither ends the read nor spins.
 On the wire the call is `trim_before`, with the shard, `before`, the
 expected tail and the caller's headers, sent only to a broker that advertised
 `FEATURE_HEAD_TRIM` (see `docs/protocol.md`, "TrimBefore"). It goes to the
-shard's leader, inside the shard's write fence, and is not forwarded. The
+shard's leader and is not forwarded. The
 answer is `trim_ok` with where the record landed and the new floor, or
 `publish_refused` with `offset_mismatch` and the tail, as for `publish_if`.
 Each other refusal has a code of its own: `feature_not_enabled` before the

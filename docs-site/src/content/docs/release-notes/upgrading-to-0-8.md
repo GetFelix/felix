@@ -108,7 +108,8 @@ In every case the fix is the same: start on an empty directory.
 ## Retired settings
 
 These belonged to the 0.7 replication protocol. A 0.8 broker or control plane
-that finds one set logs it at start as retired, by name, and it has no effect.
+that finds one set warns at start, by name, that nothing reads it, and it has
+no effect.
 None of them stops the process, except `FELIX_SHARD_ENGINE` as below.
 
 - `FELIX_INTERNAL_ELECTION`, `FELIX_INTERNAL_FENCE`, `FELIX_UNIFIED_FENCE`
@@ -132,7 +133,7 @@ shards run only on Raft; leave FELIX_SHARD_ENGINE unset
 ```
 
 Any other value is refused as well. See
-[Retired variables](/reference/environment-variables/#retired-variables).
+[the `FELIX_SHARD_ENGINE` row](/reference/environment-variables/).
 
 ## What stays the same
 

@@ -69,7 +69,6 @@ async fn a_stalled_forward_does_not_hold_up_another_shard() {
         response: Some(forward_tx.into()),
         acked_on_enqueue: false,
         admission_permit: None,
-        fenced: None,
         publisher: None,
     };
     assert!(
@@ -87,13 +86,11 @@ async fn a_stalled_forward_does_not_hold_up_another_shard() {
             handle,
             shard: None,
             generation: 0,
-            fenced: None,
         },
         payloads: vec![Bytes::from_static(b"local")],
         response: Some(local_tx.into()),
         acked_on_enqueue: false,
         admission_permit: None,
-        fenced: None,
         publisher: None,
     };
     assert!(
@@ -203,7 +200,6 @@ async fn forwards_to_one_shard_reach_the_owner_in_order() {
             response: Some(tx.into()),
             acked_on_enqueue: false,
             admission_permit: None,
-            fenced: None,
             publisher: None,
         };
         assert!(
@@ -280,7 +276,6 @@ async fn a_forward_with_headers_reaches_the_owner_with_them() {
         response: Some(tx.into()),
         acked_on_enqueue: false,
         admission_permit: None,
-        fenced: None,
         publisher: None,
     };
     assert!(

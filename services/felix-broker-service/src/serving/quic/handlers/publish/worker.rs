@@ -24,7 +24,7 @@ use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::subscribe::WriterLaneManager;
 use crate::serving::quic::preauth::PreAuthGate;
 use crate::shards::ShardKey;
-use crate::shards::lifecycle::fence::{self, FenceGuard};
+use crate::shards::lifecycle::fence;
 use crate::shards::routing::RaftShard;
 
 /// The publish context with untracked executors, for tests that do not drain.
@@ -251,8 +251,7 @@ struct LaneWork {
 }
 
 impl LaneWork {
-    async fn run(self: &Arc<Self>, mut job: PublishJob, lane: LaneGuard) {
-        let held = job.fenced.take();
+    async fn run(self: &Arc<Self>, job: PublishJob, lane: LaneGuard) {
         if let PublishTarget::Resolved {
             shard: Some(shard), ..
         }
@@ -267,7 +266,7 @@ impl LaneWork {
             PublishTarget::Resolved { handle, .. } if handle.is_durable() => {
                 let slots = self.flush_slots(handle.id());
                 match Arc::clone(&slots).try_acquire_owned() {
-                    Ok(slot) => self.claim(job, held, slot, lane).await,
+                    Ok(slot) => self.claim(job, slot, lane).await,
                     // This shard has as many flushes outstanding as it may.
                     // Wait for one off the executor; the lane stays held,
                     // because the claim still has to go in order.
@@ -278,19 +277,19 @@ impl LaneWork {
                                 .acquire_owned()
                                 .await
                                 .expect("flush slots are never closed");
-                            this.claim(job, held, slot, lane).await;
+                            this.claim(job, slot, lane).await;
                         });
                     }
                 }
             }
-            PublishTarget::Resolved { .. } => self.publish_in_memory(job, held, lane).await,
+            PublishTarget::Resolved { .. } => self.publish_in_memory(job, lane).await,
             // Held for the sequence check and the append, which are one
             // ordered step and can wait on a rollover, so it runs off the
             // executor. The flush is not ordered and does not hold the lane.
             PublishTarget::Idempotent { .. } => {
                 let this = Arc::clone(self);
                 self.work
-                    .spawn(async move { this.publish_idempotent(job, held, lane).await });
+                    .spawn(async move { this.publish_idempotent(job, lane).await });
             }
             // Held for the whole round trip. A forward can be retried or
             // redirected, so a later batch sent before this one is answered
@@ -352,13 +351,7 @@ impl LaneWork {
     /// Claimed together, the jobs are one append, one commit wait and one
     /// fanout, which is most of what an unbatched durable publish costs. Each
     /// still gets its own offsets and its own answer, in lane order.
-    async fn claim(
-        &self,
-        job: PublishJob,
-        mut held: Option<FenceGuard>,
-        slot: OwnedSemaphorePermit,
-        lane: LaneGuard,
-    ) {
+    async fn claim(&self, job: PublishJob, slot: OwnedSemaphorePermit, lane: LaneGuard) {
         let PublishJob {
             target,
             mut payloads,
@@ -367,7 +360,6 @@ impl LaneWork {
             response,
             acked_on_enqueue,
             admission_permit: _permit,
-            fenced: _,
         } = job;
         let PublishTarget::Resolved {
             handle,
@@ -378,34 +370,23 @@ impl LaneWork {
         else {
             unreachable!("only durable local publishes are claimed")
         };
-        // Held until the publish is durable and fanned out, so a drained
-        // report cannot go out while it is landing. Entering is also the
-        // lease check, against the clock: see `fence`.
-        let fenced = match fence::enter_or_keep(
-            &mut held,
-            self.ingress.as_deref(),
-            shard.as_ref(),
-            generation,
-        ) {
-            Ok(fenced) => fenced,
-            Err(refused) => {
-                drop(lane);
-                settle(
-                    response,
-                    acked_on_enqueue,
-                    shard.as_ref(),
-                    Err(refused.into()),
-                );
-                return;
-            }
-        };
+        // The lease check, against the clock: see `fence`.
+        if let Err(refused) = fence::enter(self.ingress.as_deref(), shard.as_ref()) {
+            drop(lane);
+            settle(
+                response,
+                acked_on_enqueue,
+                shard.as_ref(),
+                Err(refused.into()),
+            );
+            return;
+        }
         let mut group = ClaimGroup {
             members: vec![GroupMember {
                 response,
                 acked_on_enqueue,
                 records: payloads.len(),
             }],
-            fences: vec![fenced],
         };
         // Released with the first job's, when this returns.
         let mut permits = Vec::new();
@@ -445,15 +426,12 @@ impl LaneWork {
         let quorum_timeout = self.quorum_timeout;
         let ingress = self.ingress.clone();
         self.work.spawn(async move {
-            let ClaimGroup { members, fences } = group;
-            // Every member entered the fence at the open generation, which
-            // is never below the first's, so the first's covers them all.
+            let ClaimGroup { members } = group;
             super::direct::finish_claimed(
                 &broker,
                 &handle,
                 shard.as_ref(),
                 claimed,
-                fences,
                 generation,
                 &engine,
                 quorum_timeout,
@@ -468,7 +446,7 @@ impl LaneWork {
     }
 
     /// Move the publishes queued on `lane` behind the one being claimed into
-    /// its claim, as many as fit. Each is fenced on its own; one the fence
+    /// its claim, as many as fit. Each is checked on its own; one the check
     /// refuses is answered now and left out, as it would have been alone.
     #[allow(clippy::too_many_arguments)]
     fn take_queued(
@@ -498,23 +476,13 @@ impl LaneWork {
             joins
         });
         for mut next in taken {
-            let PublishTarget::Resolved { generation, .. } = &next.target else {
-                unreachable!("only plain local publishes join a claim")
-            };
-            let mut held = next.fenced.take();
-            match fence::enter_or_keep(
-                &mut held,
-                self.ingress.as_deref(),
-                shard.as_ref(),
-                *generation,
-            ) {
-                Ok(fenced) => {
+            match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
+                Ok(()) => {
                     group.members.push(GroupMember {
                         response: next.response,
                         acked_on_enqueue: next.acked_on_enqueue,
                         records: next.payloads.len(),
                     });
-                    group.fences.push(fenced);
                     permits.extend(next.admission_permit);
                     payloads.append(&mut next.payloads);
                 }
@@ -532,7 +500,7 @@ impl LaneWork {
     /// group's order is the lane's, and answered off the lane: at its commit
     /// (a written majority on a relaxed `Quorum` stream), or for a `Leader` stream once it is on the leader's log inside the
     /// group's leader lease.
-    /// It never enters the hybrid's fence or touches its log.
+    /// It never touches the shard's log.
     ///
     /// An idempotent batch whose producer's turn is taken cannot be
     /// proposed yet. The lane is not held for that wait: it lasts until the
@@ -855,12 +823,7 @@ impl LaneWork {
 
     /// An ephemeral stream's publish has no flush to wait for, so it runs on
     /// the executor; only a quorum wait is handed off.
-    async fn publish_in_memory(
-        &self,
-        job: PublishJob,
-        mut held: Option<FenceGuard>,
-        lane: LaneGuard,
-    ) {
+    async fn publish_in_memory(&self, job: PublishJob, lane: LaneGuard) {
         let PublishTarget::Resolved {
             handle,
             shard,
@@ -870,18 +833,13 @@ impl LaneWork {
         else {
             unreachable!("only local publishes are written here")
         };
-        // The commit fence, and the authoritative lease check. Everything
+        // The authoritative lease check. Everything
         // between admission and here can take arbitrarily long -- a full
         // queue, a slow fsync, a suspended process -- so a lease that was
         // valid on the way in may have lapsed, and a broker that writes after
         // losing it is writing a shard someone else may lead.
-        let entered = match fence::enter_or_keep(
-            &mut held,
-            self.ingress.as_deref(),
-            shard.as_ref(),
-            *generation,
-        ) {
-            Ok(fenced) => self
+        let entered = match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
+            Ok(()) => self
                 .engine
                 .write_in_memory(
                     shard.as_ref(),
@@ -890,7 +848,6 @@ impl LaneWork {
                     job.headers.as_deref(),
                 )
                 .await
-                .map(|turn| (fenced, turn))
                 .map_err(anyhow::Error::from),
             Err(refused) => Err(refused.into()),
         };
@@ -898,7 +855,7 @@ impl LaneWork {
             Err(refused) => Err(refused),
             // On the engine a write is answered once it is in the group's
             // log, at either consistency level.
-            Ok((fenced, turn))
+            Ok(turn)
                 if handle.consistency() != felix_broker::ConsistencyLevel::Quorum
                     || turn.on_engine() =>
             {
@@ -934,12 +891,11 @@ impl LaneWork {
                     }
                     Err(err) => answer(Err(err)),
                 }
-                drop(fenced);
                 drop(turn);
                 drop(lane);
                 return;
             }
-            Ok((fenced, _fenced_turn)) => {
+            Ok(_turn) => {
                 let published = self
                     .broker
                     .publish_batch_with_outcome(
@@ -949,7 +905,6 @@ impl LaneWork {
                         job.headers.as_deref(),
                     )
                     .await;
-                drop(fenced);
                 published.map_err(anyhow::Error::from)
             }
         };
@@ -991,12 +946,7 @@ impl LaneWork {
         }
     }
 
-    async fn publish_idempotent(
-        &self,
-        job: PublishJob,
-        mut held: Option<FenceGuard>,
-        lane: LaneGuard,
-    ) {
+    async fn publish_idempotent(&self, job: PublishJob, lane: LaneGuard) {
         let PublishTarget::Idempotent {
             handle,
             shard,
@@ -1009,15 +959,10 @@ impl LaneWork {
         else {
             unreachable!("only idempotent publishes are written here")
         };
-        // The same commit fence as a plain publish: see above.
-        let entered = match fence::enter_or_keep(
-            &mut held,
-            self.ingress.as_deref(),
-            shard.as_ref(),
-            *generation,
-        ) {
-            Ok(fenced) if handle.is_durable() => Ok((fenced, None)),
-            Ok(fenced) => self
+        // The same check as a plain publish: see above.
+        let entered = match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
+            Ok(()) if handle.is_durable() => Ok(None),
+            Ok(()) => self
                 .engine
                 .write_in_memory(
                     shard.as_ref(),
@@ -1026,19 +971,19 @@ impl LaneWork {
                     job.headers.as_deref(),
                 )
                 .await
-                .map(|turn| (fenced, Some(turn)))
+                .map(Some)
                 .map_err(anyhow::Error::from),
             Err(refused) => Err(refused.into()),
         };
         // On the engine the group's turn is held through the fanout and
-        // checks the answer; it goes after the claim, as the fence does.
+        // checks the answer; it goes after the claim.
         let mut turn = None;
         let published = match entered {
             Err(refused) => {
                 drop(lane);
                 Err(refused)
             }
-            Ok((fenced, held)) => {
+            Ok(held) => {
                 turn = held;
                 // Only the check and the claim are ordered. Once claimed the
                 // log answers the sequence as held, so the producer's next
@@ -1061,7 +1006,6 @@ impl LaneWork {
                     Ok(claimed) => self.broker.complete_idempotent(claimed).await,
                     Err(err) => Err(err),
                 };
-                drop(fenced);
                 published.map_err(anyhow::Error::from)
             }
         };
@@ -1143,9 +1087,6 @@ const PUBLISH_CLAIM_JOBS: &str = "felix_broker_publish_claim_jobs";
 /// Publishes claimed as one append, in lane order.
 struct ClaimGroup {
     members: Vec<GroupMember>,
-    /// Every member's place in the write fence, held until the group is
-    /// durable and fanned out.
-    fences: Vec<Option<FenceGuard>>,
 }
 
 impl ClaimGroup {

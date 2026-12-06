@@ -129,11 +129,7 @@ impl Publisher {
         let given = given.filter(|width| {
             width.declaration.is_some()
                 && self.inner.sharding == PublishSharding::HashStream
-                && self
-                    .inner
-                    .widths
-                    .as_ref()
-                    .is_some_and(|widths| widths.declares())
+                && self.inner.widths.is_some()
         });
         let (shard, width) = match (key, given) {
             (Some(key), Some(width)) => (

@@ -179,117 +179,14 @@ async fn a_discarded_offset_leaves_the_list() {
     );
 }
 
-/// Dead letters recorded under the earlier one-log-per-(stream, group) layout
-/// are still listed and can still be discarded. Losing them on upgrade would
-/// silently drop exactly the records an operator was told to look at.
-#[tokio::test]
-async fn a_legacy_layout_is_read_and_discarded_but_never_written() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let key = key("jobs", "workers");
-
-    // What the old layout wrote: one log per (stream, group), the offset as
-    // the whole key. Written through a plain LogCache exactly as the old code
-    // did, so this is the bytes an upgraded broker actually finds.
-    {
-        let legacy = LogCache::open(dir.path(), config()).expect("open legacy");
-        for offset in [4u64, 9] {
-            legacy
-                .put_checked(
-                    &key.tenant_id,
-                    &key.namespace,
-                    &format!("{}\u{1f}{}", key.stream, key.group),
-                    key.shard,
-                    &offset.to_string(),
-                    bytes::Bytes::new(),
-                    None,
-                )
-                .await
-                .expect("legacy record");
-        }
-    }
-
-    let dead = DeadLetters::open(dir.path(), config()).expect("open");
-    // New entries land in the per-shard log; both layouts list as one.
-    dead.record(&key, 12).await.expect("record");
-    assert_eq!(dead.list(&key).await.expect("list"), vec![4, 9, 12]);
-
-    // A legacy entry can be discarded, and stays discarded.
-    assert!(dead.discard(&key, 9).await.expect("discard legacy"));
-    assert_eq!(dead.list(&key).await.expect("list"), vec![4, 12]);
-
-    // And redriven: it moves to the per-shard log as redriven.
-    assert!(dead.redrive(&key, 4).await.expect("redrive legacy"));
-    assert_eq!(dead.list(&key).await.expect("list"), vec![12]);
-    assert_eq!(dead.redriven(&key).await.expect("redriven"), vec![4]);
-
-    // A group with no legacy directory costs a path check and creates
-    // nothing: the listing for a fresh group is clean, not littered with an
-    // empty legacy log.
-    assert_eq!(
-        dead.list(&super::tests::key("jobs", "fresh"))
-            .await
-            .expect("list"),
-        Vec::<u64>::new(),
-    );
-}
-
-/// A crash between a legacy redrive's two writes leaves the offset in both
-/// layouts. It is redriven, and only redriven: listed as dead too, a rebuilt
-/// group would settle it and the owed record would never be delivered.
-#[tokio::test]
-async fn a_legacy_redrive_cut_short_is_only_redriven() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let key = key("jobs", "workers");
-    {
-        let legacy = LogCache::open(dir.path(), config()).expect("open legacy");
-        legacy
-            .put_checked(
-                &key.tenant_id,
-                &key.namespace,
-                &format!("{}\u{1f}{}", key.stream, key.group),
-                key.shard,
-                "4",
-                bytes::Bytes::new(),
-                None,
-            )
-            .await
-            .expect("legacy record");
-    }
-    let dead = DeadLetters::open(dir.path(), config()).expect("open");
-    // The redrive's first write, without the legacy delete after it.
-    dead.put(&key, &entry_key(&key.group, 4), REDRIVEN)
-        .await
-        .expect("redriven");
-
-    assert_eq!(dead.list(&key).await.expect("list"), Vec::<u64>::new());
-    assert_eq!(dead.redriven(&key).await.expect("redriven"), vec![4]);
-}
-
-/// Clearing from an offset drops the dead letters at or above it in both
-/// layouts and keeps the ones below and the redriven ones.
+/// Clearing from an offset drops the dead letters at or above it and keeps
+/// the ones below and the redriven ones.
 #[tokio::test]
 async fn a_finished_clear_keeps_what_is_below_and_what_is_owed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let key = key("jobs", "workers");
-    {
-        let legacy = LogCache::open(dir.path(), config()).expect("open legacy");
-        for offset in [2u64, 8] {
-            legacy
-                .put_checked(
-                    &key.tenant_id,
-                    &key.namespace,
-                    &format!("{}\u{1f}{}", key.stream, key.group),
-                    key.shard,
-                    &offset.to_string(),
-                    bytes::Bytes::new(),
-                    None,
-                )
-                .await
-                .expect("legacy record");
-        }
-    }
     let dead = DeadLetters::open(dir.path(), config()).expect("open");
-    for offset in [3, 5, 6] {
+    for offset in [2, 3, 5, 6, 8] {
         dead.record(&key, offset).await.expect("record");
     }
     assert!(dead.redrive(&key, 6).await.expect("redrive"));

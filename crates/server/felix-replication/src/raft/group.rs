@@ -2171,6 +2171,8 @@ impl Group {
         use openraft::async_runtime::watch::WatchReceiver;
         match &self.raft.metrics().borrow_watched().running_state {
             Err(openraft::error::Fatal::StorageError(err)) => Some(err.to_string()),
+            // A callback outside the guard (save_vote, save_committed) panicked.
+            Err(openraft::error::Fatal::Panicked) => Some("raft core panicked".to_owned()),
             _ => None,
         }
     }
