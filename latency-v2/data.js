@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796559753954,
+  "lastUpdate": 1796565809026,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104280,6 +104280,72 @@ window.BENCHMARK_DATA = {
             "range": "502.03",
             "unit": "us",
             "extra": "trials: 5\nmedian: 509.00\nmean: 745.80\nstdev: 502.03\ncv: 67.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "645dfbd5c78de37398ad8f67ec047f56ccff55aa",
+          "message": "raft: a panic in a state machine or log callback stops the member (#3716)\n\n* storage(raft): read the frame log's base, tail and tail offset as one snapshot; keep loadgen output on timeout\n\nnext_offset_at and restore_to's pre-check paired the base atomic with the\ntail under separate reads, so a reader between moved's stores could see one\nmove's base with another's tail. The base now lives in the tail_at triple.\nThe loadgen harness keeps the child's stdout and stderr when it kills it on\nthe run limit.\n\nSpec-Unaffected: in-memory read consistency and test harness only.\n\n* raft: a panic in a state machine or log callback stops the member instead of wedging the shard\n\nopenraft drops the join handle of the task that runs the state machine, so a\npanic there left the core waiting forever. apply and the log's append,\ntruncate_after and purge now answer a panic as an io error, which stops the\nmember on a storage failure that the not-ready path reports. The member is\nnot restarted. Also folds the review notes on the frame store snapshot\n(doc wording, plain test flavor, loadgen kill on every non-success path).\n\nSpec-Unaffected: failure handling for a panic only; no protocol step changes.\n\n* fix(raft): guard snapshot build and install, report a core panic as stopped (#3709)\n\n* test(raft): use a group no other test opens for the apply panic\n\n* fix(raft): only panic on apply when a test asked; refresh doc citations\n\n* test(raft_log): keep the multi-thread runtime on the base-check race test\n\n* demos: lockfiles pick up futures-util for felix-replication",
+          "timestamp": "2026-12-06T13:54:46Z",
+          "tree_id": "a3464991ff35ebe60e219e84dd03945141c0ae1b",
+          "url": "https://github.com/GetFelix/felix/commit/645dfbd5c78de37398ad8f67ec047f56ccff55aa"
+        },
+        "date": 1796565787065,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "3.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 94.00\nstdev: 3.74\ncv: 3.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 135,
+            "range": "9.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 135.00\nmean: 140.80\nstdev: 9.71\ncv: 6.89%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 164,
+            "range": "646.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 164.00\nmean: 452.00\nstdev: 646.25\ncv: 142.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 114,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 114.00\nmean: 114.40\nstdev: 0.55\ncv: 0.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 249,
+            "range": "30.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 249.00\nmean: 266.40\nstdev: 30.76\ncv: 11.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 374,
+            "range": "1130.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 374.00\nmean: 1105.80\nstdev: 1130.70\ncv: 102.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
