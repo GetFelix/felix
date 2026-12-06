@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796551498784,
+  "lastUpdate": 1796552425302,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -81900,6 +81900,58 @@ window.BENCHMARK_DATA = {
             "range": "27550.22",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1237429.28\nmean: 1234794.10\nstdev: 27550.22\ncv: 2.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b5f959d27ec350644da042a7237e880fa382ce8b",
+          "message": "controlplane: make the metadata command the store's seam (part 1) (#3724)\n\n* controlplane: drop the single-variant ShardEngine, warn_if_hybrid and the third-backend wording (#3721)\n\n* docs: call RaftStore the Raft backend, not the third (#3721)",
+          "timestamp": "2026-12-06T10:10:59Z",
+          "tree_id": "371bf1b77b1573ec552b26aaaa591347fac9958f",
+          "url": "https://github.com/GetFelix/felix/commit/b5f959d27ec350644da042a7237e880fa382ce8b"
+        },
+        "date": 1796552424506,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 526799.15,
+            "range": "32364.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526799.15\nmean: 528822.77\nstdev: 32364.71\ncv: 6.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 526799.15,
+            "range": "32364.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526799.15\nmean: 528822.77\nstdev: 32364.71\ncv: 6.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127581.73,
+            "range": "3470.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127581.73\nmean: 126809.87\nstdev: 3470.70\ncv: 2.74%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1275817.35,
+            "range": "34706.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1275817.35\nmean: 1268098.72\nstdev: 34706.96\ncv: 2.74%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
