@@ -793,21 +793,26 @@ impl LaneWork {
         else {
             unreachable!("only idempotent publishes are written here")
         };
-        // The same check as a plain publish: see above.
-        let entered = match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
-            Ok(()) if handle.is_durable() => Ok(None),
-            Ok(()) => self
-                .engine
-                .write_in_memory(
-                    shard.as_ref(),
-                    *generation,
-                    &job.payloads,
-                    job.headers.as_deref(),
-                )
-                .await
-                .map(Some)
-                .map_err(anyhow::Error::from),
-            Err(refused) => Err(refused.into()),
+        // A durable stream's shard has its Raft group here, and a batch for
+        // it is proposed to that group instead. One without has closed since
+        // the publish was admitted.
+        let entered = if handle.is_durable() {
+            Err(fence::Fenced::NotServing.into())
+        } else {
+            // The same check as a plain publish: see above.
+            match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
+                Ok(()) => self
+                    .engine
+                    .write_in_memory(
+                        shard.as_ref(),
+                        *generation,
+                        &job.payloads,
+                        job.headers.as_deref(),
+                    )
+                    .await
+                    .map_err(anyhow::Error::from),
+                Err(refused) => Err(refused.into()),
+            }
         };
         // On the engine the group's turn is held through the fanout and
         // checks the answer; it goes after the claim.
@@ -818,7 +823,7 @@ impl LaneWork {
                 Err(refused)
             }
             Ok(held) => {
-                turn = held;
+                turn = Some(held);
                 // Only the check and the claim are ordered. Once claimed the
                 // log answers the sequence as held, so the producer's next
                 // batch goes on without waiting for this one's flush, and
@@ -862,7 +867,7 @@ impl LaneWork {
         };
         let result = match &turn {
             Some(turn) => turn.answer(self.ingress.as_deref(), shard.as_ref(), result),
-            None => fence::answer(self.ingress.as_deref(), shard.as_ref(), result),
+            None => result,
         };
         drop(turn);
         settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);

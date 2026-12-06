@@ -239,9 +239,9 @@ do not mean more concurrent callers contending on shared stream state.
    > members of a batch whose quorum wait timed out get `QuorumTimeout` with
    > retry class `OutcomeUnknown`.
 
-   A durable publish whose shard has no Raft group on this broker, because
-   the group closed after the publish was admitted, is refused as not served
-   and writes nothing.
+   A durable publish, idempotent or not, whose shard has no Raft group on
+   this broker, because the group closed after the publish was admitted, is
+   refused as not served and writes nothing.
 
    A forward keeps its lane for the round trip because a forward
    can be retried or redirected, and a later batch sent before an earlier one
