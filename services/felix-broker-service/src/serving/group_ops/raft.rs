@@ -13,7 +13,6 @@ use felix_broker::{Broker, BrokerError, GroupKey};
 use felix_wire::{GroupRecord, StartPosition};
 
 use super::{Settle, group_key, storage};
-use felix_replication::engine::Engine;
 
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;

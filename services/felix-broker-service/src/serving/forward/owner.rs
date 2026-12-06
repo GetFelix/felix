@@ -32,7 +32,7 @@ use felix_authz::{
     cache_resource, stream_resource,
 };
 use felix_broker::{Broker, SequenceReuse};
-use felix_replication::engine::{CommitError, Engine};
+use felix_replication::engine::CommitError;
 use felix_router::{Resolution, ShardRouter};
 use felix_wire::internal::{
     CacheOpKind, ClientCertified, ErrorCode, ForwardCacheCondition, ForwardCacheError,

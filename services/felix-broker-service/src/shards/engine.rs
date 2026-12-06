@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use felix_replication::engine::{CommitError, Engine, Placement, Unreadable};
+use felix_replication::engine::{CommitError, Unreadable};
 
 use super::ShardKey;
 use super::lifecycle::fence::{self, Fenced};
@@ -951,8 +951,12 @@ impl StreamEngine {
     }
 }
 
-impl Engine for StreamEngine {
-    async fn await_commit(
+impl StreamEngine {
+    /// Wait until the batch in `outcome`, written at `generation`, is
+    /// committed. Returns at once for a stream that does not acknowledge by
+    /// its replicas, or when `shard` is `None`. An error means this broker
+    /// cannot say the batch is committed, not that it is lost.
+    pub async fn await_commit(
         &self,
         handle: &felix_broker::StreamHandle,
         shard: Option<&ShardKey>,
@@ -971,12 +975,9 @@ impl Engine for StreamEngine {
             .await_commit(handle.consistency(), shard, outcome.offsets)?)
     }
 
-    /// The lease was checked when the write entered the write fence.
-    fn admit_local_ack(&self, _shard: &ShardKey, _generation: u64) -> Result<(), CommitError> {
-        Ok(())
-    }
-
-    fn read_bound(
+    /// The end of what a reader of `shard` may see, or `None` when its reads
+    /// are not bounded by replication.
+    pub fn read_bound(
         &self,
         consistency: Option<felix_broker::ConsistencyLevel>,
         shard: &ShardKey,
@@ -989,7 +990,9 @@ impl Engine for StreamEngine {
         self.local.read_bound(consistency, shard)
     }
 
-    fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
+    /// `end`, a bound of `shard`, less the offsets just below it that hold
+    /// no record. See `felix_broker::ReadBounds::records_end`.
+    pub fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
         #[cfg(feature = "raft")]
         if let Some(raft) = self.raft(shard) {
             return raft.records_end(shard, end);
@@ -997,12 +1000,12 @@ impl Engine for StreamEngine {
         end
     }
 
-    async fn confirm_read(&self, _shard: &ShardKey) -> anyhow::Result<()> {
+    /// Confirm, after a read of `shard`'s state took its value, that this
+    /// broker still serves `shard`. A Raft shard's reader takes a read-index
+    /// round instead.
+    pub async fn confirm_read(&self, _shard: &ShardKey) -> anyhow::Result<()> {
         Ok(self.local.confirm_read()?)
     }
-
-    /// A Raft group follows its placement through the routing feed.
-    fn placement_changed(&self, _shard: &ShardKey, _placement: &Placement) {}
 }
 
 /// [`StreamEngine::committed_bound`] as the broker core asks for it
