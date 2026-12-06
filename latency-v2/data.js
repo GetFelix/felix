@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796570770076,
+  "lastUpdate": 1796572625861,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104544,6 +104544,72 @@ window.BENCHMARK_DATA = {
             "range": "868.56",
             "unit": "us",
             "extra": "trials: 5\nmedian: 346.00\nmean: 909.80\nstdev: 868.56\ncv: 95.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ffbc911cbb14e8fd3ffda24da91179531b9db347",
+          "message": "replication(raft): index and offset kept apart in the publish, read and snapshot paths (Refs #3359 step 4a) (#3685)\n\n* replication(raft): index and offset kept apart in the publish, read and snapshot paths (Refs #3359 step 4a)\n\nA batch's span carries the next offset each entry's token reported, so a\nwritten batch ends at that offset and not at index + 1. The conversions\nthat remain between an entry index and a record offset go through\nraft/offsets.rs: the precondition and its mismatch tail, the read bound,\nthe answered and applied ends, the open batch read back at resume, the\ncarried cuts' base, the held base's end, the base pull floor and the\ngroup table's proposed index. Values are unchanged; a debug assertion\nchecks the token's next offset equals index + 1 until 4b.\n\nSpec-Unaffected: no model, wire or stored-bytes change; offsets still equal indexes.\n\n* test(cluster): the Raft hand-over test fails with logs instead of hanging\n\nThe hand-over test held the Raft shards job until its 45 minute limit on\nboth CI attempts of this PR, leaving no broker logs. Bound it at 12\nminutes, which keeps the brokers' logs and shows which phase it was in.\n\nSpec-Unaffected: test harness only.\n\n* test(cluster): the voter-change kill test names short only while its Raft log is stale (#3703)\n\nThe test asserted that `short` never leads once the killed brokers are\nback. But the cut on `short` was healed before the restarts, so the\nrestarted old leader replicated to it, and a later election `short` won\nwith a complete log (every voter at last log 3.19 in the failed run) was\nlegal. Under `Survivor` no one leads before the restarts, so `short` is\nnow cut off again until a leader is named, which keeps its Raft log where\nthe cut left it. Under `Destination` `kept` has already replicated to it,\nso only the acknowledged-records check applies.\n\nSpec-Unaffected: test-only change",
+          "timestamp": "2026-12-06T15:48:18Z",
+          "tree_id": "8bdc24ffcf6157d70800aa0e66be4b465bef8c22",
+          "url": "https://github.com/GetFelix/felix/commit/ffbc911cbb14e8fd3ffda24da91179531b9db347"
+        },
+        "date": 1796572603195,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 142,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 141.80\nstdev: 0.45\ncv: 0.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 206,
+            "range": "13.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 206.00\nmean: 204.40\nstdev: 13.94\ncv: 6.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 269,
+            "range": "1022.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 269.00\nmean: 831.80\nstdev: 1022.58\ncv: 122.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 184,
+            "range": "2.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 184.80\nstdev: 2.49\ncv: 1.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 375,
+            "range": "24.02",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 375.00\nmean: 387.20\nstdev: 24.02\ncv: 6.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 710,
+            "range": "496.75",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 710.00\nmean: 979.80\nstdev: 496.75\ncv: 50.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
