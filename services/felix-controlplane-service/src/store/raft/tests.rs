@@ -4426,3 +4426,24 @@ async fn a_refresh_refused_for_the_level_is_a_conflict_and_keeps_the_token() {
     store.handle.forget_reported_versions();
     refresh_chain(&state, presented).await;
 }
+
+/// A standalone store and a one-member group end in the same state after the
+/// same writes: both run the one apply function.
+#[tokio::test]
+async fn a_group_and_a_standalone_store_apply_the_same_writes_alike() {
+    use crate::store::contract::parity::{comparable_state, run_write_sequence};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let group = single_node_store(dir.path()).await;
+    let alone = InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    });
+    let from_group = run_write_sequence(group.as_ref()).await;
+    let from_alone = run_write_sequence(&alone).await;
+    assert_eq!(from_group, from_alone);
+    assert_eq!(
+        comparable_state(group.as_ref()).await,
+        comparable_state(&alone).await
+    );
+}

@@ -5,6 +5,11 @@
 //! run the same contract tests. Callers cannot tell which backend they
 //! are talking to, so change ordering, conflicts and not-found must behave
 //! the same on each.
+//!
+//! A write is a `MetaCommand` built once in `writes` and sent through the
+//! `propose::Propose` port. `memory` applies it in place and `raft` proposes
+//! it to the group; both run `apply::apply`, and reads come from the applied
+//! state.
 pub(crate) mod apply;
 pub mod export;
 pub mod identity;
