@@ -117,6 +117,23 @@ pub(crate) struct Machine {
     pub(crate) fold_gate: FoldGate,
 }
 
+/// The raft log label whose next apply a test makes panic.
+#[cfg(test)]
+pub(crate) static PANIC_NEXT_APPLY: parking_lot::Mutex<Option<String>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+impl Machine {
+    fn panic_if_asked(&self) {
+        let mut asked = PANIC_NEXT_APPLY.lock();
+        let label = self.raft_log.as_ref().map(FrameStore::label);
+        if asked.is_some() && asked.as_deref() == label {
+            *asked = None;
+            panic!("apply asked to panic");
+        }
+    }
+}
+
 impl Machine {
     /// The state machine over the snapshot `snapshots` holds, if any, and
     /// what it has applied as that changes. `log` is the group's, which a
@@ -754,6 +771,12 @@ impl RaftSnapshotBuilder<ShardTypes> for Builder {
     type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<ShardTypes, SnapshotData>> {
+        felix_storage::panic_guard::guard("snapshot build", self.build()).await
+    }
+}
+
+impl Builder {
+    async fn build(&mut self) -> io::Result<SnapshotOf<ShardTypes, SnapshotData>> {
         if let (Some((at, reader)), Some(log)) = (self.purge.take(), self.log.clone()) {
             return self.build_purge(at, reader, &log).await;
         }
@@ -785,9 +808,7 @@ impl RaftSnapshotBuilder<ShardTypes> for Builder {
             snapshot: SnapshotData::bytes(data),
         })
     }
-}
 
-impl Builder {
     /// A purge snapshot at entry `at`, at or below the applied one and below
     /// the floor: the group table and membership folded from the stored
     /// snapshot over the log up to `at`, the floor as of `at` for the
@@ -1039,22 +1060,17 @@ impl Machine {
     }
 }
 
-impl RaftStateMachine<ShardTypes> for Machine {
-    type SnapshotData = SnapshotData;
-    type SnapshotBuilder = Builder;
-
-    async fn applied_state(
-        &mut self,
-    ) -> io::Result<(Option<LogIdOf<ShardTypes>>, StoredMembershipOf<ShardTypes>)> {
-        Ok((self.state.last_applied, self.state.membership.clone()))
-    }
-
-    async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
+impl Machine {
+    /// The body of [`RaftStateMachine::apply`], which answers a panic in
+    /// it as an error.
+    async fn apply_entries<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
     where
         Strm: Stream<Item = io::Result<EntryResponder<ShardTypes>>> + Unpin + OptionalSend,
     {
         #[cfg(test)]
         let _held = Arc::clone(&self.hold).lock_owned().await;
+        #[cfg(test)]
+        self.panic_if_asked();
         let mut applied = Ok(());
         let mut written = 0;
         #[cfg(test)]
@@ -1166,6 +1182,26 @@ impl RaftStateMachine<ShardTypes> for Machine {
         self.fold_back(written);
         applied
     }
+}
+
+impl RaftStateMachine<ShardTypes> for Machine {
+    type SnapshotData = SnapshotData;
+    type SnapshotBuilder = Builder;
+
+    async fn applied_state(
+        &mut self,
+    ) -> io::Result<(Option<LogIdOf<ShardTypes>>, StoredMembershipOf<ShardTypes>)> {
+        Ok((self.state.last_applied, self.state.membership.clone()))
+    }
+
+    async fn apply<Strm>(&mut self, entries: Strm) -> io::Result<()>
+    where
+        Strm: Stream<Item = io::Result<EntryResponder<ShardTypes>>> + Unpin + OptionalSend,
+    {
+        // A panic here would leave openraft waiting on a worker whose join
+        // handle it drops; as an error it stops the member instead.
+        felix_storage::panic_guard::guard("state machine apply", self.apply_entries(entries)).await
+    }
 
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
         // While the last build's overlay is still folding back, a cut would
@@ -1192,6 +1228,29 @@ impl RaftStateMachine<ShardTypes> for Machine {
     }
 
     async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<ShardTypes>,
+        snapshot: SnapshotData,
+    ) -> io::Result<()> {
+        felix_storage::panic_guard::guard("snapshot install", self.install(meta, snapshot)).await
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> io::Result<Option<SnapshotOf<ShardTypes, SnapshotData>>> {
+        let Some(stored) = self.snapshots.current().await? else {
+            return Ok(None);
+        };
+        let state = StoredMeta::state(&stored.meta)?;
+        Ok(Some(SnapshotOf::<ShardTypes, SnapshotData> {
+            meta: meta(&state),
+            snapshot: SnapshotData::bytes(stored.data),
+        }))
+    }
+}
+
+impl Machine {
+    async fn install(
         &mut self,
         meta: &SnapshotMetaOf<ShardTypes>,
         snapshot: SnapshotData,
@@ -1286,18 +1345,5 @@ impl RaftStateMachine<ShardTypes> for Machine {
         };
         metrics::counter!(INSTALLED_TOTAL, "kind" => kind).increment(1);
         Ok(())
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> io::Result<Option<SnapshotOf<ShardTypes, SnapshotData>>> {
-        let Some(stored) = self.snapshots.current().await? else {
-            return Ok(None);
-        };
-        let state = StoredMeta::state(&stored.meta)?;
-        Ok(Some(SnapshotOf::<ShardTypes, SnapshotData> {
-            meta: meta(&state),
-            snapshot: SnapshotData::bytes(stored.data),
-        }))
     }
 }

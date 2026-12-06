@@ -122,8 +122,7 @@ struct Inner {
     tail: AtomicU64,
     base: AtomicU64,
     /// The oldest index, next index and next offset together, so a reader
-    /// never pairs one move's base with another's tail. Offset form of
-    /// `base` too.
+    /// never pairs one move's base with another's tail.
     tail_at: parking_lot::Mutex<(u64, u64, Offset)>,
     base_offset: AtomicU64,
     cuts: AtomicU64,
@@ -1109,7 +1108,7 @@ impl Inner {
     }
 
     /// The offset that follows the entries below `next_index`, from the
-    /// tail's index and offset alone: no lock and no read. It holds for
+    /// tail's index and offset alone: one short lock and no read. It holds for
     /// entries after the log's last epoch start, where each entry takes
     /// one offset, so it is exact while an offset is an index shifted by a
     /// constant. The change that lets an entry hold none or many replaces
