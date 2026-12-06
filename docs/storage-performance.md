@@ -372,8 +372,11 @@ Under `Periodic` or `OnCommit` three things keep a leader ahead of that:
   bound. Elsewhere it falls back to a flush. Either way the disk works while
   a segment fills, so a seal has less left to write.
 - A leader's appends at the seal's ceiling wait up to 100 ms in all for
-  that seal, then write on into the active segment until it lands. This is
-  a backstop for the pacing. The budget is per seal, not per append, so a
+  that seal, then write on into the active segment until it lands. Once
+  one append has written past, later appends go straight past without
+  stopping at the ceiling: stopping each one to ask for a flush and take a
+  second trip to a blocking worker doubled p50 on `rf3-64k-b1` with no
+  backlog. This is a backstop for the pacing. The budget is per seal, not per append, so a
   seal that takes seconds costs the leader one short wait rather than
   100 ms on every append. A follower's append writes on past the ceiling
   at once: its core awaits the append too, and a follower core waiting on
@@ -387,10 +390,10 @@ enough is unwritten. Under `Periodic` the leader is not held back by one
 slow follower: the other follower makes the quorum.
 
 `felix_storage_raft_log_admit_wait_seconds` records each paced wait.
-`felix_storage_raft_log_seal_ceiling_total` counts the appends that reached
-the ceiling, `felix_storage_raft_log_ceiling_wait_seconds` how long each
+`felix_storage_raft_log_seal_ceiling_total` counts the appends that stopped
+at the ceiling, `felix_storage_raft_log_ceiling_wait_seconds` how long each
 leader's waited, and `felix_storage_raft_log_ceiling_passed_total` those
-that wrote past it. A wait on the backlog itself, with no seal pending, was tried and
+that then wrote past it, one per seal. A wait on the backlog itself, with no seal pending, was tried and
 dropped: one sync on that disk takes about a second, so a wait of 100 ms
 never saw it land and only added 100 ms steps to p99. Pacing by bytes
 over the measured rate spreads the same braking thinly across every write.

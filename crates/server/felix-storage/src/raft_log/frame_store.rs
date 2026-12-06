@@ -247,6 +247,14 @@ struct Inner {
     /// The seal a leader's appends last waited on at the ceiling, and how
     /// long they have waited on it in all.
     ceiling_spent: parking_lot::Mutex<(u64, Duration)>,
+    /// The pending seal an append has written past the ceiling for, or
+    /// `u64::MAX`. Later appends go past it inline until that seal settles:
+    /// stopping each at the ceiling cost every one a flush request and a
+    /// second trip to a blocking worker.
+    passed_seal: AtomicU64,
+    /// Appends that stopped at the ceiling.
+    #[cfg(test)]
+    ceiling_stops: AtomicU64,
     #[cfg(test)]
     extensions_applied: AtomicU64,
     failed: parking_lot::Mutex<Option<String>>,
@@ -495,6 +503,9 @@ impl FrameStore {
             overshoot: AtomicU64::new(overshoot),
             ceiling_wait: AtomicU64::new(APPEND_WAIT.as_nanos() as u64),
             ceiling_spent: parking_lot::Mutex::new((0, Duration::ZERO)),
+            passed_seal: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            ceiling_stops: AtomicU64::new(0),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
@@ -1549,7 +1560,12 @@ impl Inner {
         let first = log.next_index();
         let first_offset = log.next_offset();
         let sealing = log.sealing();
-        let wrote = match log.append_until_sealed(frames) {
+        let passed = sealing.is_some_and(|seal| seal == self.passed_seal.load(Ordering::Acquire));
+        let wrote = match if passed {
+            log.append_past_ceiling(frames)
+        } else {
+            log.append_until_sealed(frames)
+        } {
             Ok(wrote) => wrote,
             // Refused before anything was written: the log is as it was,
             // and the same append would be refused again.
@@ -1649,6 +1665,9 @@ impl Inner {
                 )));
             }
             let sealing = log.sealing();
+            if past_ceiling && let Some(seal) = sealing {
+                self.passed_seal.store(seal, Ordering::Release);
+            }
             let wrote = match past_ceiling {
                 true => log.append_past_ceiling(&rest)?,
                 false => log.append_until_sealed(&rest)?,
@@ -2218,6 +2237,11 @@ impl FrameStore {
         opened.notify_all();
     }
 
+    /// How many appends have stopped at the ceiling.
+    pub(crate) fn ceiling_stops(&self) -> u64 {
+        self.inner.ceiling_stops.load(Ordering::Relaxed)
+    }
+
     /// How many fsyncs have reached the point [`Self::hold_fsyncs`] stops at.
     pub(crate) fn fsyncs_started(&self) -> u64 {
         self.inner.at_fsync.load(Ordering::Acquire)
@@ -2485,6 +2509,8 @@ impl RaftStore for FrameStore {
                     records,
                     holds_trim,
                 } => {
+                    #[cfg(test)]
+                    self.inner.ceiling_stops.fetch_add(1, Ordering::Relaxed);
                     // At the ceiling. The core awaits this append, so only a
                     // leader waits, as a backstop to its pacing, and only
                     // for what is left of the seal's budget; a follower

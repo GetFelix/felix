@@ -307,10 +307,11 @@ half writes every remaining frame into the active segment, past the
 ceiling (`FrameLog::append_past_ceiling`), and counts in
 `felix_storage_raft_log_ceiling_passed_total`. It still never rolls a
 second time while a seal is pending, so the live-name rule and the
-recovery rule are unchanged. Later leader appends at the ceiling wait
-only for what is left of the 100 ms for that seal, and once it is spent
-write on at once until the seal lands, so a seal of several seconds does
-not cut the leader to ten appends a second. This wait is a
+recovery rule are unchanged. Once an append has written past for a seal,
+later appends write past it inline, without stopping at the ceiling,
+until that seal lands (`Inner::passed_seal`). So a seal of several seconds
+costs the leader one wait of at most 100 ms, not a wait or a flush request
+on every append. This wait is a
 backstop: a leader paces its writes to its disk before they reach openraft
 once half the overshoot is unsynced and would take over 500 ms to sync, so the active segment stays short of
 the ceiling, and the store starts writeback every 16 MiB written, so the

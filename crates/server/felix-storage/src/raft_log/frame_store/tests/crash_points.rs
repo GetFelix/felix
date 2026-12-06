@@ -709,7 +709,8 @@ fn a_leader_waits_at_the_ceiling_once_per_seal() {
 /// Roll with the seal's sync held, append past the ceiling twice on a log
 /// that leads (or not) and waits at most `budget` per seal, and return how
 /// long each append took. Checks they synced nothing and rolled no second
-/// time, and that the log reads back whole once the seal lands.
+/// time, that only the first stopped at the ceiling, and that the log reads
+/// back whole once the seal lands.
 fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Duration) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -734,7 +735,9 @@ fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Dur
         let sealing = store.sealing();
         assert!(sealing.is_some(), "no seal pending");
         let mut waited = Vec::new();
+        let mut stops = Vec::new();
         for at in [appended, appended + 5] {
+            let stopped = store.ceiling_stops();
             let asked = std::time::Instant::now();
             drop(
                 tokio::time::timeout(BOUND, append(&mut raft, &written[at..at + 5]))
@@ -743,7 +746,13 @@ fn at_the_ceiling(name: &str, leading: bool, budget: Duration) -> (Duration, Dur
                     .expect("append"),
             );
             waited.push(asked.elapsed());
+            stops.push(store.ceiling_stops() - stopped);
         }
+        assert_eq!(
+            stops,
+            [1, 0],
+            "appends after one passed the ceiling still stopped there"
+        );
         assert_eq!((store.syncs(), store.fsyncs_started()), (syncs, fsyncs));
         assert_eq!((store.seals(), store.sealing()), (seals, sealing));
         assert_eq!(store.tail_index_now(), appended as u64 + 10);
