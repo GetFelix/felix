@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796582930715,
+  "lastUpdate": 1796583265106,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -104676,6 +104676,72 @@ window.BENCHMARK_DATA = {
             "range": "602.49",
             "unit": "us",
             "extra": "trials: 5\nmedian: 769.00\nmean: 842.60\nstdev: 602.49\ncv: 71.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "79aef9f0f78ba997b91f56970560b0dc7d9fd0ba",
+          "message": "replication: delete the Engine trait (#3728)\n\n* shards: delete the write fence's gates, the shard guard and the servable set (Refs #3361)\n\nProduction never opened a gate or filled the servable set, so every\nguard was None and admit always refused. enter and answer stay as the\nmemory-group lease mapping. Tests that drove the dead hybrid cluster\npath are dropped or ported to a router-less broker.\n\nSpec-Unaffected\n\n* shards: serve the ported tests through a stand-in engine, and update the fence docs (Refs #3361)\n\nTests that need a served shard now get one from an engine stand-in\ninstead of the deleted servable set. Docs drop the gates, the servable\nset and the empty skipped list.\n\nSpec-Unaffected\n\n* docs: drop the stale fence claims, add a forwarded-write lease test (Refs #3361)\n\nSpec-Unaffected\n\n* Record that the TLA+ models are unaffected\n\nSpec-Unaffected: only Rust code and docs change, plus one comment in FelixRaftSwitch.tla. The deleted fence gates were never live (every guard was None and the servable set was always empty), so the modelled behaviour does not change.\n\n* shards: delete EngineMatch and the capabilities probe it used (#3719)\n\nRaft is the only engine, so asking peers which one they run guards\nnothing. The EngineShards trait keeps only the methods fakes vary and\ngives the rest defaults, which removes the boilerplate from the test fakes.\n\n* docs: fix the routing.rs citation after the trait defaults moved lines\n\n* replication: delete the Engine trait, StreamEngine keeps its methods (#3720)\n\n* docs: drop the engine-mismatch refusal from FELIX_SHARD_ENGINE\n\n* docs: re-point the RaftLog citation\n\n* Mark the spec pairing check\n\nThe Engine trait deletion moves methods onto the Raft types without changing modelled behaviour.\n\nSpec-Unaffected: the Engine trait deletion moves methods and changes no modelled transition",
+          "timestamp": "2026-12-06T10:42:36-08:00",
+          "tree_id": "60335acd52400a179608ed18735762033da105a5",
+          "url": "https://github.com/GetFelix/felix/commit/79aef9f0f78ba997b91f56970560b0dc7d9fd0ba"
+        },
+        "date": 1796583246408,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.20\nstdev: 0.45\ncv: 0.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 122,
+            "range": "10.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 126.20\nstdev: 10.57\ncv: 8.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 168,
+            "range": "1108.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 663.60\nstdev: 1108.85\ncv: 167.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 120.40\nstdev: 1.14\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 246,
+            "range": "6.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 246.00\nmean: 246.80\nstdev: 6.83\ncv: 2.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 355,
+            "range": "174.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 355.00\nmean: 423.80\nstdev: 174.22\ncv: 41.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
