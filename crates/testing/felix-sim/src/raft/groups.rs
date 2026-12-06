@@ -12,11 +12,11 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use felix_broker::{
-    BrokerError, Claimed, FreshGroups, GroupConsensus, GroupEntry, GroupKey, NotReadable, Proposed,
-    RaftGroups, ShardGroups, StreamLog,
+    BrokerError, Claimed, ClaimsSetting, FreshGroups, GroupConsensus, GroupEntry, GroupKey,
+    NotReadable, Proposed, RaftGroups, ShardGroups, StreamLog,
 };
 use felix_cluster::history::group::{
-    Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
+    ClaimTerms, Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
 };
 use felix_cluster::history::rng::Rng;
 use felix_replication::engine::{CommitError, HandOver, WriteFence, Written};
@@ -39,6 +39,9 @@ const POLL_MAX: usize = 3;
 /// Share of a clean run's polls aimed at a leader that was deposed, when
 /// there is one.
 const DEPOSED_POLLS: u64 = 10;
+/// Share of a client's polls that follow a drop of the member's trackers, when
+/// the run forgets claims mid term.
+const FORGET_PERCENT: u64 = 25;
 /// Polls the drain makes before it gives up on a group.
 const DRAIN_ROUNDS: usize = 120;
 
@@ -367,6 +370,9 @@ impl Sim {
                     _ => rng.below(self.members.len() as u64) as usize,
                 }
             };
+            if self.forget_claims && rng.percent(FORGET_PERCENT) {
+                self.forget_claims_of(member, shard);
+            }
             let max = if self.stale_groups { 1 } else { POLL_MAX };
             let Some(claimed) = self.group_poll(process, member, shard, max).await else {
                 continue;
@@ -397,6 +403,16 @@ impl Sim {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Drop `member`'s trackers of `shard` while its term stands, as a tracker
+    /// dropped after a refused proposal would be.
+    fn forget_claims_of(&self, member: usize, shard: u32) {
+        let at = self.at(member);
+        let key = super::key(shard);
+        if let Some(term) = at.engine.open_term(&key) {
+            at.groups.step_down(&group_of(&key), term);
         }
     }
 
@@ -460,6 +476,7 @@ impl Sim {
             .map(|c| Delivered {
                 offset: c.offset,
                 attempts: c.attempts,
+                term: c.term,
             })
             .collect();
         self.record_group(process, invoke, shard, GroupAction::Poll { delivered });
@@ -566,8 +583,19 @@ impl Sim {
     /// A group that does not drain is a finding, and is left undrained so
     /// the no-loss rule does not judge it.
     pub(super) async fn drain_groups(&self) {
-        if self.groups.is_none() {
+        let Some(claims) = self.groups else {
             return;
+        };
+        for shard in 0..self.shards {
+            self.history.lock().groups.claims.insert(
+                name(shard),
+                ClaimTerms {
+                    durable: claims == ClaimsSetting::Durable,
+                    visibility: VISIBILITY.as_nanos() as u64,
+                    // One clock serves every member, so there is no lag.
+                    slack: 0,
+                },
+            );
         }
         let process = self.next_process.fetch_add(1, Ordering::Relaxed);
         for shard in 0..self.shards {

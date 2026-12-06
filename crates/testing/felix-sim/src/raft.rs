@@ -111,6 +111,13 @@ pub struct RaftSimConfig {
     /// cut-off leader once its successor serves the group. Only the test
     /// that shows the rules catch it turns this on.
     pub stale_group_leader: bool,
+    /// With `groups`: a leader sometimes drops its groups' trackers while its
+    /// term lasts, as a tracker dropped after a refused proposal would. A
+    /// `leader` group loses its claims and hands the records out again in the
+    /// same term, which the one-holder rule must report; a `durable` group
+    /// gets its claims back from the log and must not. Only the tests that
+    /// show it turn this on.
+    pub forget_claims_mid_term: bool,
     /// Seeds the runtime's `select!` order with this instead of the seed,
     /// under `--cfg tokio_unstable`. Replays an interleaving that a loaded
     /// or coverage run found but the seed alone does not reach.
@@ -197,6 +204,7 @@ impl Default for RaftSimConfig {
             leader_change: true,
             stale_read: false,
             groups: None,
+            forget_claims_mid_term: false,
             stale_group_leader: false,
             runtime_seed: None,
         }
@@ -814,6 +822,7 @@ struct Sim {
     stale_read: bool,
     groups: Option<ClaimsSetting>,
     stale_groups: bool,
+    forget_claims: bool,
     deposed_polls: AtomicUsize,
     begun: Instant,
     history: Mutex<History>,
@@ -1134,6 +1143,7 @@ impl Sim {
             stale_read: config.stale_read,
             groups: config.groups,
             stale_groups: config.stale_group_leader,
+            forget_claims: config.forget_claims_mid_term,
             deposed_polls: AtomicUsize::new(0),
             begun: Instant::now(),
             history: Mutex::new(history),

@@ -11,6 +11,7 @@ fn polled() -> Vec<GroupRecord> {
         skipped_before: 2,
         publisher: Some("alice".to_string()),
         timestamp_micros: Some(1_700_000_000_000_000),
+        term: None,
     }]
 }
 

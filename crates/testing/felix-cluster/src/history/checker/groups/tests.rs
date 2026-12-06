@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::super::{Rule, check};
 use crate::history::group::{
-    Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
+    ClaimTerms, Delivered, Drained, GroupAction, GroupName, GroupOp, GroupOutcome, Settle,
 };
 use crate::history::model::{Action, AppendOutcome, Consistency, Element, History, ListSpec, Op};
 
@@ -78,6 +78,7 @@ fn poll(invoke: u64, complete: u64, offsets: &[u64]) -> GroupOp {
         .map(|&offset| Delivered {
             offset,
             attempts: 1,
+            term: None,
         })
         .collect();
     op(invoke, complete, GroupAction::Poll { delivered })
@@ -258,4 +259,143 @@ fn the_coverage_counts_the_chain_and_the_records_it_judges() {
     ops[2] = ack(12, 14, 1, GroupOutcome::Fail);
     let covered = regress_coverage(&history(ops, drained()));
     assert_eq!((covered.chained, covered.judged), (1, 0));
+}
+
+fn poll_in(term: u64, invoke: u64, complete: u64, offset: u64) -> GroupOp {
+    let delivered = vec![Delivered {
+        offset,
+        attempts: 1,
+        term: Some(term),
+    }];
+    op(invoke, complete, GroupAction::Poll { delivered })
+}
+
+fn nack(invoke: u64, complete: u64, offset: u64) -> GroupOp {
+    op(
+        invoke,
+        complete,
+        GroupAction::Settle {
+            offset,
+            settle: Settle::Nack,
+            outcome: GroupOutcome::Ok,
+        },
+    )
+}
+
+/// A group whose claims stand 100 and whose leader's clock may lag 10.
+fn held(ops: Vec<GroupOp>, durable: bool) -> History {
+    let mut history = history(ops, None);
+    history.groups.claims.insert(
+        name(),
+        ClaimTerms {
+            durable,
+            visibility: 100,
+            slack: 10,
+        },
+    );
+    history
+}
+
+#[test]
+fn a_record_handed_to_two_holders_in_one_term_is_reported() {
+    // The second poll lands 30 into the first claim's 100.
+    let ops = vec![poll_in(3, 10, 11, 0), poll_in(3, 40, 41, 0)];
+    let found = check(&held(ops, false));
+    assert!(found.has(Rule::GroupOneHolderPerTerm), "{found}");
+    assert!(!found.has(Rule::GroupDurableExclusive), "{found}");
+}
+
+#[test]
+fn a_leader_held_claim_may_be_handed_out_again_in_a_later_term() {
+    let ops = vec![poll_in(3, 10, 11, 0), poll_in(4, 40, 41, 0)];
+    assert_eq!(rules(&held(ops, false)), vec![]);
+}
+
+#[test]
+fn a_durable_record_handed_out_in_two_terms_is_reported() {
+    let ops = vec![poll_in(3, 10, 11, 0), poll_in(4, 40, 41, 0)];
+    let found = check(&held(ops, true));
+    assert!(found.has(Rule::GroupDurableExclusive), "{found}");
+    assert!(!found.has(Rule::GroupOneHolderPerTerm), "{found}");
+}
+
+#[test]
+fn a_claim_that_lapsed_or_was_given_back_may_be_handed_out_again() {
+    // Past the first claim's end.
+    let lapsed = vec![poll_in(3, 10, 11, 0), poll_in(3, 120, 121, 0)];
+    assert_eq!(rules(&held(lapsed, false)), vec![]);
+    // The holder began a nack before the second poll.
+    let nacked = vec![
+        poll_in(3, 10, 11, 0),
+        nack(20, 22, 0),
+        poll_in(3, 40, 41, 0),
+    ];
+    assert_eq!(rules(&held(nacked, false)), vec![]);
+    // A seek voids every claim.
+    let seeked = vec![poll_in(3, 10, 11, 0), seek(20, 22), poll_in(3, 40, 41, 0)];
+    assert_eq!(rules(&held(seeked, false)), vec![]);
+}
+
+#[test]
+fn a_durable_claim_is_judged_with_the_leaders_clock_slack() {
+    // The first claim ends at 110, or at 100 once the slack is allowed for. A
+    // poll that began at 105 is past the claim's certain end.
+    let near = vec![poll_in(3, 10, 11, 0), poll_in(4, 105, 106, 0)];
+    assert_eq!(rules(&held(near, true)), vec![]);
+    let inside = vec![poll_in(3, 10, 11, 0), poll_in(4, 80, 81, 0)];
+    assert!(check(&held(inside, true)).has(Rule::GroupDurableExclusive));
+}
+
+#[test]
+fn deliveries_of_different_records_do_not_overlap() {
+    let ops = vec![poll_in(3, 10, 11, 0), poll_in(3, 40, 41, 1)];
+    assert_eq!(rules(&held(ops, true)), vec![]);
+}
+
+#[test]
+fn a_delivery_that_names_no_term_is_never_a_same_term_pair() {
+    let none = |invoke, complete| {
+        let delivered = vec![Delivered {
+            offset: 0,
+            attempts: 1,
+            term: None,
+        }];
+        op(invoke, complete, GroupAction::Poll { delivered })
+    };
+    let ops = vec![none(10, 11), none(40, 41)];
+    assert_eq!(rules(&held(ops, false)), vec![]);
+}
+
+fn nack_with(invoke: u64, complete: u64, offset: u64, outcome: GroupOutcome) -> GroupOp {
+    op(
+        invoke,
+        complete,
+        GroupAction::Settle {
+            offset,
+            settle: Settle::Nack,
+            outcome,
+        },
+    )
+}
+
+#[test]
+fn a_refused_nack_or_an_extension_does_not_end_a_claim_window() {
+    // A late nack from a stale holder was refused, and an extension keeps the
+    // claim: neither hides the second hand-out in the same term.
+    for ended in [
+        nack_with(20, 22, 0, GroupOutcome::Fail),
+        op(
+            20,
+            22,
+            GroupAction::Settle {
+                offset: 0,
+                settle: Settle::Extend,
+                outcome: GroupOutcome::Ok,
+            },
+        ),
+    ] {
+        let ops = vec![poll_in(3, 10, 11, 0), ended, poll_in(3, 40, 41, 0)];
+        let found = check(&held(ops, false));
+        assert!(found.has(Rule::GroupOneHolderPerTerm), "{found}");
+    }
 }

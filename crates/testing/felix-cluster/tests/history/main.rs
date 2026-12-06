@@ -407,6 +407,68 @@ async fn no_offset_is_held_as_two_records_across_leader_faults() {
     );
 }
 
+const GROUP_DURATION: Duration = Duration::from_secs(60);
+
+/// **A consumer group loses nothing and hands no record to two holders at
+/// once**, with claims held in the leader's memory. Two clients per list poll,
+/// ack, nack and extend while brokers are killed, paused and partitioned,
+/// and the group is drained after the heal. Rules 23 to 26 judge it: no
+/// acknowledged append goes undelivered, no record comes back after its ack,
+/// and no record is held twice in one term.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_held_group_claims_stay_single_holder_across_faults() {
+    group_campaign(felix_wire::GroupClaims::Leader).await;
+}
+
+/// The same with `durable` claims, which also hold across a change of leader:
+/// rule 26 allows no overlapping claims on a record in any terms.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_group_claims_stay_single_holder_across_faults() {
+    group_campaign(felix_wire::GroupClaims::Durable).await;
+}
+
+async fn group_campaign(claims: felix_wire::GroupClaims) {
+    let mut campaign = Campaign::from_env(SEED, GROUP_DURATION)
+        .expect("campaign settings")
+        .with_groups(claims);
+    campaign.duration = GROUP_DURATION;
+    let seed = campaign.seed;
+    println!("group campaign ({claims:?}): seed {seed}; rerun with FELIX_HISTORY_SEED={seed}");
+    let mut nemesis = RandomNemesis::process_faults();
+    let history = run_checked(&campaign, &mut nemesis).await;
+
+    // Rules with nothing to compare prove nothing.
+    let delivered: usize = history
+        .groups
+        .ops
+        .iter()
+        .map(|op| op.delivered().len())
+        .sum();
+    let termed = history
+        .groups
+        .ops
+        .iter()
+        .flat_map(|op| op.delivered())
+        .filter(|delivery| delivery.term.is_some())
+        .count();
+    assert!(
+        delivered >= 100,
+        "seed {seed}: the groups were handed only {delivered} records"
+    );
+    assert_eq!(
+        termed, delivered,
+        "seed {seed}: some deliveries named no term"
+    );
+    assert_eq!(
+        history.groups.drained.len(),
+        campaign.lists.len(),
+        "seed {seed}: not every group drained"
+    );
+    assert_eq!(history.groups.claims.len(), campaign.lists.len());
+}
+
 /// Faults whoever leads [`LEADER_LIST`], going round [`Self::ORDER`], and
 /// remembers which kinds were healed.
 #[derive(Default)]

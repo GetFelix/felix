@@ -162,6 +162,7 @@ fn a_polled_record_prints_its_claim() {
         skipped_before: 0,
         publisher: None,
         timestamp_micros: Some(1_700_000),
+        term: None,
     };
     assert_eq!(record_line(false, &target(), 1, &record), b"1:15:2\thello");
     let line = record_line(true, &target(), 1, &record);

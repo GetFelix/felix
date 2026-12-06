@@ -608,6 +608,12 @@ record has none.
 Unix epoch (see [Event batch timestamps](#event-batch-timestamps)). It is sent
 only to a client that offered `FEATURE_RECORD_TIMESTAMPS`.
 
+`term` is the term of the shard's Raft leadership the poll was served in. A
+broker sends it on a Raft shard and leaves it out elsewhere. Clients ignore
+it; the history checker records it with each delivery to tell two holders of
+one record in one term from two in different ones.
+It is part of the 0.8 baseline ([#3362](https://github.com/GetFelix/felix/issues/3362)), so it has no flag bit.
+
 ### GroupDeadLetters / GroupDiscard / GroupRedrive
 ```
 { "type": "group_dead_letters", "tenant_id": "...", "namespace": "...",

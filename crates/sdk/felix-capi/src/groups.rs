@@ -1157,6 +1157,7 @@ fn claim(offset: u64, attempts: u32) -> GroupRecord {
         skipped_before: 0,
         publisher: None,
         timestamp_micros: None,
+        term: None,
     }
 }
 

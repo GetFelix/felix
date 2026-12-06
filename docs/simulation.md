@@ -197,7 +197,7 @@ member, change its disk, and start it again a few seconds later:
 - `FELIX_SIM_WIPE=1` empties one shard directory, or the whole data root.
 - `FELIX_SIM_RESTORE=1` puts back a copy of one shard directory, or of the
   whole data root, saved while the member ran at least 8 seconds before
-  (`crates/testing/felix-sim/src/raft.rs:175` `RESTORE_AGE`). That is older
+  (`crates/testing/felix-sim/src/raft.rs:182` `RESTORE_AGE`). That is older
   than a log mark can trail its log, so the copy is outside the window
   `docs/per-shard-raft.md` names under "What this does not catch".
 
@@ -313,7 +313,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1021` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1029` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -382,7 +382,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:329` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:337` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 
@@ -410,7 +410,7 @@ sometimes another member, and ack most records, nack some, extend some and
 let a few lapse, while the usual faults move the leader. After the heal and
 once the writers stop, each group is polled through its leader and acked
 until nothing is owed or in flight, and the run records its dead letters. The
-history checker's rules 23 and 24 then judge the polls and settles
+history checker's rules 23 to 26 then judge the polls and settles
 ([history checker](history-checker.md)). A run without the variable draws what
 it did before groups.
 
@@ -428,10 +428,15 @@ records the no-regress rule could judge (`regress_coverage`), and a run that
 judged too few counts as having checked too little.
 `RaftSimConfig::stale_group_leader` serves polls from a
 member's applied state with no read index, which hands a deposed leader's
-stale records out again; a test shows rule 24 reports it. That run polls one
+stale records out again; a test shows rule 24 reports it.
+That run polls one
 record at a time and asks the cut-off leader once its successor serves the
 group, since a deposed leader can only hand out first deliveries (a redelivery
 writes, and cannot commit).
+`RaftSimConfig::forget_claims_mid_term` drops a leader's trackers while its
+term lasts. A `leader` group then hands records out again in the same term,
+which rule 25 reports; a `durable` group keeps its claims in the log and
+passes.
 
 ## The nightly sweep
 
