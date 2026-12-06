@@ -26,7 +26,7 @@ eval "$coverage_env"
 # build leaves the cdylib only under deps/, so cargo reports where it is.
 # The report still warns about exports felix-capi's unit tests never call:
 # those are the unit-test build's dead-stripped copies, which never ran.
-shared="$(cargo test --locked --no-run --all-features --workspace --message-format json \
+shared="$(cargo test --locked --no-run --all-features --workspace --exclude felix-sim --message-format json \
   | python3 -I -c '
 import json, sys
 found = []

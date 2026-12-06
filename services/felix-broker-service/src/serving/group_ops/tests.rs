@@ -1,7 +1,6 @@
-//! Consumer-group operations on a served shard, and the lease on them.
-//!
-//! Group state moves with the shard, so a group write after the lease lapses
-//! is refused rather than left behind on the old leader.
+//! Consumer-group operations on the hybrid's single-node path. The lease and
+//! leadership on a clustered shard are tested on its Raft group, in
+//! `streams/tests/raft_groups.rs`.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,16 +14,13 @@ use crate::test_support::leader::{self, DURABLE, Leader, NAMESPACE, TENANT};
 
 const GROUP: &str = "workers";
 
+/// A broker with no cluster identity: a durable stream on a cluster member
+/// runs on its Raft group, so the hybrid path is the single-node one.
 fn context(leader: &Leader) -> PublishContext {
     build_publish_context(
         Arc::clone(&leader.broker),
         &BrokerConfig::default(),
-        ClusterContext {
-            engine: std::sync::Arc::new(crate::shards::routing::StreamEngine::new(Some(
-                Arc::clone(&leader.ingress),
-            ))),
-            ..ClusterContext::default()
-        },
+        ClusterContext::default(),
     )
 }
 
@@ -71,89 +67,6 @@ async fn committed(leader: &Leader) -> Option<u64> {
         .committed(&group_key(TENANT, NAMESPACE, DURABLE, 0, GROUP))
         .await
         .expect("committed")
-}
-
-/// Group acks commit to the shard like a publish does, so a broker whose
-/// lease lapsed refuses them rather than moving a cursor a new leader owns.
-#[tokio::test]
-async fn an_ack_after_the_lease_lapses_is_refused() {
-    let (leader, publish_ctx) = claimed_one().await;
-    let lease = leader.hold_lease();
-    lease.surrender();
-
-    for finish in [
-        Settle::Ack,
-        Settle::Nack {
-            delay: Duration::ZERO,
-            attempts: None,
-        },
-        Settle::Nack {
-            delay: Duration::from_secs(5),
-            attempts: None,
-        },
-        Settle::DeadLetter,
-    ] {
-        let refused = settle(
-            &leader.broker,
-            &publish_ctx,
-            TENANT,
-            NAMESPACE,
-            DURABLE,
-            0,
-            GROUP,
-            0,
-            finish,
-        )
-        .await
-        .expect_err("a settle landed without a lease");
-        assert_eq!(
-            refused.code(),
-            &felix_wire::ErrorCode::ShardUnavailable,
-            "{finish:?}"
-        );
-    }
-    assert_eq!(committed(&leader).await, None, "the cursor moved");
-
-    lease.renew();
-    settle(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        0,
-        Settle::Ack,
-    )
-    .await
-    .expect("renewed");
-    assert_eq!(committed(&leader).await, Some(1), "renewed, the ack lands");
-}
-
-/// An ack that moved the cursor under the lease, whose lease lapsed before
-/// the answer, may be missing from a successor's copy of the group: its
-/// outcome is unknown, and it is not acknowledged.
-#[tokio::test]
-async fn an_ack_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
-    let (leader, publish_ctx) = claimed_one().await;
-    let _lease = leader.hold_lease();
-    leader.ingress.lapse_lease_at_answer();
-
-    let unknown = settle(
-        &leader.broker,
-        &publish_ctx,
-        TENANT,
-        NAMESPACE,
-        DURABLE,
-        0,
-        GROUP,
-        0,
-        Settle::Ack,
-    )
-    .await
-    .expect_err("acknowledged after the lease lapsed");
-    assert_eq!(unknown.code(), &felix_wire::ErrorCode::LeadershipLost);
 }
 
 /// **A claim made before the shard moved here is still settled.** The
@@ -761,32 +674,6 @@ async fn describe_reports_the_tail_and_the_claims() {
     assert_eq!(tail, 2);
     assert_eq!(snapshot.committed, None);
     assert_eq!(snapshot.in_flight, 1);
-}
-
-/// Group reads answer from this broker's state, so a broker whose lease
-/// lapsed refuses them rather than answering for a shard a new leader owns.
-#[tokio::test]
-async fn group_reads_after_the_lease_lapses_are_refused() {
-    let (leader, publish_ctx) = claimed_one().await;
-    let lease = leader.hold_lease();
-    lease.surrender();
-
-    let refused = describe_here(&leader, &publish_ctx, DURABLE)
-        .await
-        .expect_err("described without a lease");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-    let refused = dead_letters_here(&leader, &publish_ctx, DURABLE)
-        .await
-        .expect_err("listed dead letters without a lease");
-    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
-
-    lease.renew();
-    describe_here(&leader, &publish_ctx, DURABLE)
-        .await
-        .expect("described on a renewed lease");
-    dead_letters_here(&leader, &publish_ctx, DURABLE)
-        .await
-        .expect("listed on a renewed lease");
 }
 
 /// **Group operations on an in-memory stream leave no stream log behind.**

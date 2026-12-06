@@ -62,7 +62,9 @@ async fn run_loadgen(cluster: &Cluster, args: &[&str]) -> Result<(String, String
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
     let waited = tokio::time::timeout(RUN_LIMIT, child.wait()).await;
-    if waited.is_err() {
+    // Killed unless it exited on its own, so the drains below end even when
+    // the wait itself failed.
+    if !matches!(waited, Ok(Ok(_))) {
         let _ = child.kill().await;
     }
     let stdout = out.await.unwrap_or_default();

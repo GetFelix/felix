@@ -30,7 +30,7 @@ compares the index with `expected` plus the record's place
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1130` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1146` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
 (`crates/server/felix-replication/src/raft/propose.rs:832` `WriteOption::expect_leader`).
@@ -212,7 +212,7 @@ wire:
 | What happened | Engine error | Client sees | Safe to resend as is |
 | --- | --- | --- | --- |
 | last log id not `(T, X - 1)` | `OffsetMismatch { tail }` | `publish_refused`, `offset_mismatch` with `tail` | no: re-read, then write at `tail` |
-| not leading `T`, or lease lapsed | `NotAppended` | `shard_unavailable` / `not_leader` | yes |
+| not leading `T`, or lease lapsed | `NotAppended` | `shard_unavailable` / `not_ready` | yes |
 | refused, but `actual` did not commit before the deadline | `NotAppended` | `shard_unavailable` | yes |
 | appended, then lost or timed out | `LeadershipLost`, `TimedOut` | `unacknowledged` | no: read at `X` to learn |
 

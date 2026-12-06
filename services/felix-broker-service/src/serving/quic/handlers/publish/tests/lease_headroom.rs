@@ -32,7 +32,7 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
-        let leader = Leader::start().await;
+        let leader = Leader::start_admitting_every_shard().await;
         let lease = Arc::new(LeaseState::on_tokio_clock(LEASE));
         lease.renew();
         leader.bind_lease(Arc::clone(&lease));

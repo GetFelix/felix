@@ -292,6 +292,20 @@ impl EngineMemory {
         self.served.lock().remove(key);
     }
 
+    /// Serve `key` at `generation` with no group open: the moment between
+    /// the shard joining the served set and its group opening, or after the
+    /// group's open failed.
+    #[cfg(test)]
+    pub(crate) fn serve_without_group_for_test(&self, key: &ShardKey, generation: u64) {
+        self.served.lock().insert(
+            key.clone(),
+            Served {
+                generation,
+                incarnation: 0,
+            },
+        );
+    }
+
     fn readers(&self) -> &ShardReaders {
         self.readers
             .get_or_init(|| ShardReaders::new(Arc::clone(&self.broker)))

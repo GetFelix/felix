@@ -443,3 +443,104 @@ async fn a_cache_write_before_its_member_opens_is_refused() {
         "the hybrid counter store made a directory"
     );
 }
+
+/// **A Raft cache member that does not lead refuses every cache and counter
+/// operation, reads included, and serves them once it does.** Another broker
+/// may lead the shard, with writes this one never saw, so a read answered here
+/// would be stale. A Raft shard needs no broker lease; the group's leadership
+/// is the check.
+#[tokio::test]
+async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::cache_broker(root.path(), CACHE).await;
+    let shards = fixture::shards(&broker);
+    let key = cache_key(0);
+    let assigned = fixture::assigned(key.clone(), fixture::INCARNATION);
+    // Opened but never formed: no leader, so nothing is served.
+    shards
+        .take(&mut fixture::assignments([assigned.clone()]))
+        .await;
+    let engine = fixture::engine(&shards);
+    let ingress = fixture::ingress(&shards);
+    let short = Duration::from_millis(300);
+    let credential = ForwardCredential::from("");
+    let cache = |request: CacheRequest| {
+        apply_cache_request(
+            &broker,
+            (&engine, short),
+            Some(&ingress),
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            "k",
+            request,
+            None,
+        )
+    };
+    let counter = |request: CacheRequest| {
+        apply_counter_op(
+            &broker,
+            (&engine, short),
+            Some(&ingress),
+            None,
+            &credential,
+            TENANT,
+            NAMESPACE,
+            CACHE,
+            "hits",
+            request,
+        )
+    };
+
+    for (what, refused) in [
+        (
+            "put",
+            cache(put_request(Bytes::from_static(b"refused"), None))
+                .await
+                .err(),
+        ),
+        ("delete", cache(CacheRequest::Delete).await.err()),
+        ("get", cache(CacheRequest::Get).await.err()),
+        (
+            "counter add",
+            counter(CacheRequest::CounterAdd { delta: 7 }).await.err(),
+        ),
+        ("counter get", counter(CacheRequest::CounterGet).await.err()),
+    ] {
+        let refused = refused.unwrap_or_else(|| panic!("a {what} was served without a leader"));
+        let client = ClientError::from_anyhow(&refused);
+        assert_eq!(
+            client.code(),
+            &felix_wire::ErrorCode::ShardUnavailable,
+            "{what}: {client:?}"
+        );
+        assert_eq!(
+            client.detail().and_then(|detail| detail.reason.as_deref()),
+            Some(felix_wire::shard_unavailable_reason::NOT_READY),
+            "{what}: {client:?}"
+        );
+        assert_eq!(
+            client.retry(),
+            felix_wire::RetryClass::Retry,
+            "{what}: {client:?}"
+        );
+    }
+
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&key).is_some()).await;
+    let before = cache(CacheRequest::Get).await.expect("a get on the leader");
+    assert_eq!(before.value, None, "a refused put landed");
+    let put = cache(put_request(Bytes::from_static(b"v"), None)).await;
+    put.expect("a put on the leader");
+    let got = cache(CacheRequest::Get).await.expect("a get on the leader");
+    assert_eq!(got.value, Some(Bytes::from_static(b"v")));
+    let added = counter(CacheRequest::CounterAdd { delta: 5 }).await;
+    assert_eq!(
+        added.expect("a counter add on the leader"),
+        Some(5),
+        "a refused add landed"
+    );
+    EngineShards::shutdown(&*shards).await;
+}

@@ -76,6 +76,13 @@ struct RaftShard {
 
 impl RaftShard {
     async fn start() -> Result<Self> {
+        let shard = Self::open().await?;
+        shard.form().await;
+        Ok(shard)
+    }
+
+    /// The shard's member opened here but never formed, so it leads nothing.
+    async fn open() -> Result<Self> {
         let root = tempfile::tempdir()?;
         let broker = fixture::broker_at(
             root.path(),
@@ -86,10 +93,8 @@ impl RaftShard {
         )
         .await;
         let shards = fixture::shards(&broker);
-        let orders = fixture::key("orders", 0);
-        let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
-        fixture::take_formed(&shards, assigned).await;
-        fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+        let assigned = fixture::assigned(fixture::key("orders", 0), fixture::INCARNATION);
+        shards.take(&mut fixture::assignments([assigned])).await;
         let gate = Arc::new(FleetGate::new([RAFT_CONSUMER_GROUPS.name()]));
         let engine = Arc::new(
             StreamEngine::new(Some(fixture::ingress(&shards))).with_fleet(Arc::clone(&gate)),
@@ -106,6 +111,17 @@ impl RaftShard {
                 ..ClusterContext::default()
             },
         })
+    }
+
+    /// Form the group, so this member leads it.
+    async fn form(&self) {
+        let orders = fixture::key("orders", 0);
+        let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+        fixture::take_formed(&self.shards, assigned).await;
+        fixture::until("the term is served", || {
+            self.shards.leading(&orders).is_some()
+        })
+        .await;
     }
 
     /// One request on a connection of its own, and its answer.
@@ -435,6 +451,69 @@ async fn an_existing_leader_group_stays_leader_for_any_client() -> Result<()> {
         felix_wire::GroupClaims::Leader,
         "a seek by a client without the bit changed the setting"
     );
+    shard.stop().await;
+    Ok(())
+}
+
+/// **A Raft member that does not lead refuses every group operation, and the
+/// cursor does not move.** Another broker may lead the shard, so a poll,
+/// settle, describe or listing answered here would act on a group a new
+/// leader owns. A Raft shard needs no broker lease; the group's leadership is
+/// the check. Once the member leads, the same operations are served.
+#[tokio::test]
+async fn a_raft_member_that_does_not_lead_refuses_group_operations() -> Result<()> {
+    let shard = RaftShard::open().await?;
+    shard.gate.observe([RAFT_CONSUMER_GROUPS.name()]);
+    let auth = auth_fixture("t1", group_perms(true));
+    let refused = |message: Message| match message {
+        Message::Error {
+            code,
+            retry,
+            detail,
+            ..
+        } => {
+            assert_eq!(code, Some(felix_wire::ErrorCode::ShardUnavailable));
+            assert_eq!(
+                detail.and_then(|detail| detail.reason).as_deref(),
+                Some(felix_wire::shard_unavailable_reason::NOT_READY)
+            );
+            assert_eq!(retry, Some(felix_wire::RetryClass::Retry), "{code:?}");
+        }
+        other => panic!("served without a leader: {other:?}"),
+    };
+
+    refused(shard.answer(&auth, poll(1)).await);
+    refused(shard.answer(&auth, group!(GroupAck { offset: 0 })).await);
+    refused(
+        shard
+            .answer(
+                &auth,
+                group!(GroupNack {
+                    offset: 0,
+                    delay_ms: 0,
+                    attempts: 0
+                }),
+            )
+            .await,
+    );
+    refused(
+        shard
+            .answer(&auth, group!(GroupDeadLetter { offset: 0 }))
+            .await,
+    );
+    refused(shard.answer(&auth, group!(GroupDescribe {})).await);
+    refused(shard.answer(&auth, group!(GroupDeadLetters {})).await);
+
+    shard.form().await;
+    let first = publish_records(&shard, &auth, 1).await;
+    assert_eq!(offsets(&shard.answer(&auth, poll(1)).await), [first]);
+    ok(&shard
+        .answer(&auth, group!(GroupAck { offset: first }))
+        .await);
+    match shard.answer(&auth, group!(GroupDescribe {})).await {
+        Message::GroupInfo { dead_letters, .. } => assert_eq!(dead_letters, 0),
+        other => panic!("not described: {other:?}"),
+    }
     shard.stop().await;
     Ok(())
 }

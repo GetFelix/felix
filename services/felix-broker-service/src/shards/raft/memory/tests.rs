@@ -3,7 +3,7 @@ use std::time::Duration;
 use felix_replication::raft::{MemoryRefusal, Record};
 
 use crate::shards::lifecycle::fence::{self, Fenced};
-use crate::shards::routing::{Dispatch, EngineShards};
+use crate::shards::routing::{Dispatch, EngineShards, Reason};
 use crate::test_support::memory_groups::{LOCAL, engine_served, ticks, ticks_on};
 
 fn record() -> Vec<Record> {
@@ -104,6 +104,59 @@ async fn a_lapsed_lease_refuses_writes_and_new_readers_with_its_reason() {
             .is_some(),
         "a reader of a lapsed memory group was kept",
     );
+}
+
+/// **A shard served here with no group open is not ready: a new reader and a
+/// write are refused as not serving, and routing says not ready.** The group
+/// is what admits, so nothing is answered while it is missing or stopped.
+#[tokio::test]
+async fn a_served_shard_with_no_group_is_not_ready() {
+    let served = engine_served().await;
+    served
+        .shards
+        .memory()
+        .serve_without_group_for_test(&ticks(), 5);
+    assert_eq!(served.runtime.memory_generation(&ticks()), None);
+    assert_eq!(
+        served.ingress.engine_memory_reads(&ticks()),
+        Some(Err(MemoryRefusal::NoGroup)),
+    );
+    assert_eq!(
+        served.ingress.engine_dispatch(&ticks()),
+        Some(Dispatch::Unavailable(Reason::NotReady)),
+    );
+    assert_eq!(
+        fence::enter(Some(&served.ingress), Some(&ticks())),
+        Err(Fenced::NotServing),
+    );
+    assert!(
+        crate::serving::quic::handlers::redirect::stopped_serving(Some(&served.ingress), &ticks())
+            .is_some(),
+        "a reader of a shard with no group was kept",
+    );
+}
+
+/// The stand-in engine refuses as a memory group that is not ready does, for
+/// the tests that cannot run a group.
+#[tokio::test]
+async fn the_stand_in_refuses_as_a_group_that_is_not_ready_does() {
+    use crate::test_support::leader::{self, Leader};
+
+    let leader = Leader::start().await;
+    let key = leader::stream_key(leader::EPHEMERAL);
+    assert_eq!(fence::enter(Some(&leader.ingress), Some(&key)), Ok(()));
+    for refusal in [MemoryRefusal::NoGroup, MemoryRefusal::Stopped] {
+        leader.refuse_memory(refusal);
+        assert_eq!(leader.ingress.engine_memory_reads(&key), Some(Err(refusal)));
+        assert_eq!(
+            fence::enter(Some(&leader.ingress), Some(&key)),
+            Err(Fenced::NotServing),
+            "{refusal:?}"
+        );
+    }
+    // A durable stream is no memory group's: the stand-in does not answer.
+    let durable = leader::stream_key(leader::DURABLE);
+    assert_eq!(leader.ingress.engine_memory_reads(&durable), None);
 }
 
 /// **The next generation on the same owner keeps the group; a move closes
