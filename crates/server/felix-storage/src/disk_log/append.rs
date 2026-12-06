@@ -1053,7 +1053,14 @@ impl LogInner {
     /// the size bound keeps an inline write short only while the kernel is
     /// not throttling the log.
     pub(super) fn note_write(&self, took: std::time::Duration) {
-        if took > SLOW_APPEND_WRITE {
+        self.note_write_in(took, felix_common::blocking::on_runtime());
+    }
+
+    /// [`Self::note_write`], told whether a simulator drives the process.
+    /// There a write's wall time says how loaded the host is, and pausing
+    /// inline appends on it would change a seed's schedule.
+    pub(super) fn note_write_in(&self, took: std::time::Duration, simulated: bool) {
+        if !simulated && took > SLOW_APPEND_WRITE {
             let until = since_start()
                 .saturating_add(u64::try_from(INLINE_PAUSE.as_nanos()).unwrap_or(u64::MAX));
             self.inline_paused_until.fetch_max(until, Ordering::Relaxed);
