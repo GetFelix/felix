@@ -32,8 +32,14 @@ const BOUND: Duration = Duration::from_secs(10);
 
 type Raft = RaftLog<Types, Codec, FrameStore>;
 
+/// A store whose small segments roll often. A leader's append at the
+/// ceiling waits as long as a test may for the seal, so a slow sync on a
+/// busy machine cannot push the writes past the ceiling and leave fewer
+/// segments than the test counts on.
 fn open_store(dir: &Path, mode: FsyncMode) -> FrameStore {
-    FrameStore::open(dir, "t/ns/raft/0", frame_config(mode)).expect("open")
+    let store = FrameStore::open(dir, "t/ns/raft/0", frame_config(mode)).expect("open");
+    store.set_ceiling_wait_for_tests(BOUND);
+    store
 }
 
 /// A store whose segments are too large to roll in a test. A flush held
