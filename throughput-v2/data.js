@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796565813184,
+  "lastUpdate": 1796566148966,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82160,6 +82160,58 @@ window.BENCHMARK_DATA = {
             "range": "8664.11",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1008882.60\nmean: 1007409.81\nstdev: 8664.11\ncv: 0.86%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7ad2614edceb16f27dda6f9f854ad461f74d2d37",
+          "message": "ci: run felix-sim's tests only under tokio_unstable (#3710)\n\n* ci: run felix-sim's tests only under tokio_unstable, where select! is seeded\n\nSpec-Unaffected: CI config only, no protocol or engine change\n\n* ci: build coverage with tokio_unstable so felix-sim's tests are seeded there too\n\nSpec-Unaffected: CI config only\n\n* ci: coverage leaves felix-sim to the sim job instead of rebuilding the workspace with tokio_unstable",
+          "timestamp": "2026-12-06T13:55:23Z",
+          "tree_id": "d57e85f2aa1646fc9d8374a7a6ac4f5687cd695b",
+          "url": "https://github.com/GetFelix/felix/commit/7ad2614edceb16f27dda6f9f854ad461f74d2d37"
+        },
+        "date": 1796566148156,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 496902.75,
+            "range": "27815.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 496902.75\nmean: 505679.96\nstdev: 27815.90\ncv: 5.50%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 496902.75,
+            "range": "27815.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 496902.75\nmean: 505679.96\nstdev: 27815.90\ncv: 5.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124874.87,
+            "range": "1868.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124874.87\nmean: 123969.97\nstdev: 1868.42\ncv: 1.51%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1248748.67,
+            "range": "18684.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1248748.67\nmean: 1239699.72\nstdev: 18684.15\ncv: 1.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
