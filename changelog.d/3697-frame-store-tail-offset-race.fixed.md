@@ -1,0 +1,1 @@
+- A debug build of the broker no longer panics when a reader asks the Raft frame log for its tail offset while an append is moving the tail. The check compared two separately stored values and tripped on the in-between state, which wedged the shard and hung the coverage run's loadgen tests.
