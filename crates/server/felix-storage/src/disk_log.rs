@@ -73,8 +73,6 @@ mod rewind;
 mod sealed;
 mod segments;
 mod sweeper;
-#[cfg(feature = "raft")]
-pub mod switch;
 mod sync;
 
 #[cfg(feature = "raft")]

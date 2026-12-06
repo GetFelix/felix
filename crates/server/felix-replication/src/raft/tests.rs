@@ -46,7 +46,6 @@ mod quiet_log;
 mod read;
 mod reform;
 mod root;
-mod switch;
 mod written;
 
 /// Shards numbered from here are cache shards.
