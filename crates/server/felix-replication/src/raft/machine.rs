@@ -223,15 +223,17 @@ impl Machine {
     }
 }
 
-/// The offset after the applied entry `applied`, from the log that holds
-/// it. Asked of the log, not computed from the index, which an offset need
-/// not equal.
+/// The offset after the applied entry `applied`, asked of the log when it
+/// holds the entry or the one after it. A state machine can be ahead of its
+/// log at open (a crash between a snapshot install and the purge openraft
+/// runs at startup), and then the log's tail says nothing about the
+/// snapshot's end. The snapshot carries no offset yet, so that end comes
+/// from the index, which every member computes the same while an entry
+/// takes one offset.
 fn applied_end(log: Option<&FrameStore>, applied: Option<LogPoint>) -> u64 {
-    match (log, applied) {
-        (_, None) => 0,
-        (Some(log), Some(at)) => log.next_offset_after(at.index),
-        (None, Some(at)) => offsets::after(at.index),
-    }
+    let Some(at) = applied else { return 0 };
+    log.and_then(|log| log.next_offset_after(at.index))
+        .unwrap_or_else(|| offsets::after(at.index))
 }
 
 /// The conditional batch a stream shard's log holds the applied entries

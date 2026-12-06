@@ -300,17 +300,18 @@ fn the_commit_table_counts_offsets_apart_from_indexes() {
 }
 
 /// **A commit wait asks about the offset its write ended at.** Resumed at
-/// index 10 with offset 4 next, a write of term 3 ending at offset 5 is
-/// answered once the entry that took offset 4 is applied, not when the
-/// applied index passes 4, which it already has.
+/// index 10 with offset 20 next, a write of term 2 ending at offset 21 is
+/// answered once the entry that took offset 20 is applied, though the
+/// applied index is far below 20. A wait keyed by index would sit until
+/// index 20.
 #[tokio::test(flavor = "current_thread")]
 async fn a_commit_wait_is_keyed_by_offset_not_index() {
-    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 4));
-    let mut wait = machine.wait_end(5);
+    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20));
+    let mut wait = machine.wait_end(21);
     assert!(wait.as_mut().now_or_never().is_none());
     machine.apply(&[at(2, 11)]);
     assert_eq!(wait.as_mut().now_or_never(), Some(Ok(())));
-    let mut later = machine.wait_end(7);
+    let mut later = machine.wait_end(23);
     machine.apply(&[at(2, 12)]);
     assert!(later.as_mut().now_or_never().is_none());
     machine.apply(&[at(3, 13)]);
@@ -1415,6 +1416,31 @@ mod skipped_counts {
         Machine::open(snapshots, ShardKind::Stream, Some(&log), None)
             .await
             .expect("open")
+    }
+
+    /// **A state machine ahead of its log opens at its snapshot's end.** A
+    /// crash between a snapshot install and openraft's startup purge leaves
+    /// a snapshot at index 100 over a log that ends lower. Asking the log's
+    /// tail would open the commit table 100 offsets behind, deciding every
+    /// later conditional at the wrong offset and holding the read bound
+    /// back.
+    #[tokio::test]
+    async fn a_machine_ahead_of_its_log_opens_at_the_snapshot_end() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = open_log(dir.path(), "m", 0, log_config());
+        let snapshots = felix_storage::raft_log::SnapshotStore::open(dir.path()).expect("store");
+        let base = LogPoint {
+            term: 1,
+            index: 100,
+        };
+        let voters = std::collections::BTreeSet::new();
+        let stored = super::super::super::machine::base_snapshot(base, &voters).expect("snapshot");
+        snapshots.install(stored).await.expect("install");
+        let Opened { commits, .. } = Machine::open(snapshots, ShardKind::Stream, Some(&log), None)
+            .await
+            .expect("open");
+        assert_eq!(commits.borrow().applied_end(), 101);
+        assert_eq!(commits.borrow().read_bound(), 101);
     }
 
     fn id(index: u64) -> LogIdOf<ShardTypes> {

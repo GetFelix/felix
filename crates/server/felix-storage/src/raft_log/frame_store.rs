@@ -857,10 +857,14 @@ impl FrameStore {
         RaftStore::base_offset(self)
     }
 
-    /// The offset after the entry at `index`, which the log holds and has
-    /// not cut.
-    pub fn next_offset_after(&self, index: u64) -> Offset {
-        RaftStore::next_offset_after(self, index)
+    /// The offset after the entry at `index`, or `None` when the log
+    /// cannot say: neither that entry nor the one after it is in the log
+    /// (a state machine ahead of a log not yet purged up to it, or one
+    /// behind a log already purged past it).
+    pub fn next_offset_after(&self, index: u64) -> Option<Offset> {
+        let next = index.checked_add(1)?;
+        (RaftStore::base_index(self) <= next && next <= RaftStore::tail_index_now(self))
+            .then(|| RaftStore::next_offset_after(self, index))
     }
 
     /// Whether the log was closed.
