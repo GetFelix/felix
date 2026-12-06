@@ -8,9 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use felix_broker_service::shards::ShardKey;
-use felix_broker_service::shards::routing::{
-    BackupMember, Dispatch, EngineShards, IngressRouter, Taken,
-};
+use felix_broker_service::shards::routing::{Dispatch, EngineShards, IngressRouter, Taken};
 use felix_broker_service::shards::watch::ShardAssignment;
 use felix_replication::raft::MemoryRefusal;
 use felix_router::{Resolution, ShardRouter};
@@ -61,39 +59,5 @@ impl EngineShards for ServedEngine {
 
     fn memory_reads(&self, key: &ShardKey) -> Option<Result<u64, MemoryRefusal>> {
         self.generation(key).map(Ok)
-    }
-
-    fn elected_leader(&self, _: &ShardKey) -> Option<String> {
-        None
-    }
-
-    fn serves_reads(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn holds(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn leads_unheard(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn placed_elsewhere(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
-    }
-
-    fn wake_with(&self, _: Arc<tokio::sync::Notify>) {}
-
-    fn follow_lease(&self, _: Arc<felix_broker_service::cluster::lease::LeaseState>) {}
-
-    fn answered(&self, _: Option<tokio::time::Instant>, _: Option<u64>) {}
-
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(std::future::ready(true))
     }
 }

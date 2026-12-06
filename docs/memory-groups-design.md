@@ -63,7 +63,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1008` `durable_rf`,
 `shards/raft.rs:1034` `Durable`), and `take` skips it
 (`shards/raft.rs:1676` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1109` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1128` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in

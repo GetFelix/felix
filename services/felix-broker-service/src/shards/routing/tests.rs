@@ -417,48 +417,6 @@ mod feed {
             })
         }
 
-        fn dispatch(
-            &self,
-            _key: &ShardKey,
-            _nodes: &dyn Fn(&str) -> Option<std::net::SocketAddr>,
-        ) -> Option<Dispatch> {
-            None
-        }
-
-        fn serves_reads(&self, _key: &ShardKey) -> bool {
-            false
-        }
-
-        fn holds(&self, _key: &ShardKey) -> bool {
-            false
-        }
-
-        fn leads_unheard(&self, _key: &ShardKey) -> bool {
-            false
-        }
-
-        fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
-            false
-        }
-
-        fn backup_members(&self) -> Vec<BackupMember> {
-            Vec::new()
-        }
-
-        fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
-
-        fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
-
-        fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
-
-        fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-            Box::pin(async { true })
-        }
-
-        fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
-            None
-        }
-
         fn serve_memory<'a>(
             &'a self,
             assignments: &'a HashMap<ShardKey, ShardAssignment>,
@@ -1057,36 +1015,6 @@ impl EngineShards for PlacedOn {
     fn holds(&self, _key: &ShardKey) -> bool {
         self.member
     }
-
-    fn serves_reads(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn leads_unheard(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
-    }
-
-    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
-
-    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
-
-    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
-
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async { true })
-    }
-
-    fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
-        None
-    }
 }
 
 /// An ingress router on `broker-a` (us-west-2) whose shard 0 another engine
@@ -1226,40 +1154,6 @@ impl EngineShards for RemovedMember {
             incarnation: 0,
         })
     }
-
-    fn holds(&self, _key: &ShardKey) -> bool {
-        true
-    }
-
-    fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
-        true
-    }
-
-    fn serves_reads(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn leads_unheard(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
-    }
-
-    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
-
-    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
-
-    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
-
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async { true })
-    }
-
-    fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
-        None
-    }
 }
 
 /// **A subscribe to a broker whose member placement moved off is redirected
@@ -1305,38 +1199,8 @@ impl EngineShards for FollowsElected {
         })
     }
 
-    fn holds(&self, _key: &ShardKey) -> bool {
-        true
-    }
-
     fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
         Some(self.leader.to_string())
-    }
-
-    fn serves_reads(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn leads_unheard(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn placed_elsewhere(&self, _key: &ShardKey) -> bool {
-        false
-    }
-
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
-    }
-
-    fn wake_with(&self, _wake: Arc<tokio::sync::Notify>) {}
-
-    fn follow_lease(&self, _lease: Arc<crate::cluster::lease::LeaseState>) {}
-
-    fn answered(&self, _as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {}
-
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async { true })
     }
 }
 

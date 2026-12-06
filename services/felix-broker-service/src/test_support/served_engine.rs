@@ -17,9 +17,7 @@ use crate::cluster::lease::LeaseState;
 use crate::shards::ShardKey;
 use felix_router::{Resolution, ShardRouter};
 
-use crate::shards::routing::{
-    BackupMember, Dispatch, EngineShards, IngressRouter, Taken, to_router_key,
-};
+use crate::shards::routing::{Dispatch, EngineShards, IngressRouter, Taken, to_router_key};
 use crate::shards::watch::ShardAssignment;
 
 pub(crate) const GENERATION: u64 = 1;
@@ -89,39 +87,9 @@ impl EngineShards for ServedEngine {
         })
     }
 
-    fn elected_leader(&self, _: &ShardKey) -> Option<String> {
-        None
-    }
-
-    fn serves_reads(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn holds(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn leads_unheard(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn placed_elsewhere(&self, _: &ShardKey) -> bool {
-        false
-    }
-
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
-    }
-
     fn wake_with(&self, _: Arc<tokio::sync::Notify>) {}
 
     fn follow_lease(&self, lease: Arc<LeaseState>) {
         self.follow(lease);
-    }
-
-    fn answered(&self, _: Option<tokio::time::Instant>, _: Option<u64>) {}
-
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(std::future::ready(true))
     }
 }

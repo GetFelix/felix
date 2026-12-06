@@ -1878,9 +1878,7 @@ async fn metric(cluster: &Cluster, node: &str, series: &str) -> f64 {
 /// brokers comes back with `FELIX_SHARD_ENGINE=hybrid` and an empty disk, as
 /// an old manifest would start a replaced broker. The hybrid was removed, so
 /// the broker exits before it opens anything and says why, and the Raft pair
-/// keeps serving the shard. (Brokers of an older build, under a control plane
-/// with no identity route, refuse each other instead:
-/// `shards/engine_match.rs`.)
+/// keeps serving the shard.
 #[tokio::test]
 #[serial]
 async fn a_broker_asked_for_the_hybrid_is_refused_at_start() {
