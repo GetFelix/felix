@@ -319,16 +319,16 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     check(0, 0, 0, 0);
     put(&store, 0, 3).await;
     check(3, 0, 0, 0);
-    assert_eq!(RaftStore::next_offset_after(&store, 0), 1);
-    assert_eq!(RaftStore::next_offset_after(&store, 2), 3);
+    assert_eq!(RaftStore::next_offset_after(&store, 0).expect("offset"), 1);
+    assert_eq!(RaftStore::next_offset_after(&store, 2).expect("offset"), 3);
     put(&store, 3, 3).await;
     store.sync().await.expect("sync");
     RaftStore::save_committed(&store, 3, 1)
         .await
         .expect("commit");
     check(6, 0, 4, 6);
-    assert_eq!(RaftStore::next_offset_after(&store, 3), 4);
-    assert_eq!(RaftStore::next_offset_after(&store, 5), 6);
+    assert_eq!(RaftStore::next_offset_after(&store, 3).expect("offset"), 4);
+    assert_eq!(RaftStore::next_offset_after(&store, 5).expect("offset"), 6);
 
     store.trim_before(2).await.expect("purge");
     assert_eq!(RaftStore::tail_offset_now(&store), 6);
@@ -338,7 +338,135 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     check(100, 100, 4, 100);
     put(&store, 100, 2).await;
     check(102, 100, 4, 100);
-    assert_eq!(RaftStore::next_offset_after(&store, 100), 101);
+    assert_eq!(
+        RaftStore::next_offset_after(&store, 100).expect("offset"),
+        101
+    );
+}
+
+/// **A conditional is decided at the offset its entry lands at.** In a log
+/// whose offsets run behind its indexes, entry 10 lands at offset 4; decided
+/// at its index it would be stored as a blank.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_decides_a_conditional_at_the_derived_offset() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
+    let entries = [normal(1, 10, "at:4"), blank(1, 11), normal(1, 12, "at:6")];
+    append(&mut raft, &entries)
+        .await
+        .expect("append")
+        .await
+        .expect("flushed");
+    assert_eq!(all(&raft).await.expect("read"), entries);
+    assert_eq!(store.next_offset_after(12).expect("offset"), Some(7));
+    assert_eq!(store.next_offset_after(10).expect("offset"), Some(5));
+}
+
+/// **An append whose stored offsets differ from those its entries were
+/// decided at fails.** A store that counts an entry's offsets one way and
+/// writes them another would decide conditionals apart from its peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_the_store_counts_differently_fails() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
+    store.skew_offset_after_record(1);
+    let Err(err) = append(&mut raft, &[normal(1, 10, "a"), normal(1, 11, "b")]).await else {
+        panic!("an append decided at offsets the store did not take");
+    };
+    assert!(err.to_string().contains("decided up to"), "{err}");
+}
+
+/// Close `store` and open its directory again.
+async fn reopen(dir: &Path, store: FrameStore) -> FrameStore {
+    store.close().await.expect("close");
+    drop(store);
+    open_store(dir, FsyncMode::OnCommit)
+}
+
+/// A store at offsets 6 behind its indexes, holding entries 10 to 29 with
+/// entries up to 14 committed, reopened so only the entries from the commit
+/// up have their offsets in memory.
+async fn reopened_behind_its_commit(dir: &Path) -> FrameStore {
+    let store = open_store(dir, FsyncMode::OnCommit);
+    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    put(&store, 10, 20).await;
+    store.sync().await.expect("sync");
+    RaftStore::save_committed(&store, 14, 1)
+        .await
+        .expect("commit");
+    let store = reopen(dir, store).await;
+    assert_eq!(store.committed_next_index(), 15);
+    assert_eq!(store.committed_offset(), 9);
+    assert!(store.inner.tail_at.lock().offsets.known_from() > 11);
+    store
+}
+
+/// **A reopened store reads an offset below its commit from the log.** The
+/// entries below the commit are not in memory, so the offset comes from the
+/// entry's frame, not from counting back from the tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopened_store_reads_an_offset_below_its_commit() {
+    let dir = tempdir().expect("dir");
+    let store = reopened_behind_its_commit(dir.path()).await;
+    assert_eq!(store.next_offset_after(11).expect("offset"), Some(6));
+    assert_eq!(store.next_offset_after(9).expect("offset"), Some(4));
+    assert_eq!(store.next_offset_after(28).expect("offset"), Some(23));
+    assert_eq!(store.next_offset_after(8).expect("offset"), None);
+}
+
+/// **A failed read of an entry's offset fails a caller that keeps the
+/// offset, and holds a reader's bound back.** A state machine that resumed
+/// at the oldest offset instead would set its member apart from the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_offset_read_fails_the_exact_lookup_and_holds_a_bound_back() {
+    let dir = tempdir().expect("dir");
+    let store = reopened_behind_its_commit(dir.path()).await;
+    store.fail_offset_reads(true);
+    store
+        .next_offset_after(11)
+        .expect_err("an offset the log could not read");
+    RaftStore::next_offset_after(&store, 11).expect_err("an offset the log could not read");
+    assert_eq!(store.inner.next_offset_at(12), store.base_offset());
+    // What memory keeps needs no read.
+    assert_eq!(store.next_offset_after(20).expect("offset"), Some(15));
+    store.fail_offset_reads(false);
+    assert_eq!(store.next_offset_after(11).expect("offset"), Some(6));
+}
+
+/// **A purge between a lookup's two looks leaves the index below the log.**
+/// The lookup saw the base before the purge and read the log after it: the
+/// entry is gone, so a bound there is one the log never held, and the new
+/// oldest offset is not its offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
+    let dir = tempdir().expect("dir");
+    let store = reopened_behind_its_commit(dir.path()).await;
+    let stale = {
+        let at = store.inner.tail_at.lock();
+        TailAt {
+            base: at.base,
+            offsets: at.offsets.clone(),
+        }
+    };
+    RaftStore::save_committed(&store, 28, 1)
+        .await
+        .expect("commit");
+    store.trim_before(25).await.expect("purge");
+    assert!(
+        RaftStore::base_index(&store) > 12,
+        "the purge dropped nothing"
+    );
+    assert!(RaftStore::base_offset(&store) > 12);
+    // The lookup's first look, from before the purge.
+    *store.inner.tail_at.lock() = stale;
+    assert_eq!(store.inner.exact_offset_at(12).expect("lookup"), None);
+    assert_eq!(store.inner.next_offset_at(12), 12);
 }
 
 /// **A truncation below the commit is refused**, as a record log refuses

@@ -316,3 +316,54 @@ fn an_epoch_start_matches_its_offset_exactly() {
         .expect_err("an epoch segment off the named offset");
     assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
 }
+
+/// **An offset is found by index across an epoch whose offsets jump less
+/// than its indexes**, from memory while the log is open and from disk
+/// after a reopen, where memory keeps only the tail.
+#[test]
+fn offsets_are_exact_across_an_uneven_epoch_jump() {
+    let dir = new_dir();
+    drop(filled(dir.path(), BASE_END));
+    let uneven = EpochStart {
+        after: EPOCH.after,
+        first: LogStart {
+            index: 20,
+            offset: 12,
+        },
+    };
+    let open = || {
+        FrameLog::open(
+            dir.path(),
+            LABEL,
+            config(),
+            uneven.first,
+            Some(19),
+            &[uneven],
+        )
+    };
+    let mut log = open().expect("open");
+    append_from(&mut log, &history(20, 24), 12).expect("append");
+    let expected = |log: &FrameLog| {
+        for index in 1..=BASE_END {
+            assert_eq!(
+                log.offset_at(index).expect("read"),
+                Some(index),
+                "base {index}"
+            );
+        }
+        for index in 20..=25 {
+            assert_eq!(
+                log.offset_at(index).expect("read"),
+                Some(index - 8),
+                "epoch {index}"
+            );
+        }
+        assert_eq!(log.offset_at(26).expect("read"), None);
+    };
+    expected(&log);
+    drop(log);
+    let mut log = open().expect("reopen");
+    expected(&log);
+    log.know_offsets_from(1).expect("learn");
+    expected(&log);
+}
