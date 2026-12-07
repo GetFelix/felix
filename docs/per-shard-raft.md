@@ -1088,8 +1088,8 @@ mechanism:
 - `felix-broker restore-point` rotates the storage id and cuts each
   restored leader copy back to the point. The point is an offset, so the
   cut ends at the entry that starts at it, and a point inside an entry is
-  refused. The copy's saved commit is set to the entry below the cut,
-  raised if it was below: the copy may have saved its commit
+  refused. The copy's saved commit is set to the cut index (one past the
+  last entry kept), raised if it was below: the copy may have saved its commit
   before the acknowledged entries committed, or a follower's flush held it
   back, and the operator chose to restore that state. The broker's next open of the
   shard rotates the copy and keeps the cut log in `.kept` as `restore`,

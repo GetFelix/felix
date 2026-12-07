@@ -52,6 +52,14 @@ pub async fn restore_copy(
     if start::building(dir)? {
         return Err(refuse("a re-form start did not finish here".to_string()));
     }
+    // Before the open, which can repair a torn tail and settle files: a
+    // refused copy is left as it was found. An entry takes at least one
+    // offset, so the entry at the point has an index at or below it, and
+    // anything past that index is certainly past the entry. `cut_to` checks
+    // again against the exact index.
+    if let Some(why) = past_the_point(dir, point, point)? {
+        return Err(refuse(why));
+    }
     let log = FrameStore::open_holding(dir, label, FrameStoreConfig::from(&config), lock)?;
     let cut = cut_to(&log, dir, point, term, refuse).await;
     log.close().await?;

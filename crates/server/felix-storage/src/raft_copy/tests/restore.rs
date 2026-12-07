@@ -334,3 +334,98 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
     assert_eq!(RaftStore::committed(&log).0, 6);
     log.close().await.expect("close");
 }
+
+/// A copy holding entries 0 to 11 as a base, then an epoch whose first entry
+/// 100 sits above a re-form gap.
+async fn re_formed_copy() -> TempDir {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    let base: Vec<_> = (0..12).map(|index| normal(1, index, "e")).collect();
+    append_flushed(&mut raft, &base).await;
+    epoch_file::store(
+        dir.path(),
+        &epoch_file::EpochFile {
+            incarnation: 1,
+            bases: vec![EpochBase {
+                base_last: Some(epoch_file::EpochLogId {
+                    index: 11,
+                    epoch: 0,
+                    term: 1,
+                }),
+                first_index: 100,
+            }],
+        },
+    )
+    .expect("epoch");
+    // The install's purge at the gap's end keeps the base below it.
+    raft.purge(log_id(2, 99)).await.expect("purge");
+    append_flushed(&mut raft, &[normal(3, 100, "e"), normal(3, 101, "e")]).await;
+    raft.frame_store().close().await.expect("close");
+    dir
+}
+
+/// **A point at a re-formed epoch's first offset is where its first entry
+/// starts**, though the entry below it is in the re-form gap. A restore
+/// itself still refuses the copy, since it re-formed at the point.
+#[tokio::test]
+async fn a_point_at_an_epochs_first_offset_is_where_its_entry_starts() {
+    let dir = re_formed_copy().await;
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    assert_eq!(
+        log.index_at_point(100).expect("the epoch's first entry"),
+        100
+    );
+    assert_eq!(log.index_at_point(102).expect("the end"), 102);
+    log.close().await.expect("close");
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 100, None, broker_config())
+        .await
+        .expect_err("re-formed at the point");
+    assert!(err.to_string().contains("re-formed at index 100"), "{err}");
+}
+
+/// **A refused cut leaves the copy as it was found**, a torn tail included:
+/// opening it would repair the tail.
+#[tokio::test]
+async fn a_refused_cut_writes_nothing_to_the_copy() {
+    let dir = committed_copy().await;
+    let mut newest: Vec<PathBuf> = std::fs::read_dir(dir.path())
+        .expect("dir")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "frames"))
+        .collect();
+    newest.sort();
+    let segment = newest.pop().expect("a segment");
+    let mut bytes = std::fs::read(&segment).expect("read");
+    bytes.extend_from_slice(&[0xAB; 7]);
+    std::fs::write(&segment, &bytes).expect("tear");
+    snapshot::store_in(
+        dir.path(),
+        &StoredSnapshot {
+            last: Some(SnapshotId { term: 1, index: 7 }),
+            meta: bytes::Bytes::new(),
+            data: bytes::Bytes::new(),
+        },
+    )
+    .expect("store");
+    let files = || -> BTreeMap<PathBuf, Vec<u8>> {
+        std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| {
+                let path = entry.expect("entry").path();
+                let bytes = std::fs::read(&path).expect("read");
+                (path, bytes)
+            })
+            .collect()
+    };
+    let before = files();
+    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config())
+        .await
+        .expect_err("refused");
+    assert_eq!(files(), before);
+}

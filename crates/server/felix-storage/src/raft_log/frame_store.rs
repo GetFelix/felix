@@ -644,8 +644,14 @@ impl FrameStore {
             return Ok(log.next_index());
         }
         let index = first_index_at(&log, point)?;
+        // An epoch's first entry sits above a re-form gap, where no entry
+        // ends: it starts at the epoch's first offset, as the log's first
+        // entry starts at its base.
         let starts = match index.checked_sub(1) {
-            Some(below) if below >= log.oldest_index() => log.end_offset_of(below)?,
+            Some(below) if below >= log.oldest_index() => match log.end_offset_of(below)? {
+                Some(end) => Some(end),
+                None => log.offset_at(index)?,
+            },
             _ => Some(base),
         };
         if starts != Some(point) {
