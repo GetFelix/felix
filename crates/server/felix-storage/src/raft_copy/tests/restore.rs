@@ -281,3 +281,56 @@ async fn a_copy_that_lost_its_ids_reads_the_term_from_the_entry() {
         .await
         .expect("the entry's own term");
 }
+
+/// **A backup point is an offset, and the cut ends at the entry that starts
+/// there.** Entries 4 to 7 hold offsets 2 to 6, entry 5 two of them, so
+/// offset 5 is where entry 6 starts: the cut keeps entries 4 and 5 and
+/// vouches for them. Taken as an index, 5 would drop entry 5, which the
+/// point includes. Offset 4 is inside entry 5, where no cut can end.
+#[tokio::test]
+async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
+    use crate::log::{AppendRecord, RecordMark};
+    use crate::raft_log::RaftStore;
+    let records = |count| {
+        vec![
+            AppendRecord {
+                payload: bytes::Bytes::from_static(b"r"),
+                timestamp_micros: 1,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            };
+            count
+        ]
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.reset_to_at_for_tests(4, 2).await.expect("reset");
+    log.append_for_tests(4, records(1), 1)
+        .await
+        .expect("entry 4");
+    log.append_batch_for_tests(5, records(2), 1)
+        .await
+        .expect("batch");
+    log.append_for_tests(6, records(2), 1)
+        .await
+        .expect("entries 6, 7");
+    log.close().await.expect("close");
+
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 4, None, broker_config())
+        .await
+        .expect_err("inside an entry");
+    assert!(
+        err.to_string().contains("not where an entry starts"),
+        "{err}"
+    );
+    restore_copy(dir.path(), "t/ns/raft/0", 5, None, broker_config())
+        .await
+        .expect("restore");
+
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("reopen");
+    assert_eq!(log.tail_index_now(), 6);
+    assert_eq!(log.next_offset_after(5).expect("read"), Some(5));
+    assert_eq!(RaftStore::committed(&log).0, 6);
+    log.close().await.expect("close");
+}
