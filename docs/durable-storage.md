@@ -213,17 +213,14 @@ logs therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs
 being written rather than the number open. See [Periodic timers](#periodic-timers)
 for how the schedules run.
 
-A Raft group's frame log under `Periodic` or `OnCommit` also starts the
-kernel's writeback every 16 MiB written (`sync_file_range` on Linux, a
-flush elsewhere). This keeps one fsync, a seal's included, from having
-seconds of writes to push out on a slow disk while openraft's core waits on
-the append (#3666). Writeback is not a sync: it moves no durable bound, so
-what an acknowledgement means does not change. A leader whose log gets more
-than half a segment's ceiling overshoot ahead of its last sync, with more
-than 500 ms of syncing left at the rate its syncs measure, also paces new writes to the rate its
-syncs measure, before they reach openraft, so the backlog stops growing. The
-pacing delays writes; it changes nothing about when they are acknowledged
-or what survives. A frame log under `None` does neither. See
+A Raft group's frame log under `Periodic` or `OnCommit` paces a leader whose
+log gets more than half a segment's ceiling overshoot ahead of its last
+sync, with more than 500 ms of syncing left at the rate its syncs measure
+(#3666). New writes then go at the rate its syncs measure, before they reach
+openraft, so the backlog stops growing. The pacing delays writes; it changes
+nothing about when they are acknowledged or what survives. A frame log under
+`None` is never paced. Appends start no writeback or flush of their own
+(#3732): see `docs/storage-performance.md`. See
 `docs/storage-performance.md`, "A Raft leader paces its writes to its disk,
 off the Raft core".
 

@@ -76,11 +76,11 @@ impl EntryCodec<Types> for Codec {
         String::from_utf8(record.payload.to_vec()).map_err(io::Error::other)
     }
 
-    /// `at:<n>` holds its record only at index `n`.
-    fn blank_at(&self, data: &String, index: Offset) -> bool {
+    /// `at:<n>` holds its record only at offset `n`.
+    fn blank_at(&self, data: &String, offset: Offset) -> bool {
         data.strip_prefix("at:")
             .and_then(|at| at.parse::<Offset>().ok())
-            .is_some_and(|at| at != index)
+            .is_some_and(|at| at != offset)
     }
 
     fn encode_membership(&self, membership: &Membership) -> io::Result<Bytes> {
@@ -223,8 +223,12 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
         let mut records = Vec::new();
         let mut generation = 0;
         for entry in run {
-            let (record, stamped) =
-                record_from_entry::<Types, Codec>(&Codec, entry, 1_700_000_000)?;
+            let (record, stamped) = record_from_entry::<Types, Codec>(
+                &Codec,
+                entry,
+                entry.log_id.index(),
+                1_700_000_000,
+            )?;
             generation = stamped;
             records.push(record);
         }

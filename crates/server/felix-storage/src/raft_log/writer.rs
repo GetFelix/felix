@@ -247,6 +247,8 @@ where
             ..Batch::default()
         };
         let mut next = None;
+        // The base offset of the next entry in this append.
+        let mut base = None;
         let mut last = None;
         // Proposers waiting to hear where their entry was written.
         let mut tokens = Vec::new();
@@ -269,7 +271,14 @@ where
                 )));
             }
             next = Some(index + 1);
-            let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, now)?;
+            // A conditional is decided at the offset the entry lands at,
+            // derived from the log below it as every member derives it.
+            let at = match base {
+                Some(base) => base,
+                None => first_offset(log, index)?,
+            };
+            let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
+            base = Some(log.offset_after_record(index, at, &record)?);
             let bytes = record_header
                 + record.payload.len() as u64
                 + record
@@ -328,10 +337,7 @@ where
                         )));
                     }
                     if first > tail {
-                        // The offset of the entry at `first`: its index
-                        // while a new epoch starts its offsets at its first
-                        // index.
-                        let first_offset: Offset = first;
+                        let first_offset = first_offset(log, first)?;
                         // A re-formed voter's base ends at the tail and its
                         // epoch starts at `first`: the offsets between are the
                         // re-form's gap, so the base stays readable below it.
@@ -414,6 +420,22 @@ where
             shared.tail.extend(cuts, batch.into_log_records());
             pending = Some(appended);
         }
+        // What the store took for the append must be what each entry's
+        // conditional was decided at. Every member derives these from its own
+        // log, so a store and a writer that count an entry's offsets
+        // differently would decide conditionals apart: fail the append
+        // instead, in release builds too.
+        if let (Some(last), Some(derived)) = (last, base) {
+            let stored = log.next_offset_after(last.index).map_err(io_error)?;
+            if stored != derived {
+                return Err(invalid(format!(
+                    "{}: the append through index {} ends at offset {stored}, \
+                     but its entries were decided up to {derived}",
+                    log.label(),
+                    last.index
+                )));
+            }
+        }
         timed.write(WriteTimes::of(write_began.elapsed(), &clock, backed_off));
         // Written, not yet on disk: the signal an acknowledgement that does
         // not wait for the fsync goes by.
@@ -421,11 +443,13 @@ where
         crate::hops::mark(crate::hops::Stage::Written);
         // After the position, so a proposer woken here finds it moved. A
         // write that failed returned above and dropped its tokens unresolved.
+        let mut written = Vec::with_capacity(tokens.len());
         for (token, point) in tokens {
-            token.resolve(WrittenPoint {
-                point,
-                next_offset: log.next_offset_after(point.index),
-            });
+            let next_offset = log.next_offset_after(point.index).map_err(io_error)?;
+            written.push((token, WrittenPoint { point, next_offset }));
+        }
+        for (token, point) in written {
+            token.resolve(point);
         }
 
         // A flush covers a prefix of the log, so the last batch's wait
@@ -718,6 +742,18 @@ enum GapCheck {
     Gap,
     /// Anything else, with the latest base's first index when there is one.
     Other(Option<Offset>),
+}
+
+/// The base offset of an append's first entry, at `first`. Inside the log
+/// it is where the entry before it ends. Past the tail the log starts again
+/// at `first`, and a new epoch starts its offsets at its first index.
+fn first_offset<S: RaftStore>(log: &S, first: u64) -> io::Result<Offset> {
+    if first > log.tail_index_now() {
+        return Ok(first);
+    }
+    first.checked_sub(1).map_or(Ok(0), |below| {
+        log.next_offset_after(below).map_err(io_error)
+    })
 }
 
 async fn reform_gap(dir: &std::path::Path, tail: Offset, first: Offset) -> io::Result<GapCheck> {

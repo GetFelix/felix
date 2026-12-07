@@ -29,6 +29,7 @@ use crate::segment::frame::{
 };
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
+pub(crate) use offset_runs::OffsetRuns;
 
 use crate::segment::frame::FRAME_SEGMENT_SUFFIX as SEGMENT_SUFFIX;
 const INDEX_SUFFIX: &str = ".fidx";
@@ -36,6 +37,7 @@ const INDEX_SUFFIX: &str = ".fidx";
 pub use crate::segment::frame::offset_after;
 
 mod mark;
+mod offset_runs;
 pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
 
 /// How a [`FrameLog`] lays out its segments.
@@ -99,13 +101,6 @@ pub struct LastEntry {
     pub generation: u64,
 }
 
-/// How far behind the tail writeback stops, so it never holds the pages
-/// appends are still filling.
-const WRITEBACK_TAIL_GAP: u64 = 1 << 20;
-
-/// Writeback ends on a page boundary.
-const WRITEBACK_ALIGN: u64 = 4096;
-
 /// See [`FrameLog::sync_point`].
 #[derive(Debug)]
 pub struct SyncPoint {
@@ -126,27 +121,6 @@ impl SyncPoint {
     /// segment's is, so a test fault aimed at segment flushes takes it.
     pub fn sync(&self) -> std::io::Result<()> {
         crate::io::sync_data_at(crate::io::IoSite::Segment, &self.file)
-    }
-
-    /// Start writeback of the active segment, and of the segment a pending
-    /// seal retired, without waiting for it ([`crate::io::start_writeback`]).
-    /// Not a sync: nothing here may count as durable. False where the
-    /// platform cannot.
-    pub fn start_writeback(&self) -> bool {
-        let sealed = match &self.seal {
-            Some((_, file)) => crate::io::start_writeback(file, 0, 0),
-            None => true,
-        };
-        // Stop short of the tail: appends keep writing into the last pages,
-        // and a write to a page under writeback can wait for that I/O.
-        let end = self.size.saturating_sub(WRITEBACK_TAIL_GAP) & !(WRITEBACK_ALIGN - 1);
-        // Nothing that far back is fine where writeback works; elsewhere the
-        // caller falls back to a flush.
-        let active = match end {
-            0 => cfg!(target_os = "linux"),
-            end => crate::io::start_writeback(&self.file, 0, end),
-        };
-        active && sealed
     }
 
     /// The pending seal this point captured, if any.
@@ -222,6 +196,8 @@ pub struct FrameLog {
     last: Option<LastEntry>,
     /// The base offset the next entry must carry.
     next_offset: Offset,
+    /// The base offsets of the entries from some index up to the tail.
+    offsets: OffsetRuns,
     /// The last index a sync covered.
     synced: Option<u64>,
     /// Set when a truncation or restart failed part way; the segments in
@@ -421,6 +397,7 @@ impl FrameLog {
             Some(h) if h.index + 1 == log.active.next_index() => derived(&h)?,
             _ => log.active.header().base_offset,
         };
+        log.offsets = OffsetRuns::starting_at(log.next_index(), log.next_offset);
         // What the open read was synced by its reopen.
         log.synced = log.last.map(|last| last.index);
         Ok(log)
@@ -435,6 +412,7 @@ impl FrameLog {
         purged: Option<u64>,
     ) -> Result<Self> {
         let next_offset = active.header().base_offset;
+        let offsets = OffsetRuns::starting_at(active.next_index(), next_offset);
         // The active segment was just created or reopened, synced either
         // way, so the mark starts exact.
         let mark = mark::MarkFile::open(dir, active_mark(&active))?;
@@ -457,6 +435,7 @@ impl FrameLog {
             purged,
             last: None,
             next_offset,
+            offsets,
             synced: None,
             poisoned: None,
             epochs: Vec::new(),
@@ -559,6 +538,49 @@ impl FrameLog {
     /// The base offset the next entry must carry.
     pub fn next_offset(&self) -> Offset {
         self.next_offset
+    }
+
+    /// The base offset of the entry at `index`, or the next offset when
+    /// `index` is the next index. `None` for an index the log does not
+    /// hold. Read from disk below what memory keeps.
+    pub fn offset_at(&self, index: u64) -> Result<Option<Offset>> {
+        if let Some(offset) = self.offsets.offset_at(index) {
+            return Ok(Some(offset));
+        }
+        if index < self.oldest_index() || index > self.next_index() {
+            return Ok(None);
+        }
+        let mut found = None;
+        self.each_base(index, index + 1, |at, base| {
+            if at == index {
+                found = Some(base);
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// The base offsets memory keeps, for a reader that does not take the
+    /// log's lock.
+    pub(crate) fn offset_runs(&self) -> &OffsetRuns {
+        &self.offsets
+    }
+
+    /// Keep the base offsets from `index` up in memory, reading the entries
+    /// below what it keeps now.
+    pub(crate) fn know_offsets_from(&mut self, index: u64) -> Result<()> {
+        let from = index.max(self.oldest_index());
+        let known = self.offsets.known_from();
+        if from >= known {
+            return Ok(());
+        }
+        // Headers only, folded into runs as they are read: with no commit
+        // to start from this walks every retained segment.
+        let mut below = None;
+        self.each_base(from, known, |index, base| {
+            OffsetRuns::collect(&mut below, index, base);
+        })?;
+        self.offsets.extend_down_with(below);
+        Ok(())
     }
 
     /// The last entry the log holds above its purged id, if any.
@@ -742,6 +764,12 @@ impl FrameLog {
         let before = self.active.size_bytes();
         self.active.append_checked(frames)?;
         self.written += self.active.size_bytes() - before;
+        for frame in frames {
+            let next = offset_after(frame.base_offset(), frame.count()).ok_or_else(|| {
+                StorageError::Unsupported("frame offsets run past the largest offset")
+            })?;
+            self.offsets.wrote(frame.index(), frame.base_offset(), next);
+        }
         self.last = Some(LastEntry {
             index: last.index(),
             generation: last.generation(),
@@ -773,6 +801,7 @@ impl FrameLog {
             let old = std::mem::replace(&mut self.active, next);
             self.sealed.push(sealed_from(&old));
             self.next_offset = first.offset;
+            self.offsets.jump(first.index, first.offset);
             return Ok(());
         }
         self.poisoned = Some(format!(
@@ -785,6 +814,7 @@ impl FrameLog {
         self.active = create_segment(&self.dir, &self.config, first)?;
         step()?;
         self.next_offset = first.offset;
+        self.offsets.jump(first.index, first.offset);
         self.poisoned = None;
         Ok(())
     }
@@ -895,6 +925,7 @@ impl FrameLog {
             renamed: false,
         });
         self.next_offset = start.offset;
+        self.offsets.jump(start.index, start.offset);
         Ok(())
     }
 
@@ -1169,6 +1200,7 @@ impl FrameLog {
             Some(h) => derived(&h)?,
             None => base,
         };
+        self.offsets.cut_to(self.next_index(), self.next_offset);
         // Sealed segments were synced whole and the cut one by its reopen.
         self.synced = self.last.map(|last| last.index);
         self.poisoned = None;
@@ -1258,6 +1290,7 @@ impl FrameLog {
             dropped.push(oldest.header.first_index);
             self.sealed.remove(0);
         }
+        self.offsets.forget_below(self.oldest_index());
         Ok(dropped)
     }
 
@@ -1308,6 +1341,7 @@ impl FrameLog {
         self.sealed.clear();
         self.last = None;
         self.next_offset = start.offset;
+        self.offsets = OffsetRuns::starting_at(start.index, start.offset);
         self.synced = None;
         self.poisoned = None;
         Ok(())
@@ -1334,6 +1368,24 @@ impl FrameLog {
             .filter(|s| s.next_index > s.header.first_index && s.next_index > index)
             .map(|s| s.header.first_index.max(index))
             .min()
+    }
+
+    /// Each held entry's index and base offset in `from..until`, from the
+    /// frame headers.
+    fn each_base(&self, from: u64, until: u64, mut each: impl FnMut(u64, Offset)) -> Result<()> {
+        self.check_usable()?;
+        let until = until.min(self.next_index());
+        for segment in self.segments() {
+            if from >= until {
+                break;
+            }
+            if segment.next_index <= from {
+                continue;
+            }
+            let reader = FrameReader::open(&segment.path, segment.header.first_index, &self.label)?;
+            reader.index_bases(segment.index, from, until, segment.end, &mut each)?;
+        }
+        Ok(())
     }
 
     fn read_from(&self, first: u64, from: u64, until: u64) -> Result<Vec<Frame>> {

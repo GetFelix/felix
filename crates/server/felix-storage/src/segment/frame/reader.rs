@@ -102,6 +102,32 @@ impl FrameReader {
         Ok(frames)
     }
 
+    /// Each frame's Raft index and base offset in `from..until`, in order,
+    /// looking no further than byte `end`. Reads verified headers only, no
+    /// bodies.
+    pub fn index_bases(
+        &self,
+        index: &FrameIndex,
+        from: u64,
+        until: u64,
+        end: u64,
+        mut each: impl FnMut(u64, Offset),
+    ) -> Result<()> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let mut position = self.start(&mut cursor, index.seek_index(from), end);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.index >= until {
+                break;
+            }
+            if header.index >= from {
+                each(header.index, header.base_offset);
+            }
+            position += header.total_len;
+        }
+        Ok(())
+    }
+
     /// Where the frame with Raft index `raft_index` starts, or `None` when
     /// no frame below byte `end` has it.
     pub fn position_of(

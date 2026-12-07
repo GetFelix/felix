@@ -124,7 +124,9 @@ impl<S: StagingStore> Staging<S> {
                     entry.log_id.index
                 )));
             }
-            let (record, generation) = record_from_entry::<C, K>(codec, entry, now)?;
+            // The staged log is a record log: one record per entry, at its
+            // index.
+            let (record, generation) = record_from_entry::<C, K>(codec, entry, index, now)?;
             if writers
                 .last()
                 .is_none_or(|run| run.generation != generation)

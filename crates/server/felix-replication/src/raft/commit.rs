@@ -37,12 +37,17 @@ const NO_RECORD: &str = "the write names no record";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Commits {
     applied: Option<LogPoint>,
-    /// The first applied entry of each term, oldest first. Terms never go
-    /// down along a log, so the entry at an index has the term of the last
-    /// start at or below it.
-    starts: VecDeque<LogPoint>,
-    /// Runs of applied entries that hold no record (a leader's blank entry,
-    /// a membership change), as `start..end`, oldest first.
+    /// One past the last offset the applied entries took: the base offset
+    /// of the next entry. Counted entry by entry from where the member
+    /// resumed, never derived from an index, which an offset need not be.
+    end: u64,
+    /// The first applied entry of each term with its base offset, oldest
+    /// first. Terms never go down along a log, so the record at an offset
+    /// has the term of the last start at or below it.
+    starts: VecDeque<(LogPoint, u64)>,
+    /// Runs of offsets taken by applied entries that hold no record (a
+    /// leader's blank entry, a membership change), as `start..end`, oldest
+    /// first.
     quiet: VecDeque<std::ops::Range<u64>>,
     /// The conditional batch the applied entries end inside, undecided until
     /// its last piece or another entry is applied. See `log::conditional`.
@@ -55,6 +60,7 @@ pub(crate) struct Commits {
 /// holds only the rest, and `resolve` reads that rest from where it begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OpenBatch {
+    /// The offset of the first piece applied.
     pub(crate) first: u64,
     /// The position the next piece must have.
     pub(crate) next: u32,
@@ -183,10 +189,10 @@ impl Drop for SkipClaim {
     }
 }
 
-/// The term of the committed entry at an index.
+/// The term of the committed entry that holds an offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TermAt {
-    /// Nothing at the index has been applied here.
+    /// Nothing at the offset has been applied here.
     Pending,
     Term(u64),
     /// Applied, but from before the terms this member remembers.
@@ -194,11 +200,14 @@ pub(crate) enum TermAt {
 }
 
 impl Commits {
-    /// A member that starts with `applied` as its last applied entry.
-    pub(crate) fn resumed(applied: Option<LogPoint>) -> Self {
+    /// A member that starts with `applied` as its last applied entry and
+    /// `end` as the offset after it. The term is known only from `end` on:
+    /// where the last applied entry's own records start is not known here.
+    pub(crate) fn resumed(applied: Option<LogPoint>, end: u64) -> Self {
         Self {
             applied,
-            starts: applied.into_iter().collect(),
+            end,
+            starts: applied.into_iter().map(|at| (at, end)).collect(),
             quiet: VecDeque::new(),
             batch: None,
         }
@@ -224,12 +233,11 @@ impl Commits {
             .map_or_else(|| self.applied_end(), |batch| batch.first)
     }
 
-    /// One past the last applied entry, for a wait on this member having
-    /// applied an index. A batch holding the read bound back must not hold
-    /// that wait.
+    /// One past the last offset the applied entries took, for a wait on
+    /// this member having applied an offset. A batch holding the read bound
+    /// back must not hold that wait.
     pub(crate) fn applied_end(&self) -> u64 {
-        self.applied
-            .map_or(0, |applied| offsets::after(applied.index))
+        self.end
     }
 
     /// The entry at `at`, holding `holds`, was applied, after every entry
@@ -248,11 +256,17 @@ impl Commits {
         quiet: &mut std::ops::Range<u64>,
         skipped: &mut Vec<(u64, u64)>,
     ) {
-        let index = at.index;
-        if self.applied.is_some_and(|applied| index <= applied.index) {
+        if self
+            .applied
+            .is_some_and(|applied| at.index <= applied.index)
+        {
             return;
         }
-        self.advance(at);
+        // Everything below is in offsets: the entry's base offset, and
+        // where the offsets it takes end.
+        let index = self.base_of(at.index);
+        self.advance(at, offsets::taken(holds));
+        let end = self.end;
         if let Some(open) = self.batch.take() {
             match holds {
                 Holds::Piece { position, len } if len == open.len && position == open.next => {
@@ -268,13 +282,11 @@ impl Commits {
                     if quiet.end == open.first && !quiet.is_empty() {
                         skipped.push((open.first, open.first - quiet.start));
                     }
-                    *quiet = index + 1..index + 1;
+                    *quiet = end..end;
                     return;
                 }
                 _ => {
-                    for piece in open.first..index {
-                        self.holds_no_record(piece);
-                    }
+                    self.holds_no_record(open.first..index);
                     if quiet.end != open.first || quiet.is_empty() {
                         quiet.start = open.first;
                     }
@@ -301,43 +313,53 @@ impl Commits {
             if quiet.end == index && !quiet.is_empty() {
                 skipped.push((index, index - quiet.start));
             }
-            *quiet = index + 1..index + 1;
+            *quiet = end..end;
         } else {
-            self.holds_no_record(index);
+            self.holds_no_record(index..end);
             if quiet.end != index {
                 quiet.start = index;
             }
-            quiet.end = index + 1;
+            quiet.end = end;
         }
     }
 
-    /// The entry at `at` was applied. Entries are applied in log order.
-    pub(crate) fn advance(&mut self, at: LogPoint) {
+    /// The entry at `at`, which took `taken` offsets, was applied. Entries
+    /// are applied in log order.
+    pub(crate) fn advance(&mut self, at: LogPoint, taken: u64) {
         if self
             .applied
             .is_some_and(|applied| at.index <= applied.index)
         {
             return;
         }
-        if self.starts.back().is_none_or(|start| start.term != at.term) {
+        self.end = self.base_of(at.index);
+        if self
+            .starts
+            .back()
+            .is_none_or(|(start, _)| start.term != at.term)
+        {
             if self.starts.len() == TERMS_KEPT {
                 self.starts.pop_front();
             }
-            self.starts.push_back(at);
+            self.starts.push_back((at, self.end));
         }
         self.applied = Some(at);
+        self.end += taken;
     }
 
-    /// The entry at `index`, just applied, holds no record.
-    pub(crate) fn holds_no_record(&mut self, index: u64) {
+    /// The offsets `taken`, just applied, hold no record.
+    pub(crate) fn holds_no_record(&mut self, taken: std::ops::Range<u64>) {
+        if taken.is_empty() {
+            return;
+        }
         match self.quiet.back_mut() {
-            Some(run) if run.end == index => run.end = index + 1,
-            Some(run) if run.end > index => {}
+            Some(run) if run.end == taken.start => run.end = taken.end,
+            Some(run) if run.end >= taken.end => {}
             _ => {
                 if self.quiet.len() == QUIET_KEPT {
                     self.quiet.pop_front();
                 }
-                self.quiet.push_back(index..index + 1);
+                self.quiet.push_back(taken);
             }
         }
     }
@@ -353,15 +375,27 @@ impl Commits {
             .map_or(end, |run| run.start)
     }
 
-    pub(crate) fn term_at(&self, index: u64) -> TermAt {
-        if self.applied.is_none_or(|applied| index > applied.index) {
+    /// The base offset of the entry at `index`, the next to apply.
+    pub(crate) fn base_of(&self, index: u64) -> u64 {
+        // Nothing applied yet: the group's first entries, whose log starts
+        // with its first offset at its first index. A member that resumes
+        // anywhere else does so from a snapshot, with `applied` set.
+        match self.applied {
+            None => self.end.max(offsets::genesis_offset(index)),
+            Some(_) => self.end,
+        }
+    }
+
+    /// The term of the applied entry that took `offset`.
+    pub(crate) fn term_at(&self, offset: u64) -> TermAt {
+        if offset >= self.end {
             return TermAt::Pending;
         }
         self.starts
             .iter()
             .rev()
-            .find(|start| start.index <= index)
-            .map_or(TermAt::Forgotten, |start| TermAt::Term(start.term))
+            .find(|(_, base)| *base <= offset)
+            .map_or(TermAt::Forgotten, |(start, _)| TermAt::Term(start.term))
     }
 }
 
@@ -381,14 +415,14 @@ pub(crate) async fn committed(
     stop: CancellationToken,
     timeout: Option<Duration>,
 ) -> Result<(), CommitError> {
-    let Some(index) = offsets::entry_below(written.end) else {
+    let Some(last) = written.end.checked_sub(1) else {
         return Err(propose::lost(NO_RECORD));
     };
     let term = written.generation;
     let reached = async {
         let term_at =
-            |commits: &Commits| Some(commits.term_at(index)).filter(|at| *at != TermAt::Pending);
-        applied.wait_for(&commits, index, term_at).await.ok()
+            |commits: &Commits| Some(commits.term_at(last)).filter(|at| *at != TermAt::Pending);
+        applied.wait_for(&commits, written.end, term_at).await.ok()
     };
     let timed_out = async {
         match timeout {

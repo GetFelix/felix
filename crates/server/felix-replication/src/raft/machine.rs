@@ -86,7 +86,7 @@ pub(crate) struct Machine {
     /// `commits` as the read bound and the commit waits see it, moved once
     /// per run of applied entries.
     published: watch::Sender<Commits>,
-    /// Woken by the applied index, beside `published`.
+    /// Woken by the applied end offset, beside `published`.
     applied: Queue<u64>,
     /// What each record of a run has below it that holds no record.
     skips: Skips,
@@ -166,9 +166,9 @@ impl Machine {
             }
         };
         let applied = state.last_applied.as_ref().map(point);
-        let commits = Commits::resumed(applied).in_batch(
-            open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), applied).await?,
-        );
+        let end = applied_end(log, applied)?;
+        let commits = Commits::resumed(applied, end)
+            .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
         let (published, watched) = watch::channel(commits.clone());
         let applied = Queue::new();
         let waiters = applied.waiters();
@@ -218,27 +218,40 @@ impl Machine {
 
     /// Wake the waiters up to what [`Self::publish`] showed.
     fn wake(&self) {
-        self.applied
-            .advance(self.commits.applied().map(|applied| applied.index));
+        // Keyed by offset: every wait on the apply is for an offset.
+        self.applied.advance(Some(self.commits.applied_end()));
     }
 }
 
-/// The conditional batch a stream shard's log holds `applied` inside, read
-/// back from the log the way a disk read resolves it. Apply keeps it in
-/// memory, so only a member that resumes at `applied` asks. `None` when
-/// the log no longer holds the entries (a purge or an install dropped
-/// them): its reads then see the rest of the batch the same way.
-async fn open_batch(
-    log: Option<&FrameStore>,
-    applied: Option<LogPoint>,
-) -> io::Result<Option<OpenBatch>> {
+/// The offset after the applied entry `applied`, asked of the log when it
+/// holds the entry or the one after it. A state machine can be ahead of its
+/// log at open (a crash between a snapshot install and the purge openraft
+/// runs at startup), and then the log's tail says nothing about the
+/// snapshot's end. The snapshot carries no offset yet, so that end comes
+/// from the index, which every member computes the same while an entry
+/// takes one offset. A log that holds the entry and cannot read it fails
+/// the open: resuming at a guessed offset would set this member apart.
+fn applied_end(log: Option<&FrameStore>, applied: Option<LogPoint>) -> io::Result<u64> {
+    let Some(at) = applied else { return Ok(0) };
+    let held = match log {
+        Some(log) => log.next_offset_after(at.index).map_err(io::Error::other)?,
+        None => None,
+    };
+    Ok(held.unwrap_or_else(|| offsets::after(at.index)))
+}
+
+/// The conditional batch a stream shard's log holds the applied entries
+/// inside, read back from the log the way a disk read resolves it. `end`
+/// is the offset after the last applied entry. Apply keeps it in memory, so
+/// only a member that resumes there asks. `None` when the log no longer
+/// holds the entries (a purge or an install dropped them): its reads then
+/// see the rest of the batch the same way.
+async fn open_batch(log: Option<&FrameStore>, end: u64) -> io::Result<Option<OpenBatch>> {
     use felix_storage::log::{AppendOnlyLog, ReadRange, RecordMark, conditional};
-    let (Some(log), Some(applied)) = (log, applied) else {
+    // The last record below `end`.
+    let (Some(log), Some(at)) = (log, end.checked_sub(1)) else {
         return Ok(None);
     };
-    let end = offsets::after(applied.index);
-    // The applied entry's record, which is the one just below `end`.
-    let at = end - 1;
     let last = log
         .read_range_with_trims(ReadRange {
             start: at.max(log.base_offset()),
@@ -1144,8 +1157,11 @@ impl Machine {
             // openraft applies entries read back from the log, where a
             // conditional publish off its offset is already a blank. Checked
             // again in case one ever reaches apply as the command.
+            // Decided at the entry's base offset, which every member counts
+            // the same from the entries below it.
+            let base = self.commits.base_of(entry.log_id.index);
             let holds = match &entry.payload {
-                EntryPayload::Normal(command) if command.holds_record_at(entry.log_id.index) => {
+                EntryPayload::Normal(command) if command.holds_record_at(base) => {
                     match command.cond {
                         Some(CondPlace { position, len }) => Holds::Piece { position, len },
                         None => Holds::Record,
@@ -1331,9 +1347,12 @@ impl Machine {
         self.report_applied();
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
-        if Commits::resumed(applied).applied_end() > self.commits.applied_end() {
-            let batch = open_batch(self.log.as_ref(), applied).await?;
-            self.commits = Commits::resumed(applied).in_batch(batch);
+        // The snapshot carries no offset yet, so its end comes from the
+        // index, as the forgotten cuts' base above does.
+        let end = applied.map_or(0, |at| offsets::after(at.index));
+        if end > self.commits.applied_end() {
+            let batch = open_batch(self.log.as_ref(), end).await?;
+            self.commits = Commits::resumed(applied, end).in_batch(batch);
             self.quiet = 0..0;
             if self.publish() {
                 self.wake();
