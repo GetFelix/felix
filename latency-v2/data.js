@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796652768222,
+  "lastUpdate": 1796671203489,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -105600,6 +105600,72 @@ window.BENCHMARK_DATA = {
             "range": "496.40",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1264.00\nmean: 1146.00\nstdev: 496.40\ncv: 43.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "692aea83f6895c24484921d6d8016854a6f3a014",
+          "message": "build(deps): bump the cargo-minor-and-patch group with 4 updates (#3754)\n\nBumps the cargo-minor-and-patch group with 4 updates: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash), [crc32fast](https://github.com/srijs/rust-crc32fast) and [zstd](https://github.com/gyscos/zstd-rs).\n\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\nUpdates `zstd` from 0.14.4 to 0.14.5\n- [Release notes](https://github.com/gyscos/zstd-rs/releases)\n- [Commits](https://github.com/gyscos/zstd-rs/compare/v0.14.4...v0.14.5)\n\n---\nupdated-dependencies:\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: zstd\n  dependency-version: 0.14.5\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-07T12:12:46-07:00",
+          "tree_id": "29437a9311dc5b981f30769471d69ab5e2f6c8ba",
+          "url": "https://github.com/GetFelix/felix/commit/692aea83f6895c24484921d6d8016854a6f3a014"
+        },
+        "date": 1796671173120,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 60,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 60.00\nmean: 60.20\nstdev: 0.84\ncv: 1.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 108,
+            "range": "2.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 108.00\nmean: 108.60\nstdev: 2.88\ncv: 2.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 138,
+            "range": "321.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 138.00\nmean: 363.20\nstdev: 321.34\ncv: 88.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 75,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 75.00\nmean: 75.00\nstdev: 0.71\ncv: 0.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 170,
+            "range": "14.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 170.00\nmean: 175.20\nstdev: 14.34\ncv: 8.19%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 340,
+            "range": "315.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 340.00\nmean: 430.20\nstdev: 315.20\ncv: 73.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
