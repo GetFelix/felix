@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796600688057,
+  "lastUpdate": 1796601873943,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82784,6 +82784,58 @@ window.BENCHMARK_DATA = {
             "range": "20995.97",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1245155.61\nmean: 1242709.90\nstdev: 20995.97\ncv: 1.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc5b76d13896cb187938e1ae30b361d3a6e863e3",
+          "message": "test(cache): the leader's commits get the usual bound in the not-leading test (#3737)\n\nThe 300 ms bound is for the refusals. A slow runner's sync can outlast it,\nand the leader's counter add then fails with quorum_timeout (main run\n47686922695, and #3713's branch before it merged).\n\nSpec-Unaffected: test-only change",
+          "timestamp": "2026-12-06T23:58:54Z",
+          "tree_id": "7972f164f6ca1cc4bb559a3907a22589687b2add",
+          "url": "https://github.com/GetFelix/felix/commit/cc5b76d13896cb187938e1ae30b361d3a6e863e3"
+        },
+        "date": 1796601873111,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 561125.6,
+            "range": "20456.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 561125.60\nmean: 564447.96\nstdev: 20456.42\ncv: 3.62%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 561125.6,
+            "range": "20456.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 561125.60\nmean: 564447.96\nstdev: 20456.42\ncv: 3.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 125666.98,
+            "range": "1330.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 125666.98\nmean: 125179.52\nstdev: 1330.48\ncv: 1.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1256669.79,
+            "range": "13304.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1256669.79\nmean: 1251795.22\nstdev: 13304.80\ncv: 1.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
