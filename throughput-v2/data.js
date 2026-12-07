@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796605591451,
+  "lastUpdate": 1796621545648,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82940,6 +82940,58 @@ window.BENCHMARK_DATA = {
             "range": "106417.39",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1763519.76\nmean: 1709465.99\nstdev: 106417.39\ncv: 6.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "409b8fa41c4752c6263494bdb4468ae108c17042",
+          "message": "publish: delete the hybrid durable claim path a Raft cluster never takes (#3738)\n\n* publish: delete the hybrid durable claim path a Raft cluster never takes (Closes #3714)\n\nA durable stream's shard always has its Raft group on the broker that\nserves it, so the lane claim, its grouping, the per-shard flush slots and\nFELIX_BROKER_PUB_FLUSH_CONCURRENCY had no caller. A durable publish whose\ngroup has closed is now refused as not served instead of written beside\nthe engine's log. The lease checks stay for in-memory shards, and their\ntests now run on an in-memory stream.\n\nSpec-Unaffected: the TLA models cover the Raft write path, which this does not touch.\n\n* publish: drop the stale flush knob from session-a, correct publish_direct docs, note the direct refusal\n\n* docs: move the await_commit citation\n\n* test(cache): run the cache durability broker on Raft groups of one\n\nSpec-Unaffected: test setup only\n\n* test(broker-service): run hand-built durable brokers on Raft groups of one\n\nThe deleted hybrid claim path was the only thing these fixtures relied on:\na durable publish with no Raft group is now refused. Each fixture starts the\ngroups the way a standalone broker does and counts offsets from where the\nlog opens.\n\nSpec-Unaffected: test setup only\n\n* test(broker-service): move shard and ack tests onto Raft groups, fix ack docs\n\nTwo-shard fixtures route by shard over Raft groups of one. A plain client is\nacked at commit with its offset on Raft, and a publish over a byte budget\nwaits and times out instead of being refused at enqueue. The tests that\nstall one shard need a per-shard commit hold a group of one cannot give, so\nthey are ignored with the reason. Docs drop the claim that\nFELIX_ACK_ON_COMMIT=0 acks a durable stream at enqueue.\n\nSpec-Unaffected: test setup and docs only\n\n* test(subscribe): end the resume test's log with a new Raft term's blank entry, not a generation start\n\nSpec-Unaffected: test-only change\n\n* docs: FELIX_ACK_ON_COMMIT only changes in-memory streams; budget tests bound the wait; link the ignored shard tests to #3744\n\nSpec-Unaffected: docs and test-only change\n\n* test(conformance): run the suite's durable streams on Raft groups of one; fix felixctl pub help\n\nA durable stream is only served by a Raft member now, so the conformance\nbrokers start a group of one and wait for its leader before the checks.\nThe enqueue-ack check moves to an in-memory stream, the only kind acked\non enqueue. felixctl pub help no longer names FELIX_ACK_ON_COMMIT for\ndurable streams.\n\nSpec-Unaffected: test harness and help text only",
+          "timestamp": "2026-12-07T05:25:00Z",
+          "tree_id": "7273a8b07869724b1905278d6ba98aad219e7725",
+          "url": "https://github.com/GetFelix/felix/commit/409b8fa41c4752c6263494bdb4468ae108c17042"
+        },
+        "date": 1796621545081,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 541717.49,
+            "range": "27600.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 541717.49\nmean: 533736.05\nstdev: 27600.13\ncv: 5.17%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 541717.49,
+            "range": "27600.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 541717.49\nmean: 533736.05\nstdev: 27600.13\ncv: 5.17%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126935.14,
+            "range": "1810.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126935.14\nmean: 127035.44\nstdev: 1810.64\ncv: 1.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1269351.36,
+            "range": "18106.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1269351.36\nmean: 1270354.41\nstdev: 18106.39\ncv: 1.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
