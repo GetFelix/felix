@@ -112,6 +112,7 @@ impl GroupConsensus for OnRaft {
         let written = Written {
             end: felix_replication::raft::offset_after(proposed.index),
             generation: proposed.term,
+            index: None,
         };
         let timeout = deadline.saturating_duration_since(Instant::now());
         // Returns once applied: the machine folds a group entry before the

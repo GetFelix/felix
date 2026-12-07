@@ -169,6 +169,8 @@ const DISCARDED: &str = "a newer leader discarded the entry";
 const STOPPED: &str = "the shard's group stopped";
 const UNKNOWN: &str = "the entry was not reported written";
 const EMPTY: &str = "the batch held no record";
+pub(crate) const NO_INDEX: &str =
+    "the write names no log entry, so it is acknowledged only at its commit";
 const WRONG_KIND: &str = "the shard's group does not take this kind of write";
 const NOT_THE_REST: &str =
     "the records are not the rest of the producer's batch, so nothing was written";
@@ -264,6 +266,7 @@ impl Span {
         Ok(Written {
             end: self.last.next_offset,
             generation: last.term,
+            index: Some(last.index),
         })
     }
 

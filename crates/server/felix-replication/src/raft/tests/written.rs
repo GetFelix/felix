@@ -431,7 +431,8 @@ impl Led {
         let group = self.group();
         let told = || {
             let from = group.reports().from(&member(broker))?;
-            (from.term == written.generation && from.index + 1 >= written.end).then_some(())
+            let index = written.index.expect("a proposed write names its entry");
+            (from.term == written.generation && from.index >= index).then_some(())
         };
         eventually(told).await;
     }
@@ -668,6 +669,48 @@ async fn a_quorum_write_is_acknowledged_once_a_majority_has_written_it() {
     drop(held);
     let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
     committed.expect("committed");
+    led.cluster.stop().await;
+}
+
+/// A member whose offsets run ahead of its indexes, as one resumed with its
+/// next offset above its next index does, writes an entry whose end offset
+/// is not one past its index. The written majority is counted at the
+/// entry's index, the mark a backup point reads is that entry, and a read
+/// waits for the write's end offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_written_majority_is_counted_at_the_entrys_index_not_its_offset() {
+    let mut led = led().await;
+    let before = led.prime().await;
+    led.cluster.committed_everywhere(0, before.end - 1).await;
+    let others = led.others();
+    let logs: Vec<FrameStore> = others
+        .iter()
+        .map(|broker| led.cluster.logs[&(broker.to_string(), 0)].clone())
+        .collect();
+    let held = futures::future::join_all(logs.iter().map(|log| log.hold_flushes())).await;
+    let written = led.propose().await;
+    let index = written.index.expect("a proposed write names its entry");
+    let ahead = Written {
+        end: written.end + 5,
+        ..written
+    };
+
+    let acked = tokio::time::timeout(Duration::from_secs(10), led.acked(ahead, AckAt::Written));
+    let acked = acked.await.expect("counted at the entry's index");
+    acked.expect("acknowledged");
+    let term = written.generation;
+    assert_eq!(
+        led.group().led_acked(),
+        Some((term, LogPoint { term, index })),
+        "the answered mark is the entry, not the index below its offset"
+    );
+
+    drop(held);
+    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    committed.expect("committed");
+    // Committed and applied through `index`, but a read still waits for the
+    // offset the write was answered at.
+    assert!(led.group().confirm_read(term).await.is_err());
     led.cluster.stop().await;
 }
 

@@ -240,6 +240,7 @@ impl GroupConsensus for GroupsOnRaft {
         let written = Written {
             end: proposed.index + 1,
             generation: proposed.term,
+            index: None,
         };
         // The deadline is on tokio's paused clock, not the system's.
         let timeout = deadline.saturating_duration_since(Instant::now().into_std());

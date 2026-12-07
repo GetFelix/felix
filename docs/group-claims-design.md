@@ -29,7 +29,7 @@ into the same `GroupTable` (`queue/table.rs`).
 
 A poll does three things in order. It confirms the term with a read index and
 waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:50` `OnRaft::fresh`, which runs
-`felix-replication/src/raft/group.rs:3647` `ReadPolicy::ReadIndex`). A poll on
+`felix-replication/src/raft/group.rs:3637` `ReadPolicy::ReadIndex`). A poll on
 a tracker current in the term this member serves skips the round and only
 waits for this member's own applies, as described under acks below. On a
 new incarnation's first hand-out it writes the creation `Advance`
@@ -476,7 +476,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 
 | Site | When | Leader-held rule |
 |---|---|---|
-| `write_held`, `queue/raft.rs:1458` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:150` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
+| `write_held`, `queue/raft.rs:1458` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:151` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
 | `write_held`, `queue/raft.rs:1484` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
 | `seek`, `queue/raft.rs:1534` `write_all` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
 | `seek`, `queue/raft.rs:1019` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |

@@ -740,6 +740,7 @@ impl RaftEngine {
                         let written = Written {
                             end: last + 1,
                             generation: term,
+                            index: None,
                         };
                         Some(self.await_commit(shard, written, timeout))
                     }
@@ -1021,6 +1022,7 @@ async fn mismatched(
     let met = Written {
         end: tail,
         generation: term,
+        index: None,
     };
     match await_commit_on(group, met).await {
         Ok(()) => ProposalFailed::refused(CommitError::OffsetMismatch { tail }),

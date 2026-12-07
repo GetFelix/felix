@@ -364,7 +364,11 @@ impl Applying {
 
     /// A write in term 2 ending at offset `end`, waiting for its commit.
     fn wait_end(&self, end: u64) -> Wait {
-        let written = Written { end, generation: 2 };
+        let written = Written {
+            end,
+            generation: 2,
+            index: None,
+        };
         Box::pin(super::super::commit::committed(
             written,
             self.published.subscribe(),
@@ -486,7 +490,8 @@ async fn a_write_whose_index_commits_under_another_term_is_refused() {
         written,
         Written {
             end: led.committed + 2,
-            generation: led.term
+            generation: led.term,
+            index: Some(led.committed + 1),
         }
     );
     let waiting = led.engine.await_commit(&shard(0), written, PATIENCE);
@@ -1286,12 +1291,58 @@ async fn a_read_after_a_lease_answer_waits_for_that_entry() {
         .admit_local_ack_of(Written {
             end: past,
             generation: led.term,
+            index: Some(past - 1),
         })
         .expect("answered on the lease");
     assert!(runtime.read_barrier(&shard(0)).await.is_err());
     assert!(
         led.engine.confirm_read(&shard(0), led.term).await.is_err(),
         "a confirmed read must wait for the answered entry too"
+    );
+    led.cluster.stop().await;
+}
+
+/// A member whose offsets run ahead of its indexes answers a write on its
+/// lease. The mark a backup point reads is the write's entry, and a read
+/// waits for the write's end offset, not for the offset after its index. A
+/// write rebuilt from an offset names no entry and is not answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_answer_is_marked_at_its_entry_and_read_at_its_offset() {
+    let mut led = led().await;
+    let runtime = led.cluster.runtime(&led.leader.broker);
+    let group = runtime.group(&shard(0)).expect("group");
+    let written = led.propose(1).await;
+    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    committed.expect("committed");
+    let index = written.index.expect("a proposed write names its entry");
+    let mut leased = false;
+    for _ in 0..50 {
+        if led.engine.admit_local_ack(&shard(0), led.term).is_ok() {
+            leased = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(leased, "the leader never held its lease");
+    assert_eq!(runtime.read_barrier(&shard(0)).await, Ok(()));
+
+    let rebuilt = Written {
+        index: None,
+        ..written
+    };
+    assert!(group.admit_local_ack_of(rebuilt).is_err());
+    let ahead = Written {
+        end: written.end + 5,
+        ..written
+    };
+    group
+        .admit_local_ack_of(ahead)
+        .expect("answered on the lease");
+    let term = led.term;
+    assert_eq!(group.led_acked(), Some((term, LogPoint { term, index })));
+    assert!(
+        runtime.read_barrier(&shard(0)).await.is_err(),
+        "a read must wait for the offset the write was answered at"
     );
     led.cluster.stop().await;
 }
