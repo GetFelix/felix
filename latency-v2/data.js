@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796605587802,
+  "lastUpdate": 1796621540947,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -105336,6 +105336,72 @@ window.BENCHMARK_DATA = {
             "range": "1115.39",
             "unit": "us",
             "extra": "trials: 5\nmedian: 301.00\nmean: 1057.60\nstdev: 1115.39\ncv: 105.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "409b8fa41c4752c6263494bdb4468ae108c17042",
+          "message": "publish: delete the hybrid durable claim path a Raft cluster never takes (#3738)\n\n* publish: delete the hybrid durable claim path a Raft cluster never takes (Closes #3714)\n\nA durable stream's shard always has its Raft group on the broker that\nserves it, so the lane claim, its grouping, the per-shard flush slots and\nFELIX_BROKER_PUB_FLUSH_CONCURRENCY had no caller. A durable publish whose\ngroup has closed is now refused as not served instead of written beside\nthe engine's log. The lease checks stay for in-memory shards, and their\ntests now run on an in-memory stream.\n\nSpec-Unaffected: the TLA models cover the Raft write path, which this does not touch.\n\n* publish: drop the stale flush knob from session-a, correct publish_direct docs, note the direct refusal\n\n* docs: move the await_commit citation\n\n* test(cache): run the cache durability broker on Raft groups of one\n\nSpec-Unaffected: test setup only\n\n* test(broker-service): run hand-built durable brokers on Raft groups of one\n\nThe deleted hybrid claim path was the only thing these fixtures relied on:\na durable publish with no Raft group is now refused. Each fixture starts the\ngroups the way a standalone broker does and counts offsets from where the\nlog opens.\n\nSpec-Unaffected: test setup only\n\n* test(broker-service): move shard and ack tests onto Raft groups, fix ack docs\n\nTwo-shard fixtures route by shard over Raft groups of one. A plain client is\nacked at commit with its offset on Raft, and a publish over a byte budget\nwaits and times out instead of being refused at enqueue. The tests that\nstall one shard need a per-shard commit hold a group of one cannot give, so\nthey are ignored with the reason. Docs drop the claim that\nFELIX_ACK_ON_COMMIT=0 acks a durable stream at enqueue.\n\nSpec-Unaffected: test setup and docs only\n\n* test(subscribe): end the resume test's log with a new Raft term's blank entry, not a generation start\n\nSpec-Unaffected: test-only change\n\n* docs: FELIX_ACK_ON_COMMIT only changes in-memory streams; budget tests bound the wait; link the ignored shard tests to #3744\n\nSpec-Unaffected: docs and test-only change\n\n* test(conformance): run the suite's durable streams on Raft groups of one; fix felixctl pub help\n\nA durable stream is only served by a Raft member now, so the conformance\nbrokers start a group of one and wait for its leader before the checks.\nThe enqueue-ack check moves to an in-memory stream, the only kind acked\non enqueue. felixctl pub help no longer names FELIX_ACK_ON_COMMIT for\ndurable streams.\n\nSpec-Unaffected: test harness and help text only",
+          "timestamp": "2026-12-07T05:25:00Z",
+          "tree_id": "7273a8b07869724b1905278d6ba98aad219e7725",
+          "url": "https://github.com/GetFelix/felix/commit/409b8fa41c4752c6263494bdb4468ae108c17042"
+        },
+        "date": 1796621507068,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.20\nstdev: 0.45\ncv: 0.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 125,
+            "range": "3.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 125.00\nmean: 126.00\nstdev: 3.16\ncv: 2.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 158,
+            "range": "947.54",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 158.00\nmean: 582.00\nstdev: 947.54\ncv: 162.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 123,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 123.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 256,
+            "range": "5.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 256.00\nmean: 257.40\nstdev: 5.03\ncv: 1.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 491,
+            "range": "332.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 491.00\nmean: 631.00\nstdev: 332.90\ncv: 52.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
