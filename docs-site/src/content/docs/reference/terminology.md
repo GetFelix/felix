@@ -397,8 +397,9 @@ Letting one fsync cover many concurrent appends. It is the main reason
 
 ### Ack on commit
 
-Whether a broker acknowledges a publish after the write (the default for
-durable streams) or as soon as it has accepted it (`FELIX_ACK_ON_COMMIT=0`). It
+Whether a broker acknowledges a publish after the write (always, for
+durable streams) or as soon as it has accepted it (in-memory streams, unless
+`FELIX_ACK_ON_COMMIT` is on). It
 is separate from [AckMode](#ackmode), which decides whether the client wants an
 acknowledgement at all.
 

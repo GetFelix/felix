@@ -256,6 +256,31 @@ pub fn wipe(root: &Path, below: &Path) -> io::Result<()> {
     tree(root)?.wipe(below)
 }
 
+/// The bytes of the file at `path` below `root`, as a read sees them, or
+/// `None` when there is none.
+///
+/// # Errors
+/// `NotFound` when `root` was not registered.
+pub fn read_file(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match tree(root)?.save(path) {
+        Ok(mut saved) => Ok(saved.remove(Path::new("")).flatten()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Replace the file at `path` below `root` with `bytes`, all of it on the
+/// device, as an operator or a failing disk would leave it on a stopped
+/// broker.
+///
+/// # Errors
+/// `NotFound` when `root` was not registered.
+pub fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let saved =
+        std::collections::BTreeMap::from([(std::path::PathBuf::new(), Some(bytes.to_vec()))]);
+    tree(root)?.restore(path, &saved)
+}
+
 /// A saved copy of a directory below a root, from [`save`].
 #[derive(Clone)]
 pub struct Saved(std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>);

@@ -61,7 +61,7 @@ serves an empty log.
 
 | Level | An ack means | Loss window |
 | --- | --- | --- |
-| `Leader` | A durable stream, by default: the shard's leader has written it to its log under the fsync policy. With `FELIX_ACK_ON_COMMIT=0`, or on an in-memory stream, the leader has queued it | Everything no majority held yet, at **any** failover (see below); with ack on accept (`FELIX_ACK_ON_COMMIT=0`), also a record still queued when the leader crashes or its lease runs out |
+| `Leader` | A durable stream: the shard's leader has written it to its log under the fsync policy. On an in-memory stream, the leader has queued it unless `FELIX_ACK_ON_COMMIT` is on | Everything no majority held yet, at **any** failover (see below); on an in-memory stream, also a record still queued when the leader crashes or its lease runs out |
 | `Quorum` | A majority of the replica set, leader included, has it durably | None within the replica set |
 
 `Quorum` waits. A publish is not acknowledged until the leader can show a
@@ -80,7 +80,7 @@ for the write rather than one that claims it failed.
 > record acknowledged during a randomized run of kills, pauses and partitions,
 > checked with the [history checker](history-checker.md).
 
-**A durable stream acknowledges after the commit unless the operator opts out.**
+**A durable stream acknowledges after its write whatever `FELIX_ACK_ON_COMMIT` says.**
 Committed means written to the stream's log and covered by its fsync policy.
 Under the default, `periodic` at 250 ms, the bytes are in the log file when the
 ack is sent, so they survive a broker crash; a machine crash or power loss can
@@ -88,8 +88,8 @@ lose the last interval, and `FELIX_DURABLE_FSYNC_MODE=on_commit` flushes to the
 device first. An in-memory stream acknowledges when the publish is queued, and
 has nothing to commit.
 
-**With `FELIX_ACK_ON_COMMIT=0` (or `ack_on_commit: false`), a `Leader` ack is
-sent when the publish is queued, before it is written.** A read right after the
+**On an in-memory stream without `FELIX_ACK_ON_COMMIT` (or with `ack_on_commit:
+false`), an ack is sent when the publish is queued, before it is written.** A read right after the
 ack may not see the record yet. The record is lost if the leader crashes before the
 write, or if its lease lapses while the record waits in the queue. The worker
 refuses that write, and has to: another broker may lead the shard by then, and
@@ -100,7 +100,7 @@ being acknowledged on enqueue, so a lapse reaches the client as
 `shard_unavailable`. A process pause that starts after the ack and outlasts the
 lease still loses the record; each such loss is counted in
 `felix_broker_acked_publishes_dropped_total` and logged. For an ack that means
-the record is written, leave the default or declare the stream `Quorum`.
+the record is written, use a durable stream.
 
 > `a_publish_admitted_near_lease_expiry_waits_for_the_write`,
 > `a_batch_admitted_near_lease_expiry_waits_for_the_write`,
@@ -109,9 +109,9 @@ the record is written, leave the default or declare the stream `Quorum`.
 An ack on accept does not make the record readable yet. A history read, a
 subscriber's replay or a consumer-group poll sent right after it can come back
 without the record, because nothing reads a record before it is written. A
-durable stream's default ack is sent after the write and has no such gap, for
+durable stream's ack is sent after the write and has no such gap, for
 a consumer-group poll as for a read ("What a reader sees of a `Quorum` stream"
-below). A client of a broker that opted out can ask for commit acks on its own
+below). A client of an in-memory stream can ask for commit acks on its own
 connections (`ClientConfig::ack_on_commit`).
 
 A commit-acked publish, which is a durable stream's by default, waits for room

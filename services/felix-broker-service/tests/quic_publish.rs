@@ -42,12 +42,16 @@ use serial_test::serial;
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
+#[path = "support/standalone.rs"]
+mod standalone;
+
 const TEST_PRIVATE_KEY: [u8; 32] = [10u8; 32];
 
 struct AuthFixture {
     tenant_id: String,
     token: String,
     auth: Arc<BrokerAuth>,
+    issuer: FelixTokenIssuer,
 }
 
 fn auth_fixture(tenant_id: &str, perms: Vec<String>) -> AuthFixture {
@@ -88,6 +92,7 @@ fn auth_fixture(tenant_id: &str, perms: Vec<String>) -> AuthFixture {
         tenant_id: tenant_id.to_string(),
         token,
         auth,
+        issuer,
     }
 }
 
@@ -130,6 +135,53 @@ fn build_client_config(cert: CertificateDer<'static>, auth: &AuthFixture) -> Res
     config.auth_tenant_id = Some(auth.tenant_id.clone());
     config.auth_token = Some(auth.token.clone());
     Ok(config)
+}
+
+/// Start `broker`'s durable shards as a standalone broker runs them, each a
+/// Raft group of one. Call it before anything registers.
+fn raft_groups(broker: &Arc<Broker>) -> Result<standalone::Standalone> {
+    standalone::Standalone::start(broker)
+}
+
+/// Wait until `stream`'s shard 0 has a leader, and return where its log
+/// stands. A Raft log opens with entries that hold no record, so the first
+/// record does not land at offset 0.
+async fn await_stream_group(
+    addr: std::net::SocketAddr,
+    cert: CertificateDer<'static>,
+    auth: &AuthFixture,
+    stream: &str,
+) -> Result<u64> {
+    await_shard_group(addr, cert, auth, stream, 0).await
+}
+
+/// [`await_stream_group`] for one shard of the stream.
+async fn await_shard_group(
+    addr: std::net::SocketAddr,
+    cert: CertificateDer<'static>,
+    auth: &AuthFixture,
+    stream: &str,
+    shard: u32,
+) -> Result<u64> {
+    let token = auth.issuer.mint(
+        &TenantId::new(&auth.tenant_id),
+        "p:probe",
+        vec![format!("stream.subscribe:stream:{}/*/*", auth.tenant_id)],
+    )?;
+    let mut config = build_client_config(cert, auth)?;
+    config.auth_token = Some(token);
+    let probe = Connection::connect(addr, "localhost", config).await?;
+    standalone::until(
+        "the stream's Raft group",
+        Duration::from_secs(30),
+        || async {
+            Ok(probe
+                .read(&auth.tenant_id, "default", stream, shard, 0, None, 1)
+                .await?
+                .next_offset)
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -926,7 +978,8 @@ async fn serve_durable_orders_with(
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker = Arc::new(Broker::new(standalone::log_cache(dir)?).with_durable_storage(storage));
+    let groups = raft_groups(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -937,6 +990,7 @@ async fn serve_durable_orders_with(
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -952,32 +1006,46 @@ async fn serve_durable_orders_with(
     let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
     tune(&mut config);
     let auth = auth_fixture("t1", vec!["stream.publish:stream:t1/*/*".to_string()]);
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
-        Arc::clone(&server),
-        Arc::clone(&broker),
+    let server_task = spawn_served(&server, &broker, &config, &auth, groups);
+    await_stream_group(addr, cert.clone(), &auth, "orders").await?;
+    Ok((broker, addr, cert, auth, config, server_task))
+}
+
+/// Serve `broker` over `server` with `groups` as its shard engine. The groups
+/// live as long as the server task.
+fn spawn_served(
+    server: &Arc<QuicServer>,
+    broker: &Arc<Broker>,
+    config: &felix_broker_service::config::BrokerConfig,
+    auth: &AuthFixture,
+    groups: standalone::Standalone,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let limit =
+        felix_broker_service::serving::quic::ConnectionLimit::new(config.max_client_connections);
+    let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(config);
+    let cluster = groups.cluster();
+    let serve = felix_broker_service::serving::quic::serve_with_shutdown(
+        Arc::clone(server),
+        Arc::clone(broker),
         config.clone(),
         Arc::clone(&auth.auth),
-    ));
-    Ok((broker, addr, cert, auth, config, server_task))
+        tokio_util::sync::CancellationToken::new(),
+        tokio_util::task::TaskTracker::new(),
+        cluster,
+        limit,
+        limits,
+    );
+    tokio::spawn(async move {
+        let _groups = groups;
+        serve.await
+    })
 }
 
 /// Every payload `t1/default/orders` holds, in order.
 async fn stored_orders(broker: &Broker) -> Result<Vec<Vec<u8>>> {
-    let resumed = broker
-        .subscribe_from(
-            "t1",
-            "default",
-            "orders",
-            0,
-            felix_wire::StartPosition::Earliest,
-        )
-        .await?;
-    anyhow::ensure!(
-        resumed.history.is_none(),
-        "the replay ring should cover the log"
-    );
-    Ok(resumed
-        .backlog
+    Ok(broker
+        .read_durable("t1", "default", "orders", 0, 0, 1 << 20)
+        .await?
         .into_iter()
         .map(|record| record.payload.to_vec())
         .collect())
@@ -1036,6 +1104,7 @@ async fn reuse_a_sequence_over_json(
     auth: &AuthFixture,
     config: &felix_broker_service::config::BrokerConfig,
 ) -> Result<Option<Message>> {
+    let base = await_stream_group(addr, cert.clone(), auth, "orders").await?;
     let client = QuicClient::bind(
         "0.0.0.0:0".parse()?,
         build_quinn_client_config(cert)?,
@@ -1089,8 +1158,8 @@ async fn reuse_a_sequence_over_json(
             first,
             Some(Message::PublishOk {
                 request_id: 2,
-                offset: Some(0)
-            })
+                offset: Some(offset)
+            }) if offset == base
         ),
         "first: {first:?}"
     );
@@ -1122,9 +1191,6 @@ async fn a_reused_sequence_is_refused_over_json() -> Result<()> {
     server_task.abort();
     Ok(())
 }
-
-#[path = "support/served_engine.rs"]
-mod served_engine;
 
 #[path = "quic_publish/pipeline.rs"]
 mod pipeline;

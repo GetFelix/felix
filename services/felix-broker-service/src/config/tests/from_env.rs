@@ -607,7 +607,6 @@ fn from_env_reads_the_admission_group_and_move_limits() {
         ("FELIX_GROUP_MAX_WAIT_MS", "1500"),
         ("FELIX_GROUP_MAX_VISIBILITY_MS", "1000"),
         ("FELIX_GROUP_MAX_IN_FLIGHT", "250"),
-        ("FELIX_BROKER_PUB_FLUSH_CONCURRENCY", "5"),
         ("FELIX_BROKER_PUBLISH_CONN_INFLIGHT_BYTES", "65536"),
         ("FELIX_BROKER_PUBLISH_CONN_TOTAL_INFLIGHT_BYTES", "131072"),
         ("FELIX_BROKER_PUBLISH_WINDOW", "17"),
@@ -636,7 +635,6 @@ fn from_env_reads_the_admission_group_and_move_limits() {
         "the ceiling is never below the visibility timeout"
     );
     assert_eq!(config.group_max_in_flight, 250);
-    assert_eq!(config.pub_flush_concurrency, 5);
     assert_eq!(config.pub_conn_inflight_bytes, 65_536);
     assert_eq!(config.pub_conn_total_inflight_bytes, Some(131_072));
     assert_eq!(config.publish_window, 17);

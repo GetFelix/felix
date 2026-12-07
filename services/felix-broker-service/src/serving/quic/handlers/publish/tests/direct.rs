@@ -6,7 +6,7 @@ use felix_storage::log::{FsyncMode, LogConfig};
 
 use super::*;
 use crate::serving::quic::handlers::publish::direct::{
-    LocalTarget, Resolution, publish_direct, resolve_publish,
+    DirectPublishError, LocalTarget, Resolution, publish_direct, resolve_publish,
 };
 use crate::shards::routing::StreamEngine;
 
@@ -57,31 +57,44 @@ async fn local(broker: &Broker, ingress: &IngressRouter) -> LocalTarget {
     }
 }
 
-/// A leader with an open fence appends and answers with the first offset.
+/// A durable stream's shard is written through its Raft group. One with no
+/// group here has closed since the publish was admitted, and nothing is
+/// written beside its log.
 #[tokio::test]
-async fn a_leader_with_an_open_fence_publishes() {
+async fn a_durable_shard_without_a_raft_group_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let broker = durable_broker(dir.path(), ConsistencyLevel::Leader).await;
     let ingress = served_ingress_for("broker-a");
-    let payloads = [Bytes::from_static(b"a"), Bytes::from_static(b"b")];
-
-    let mut first = Vec::new();
-    for _ in 0..2 {
-        let target = local(&broker, &ingress).await;
-        let offset = publish_direct(
-            &broker,
-            Some(&ingress),
-            &StreamEngine::default(),
-            target,
-            &payloads,
-            None,
-            Duration::from_secs(1),
-        )
+    let target = local(&broker, &ingress).await;
+    let before = broker
+        .cursor_tail("t1", "ns", "stream", 0)
         .await
-        .expect("published");
-        first.push(offset);
-    }
-    assert_eq!(first, [Some(0), Some(2)]);
+        .expect("tail")
+        .next_seq();
+
+    let refused = publish_direct(
+        &broker,
+        Some(&ingress),
+        &StreamEngine::default(),
+        target,
+        &[Bytes::from_static(b"a")],
+        None,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    assert!(
+        matches!(refused, Err(DirectPublishError::NotWritten(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        broker
+            .cursor_tail("t1", "ns", "stream", 0)
+            .await
+            .expect("tail")
+            .next_seq(),
+        before
+    );
 }
 
 /// A shard another broker owns is not served here, and the owner is named.

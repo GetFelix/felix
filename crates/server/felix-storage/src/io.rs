@@ -349,37 +349,6 @@ fn sync_data_unmarked(site: IoSite, file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
-/// Start writeback of `file`'s dirty pages without waiting for it, where the
-/// platform can: `sync_file_range(SYNC_FILE_RANGE_WRITE)` on Linux. It is
-/// not a sync. It forces no journal commit and no device flush, promises
-/// nothing about what is on disk, and leaves any writeback error for the
-/// next real sync to report. False where it is not available (other
-/// platforms, a file in memory), so the caller can fall back.
-#[cfg(feature = "raft")]
-pub(crate) fn start_writeback(file: &File, offset: u64, len: u64) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let Some(file) = os_file(file) else {
-            return false;
-        };
-        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
-            return false;
-        };
-        // SAFETY: `fd` is a live descriptor owned by `file` for the duration
-        // of the call; a length of 0 runs to the end of the file.
-        let rc = unsafe {
-            libc::sync_file_range(file.as_raw_fd(), offset, len, libc::SYNC_FILE_RANGE_WRITE)
-        };
-        rc == 0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, offset, len);
-        false
-    }
-}
-
 /// Flush a directory entry so a newly created or renamed file survives a crash.
 ///
 /// Creating a file makes the *file* durable only once its parent directory
