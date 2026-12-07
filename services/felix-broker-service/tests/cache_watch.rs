@@ -78,7 +78,7 @@ async fn start_snapshotting(root: &std::path::Path, every: Option<u64>) -> Resul
     let stop = CancellationToken::new();
     let writers = TaskTracker::new();
     let groups =
-        felix_broker_service::node::start_standalone_engine(&broker, every, &stop, &writers)?;
+        felix_broker_service::node::start_standalone_engine(&broker, None, every, &stop, &writers)?;
     let running = serve(
         broker,
         ClusterContext {

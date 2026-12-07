@@ -233,8 +233,8 @@ so a rolling upgrade does not trigger copies.
 
 `periodic` with `Quorum` is a middle choice: a majority holds the record in
 page cache, so only a correlated machine crash across a majority loses it,
-which zones make unlikely. `FELIX_ACK_ON_COMMIT=0` acknowledges before the
-write and can lose an acknowledged record on a crash; leave it unset.
+which zones make unlikely. A durable stream is
+always acknowledged after its write, whatever `FELIX_ACK_ON_COMMIT` says.
 
 ## Hardening checklist
 

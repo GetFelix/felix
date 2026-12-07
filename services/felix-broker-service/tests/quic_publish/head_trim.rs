@@ -12,6 +12,9 @@ struct Session {
     scratch: felix_broker_service::serving::quic::FrameScratch,
     _connection: felix_transport::QuicConnection,
     _client: QuicClient,
+    /// Where the shard's first record lands. A Raft log opens with entries
+    /// that hold no record, so offsets here are counted from it.
+    base: u64,
 }
 
 impl Session {
@@ -24,6 +27,7 @@ impl Session {
         addr: std::net::SocketAddr,
         cert: CertificateDer<'static>,
         perms: &[&str],
+        base: u64,
     ) -> Result<(Self, Option<u32>)> {
         let client = QuicClient::bind(
             "0.0.0.0:0".parse()?,
@@ -38,6 +42,7 @@ impl Session {
             scratch: felix_broker_service::serving::quic::FrameScratch::new(),
             _connection: connection,
             _client: client,
+            base,
         };
         let token = auth_fixture("t1", perms.iter().map(|perm| perm.to_string()).collect()).token;
         let mut auth = felix_wire::baseline_auth("t1", token);
@@ -102,8 +107,9 @@ impl Session {
         let ack = felix_wire::binary::decode_publish_ack(&frame)?;
         // An offset is sent only once the batch is in the log.
         anyhow::ensure!(
-            ack.error.is_none() && ack.offset == Some(0),
-            "publish acked after its write at 0: {ack:?}"
+            ack.error.is_none() && ack.offset == Some(self.base),
+            "publish acked after its write at {}: {ack:?}",
+            self.base
         );
         Ok(())
     }
@@ -114,8 +120,8 @@ impl Session {
             namespace: "default".to_string(),
             stream: "orders".to_string(),
             shard: 0,
-            before,
-            expected_offset,
+            before: self.base + before,
+            expected_offset: self.base + expected_offset,
             headers: Some(bytes::Bytes::from_static(b"holder-2")),
             request_id: 7,
         })
@@ -128,7 +134,7 @@ impl Session {
             namespace: "default".to_string(),
             stream: "orders".to_string(),
             shard: 0,
-            from,
+            from: self.base + from,
             end: None,
             max_records: 0,
             max_bytes: 0,
@@ -162,10 +168,11 @@ fn code_of(message: &Message) -> Option<(felix_wire::ErrorCode, Option<String>)>
 #[serial]
 async fn a_trim_hides_history_and_a_stale_one_is_refused() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (broker, addr, cert, _auth, _config, server_task) =
-        serve_durable_orders(dir.path()).await?;
+    let (broker, addr, cert, auth, _config, server_task) = serve_durable_orders(dir.path()).await?;
+    let base = await_stream_group(addr, cert.clone(), &auth, "orders").await?;
     broker.allow_head_trims_when(|| true);
-    let (mut session, server_hi) = Session::open(addr, cert.clone(), MANAGER).await?;
+    broker.allow_raft_head_trims_when(|| true);
+    let (mut session, server_hi) = Session::open(addr, cert.clone(), MANAGER, base).await?;
     assert!(
         server_hi.is_some_and(|hi| felix_wire::supports_feature(hi, felix_wire::FEATURE_HEAD_TRIM)),
         "the broker advertises head_trim: {server_hi:?}"
@@ -175,24 +182,25 @@ async fn a_trim_hides_history_and_a_stale_one_is_refused() -> Result<()> {
     match session.trim(5, 10).await? {
         Message::TrimOk {
             request_id: 7,
-            offset: Some(10),
-            oldest: 5,
-        } => {}
+            offset: Some(offset),
+            oldest,
+        } if offset == base + 10 && oldest == base + 5 => {}
         other => anyhow::bail!("expected trim_ok at 10, got {other:?}"),
     }
     match session.read_from(0).await? {
         Message::SubscribeCursorError {
             reason: felix_wire::CursorErrorReason::TooOld,
-            requested: 0,
-            available: 5,
+            requested,
+            available,
             trim_headers: Some(headers),
-        } => assert_eq!(&headers[..], b"holder-2"),
+        } if requested == base && available == base + 5 => assert_eq!(&headers[..], b"holder-2"),
         other => anyhow::bail!("expected too_old at 5 with the headers, got {other:?}"),
     }
     match session.read_from(5).await? {
         Message::StreamRecords { records, .. } => {
             let offsets: Vec<u64> = records.iter().map(|record| record.offset).collect();
-            assert_eq!(offsets, [5, 6, 7, 8, 9], "the trim record is not a record");
+            let expected: Vec<u64> = (5..10).map(|offset| base + offset).collect();
+            assert_eq!(offsets, expected, "the trim record is not a record");
         }
         other => anyhow::bail!("expected records from 5, got {other:?}"),
     }
@@ -201,30 +209,30 @@ async fn a_trim_hides_history_and_a_stale_one_is_refused() -> Result<()> {
     match session.trim(5, 10).await? {
         Message::PublishRefused {
             request_id: 7,
-            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail: 11 },
+            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
             ..
-        } => {}
+        } if tail == base + 11 => {}
         other => anyhow::bail!("expected offset_mismatch with tail 11, got {other:?}"),
     }
-    let (mut late, _) = Session::open(addr, cert, MANAGER).await?;
+    let (mut late, _) = Session::open(addr, cert, MANAGER, base).await?;
     match late.trim(8, 10).await? {
         Message::PublishRefused {
-            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail: 11 },
+            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
             ..
-        } => {}
+        } if tail == base + 11 => {}
         other => anyhow::bail!("expected offset_mismatch, got {other:?}"),
     }
     match late.read_from(0).await? {
-        Message::SubscribeCursorError { available: 5, .. } => {}
+        Message::SubscribeCursorError { available, .. } if available == base + 5 => {}
         other => anyhow::bail!("a refused trim moved the floor: {other:?}"),
     }
     // Each refused trim wrote nothing.
     match session.trim(5, 11).await? {
         Message::TrimOk {
             offset: None,
-            oldest: 5,
+            oldest,
             ..
-        } => {}
+        } if oldest == base + 5 => {}
         other => anyhow::bail!("expected a no-op at the tail 11, got {other:?}"),
     }
     server_task.abort();
@@ -237,17 +245,18 @@ async fn a_trim_hides_history_and_a_stale_one_is_refused() -> Result<()> {
 #[serial]
 async fn a_viewer_or_publisher_cannot_trim() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (broker, addr, cert, _auth, _config, server_task) =
-        serve_durable_orders(dir.path()).await?;
+    let (broker, addr, cert, auth, _config, server_task) = serve_durable_orders(dir.path()).await?;
+    let base = await_stream_group(addr, cert.clone(), &auth, "orders").await?;
     broker.allow_head_trims_when(|| true);
-    let (mut manager, _) = Session::open(addr, cert.clone(), MANAGER).await?;
+    broker.allow_raft_head_trims_when(|| true);
+    let (mut manager, _) = Session::open(addr, cert.clone(), MANAGER, base).await?;
     manager.publish(4).await?;
 
     for perms in [
         &["stream.subscribe:stream:t1/*/*"][..],
         &["stream.publish:stream:t1/*/*"][..],
     ] {
-        let (mut session, _) = Session::open(addr, cert.clone(), perms).await?;
+        let (mut session, _) = Session::open(addr, cert.clone(), perms, base).await?;
         let answer = session.trim(2, 4).await?;
         assert_eq!(
             code_of(&answer).map(|(code, _)| code),
@@ -265,9 +274,9 @@ async fn a_viewer_or_publisher_cannot_trim() -> Result<()> {
 
     // `stream.trim` alone is enough.
     let (mut trimmer, _) =
-        Session::open(addr, cert, &["stream.trim:stream:t1/default/orders"]).await?;
+        Session::open(addr, cert, &["stream.trim:stream:t1/default/orders"], base).await?;
     match trimmer.trim(2, 4).await? {
-        Message::TrimOk { oldest: 2, .. } => {}
+        Message::TrimOk { oldest, .. } if oldest == base + 2 => {}
         other => anyhow::bail!("expected trim_ok, got {other:?}"),
     }
     server_task.abort();
@@ -281,12 +290,14 @@ async fn a_viewer_or_publisher_cannot_trim() -> Result<()> {
 #[serial]
 async fn refusals_are_coded() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (broker, addr, cert, _auth, _config, server_task) =
-        serve_durable_orders(dir.path()).await?;
+    let (broker, addr, cert, auth, _config, server_task) = serve_durable_orders(dir.path()).await?;
+    let base = await_stream_group(addr, cert.clone(), &auth, "orders").await?;
     let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gate = Arc::clone(&enabled);
+    let raft_gate = Arc::clone(&gate);
     broker.allow_head_trims_when(move || gate.load(std::sync::atomic::Ordering::Acquire));
-    let (mut session, _) = Session::open(addr, cert.clone(), MANAGER).await?;
+    broker.allow_raft_head_trims_when(move || raft_gate.load(std::sync::atomic::Ordering::Acquire));
+    let (mut session, _) = Session::open(addr, cert.clone(), MANAGER, base).await?;
     session.publish(4).await?;
 
     let answer = session.trim(2, 4).await?;

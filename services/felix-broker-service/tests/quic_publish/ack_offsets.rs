@@ -180,13 +180,13 @@ async fn a_re_sent_idempotent_batch_reports_the_original_offset() -> Result<()> 
     Ok(())
 }
 
-/// **A client can ask for commit acks on a broker that does not give them to
-/// everyone.** With `ClientConfig::ack_on_commit` its publishes report where
-/// they landed; a client on the same broker that did not ask is answered at
-/// enqueue, with no offset, as before.
+/// **On Raft every publish is acked at commit, asked for or not.** A write is
+/// answered once its group committed it, so a client that did not set
+/// `ClientConfig::ack_on_commit` is told where its record landed too, even on
+/// a broker whose own ack settings are off.
 #[tokio::test]
 #[serial]
-async fn a_client_can_ask_for_commit_acks_on_its_own_connection() -> Result<()> {
+async fn a_client_that_did_not_ask_for_commit_acks_is_still_acked_at_commit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // Set here: the config comes from the environment, which other tests in
     // this binary leave with `FELIX_ACK_ON_COMMIT=true`.
@@ -236,8 +236,9 @@ async fn a_client_can_ask_for_commit_acks_on_its_own_connection() -> Result<()> 
         )
         .await?;
     assert_eq!(
-        offset, None,
-        "a client that did not ask was acked at enqueue"
+        offset,
+        Some(first + 2),
+        "a client that did not ask was not acked at commit"
     );
     Ok(())
 }

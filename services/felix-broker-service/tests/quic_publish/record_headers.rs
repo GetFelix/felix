@@ -21,6 +21,7 @@ struct Fixture {
     addr: std::net::SocketAddr,
     cert: CertificateDer<'static>,
     server: tokio::task::JoinHandle<Result<()>>,
+    groups: standalone::Standalone,
 }
 
 impl Fixture {
@@ -52,10 +53,11 @@ impl Fixture {
             },
         )?;
         let broker = Arc::new(
-            Broker::new(EphemeralCache::new().into())
+            Broker::new(standalone::log_cache(dir)?)
                 .with_durable_storage(storage)
                 .with_log_capacity(log_capacity)?,
         );
+        let groups = raft_groups(&broker)?;
         if accepts {
             broker.record_headers_when(|| true);
         }
@@ -73,6 +75,7 @@ impl Fixture {
                     StreamMetadata {
                         durable: true,
                         shards: 1,
+                        replication_factor: Some(1),
                         ..Default::default()
                     },
                 )
@@ -88,17 +91,30 @@ impl Fixture {
         let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
         config.ack_on_commit = true;
         let auth = auth_fixture("t1", PERMS.iter().map(|perm| perm.to_string()).collect());
-        let server = tokio::spawn(felix_broker_service::serving::quic::serve(
+        let limit = felix_broker_service::serving::quic::ConnectionLimit::new(
+            config.max_client_connections,
+        );
+        let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+        let server = tokio::spawn(felix_broker_service::serving::quic::serve_with_shutdown(
             server,
             Arc::clone(&broker),
             config,
-            auth.auth,
+            Arc::clone(&auth.auth),
+            tokio_util::sync::CancellationToken::new(),
+            tokio_util::task::TaskTracker::new(),
+            groups.cluster(),
+            limit,
+            limits,
         ));
+        for stream in ["orders", "plain"] {
+            await_stream_group(addr, cert.clone(), &auth, stream).await?;
+        }
         Ok(Self {
             broker,
             addr,
             cert,
             server,
+            groups,
         })
     }
 
@@ -111,6 +127,7 @@ impl Fixture {
     async fn stop(self) {
         self.server.abort();
         let _ = self.server.await;
+        self.groups.shutdown().await;
         self.broker
             .shutdown_storage()
             .await

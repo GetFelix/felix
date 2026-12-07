@@ -276,8 +276,7 @@ own code and are not a measure of a deployment.
   ([#1416](https://github.com/GetFelix/felix/issues/1416)).
 - **Ephemeral by default.** Nothing survives a broker restart unless the stream
   was registered with `durable: true`, which writes each record to its log
-  before acknowledging it (unless the broker runs with
-  `FELIX_ACK_ON_COMMIT=0`) and replays it afterwards. Durable storage is opt-in per
+  before acknowledging it and replays it afterwards. Durable storage is opt-in per
   stream and off unless the broker is started with `FELIX_DURABLE_STORAGE_DIR`.
   Retention is available but off by default: a stream's own `retention`, or
   the broker's `FELIX_DURABLE_RETENTION_BYTES` / `FELIX_DURABLE_RETENTION_SECONDS`
