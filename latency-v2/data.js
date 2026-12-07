@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796621540947,
+  "lastUpdate": 1796622597695,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -105402,6 +105402,72 @@ window.BENCHMARK_DATA = {
             "range": "332.90",
             "unit": "us",
             "extra": "trials: 5\nmedian: 491.00\nmean: 631.00\nstdev: 332.90\ncv: 52.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a7930203810b4ce916bb8934641d7338e875a55b",
+          "message": "replication(raft): mark an early ack at the write's entry and read it at its offset (#3359 step 4b part 2, slice 2) (#3745)\n\n* raft: count applied offsets apart from indexes, decide conditionals at the base offset\n\nFirst slice of #3359 step 4b. Values do not change: every entry still\ntakes one offset. What changes is where an offset comes from.\n\n- The commit table counts the offsets applied entries take, entry by\n  entry, from where the member resumed (asked of the log, not derived\n  from the index). The read bound, an undecided batch's bound, the quiet\n  runs and skip counts, and the term of a record are all kept in offsets.\n- The applied queue is keyed by the applied end offset. A commit wait\n  waits for its write's end offset and asks the term of the record just\n  below it; read waits (confirm_read, applied_own_term, read_barrier,\n  lease_read, cache_fresh) wait for the applied end to reach the bound,\n  no longer for an index computed as bound - 1.\n- The storage codec hook and Command::blank_at decide a conditional at\n  the entry's base offset. A resumed member knows terms only from where\n  it resumed, so a wait on the record just below is an unknown outcome\n  instead of a guess.\n\nSpec-Unaffected: offsets still equal indexes; the models that assume it\n(FelixRaftStreamPurge, FelixRaftRestore) change with the switch.\n\nRefs #3359\n\n* docs: repoint line citations moved by the offset changes\n\nSpec-Unaffected: citation line numbers and wording only.\n\nRefs #3359\n\n* raft: open the commit table at the snapshot's end when the log is behind it\n\nA state machine can be ahead of its log at open: a crash between a\nsnapshot install and openraft's startup purge. The log's tail then says\nnothing about the snapshot's end, and asking it opened the commit table\nbehind, so conditionals were decided at the wrong offset and the read\nbound lagged. FrameStore::next_offset_after now answers only when the\nlog holds the entry or the one after it; otherwise the end comes from\nthe index, which the snapshot still implies.\n\nThe offset-keyed commit wait test now resumes with offsets above\nindexes, so a wait keyed by index fails it.\n\nSpec-Unaffected: offsets still equal indexes.\n\nRefs #3359\n\n* storage(raft): find an entry's offset by index, and decide a conditional at the derived base\n\nThe frame store turned a committed or durable index into an offset from the\ngap to the tail, which holds only while every entry takes one offset. The\nframe log now keeps the base offsets from the committed index at open up to\nthe tail in memory, as runs that break only where an entry takes no offset\nor an epoch jumps, and reads the entry below that.\n\nThe writer decided a conditional at the entry's index. It now derives each\nentry's base offset from the log below it and what the store says each\nearlier entry in the append took, as every member derives it.\n\nNo value changes while every entry takes one offset.\n\nSpec-Unaffected: offsets still equal indexes on every live path; the models change with the switch.\n\nRefs #3359\n\n* storage(raft): derive kept offsets without guessing, read only headers at open\n\nA member that keeps an offset (a state machine resuming at open, the writer\ndeciding a conditional) now gets an error when its log cannot read the\nentry, instead of the oldest offset. Only reader bounds still hold back to\nthe oldest offset on a failed read. A purge between a lookup's two looks\nleaves the index below the log, as the stale-base branch does.\n\nOpen learns the base offsets below the tail from frame headers, folded into\nruns as they are read, so a log with no usable commit no longer loads every\nretained frame body into memory.\n\nThe writer fails an append whose stored end offset differs from the one its\nentries were decided up to, so a store and writer that count an entry's\noffsets differently surface before the switch.\n\nSpec-Unaffected: offsets still equal indexes on every live path; this only\nchanges how a failed or raced lookup is reported.\n\nRefs #3359\n\n* replication(raft): mark an early ack at the write's entry and read it at its offset\n\nThe written token names the offset after a write's last record, and group.rs\ntook that offset minus one as the entry's Raft index in three places: the\npoint await_quorum counts a written majority at, the lease-ack mark from\nadmit_local_ack_of, and answered_end, which turned the marked index back\ninto an offset. Once an entry can take other than one offset those name the\nwrong entry, so a write could be acknowledged on the strength of another\nentry's majority and a read could pass an answered write.\n\nWritten now carries the index of its last entry, set from the token's log\npoint by propose. A Written rebuilt from an offset has none: it can wait for\nits commit but is never acknowledged before it. The marks keep both the\nentry (for the backup point) and the end offset (for read bounds).\n\nSpec-Unaffected: offsets still equal indexes on every live path; no value changes.\n\nRefs #3359",
+          "timestamp": "2026-12-06T22:44:24-07:00",
+          "tree_id": "064fdde2f85a11a7d2ba27c23586005604b03654",
+          "url": "https://github.com/GetFelix/felix/commit/a7930203810b4ce916bb8934641d7338e875a55b"
+        },
+        "date": 1796622562741,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.00\nstdev: 0.00\ncv: 0.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 123,
+            "range": "8.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 126.60\nstdev: 8.85\ncv: 6.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 612,
+            "range": "1091.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 612.00\nmean: 885.20\nstdev: 1091.65\ncv: 123.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 120.20\nstdev: 0.45\ncv: 0.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 254,
+            "range": "7.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 254.00\nmean: 250.80\nstdev: 7.66\ncv: 3.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 347,
+            "range": "945.31",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 347.00\nmean: 844.00\nstdev: 945.31\ncv: 112.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
