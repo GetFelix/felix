@@ -150,6 +150,29 @@ async fn serve_raft(
     cert: &CertificateDer<'static>,
     streams: &[&str],
 ) -> Result<(tokio::task::JoinHandle<Result<()>>, u64)> {
+    serve_raft_shared(
+        server,
+        broker,
+        config,
+        auth,
+        Arc::new(groups),
+        cert,
+        streams,
+    )
+    .await
+}
+
+/// [`serve_raft`] for a test that keeps a handle on the groups, so it can stop
+/// them and open the directory again.
+async fn serve_raft_shared(
+    server: &Arc<QuicServer>,
+    broker: &Arc<Broker>,
+    config: felix_broker_service::config::BrokerConfig,
+    auth: &AuthFixture,
+    groups: Arc<standalone::Standalone>,
+    cert: &CertificateDer<'static>,
+    streams: &[&str],
+) -> Result<(tokio::task::JoinHandle<Result<()>>, u64)> {
     let addr = server.local_addr()?;
     let limit =
         felix_broker_service::serving::quic::ConnectionLimit::new(config.max_client_connections);
@@ -567,8 +590,17 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
             "stream.subscribe:stream:t1/*/*".to_string(),
         ],
     );
-    let (server_task, base) =
-        serve_raft(&server, &broker, config, &auth, groups, &cert, &["orders"]).await?;
+    let groups = Arc::new(groups);
+    let (server_task, base) = serve_raft_shared(
+        &server,
+        &broker,
+        config,
+        &auth,
+        Arc::clone(&groups),
+        &cert,
+        &["orders"],
+    )
+    .await?;
 
     const TOTAL: usize = 40;
     let client =
@@ -670,14 +702,74 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
     assert_eq!(latest.live_offset(), Some(base + TOTAL as u64));
     drop(latest);
 
-    // A new leader's generation-start records end the log. They are never
-    // delivered, so `Latest` joins before them: a client reading history up
-    // to `live_offset - 1` stops at the last event instead of waiting.
-    for generation in [2, 3] {
-        broker
-            .append_generation_start("t1", "default", "orders", 0, generation)
-            .await?;
-    }
+    // A restarted broker's new Raft term opens with an entry that holds no
+    // record, at the end of the log. It is never delivered, so `Latest` joins
+    // before it: a client reading history up to `live_offset - 1` stops at the
+    // last event instead of waiting.
+    let last_record_tail = base + TOTAL as u64;
+    drop(resumed);
+    drop(client2);
+    drop(publisher);
+    drop(client);
+    server_task.abort();
+    let _ = server_task.await;
+    drop(server);
+    groups.shutdown().await;
+    drop(groups);
+    broker.shutdown_storage().await?;
+    drop(broker);
+
+    let storage = felix_broker::DurableStorage::open(
+        dir.path(),
+        felix_storage::log::LogConfig {
+            segment_size_bytes: 4 * 1024,
+            index_spacing_bytes: 256,
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            ..Default::default()
+        },
+    )?;
+    let broker = Arc::new(
+        Broker::new(standalone::log_cache(dir.path())?)
+            .with_durable_storage(storage)
+            .with_log_capacity(4)?,
+    );
+    let groups = Arc::new(standalone::Standalone::start(&broker)?);
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "default").await?;
+    broker
+        .register_stream(
+            "t1",
+            "default",
+            "orders",
+            StreamMetadata {
+                durable: true,
+                shards: 1,
+                replication_factor: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let (server_config, cert) = build_server_config()?;
+    let server = Arc::new(QuicServer::bind(
+        "127.0.0.1:0".parse()?,
+        server_config,
+        TransportConfig::default(),
+    )?);
+    let addr = server.local_addr()?;
+    let config = felix_broker_service::config::BrokerConfig::from_env()?;
+    let (server_task, _) = serve_raft_shared(
+        &server,
+        &broker,
+        config,
+        &auth,
+        Arc::clone(&groups),
+        &cert,
+        &["orders"],
+    )
+    .await?;
+    let client2 = Connection::connect(addr, "localhost", build_client_config(cert, &auth)?).await?;
+    let publisher = client2.publisher().await?;
     let mut latest = client2
         .subscribe_from(
             "t1",
@@ -686,8 +778,8 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
             Some(felix_client::StartPosition::Latest),
         )
         .await?;
-    assert_eq!(latest.start_offset(), Some(TOTAL as u64));
-    assert_eq!(latest.live_offset(), Some(TOTAL as u64));
+    assert_eq!(latest.start_offset(), Some(last_record_tail));
+    assert_eq!(latest.live_offset(), Some(last_record_tail));
     publisher
         .publish(
             "t1",
@@ -701,7 +793,9 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
         .await??
         .expect("the next event");
     let offset = event.offset.expect("offset");
-    assert_eq!((offset, event.skipped_before), (TOTAL as u64 + 2, 2));
+    let blanks = offset - last_record_tail;
+    assert!(blanks >= 1, "the new term's entry takes an offset");
+    assert_eq!(event.skipped_before, blanks);
     let previous = latest.start_offset().expect("start") - 1;
     assert_eq!(
         offset - previous - 1 - event.skipped_before,
@@ -710,7 +804,6 @@ async fn quic_subscribe_resumes_from_a_checkpointed_offset() -> Result<()> {
     );
 
     drop(latest);
-    drop(resumed);
     server_task.abort();
     Ok(())
 }
