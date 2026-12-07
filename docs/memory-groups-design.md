@@ -117,7 +117,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 
 Every write path that reaches the fence is refused once the lease has lapsed
 (`shards/routing.rs:224` `require_lease`). The lease is bound to the
-ingress router at startup (`felix-broker-service/src/node.rs:261` `bind_lease`),
+ingress router at startup (`felix-broker-service/src/node.rs:268` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
@@ -741,8 +741,8 @@ and group order can differ between lanes. Three things lose an acknowledged reco
 today: the owner dies or restarts; the subscriber's queue overflows (dropped
 silently, as documented); or the owner's lease lapses, or a release arrives,
 after the answer and before the fanout reached a subscriber, which ends that
-subscription with the reason. `FELIX_ACK_ON_COMMIT=0` still answers before the
-write, and such an answer can be for a write that is then refused.
+subscription with the reason. An in-memory stream's answer comes before the
+write unless `FELIX_ACK_ON_COMMIT` is on, and can be for a write that is then refused.
 
 **Can records be reordered?** Within one group, not once step 5 fans out
 from the group's apply: every subscriber then sees log order. Until then

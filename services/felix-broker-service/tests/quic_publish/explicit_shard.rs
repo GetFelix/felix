@@ -48,18 +48,23 @@ async fn a_publish_to_a_named_shard_lands_there() -> Result<()> {
             AckMode::PerMessage,
         )
         .await?;
-    // The conditional publish counts the shard's own tail: two records.
+    // The conditional publish counts the shard's own tail: where its log
+    // opened, and two records.
+    let tail = fixture.bases[1] + 2;
     let written = client
-        .publish_if_on_shard(TENANT, NAMESPACE, STREAM, 1, vec![b"three".to_vec()], 2)
+        .publish_if_on_shard(TENANT, NAMESPACE, STREAM, 1, vec![b"three".to_vec()], tail)
         .await?;
     assert_eq!(
         written,
-        felix_client::ConditionalWrite::Written { offset: 2 }
+        felix_client::ConditionalWrite::Written { offset: tail }
     );
     let stale = client
-        .publish_if_on_shard(TENANT, NAMESPACE, STREAM, 1, vec![b"late".to_vec()], 2)
+        .publish_if_on_shard(TENANT, NAMESPACE, STREAM, 1, vec![b"late".to_vec()], tail)
         .await?;
-    assert_eq!(stale, felix_client::ConditionalWrite::Refused { tail: 3 });
+    assert_eq!(
+        stale,
+        felix_client::ConditionalWrite::Refused { tail: tail + 1 }
+    );
 
     let cluster =
         felix_client::Client::connect(&[fixture.addr], "localhost", fixture.client_config()?)
@@ -75,7 +80,7 @@ async fn a_publish_to_a_named_shard_lands_there() -> Result<()> {
         )
         .await?;
 
-    assert_eq!(first, Some(0));
+    assert_eq!(first, Some(fixture.bases[1]));
     assert_eq!(
         payloads_on(&fixture, 1).await?,
         ["one", "two", "three", "four"]

@@ -33,6 +33,8 @@ use quinn::ClientConfig as QuinnClientConfig;
 use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 const PRIVATE_KEY: [u8; 32] = [11u8; 32];
 const KID: &str = "k1";
@@ -40,6 +42,9 @@ const TENANT: &str = "t1";
 const NS: &str = "default";
 const CACHE: &str = "sessions";
 const QUEUE: &str = "jobs";
+
+#[path = "support/standalone.rs"]
+mod standalone;
 
 /// What each user may do: its own feed, its own keys in the shared cache, and
 /// its own group on the shared queue.
@@ -59,6 +64,7 @@ struct Running {
     cert: CertificateDer<'static>,
     issuer: FelixTokenIssuer,
     task: tokio::task::JoinHandle<Result<()>>,
+    _groups: standalone::Standalone,
     _dir: tempfile::TempDir,
 }
 
@@ -96,10 +102,21 @@ impl Running {
                     3,
                 ),
         ));
+        // Every shard runs as a Raft group of one, as a standalone broker
+        // runs them.
+        let groups = standalone::Standalone::start(&broker)?;
         broker.register_tenant(TENANT).await?;
         broker.register_namespace(TENANT, NS).await?;
         broker
-            .register_cache(TENANT, NS, CACHE, CacheMetadata::default())
+            .register_cache(
+                TENANT,
+                NS,
+                CACHE,
+                CacheMetadata {
+                    replication_factor: Some(1),
+                    ..CacheMetadata::default()
+                },
+            )
             .await?;
         for stream in ["alice-feed", "bob-feed", "carol-feed", QUEUE] {
             broker
@@ -110,6 +127,7 @@ impl Running {
                     StreamMetadata {
                         durable: true,
                         shards: 1,
+                        replication_factor: Some(1),
                         ..Default::default()
                     },
                 )
@@ -165,14 +183,62 @@ impl Running {
             TransportConfig::default(),
         )?);
         let addr = server.local_addr()?;
-        let task = tokio::spawn(quic::serve(server, broker, config, auth));
-        Ok(Self {
+        let limit = quic::ConnectionLimit::new(config.max_client_connections);
+        let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+        let task = tokio::spawn(quic::serve_with_shutdown(
+            server,
+            broker,
+            config,
+            auth,
+            CancellationToken::new(),
+            TaskTracker::new(),
+            groups.cluster(),
+            limit,
+            limits,
+        ));
+        let running = Self {
             addr,
             cert: cert_der,
             issuer,
             task,
+            _groups: groups,
             _dir: dir,
+        };
+        running.until_the_groups_serve().await?;
+        Ok(running)
+    }
+
+    /// Until the cache and every stream have a leader: before that the broker
+    /// refuses their operations as retryable, as it does at startup.
+    async fn until_the_groups_serve(&self) -> Result<()> {
+        let probe = self.issuer.mint(
+            &TenantId::new(TENANT),
+            "probe",
+            vec![
+                format!("stream.subscribe:stream:{TENANT}/{NS}/*"),
+                format!("cache.read:cache:{TENANT}/{NS}/{CACHE}/*"),
+            ],
+        )?;
+        let gateway = self.gateway().await?;
+        let probe = gateway.with_identity_token(TENANT, probe).await?;
+        let wait = Duration::from_secs(30);
+        standalone::until("the cache's Raft group", wait, || async {
+            probe
+                .cache_get(TENANT, NS, CACHE, "probe")
+                .await
+                .map(|_| ())
         })
+        .await?;
+        for stream in ["alice-feed", "bob-feed", "carol-feed", QUEUE] {
+            standalone::until("a stream's Raft group", wait, || async {
+                probe
+                    .read(TENANT, NS, stream, 0, 0, None, 1)
+                    .await
+                    .map(|_| ())
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     fn token(&self, user: &str) -> Result<String> {
@@ -553,8 +619,14 @@ const IDENTITY_BUDGET: usize = 64 * KIB;
 /// quarter of another.
 const CONN_CEILING: usize = 80 * KIB;
 const CHUNK: usize = 16 * KIB;
-const OWN_BUDGET_REFUSAL: &str = "publish ingress per-connection byte budget exhausted";
-const CEILING_REFUSAL: &str = "across identities";
+/// What a publish over a budget is answered with: it waits for room, and gives
+/// up after the queue wait. The answer does not say which budget it was over,
+/// so the tests tell them apart by what else on the connection still gets
+/// through, and by how long it takes.
+const OVER_BUDGET: &str = "publish admission timed out";
+/// The queue wait the budget tests set. A publish with room is answered in far
+/// less; one without waits all of it.
+const QUEUE_WAIT: Duration = Duration::from_millis(300);
 
 /// A broker and one gateway connection on which alice holds her whole
 /// publish byte budget and keeps holding it.
@@ -563,14 +635,14 @@ const CEILING_REFUSAL: &str = "across identities";
 /// queue. Alice's subscriber never reads and every queue on the way to it
 /// blocks when full, so her stream's flushes stall in fanout, its flush
 /// slots run out, and her later publishes stay queued with their bytes held.
-/// Publishes are acknowledged on enqueue (`FELIX_ACK_ON_COMMIT=0`), so each
-/// refusal is the admission check answering, immediately.
+/// Raft acknowledges a publish at commit, so one over budget waits for room
+/// and is refused when the short queue wait set here runs out.
 async fn alice_at_her_byte_budget()
 -> Result<(Running, Connection, Connection, Connection, Subscription)> {
     let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
     config.pub_conn_inflight_bytes = IDENTITY_BUDGET;
     config.pub_conn_total_inflight_bytes = Some(CONN_CEILING);
-    config.ack_durable_on_commit = false;
+    config.publish_queue_wait_timeout_ms = QUEUE_WAIT.as_millis() as u64;
     config.subscriber_lane_queue_depth = 1;
     config.subscriber_lane_queue_policy = felix_broker::SubQueuePolicy::Block;
     let running = Running::start_tuned(config, |broker| {
@@ -579,7 +651,6 @@ async fn alice_at_her_byte_budget()
     .await?;
     let gateway = running
         .gateway_with(|config| {
-            config.ack_on_commit = false;
             // One publish connection, so alice and bob share its budgets.
             config.publish_conn_pool = 1;
             config.event_conn_pool = 1;
@@ -605,7 +676,7 @@ async fn alice_at_her_byte_budget()
             Err(err) => {
                 let err = format!("{err:#}");
                 anyhow::ensure!(
-                    err.contains(OWN_BUDGET_REFUSAL) && !err.contains(CEILING_REFUSAL),
+                    err.contains(OVER_BUDGET),
                     "alice was refused by something other than her own budget: {err}"
                 );
                 // Refused for a moment while her queue drained is not the
@@ -633,7 +704,15 @@ async fn publish_bytes(client: &Connection, stream: &str, len: usize) -> Result<
 async fn one_user_at_the_publish_byte_budget_leaves_the_others_room() -> Result<()> {
     let (_running, gateway, _alice, bob, _stalled) = alice_at_her_byte_budget().await?;
     let held = gateway.connection_count();
+    // Alice is stuck behind her own budget, not the ceiling: the ceiling
+    // still has room for bob, and he is answered without waiting.
+    let started = tokio::time::Instant::now();
     publish_bytes(&bob, "bob-feed", CHUNK).await?;
+    assert!(
+        started.elapsed() < QUEUE_WAIT / 3,
+        "bob waited {:?} for room his budget has",
+        started.elapsed()
+    );
     assert_eq!(gateway.connection_count(), held, "bob published elsewhere");
     Ok(())
 }
@@ -646,15 +725,22 @@ async fn the_connection_ceiling_bounds_the_users_together() -> Result<()> {
     let (_running, _gateway, _alice, bob, _stalled) = alice_at_her_byte_budget().await?;
     // Alice's 64 KiB plus 32 KiB passes the 80 KiB ceiling, and is half of
     // bob's own budget.
+    // His own budget has room for it, so only the ceiling can have held it:
+    // it waited out the whole queue wait before it was refused.
+    let started = tokio::time::Instant::now();
     let refused = publish_bytes(&bob, "bob-feed", 2 * CHUNK)
         .await
         .err()
         .context("bob went past the connection's ceiling")?;
-    assert!(
-        format!("{refused:#}").contains(CEILING_REFUSAL),
-        "{refused:#}"
-    );
-    // What is left under the ceiling is still his.
+    assert!(format!("{refused:#}").contains(OVER_BUDGET), "{refused:#}");
+    assert!(started.elapsed() >= QUEUE_WAIT, "{:?}", started.elapsed());
+    // What is left under the ceiling is still his, and is answered at once.
+    let started = tokio::time::Instant::now();
     publish_bytes(&bob, "bob-feed", CHUNK).await?;
+    assert!(
+        started.elapsed() < QUEUE_WAIT / 3,
+        "bob waited {:?} for room under the ceiling",
+        started.elapsed()
+    );
     Ok(())
 }

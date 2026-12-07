@@ -25,7 +25,8 @@ pub(super) async fn serve_orders(
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker = Arc::new(Broker::new(standalone::log_cache(dir)?).with_durable_storage(storage));
+    let groups = raft_groups(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -36,6 +37,7 @@ pub(super) async fn serve_orders(
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -50,12 +52,8 @@ pub(super) async fn serve_orders(
     let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
     configure(&mut config);
     let auth = auth_fixture("t1", vec!["stream.publish:stream:t1/*/*".to_string()]);
-    tokio::spawn(felix_broker_service::serving::quic::serve(
-        server,
-        Arc::clone(&broker),
-        config.clone(),
-        Arc::clone(&auth.auth),
-    ));
+    spawn_served(&server, &broker, &config, &auth, groups);
+    await_stream_group(addr, cert.clone(), &auth, "orders").await?;
     Ok((broker, addr, cert, auth, config))
 }
 

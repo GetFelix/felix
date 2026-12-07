@@ -1,4 +1,4 @@
-//! A durable publish claimed through the worker under the lease, whose lease
+//! An in-memory publish written through the worker under the lease, whose lease
 //! lapses before the answer. A successor may own the shard without it, so
 //! the publisher hears that the outcome is unknown.
 
@@ -6,13 +6,13 @@ use tokio::sync::oneshot;
 
 use crate::config::BrokerConfig;
 use crate::serving::quic::ClusterContext;
-use crate::test_support::leader::{self, DURABLE, Leader, NAMESPACE, TENANT};
+use crate::test_support::leader::{self, EPHEMERAL, Leader, NAMESPACE, TENANT};
 
 use super::*;
 
 #[tokio::test]
-async fn a_claimed_publish_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
-    let leader = Leader::start_admitting_every_shard().await;
+async fn an_in_memory_publish_whose_lease_lapses_before_the_answer_is_not_acknowledged() {
+    let leader = Leader::start().await;
     let _lease = leader.hold_lease();
     let ctx = build_publish_context(
         Arc::clone(&leader.broker),
@@ -26,13 +26,10 @@ async fn a_claimed_publish_whose_lease_lapses_before_the_answer_is_not_acknowled
     );
     let handle = leader
         .broker
-        .resolve_stream_handle(TENANT, NAMESPACE, DURABLE, 0)
+        .resolve_stream_handle(TENANT, NAMESPACE, EPHEMERAL, 0)
         .await
         .expect("handle");
-    assert!(
-        handle.is_durable(),
-        "the claim path takes durable publishes"
-    );
+    assert!(!handle.is_durable());
     leader.ingress.lapse_lease_at_answer();
 
     let (response, answer) = oneshot::channel();
@@ -41,7 +38,7 @@ async fn a_claimed_publish_whose_lease_lapses_before_the_answer_is_not_acknowled
             headers: None,
             target: PublishTarget::Resolved {
                 handle,
-                shard: Some(leader::stream_key(DURABLE)),
+                shard: Some(leader::stream_key(EPHEMERAL)),
                 generation: leader::GENERATION,
             },
             payloads: vec![Bytes::from_static(b"late")],

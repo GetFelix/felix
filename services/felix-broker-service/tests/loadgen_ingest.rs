@@ -21,7 +21,6 @@ use felix_broker::{Broker, StreamMetadata};
 use felix_broker_service::serving::auth::{BrokerAuth, ControlPlaneKeyStore};
 use felix_client::ClientConfig;
 use felix_loadgen::{Common, IngestOptions, Scenario};
-use felix_storage::EphemeralCache;
 use felix_transport::{QuicServer, TransportConfig};
 use jsonwebtoken::Algorithm;
 use quinn::ClientConfig as QuinnClientConfig;
@@ -29,6 +28,11 @@ use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serial_test::serial;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+#[path = "support/standalone.rs"]
+mod standalone;
 
 const TEST_PRIVATE_KEY: [u8; 32] = [9u8; 32];
 
@@ -140,7 +144,10 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
             ..Default::default()
         },
     )?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    // The stream runs as a Raft group of one, as a standalone broker runs it.
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
@@ -151,6 +158,7 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
             StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -164,13 +172,46 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
     )?);
     let addr = server.local_addr()?;
     let config = felix_broker_service::config::BrokerConfig::from_env()?;
-    let auth = auth_fixture("t1", vec!["stream.publish:stream:t1/*/*".to_string()]);
-    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve(
+    let auth = auth_fixture(
+        "t1",
+        vec![
+            "stream.publish:stream:t1/*/*".to_string(),
+            "stream.subscribe:stream:t1/*/*".to_string(),
+        ],
+    );
+    let limit =
+        felix_broker_service::serving::quic::ConnectionLimit::new(config.max_client_connections);
+    let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+    let server_task = tokio::spawn(felix_broker_service::serving::quic::serve_with_shutdown(
         Arc::clone(&server),
         Arc::clone(&broker),
         config,
         Arc::clone(&auth.auth),
+        CancellationToken::new(),
+        TaskTracker::new(),
+        groups.cluster(),
+        limit,
+        limits,
     ));
+    // A Raft log opens with entries that hold no record, so the run's records
+    // are counted from where the tail stands once the group leads.
+    let probe = felix_client::Connection::connect(
+        addr,
+        "localhost",
+        build_client_config(cert.clone(), &auth)?,
+    )
+    .await?;
+    let opening_tail = standalone::until(
+        "the stream's Raft group",
+        Duration::from_secs(30),
+        || async {
+            Ok(probe
+                .read("t1", "default", "orders", 0, 0, None, 1)
+                .await?
+                .next_offset)
+        },
+    )
+    .await?;
 
     let mut common = Common::new(
         vec![addr],
@@ -214,7 +255,7 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let accepted = tail - PREFLIGHT_RECORDS;
+    let accepted = tail - opening_tail - PREFLIGHT_RECORDS;
     let payload = result["payload_bytes"].as_u64().expect("payload_bytes");
     assert_eq!(
         published * payload,
@@ -226,5 +267,7 @@ async fn fire_and_forget_ingest_publishes_exactly_what_the_broker_accepts() -> R
     assert!(result["finish_ms"].is_number(), "{result}");
 
     server_task.abort();
+    let _ = server_task.await;
+    groups.shutdown().await;
     Ok(())
 }

@@ -2162,13 +2162,13 @@ records can lie between the part written before the cut and the rest. See
 
 An ack carries an offset only if the broker sent it after the batch was
 written. The broker leaves the bit off when it has no offset to give: the stream
-has no log, or the broker acknowledged the batch when it was queued. It does
-that only for a `Leader` stream whose shard it owns when the stream is in
-memory, or the broker runs with `FELIX_ACK_ON_COMMIT` off, and not when the publish was admitted too close to the end of
-the shard's lease (see `docs/semantics.md`). Every other acked publish is
-answered after the write and carries its offset:
+is in memory and its shard is owned by this broker, so the batch was
+acknowledged when it was queued, unless `FELIX_ACK_ON_COMMIT` is on or the
+publish was admitted too close to the end of the shard's lease (see
+`docs/semantics.md`). Every other acked publish is answered after the write and
+carries its offset:
 
-- on a durable stream, unless the broker runs with `FELIX_ACK_ON_COMMIT` off;
+- on a durable stream, whatever `FELIX_ACK_ON_COMMIT` says;
 - with `FELIX_ACK_ON_COMMIT` on, on any stream;
 - on a `Quorum` stream, once a majority holds the batch, at the offset it was
   committed at;
@@ -2178,11 +2178,9 @@ answered after the write and carries its offset:
   with the offset the owner wrote it at when the owner is recent enough to say
   (see `FORWARD_OFFSETS` in `docs/internal-protocol.md`).
 
-So whether an ack has an offset depends on the ack, not on the stream. With
-`FELIX_ACK_ON_COMMIT` off, the same publish to the same stream comes back
-without an offset from the shard's owner and with one through a broker that
-forwards it. A client that needs the offset of every record publishes
-idempotently, or needs brokers that do not run with it off.
+So whether an ack has an offset depends on the stream and the broker. An
+in-memory stream's publish comes back without an offset from the shard's owner
+and with one through a broker that forwards it.
 
 The broker never makes up an offset for a batch it has only queued. A queued
 batch has no offset yet: offsets are taken when the batch is appended. And
