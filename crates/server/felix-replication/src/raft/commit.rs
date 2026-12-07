@@ -414,7 +414,8 @@ impl Commits {
 /// Wait until the record just below `written.end` is committed as the entry
 /// `written.generation` wrote there. A write that names its entry is
 /// checked at that entry: an entry that takes no offset has no record below
-/// its end.
+/// its end. Its `end` then only orders the wakeups, and 0 wakes it on every
+/// advance, for a caller that cannot know the end before the commit.
 ///
 /// The commit index passing the offset is not enough: a leader deposed
 /// before its entry reached a majority has the offset taken by the next
@@ -429,8 +430,10 @@ pub(crate) async fn committed(
     stop: CancellationToken,
     timeout: Option<Duration>,
 ) -> Result<(), CommitError> {
-    let Some(last) = written.end.checked_sub(1) else {
-        return Err(propose::lost(NO_RECORD));
+    let last = match (written.end.checked_sub(1), written.index) {
+        (Some(last), _) => last,
+        (None, Some(_)) => 0,
+        (None, None) => return Err(propose::lost(NO_RECORD)),
     };
     let term = written.generation;
     let reached = async {

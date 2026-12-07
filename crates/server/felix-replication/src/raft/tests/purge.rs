@@ -592,23 +592,57 @@ async fn a_restart_over_an_installed_snapshot_resumes_at_its_offset() {
 }
 
 /// **A refused conditional write names the offset after the entry it met,
-/// read from the log, and waits for that entry.** On a log whose offsets
-/// run behind its indexes, the leader ending at entry 11 has its next offset
-/// at 6; one past the index, 12, would send the publisher past records.
+/// read from the log once that entry commits.** On a log whose offsets run
+/// behind its indexes, the leader ending at entry 11 has its next offset at
+/// 6; one past the index, 12, would send the publisher past records.
+/// openraft refuses against entries still queued for the log, so entry 15
+/// is not in it when the refusal arrives and reaches it before the commit
+/// does: read before the commit, its end is unknown and the refusal would
+/// be answered as unsettled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
+    use crate::engine::CommitError;
     use crate::raft::commit::Commits;
-    use crate::raft::deliver::mismatch_met;
+    use crate::raft::deliver::{mismatch_wait, settle_mismatch};
+    use felix_storage::log::{AppendRecord, RecordMark};
     let dir = tempfile::tempdir().expect("dir");
     let log = behind_its_indexes(dir.path()).await;
     let none = Commits::default();
-    let met = mismatch_met(Some(|index| end_after(&log, &none, index)), 3, 12).expect("met");
-    assert_eq!((met.end, met.index, met.generation), (6, Some(11), 3));
+    let wait = mismatch_wait(true, 3, 12).expect("met");
+    assert_eq!((wait.end, wait.index, wait.generation), (0, Some(11), 3));
+    let end_of = |index| end_after(&log, &none, index);
+    let settled = settle_mismatch(async { Ok(()) }, Some(end_of), 12).await;
+    assert_eq!(settled.expect("settled"), 6);
+
+    assert_eq!(
+        end_after(&log, &none, 15),
+        None,
+        "queued, not yet in the log"
+    );
+    let commit = async {
+        let record = AppendRecord {
+            payload: Bytes::from_static(b"r"),
+            timestamp_micros: 1,
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        };
+        log.append_for_tests(14, vec![record.clone(), record], 1)
+            .await
+            .expect("append");
+        Ok(())
+    };
+    let settled = settle_mismatch(commit, Some(end_of), 16).await;
+    assert_eq!(settled.expect("read after the commit"), 10);
+
     // A log that cannot say leaves the refusal unsettled.
-    assert!(mismatch_met(Some(|index| end_after(&log, &none, index)), 3, 31).is_none());
+    let unread = settle_mismatch(async { Ok(()) }, Some(end_of), 31).await;
+    assert!(matches!(unread, Err(CommitError::NotAppended { .. })));
     // A memory group counts in indexes.
-    let memory = mismatch_met(None::<fn(u64) -> Option<u64>>, 3, 12).expect("met");
+    let memory = mismatch_wait(false, 3, 12).expect("met");
     assert_eq!((memory.end, memory.index), (12, None));
+    let memory = settle_mismatch(async { Ok(()) }, None::<fn(u64) -> Option<u64>>, 12).await;
+    assert_eq!(memory.expect("settled"), 12);
     log.close().await.expect("close");
 }
 

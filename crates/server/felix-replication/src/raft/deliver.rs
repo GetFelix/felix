@@ -1014,46 +1014,66 @@ async fn mismatched(
     if let Some(refused) = refused {
         refused.store(true, Ordering::Release);
     }
-    let unsettled = CommitError::NotAppended {
-        what: "write",
-        detail: MISMATCH_UNSETTLED,
-    };
-    let Some(term) = term else {
-        return ProposalFailed::refused(unsettled);
+    let Some(met) = term.and_then(|term| mismatch_wait(group.is_some(), term, after)) else {
+        return ProposalFailed::refused(unsettled(MISMATCH_UNSETTLED));
     };
     let end_of = group.map(|group| move |index| group.offset_after_entry(index));
-    let Some(met) = mismatch_met(end_of, term, after) else {
-        return ProposalFailed::refused(unsettled);
-    };
-    match await_commit_on(group, met).await {
-        Ok(()) => ProposalFailed::refused(CommitError::OffsetMismatch { tail: met.end }),
-        Err(_) => ProposalFailed::refused(unsettled),
+    match settle_mismatch(await_commit_on(group, met), end_of, after).await {
+        Ok(tail) => ProposalFailed::refused(CommitError::OffsetMismatch { tail }),
+        Err(error) => ProposalFailed::refused(error),
     }
 }
 
-/// The entry a mismatch met, one before `after`, as a write to wait on.
-/// Its end is the offset after it as `end_of` reads it from the group's
-/// log, since an entry need not take one offset. Without a log to read (a
-/// memory group) offsets are indexes.
-pub(super) fn mismatch_met(
-    end_of: Option<impl Fn(u64) -> Option<u64>>,
-    term: u64,
-    after: u64,
-) -> Option<Written> {
+/// The wait for the entry a mismatch met, one before `after`, in `term`.
+/// A group with a log waits by index: openraft checks the precondition
+/// against entries still queued for its log, so where the entry ends is
+/// read only once it commits. Without a log (a memory group) offsets are
+/// indexes.
+pub(super) fn mismatch_wait(has_log: bool, term: u64, after: u64) -> Option<Written> {
     let index = after.checked_sub(1)?;
-    Some(match end_of {
-        Some(end_of) => Written {
-            end: end_of(index)?,
+    Some(match has_log {
+        true => Written {
+            end: 0,
             generation: term,
             index: Some(index),
         },
-        None => Written {
+        false => Written {
             end: after,
             generation: term,
             index: None,
         },
     })
 }
+
+/// The offset a mismatch names once `committed`, the wait for the entry
+/// before `after`, ends: where `end_of` reads that entry ending in the log,
+/// or `after` without a log.
+pub(super) async fn settle_mismatch(
+    committed: impl Future<Output = Result<(), CommitError>>,
+    end_of: Option<impl FnOnce(u64) -> Option<u64>>,
+    after: u64,
+) -> Result<u64, CommitError> {
+    // Committed, so the entry is in the log before its end is read.
+    if committed.await.is_err() {
+        return Err(unsettled(MISMATCH_UNSETTLED));
+    }
+    let Some(end_of) = end_of else {
+        return Ok(after);
+    };
+    after
+        .checked_sub(1)
+        .and_then(end_of)
+        .ok_or_else(|| unsettled(MISMATCH_UNREAD))
+}
+
+fn unsettled(detail: &'static str) -> CommitError {
+    CommitError::NotAppended {
+        what: "write",
+        detail,
+    }
+}
+
+const MISMATCH_UNREAD: &str = "the shard's next offset was not the expected one, and its log no longer says where the entry there ends, so nothing was written";
 
 const MISMATCH_UNSETTLED: &str = "the shard's next offset was not the expected one, but the entry there did not commit while this broker led, so nothing was written";
 
