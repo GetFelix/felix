@@ -2902,7 +2902,7 @@ impl RaftStore for FrameStore {
             }
             // Saved before the records go: a batch the log held part of
             // below the new base stays refused.
-            inner.poison_on("a reset", inner.producers.lock().forget_before(base))?;
+            inner.poison_on("a reset", inner.producers.lock().forget_before(offset))?;
             if let Some(purged) = base.checked_sub(1) {
                 inner.poison_on("a reset", log.purge_through(purged))?;
             }
@@ -2990,7 +2990,7 @@ impl RaftStore for FrameStore {
                         inner
                             .producers
                             .lock()
-                            .prune(log.oldest_after_purge(purged))?;
+                            .prune(log.oldest_after_purge(purged).offset)?;
                         let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
                         inner.moved(&log);
                         inner.keep_head(&log);
@@ -3340,7 +3340,7 @@ pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
 fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
     let mut trims = Vec::new();
     let mut from = log.oldest_index();
-    let producers = FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+    let producers = FrameProducers::rebuild(dir, log.oldest_offset(), log.next_offset(), || {
         let frames = held_frames(log, from)?;
         if let Some(last) = frames.last() {
             from = last.index + 1;
@@ -3369,7 +3369,7 @@ fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
 /// The producer table of `log`, read from every record it holds.
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
     let mut from = log.oldest_index();
-    FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+    FrameProducers::rebuild(dir, log.oldest_offset(), log.next_offset(), || {
         let frames = held_frames(log, from)?;
         if let Some(last) = frames.last() {
             from = last.index + 1;

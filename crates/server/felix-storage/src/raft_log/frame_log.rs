@@ -1370,18 +1370,22 @@ impl FrameLog {
     }
 
     /// Where the oldest segment would start after [`Self::purge_through`]
-    /// `index`, which removes nothing yet.
-    pub fn oldest_after_purge(&self, index: u64) -> u64 {
-        let firsts: Vec<u64> = self
+    /// `index`, which removes nothing yet: its first index and base offset.
+    pub fn oldest_after_purge(&self, index: u64) -> LogStart {
+        let firsts: Vec<LogStart> = self
             .sealed
             .iter()
-            .map(|s| s.header.first_index)
-            .chain([self.active.header().first_index])
+            .map(|s| &s.header)
+            .chain([self.active.header()])
+            .map(|header| LogStart {
+                index: header.first_index,
+                offset: header.base_offset,
+            })
             .collect();
         firsts
             .windows(2)
-            .find(|pair| pair[1] > index.saturating_add(1))
-            .map_or(self.active.header().first_index, |pair| pair[0])
+            .find(|pair| pair[1].index > index.saturating_add(1))
+            .map_or(firsts[firsts.len() - 1], |pair| pair[0])
     }
 
     /// Every sealed segment, oldest first, as the index after its last
