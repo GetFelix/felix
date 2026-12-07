@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796622602914,
+  "lastUpdate": 1796652018886,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83044,6 +83044,58 @@ window.BENCHMARK_DATA = {
             "range": "78224.33",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1280490.84\nmean: 1249731.38\nstdev: 78224.33\ncv: 6.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6812b5cb4ff504b685f1d352c3809838bf7551bb",
+          "message": "publish: delete the durable branch of publish_idempotent (Refs #3739) (#3753)\n\nA durable stream's shard always has its Raft group on the broker that\nserves it, so an idempotent publish to a durable stream never reached the\nlocal log branch. One whose group has closed is now refused as not served,\nas a plain publish is.\n\nSpec-Unaffected: the TLA models cover the Raft write path, which this does not touch.",
+          "timestamp": "2026-12-07T06:54:39-07:00",
+          "tree_id": "883349f390f6e0bc2d45c2533e81c23f3bf49739",
+          "url": "https://github.com/GetFelix/felix/commit/6812b5cb4ff504b685f1d352c3809838bf7551bb"
+        },
+        "date": 1796652018300,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 757186.11,
+            "range": "48899.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 757186.11\nmean: 768332.80\nstdev: 48899.74\ncv: 6.36%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 757186.11,
+            "range": "48899.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 757186.11\nmean: 768332.80\nstdev: 48899.74\ncv: 6.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 183251.06,
+            "range": "1219.36",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 183251.06\nmean: 183529.98\nstdev: 1219.36\ncv: 0.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1832510.61,
+            "range": "12193.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1832510.61\nmean: 1835299.75\nstdev: 12193.56\ncv: 0.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
