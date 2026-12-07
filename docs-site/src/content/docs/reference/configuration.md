@@ -196,42 +196,34 @@ stored headers readable.
 
 ### `ack_on_commit`
 
-**Description**: When an acknowledged publish is answered. Unset, a durable
-stream's publish is answered after it commits and an in-memory stream's when it
-is queued.
+**Description**: When an acknowledged publish to an in-memory stream is
+answered. A durable stream runs on Raft and is always answered after its write,
+whatever this says.
 
 **Type**: `bool`, or unset
 
 **Default**: unset
 
-**Environment**: `FELIX_ACK_ON_COMMIT` (`1`, `true`, `yes`, `on` = every stream; `0`,
-`false`, `no`, `off` = opt out; case-insensitive. Any other value is logged and
+**Environment**: `FELIX_ACK_ON_COMMIT` (`1`, `true`, `yes`, `on` = true; `0`,
+`false`, `no`, `off` = false; case-insensitive. Any other value is logged and
 the default is kept)
-
-A durable stream shard runs on Raft and ignores this setting: its publishes
-are always answered after they commit.
 
 **Example**:
 ```yaml
-# Opt out: ack on accept, before the write. Faster, but an acknowledged record
-# can be lost in a broker crash. Leave the key out to keep the default.
-ack_on_commit: false
+# In-memory streams wait for the write before they ack.
+ack_on_commit: true
 ```
 
 **Values**:
-- unset: durable streams ack after commit, in-memory streams on enqueue.
-- `true`: every stream acks after commit.
-- `false`: ack on accept for every stream: faster, but an acknowledged
-  record can be lost. The ack is sent when the publish is queued, before it is
-  written, so the record is lost if the broker crashes before the write, or if a
-  pause outlasts the broker's cluster lease (the write is then refused, since
-  another broker may lead the shard). Near the end of the lease a publish waits
-  for its write anyway, so a lapse is reported rather than lost. Losses after
-  an ack are counted in `felix_broker_acked_publishes_dropped_total`.
+- unset or `false`: an in-memory stream acks when the publish is queued.
+- `true`: an in-memory stream acks after the write and the fanout.
 
-Committed means written to the stream's log and covered by its fsync policy (`FELIX_DURABLE_FSYNC_MODE`). Under the default, `periodic` at 250 ms, the bytes are in the log file when the ack is sent, so they survive a broker crash; a machine crash or power loss can still lose the last interval. `on_commit` flushes to the device before the ack.
-`Quorum` streams and forwarded or idempotent publishes wait for the write
-whatever this says.
+A durable stream is committed when its record is in the log and covered by its
+fsync policy (`FELIX_DURABLE_FSYNC_MODE`). Under the default, `periodic` at
+250 ms, the bytes are in the log file when the ack is sent, so they survive a
+broker crash; a machine crash or power loss can still lose the last interval.
+`on_commit` flushes to the device before the ack. `Quorum` streams and forwarded
+or idempotent publishes wait for the write whatever this says.
 
 ### `max_frame_bytes`
 

@@ -47,12 +47,8 @@ loop {
 An empty batch means nothing was available, not an error.
 
 A poll sees a record once it is written, which is not always when its publish
-was acknowledged. A broker run with `FELIX_ACK_ON_COMMIT=0` acknowledges
-a `Leader` stream's publish when it is queued, so a poll sent right after the
-ack can come back without it. The next poll gets it. By default a durable
-stream acks after the write and has no such gap. Against a broker that opted
-out, publish with commit acks: `ack_on_commit: true` in the producer's
-`ClientConfig`, or `FELIX_ACK_ON_COMMIT=true` on the broker.
+was acknowledged. A durable stream acks after the write, so a poll sent right after the ack
+finds the record.
 
 On a Raft shard a poll hands out records up to the commit, and two acks are
 sent before it: a `Leader` stream's while the leader's lease holds, and a

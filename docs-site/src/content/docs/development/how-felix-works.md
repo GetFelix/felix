@@ -347,19 +347,19 @@ fanout copies nothing: one `DeliveryEnvelope` is shared by every subscriber.
 
 What an acknowledgement means depends on broker configuration:
 
-- Unset, a durable stream acknowledges after commit and an in-memory stream on
-  enqueue. `PublishContext::ack_durable_on_commit` carries the durable half,
-  and the handler adds it to `commit_ack` when the resolved target is durable.
-- A durable stream runs on a Raft group and is acknowledged after commit
-  whatever this setting says.
-- With `ack_on_commit = false` (`FELIX_ACK_ON_COMMIT=0`), an acknowledgement on an in-memory stream means the broker accepted
-  the job into its ingress queue. It is sent before the write, so the record is
-  lost if the broker crashes first, or if its lease lapses while the job is
-  queued: the claim refuses a write once the lease is gone. A publish admitted
-  with little lease left (less than the queue wait plus the ack wait, capped at
-  half the lease) waits for its write instead. A job that was acknowledged and
-  then not written is counted in `felix_broker_acked_publishes_dropped_total`.
-- With `ack_on_commit = true`, every stream waits until the publish has been
+- A durable stream runs on a Raft group and is acknowledged after the write
+  its ack policy asks for, whatever this setting says: a `Leader` stream after
+  the leader's write, a `Quorum` stream at the commit (or once a majority has
+  written it under `periodic` fsync).
+- With `ack_on_commit = false` (`FELIX_ACK_ON_COMMIT=0`) or unset, an
+  acknowledgement on an in-memory stream means the broker accepted the job into
+  its ingress queue. It is sent before the write, so the record is lost if the
+  broker crashes first, or if its lease lapses while the job is queued: the
+  worker refuses a write once the lease is gone. A publish admitted with little
+  lease left (less than the queue wait plus the ack wait, capped at half the
+  lease) waits for its write instead. A job that was acknowledged and then not
+  written is counted in `felix_broker_acked_publishes_dropped_total`.
+- With `ack_on_commit = true`, an in-memory stream waits until the publish has been
   written and fanned out.
 
 What "commit" means depends on how the stream was registered. For an ephemeral

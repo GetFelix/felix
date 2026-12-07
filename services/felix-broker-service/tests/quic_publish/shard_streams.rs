@@ -174,7 +174,7 @@ impl TwoShards {
     /// every later publish to it waits, as behind a quorum that never comes.
     /// Only an in-memory or unreplicated stream takes a claim; a Raft shard
     /// refuses it, so the tests that stall shard 1 are ignored until a Raft
-    /// group can be held short of its commit.
+    /// group can be held short of its commit (#3744).
     async fn stall_shard_one(&self) -> Result<felix_broker::ClaimedPublish> {
         let handle = self
             .broker
@@ -193,7 +193,7 @@ impl TwoShards {
 /// so the healthy shard of the same stream keeps being answered.
 #[tokio::test]
 #[serial]
-#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold"]
+#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold (#3744)"]
 async fn a_stalled_shard_does_not_hold_up_another_shard_of_the_stream() -> Result<()> {
     let fixture = TwoShards::start().await?;
     let cluster = Arc::new(
@@ -250,7 +250,7 @@ async fn a_stalled_shard_does_not_hold_up_another_shard_of_the_stream() -> Resul
 /// stalled shard holding up the other is what sharing one would look like.
 #[tokio::test]
 #[serial]
-#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold"]
+#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold (#3744)"]
 async fn a_plain_clients_keyed_publishes_go_on_their_shards_own_streams() -> Result<()> {
     let fixture = TwoShards::start().await?;
     let client = Connection::connect(fixture.addr, "localhost", fixture.client_config()?).await?;
@@ -428,7 +428,7 @@ async fn next_answer(recv: &mut quinn::RecvStream, wait: Duration) -> Result<u64
 /// answered while the first still waits.
 #[tokio::test]
 #[serial]
-#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold"]
+#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold (#3744)"]
 async fn a_plain_publish_is_answered_ahead_of_a_stalled_one_on_its_stream() -> Result<()> {
     let fixture = TwoShards::start().await?;
     let (_connection, mut send, mut recv, granted) = pipelining_stream(&fixture).await?;
@@ -456,7 +456,7 @@ async fn a_plain_publish_is_answered_ahead_of_a_stalled_one_on_its_stream() -> R
 /// complete, so they are not held behind it.
 #[tokio::test]
 #[serial]
-#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold"]
+#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold (#3744)"]
 async fn a_stalled_shard_does_not_hold_up_its_stream_mates_on_one_client_stream() -> Result<()> {
     let fixture = TwoShards::start().await?;
     let mut config = fixture.client_config()?;
@@ -533,7 +533,7 @@ async fn next_any_answer(
 /// one sent before it to a stalled shard.
 #[tokio::test]
 #[serial]
-#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold"]
+#[ignore = "no way to stall one Raft shard in a group of one; needs a per-shard commit hold (#3744)"]
 async fn idempotent_batches_keep_request_order_on_a_stream_that_answers_on_completion() -> Result<()>
 {
     let fixture = TwoShards::start().await?;

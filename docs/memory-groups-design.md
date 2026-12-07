@@ -741,8 +741,8 @@ and group order can differ between lanes. Three things lose an acknowledged reco
 today: the owner dies or restarts; the subscriber's queue overflows (dropped
 silently, as documented); or the owner's lease lapses, or a release arrives,
 after the answer and before the fanout reached a subscriber, which ends that
-subscription with the reason. `FELIX_ACK_ON_COMMIT=0` still answers before the
-write, and such an answer can be for a write that is then refused.
+subscription with the reason. An in-memory stream's answer comes before the
+write unless `FELIX_ACK_ON_COMMIT` is on, and can be for a write that is then refused.
 
 **Can records be reordered?** Within one group, not once step 5 fans out
 from the group's apply: every subscriber then sees log order. Until then

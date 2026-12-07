@@ -620,9 +620,13 @@ const IDENTITY_BUDGET: usize = 64 * KIB;
 const CONN_CEILING: usize = 80 * KIB;
 const CHUNK: usize = 16 * KIB;
 /// What a publish over a budget is answered with: it waits for room, and gives
-/// up after the queue wait. An acked publish waits where an unacked one is
-/// refused at once, and it does not say which budget it was over.
+/// up after the queue wait. The answer does not say which budget it was over,
+/// so the tests tell them apart by what else on the connection still gets
+/// through, and by how long it takes.
 const OVER_BUDGET: &str = "publish admission timed out";
+/// The queue wait the budget tests set. A publish with room is answered in far
+/// less; one without waits all of it.
+const QUEUE_WAIT: Duration = Duration::from_millis(300);
 
 /// A broker and one gateway connection on which alice holds her whole
 /// publish byte budget and keeps holding it.
@@ -638,7 +642,7 @@ async fn alice_at_her_byte_budget()
     let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
     config.pub_conn_inflight_bytes = IDENTITY_BUDGET;
     config.pub_conn_total_inflight_bytes = Some(CONN_CEILING);
-    config.publish_queue_wait_timeout_ms = 300;
+    config.publish_queue_wait_timeout_ms = QUEUE_WAIT.as_millis() as u64;
     config.subscriber_lane_queue_depth = 1;
     config.subscriber_lane_queue_policy = felix_broker::SubQueuePolicy::Block;
     let running = Running::start_tuned(config, |broker| {
@@ -700,7 +704,15 @@ async fn publish_bytes(client: &Connection, stream: &str, len: usize) -> Result<
 async fn one_user_at_the_publish_byte_budget_leaves_the_others_room() -> Result<()> {
     let (_running, gateway, _alice, bob, _stalled) = alice_at_her_byte_budget().await?;
     let held = gateway.connection_count();
+    // Alice is stuck behind her own budget, not the ceiling: the ceiling
+    // still has room for bob, and he is answered without waiting.
+    let started = tokio::time::Instant::now();
     publish_bytes(&bob, "bob-feed", CHUNK).await?;
+    assert!(
+        started.elapsed() < QUEUE_WAIT / 3,
+        "bob waited {:?} for room his budget has",
+        started.elapsed()
+    );
     assert_eq!(gateway.connection_count(), held, "bob published elsewhere");
     Ok(())
 }
@@ -713,12 +725,22 @@ async fn the_connection_ceiling_bounds_the_users_together() -> Result<()> {
     let (_running, _gateway, _alice, bob, _stalled) = alice_at_her_byte_budget().await?;
     // Alice's 64 KiB plus 32 KiB passes the 80 KiB ceiling, and is half of
     // bob's own budget.
+    // His own budget has room for it, so only the ceiling can have held it:
+    // it waited out the whole queue wait before it was refused.
+    let started = tokio::time::Instant::now();
     let refused = publish_bytes(&bob, "bob-feed", 2 * CHUNK)
         .await
         .err()
         .context("bob went past the connection's ceiling")?;
     assert!(format!("{refused:#}").contains(OVER_BUDGET), "{refused:#}");
-    // What is left under the ceiling is still his.
+    assert!(started.elapsed() >= QUEUE_WAIT, "{:?}", started.elapsed());
+    // What is left under the ceiling is still his, and is answered at once.
+    let started = tokio::time::Instant::now();
     publish_bytes(&bob, "bob-feed", CHUNK).await?;
+    assert!(
+        started.elapsed() < QUEUE_WAIT / 3,
+        "bob waited {:?} for room under the ceiling",
+        started.elapsed()
+    );
     Ok(())
 }

@@ -19,9 +19,10 @@ Everything below exists to make that sentence true and to make its cost
 explicit. The window is zero for `OnCommit`, one interval for `Periodic`, and
 undefined for `None`.
 
-The broker sends the acknowledgement after the commit, and the table under
-"Durability policies" says what the commit waited for. `FELIX_ACK_ON_COMMIT=0`
-does not change that for a durable stream, which runs on a Raft group. An
+The broker sends the acknowledgement after the write the stream's ack policy
+asks for, and the table under "Durability policies" says what that write waited
+for. `FELIX_ACK_ON_COMMIT=0` does not change that for a durable stream, which
+runs on a Raft group. An
 in-memory stream has no log and is answered on enqueue unless the setting asks
 for commit acks.
 

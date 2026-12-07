@@ -416,31 +416,25 @@ export FELIX_LEASE_TOKEN_MAX_TTL_SECONDS="60"
 
 ### `FELIX_ACK_ON_COMMIT`
 
-**Description**: When an acknowledged publish is answered. Unset, a durable
-stream's publish is answered after it commits and an in-memory stream's when
-it is queued.
+**Description**: When an acknowledged publish to an in-memory stream is
+answered. A durable stream runs on Raft and is always answered after its write,
+whatever this says: a `Leader` publish after the leader's write, a `Quorum`
+one at the commit, or under `periodic` fsync once a majority has written it.
 
 **Type**: Boolean, or unset
 
 **Default**: unset
 
 **Accepted values**:
-- unset: durable streams ack after commit, in-memory streams on enqueue
-- `1`, `true`, `yes`, `on` (trimmed, case-insensitive): every stream acks after
-  commit
-- `0`, `false`, `no`, `off`: ack on accept for every stream. This
-  is faster, but an acknowledged record can be lost if the broker crashes, or
-  its cluster lease lapses, before the record is written. The ack can also
-  arrive before the record is readable, so a read or a subscription from an
-  offset right after the ack may not find it yet
+- unset, `0`, `false`, `no`, `off`: an in-memory stream answers when the
+  publish is queued
+- `1`, `true`, `yes`, `on` (trimmed, case-insensitive): an in-memory stream
+  answers after the write and the fanout
 - any other value: logged as a warning, and the default is kept
-
-A shard on Raft ignores this setting: its publishes
-are always answered after they commit.
 
 **Example**:
 ```bash
-export FELIX_ACK_ON_COMMIT="0"      # opt out: ack on accept
+export FELIX_ACK_ON_COMMIT="0"      # in-memory streams ack on accept
 export FELIX_ACK_ON_COMMIT="true"   # in-memory streams wait too
 ```
 
