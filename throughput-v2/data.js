@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796671206888,
+  "lastUpdate": 1796674188518,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83200,6 +83200,58 @@ window.BENCHMARK_DATA = {
             "range": "6342.93",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1336097.39\nmean: 1333119.65\nstdev: 6342.93\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1dcf5e6398a923de08a44cb1c2b0cc54f75e3d2a",
+          "message": "deps: bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#3756)\n\nSpec-Unaffected: lockfile only.",
+          "timestamp": "2026-12-07T13:04:19-07:00",
+          "tree_id": "405b92dec6a7154e8ce4ca4544cf9fba62750edd",
+          "url": "https://github.com/GetFelix/felix/commit/1dcf5e6398a923de08a44cb1c2b0cc54f75e3d2a"
+        },
+        "date": 1796674187785,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 559376.98,
+            "range": "48285.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 559376.98\nmean: 542181.12\nstdev: 48285.82\ncv: 8.91%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 559376.98,
+            "range": "48285.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 559376.98\nmean: 542181.12\nstdev: 48285.82\ncv: 8.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 125005.74,
+            "range": "3313.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 125005.74\nmean: 123744.61\nstdev: 3313.53\ncv: 2.68%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1250057.41,
+            "range": "33135.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1250057.41\nmean: 1237446.08\nstdev: 33135.27\ncv: 2.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
