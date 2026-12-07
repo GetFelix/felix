@@ -935,9 +935,13 @@ control plane's metadata log still stores entries as records (see
   open. The same holds for every frame inside a segment when the open scans
   it. Only an empty log's start, a restart after a snapshot and a re-form
   epoch's first entry set a base that is not derived.
-- **A re-form epoch starts a segment past its base.** The caller names each
-  epoch start from the copy's `raft-epoch` file: where the base ends (next
-  index and next offset) and where the epoch's first entry goes. The epoch's
+- **A re-form epoch starts a segment past its base.** The copy's
+  `raft-epoch` file names each epoch by index: where the base ends and where
+  the epoch's first entry goes. The offsets come from the log: the base ends
+  at the offset after its last entry, and each index of the gap takes one
+  offset, so the epoch's first entry starts that many offsets later. The
+  gap snapshot carries the same offset, so a member that keeps the base and
+  one that installs the snapshot agree. The epoch's
   first entry may then start past the log's end only when the log ends
   exactly at that base and the purged id is the entry just before the
   epoch, which is how a re-form's start leaves a copy. It begins a new
@@ -1751,8 +1755,9 @@ batches. It travels in the snapshot message and is stored in
 ### The stream snapshot with its next offset (`FLSO`)
 
 Once the fleet finalizes `raft_snapshot_offsets`, every stream snapshot a
-member builds from its log carries the offset after its last entry (the
-gap snapshot a re-form writes still uses the older layout), so a member that
+member builds from its log carries the offset after its last entry (for
+the gap snapshot a re-form writes, the offset where the epoch's first entry
+starts), so a member that
 installs it, or restarts over it with a log that no longer holds that
 entry, resumes at that offset. A snapshot without one ends one past its
 last entry's index, which held for every snapshot written while an entry
