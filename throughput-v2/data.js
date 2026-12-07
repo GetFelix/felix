@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796604471500,
+  "lastUpdate": 1796605591451,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -82888,6 +82888,58 @@ window.BENCHMARK_DATA = {
             "range": "16907.62",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 813535.06\nmean: 806259.35\nstdev: 16907.62\ncv: 2.10%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9da1bcd4b6583b662f6aabd69e32cdfc46dbcd81",
+          "message": "storage(raft): find an entry's offset by index, decide a conditional at the derived base (#3359 step 4b part 2, slice 1) (#3741)\n\n* raft: count applied offsets apart from indexes, decide conditionals at the base offset\n\nFirst slice of #3359 step 4b. Values do not change: every entry still\ntakes one offset. What changes is where an offset comes from.\n\n- The commit table counts the offsets applied entries take, entry by\n  entry, from where the member resumed (asked of the log, not derived\n  from the index). The read bound, an undecided batch's bound, the quiet\n  runs and skip counts, and the term of a record are all kept in offsets.\n- The applied queue is keyed by the applied end offset. A commit wait\n  waits for its write's end offset and asks the term of the record just\n  below it; read waits (confirm_read, applied_own_term, read_barrier,\n  lease_read, cache_fresh) wait for the applied end to reach the bound,\n  no longer for an index computed as bound - 1.\n- The storage codec hook and Command::blank_at decide a conditional at\n  the entry's base offset. A resumed member knows terms only from where\n  it resumed, so a wait on the record just below is an unknown outcome\n  instead of a guess.\n\nSpec-Unaffected: offsets still equal indexes; the models that assume it\n(FelixRaftStreamPurge, FelixRaftRestore) change with the switch.\n\nRefs #3359\n\n* docs: repoint line citations moved by the offset changes\n\nSpec-Unaffected: citation line numbers and wording only.\n\nRefs #3359\n\n* raft: open the commit table at the snapshot's end when the log is behind it\n\nA state machine can be ahead of its log at open: a crash between a\nsnapshot install and openraft's startup purge. The log's tail then says\nnothing about the snapshot's end, and asking it opened the commit table\nbehind, so conditionals were decided at the wrong offset and the read\nbound lagged. FrameStore::next_offset_after now answers only when the\nlog holds the entry or the one after it; otherwise the end comes from\nthe index, which the snapshot still implies.\n\nThe offset-keyed commit wait test now resumes with offsets above\nindexes, so a wait keyed by index fails it.\n\nSpec-Unaffected: offsets still equal indexes.\n\nRefs #3359\n\n* storage(raft): find an entry's offset by index, and decide a conditional at the derived base\n\nThe frame store turned a committed or durable index into an offset from the\ngap to the tail, which holds only while every entry takes one offset. The\nframe log now keeps the base offsets from the committed index at open up to\nthe tail in memory, as runs that break only where an entry takes no offset\nor an epoch jumps, and reads the entry below that.\n\nThe writer decided a conditional at the entry's index. It now derives each\nentry's base offset from the log below it and what the store says each\nearlier entry in the append took, as every member derives it.\n\nNo value changes while every entry takes one offset.\n\nSpec-Unaffected: offsets still equal indexes on every live path; the models change with the switch.\n\nRefs #3359\n\n* storage(raft): derive kept offsets without guessing, read only headers at open\n\nA member that keeps an offset (a state machine resuming at open, the writer\ndeciding a conditional) now gets an error when its log cannot read the\nentry, instead of the oldest offset. Only reader bounds still hold back to\nthe oldest offset on a failed read. A purge between a lookup's two looks\nleaves the index below the log, as the stale-base branch does.\n\nOpen learns the base offsets below the tail from frame headers, folded into\nruns as they are read, so a log with no usable commit no longer loads every\nretained frame body into memory.\n\nThe writer fails an append whose stored end offset differs from the one its\nentries were decided up to, so a store and writer that count an entry's\noffsets differently surface before the switch.\n\nSpec-Unaffected: offsets still equal indexes on every live path; this only\nchanges how a failed or raced lookup is reported.\n\nRefs #3359",
+          "timestamp": "2026-12-07T01:01:37Z",
+          "tree_id": "a88dd6d5df81a8bc61d3f4514bcb4c9fa63c2f47",
+          "url": "https://github.com/GetFelix/felix/commit/9da1bcd4b6583b662f6aabd69e32cdfc46dbcd81"
+        },
+        "date": 1796605590710,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 704150.43,
+            "range": "49237.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 704150.43\nmean: 723013.83\nstdev: 49237.55\ncv: 6.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 704150.43,
+            "range": "49237.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 704150.43\nmean: 723013.83\nstdev: 49237.55\ncv: 6.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 176351.98,
+            "range": "10641.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 176351.98\nmean: 170946.60\nstdev: 10641.74\ncv: 6.23%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1763519.76,
+            "range": "106417.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1763519.76\nmean: 1709465.99\nstdev: 106417.39\ncv: 6.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
