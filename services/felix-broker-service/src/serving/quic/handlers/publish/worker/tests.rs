@@ -391,6 +391,82 @@ async fn a_durable_publish_with_no_raft_group_is_refused_unwritten() -> Result<(
     Ok(())
 }
 
+/// An idempotent publish to a durable stream is proposed to its Raft group
+/// too. One whose group is gone from this broker is refused as not served,
+/// and nothing is written.
+#[tokio::test]
+async fn an_idempotent_durable_publish_with_no_raft_group_is_refused_unwritten() -> Result<()> {
+    use felix_broker::{DurableStorage, StreamMetadata};
+    use felix_storage::log::{FsyncMode, LogConfig};
+
+    let dir = tempfile::tempdir()?;
+    let log_config = LogConfig {
+        fsync_mode: FsyncMode::OnCommit,
+        preallocate_segments: false,
+        ..LogConfig::default()
+    };
+    let broker = Broker::new(EphemeralCache::new().into())
+        .with_durable_storage(DurableStorage::open(dir.path(), log_config)?);
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "default").await?;
+    broker
+        .register_stream(
+            "t1",
+            "default",
+            "orders",
+            StreamMetadata {
+                durable: true,
+                shards: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let broker = Arc::new(broker);
+    let handle = broker
+        .resolve_stream_handle("t1", "default", "orders", 0)
+        .await?;
+    let ctx = build_publish_context(
+        Arc::clone(&broker),
+        &BrokerConfig::default(),
+        ClusterContext::default(),
+    );
+    let (response, answer) = oneshot::channel();
+    ctx.scheduler
+        .send(PublishJob {
+            headers: None,
+            target: PublishTarget::Idempotent {
+                handle,
+                shard: None,
+                generation: 0,
+                producer_id: 9,
+                sequence: 0,
+                reuse: felix_broker::SequenceReuse::Refuse,
+            },
+            payloads: vec![Bytes::from_static(b"x")],
+            response: Some(response.into()),
+            acked_on_enqueue: false,
+            admission_permit: None,
+            publisher: None,
+        })
+        .await;
+    let err = answer
+        .await
+        .expect("worker response")
+        .expect_err("a publish with no group was acknowledged");
+    let err = crate::serving::quic::client_error::ClientError::from_anyhow(&err);
+    assert_eq!(
+        err.code(),
+        &felix_wire::ErrorCode::ShardUnavailable,
+        "{err:?}"
+    );
+    let tail = broker
+        .cursor_tail("t1", "default", "orders", 0)
+        .await?
+        .next_seq();
+    assert_eq!(tail, 0);
+    Ok(())
+}
+
 /// Queue a single tenant's one-byte jobs without letting the executors run, until the queue
 /// refuses. Returns how many were queued and the refusal.
 async fn fill_until_refused(config: &BrokerConfig) -> (usize, String) {
