@@ -71,7 +71,15 @@ pub(crate) async fn run_link_faults(
             let stream = format!("link-fault-{index}-{n}");
             if case.step.during == Phase::Cache {
                 broker
-                    .register_cache(TENANT, NAMESPACE, &stream, CacheMetadata::default())
+                    .register_cache(
+                        TENANT,
+                        NAMESPACE,
+                        &stream,
+                        CacheMetadata {
+                            replication_factor: Some(1),
+                            ..CacheMetadata::default()
+                        },
+                    )
                     .await?;
             } else {
                 broker
@@ -81,6 +89,7 @@ pub(crate) async fn run_link_faults(
                         &stream,
                         StreamMetadata {
                             durable: true,
+                            replication_factor: Some(1),
                             ..Default::default()
                         },
                     )
@@ -123,6 +132,11 @@ async fn run_case(
 ) -> Result<&'static str> {
     let link = Interposer::start(broker_addr).await?;
     let direct = Connection::connect(broker_addr, "localhost", config.clone()).await?;
+    let target = match case.step.during {
+        Phase::Cache => super::raft::Target::Cache(stream),
+        _ => super::raft::Target::Stream(stream),
+    };
+    super::raft::await_served(&direct, TENANT, target).await?;
     match case.step.during {
         Phase::Publish if matches!(via, Via::Pipelined) => {
             pipelined_case(case, &link, &direct, stream, config).await
