@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796652773466,
+  "lastUpdate": 1796671206888,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83148,6 +83148,58 @@ window.BENCHMARK_DATA = {
             "range": "29999.68",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 842340.97\nmean: 831106.39\nstdev: 29999.68\ncv: 3.61%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "692aea83f6895c24484921d6d8016854a6f3a014",
+          "message": "build(deps): bump the cargo-minor-and-patch group with 4 updates (#3754)\n\nBumps the cargo-minor-and-patch group with 4 updates: [anyhow](https://github.com/dtolnay/anyhow), [ahash](https://github.com/tkaitchuck/ahash), [crc32fast](https://github.com/srijs/rust-crc32fast) and [zstd](https://github.com/gyscos/zstd-rs).\n\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `ahash` from 0.8.12 to 0.8.15\n- [Release notes](https://github.com/tkaitchuck/ahash/releases)\n- [Commits](https://github.com/tkaitchuck/ahash/compare/v0.8.12...v0.8.15)\n\nUpdates `crc32fast` from 1.5.5 to 1.5.6\n- [Commits](https://github.com/srijs/rust-crc32fast/compare/v1.5.5...v1.5.6)\n\nUpdates `zstd` from 0.14.4 to 0.14.5\n- [Release notes](https://github.com/gyscos/zstd-rs/releases)\n- [Commits](https://github.com/gyscos/zstd-rs/compare/v0.14.4...v0.14.5)\n\n---\nupdated-dependencies:\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: ahash\n  dependency-version: 0.8.15\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: crc32fast\n  dependency-version: 1.5.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n- dependency-name: zstd\n  dependency-version: 0.14.5\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-07T12:12:46-07:00",
+          "tree_id": "29437a9311dc5b981f30769471d69ab5e2f6c8ba",
+          "url": "https://github.com/GetFelix/felix/commit/692aea83f6895c24484921d6d8016854a6f3a014"
+        },
+        "date": 1796671206067,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 574174.74,
+            "range": "16786.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 574174.74\nmean: 577561.25\nstdev: 16786.84\ncv: 2.91%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 574174.74,
+            "range": "16786.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 574174.74\nmean: 577561.25\nstdev: 16786.84\ncv: 2.91%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 133609.74,
+            "range": "634.29",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 133609.74\nmean: 133311.97\nstdev: 634.29\ncv: 0.48%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1336097.39,
+            "range": "6342.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1336097.39\nmean: 1333119.65\nstdev: 6342.93\ncv: 0.48%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
