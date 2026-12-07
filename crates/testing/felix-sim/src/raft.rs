@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub use felix_broker::ClaimsSetting;
-use felix_broker::{Broker, ConsistencyLevel, RaftGroups, StreamHandle, StreamMetadata};
+use felix_broker::{Broker, ConsistencyLevel, RaftGroups, StreamHandle, StreamLog, StreamMetadata};
 use felix_cluster::history::checker::{self, Report};
 use felix_cluster::history::model::{
     Action, AppendOutcome, Consistency, Element, FaultEvent, History, ListSpec, Op,
@@ -122,6 +122,11 @@ pub struct RaftSimConfig {
     /// under `--cfg tokio_unstable`. Replays an interleaving that a loaded
     /// or coverage run found but the seed alone does not reach.
     pub runtime_seed: Option<u64>,
+    /// Register the shards' streams as durable and open them on the
+    /// members' Raft logs, as the broker service does. A head trim, and so
+    /// a purge, needs one. Off, the streams are in memory and the seeds run
+    /// as they always have.
+    pub durable_streams: bool,
 }
 
 /// What happens to the members' disks while the faults run.
@@ -207,6 +212,7 @@ impl Default for RaftSimConfig {
             forget_claims_mid_term: false,
             stale_group_leader: false,
             runtime_seed: None,
+            durable_streams: false,
         }
     }
 }
@@ -492,6 +498,8 @@ struct Member {
     root: Mutex<Option<CopyRoot>>,
     /// Cancelled when the member is stopped for a disk fault.
     down: CancellationToken,
+    /// Whether its streams are durable, opened on the logs above.
+    durable: bool,
 }
 
 /// Which directories of a member a disk fault replaces.
@@ -634,6 +642,8 @@ struct Opening<'a> {
     stale_groups: bool,
     /// Whether the run has groups, so the member's fence acts for them.
     group_fence: bool,
+    /// See [`RaftSimConfig::durable_streams`].
+    durable: bool,
 }
 
 /// Start a member's runtime and broker and open its logs. The streams are
@@ -652,6 +662,7 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
         run,
         stale_groups,
         group_fence,
+        durable,
     } = opening;
     let runtime = GroupRuntime::start(name(member), timers(rate), wire)
         .map_err(|err| anyhow::anyhow!("timers: {err:?}"))?;
@@ -661,6 +672,9 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
     runtime.report_to(reporter);
     let engine = RaftEngine::new(runtime.clone());
     let broker = Broker::new(EphemeralCache::new().into());
+    if durable {
+        broker.leave_durable_streams_to_engines();
+    }
     broker.set_read_bounds(Arc::new(RaftReads::new(engine.clone())));
     broker.register_tenant(TENANT).await?;
     broker.register_namespace(TENANT, NAMESPACE).await?;
@@ -719,6 +733,7 @@ async fn open_member(opening: Opening<'_>) -> anyhow::Result<(Member, Vec<Option
         copies: ids,
         root: Mutex::new(root),
         down: CancellationToken::new(),
+        durable,
     };
     Ok((member, rotations))
 }
@@ -770,6 +785,7 @@ async fn open_copy_root(
 async fn serve(member: &mut Member, shard: u32) -> anyhow::Result<()> {
     let metadata = StreamMetadata {
         consistency: ConsistencyLevel::Leader,
+        durable: member.durable,
         ..Default::default()
     };
     let stream = stream(shard);
@@ -777,10 +793,18 @@ async fn serve(member: &mut Member, shard: u32) -> anyhow::Result<()> {
         .broker
         .register_stream(TENANT, NAMESPACE, &stream, metadata);
     registered.await?;
-    let handle = member
-        .broker
-        .resolve_stream_handle(TENANT, NAMESPACE, &stream, 0)
-        .await?;
+    let handle = if member.durable {
+        let log = StreamLog::from_frames(member.logs[shard as usize].clone());
+        member
+            .broker
+            .open_stream_on_engine_log(TENANT, NAMESPACE, &stream, 0, log)
+            .await?
+    } else {
+        member
+            .broker
+            .resolve_stream_handle(TENANT, NAMESPACE, &stream, 0)
+            .await?
+    };
     handle.bound_every_level();
     member.engine.follow_commits(&key(shard), handle.clone());
     member.streams.push(handle);
@@ -823,6 +847,7 @@ struct Sim {
     groups: Option<ClaimsSetting>,
     stale_groups: bool,
     forget_claims: bool,
+    durable: bool,
     deposed_polls: AtomicUsize,
     begun: Instant,
     history: Mutex<History>,
@@ -1089,6 +1114,7 @@ impl Sim {
                 run: config.disks.power().then_some(config.disks.relaxed()),
                 stale_groups: config.stale_group_leader,
                 group_fence: config.groups.is_some(),
+                durable: config.durable_streams,
             };
             let (opened, _) = open_member(opening).await?;
             members.push(opened);
@@ -1144,6 +1170,7 @@ impl Sim {
             groups: config.groups,
             stale_groups: config.stale_group_leader,
             forget_claims: config.forget_claims_mid_term,
+            durable: config.durable_streams,
             deposed_polls: AtomicUsize::new(0),
             begun: Instant::now(),
             history: Mutex::new(history),
@@ -2411,6 +2438,7 @@ impl Sim {
             run: self.disks.power().then_some(self.disks.relaxed()),
             stale_groups: self.stale_groups,
             group_fence: self.groups.is_some(),
+            durable: self.durable,
         };
         let (mut opened, rotations) = match open_member(opening).await {
             Ok(opened) => opened,
@@ -3014,3 +3042,6 @@ async fn drive(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod damage;

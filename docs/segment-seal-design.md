@@ -314,8 +314,7 @@ costs the leader one wait of at most 100 ms, not a wait or a flush request
 on every append. This wait is a
 backstop: a leader paces its writes to its disk before they reach openraft
 once half the overshoot is unsynced and would take over 500 ms to sync, so the active segment stays short of
-the ceiling, and the store starts writeback every 16 MiB written, so the
-seal's flush has less left to do. See `docs/storage-performance.md`, "A
+the ceiling. See `docs/storage-performance.md`, "A
 Raft leader paces its writes to its disk, off the Raft core".
 
 ### Truncate, purge, reset, epochs
