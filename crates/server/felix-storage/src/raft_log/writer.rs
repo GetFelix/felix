@@ -17,6 +17,7 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::RaftStore;
 use super::codec::record_from_entry;
+use super::frame_log::{LogStart, gap_end_offset};
 use super::purged::Purged;
 use super::slow::WriteTimes;
 use super::{
@@ -337,7 +338,6 @@ where
                         )));
                     }
                     if first > tail {
-                        let first_offset = first_offset(log, first)?;
                         // A re-formed voter's base ends at the tail and its
                         // epoch starts at `first`: the offsets between are the
                         // re-form's gap, so the base stays readable below it.
@@ -348,7 +348,13 @@ where
                         // carries a stream's base, so that would drop it.
                         match reform_gap(log.dir(), tail, first).await? {
                             GapCheck::Gap => {
-                                log.open_gap(first, first_offset).await.map_err(io_error)?
+                                let after = LogStart {
+                                    index: tail,
+                                    offset: first_offset(log, tail)?,
+                                };
+                                log.open_gap(first, gap_end_offset(after, first))
+                                    .await
+                                    .map_err(io_error)?
                             }
                             GapCheck::Other(Some(first_index))
                                 if first <= first_index && log.base_index() < tail =>
@@ -359,9 +365,10 @@ where
                                     log.label()
                                 )));
                             }
-                            GapCheck::Other(_) => {
-                                log.reset_to(first, first_offset).await.map_err(io_error)?
-                            }
+                            GapCheck::Other(_) => log
+                                .reset_to(first, first_offset(log, first)?)
+                                .await
+                                .map_err(io_error)?,
                         }
                     }
                 }

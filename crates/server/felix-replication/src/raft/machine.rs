@@ -545,6 +545,7 @@ pub(crate) async fn gap_snapshot(
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
     gap_end: LogPoint,
+    carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let label = dir.display().to_string();
     let at = Some((gap_end.term, gap_end.index));
@@ -581,7 +582,7 @@ pub(crate) async fn gap_snapshot(
         None => 0,
     };
     let data = stored.map(|stored| stored.data).unwrap_or_default();
-    let data = fold_through(log, kind, data, from, base, gap_end).await?;
+    let data = fold_through(log, kind, data, from, base, gap_end, carry_offsets).await?;
     Ok(StoredSnapshot { last, meta, data })
 }
 
@@ -594,6 +595,7 @@ pub(crate) async fn gap_snapshot_in(
     voters: &std::collections::BTreeSet<super::types::MemberId>,
     base: Option<LogPoint>,
     gap_end: LogPoint,
+    carry_offsets: bool,
 ) -> io::Result<StoredSnapshot> {
     let log = FrameStore::open(
         dir,
@@ -601,7 +603,7 @@ pub(crate) async fn gap_snapshot_in(
         felix_storage::raft_log::FrameStoreConfig::from(config),
     )
     .map_err(io::Error::other)?;
-    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end).await;
+    let folded = gap_snapshot(dir, &log, kind, voters, base, gap_end, carry_offsets).await;
     log.close().await.map_err(io::Error::other)?;
     folded
 }
@@ -615,6 +617,7 @@ async fn fold_through(
     from: u64,
     base: Option<LogPoint>,
     gap_end: LogPoint,
+    carry_offsets: bool,
 ) -> io::Result<Bytes> {
     let applied = from > 0;
     let mut groups = ShardGroups::default();
@@ -662,8 +665,9 @@ async fn fold_through(
     if let Some(mut cache) = cache {
         return cpu(move || cache.cut().snapshot()).await;
     }
+    let end = gap_end_offset(log, base, gap_end)?;
     let cuts = log
-        .forgotten_cuts_from(offsets::after(gap_end.index))
+        .forgotten_cuts_from(end)
         .await
         .map_err(io::Error::other)?;
     let purge = log
@@ -678,9 +682,38 @@ async fn fold_through(
         cuts,
         groups: groups.table().clone(),
         purge,
-        next_offset: None,
+        next_offset: carried_end(carry_offsets, Some(gap_end.index), end)?,
     }
     .encode())
+}
+
+/// The offset after a re-form's gap: where the epoch's first entry starts,
+/// as the frame log derives it from the base's end. A member that installs
+/// the gap snapshot and one that keeps the base must agree on it.
+fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -> io::Result<u64> {
+    let after = match base {
+        Some(base) => felix_storage::raft_log::frame_log::LogStart {
+            index: base.index + 1,
+            offset: log
+                .end_offset_of(base.index)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{}: the log no longer holds the base's last entry {}",
+                        log.label(),
+                        base.index
+                    ))
+                })?,
+        },
+        None => felix_storage::raft_log::frame_log::LogStart {
+            index: 0,
+            offset: 0,
+        },
+    };
+    Ok(felix_storage::raft_log::frame_log::gap_end_offset(
+        after,
+        gap_end.index + 1,
+    ))
 }
 
 /// Every change in `[from, tail)` that `keep` takes, in offset order, made

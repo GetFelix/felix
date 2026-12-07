@@ -7,6 +7,7 @@ mod admission;
 mod crash_points;
 #[cfg(feature = "sim")]
 mod dropped_flush;
+mod epochs;
 mod head;
 mod producers;
 mod purge;

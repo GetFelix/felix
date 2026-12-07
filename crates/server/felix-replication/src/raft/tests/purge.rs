@@ -611,3 +611,46 @@ async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
     assert_eq!((memory.end, memory.index), (12, None));
     log.close().await.expect("close");
 }
+
+/// **A re-form's gap snapshot ends where the epoch's first entry starts.**
+/// The base's entries 10 to 13 hold offsets 4 to 7, and the gap runs from
+/// index 14 to 19, one offset each, so the epoch starts at offset 14, as
+/// the frame log derives it. One past the gap end's index, 20, would have
+/// a member that installs the snapshot count past records the base's
+/// holders never wrote. A fleet that has not finalized snapshot offsets
+/// would read the older layout that way, so it refuses the fold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gap_snapshot_ends_where_the_epoch_starts() {
+    use felix_storage::raft_log::{LogPoint, SnapshotId, SnapshotStore, StoredSnapshot};
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_its_indexes(dir.path()).await;
+    let stored = StoredSnapshot {
+        last: Some(SnapshotId { term: 1, index: 13 }),
+        meta: Bytes::new(),
+        data: StreamSnapshot::default().encode(),
+    };
+    SnapshotStore::open(dir.path())
+        .expect("snapshots")
+        .install(stored)
+        .await
+        .expect("store");
+    let base = Some(LogPoint { term: 1, index: 13 });
+    let gap_end = LogPoint { term: 2, index: 19 };
+    let voters = std::collections::BTreeSet::new();
+    let fold = |carry| {
+        crate::raft::machine::gap_snapshot(
+            dir.path(),
+            &log,
+            ShardKind::Stream,
+            &voters,
+            base,
+            gap_end,
+            carry,
+        )
+    };
+    let folded = fold(true).await.expect("fold");
+    let snapshot = StreamSnapshot::decode(&folded.data).expect("decode");
+    assert_eq!(snapshot.end_after(19), 14);
+    assert!(fold(false).await.is_err(), "the older layout would read 20");
+    log.close().await.expect("close");
+}
