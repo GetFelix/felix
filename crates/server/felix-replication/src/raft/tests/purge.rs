@@ -706,3 +706,59 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
     assert!(fold(false).await.is_err(), "the older layout would read 20");
     log.close().await.expect("close");
 }
+
+/// A switched (FLSW) snapshot ending at `next_offset`.
+fn switched_snapshot(next_offset: u64) -> Bytes {
+    StreamSnapshot {
+        next_offset: Some(next_offset),
+        switched: true,
+        ..StreamSnapshot::default()
+    }
+    .encode()
+}
+
+/// **An install past the marker resets the commit table by index, and a
+/// snapshot built over it says it is switched.** Entries 4 and 5 are blanks
+/// that took no offset, so the snapshot at 5 ends at the same offset as the
+/// one at 3. Compared by end, the table would stay at entry 3 and openraft
+/// would apply 4 and 5 again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_past_the_marker_at_the_same_end_moves_the_table_on() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = open_log(dir.path(), "m", 0, log_config());
+    // Read as a stream group reads its store, so the stored snapshot's
+    // rule is known to the builder.
+    let snapshots = felix_storage::raft_log::SnapshotStore::open_reading_ends(
+        dir.path(),
+        crate::raft::stream_snapshot_end,
+    )
+    .expect("store");
+    let opened = Machine::open(snapshots, ShardKind::Stream, Some(&log), None)
+        .await
+        .expect("open");
+    let (mut machine, commits) = (opened.machine, opened.commits);
+    machine.carry_offsets_when(std::sync::Arc::new(|| true));
+    machine
+        .install_snapshot(&meta(3), data(switched_snapshot(2)))
+        .await
+        .expect("install at 3");
+    assert_eq!(commits.borrow().applied().map(|at| at.index), Some(3));
+    machine
+        .install_snapshot(&meta(5), data(switched_snapshot(2)))
+        .await
+        .expect("install at 5");
+    let table = commits.borrow().clone();
+    assert_eq!(table.applied().map(|at| at.index), Some(5));
+    assert_eq!(table.applied_end(), 2);
+    assert!(table.switched());
+
+    let built = machine
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build");
+    let built = StreamSnapshot::decode(&built.snapshot.bytes).expect("decode");
+    assert_eq!((built.next_offset, built.switched), (Some(2), true));
+    log.close().await.expect("close");
+}

@@ -270,3 +270,108 @@ async fn a_backup_point_past_the_marker_ends_where_the_log_does() {
     assert_eq!(at, end, "the point is the log's offset after the entry");
     cluster.stop().await;
 }
+
+/// Stop `broker`'s member of group 0 and start it again on its log.
+async fn restart(cluster: &mut Cluster, broker: &str) {
+    let runtime = cluster.runtime(broker);
+    assert!(runtime.close(&shard(0)).await);
+    let log = cluster.logs.remove(&(broker.to_string(), 0)).expect("log");
+    log.close().await.expect("close");
+    let log = open_log(cluster.root.path(), broker, 0, log_config());
+    cluster.logs.insert((broker.into(), 0), log.clone());
+    runtime.open(group(0), 1, log).await.expect("reopen");
+}
+
+/// **A purge, an install and a restart across the marker keep the rule.**
+/// Two members snapshot and purge past the marker and a second marker,
+/// which took no offset; the snapshot says it is switched. The third,
+/// cut off before the marker, installs it and resumes at the leader's
+/// offset, switched, and keeps both across a restart, so its next blank
+/// takes no offset either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_an_install_and_a_restart_across_the_marker_keep_the_rule() {
+    use openraft::type_config::alias::{LeaderIdOf, VoteOf};
+    use openraft::vote::{RaftLeaderId, RaftVote};
+
+    let mut cluster = Cluster::new(true);
+    finalized(&cluster, false);
+    cluster.form(0).await;
+    let leader = cluster.elected(0).await;
+    let behind = *BROKERS
+        .iter()
+        .find(|broker| ***broker != *leader.broker)
+        .expect("a follower");
+    let first = cluster.write(0, b"before the marker").await;
+    cluster.committed_everywhere(0, first).await;
+    cluster.net.cut.lock().insert(behind.into());
+
+    let group = cluster
+        .runtime(&leader.broker)
+        .group(&shard(0))
+        .expect("group");
+    let write = |command| {
+        let group = group.clone();
+        async move {
+            group
+                .raft()
+                .client_write(command)
+                .await
+                .expect("written")
+                .log_id
+                .index
+        }
+    };
+    write(Command::offset_rule_marker()).await;
+    let again = write(Command::offset_rule_marker()).await;
+    let last = cluster.write(0, b"after the marker").await;
+    let leader_log = &cluster.logs[&(leader.broker.to_string(), 0)];
+    let (next, end) = leader_log.next_position();
+    assert_eq!((next, end), (last + 1, last), "the second marker took none");
+    assert_eq!(taken(&cluster, &leader.broker, 0, again), 0);
+
+    let holders: Vec<_> = BROKERS.iter().filter(|b| **b != behind).collect();
+    for broker in &holders {
+        eventually(|| (cluster.last_applied(broker, 0)?.index >= last).then_some(())).await;
+        cluster.snapshot(broker, 0, last).await;
+        let member = cluster.runtime(broker).group(&shard(0)).expect("group");
+        member
+            .raft()
+            .trigger()
+            .purge_log(last)
+            .await
+            .expect("purge");
+        let purged = eventually(|| cluster.purged(broker, 0).filter(|at| *at >= last));
+        assert_eq!(purged.await, last);
+    }
+    let snapshot = group.raft().get_snapshot().await.expect("read");
+    let snapshot = snapshot.expect("snapshot");
+    let carried = crate::raft::stream_snapshot_end(&snapshot.snapshot.bytes).expect("carried");
+    assert_eq!((carried.end, carried.switched), (end, true));
+
+    // What a leader whose log is purged past a member sends it.
+    let leads = LeaderIdOf::<ShardTypes>::new(group.status().term, leader.clone());
+    let vote = <VoteOf<ShardTypes> as RaftVote>::from_leader_id(leads, true);
+    let installing = cluster.runtime(behind).group(&shard(0)).expect("group");
+    installing
+        .raft()
+        .install_full_snapshot(vote, snapshot)
+        .await
+        .expect("install");
+    let table = installing.commits().borrow().clone();
+    assert_eq!(table.applied().map(|at| at.index), Some(last));
+    assert_eq!(table.applied_end(), end);
+    assert!(table.switched(), "the installed snapshot is switched");
+
+    restart(&mut cluster, behind).await;
+    let member = cluster.runtime(behind).group(&shard(0)).expect("group");
+    let table = member.commits().borrow().clone();
+    assert_eq!(table.applied_end(), end, "resumed at the snapshot's offset");
+    assert!(table.switched(), "resumed switched");
+
+    // Its log holds nothing past the snapshot, and its next entry is
+    // switched, so a blank there takes no offset.
+    let log = &cluster.logs[&(behind.to_string(), 0)];
+    assert_eq!(log.next_position(), (last + 1, end));
+    assert_eq!(log.empty_rule(), Some(true));
+    cluster.stop().await;
+}

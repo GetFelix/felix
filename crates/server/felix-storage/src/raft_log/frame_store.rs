@@ -1070,6 +1070,11 @@ impl FrameStore {
     pub fn switched_after(&self, index: u64) -> Result<Option<bool>> {
         self.inner.check_usable()?;
         let log = self.inner.log.read();
+        // A read below the oldest entry is refused as trimmed; a log purged
+        // past the entry simply does not hold it.
+        if index < log.oldest_index() {
+            return Ok(None);
+        }
         Ok(log
             .read_held(index, index.saturating_add(1))?
             .first()
