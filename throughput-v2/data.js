@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796743212596,
+  "lastUpdate": 1796754486911,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83564,6 +83564,58 @@ window.BENCHMARK_DATA = {
             "range": "16043.35",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1307431.70\nmean: 1311235.46\nstdev: 16043.35\ncv: 1.22%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c4ce47c05051a6954b74d099379c308b8f655c95",
+          "message": "replication(raft): a stream snapshot carries its next offset (#3359 step 4b part 2, slice 4) (#3749)\n\n* raft: count applied offsets apart from indexes, decide conditionals at the base offset\n\nFirst slice of #3359 step 4b. Values do not change: every entry still\ntakes one offset. What changes is where an offset comes from.\n\n- The commit table counts the offsets applied entries take, entry by\n  entry, from where the member resumed (asked of the log, not derived\n  from the index). The read bound, an undecided batch's bound, the quiet\n  runs and skip counts, and the term of a record are all kept in offsets.\n- The applied queue is keyed by the applied end offset. A commit wait\n  waits for its write's end offset and asks the term of the record just\n  below it; read waits (confirm_read, applied_own_term, read_barrier,\n  lease_read, cache_fresh) wait for the applied end to reach the bound,\n  no longer for an index computed as bound - 1.\n- The storage codec hook and Command::blank_at decide a conditional at\n  the entry's base offset. A resumed member knows terms only from where\n  it resumed, so a wait on the record just below is an unknown outcome\n  instead of a guess.\n\nSpec-Unaffected: offsets still equal indexes; the models that assume it\n(FelixRaftStreamPurge, FelixRaftRestore) change with the switch.\n\nRefs #3359\n\n* docs: repoint line citations moved by the offset changes\n\nSpec-Unaffected: citation line numbers and wording only.\n\nRefs #3359\n\n* raft: open the commit table at the snapshot's end when the log is behind it\n\nA state machine can be ahead of its log at open: a crash between a\nsnapshot install and openraft's startup purge. The log's tail then says\nnothing about the snapshot's end, and asking it opened the commit table\nbehind, so conditionals were decided at the wrong offset and the read\nbound lagged. FrameStore::next_offset_after now answers only when the\nlog holds the entry or the one after it; otherwise the end comes from\nthe index, which the snapshot still implies.\n\nThe offset-keyed commit wait test now resumes with offsets above\nindexes, so a wait keyed by index fails it.\n\nSpec-Unaffected: offsets still equal indexes.\n\nRefs #3359\n\n* storage(raft): find an entry's offset by index, and decide a conditional at the derived base\n\nThe frame store turned a committed or durable index into an offset from the\ngap to the tail, which holds only while every entry takes one offset. The\nframe log now keeps the base offsets from the committed index at open up to\nthe tail in memory, as runs that break only where an entry takes no offset\nor an epoch jumps, and reads the entry below that.\n\nThe writer decided a conditional at the entry's index. It now derives each\nentry's base offset from the log below it and what the store says each\nearlier entry in the append took, as every member derives it.\n\nNo value changes while every entry takes one offset.\n\nSpec-Unaffected: offsets still equal indexes on every live path; the models change with the switch.\n\nRefs #3359\n\n* storage(raft): derive kept offsets without guessing, read only headers at open\n\nA member that keeps an offset (a state machine resuming at open, the writer\ndeciding a conditional) now gets an error when its log cannot read the\nentry, instead of the oldest offset. Only reader bounds still hold back to\nthe oldest offset on a failed read. A purge between a lookup's two looks\nleaves the index below the log, as the stale-base branch does.\n\nOpen learns the base offsets below the tail from frame headers, folded into\nruns as they are read, so a log with no usable commit no longer loads every\nretained frame body into memory.\n\nThe writer fails an append whose stored end offset differs from the one its\nentries were decided up to, so a store and writer that count an entry's\noffsets differently surface before the switch.\n\nSpec-Unaffected: offsets still equal indexes on every live path; this only\nchanges how a failed or raced lookup is reported.\n\nRefs #3359\n\n* replication(raft): mark an early ack at the write's entry and read it at its offset\n\nThe written token names the offset after a write's last record, and group.rs\ntook that offset minus one as the entry's Raft index in three places: the\npoint await_quorum counts a written majority at, the lease-ack mark from\nadmit_local_ack_of, and answered_end, which turned the marked index back\ninto an offset. Once an entry can take other than one offset those name the\nwrong entry, so a write could be acknowledged on the strength of another\nentry's majority and a read could pass an answered write.\n\nWritten now carries the index of its last entry, set from the token's log\npoint by propose. A Written rebuilt from an offset has none: it can wait for\nits commit but is never acknowledged before it. The marks keep both the\nentry (for the backup point) and the end offset (for read bounds).\n\nSpec-Unaffected: offsets still equal indexes on every live path; no value changes.\n\nRefs #3359\n\n* replication(raft): read a commit index's offset from the log\n\nRead bounds took one past the committed index as an offset: the read-index\nround, the lease read and applied_own_term. A held re-form base took its\nend the same way, a purge took floor - 1 as an index, and a base chunk's\nfloor passed an index to floor_as_of and sent the floor offset back as an\nindex. Each now asks the frame log where the entry ends, or which entry\nholds the offset (FrameStore::index_at_offset). The read-index reply keeps\nits meaning: it was always compared with the applied end offset.\n\nA commit wait for a write that names its entry checks the term at that\nentry instead of at the record below its end. Group writes (broker\nservice, sim) carry their entry and end in Proposed instead of deriving\none from the other. first_index_at no longer fails an offset below the\nlog's first index. The one-offset-per-entry debug assert in acknowledged\nis gone.\n\nSpec-Unaffected: offsets still equal indexes on every live path; no value changes.\n\nRefs #3359\n\n* replication(raft): find a re-formed voter's base end and floor in the base\n\nA re-formed voter holds its base below the purged id, past a gap in\nindexes. base_floor and held_base_in read where the base ends from the\nindex after its last entry, which is a gap index: after a restart the\nlookup erred, held_base_in refused the base and base_floor dropped the\ntrim floor. They now read the last entry's own frame\n(FrameStore::end_offset_of).\n\nindex_at_offset read by offset with what is below the purged id hidden,\nso an offset inside the base answered the epoch's first entry, and its\nfallback passed an offset where an index belongs. It now walks frame\nheaders below the purged id too (FrameLog::held_index_at_offset). While\nan offset is an index the answers are the same, so wire bytes do not\nchange.\n\nTests (revert-checked): purge::a_re_formed_voters_base_is_found_below_its_purged_id,\npurge::a_restarted_re_formed_voter_finds_its_base_end_and_floor.\n\nSpec-Unaffected: lookups in the log only; no protocol or model state changes.\n\n* replication(raft): a stream snapshot carries its next offset, behind raft_snapshot_offsets\n\nA stream snapshot's end was always one past its last entry's index. Once\nthe fleet finalizes the new raft_snapshot_offsets feature, the snapshot\ndata carries the offset after its last entry in a new FLSO layout, which\nan older member refuses. The offset rides in the data, not the JSON meta,\nbecause the snapshot message carries openraft's meta and the data is what\nboth the message and raft-snapshot hold.\n\nUntil the fleet finalizes it a member writes the older layouts byte for\nbyte, and refuses to build a snapshot whose end is not one past its index.\n\nUses of the end: install resumes at it and remembers the cut batches\nthere; a restart over a snapshot its log no longer holds resumes at it;\na snapshot's cut batches are folded up to the applied end; a purge\nsnapshot is below the floor by where its entry ends; stream_installable\ncompares the end with the carried floor. Apply now answers the applied end,\nso a write's next offset no longer comes from its index.\n\nSpec-Unaffected: offsets still equal indexes on every live path, and a snapshot without the field reads as before.\n\nRefs #3359\n\n* docs(storage): the re-form gap snapshot keeps the older layout\n\nSpec-Unaffected: docs only",
+          "timestamp": "2026-12-08T18:19:25Z",
+          "tree_id": "b4c4549902269354bfcb07e1def69a8184800e35",
+          "url": "https://github.com/GetFelix/felix/commit/c4ce47c05051a6954b74d099379c308b8f655c95"
+        },
+        "date": 1796754486168,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 383601.61,
+            "range": "10523.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 383601.61\nmean: 378215.35\nstdev: 10523.77\ncv: 2.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 383601.61,
+            "range": "10523.77",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 383601.61\nmean: 378215.35\nstdev: 10523.77\ncv: 2.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 85796.53,
+            "range": "6121.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 85796.53\nmean: 83335.08\nstdev: 6121.55\ncv: 7.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 857965.26,
+            "range": "61215.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 857965.26\nmean: 833350.83\nstdev: 61215.49\ncv: 7.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
