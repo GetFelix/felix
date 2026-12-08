@@ -248,7 +248,8 @@ ever a starting position for a scan that re-validates what it finds, so a
 missing, short, or stale index costs a rebuild rather than a wrong answer. It is
 also why a freshly written index can safely skip its fsync.
 
-A new replication leader also writes a generation-start record into the log
+A new Raft term's blank entry lands in the log as a generation-start record
+before the leader serves
 (see the [format specification](/architecture/storage-format/)). It takes
 an offset like any other record. `read_range` returns it, but only replication
 reads the log that way (`StreamLog::read_log_from`), because it ships and

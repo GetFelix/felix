@@ -1189,7 +1189,7 @@ mod single_message_publish_1 {
     }
 }
 
-/// rust/publishing.md line 58: "The routing key decides the shard", block 1.
+/// rust/publishing.md line 57: "The routing key decides the shard", block 1.
 mod the_routing_key_decides_the_shard_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1211,7 +1211,7 @@ mod the_routing_key_decides_the_shard_1 {
     }
 }
 
-/// rust/publishing.md line 87: "Naming the shard", block 1.
+/// rust/publishing.md line 86: "Naming the shard", block 1.
 mod naming_the_shard_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1225,7 +1225,7 @@ mod naming_the_shard_1 {
     }
 }
 
-/// rust/publishing.md line 115: "What an ack means", block 1.
+/// rust/publishing.md line 114: "What an ack means", block 1.
 mod what_an_ack_means_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1243,7 +1243,7 @@ mod what_an_ack_means_1 {
     }
 }
 
-/// rust/publishing.md line 140: "At-least-once may duplicate", block 1.
+/// rust/publishing.md line 139: "At-least-once may duplicate", block 1.
 mod at_least_once_may_duplicate_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1256,7 +1256,7 @@ mod at_least_once_may_duplicate_1 {
     }
 }
 
-/// rust/publishing.md line 159: "Batch Publishing", block 1.
+/// rust/publishing.md line 158: "Batch Publishing", block 1.
 mod batch_publishing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1275,7 +1275,7 @@ mod batch_publishing_1 {
     }
 }
 
-/// rust/publishing.md line 177: "Batches through a Client", block 1.
+/// rust/publishing.md line 176: "Batches through a Client", block 1.
 mod batches_through_a_client_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1305,7 +1305,7 @@ mod batches_through_a_client_1 {
     }
 }
 
-/// rust/publishing.md line 243: "Keys and headers", block 1.
+/// rust/publishing.md line 242: "Keys and headers", block 1.
 mod keys_and_headers_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1352,7 +1352,7 @@ mod keys_and_headers_1 {
     }
 }
 
-/// rust/publishing.md line 310: "Publisher API", block 1.
+/// rust/publishing.md line 309: "Publisher API", block 1.
 mod publisher_api_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1376,7 +1376,7 @@ mod publisher_api_1 {
     }
 }
 
-/// rust/publishing.md line 331: "Publisher Sharding", block 1.
+/// rust/publishing.md line 330: "Publisher Sharding", block 1.
 mod publisher_sharding_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1390,7 +1390,7 @@ mod publisher_sharding_1 {
     }
 }
 
-/// rust/publishing.md line 436: "Errors you can act on", block 1.
+/// rust/publishing.md line 435: "Errors you can act on", block 1.
 mod errors_you_can_act_on_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1416,7 +1416,7 @@ mod errors_you_can_act_on_1 {
     }
 }
 
-/// rust/publishing.md line 501: "Errors you can act on", block 2.
+/// rust/publishing.md line 500: "Errors you can act on", block 2.
 mod errors_you_can_act_on_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1435,7 +1435,7 @@ mod errors_you_can_act_on_2 {
     }
 }
 
-/// rust/publishing.md line 532: "Idempotent producers", block 1.
+/// rust/publishing.md line 531: "Idempotent producers", block 1.
 mod idempotent_producers_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1452,7 +1452,7 @@ mod idempotent_producers_1 {
     }
 }
 
-/// rust/publishing.md line 552: "Idempotent producers", block 2.
+/// rust/publishing.md line 551: "Idempotent producers", block 2.
 mod idempotent_producers_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1467,7 +1467,7 @@ mod idempotent_producers_2 {
     }
 }
 
-/// rust/publishing.md line 564: "Idempotent producers", block 3.
+/// rust/publishing.md line 563: "Idempotent producers", block 3.
 mod idempotent_producers_3 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1482,7 +1482,7 @@ mod idempotent_producers_3 {
     }
 }
 
-/// rust/publishing.md line 583: "Idempotent producers", block 4.
+/// rust/publishing.md line 582: "Idempotent producers", block 4.
 mod idempotent_producers_4 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

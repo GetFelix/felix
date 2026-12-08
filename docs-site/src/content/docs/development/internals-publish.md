@@ -211,48 +211,39 @@ do not mean more concurrent callers contending on shared stream state.
 
    | Job | Ordered, on the lane | Handed to its own task |
    |---|---|---|
-   | Durable publish | fence check, `claim_publish` (offsets taken) for it and the durable publishes queued behind it | device flush, the answers, fanout (on `Quorum` or `Block`: fanout, quorum wait, the answers) |
+   | Durable publish | the proposal to the stream's Raft group, for it and the durable publishes queued behind it | the group's commit, the answers, fanout |
    | Ephemeral publish | fence check, `claim_publish`, the answer, fanout (on `Block`: fanout first) | on `Quorum` only: quorum wait, the answer |
    | Idempotent publish | sequence check and append (offsets taken), off the executor | device flush, quorum wait, the answer |
    | Forward | the whole round trip, off the executor | nothing |
 
    A durable publish does not go alone if more are queued on its lane. The
    executor takes the plain durable publishes queued behind it, in order and
-   up to 64 of them or 1 MiB of payload, and claims them all with one
-   `claim_publish`. That is one write, one commit wait, one commit turn and
-   one fanout for the lot, which is most of what an unbatched durable publish
-   costs. Each publish still gets its own answer: its offset is the claim's
-   first plus the records ahead of it, and the answers go out in lane order
-   once the claim is durable. The tenant is charged for every publish it
-   took, and pays any excess in later turns. Taking stops at the first queued
-   job that cannot join (an idempotent or empty publish), so nothing
-   overtakes it. `felix_broker_publish_claim_jobs` reports the group sizes.
+   up to 64 of them or 1 MiB of payload, and proposes them to the shard's
+   Raft group as one batch. That is one log write, one commit and one fanout
+   for the lot. Each publish still gets its own answer: its offset is the
+   batch's first plus the records ahead of it, and the answers go out in
+   lane order. The tenant is charged for every publish it took, and pays any
+   excess in later turns. Taking stops at the first queued job that cannot
+   join (an idempotent or empty publish, or one admitted at another term),
+   so nothing overtakes it. `felix_broker_publish_claim_jobs` reports the
+   group sizes.
 
-   Failures follow what the members share. The fence and lease are checked
-   per publish: one the fence refuses is answered with the refusal and left
-   out, and the rest are written around it. Everything after that is shared:
-   a failed append, flush or quorum wait fails every publish in the claim,
-   because none of them can have succeeded without the others. Every member
-   gets the same error. A quorum timeout leaves the outcome unknown for each
-   of them, so none is told it is safe to send again. Exactly-once needs the
-   idempotent producer, whose publishes are never grouped. A publish whose
-   caller stopped waiting keeps its place, as it would alone.
+   Failures follow what the members share. A refused or failed proposal, or
+   a commit wait that times out, fails every publish in the batch, because
+   none of them can have succeeded without the others. Every member gets the
+   same error. A quorum timeout leaves the outcome unknown for each of them,
+   so none is told it is safe to send again. Exactly-once needs the
+   idempotent producer, whose publishes are never grouped.
 
-   > `queued_publishes_on_one_lane_are_claimed_as_one_append`: eight
-   > publishes queued on one lane, one of them three records long, are
-   > answered with offsets 0, 1, 2, 5, 6, ... and reach the subscriber as
-   > one delivery.
-
-   > `no_publish_in_a_claim_is_answered_before_an_earlier_one`: when the
-   > last publish of a claim is answered, every earlier one already is.
-
-   > `a_claim_whose_quorum_wait_times_out_leaves_every_member_unknown`: both
-   > members of a claim whose quorum wait timed out get `QuorumTimeout` with
+   > `a_group_whose_quorum_wait_times_out_leaves_every_member_unknown`: both
+   > members of a batch whose quorum wait timed out get `QuorumTimeout` with
    > retry class `OutcomeUnknown`.
 
-   A durable shard may have `pub_flush_concurrency` flushes outstanding.
-   Past that, its next claim waits for one off the executor, holding only its
-   own lane. A forward keeps its lane for the round trip because a forward
+   A durable publish, idempotent or not, whose shard has no Raft group on
+   this broker, because the group closed after the publish was admitted, is
+   refused as not served and writes nothing.
+
+   A forward keeps its lane for the round trip because a forward
    can be retried or redirected, and a later batch sent before an earlier one
    is answered could land ahead of it. Only that remote shard's later
    publishes wait. Either way a slow disk, a slow peer, or a quorum that has

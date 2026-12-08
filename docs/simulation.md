@@ -197,7 +197,7 @@ member, change its disk, and start it again a few seconds later:
 - `FELIX_SIM_WIPE=1` empties one shard directory, or the whole data root.
 - `FELIX_SIM_RESTORE=1` puts back a copy of one shard directory, or of the
   whole data root, saved while the member ran at least 8 seconds before
-  (`crates/testing/felix-sim/src/raft.rs:182` `RESTORE_AGE`). That is older
+  (`crates/testing/felix-sim/src/raft.rs:187` `RESTORE_AGE`). That is older
   than a log mark can trail its log, so the copy is outside the window
   `docs/per-shard-raft.md` names under "What this does not catch".
 
@@ -234,6 +234,20 @@ directory on a majority at once. No copy may then vote under its old id, so
 the shard has no leader for the rest of the run, and the test expects that
 stall and no lost record. Re-forming the group is an operator step the run
 does not have yet (#2350).
+
+### Damaged state files
+
+A Raft log keeps its last purged id in `raft-purged`, and a group keeps its
+snapshot in `raft-snapshot`. Neither can be rebuilt from the log, so the open
+refuses a file that does not decode (`docs/storage-format.md`). The tests in
+`crates/testing/felix-sim/src/raft/damage.rs` trim and purge a group of
+durable streams (`RaftSimConfig::durable_streams`), stop a follower and damage
+each file: cut short or one byte too long, a flipped checksum or body bit,
+reserved bytes set, a raised version (those two with a correct checksum). The
+follower must refuse to start and name the file, whatever the damage, and
+start again on the file as written. Flipping any single bit of either file
+must also fail the open. After a refusal, emptying the shard directory brings
+the copy back from its peers at the same floor they serve from.
 
 ### Power cuts
 
@@ -313,7 +327,7 @@ the logs answer writes the device does not hold. The seed must fail.
 ### Clock skew
 
 `FELIX_SIM_CLOCKS=bounded` (`Clocks::Bounded`) gives each member timers that
-run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1029` `timers`). The engine reads no clock except its timers, so this is all that
+run at its own rate, 0.8x to 1.2x (`crates/testing/felix-sim/src/raft.rs:1055` `timers`). The engine reads no clock except its timers, so this is all that
 clock skew can do to it. Without the variable the timers agree. There are no
 wall clock steps and no unbounded mode. A run whose rates are so far apart
 that the lease outlasts a follower's promise does not judge the lease check,
@@ -382,7 +396,7 @@ RUSTFLAGS="--cfg tokio_unstable" FELIX_SIM_RUNTIME_SEED_START=0 FELIX_SIM_RUNTIM
 
 Each run prints a trace hash: one number over the faults, every operation,
 every delivery, the final reads and the findings
-(`crates/testing/felix-sim/src/raft.rs:337` `trace_hash`). Two runs with the
+(`crates/testing/felix-sim/src/raft.rs:343` `trace_hash`). Two runs with the
 same hash were the same run. This test runs each seed twice and shows the
 first event that differs (`crates/testing/felix-sim/src/run.rs:9` `first_difference`):
 

@@ -281,13 +281,11 @@ async fn a_batch_shipped_again_after_the_hold_was_dropped_does_not_wedge_publish
 }
 
 /// **A move tells its readers to resume at the first batch they were not
-/// offered, even when a generation-start record follows it.** A batch held for
-/// the mark stays on disk and ships to the next owner, which commits it. A
-/// generation change on the same leader writes a start record behind it before
-/// the mark gets there. Told to resume past that record, a reader skips the
-/// batch for good.
+/// offered.** A batch held for the mark stays on disk and ships to the next
+/// owner, which commits it. Told to resume past it, a reader skips the batch
+/// for good.
 #[tokio::test]
-async fn a_move_resumes_readers_at_a_held_batch_below_a_generation_start() {
+async fn a_move_resumes_readers_at_a_held_batch() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (broker, _bounds) = broker_with(dir.path(), ReadBound::Committed(1)).await;
     let mut live = broker
@@ -299,11 +297,6 @@ async fn a_move_resumes_readers_at_a_held_batch_below_a_generation_start() {
     let held = publish(&broker, "quorum", b"held").await;
     assert_eq!(held.offsets, Some((1, 1)));
 
-    let start = broker
-        .append_generation_start("t1", "ns", "quorum", 0, 2)
-        .await
-        .expect("generation start");
-    assert_eq!(start, 2);
     let handoff = crate::ShardHandoff {
         node_id: Some("next".to_string()),
         addr: None,
@@ -326,36 +319,6 @@ async fn a_move_resumes_readers_at_a_held_batch_below_a_generation_start() {
         Some(1),
         "the held batch was never offered, so a reader resumes at it"
     );
-}
-
-/// **A batch held across a generation-start record still goes out, and the
-/// stream carries on past the record.** The record takes its own offset in
-/// the commit order, so the next publish lands after it.
-#[tokio::test]
-async fn a_batch_held_across_a_generation_start_is_released_and_publishes_follow_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (broker, bounds) = broker_with(dir.path(), ReadBound::Committed(0)).await;
-    let mut live = broker
-        .subscribe("t1", "ns", "quorum", 0)
-        .await
-        .expect("subscribe");
-    publish(&broker, "quorum", b"held").await;
-    broker
-        .append_generation_start("t1", "ns", "quorum", 0, 2)
-        .await
-        .expect("generation start");
-
-    bounds.set(ReadBound::Committed(2));
-    release(&broker, "quorum").await;
-    assert_eq!(&next(&mut live).await[..], b"held");
-
-    bounds.set(ReadBound::Unbounded);
-    let outcome =
-        tokio::time::timeout(Duration::from_secs(5), publish(&broker, "quorum", b"after"))
-            .await
-            .expect("the publish waited on a turn nobody holds");
-    assert_eq!(outcome.offsets, Some((2, 2)));
-    assert_eq!(&next(&mut live).await[..], b"after");
 }
 
 /// **A resume joins at the committed mark, not at the tail**, and history is
@@ -657,39 +620,6 @@ async fn readable(broker: &Broker) -> Vec<u64> {
     page.records.iter().map(|r| r.offset).collect()
 }
 
-/// **A commit held when the shard was given up is in the state once the
-/// broker leads again and the mark covers it.** The dropped batch stays on
-/// disk and the next generation commits it, so readers see its event. The
-/// state view built before it never had its update, and kept past the
-/// generation start, a state read answers without the commit its event
-/// already showed.
-#[tokio::test]
-async fn a_commit_dropped_from_the_hold_is_in_the_state_once_led_again() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (broker, bounds) = broker_with(dir.path(), ReadBound::Unbounded).await;
-    commit(&broker, "state", b"first").await;
-    assert_eq!(state(&broker, "state").await.version, Some(0));
-
-    bounds.set(ReadBound::Committed(1));
-    assert_eq!(
-        commit(&broker, "state", b"held").await.offsets,
-        Some((1, 1))
-    );
-    assert_eq!(broker.discard_uncommitted("t1", "ns", "quorum", 0).await, 1);
-
-    let start = broker
-        .append_generation_start("t1", "ns", "quorum", 0, 2)
-        .await
-        .expect("generation start");
-    assert_eq!(start, 2);
-    bounds.set(ReadBound::Unbounded);
-    assert_eq!(readable(&broker).await, vec![0, 1]);
-
-    let read = state(&broker, "state").await;
-    assert_eq!(read.value, Some(Bytes::from_static(b"held")));
-    assert_eq!(read.version, Some(1));
-}
-
 /// **A publish that lands past records that never reached the ring leaves
 /// the state to be rebuilt with them.** Here the dropped batch is a commit to
 /// one key and the next is a commit to another; applying only the second to
@@ -826,11 +756,11 @@ async fn leading_again_waits_for_a_discarded_hold_to_go_idle() {
     assert_eq!(resumes_at(&mut live).await, Some(1));
 }
 
-/// **A hold carried across a generation start keeps the state view.** The
-/// held commit is released in order and applied to the view, and the publish
-/// after the start record counts it as skipped, so nothing forces a rebuild.
+/// **A hold carried across leading from the tail keeps the state view.** The
+/// held commit is released in order and applied to the view, so nothing forces
+/// a rebuild.
 #[tokio::test]
-async fn a_hold_carried_across_a_generation_start_keeps_the_state_view() {
+async fn a_hold_carried_across_leading_from_the_tail_keeps_the_state_view() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (broker, bounds) = broker_with(dir.path(), ReadBound::Unbounded).await;
     commit(&broker, "state", b"first").await;
@@ -842,13 +772,6 @@ async fn a_hold_carried_across_a_generation_start_keeps_the_state_view() {
 
     bounds.set(ReadBound::Committed(1));
     commit(&broker, "state", b"held").await;
-    assert_eq!(
-        broker
-            .append_generation_start("t1", "ns", "quorum", 0, 2)
-            .await
-            .expect("generation start"),
-        2
-    );
     let handle = broker
         .resolve_stream_handle("t1", "ns", "quorum", 0)
         .await

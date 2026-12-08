@@ -104,47 +104,14 @@ async fn cursor_methods() {
 /// left a caught-up reader waiting forever.
 #[tokio::test]
 async fn live_offset_stops_short_of_trailing_generation_starts() {
-    let dir = tempfile::tempdir().expect("dir");
-    let storage = DurableStorage::open(
-        dir.path(),
-        LogConfig {
-            fsync_mode: FsyncMode::None,
-            preallocate_segments: false,
-            ..LogConfig::default()
-        },
-    )
-    .expect("storage");
-    let broker = Broker::new(EphemeralCache::new().into()).with_durable_storage(storage);
-    broker.register_tenant("t1").await.expect("tenant");
-    broker
-        .register_namespace("t1", "ns")
-        .await
-        .expect("namespace");
-    broker
-        .register_stream(
-            "t1",
-            "ns",
-            "orders",
-            StreamMetadata {
-                durable: true,
-                shards: 1,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("stream");
+    let (dir, broker) = durable_broker().await;
     for value in ["a", "b"] {
         broker
             .publish("t1", "ns", "orders", Bytes::from(value))
             .await
             .expect("publish");
     }
-    for generation in [3, 4] {
-        broker
-            .append_generation_start("t1", "ns", "orders", 0, generation)
-            .await
-            .expect("generation start");
-    }
+    let broker = restart_after_starts(dir.path(), broker, &[3, 4]).await;
 
     let join = |start| {
         let broker = &broker;
@@ -180,11 +147,8 @@ async fn live_offset_stops_short_of_trailing_generation_starts() {
 /// before its first write: `Latest` reports nothing to catch up on.
 #[tokio::test]
 async fn latest_on_a_log_of_only_generation_starts_has_nothing_to_catch_up() {
-    let (_dir, broker) = durable_broker().await;
-    broker
-        .append_generation_start("t1", "ns", "orders", 0, 2)
-        .await
-        .expect("generation start");
+    let (dir, broker) = durable_broker().await;
+    let broker = restart_after_starts(dir.path(), broker, &[2]).await;
     let join = broker
         .subscribe_from("t1", "ns", "orders", 0, StartPosition::Latest)
         .await
@@ -199,19 +163,14 @@ async fn latest_on_a_log_of_only_generation_starts_has_nothing_to_catch_up() {
 /// still counted exactly: `offset - previous - 1 - skipped_before`.
 #[tokio::test]
 async fn latest_past_generation_starts_keeps_drops_exact() {
-    let (_dir, broker) = durable_broker().await;
+    let (dir, broker) = durable_broker().await;
     for value in ["a", "b"] {
         broker
             .publish("t1", "ns", "orders", Bytes::from(value))
             .await
             .expect("publish");
     }
-    for generation in [3, 4] {
-        broker
-            .append_generation_start("t1", "ns", "orders", 0, generation)
-            .await
-            .expect("generation start");
-    }
+    let broker = restart_after_starts(dir.path(), broker, &[3, 4]).await;
     // Room for one batch, so the default `DropNew` drops the next two.
     let mut resumed = broker
         .subscribe_from_sized("t1", "ns", "orders", 0, StartPosition::Latest, Some(1))
@@ -251,16 +210,24 @@ async fn latest_past_generation_starts_keeps_drops_exact() {
 
 async fn durable_broker() -> (tempfile::TempDir, Broker) {
     let dir = tempfile::tempdir().expect("dir");
-    let storage = DurableStorage::open(
-        dir.path(),
+    let broker = broker_on(dir.path()).await;
+    (dir, broker)
+}
+
+fn storage_on(dir: &std::path::Path) -> DurableStorage {
+    DurableStorage::open(
+        dir,
         LogConfig {
             fsync_mode: FsyncMode::None,
             preallocate_segments: false,
             ..LogConfig::default()
         },
     )
-    .expect("storage");
-    let broker = Broker::new(EphemeralCache::new().into()).with_durable_storage(storage);
+    .expect("storage")
+}
+
+async fn broker_on(dir: &std::path::Path) -> Broker {
+    let broker = Broker::new(EphemeralCache::new().into()).with_durable_storage(storage_on(dir));
     broker.register_tenant("t1").await.expect("tenant");
     broker
         .register_namespace("t1", "ns")
@@ -279,5 +246,26 @@ async fn durable_broker() -> (tempfile::TempDir, Broker) {
         )
         .await
         .expect("stream");
-    (dir, broker)
+    broker
+}
+
+/// Close `broker`, write a generation-start record for each of `generations`
+/// at the log's tail, and open the stream again: what a new leader's blank
+/// entries leave behind for the broker that restarts on them.
+async fn restart_after_starts(
+    dir: &std::path::Path,
+    broker: Broker,
+    generations: &[u64],
+) -> Broker {
+    drop(broker);
+    let storage = storage_on(dir);
+    let log = storage.open_stream("t1", "ns", "orders", 0).expect("log");
+    for &generation in generations {
+        log.append_generation_start_for_tests(generation)
+            .await
+            .expect("generation start");
+    }
+    drop(log);
+    storage.shutdown().await.expect("shutdown");
+    broker_on(dir).await
 }

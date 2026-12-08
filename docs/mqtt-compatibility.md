@@ -192,7 +192,7 @@ sequenceDiagram
 **When the `PUBACK` is sent.** Only after the write has the acknowledgement the
 stream's consistency level asks for, the same one a Kafka producer with
 `acks=all` waits for. On a `Leader` stream that is the leader's write under the
-fsync policy (or the enqueue, if the operator set `FELIX_ACK_ON_COMMIT=0`); on a
+fsync policy; on a
 `Quorum` stream it is also a majority of the replicas. `PUBACK`s leave in the
 order the `PUBLISH`es arrived. A refusal that needs no write waits its turn
 behind earlier publishes.

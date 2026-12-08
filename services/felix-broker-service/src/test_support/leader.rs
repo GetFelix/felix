@@ -56,15 +56,6 @@ impl Leader {
         Self::start_serving(hold, ServedEngine::in_memory([stream_key(EPHEMERAL)])).await
     }
 
-    /// [`Self::start`] with every shard admitted by the fence, durable
-    /// streams and caches too. A Raft cluster admits only in-memory shards
-    /// there, so this is only for the fence's own lease checks on the
-    /// hybrid path; a test of a shard's lease or leadership uses the Raft
-    /// fixtures.
-    pub(crate) async fn start_admitting_every_shard() -> Self {
-        Self::start_serving(MoveHold::disabled(), ServedEngine::default()).await
-    }
-
     async fn start_serving(hold: MoveHold, engine: ServedEngine) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = LogConfig {

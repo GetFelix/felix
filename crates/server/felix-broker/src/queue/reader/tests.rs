@@ -879,7 +879,11 @@ async fn a_group_steps_over_a_generation_start_record() {
     let dir = tempfile::tempdir().expect("tempdir");
     let fx = open(dir.path());
     publish(&fx.log, &["a"]).await;
-    let marker = fx.log.append_generation_start(3).await.expect("marker");
+    let marker = fx
+        .log
+        .append_generation_start_for_tests(3)
+        .await
+        .expect("marker");
     assert_eq!(marker, 1);
     publish(&fx.log, &["b"]).await;
     let key = key();
@@ -917,7 +921,10 @@ async fn a_trailing_generation_start_does_not_stall_a_group() {
     let dir = tempfile::tempdir().expect("tempdir");
     let fx = open(dir.path());
     publish(&fx.log, &["a"]).await;
-    fx.log.append_generation_start(3).await.expect("marker");
+    fx.log
+        .append_generation_start_for_tests(3)
+        .await
+        .expect("marker");
     let key = key();
 
     let claimed = fx
@@ -939,8 +946,14 @@ async fn a_record_after_generation_starts_reports_them_as_skipped() {
     let dir = tempfile::tempdir().expect("tempdir");
     let fx = open(dir.path());
     publish(&fx.log, &["a"]).await;
-    fx.log.append_generation_start(2).await.expect("start");
-    fx.log.append_generation_start(3).await.expect("start");
+    fx.log
+        .append_generation_start_for_tests(2)
+        .await
+        .expect("start");
+    fx.log
+        .append_generation_start_for_tests(3)
+        .await
+        .expect("start");
     publish(&fx.log, &["b"]).await;
 
     let claimed = fx
@@ -1008,7 +1021,10 @@ async fn a_group_steps_over_membership_and_counter_records() {
 async fn the_skip_count_survives_into_the_next_poll() {
     let dir = tempfile::tempdir().expect("tempdir");
     let fx = open(dir.path());
-    fx.log.append_generation_start(2).await.expect("start");
+    fx.log
+        .append_generation_start_for_tests(2)
+        .await
+        .expect("start");
     publish(&fx.log, &["a"]).await;
     let now = Instant::now();
 
