@@ -287,9 +287,21 @@ async fn replay_holding(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<
 /// [`replay_holding`] with each record's offset, `None` from a broker that
 /// sends none.
 async fn replay_at(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<(Option<u64>, Vec<u8>)> {
-    let (client, mut subscription) = cluster.replay_on(node, STREAM).await.expect("replay");
     let deadline =
         tokio::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(60));
+    // A shard just taken refuses reads until its leader commits in its term
+    // ("no committed mark yet"), so the first subscribe retries like the
+    // resubscribes below.
+    let (client, mut subscription) = loop {
+        match cluster.replay_on(node, STREAM).await {
+            Ok(opened) => break opened,
+            Err(err) if tokio::time::Instant::now() < deadline => {
+                eprintln!("replay on {node} refused, retrying: {err:#}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(err) => panic!("replay on {node}: {err:#}"),
+        }
+    };
     let mut held: Vec<(Option<u64>, Vec<u8>)> = Vec::new();
     let mut next_offset = 0u64;
     let mut ended = Vec::new();
