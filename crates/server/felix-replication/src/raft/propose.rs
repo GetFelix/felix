@@ -1097,9 +1097,10 @@ fn write_outcome(
             _ if bound => OTHER_TERM,
             _ => NOT_LEADING,
         })),
-        // The conditional batch did not match the log: nothing was appended,
-        // and the shard's next offset is the one after `actual`. The answer
-        // waits for `actual` to commit (`deliver::settled`).
+        // The conditional batch did not match the log: nothing was appended.
+        // `tail` here is one past `actual`'s index. `actual` may still be
+        // queued for the log, so `deliver::mismatched` waits for it to
+        // commit and only then reads the offset after it.
         Some(Err(ClientWriteError::PreconditionFailed(
             PreconditionFailed::LastLogIdMismatch {
                 actual: Some(actual),

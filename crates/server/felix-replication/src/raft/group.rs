@@ -2518,6 +2518,12 @@ impl Group {
         )
     }
 
+    /// The offset after the entry at `index` in this member's log, or
+    /// `None` when the log cannot say. See [`end_after`].
+    pub(super) fn offset_after_entry(&self, index: u64) -> Option<u64> {
+        end_after(self.log.frame_store(), &self.commits.borrow(), index)
+    }
+
     /// One past the last write of `term` a publisher was told was taken,
     /// on a written majority or on this leader's lease, before its commit.
     /// A read that starts after that answer waits for the entry: it commits

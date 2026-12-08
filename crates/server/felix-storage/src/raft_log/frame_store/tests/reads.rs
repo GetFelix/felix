@@ -137,3 +137,54 @@ async fn a_stream_write_or_cut_is_refused() {
     assert!(AppendOnlyLog::truncate(&store, 1).await.is_err());
     assert_eq!(store.tail_index_now(), 2);
 }
+
+/// **A batch entry reopens and reads back record by record.** One entry
+/// holds three records at offsets 2 to 4, so offsets part from indexes
+/// after it. The open reads every record for its producer table, and a read
+/// that starts inside the entry returns only the records from its start.
+#[tokio::test]
+async fn a_batch_entry_reopens_and_reads_from_inside_it() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 2).await;
+    let batch = (0..3)
+        .map(|at| AppendRecord {
+            payload: bytes::Bytes::from(vec![b'a' + at]),
+            timestamp_micros: u64::from(at),
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    store
+        .append_batch_for_tests(2, batch, 1)
+        .await
+        .expect("batch");
+    store.save_committed(2, 1).await.expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    let store = reopen(dir.path(), store).await;
+    assert_eq!(store.next_offset_after(2).expect("offset"), Some(5));
+
+    let page = AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: 3,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    .expect("read");
+    assert_eq!(offsets(&page.records), [3, 4]);
+    assert_eq!(&page.records[0].payload[..], b"b");
+    assert_eq!(page.next, 5);
+    let all = AppendOnlyLog::read_range_with_trims(
+        &store,
+        ReadRange {
+            start: 0,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    .expect("read");
+    assert_eq!(offsets(&all), [0, 1, 2, 3, 4]);
+}
