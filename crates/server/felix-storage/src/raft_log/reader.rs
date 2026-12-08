@@ -13,7 +13,7 @@ use openraft::{OptionalSend, RaftTypeConfig};
 use super::codec::entry_from_record;
 use super::{EntryCodec, LogTypes, RaftStore, Shared, invalid, term_of_generation};
 use crate::DiskLog;
-use crate::log::{Offset, ReadRange};
+use crate::log::Offset;
 
 /// Payload bytes one read of the log asks for. A range larger than this is
 /// read in pages, and a read that is not of the whole range returns one
@@ -110,9 +110,11 @@ where
                 if log.cuts() != cuts || self.shared.first_index() != shown {
                     continue 'read;
                 }
+                // The cache keys its records by index.
                 for record in records {
                     entries.push(entry_from_record::<C, K>(
                         &self.shared.codec,
+                        next,
                         record,
                         first,
                     )?);
@@ -129,12 +131,7 @@ where
                 self.shared
                     .segment_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let page = log
-                    .read_range_with_trims(ReadRange {
-                        start: next,
-                        max_bytes: PAGE_BYTES,
-                    })
-                    .await;
+                let page = log.read_entries(next, PAGE_BYTES).await;
                 // Checked before the error: a head removed under the read
                 // fails it as `Trimmed`, and openraft takes a range missing
                 // its start, so the read starts again above the new head. A purge
@@ -147,19 +144,19 @@ where
                 if page.is_empty() {
                     break;
                 }
-                for record in page {
-                    if record.offset >= end {
+                for (index, record) in page {
+                    if index >= end {
                         return Ok(entries);
                     }
-                    if record.offset != next {
+                    if index != next {
                         return Err(invalid(format!(
-                            "{}: the log holds no record at offset {next}, below one at {}",
-                            log.label(),
-                            record.offset
+                            "{}: the log holds no entry at index {next}, below one at {index}",
+                            log.label()
                         )));
                     }
                     entries.push(entry_from_record::<C, K>(
                         &self.shared.codec,
+                        index,
                         record,
                         first,
                     )?);

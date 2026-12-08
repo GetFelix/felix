@@ -806,11 +806,11 @@ pub fn term_of_generation(generation: u64) -> Option<u64> {
     generation.checked_sub(1)
 }
 
-/// The term of the record at `offset`, from the generation in its header.
-fn term_of(generation: u64, offset: Offset) -> io::Result<u64> {
+/// The term of the entry at `index`, from the generation in its header.
+fn term_of(generation: u64, index: u64) -> io::Result<u64> {
     term_of_generation(generation).ok_or_else(|| {
         invalid(format!(
-            "the writer of the record at offset {offset} is unknown, so it has no term"
+            "the writer of the entry at index {index} is unknown, so it has no term"
         ))
     })
 }

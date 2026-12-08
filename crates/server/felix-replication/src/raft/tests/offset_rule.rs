@@ -375,3 +375,63 @@ async fn a_purge_an_install_and_a_restart_across_the_marker_keep_the_rule() {
     assert_eq!(log.empty_rule(), Some(true));
     cluster.stop().await;
 }
+
+/// **Members past the marker restart, lead, and catch a follower up from
+/// their segments.** Blanks past the marker took no offset, so offsets sit
+/// below indexes. A restart empties a member's tail cache, so it opens and
+/// then serves the follower it left behind by reading its segments, which
+/// must step by index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_past_the_marker_restart_lead_and_serve_a_follower_from_segments() {
+    let mut cluster = Cluster::new(true);
+    finalized(&cluster, true);
+    cluster.form(0).await;
+    eventually(|| {
+        BROKERS
+            .iter()
+            .all(|broker| switched(&cluster, broker, 0))
+            .then_some(())
+    })
+    .await;
+    // A new leader's blank takes no offset.
+    let old = cluster.elected(0).await;
+    down(&cluster, &old.broker, true);
+    let leader = cluster.elected(0).await;
+    let first = cluster.write(0, b"after the change").await;
+    down(&cluster, &old.broker, false);
+    cluster.committed_everywhere(0, first).await;
+
+    let behind = *BROKERS
+        .iter()
+        .find(|broker| ***broker != *leader.broker)
+        .expect("a follower");
+    cluster.net.cut.lock().insert(behind.into());
+    let written = cluster.write(0, b"while one is cut off").await;
+    let log = &cluster.logs[&(leader.broker.to_string(), 0)];
+    let (next, end) = log.next_position();
+    assert!(end < next, "blanks took no offset: {end} vs index {next}");
+
+    let holders: Vec<&str> = BROKERS.iter().copied().filter(|b| *b != behind).collect();
+    for broker in &holders {
+        eventually(|| (cluster.last_applied(broker, 0)?.index >= written).then_some(())).await;
+    }
+    for broker in &holders {
+        restart(&mut cluster, broker).await;
+        cluster.elected(0).await;
+    }
+    let after = cluster.write(0, b"after the restarts").await;
+    let leads = cluster.elected(0).await;
+    assert_ne!(&*leads.broker, behind, "a restarted member leads");
+
+    cluster.net.cut.lock().remove(behind);
+    cluster.committed_everywhere(0, after).await;
+    eventually(|| (cluster.last_applied(behind, 0)?.index >= after).then_some(())).await;
+    let log = &cluster.logs[&(behind.to_string(), 0)];
+    let member = cluster.runtime(behind).group(&shard(0)).expect("group");
+    assert_eq!(
+        member.commits().borrow().applied_end(),
+        log.next_position().1,
+        "the caught-up follower's commit table and log agree"
+    );
+    cluster.stop().await;
+}

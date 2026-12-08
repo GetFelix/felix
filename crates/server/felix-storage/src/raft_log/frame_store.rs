@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::entry_frame::{frame_from_record, frame_ref, records_from_frame};
+use super::entry_frame::{frame_from_record, frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
     EpochGap, FrameLog, FrameLogConfig, LogStart, OffsetRuns, Wrote, offset_after, remove_segments,
 };
@@ -2346,6 +2346,46 @@ impl Inner {
         Ok((records, seen))
     }
 
+    /// See [`RaftStore::read_entries`]. Each entry is one frame: its index is
+    /// the frame's, never one derived from the record's offset.
+    fn read_entries(&self, start: u64, max_bytes: usize) -> Result<Vec<(u64, LogRecord)>> {
+        let log = self.log.read();
+        let end = log.next_index();
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        // Below the oldest segment there is nothing to read; the caller sees
+        // the first index it gets back and decides.
+        let mut from = start.max(log.oldest_index());
+        const STEP: u64 = 64;
+        while from < end && (entries.is_empty() || bytes < max_bytes) {
+            let until = from.saturating_add(STEP).min(end);
+            let mut frames = log.read_held(from, until)?;
+            if frames.is_empty() {
+                // A re-form's gap has no indexes, as in `read_records`.
+                match log.next_held_index(until) {
+                    Some(next) => {
+                        frames = log.read_held(next, next.saturating_add(STEP).min(end))?
+                    }
+                    None => break,
+                }
+                if frames.is_empty() {
+                    break;
+                }
+            }
+            for frame in frames {
+                from = frame.index + 1;
+                let index = frame.index;
+                let record = record_from_frame(frame).map_err(StorageError::Io)?;
+                bytes += record.payload.len();
+                entries.push((index, record));
+                if bytes >= max_bytes {
+                    return Ok(entries);
+                }
+            }
+        }
+        Ok(entries)
+    }
+
     /// The time of the entry just below `next`.
     fn newest_timestamp(&self, next: Offset) -> Result<Option<u64>> {
         let Some(last) = next.checked_sub(1) else {
@@ -2844,6 +2884,17 @@ impl RaftStore for FrameStore {
             inner
                 .read_records(range, TrimRecords::Include)
                 .map(|(records, _)| records)
+        })
+    }
+
+    fn read_entries(
+        &self,
+        start: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<(u64, LogRecord)>>> + Send {
+        self.blocking(move |inner| {
+            inner.check_open()?;
+            inner.read_entries(start, max_bytes)
         })
     }
 

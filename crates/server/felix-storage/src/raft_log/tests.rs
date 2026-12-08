@@ -539,12 +539,14 @@ async fn a_record_below_the_first_index_is_no_entry() {
         })
         .await
         .expect("read");
-    let err = entry_from_record::<Types, Codec>(&Codec, records[0].clone(), 1).expect_err("below");
+    let err =
+        entry_from_record::<Types, Codec>(&Codec, 0, records[0].clone(), 1).expect_err("below");
     assert!(
         err.to_string().contains("below the log's first index"),
         "{err}"
     );
-    entry_from_record::<Types, Codec>(&Codec, records[1].clone(), 1).expect("at the first index");
+    entry_from_record::<Types, Codec>(&Codec, 1, records[1].clone(), 1)
+        .expect("at the first index");
 
     // A log placed at a base holds nothing below it, and reads that way.
     let placed = tempdir().expect("dir");

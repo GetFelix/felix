@@ -63,26 +63,27 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     fn decode_node_id(&self, leader: &str) -> io::Result<C::NodeId>;
 }
 
-/// The entry the record holds. `first_index` is the log's first index: a
-/// record below it was purged, or predates the Raft log, and is never an
-/// entry.
+/// The entry at `index` that holds the record. The index is given, not
+/// read from the record's offset: past the offset-rule marker the two part.
+/// `first_index` is the log's first index: an entry below it was purged,
+/// or predates the Raft log, and is never an entry.
 pub(super) fn entry_from_record<C, K>(
     codec: &K,
+    index: u64,
     record: LogRecord,
-    first_index: Offset,
+    first_index: u64,
 ) -> io::Result<C::Entry>
 where
     C: LogTypes,
     CommittedLeaderIdOf<C>: From<u64> + Deref<Target = u64>,
     K: EntryCodec<C>,
 {
-    let offset = record.offset;
-    if offset < first_index {
+    if index < first_index {
         return Err(invalid(format!(
-            "the record at offset {offset} is below the log's first index {first_index}"
+            "the entry at index {index} is below the log's first index {first_index}"
         )));
     }
-    let term = term_of(record.generation, offset)?;
+    let term = term_of(record.generation, index)?;
     let payload = match record.mark {
         RecordMark::GenerationStart => {
             // The payload repeats the generation. One that disagrees with
@@ -90,7 +91,7 @@ where
             let stamped = generation_of(term)?.to_be_bytes();
             if record.payload.as_ref() != stamped.as_slice() {
                 return Err(invalid(format!(
-                    "the generation-start record at offset {offset} names another generation than its header"
+                    "the generation-start record at index {index} names another generation than its header"
                 )));
             }
             EntryPayload::Blank
@@ -100,7 +101,7 @@ where
         }
         _ => EntryPayload::Normal(codec.decode_data(record)?),
     };
-    Ok(C::Entry::new(log_id::<C>(term, offset), payload))
+    Ok(C::Entry::new(log_id::<C>(term, index), payload))
 }
 
 /// An entry of `C`'s log as [`record_from_entry`] takes it.

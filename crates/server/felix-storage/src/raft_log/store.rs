@@ -92,6 +92,17 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
         &self,
         range: ReadRange,
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send;
+    /// Entries from index `start` on, each as its index and the record it
+    /// holds, about `max_bytes` of payload and at least one if the log
+    /// holds any. Stepped by index, not offset: after the offset-rule
+    /// marker a blank takes no offset, so offsets fall behind indexes. A
+    /// re-form's gap is stepped over, so a caller sees it as indexes that
+    /// jump.
+    fn read_entries(
+        &self,
+        start: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<(u64, LogRecord)>>> + Send;
 
     /// Write `records` from `first`. `Ok(None)` when `first` is not the
     /// tail. A refused write hands the records back when nothing of them
@@ -270,6 +281,15 @@ impl RaftStore for DiskLog {
         range: ReadRange,
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
         AppendOnlyLog::read_range_with_trims(self, range)
+    }
+
+    async fn read_entries(&self, start: u64, max_bytes: usize) -> Result<Vec<(u64, LogRecord)>> {
+        let records =
+            AppendOnlyLog::read_range_with_trims(self, ReadRange { start, max_bytes }).await?;
+        Ok(records
+            .into_iter()
+            .map(|record| (record.offset, record))
+            .collect())
     }
 
     fn append_pending_at_timed(

@@ -895,3 +895,53 @@ async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
     assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 31);
     raft.frame_store().close().await.expect("close");
 }
+
+/// **Entries past the offset-rule marker read back from the segments at
+/// their indexes.** Blanks past the marker take no offset, so offsets fall
+/// behind indexes; a reopen empties the tail cache, so every read here
+/// goes to the segments and must step by index.
+#[tokio::test]
+async fn entries_past_the_marker_read_back_by_index_after_a_reopen() {
+    use crate::raft_log::RaftStore;
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let entries = vec![
+        normal(1, 1, "a"),
+        normal(1, 2, "b"),
+        normal(1, 3, "rule"),
+        blank(2, 4),
+        normal(2, 5, "c"),
+        blank(3, 6),
+        normal(3, 7, "d"),
+        blank(4, 8),
+        blank(5, 9),
+    ];
+    append_flushed(&mut raft, &entries).await;
+    // Four blanks past the marker took no offset.
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 6);
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    let raft = open_frames(&dir);
+    assert_eq!(all(&raft).await.expect("read"), entries);
+    assert_eq!(
+        raft.reader()
+            .try_get_log_entries(3..=8)
+            .await
+            .expect("read across the marker"),
+        entries[2..=7]
+    );
+    assert_eq!(
+        raft.reader()
+            .try_get_log_entries(7..)
+            .await
+            .expect("read the trailing blanks"),
+        entries[6..]
+    );
+    assert_eq!(
+        raft.log_state().await.expect("state").last_log_id,
+        Some(log_id(5, 9))
+    );
+    raft.frame_store().close().await.expect("close");
+}

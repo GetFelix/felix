@@ -24,7 +24,7 @@ log stores as a `CondPiece` mark
 
 **Where the condition is checked.** Only where the leader's log appends the
 entry, at its final place. The Raft log codec asks `blank_at`
-(`crates/server/felix-storage/src/raft_log/codec.rs:141` `blank_at`), which
+(`crates/server/felix-storage/src/raft_log/codec.rs:142` `blank_at`), which
 compares the entry's base offset with `expected` plus the record's place
 (`crates/server/felix-replication/src/raft/types.rs:282` `blank_at`). Off
 its offset, the entry is stored as a blank instead of the record. Followers
