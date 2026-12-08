@@ -911,7 +911,7 @@ async fn close_keeping(log: &FrameStore, dir: &Path) -> io::Result<DirLock> {
         .ok_or_else(|| io::Error::other(format!("{}: closed under the start", dir.display())))
 }
 
-/// One past the last offset the log in `dir` holds or has opened a gap to.
+/// The next index of the log in `dir`, past any gap it has opened.
 async fn tail_of(
     dir: &Path,
     label: &str,
@@ -919,7 +919,9 @@ async fn tail_of(
     lock: DirLock,
 ) -> io::Result<(u64, DirLock)> {
     let log = open_under(dir, label, config, lock)?;
-    let tail = RaftStore::tail_offset(&log).await.map_err(io::Error::other);
+    // An index: the caller compares it with the base's end index, and an
+    // entry need not take one offset.
+    let tail = RaftStore::tail_index(&log).await.map_err(io::Error::other);
     let lock = close_keeping(&log, dir).await?;
     Ok((tail?, lock))
 }

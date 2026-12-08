@@ -74,8 +74,10 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// log is closed.
     fn write_while_open<T>(&self, write: impl FnOnce() -> io::Result<T>) -> Result<T>;
 
-    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send;
-    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send;
+    /// Who wrote the entry at `index`.
+    fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send;
+    /// The last entry's index and who wrote it.
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send;
     fn read_range_with_trims(
         &self,
         range: ReadRange,
@@ -224,11 +226,13 @@ impl RaftStore for DiskLog {
         DiskLog::write_while_open(self, write)
     }
 
-    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send {
-        DiskLog::writer_at(self, offset)
+    // A record log's entries take one offset each, so its offsets are the
+    // indexes.
+    fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send {
+        DiskLog::writer_at(self, index)
     }
 
-    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send {
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send {
         DiskLog::last_writer(self)
     }
 

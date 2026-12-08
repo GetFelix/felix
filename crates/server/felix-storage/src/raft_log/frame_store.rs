@@ -152,6 +152,8 @@ type Fence<'a> = parking_lot::RwLockReadGuard<'a, ()>;
 
 /// What [`Inner::tail_at`] keeps.
 struct TailAt {
+    /// The oldest index. `offsets.next()` pairs the next index with the
+    /// next offset.
     base: u64,
     offsets: OffsetRuns,
 }
@@ -2743,21 +2745,21 @@ impl RaftStore for FrameStore {
         write().map_err(StorageError::Io)
     }
 
-    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send {
+    fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send {
         self.blocking(move |inner| {
             inner.check_usable()?;
             let log = inner.log.read();
-            if offset < log.oldest_index() || offset >= log.next_index() {
+            if index < log.oldest_index() || index >= log.next_index() {
                 return Ok(WriterAt::Absent);
             }
-            Ok(match log.read_held(offset, offset + 1)?.first() {
-                Some(frame) if frame.index == offset => WriterAt::Generation(frame.generation),
+            Ok(match log.read_held(index, index + 1)?.first() {
+                Some(frame) if frame.index == index => WriterAt::Generation(frame.generation),
                 _ => WriterAt::Absent,
             })
         })
     }
 
-    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send {
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send {
         self.blocking(|inner| {
             inner.check_usable()?;
             Ok(inner

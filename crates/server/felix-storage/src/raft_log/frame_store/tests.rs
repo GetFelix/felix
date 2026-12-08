@@ -1257,3 +1257,56 @@ async fn a_restore_between_a_moves_stores_checks_one_base() {
     store.inner.base.store(0, Ordering::Release);
     restored.expect("point 1 is inside the log");
 }
+
+/// A restore point is an index, so the log's index range bounds it, not its
+/// offsets. Entries 4 to 7 hold offsets 2 to 6, entry 5 two of them: the
+/// log's next index 8 is its tail and 9 is past it, though offset 7 ends the
+/// log. Index 4, its first, has offset 2 at the base.
+#[tokio::test]
+async fn a_restore_point_is_bounded_by_the_logs_indexes() {
+    let records = |count| {
+        vec![
+            AppendRecord {
+                payload: bytes::Bytes::from_static(b"r"),
+                timestamp_micros: 1,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            };
+            count
+        ]
+    };
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store.reset_to_at_for_tests(4, 2).await.expect("reset");
+    store
+        .append_for_tests(4, records(1), 1)
+        .await
+        .expect("entry 4");
+    store
+        .append_batch_for_tests(5, records(2), 1)
+        .await
+        .expect("batch");
+    store
+        .append_for_tests(6, records(2), 1)
+        .await
+        .expect("entries 6, 7");
+
+    let past = store.restore_to(9, Some(1), None).await;
+    assert!(
+        matches!(past, Err(StorageError::OutsideLog { .. })),
+        "{past:?}"
+    );
+    store
+        .restore_to(8, Some(1), None)
+        .await
+        .expect("the tail is in the log");
+    assert_eq!(RaftStore::committed(&store).0, 8);
+    assert_eq!(store.tail_index_now(), 8);
+    store
+        .restore_to(4, None, Some(1))
+        .await
+        .expect("the first index is in the log");
+    assert_eq!(store.tail_index_now(), 4);
+    store.close().await.expect("close");
+}
