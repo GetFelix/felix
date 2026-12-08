@@ -66,6 +66,7 @@ async fn write_source(dir: &Path) {
     purged::store(
         dir,
         &Purged {
+            switched: false,
             index: 19,
             generation: 2,
             end: None,

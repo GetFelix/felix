@@ -185,6 +185,7 @@ async fn re_formed<S: Backend>(base_end: u64) -> TempDir {
     purged::store(
         dir.path(),
         &Purged {
+            switched: false,
             index: 19,
             generation: 2,
             end: None,

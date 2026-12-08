@@ -248,8 +248,10 @@ where
             ..Batch::default()
         };
         let mut next = None;
-        // The base offset of the next entry in this append.
+        // The base offset of the next entry in this append, and whether it
+        // comes after the offset-rule marker.
         let mut base = None;
+        let mut switched = None;
         let mut last = None;
         // Proposers waiting to hear where their entry was written.
         let mut tokens = Vec::new();
@@ -278,8 +280,13 @@ where
                 Some(base) => base,
                 None => shared.append_offset(index)?,
             };
+            let rule = match switched {
+                Some(rule) => rule,
+                None => shared.append_rule(index)?,
+            };
             let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
-            base = Some(log.offset_after_record(index, at, &record)?);
+            base = Some(log.offset_after_record(index, at, &record, rule)?);
+            switched = Some(rule || record.mark.is_offset_rule());
             let bytes = record_header
                 + record.payload.len() as u64
                 + record
@@ -377,7 +384,11 @@ where
                                 )));
                             }
                             GapCheck::Other(_) => log
-                                .reset_to(first, shared.append_offset(first)?)
+                                .reset_to(
+                                    first,
+                                    shared.append_offset(first)?,
+                                    shared.append_rule(first)?,
+                                )
                                 .await
                                 .map_err(io_error)?,
                         }
@@ -629,7 +640,13 @@ where
             shared.drain_flushes().await?;
         }
         let term = **log_id.committed_leader_id();
-        let purged = Purged::ending_at(index, generation_of(term)?, shared.end_of(index)?);
+        let next = index.saturating_add(1);
+        let purged = Purged::ending_at(
+            index,
+            generation_of(term)?,
+            shared.end_of(index)?,
+            shared.append_rule(next)?,
+        );
         if shared
             .bounds
             .lock()

@@ -471,12 +471,14 @@ impl FrameStore {
                 offset: purged.end(),
             },
         );
+        let switched = purged.is_some_and(|purged| purged.switched);
         let purged = purged.map(|purged| purged.index);
         // Opened as if nothing were purged, so the open neither removes the
         // segments below the purged id nor restarts past it: the Raft log
         // above decides that on its next purge or append, as it does over
         // a record log (see `removal.rs`).
-        let mut log = FrameLog::open_with_gaps(dir, label, config.frames, start, None, &epochs)?;
+        let mut log =
+            FrameLog::open_with_gaps(dir, label, config.frames, start, switched, None, &epochs)?;
         if let Some(purged) = purged {
             log.hide_through(purged);
         }
@@ -979,6 +981,21 @@ impl FrameStore {
         Ok(Some(super::frame_log::gap_end_offset(after, first)))
     }
 
+    /// Whether a re-form epoch after `base_last` comes after the offset-rule
+    /// marker: the gap carries the base's rule over, read from the base's
+    /// last frame. `None` when the log does not hold that entry.
+    pub fn epoch_switched(&self, base_last: Option<u64>) -> Result<Option<bool>> {
+        let Some(last) = base_last else {
+            return Ok(Some(false));
+        };
+        let log = self.inner.log.read();
+        Ok(log
+            .read_held(last, last.saturating_add(1))?
+            .first()
+            .filter(|frame| frame.index == last)
+            .map(|frame| frame.switched || frame.kind == FrameKind::OffsetRule))
+    }
+
     /// The index of the entry holding `offset`, or of the first entry
     /// after it that holds a record, below the purged id too. The log's
     /// next index when nothing at or past `offset` is held. May read the
@@ -1148,14 +1165,14 @@ impl FrameStore {
     /// Cut the log's entries and start again at `base`. Not an API.
     #[doc(hidden)]
     pub async fn reset_to_for_tests(&self, base: Offset) -> Result<()> {
-        RaftStore::reset_to(self, base, base).await
+        RaftStore::reset_to(self, base, base, false).await
     }
 
     /// Cut the log's entries and start again at index `base`, whose entry
     /// takes `offset`. Not an API.
     #[doc(hidden)]
     pub async fn reset_to_at_for_tests(&self, base: u64, offset: Offset) -> Result<()> {
-        RaftStore::reset_to(self, base, offset).await
+        RaftStore::reset_to(self, base, offset, false).await
     }
 
     /// Fail this log's next sync, as a failed fsync would: the log is
@@ -1305,7 +1322,10 @@ impl FrameStore {
             offset: base_end,
         };
         let end = super::frame_log::gap_end_offset(after, first_index);
-        purged::store(dir, &purged::Purged::ending_at(first_index - 1, 1, end))?;
+        purged::store(
+            dir,
+            &purged::Purged::ending_at(first_index - 1, 1, end, false),
+        )?;
         Ok(())
     }
 
@@ -1335,6 +1355,7 @@ impl FrameStore {
                 })
                 .collect();
             let frame = Frame {
+                switched: log.next_switched(),
                 kind: FrameKind::Data { producer: None },
                 index,
                 generation,
@@ -1759,7 +1780,12 @@ impl Inner {
         if first != log.next_index() {
             return Ok(AppendStep::Stale);
         }
-        let frames = match frames(&records, first, log.next_offset(), &writers) {
+        let frames = match frames(
+            &records,
+            first,
+            (log.next_offset(), log.next_switched()),
+            &writers,
+        ) {
             Ok(frames) => frames,
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
@@ -1799,7 +1825,12 @@ impl Inner {
         if first != log.next_index() {
             return Ok(Ok(AppendStep::Stale));
         }
-        let frames = match frames(&records, first, log.next_offset(), &writers) {
+        let frames = match frames(
+            &records,
+            first,
+            (log.next_offset(), log.next_switched()),
+            &writers,
+        ) {
             Ok(frames) => frames,
             Err(err) => return Ok(Err(refusal(StorageError::Io(err), None))),
         };
@@ -1883,6 +1914,7 @@ impl Inner {
                             frame.generation,
                             frame.index,
                             frame.base_offset,
+                            frame.switched,
                         )
                     })
                     .collect::<io::Result<Vec<_>>>();
@@ -2689,6 +2721,18 @@ impl RaftStore for FrameStore {
         Ok(self.tail_offset_now())
     }
 
+    fn switched_at(&self, index: u64) -> Result<bool> {
+        self.inner
+            .log
+            .read()
+            .switched_at(index)?
+            .ok_or(StorageError::Trimmed {
+                requested: index,
+                oldest: RaftStore::base_index(self),
+                trim_headers: None,
+            })
+    }
+
     fn next_offset_after(&self, index: u64) -> Result<Offset> {
         // `None` is below the log, where a caller that derives offsets has
         // nothing to derive from.
@@ -2706,11 +2750,12 @@ impl RaftStore for FrameStore {
         index: u64,
         base: Offset,
         record: &AppendRecord,
+        switched: bool,
     ) -> io::Result<Offset> {
-        let frame = frame_ref(record, UNKNOWN_WRITER, index, base)?;
+        let frame = frame_ref(record, UNKNOWN_WRITER, index, base, switched)?;
         #[cfg(test)]
         let base = base + self.inner.skew_offset_after_record.load(Ordering::Acquire);
-        offset_after(base, frame.count())
+        offset_after(base, frame.count(), switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))
     }
 
@@ -2935,7 +2980,12 @@ impl RaftStore for FrameStore {
         })
     }
 
-    fn reset_to(&self, base: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+    fn reset_to(
+        &self,
+        base: u64,
+        offset: Offset,
+        switched: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
             let _seal = inner.seal.lock();
@@ -2953,7 +3003,7 @@ impl RaftStore for FrameStore {
                 index: base,
                 offset,
             };
-            inner.poison_on("a reset", log.restart_at(start))?;
+            inner.poison_on("a reset", log.restart_at(start, switched))?;
             inner.cut(&log);
             inner.poison_on("a reset", inner.producers.lock().reset_done())?;
             inner.keep_head(&log);
@@ -3150,11 +3200,12 @@ fn written_through_raft() -> StorageError {
 }
 
 /// The frames that hold `records` from index `first`, each at the base
-/// offset the one before it derives, borrowing the records.
+/// offset and under the offset rule the one before it derives, borrowing
+/// the records. `start` is the log's next offset and rule.
 fn frames<'a>(
     records: &'a [AppendRecord],
     first: Offset,
-    mut offset: Offset,
+    (mut offset, mut switched): (Offset, bool),
     writers: &WrittenBy,
 ) -> io::Result<Vec<FrameRef<'a>>> {
     let WrittenBy::Writers(runs) = writers else {
@@ -3170,9 +3221,10 @@ fn frames<'a>(
         while let Some(run) = runs.next_if(|run| run.start_offset <= index) {
             generation = run.generation;
         }
-        let frame = frame_ref(record, generation, index, offset)?;
-        offset = offset_after(offset, frame.count())
+        let frame = frame_ref(record, generation, index, offset, switched)?;
+        offset = offset_after(offset, frame.count(), switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))?;
+        switched = switched || frame.kind == FrameKind::OffsetRule;
         frames.push(frame);
     }
     Ok(frames)

@@ -641,15 +641,20 @@ where
 }
 
 /// Write `dir`'s purged id: the log starts after `index`, whose entry is
-/// of generation `generation` and ends at offset `end`. For a directory no
+/// of generation `generation` and ends at offset `end`; `switched` when the
+/// entry after it comes after the offset-rule marker. For a directory no
 /// log has open.
 pub(crate) fn store_purged(
     dir: &std::path::Path,
     index: Offset,
     generation: u64,
     end: Offset,
+    switched: bool,
 ) -> io::Result<()> {
-    purged::store(dir, &purged::Purged::ending_at(index, generation, end))
+    purged::store(
+        dir,
+        &purged::Purged::ending_at(index, generation, end, switched),
+    )
 }
 
 /// The index the log in `dir` restarts at after its purged id, if one is

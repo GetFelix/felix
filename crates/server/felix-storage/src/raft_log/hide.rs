@@ -158,6 +158,25 @@ impl<K, S: RaftStore> Shared<K, S> {
         Ok(covered.map_or(first, |(_, end)| end))
     }
 
+    /// Whether the entry at `first` an append starts with comes after the
+    /// offset-rule marker, from the same place [`Self::append_offset`]
+    /// takes its offset: the log, else the purged id just below.
+    ///
+    /// A snapshot does not say yet, so past both the rule is the old one.
+    /// Nothing proposes the marker until snapshots carry it.
+    pub(super) fn append_rule(&self, first: u64) -> io::Result<bool> {
+        if first <= self.log.tail_index_now() {
+            return self.log.switched_at(first).map_err(io_error);
+        }
+        let below = first - 1;
+        Ok(self
+            .bounds
+            .lock()
+            .purged()
+            .filter(|p| p.index == below)
+            .is_some_and(|purged| purged.switched))
+    }
+
     /// Fails when the log holds an entry at `id`'s index with another term.
     pub(super) async fn check_held(&self, id: Purged) -> io::Result<()> {
         let log = &self.log;
@@ -186,7 +205,9 @@ impl<K, S: RaftStore> Shared<K, S> {
         let log = &self.log;
         let first = purged.index + 1;
         if first >= log.tail_index().await.map_err(io_error)? {
-            log.reset_to(first, purged.end()).await.map_err(io_error)
+            log.reset_to(first, purged.end(), purged.switched)
+                .await
+                .map_err(io_error)
         } else {
             if behind {
                 self.removals.behind(log, first);
@@ -318,7 +339,7 @@ impl<K, S: RaftStore> Shared<K, S> {
             self.remove_through(purge, false).await?;
         }
         if first > log.tail_index().await.map_err(io_error)? {
-            log.reset_to(first, self.append_offset(first)?)
+            log.reset_to(first, self.append_offset(first)?, self.append_rule(first)?)
                 .await
                 .map_err(io_error)?;
         }
@@ -389,10 +410,13 @@ fn stored(snapshots: &SnapshotStore) -> io::Result<Option<Purged>> {
     snapshots
         .covered_end()
         .map(|(last, end)| {
+            // The snapshot does not carry the offset rule yet; see
+            // `append_rule`.
             Ok(Purged::ending_at(
                 last.index,
                 generation_of(last.term)?,
                 end,
+                false,
             ))
         })
         .transpose()

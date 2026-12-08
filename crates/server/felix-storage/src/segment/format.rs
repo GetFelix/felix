@@ -313,7 +313,8 @@ pub fn record_len(body_len: usize, mark: &RecordMark) -> u64 {
         | RecordMark::Membership
         | RecordMark::CounterDelta
         | RecordMark::CounterCheckpoint
-        | RecordMark::Group => 0,
+        | RecordMark::Group
+        | RecordMark::OffsetRule => 0,
     };
     RECORD_HEADER_LEN + tag + body_len as u64
 }
@@ -447,6 +448,9 @@ pub fn encode_record_at(
         RecordMark::CounterDelta => FLAG_COUNTER_DELTA,
         RecordMark::CounterCheckpoint => FLAG_COUNTER_CHECKPOINT,
         RecordMark::Group => FLAG_GROUP,
+        // Only a frame log stores the marker; a record log's append refuses
+        // it before anything is encoded.
+        RecordMark::OffsetRule => unreachable!("a record log holds no offset-rule marker"),
     };
     let flag = |set: bool, bit: u32| if set { bit } else { 0 };
     let flags =
@@ -491,7 +495,8 @@ pub fn encode_record_at(
         | RecordMark::Membership
         | RecordMark::CounterDelta
         | RecordMark::CounterCheckpoint
-        | RecordMark::Group => &[],
+        | RecordMark::Group
+        | RecordMark::OffsetRule => &[],
     };
     let (publisher, publisher_len): (&[u8], &[u8]) = match publisher {
         Some(publisher) => (publisher, &[publisher.len() as u8][..]),

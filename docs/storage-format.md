@@ -799,7 +799,7 @@ frame reader refuses a segment without it.
 | --- | --- | --- | --- |
 | 0 | 4 | `magic` | `0x464C5347` (`"FLSG"`) |
 | 4 | 2 | `version` | `9` |
-| 6 | 2 | `flags` | `2` (`FRAMES_FLAG`); any other value is rejected |
+| 6 | 2 | `flags` | `2` (`FRAMES_FLAG`), or `6` with bit 2 (`SEGMENT_SWITCHED_FLAG`) when the segment's first frame comes after the offset-rule marker; any other value is rejected |
 | 8 | 8 | `base_offset` | no frame in the segment holds an offset below it |
 | 16 | 8 | `created_at_micros` | wall clock at creation, informational |
 | 24 | 8 | `first_index` | Raft index of the segment's first frame |
@@ -817,7 +817,7 @@ written. Damage to it is always an error.
 | 12 | 8 | `generation` | the leader's term plus one |
 | 20 | 8 | `base_offset` | offset of the first record; for a frame with none, the next offset |
 | 28 | 4 | `count` | records in the frame |
-| 32 | 4 | `stream` | always `0`; reserved for groups that hold several streams |
+| 32 | 4 | `stream` | bit 0 (`FRAME_SWITCHED`): the frame comes after the offset-rule marker; every other bit `0`, reserved for groups that hold several streams |
 | 36 | t | kind tag | see below |
 | 36+t | 4 | `header_crc` | CRC-32 over bytes `0..36+t` |
 | 40+t | 4 | `checksum` | CRC-32 over bytes `0..40+t` and the body |
@@ -834,6 +834,7 @@ written. Damage to it is always an error.
 | 7 | group | 0 | none |
 | 8 | refused | 0 | 8 bytes: the conditional batch's expected offset |
 | 9 | piece | exactly 1 | 28 bytes: producer id, sequence, position (u32), length (u32), flags (u32, bit 0 conditional) |
+| 10 | offset rule | 0 | none; the body is the engine's |
 
 A piece frame holds one record of a batch the Raft path still stores as an
 entry per record: an idempotent producer's batch of more than one record,
@@ -844,6 +845,25 @@ has one encoding: a flag bit other than bit 0, a position outside the
 batch, a producer or sequence on a conditional piece, or a producer's batch
 of one record (which is a data frame) is refused when written and when
 read.
+
+#### The offset rule
+
+A frame before the log's first offset-rule marker takes at least one
+offset, records or not, so those offsets equal the indexes, as older builds
+wrote them. Every frame after the first marker carries `FRAME_SWITCHED` and
+takes one offset per record, so a frame that holds none (a blank, a
+membership change, a trim, a group write, a later marker) takes no offset:
+the frame after it carries the same base offset. The marker itself takes
+one offset, as the frames before it do.
+
+The rule is a function of the log below a frame: the frame after a marker
+or after a switched frame is switched, and no other is. A frame log
+derives it on open from its last frame, or from the active segment's
+`SEGMENT_SWITCHED_FLAG` when that segment holds none; a cut that removes
+the marker takes the rule back with it; an append stamped under the other
+rule is refused, as is an open that finds a frame whose bit does not
+follow the frame before it. A restart never takes the rule back. Older
+builds refuse code 10, a nonzero `stream` and the segment flag.
 
 Each record in a frame is a 20-byte header and its body:
 
@@ -1529,24 +1549,28 @@ its directory.
 
 A Raft log (`LogConfig::raft_log`) that has purged entries holds a
 `raft-purged` file: the index of the last purged entry, the generation
-that stands for its term (the term plus one) and, in version 2, the offset
-after that entry.
+that stands for its term (the term plus one) and, in versions 2 and 3, the
+offset after that entry.
 
 ```text
  0   4  magic        u32  "FLPG"
- 4   2  version      u16  1, or 2 with the end below
+ 4   2  version      u16  1, 2 with the end below, or 3
  6   2  reserved     u16  zero
  8   8  index        u64  index of the last purged entry
 16   8  generation   u64  that entry's term plus one, never zero
-24   8  end          u64  version 2 only: the offset after that entry
+24   8  end          u64  versions 2 and 3: the offset after that entry
 24   4  crc          u32  version 1: crc32 over bytes 0..24
-32   4  crc          u32  version 2: crc32 over bytes 0..32
+32   4  crc          u32  versions 2 and 3: crc32 over bytes 0..32
 ```
 
 Version 1 means the entry ends at `index + 1`. Version 2 is written only
 when it ends anywhere else, so while every entry takes one offset the file
 is byte for byte what it was. A version 2 file that spells `index + 1` is
-refused, and a build that predates version 2 refuses the file. The end
+refused, and a build that predates version 2 refuses the file. Version 3
+is version 2's layout, end always written, for an id whose next entry comes
+after the offset-rule marker (see "The offset rule"); a log emptied by the
+purge restarts switched. A build that predates version 3 refuses it, so
+none restarts a switched log under the old rule. The end
 comes from the log while it holds the entry, and otherwise from the
 stored snapshot when the snapshot ends at that entry: a stream group's
 snapshot carries its end in the `FLSO` layout (`raft_snapshot_offsets`).

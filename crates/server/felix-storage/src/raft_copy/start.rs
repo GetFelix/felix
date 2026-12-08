@@ -529,16 +529,19 @@ pub(super) async fn start_with(
             });
             let log = open_under(dir, &label, config, lock)?;
             let end = log.epoch_first_offset(base_last.map(|last| last.index), index + 1);
+            let switched = log.epoch_switched(base_last.map(|last| last.index));
             let folded = match fold {
                 Some(fold) => Some(fold.fold(dir, &log, base_last, at).await),
                 None => None,
             };
             lock = close_keeping(&log, dir).await?;
-            let end = end.map_err(io::Error::other)?.ok_or_else(|| {
+            let gone = || {
                 invalid(format!(
                     "{label}: the log no longer holds the base's last entry {base_last:?}"
                 ))
-            })?;
+            };
+            let end = end.map_err(io::Error::other)?.ok_or_else(gone)?;
+            let switched = switched.map_err(io::Error::other)?.ok_or_else(gone)?;
             let folded = folded.transpose()?;
             if let Some(folded) = &folded
                 && folded.last != Some(SnapshotId { term, index })
@@ -548,7 +551,7 @@ pub(super) async fn start_with(
                     folded.last
                 )));
             }
-            (folded, Some(end))
+            (folded, Some((end, switched)))
         }
         _ => (None, None),
     };
@@ -558,7 +561,7 @@ pub(super) async fn start_with(
     step()?;
     if start.role == Role::Voter
         && let Some(index) = gap_end
-        && let Some(end) = gap_end_at
+        && let Some((end, switched)) = gap_end_at
     {
         let term = base.base_last.map_or(0, |last| last.term);
         let generation = crate::raft_log::generation_of(term)?;
@@ -571,7 +574,7 @@ pub(super) async fn start_with(
             }),
         )?;
         step()?;
-        crate::raft_log::store_purged(dir, index, generation, end)?;
+        crate::raft_log::store_purged(dir, index, generation, end, switched)?;
         step()?;
         super::commit_id::store(dir, base.first_index, generation)?;
         step()?;

@@ -193,11 +193,18 @@ pub fn scan_frames(
         }
         scan.valid_bytes += total;
         scan.next_index = frame.index + 1;
-        let derived = match &scan.last_header {
-            Some(before) => super::offset_after(before.base_offset, before.count),
-            None => Some(scan.header.base_offset),
+        // The offset rule is a function of the log below: a frame after a
+        // marker, or after a switched frame, is switched, and no other is.
+        let (derived, switched) = match &scan.last_header {
+            Some(before) => (
+                super::offset_after(before.base_offset, before.count, before.switched),
+                before.switched || before.kind == super::FrameKind::OffsetRule,
+            ),
+            None => (Some(scan.header.base_offset), scan.header.switched),
         };
-        if scan.underived.is_none() && derived != Some(frame.base_offset) {
+        if scan.underived.is_none()
+            && (derived != Some(frame.base_offset) || switched != frame.switched)
+        {
             scan.underived = Some(Underived {
                 index: frame.index,
                 expected: derived.unwrap_or(Offset::MAX),

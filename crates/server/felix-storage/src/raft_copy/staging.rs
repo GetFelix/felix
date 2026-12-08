@@ -75,7 +75,7 @@ impl<S: StagingStore> Staging<S> {
     /// floor rose under it.
     pub async fn restart(&mut self, floor: u64) -> io::Result<()> {
         self.log
-            .reset_to(floor, floor)
+            .reset_to(floor, floor, false)
             .await
             .map_err(io::Error::other)?;
         self.next = floor;

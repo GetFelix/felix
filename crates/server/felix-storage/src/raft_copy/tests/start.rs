@@ -188,7 +188,7 @@ async fn a_voter_never_starts_from_a_kept_adopted_base() {
     assert!(err.to_string().contains("adopted base"), "{err}");
     assert_eq!(held::read(dir.path(), "t", SPACING).expect("read"), own);
 
-    crate::raft_log::store_purged(kept.path(), 4, 2, 5).expect("purged");
+    crate::raft_log::store_purged(kept.path(), 4, 2, 5, false).expect("purged");
     start_copy(dir.path(), &from_kept, &config())
         .await
         .expect("an installed base is copied");
@@ -1552,7 +1552,7 @@ async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     started_over_a_batch(dir.path()).await;
     let generation = crate::raft_log::generation_of(1).expect("generation");
-    crate::raft_log::store_purged(dir.path(), 7, generation, 8).expect("purged");
+    crate::raft_log::store_purged(dir.path(), 7, generation, 8, false).expect("purged");
     let mut raft = raft_on(dir.path());
     let refused = crate::raft_log::tests::writes::append(&mut raft, &[normal(2, 8, "next")])
         .await

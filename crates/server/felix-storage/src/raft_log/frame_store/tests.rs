@@ -335,7 +335,7 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     assert_eq!(RaftStore::tail_offset_now(&store), 6);
     assert_eq!(store.durable_offset(), 6);
 
-    store.reset_to(100, 100).await.expect("reset");
+    store.reset_to(100, 100, false).await.expect("reset");
     check(100, 100, 4, 100);
     put(&store, 100, 2).await;
     check(102, 100, 4, 100);
@@ -352,7 +352,9 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
 async fn an_append_decides_a_conditional_at_the_derived_offset() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, 10, 4, false)
+        .await
+        .expect("reset");
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
         .expect("a Raft log");
     let entries = [normal(1, 10, "at:4"), blank(1, 11), normal(1, 12, "at:6")];
@@ -373,7 +375,9 @@ async fn an_append_decides_a_conditional_at_the_derived_offset() {
 async fn an_append_the_store_counts_differently_fails() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, 10, 4, false)
+        .await
+        .expect("reset");
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
         .expect("a Raft log");
     store.skew_offset_after_record(1);
@@ -395,7 +399,9 @@ async fn reopen(dir: &Path, store: FrameStore) -> FrameStore {
 /// up have their offsets in memory.
 async fn reopened_behind_its_commit(dir: &Path) -> FrameStore {
     let store = open_store(dir, FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, 10, 4, false)
+        .await
+        .expect("reset");
     put(&store, 10, 20).await;
     store.sync().await.expect("sync");
     RaftStore::save_committed(&store, 14, 1)

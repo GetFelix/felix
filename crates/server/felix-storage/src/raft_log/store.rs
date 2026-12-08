@@ -63,7 +63,12 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
         index: u64,
         base: Offset,
         record: &AppendRecord,
+        switched: bool,
     ) -> io::Result<Offset>;
+    /// Whether the entry at `index` comes after the offset-rule marker, for
+    /// an `index` the log holds or its next index. Read from the log, never
+    /// guessed: every member derives offsets from it.
+    fn switched_at(&self, index: u64) -> Result<bool>;
     /// Counts cuts and restarts: a read that sees it change may have joined
     /// records from before one to records from after it.
     fn cuts(&self) -> u64;
@@ -113,7 +118,14 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send;
     /// Drop every record and start again at entry `index`, whose first
     /// record has offset `offset`.
-    fn reset_to(&self, index: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// `switched`: whether the entry at `index` comes after the
+    /// offset-rule marker.
+    fn reset_to(
+        &self,
+        index: u64,
+        offset: Offset,
+        switched: bool,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Keep every record and continue at entry `first_index`, whose first
     /// record has offset `first_offset`, past the tail: a re-form epoch's
     /// start.
@@ -202,8 +214,14 @@ impl RaftStore for DiskLog {
         _index: u64,
         base: Offset,
         _record: &AppendRecord,
+        _switched: bool,
     ) -> io::Result<Offset> {
         Ok(base + 1)
+    }
+
+    /// A record log refuses the marker, so it never switches.
+    fn switched_at(&self, _index: u64) -> Result<bool> {
+        Ok(false)
     }
 
     fn cuts(&self) -> u64 {
@@ -281,8 +299,14 @@ impl RaftStore for DiskLog {
         AppendOnlyLog::truncate(self, offset)
     }
 
-    fn reset_to(&self, index: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+    fn reset_to(
+        &self,
+        index: u64,
+        offset: Offset,
+        switched: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
         debug_assert_eq!(offset, index, "a record log's offset is its index");
+        debug_assert!(!switched, "a record log never switches its offset rule");
         DiskLog::reset_to(self, index)
     }
 

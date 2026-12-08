@@ -402,6 +402,7 @@ async fn a_purge_that_only_wrote_its_id_reads_as_done() {
         raft.disk_log().close().await.expect("close");
         drop(raft);
         let id = Purged {
+            switched: false,
             index: purged.index,
             generation: **purged.committed_leader_id() + 1,
             end: None,
@@ -483,6 +484,7 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
         purged::store(
             dir.path(),
             &Purged {
+                switched: false,
                 index: first - 1,
                 generation: 2,
                 end: None,
@@ -750,7 +752,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
 
     // The purged id was written and the restart never ran: the next
     // append restarts the log.
-    let id = Purged::ending_at(40, 4, 57);
+    let id = Purged::ending_at(40, 4, 57, false);
     assert_eq!(id.end, Some(57));
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
