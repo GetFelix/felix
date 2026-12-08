@@ -911,13 +911,14 @@ impl StreamLog {
             .map_err(BrokerError::from)
     }
 
-    /// Append the generation-start record for `generation` at the tail,
-    /// durably, and return its offset.
-    ///
-    /// A promoted leader writes it before it serves. Until a majority holds a
-    /// record of the leader's own generation, the quorum mark may not cover the
-    /// records it inherited; this one gets there without waiting for a client.
-    pub async fn append_generation_start(&self, generation: u64) -> Result<Offset> {
+    /// Write a generation-start record at the tail, durably, and return its
+    /// offset. The marker a new Raft term's blank entry leaves in a record
+    /// log, for tests of readers that must pass over it.
+    #[cfg(test)]
+    pub(crate) async fn append_generation_start_for_tests(
+        &self,
+        generation: u64,
+    ) -> Result<Offset> {
         let record = AppendRecord {
             payload: Bytes::copy_from_slice(&generation.to_be_bytes()),
             timestamp_micros: append_time_now(),
@@ -925,20 +926,12 @@ impl StreamLog {
             publisher: None,
             headers: None,
         };
-        let log = self.disk()?;
-        let appended = log
+        let appended = self
+            .disk()?
             .append(std::slice::from_ref(&record))
             .await
             .map_err(BrokerError::from)?;
-        log.note_stint_start(generation, appended.first_offset);
         Ok(appended.first_offset)
-    }
-
-    /// Where the start record this broker last wrote for `generation` sits,
-    /// while the log has stayed open. See `DiskLog::stint_start`.
-    pub fn stint_start(&self, generation: u64) -> Option<Offset> {
-        // A frame log keeps no stints: its generations are Raft terms.
-        self.disk_log()?.stint_start(generation)
     }
 
     /// Where readers must stop once the log is poisoned: its durable offset.

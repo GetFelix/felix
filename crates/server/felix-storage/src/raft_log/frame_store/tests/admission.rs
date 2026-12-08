@@ -31,10 +31,11 @@ const RATE: f64 = 2_000_000.0;
 const WRITE: u64 = 8 * 1024;
 const WRITES: u64 = 100;
 
-/// The longest any one admission may take. A share is about 4 ms; four
-/// writers queue up to about 16 ms; the rest is timer slack on a busy
-/// test machine.
-const LONGEST: Duration = Duration::from_millis(35);
+/// The longest one admission may take, as a share of the whole run. Spread
+/// across 100 writes, four writers each wait about 1/25 of it; one write
+/// that took the backlog's whole wait would take nearly all of it. A share
+/// rather than a fixed time, so a slow runner slows both alike.
+const LONGEST_SHARE: f64 = 1.0 / 8.0;
 
 /// **Over the backlog bound, writes go at the measured rate and none waits
 /// long.** Four writers in steady overload each wait a few ms per write,
@@ -77,8 +78,8 @@ async fn a_log_ahead_of_its_disk_spreads_the_wait_across_writes() {
         "{WRITES} writes took {took:.3} s, under the {paced:.3} s the rate allows"
     );
     assert!(
-        longest <= LONGEST,
-        "one admission waited {longest:?}, past {LONGEST:?}"
+        longest.as_secs_f64() <= took * LONGEST_SHARE,
+        "one admission waited {longest:?}, over 1/8 of the {took:.3} s run"
     );
     store.close().await.expect("close");
 }

@@ -44,8 +44,8 @@ reimplements any of it:
 - Replication. The leader ships records at their offsets; a follower checks
   each batch begins at its tail.
 
-A new leader writes a generation-start record before it serves. It takes an
-offset, and every reading below skips it. Only replication ships it.
+A new term's blank entry is a generation-start record in the log before the
+leader serves. It takes an offset, and every reading below skips it. Only replication ships it.
 
 > `a_cache_value_survives_the_loss_of_its_owner`: a cache shard is replicated
 > by the machinery that replicates a stream, because it is the same log.

@@ -6,3 +6,10 @@ await-holding-invalid-types = [
     { path = "tracing::span::Entered", reason = "use `.instrument(span)` on the future instead" },
     { path = "tracing::span::EnteredSpan", reason = "use `.instrument(span)` on the future instead" },
 ]
+
+# Writeback with sync_file_range made p99 worse (#3732, removed in #3742), and
+# nothing else would notice it coming back. Measure before lifting this. The
+# function exists only on Linux, so other platforms skip the path.
+disallowed-methods = [
+    { path = "libc::sync_file_range", allow-invalid = true, reason = "removed for its p99 cost (#3732); measure with paired runs before re-adding" },
+]

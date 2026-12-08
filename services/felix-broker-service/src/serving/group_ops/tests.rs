@@ -190,10 +190,7 @@ async fn a_settle_for_a_generation_start_is_refused() {
         .expect("publish");
     // Last in the log: a publish after an append outside the publish path
     // would wait on offsets the sequencer never handed out.
-    let mark = log
-        .append_generation_start(leader::GENERATION)
-        .await
-        .expect("generation start");
+    let mark = crate::test_support::write_generation_start(&log, leader::GENERATION).await;
     let claimed = poll(
         &leader.broker,
         &publish_ctx,
