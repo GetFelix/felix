@@ -8,7 +8,7 @@ use bytes::Bytes;
 use felix_broker::{Broker, BrokerError, DurableStorage, ReadPage, StreamMetadata};
 use felix_storage::CommitSequencer;
 use felix_storage::EphemeralCache;
-use felix_storage::log::{FsyncMode, LogConfig};
+use felix_storage::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogConfig, RecordMark};
 use tempfile::{TempDir, tempdir};
 
 const TENANT: &str = "t1";
@@ -50,6 +50,32 @@ async fn broker(dir: &TempDir, config: LogConfig) -> (Arc<Broker>, DurableStorag
             .expect("register");
     }
     (Arc::new(broker), storage)
+}
+
+/// A generation-start record at the tail, as a new term's blank entry leaves
+/// one, and the stream told its offset is taken.
+async fn generation_start(broker: &Broker, storage: &DurableStorage, generation: u64) {
+    let log = storage
+        .open_stream(TENANT, NAMESPACE, STREAM, 0)
+        .expect("log");
+    let record = AppendRecord {
+        payload: Bytes::copy_from_slice(&generation.to_be_bytes()),
+        timestamp_micros: felix_broker::append_time_now(),
+        mark: RecordMark::GenerationStart,
+        publisher: None,
+        headers: None,
+    };
+    let offset = log
+        .disk_log()
+        .expect("a record log")
+        .append(std::slice::from_ref(&record))
+        .await
+        .expect("generation start")
+        .first_offset;
+    broker
+        .adopt_replicated(TENANT, NAMESPACE, STREAM, 0, offset + 1)
+        .await
+        .expect("adopt");
 }
 
 async fn publish(broker: &Broker, count: usize) {
@@ -303,12 +329,9 @@ async fn a_record_not_yet_committed_is_never_returned() {
 #[tokio::test]
 async fn next_offset_skips_a_generation_start() {
     let dir = tempdir().expect("dir");
-    let (broker, _storage) = broker(&dir, log_config()).await;
+    let (broker, storage) = broker(&dir, log_config()).await;
     publish(&broker, 2).await;
-    broker
-        .append_generation_start(TENANT, NAMESPACE, STREAM, 0, 2)
-        .await
-        .expect("generation start");
+    generation_start(&broker, &storage, 2).await;
     publish(&broker, 1).await;
 
     let first = read(&broker, 0, None, 2, 1 << 20).await.expect("read");

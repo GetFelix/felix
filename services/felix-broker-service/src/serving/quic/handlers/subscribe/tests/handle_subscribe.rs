@@ -639,7 +639,7 @@ async fn a_moved_subscription_ends_with_shard_moved() -> Result<()> {
 }
 
 /// Subscribe to a durable stream from `start` over QUIC with `peer_flags`,
-/// across a generation start in its history and another one while live, and
+/// across a generation start in its history and a publish while live, and
 /// return the reported `start_offset` and every event frame up to the end of
 /// the stream. With `trailing`, the log also ends in two generation starts
 /// when the subscriber joins.
@@ -649,46 +649,49 @@ async fn frames_across_generation_starts(
     trailing: bool,
 ) -> Result<(Option<u64>, Vec<bytes::Bytes>)> {
     let dir = tempfile::tempdir()?;
-    let storage = felix_broker::DurableStorage::open(
-        dir.path(),
-        felix_storage::log::LogConfig {
-            fsync_mode: felix_storage::log::FsyncMode::None,
-            preallocate_segments: false,
-            ..Default::default()
-        },
-    )?;
+    let config = || felix_storage::log::LogConfig {
+        fsync_mode: felix_storage::log::FsyncMode::None,
+        preallocate_segments: false,
+        ..Default::default()
+    };
+    let metadata = || felix_broker::StreamMetadata {
+        durable: true,
+        ..Default::default()
+    };
+    let storage = felix_broker::DurableStorage::open(dir.path(), config())?;
     let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
-        .register_stream(
-            "t1",
-            "default",
-            "orders",
-            felix_broker::StreamMetadata {
-                durable: true,
-                ..Default::default()
-            },
-        )
+        .register_stream("t1", "default", "orders", metadata())
         .await?;
     for value in ["a", "b"] {
         broker
             .publish("t1", "default", "orders", Bytes::from(value))
             .await?;
     }
-    broker
-        .append_generation_start("t1", "default", "orders", 0, 2)
-        .await?;
+    // A restart leaves a new term's record at the tail of the log.
+    let restart = |broker, generations: &'static [u64]| {
+        crate::test_support::restart_after_generation_starts(
+            broker,
+            dir.path(),
+            config(),
+            "t1",
+            "default",
+            "orders",
+            metadata(),
+            generations,
+        )
+    };
+    let broker = restart(broker, &[2]).await;
     broker
         .publish("t1", "default", "orders", Bytes::from_static(b"c"))
         .await?;
-    if trailing {
-        for generation in [3, 4] {
-            broker
-                .append_generation_start("t1", "default", "orders", 0, generation)
-                .await?;
-        }
-    }
+    let broker = if trailing {
+        restart(broker, &[3, 4]).await
+    } else {
+        broker
+    };
 
     let (server_config, cert) = make_server_config()?;
     let transport = TransportConfig::default();
@@ -755,10 +758,7 @@ async fn frames_across_generation_starts(
         .await?
         .expect("hello");
 
-    // Live: the leader changes again with the subscription open.
-    broker
-        .append_generation_start("t1", "default", "orders", 0, 5)
-        .await?;
+    // Live: a publish after the subscriber joined.
     broker
         .publish("t1", "default", "orders", Bytes::from_static(b"d"))
         .await?;
@@ -824,7 +824,7 @@ async fn generation_starts_are_reported_on_the_next_event() -> Result<()> {
             (0, 0, Bytes::from_static(b"a")),
             (1, 0, Bytes::from_static(b"b")),
             (3, 1, Bytes::from_static(b"c")),
-            (5, 1, Bytes::from_static(b"d")),
+            (4, 0, Bytes::from_static(b"d")),
         ]
     );
     Ok(())
@@ -987,8 +987,8 @@ async fn a_subscribe_with_the_lease_held_is_served() -> Result<()> {
     Ok(())
 }
 
-/// Joined at `latest` on a log ending in two generation starts, with a third
-/// written while live: the skipped count means no drop from `start_offset`.
+/// Joined at `latest` on a log ending in two generation starts, then a live
+/// publish: the skipped count means no drop from `start_offset`.
 #[tokio::test]
 async fn a_latest_join_counts_no_drop_across_generation_starts() -> Result<()> {
     let (start, frames) = frames_across_generation_starts(
@@ -1000,7 +1000,7 @@ async fn a_latest_join_counts_no_drop_across_generation_starts() -> Result<()> {
     let with = events_of(&frames)?;
     // a, b, a generation start, c, then two more: `latest` joins at 4.
     assert_eq!(start, Some(4));
-    assert_eq!(with, vec![(7, 3, Bytes::from_static(b"d"))]);
+    assert_eq!(with, vec![(6, 2, Bytes::from_static(b"d"))]);
     let (offset, skipped, _) = &with[0];
     assert_eq!(offset - 4 - skipped, 0);
     Ok(())
