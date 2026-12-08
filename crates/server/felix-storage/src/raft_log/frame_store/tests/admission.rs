@@ -4,17 +4,15 @@
 
 use super::*;
 
-/// A periodic store whose timer never comes during a test and whose
-/// appends start no writeback, so the backlog only grows.
+/// A periodic store whose timer never comes during a test, so the backlog
+/// only grows.
 fn open_behind(dir: &Path) -> FrameStore {
-    let store = open_store_unrolled(
+    open_store_unrolled(
         dir,
         FsyncMode::Periodic {
             interval: Duration::from_secs(3600),
         },
-    );
-    store.set_writeback_for_tests(u64::MAX);
-    store
+    )
 }
 
 /// Like [`open_behind`], with segments big enough that these tests'
@@ -25,9 +23,7 @@ fn open_behind_unsealed(dir: &Path) -> FrameStore {
         interval: Duration::from_secs(3600),
     });
     config.frames.segment_bytes = 16 << 20;
-    let store = FrameStore::open(dir, "t/ns/raft/0", config).expect("open");
-    store.set_writeback_for_tests(u64::MAX);
-    store
+    FrameStore::open(dir, "t/ns/raft/0", config).expect("open")
 }
 
 /// 2 MB/s: an 8 KiB write's share is about 4 ms.
@@ -35,10 +31,11 @@ const RATE: f64 = 2_000_000.0;
 const WRITE: u64 = 8 * 1024;
 const WRITES: u64 = 100;
 
-/// The longest any one admission may take. A share is about 4 ms; four
-/// writers queue up to about 16 ms; the rest is timer slack on a busy
-/// test machine.
-const LONGEST: Duration = Duration::from_millis(35);
+/// The longest one admission may take, as a share of the whole run. Spread
+/// across 100 writes, four writers each wait about 1/25 of it; one write
+/// that took the backlog's whole wait would take nearly all of it. A share
+/// rather than a fixed time, so a slow runner slows both alike.
+const LONGEST_SHARE: f64 = 1.0 / 8.0;
 
 /// **Over the backlog bound, writes go at the measured rate and none waits
 /// long.** Four writers in steady overload each wait a few ms per write,
@@ -81,8 +78,8 @@ async fn a_log_ahead_of_its_disk_spreads_the_wait_across_writes() {
         "{WRITES} writes took {took:.3} s, under the {paced:.3} s the rate allows"
     );
     assert!(
-        longest <= LONGEST,
-        "one admission waited {longest:?}, past {LONGEST:?}"
+        longest.as_secs_f64() <= took * LONGEST_SHARE,
+        "one admission waited {longest:?}, over 1/8 of the {took:.3} s run"
     );
     store.close().await.expect("close");
 }
@@ -171,29 +168,6 @@ async fn a_skewed_rate_sample_holds_a_write_only_until_a_sync() {
         .expect("admit");
     eprintln!("admitted {:?} after the sync", synced.elapsed());
     store.close().await.expect("close");
-}
-
-/// 2 MiB more at index `at`, in one append.
-async fn put_big(store: &FrameStore, at: u64) {
-    let records = (0..4)
-        .map(|_| AppendRecord {
-            payload: bytes::Bytes::from(vec![7_u8; 512 * 1024]),
-            timestamp_micros: 0,
-            mark: RecordMark::None,
-            publisher: None,
-            headers: None,
-        })
-        .collect();
-    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
-        generation: 1,
-        start_offset: 0,
-    }]);
-    store
-        .append_pending_at_timed(at, records, writers, None)
-        .await
-        .map_err(|_| "refused")
-        .expect("append")
-        .expect("followed the log");
 }
 
 /// **A backlog the disk clears in a moment is not paced.** Under `Periodic`

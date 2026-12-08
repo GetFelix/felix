@@ -26,6 +26,11 @@ use quinn::ClientConfig as QuinnClientConfig;
 use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+#[path = "support/standalone.rs"]
+mod standalone;
 
 const DEMO_PRIVATE_KEY: [u8; 32] = [42u8; 32];
 const CACHE: &str = "sessions";
@@ -44,9 +49,18 @@ struct Running {
     server: Arc<QuicServer>,
     task: tokio::task::JoinHandle<Result<()>>,
     broker: Arc<Broker>,
+    groups: Option<standalone::Standalone>,
+    /// Where the queue's first record lands: a Raft group's log opens with
+    /// entries of its own, so a fresh log does not begin at offset 0.
+    base: u64,
 }
 
 async fn start(root: &std::path::Path) -> Result<Running> {
+    start_within(root, Duration::from_secs(30)).await
+}
+
+/// [`start`], giving the groups `wait` to lead.
+async fn start_within(root: &std::path::Path, wait: Duration) -> Result<Running> {
     let cache = LogCache::open(
         root,
         LogConfig {
@@ -96,10 +110,21 @@ async fn start(root: &std::path::Path) -> Result<Running> {
                 2,
             ),
     );
+    // The cache and the stream run as Raft groups of one, as the binary runs
+    // them with a data directory and no node id.
+    let groups = standalone::Standalone::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
-        .register_cache("t1", "default", CACHE, CacheMetadata::default())
+        .register_cache(
+            "t1",
+            "default",
+            CACHE,
+            CacheMetadata {
+                replication_factor: Some(1),
+                ..CacheMetadata::default()
+            },
+        )
         .await?;
     // A durable stream for the consumer-group tests. Durable because a group
     // reads a log, and an ephemeral stream has none.
@@ -111,6 +136,7 @@ async fn start(root: &std::path::Path) -> Result<Running> {
             felix_broker::StreamMetadata {
                 durable: true,
                 shards: 1,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -125,21 +151,37 @@ async fn start(root: &std::path::Path) -> Result<Running> {
         TransportConfig::default(),
     )?);
     let addr = server.local_addr()?;
-    let task = tokio::spawn(quic::serve(
+    let limit = quic::ConnectionLimit::new(config.max_client_connections);
+    let limits = felix_broker_service::serving::limits::ListenerLimits::from_config(&config);
+    let task = tokio::spawn(quic::serve_with_shutdown(
         Arc::clone(&server),
         Arc::clone(&broker),
         config,
         demo_auth.auth,
+        CancellationToken::new(),
+        TaskTracker::new(),
+        groups.cluster(),
+        limit,
+        limits,
     ));
 
-    Ok(Running {
+    let running = Running {
         addr,
         cert,
         tokens: demo_auth.tokens,
         server,
         task,
         broker,
-    })
+        groups: Some(groups),
+        base: 0,
+    };
+    match running.until_the_groups_serve(wait).await {
+        Ok(base) => Ok(Running { base, ..running }),
+        Err(err) => {
+            running.stop().await;
+            Err(err)
+        }
+    }
 }
 
 impl Running {
@@ -164,11 +206,34 @@ impl Running {
         Ok(client)
     }
 
+    /// Until the cache's group has opened and leads; before that the broker
+    /// refuses its operations as retryable, as it does at startup.
+    async fn until_the_groups_serve(&self, wait: Duration) -> Result<u64> {
+        let client = self.client().await?;
+        standalone::until("the cache's Raft group", wait, || async {
+            client
+                .cache_get("t1", "default", CACHE, "probe")
+                .await
+                .map(|_| ())
+        })
+        .await?;
+        standalone::until("the stream's Raft group", wait, || async {
+            client
+                .read("t1", "default", QUEUE, 0, 0, None, 1)
+                .await
+                .map(|page| page.next_offset)
+        })
+        .await
+    }
+
     /// Stop serving, the way a process going away does.
     async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
         drop(self.server);
+        if let Some(groups) = self.groups {
+            groups.shutdown().await;
+        }
         // A process going away takes its connections with it; aborting the
         // accept loop does not, so they would keep this broker's logs open.
         // Stop its storage the way the binary does.
@@ -431,26 +496,37 @@ async fn a_consumer_group_position_survives_a_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
 
     let running = start(dir.path()).await?;
-    let groups = running
-        .broker
-        .consumer_groups()
-        .expect("a durable broker keeps group state")
-        .clone();
-    groups
-        .commit("t1", "default", "orders", 0, "workers", 900)
+    let client = running.client().await?;
+    client
+        .publisher()
+        .await?
+        .publish(
+            "t1",
+            "default",
+            QUEUE,
+            b"job".to_vec(),
+            felix_wire::AckMode::PerMessage,
+        )
+        .await?;
+    let claimed = client
+        .group_poll("t1", "default", QUEUE, 0, "workers", 10)
+        .await?;
+    assert_eq!(claimed.len(), 1);
+    let acked = claimed[0].offset;
+    client
+        .group_ack("t1", "default", QUEUE, 0, "workers", acked)
         .await?;
     running.stop().await;
 
     let restarted = start(dir.path()).await?;
-    let position = restarted
-        .broker
-        .consumer_groups()
-        .expect("a durable broker keeps group state")
-        .committed("t1", "default", "orders", 0, "workers")
+    let info = restarted
+        .client()
+        .await?
+        .group_describe("t1", "default", QUEUE, 0, "workers")
         .await?;
     assert_eq!(
-        position,
-        Some(900),
+        info.committed,
+        Some(acked + 1),
         "the group lost its position across a restart",
     );
     restarted.stop().await;
@@ -530,25 +606,26 @@ async fn a_conditional_publish_lands_once_and_names_the_tail() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     let running = start(dir.path()).await?;
+    let base = running.base;
     let first = running.client().await?;
     let second = running.client().await?;
 
     let opened = first
-        .publish_if("t1", "default", QUEUE, None, vec![b"open".to_vec()], 0)
+        .publish_if("t1", "default", QUEUE, None, vec![b"open".to_vec()], base)
         .await?;
-    assert_eq!(opened, ConditionalWrite::Written { offset: 0 });
+    assert_eq!(opened, ConditionalWrite::Written { offset: base });
 
     let (a, b) = tokio::join!(
-        first.publish_if("t1", "default", QUEUE, None, vec![b"a".to_vec()], 1),
-        second.publish_if("t1", "default", QUEUE, None, vec![b"b".to_vec()], 1),
+        first.publish_if("t1", "default", QUEUE, None, vec![b"a".to_vec()], base + 1),
+        second.publish_if("t1", "default", QUEUE, None, vec![b"b".to_vec()], base + 1),
     );
     let mut answers = [a?, b?];
     answers.sort_by_key(|answer| matches!(answer, ConditionalWrite::Refused { .. }));
     assert_eq!(
         answers,
         [
-            ConditionalWrite::Written { offset: 1 },
-            ConditionalWrite::Refused { tail: 2 },
+            ConditionalWrite::Written { offset: base + 1 },
+            ConditionalWrite::Refused { tail: base + 2 },
         ]
     );
 
@@ -561,10 +638,10 @@ async fn a_conditional_publish_lands_once_and_names_the_tail() -> Result<()> {
                 CommitOp::publish(QUEUE, "score"),
                 CommitOp::put(QUEUE, "score", "1"),
             ],
-            1,
+            base + 1,
         )
         .await?;
-    assert_eq!(stale, ConditionalWrite::Refused { tail: 2 });
+    assert_eq!(stale, ConditionalWrite::Refused { tail: base + 2 });
     let state = first
         .state_get("t1", "default", QUEUE, b"match", "score")
         .await?;
@@ -579,10 +656,10 @@ async fn a_conditional_publish_lands_once_and_names_the_tail() -> Result<()> {
                 CommitOp::publish(QUEUE, "score"),
                 CommitOp::put(QUEUE, "score", "1"),
             ],
-            2,
+            base + 2,
         )
         .await?;
-    assert_eq!(landed, ConditionalWrite::Written { offset: 2 });
+    assert_eq!(landed, ConditionalWrite::Written { offset: base + 2 });
     let claimed = first
         .group_poll("t1", "default", QUEUE, 0, "readers", 10)
         .await?;
@@ -681,14 +758,22 @@ async fn a_second_broker_is_refused_until_the_first_stops_its_storage() -> Resul
     let _ = running.task.await;
     publish("two").await?;
 
-    let refused = start(dir.path()).await.err().map(|err| format!("{err:#}"));
+    // Its groups cannot open the logs the first broker holds, so they never
+    // lead.
+    let refused = start_within(dir.path(), Duration::from_secs(3))
+        .await
+        .err()
+        .map(|err| format!("{err:#}"));
     assert!(
         refused
             .as_deref()
-            .is_some_and(|err| err.contains("is locked by another open")),
-        "a second broker opened a stream log the first still writes: {refused:?}",
+            .is_some_and(|err| err.contains("never served")),
+        "a second broker served a stream log the first still writes: {refused:?}",
     );
 
+    if let Some(groups) = running.groups {
+        groups.shutdown().await;
+    }
     running.broker.shutdown_storage().await?;
     assert!(
         publish("three").await.is_err(),
@@ -787,6 +872,7 @@ async fn a_dead_letter_can_be_listed_and_redriven() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let running = start(dir.path()).await?;
     let client = running.client().await?;
+    let base = running.base;
 
     client
         .publisher()
@@ -822,11 +908,11 @@ async fn a_dead_letter_can_be_listed_and_redriven() -> Result<()> {
     let dead = client
         .group_dead_letters("t1", "default", QUEUE, 0, "workers")
         .await?;
-    assert_eq!(dead, vec![0]);
+    assert_eq!(dead, vec![base]);
 
     // The reason it failed is fixed, so put it back.
     client
-        .group_redrive("t1", "default", QUEUE, 0, "workers", 0)
+        .group_redrive("t1", "default", QUEUE, 0, "workers", base)
         .await?;
     assert!(
         client
@@ -852,6 +938,7 @@ async fn a_dead_letter_can_be_discarded() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let running = start(dir.path()).await?;
     let client = running.client().await?;
+    let base = running.base;
 
     client
         .publisher()
@@ -877,7 +964,7 @@ async fn a_dead_letter_can_be_discarded() -> Result<()> {
         .await?;
 
     client
-        .group_discard("t1", "default", QUEUE, 0, "workers", 0)
+        .group_discard("t1", "default", QUEUE, 0, "workers", base)
         .await?;
 
     assert!(
@@ -1130,6 +1217,7 @@ async fn a_group_is_created_moved_described_and_deleted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let running = start(dir.path()).await?;
     let client = running.client().await?;
+    let base = running.base;
     assert!(client.supports_group_admin());
     let publisher = client.publisher().await?;
     let publish = |payload: &'static [u8]| {
@@ -1156,7 +1244,7 @@ async fn a_group_is_created_moved_described_and_deleted() -> Result<()> {
     assert_eq!(
         created,
         felix_client::GroupPosition {
-            offset: 1,
+            offset: base + 1,
             moved: true
         }
     );
@@ -1170,8 +1258,14 @@ async fn a_group_is_created_moved_described_and_deleted() -> Result<()> {
     let info = client
         .group_describe("t1", "default", QUEUE, 0, "workers")
         .await?;
-    assert_eq!(info.committed, Some(1));
-    assert_eq!((info.tail, info.in_flight, info.lag()), (2, 1, 1));
+    assert_eq!(info.committed, Some(base + 1));
+    // The log can hold an entry of its own between the two records, so the
+    // tail is read off the record rather than counted.
+    let tail = claimed[0].offset + 1;
+    assert_eq!(
+        (info.tail, info.in_flight, info.lag()),
+        (tail, 1, tail - (base + 1))
+    );
 
     // Created again on a restart of the consumer: left where it is.
     let again = client

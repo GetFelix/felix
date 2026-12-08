@@ -113,8 +113,8 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 (`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
 `StreamEngine::await_commit`:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:921` `await_commit` and `:1017` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:250` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:756` `await_commit` and `:857` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:247` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:465` `await_commit`
 - Kafka: `serving/kafka.rs:324` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:418` `await_commit`
@@ -249,12 +249,12 @@ engine that writes through `DiskLog` keeps all of them.
 | Raft storage operation (openraft 0.10) | `DiskLog` |
 | --- | --- |
 | `append`, then `IOFlushed` (`LogFlushed` in 0.9, which the control plane uses until it moves) | `append_pending_at` / `append_claimed_at` (`disk_log.rs:688` `append_pending_at`, `:659` `append_claimed_at`), then `disk_log.rs:771` `wait_durable`. Group commit is kept: the callback fires when the shared flush covers the offset. |
-| `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2285` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2300` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:931` `DiskLog::restore_to`) is the offline variant. |
+| `truncate_after(Option<LogId>)`, cutting everything after the given id (0.9's `truncate(log_id)` cut from it) | The truncation path (`disk_log.rs:2261` `truncate`), refused below the commit offset with `BelowCommit` (`disk_log.rs:2276` `StorageError::BelowCommit`). `restore_to` (`disk_log.rs:931` `DiskLog::restore_to`) is the offline variant. |
 | `purge(log_id)` of a committed prefix | `trim_before` (`disk_log.rs:885` `DiskLog::trim_before`) and retention (`disk_log/retention.rs`). |
 | `install_snapshot` on the state machine | `reset_to` (`disk_log.rs:903` `DiskLog::reset_to`), which also refuses to drop committed records with `BelowCommit`, then catch-up from the leader. |
 | Term of each entry (`LogId` with `leader_id_std::LeaderId`) | A generation field in every record's header, added in segment version 9 (see "Format version 9" under Decisions). The generation list in `disk_log/epochs.rs` stays a hint for finding truncation points and is never read as the term. |
 | `save_vote` / `read_vote` (`Vote` with its `committed` flag) | Two files: the ballot (`disk_log/ballot.rs`, generation and leader) is written first and the replica state (`replica_state.rs`, generation) second, each by rename (`ballot.rs:483` `store`). The open takes the higher generation, so a crash between them never lowers the vote. openraft's `committed` flag on the vote is a new field in the ballot file, which bumps the ballot format (see Format version 9). Storage errors reach openraft as `io::Error`. |
-| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2090` `DiskLog::save_committed`), written at most once a second on a Raft log. |
+| `save_committed` / `read_committed` | The commit offset in `replica_state.rs` (`save_committed`, `disk_log.rs:2066` `DiskLog::save_committed`), written at most once a second on a Raft log. |
 
 The offset is the Raft index: one record is one entry. The startup scan, the
 torn-tail rule and the derived indexes keep working as they do; version 9
@@ -787,7 +787,7 @@ used by every shard group and by the control plane, tested once.
 - **Truncation is allowed.** The redb store's comments said the segment
   store forbids truncating an uncommitted suffix. It does not: records are never rewritten
   in place, but dropping a suffix above the commit offset is a supported
-  operation (`disk_log.rs:2285` `truncate`, and "Divergence and truncation" in
+  operation (`disk_log.rs:2261` `truncate`, and "Divergence and truncation" in
   `replication-design.md`).
 
 ### openraft version
@@ -1087,7 +1087,7 @@ generation list in `disk_log/epochs.rs` cannot provide it: an absent or
 unreadable file loads as empty (`epochs.rs:208-228` `load`), it keeps at most 512
 entries (`epochs.rs:34` `MAX_ENTRIES`), ranges that arrive after a cut are tracked only in
 memory (`epochs.rs:46-48` `unknown`), and a truncation syncs the segments before it
-stores the list (`disk_log.rs:2814-2825` `epochs::store`). That is fine for a hint, and it
+stores the list (`disk_log.rs:2790-2801` `epochs::store`). That is fine for a hint, and it
 stays one. Making it safety state would need ordering and crash rules for
 every one of those paths. A header field is checksummed with the record, cut
 with the record on a torn tail, and needs no rules of its own.
@@ -1203,7 +1203,7 @@ past the last index openraft knew. On restart openraft reads the log's last
 that term. A new leader keeps them or truncates them. Either way no client
 was told they were committed, because `await_commit` returned only on the
 commit index. Truncation goes through `DiskLog`'s truncate, which refuses to
-go below the commit offset (`disk_log.rs:2300` `StorageError::BelowCommit`). Raft never asks it to, so a
+go below the commit offset (`disk_log.rs:2276` `StorageError::BelowCommit`). Raft never asks it to, so a
 refusal there is a bug to stop on, not a case to handle.
 
 One ordering rule matters. The broker and openraft must agree on the next
@@ -1492,9 +1492,9 @@ for redb.
 does not. The rule is that bytes are never rewritten in place, so
 recovery can trust that valid bytes end at EOF. Cutting a suffix off is a
 separate, supported operation: `DiskLog`'s truncate
-(`crates/server/felix-storage/src/disk_log.rs:2285` `truncate`) cuts the log back to an
+(`crates/server/felix-storage/src/disk_log.rs:2261` `truncate`) cuts the log back to an
 offset under the append and segment locks, and refuses with `BelowCommit` only
-when the cut would reach below the commit offset (`disk_log.rs:2300` `StorageError::BelowCommit`). A
+when the cut would reach below the commit offset (`disk_log.rs:2276` `StorageError::BelowCommit`). A
 diverged follower already uses it, and `restore_to` (`disk_log.rs:931` `DiskLog::restore_to`) goes
 through the same path. Raft truncates only entries that are not committed,
 so the guard never refuses a correct Raft truncation; it is a backstop

@@ -8,6 +8,7 @@ mod explicit_shard;
 mod faults;
 mod fixture;
 mod frames;
+mod raft;
 mod raw;
 mod sdk;
 mod shard_move;
@@ -17,8 +18,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use felix_broker::{Broker, CacheMetadata, DurableStorage};
-use felix_broker_service::serving::quic;
-use felix_storage::EphemeralCache;
 use felix_storage::log::LogConfig;
 use felix_transport::{QuicClient, QuicServer, TransportConfig};
 
@@ -49,14 +48,23 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
         LogConfig::default(),
     )?;
     let broker = Arc::new(
-        Broker::new(EphemeralCache::new().into())
+        Broker::new(raft::log_cache(storage_dir.path())?)
             .with_durable_storage(storage)
             .with_counters(Arc::new(counters)),
     );
+    let groups = raft::Groups::start(&broker)?;
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
     broker
-        .register_cache("t1", "default", "primary", CacheMetadata::default())
+        .register_cache(
+            "t1",
+            "default",
+            "primary",
+            CacheMetadata {
+                replication_factor: Some(1),
+                ..CacheMetadata::default()
+            },
+        )
         .await?;
     broker
         .register_stream("t1", "default", "conformance", Default::default())
@@ -74,6 +82,7 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
             COMMIT_STREAM,
             felix_broker::StreamMetadata {
                 durable: true,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -85,6 +94,7 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
             RANGE_STREAM,
             felix_broker::StreamMetadata {
                 durable: true,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -96,17 +106,14 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
         TransportConfig::default(),
     )?);
     let addr = server.local_addr()?;
-    let mut config = felix_broker_service::config::BrokerConfig::from_env()?;
-    // The suite checks the enqueue ack too, which a durable stream gets only
-    // when the broker is told to answer on enqueue.
-    config.ack_durable_on_commit = config.ack_on_commit;
+    let config = felix_broker_service::config::BrokerConfig::from_env()?;
     let ack_on_commit = config.ack_on_commit;
-    let server_task = tokio::spawn(quic::serve(
+    let server_task = groups.serve(
         Arc::clone(&server),
         Arc::clone(&broker),
         config,
         Arc::clone(&auth.broker_auth),
-    ));
+    );
 
     let client = QuicClient::bind(
         "0.0.0.0:0".parse()?,
@@ -115,6 +122,14 @@ pub(crate) async fn run_protocol_suite() -> Result<()> {
     )?;
     let connection = client.connect(addr, "localhost").await?;
 
+    raft::await_leaders(
+        addr,
+        cert.clone(),
+        &auth,
+        Some("primary"),
+        &[COMMIT_STREAM, RANGE_STREAM],
+    )
+    .await?;
     run_pubsub(&connection, &auth).await?;
     run_cache(&connection, &auth).await?;
     run_client_pubsub(addr, cert.clone(), &auth).await?;

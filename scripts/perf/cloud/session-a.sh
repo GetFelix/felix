@@ -128,7 +128,7 @@ for step in ${STEPS}; do
     done
     # Exploratory: deeper flush coalescing on a fast device, one trial.
     stage "${NEW_REF}" FELIX_QUIC_LISTENERS="${ARM_LISTENERS}" FELIX_STORAGE_IO_URING=0 \
-      FELIX_DURABLE_FSYNC_MODE=on_commit FELIX_PUB_INGRESS_WAIT=1 FELIX_BROKER_PUB_FLUSH_CONCURRENCY=64
+      FELIX_DURABLE_FSYNC_MODE=on_commit FELIX_PUB_INGRESS_WAIT=1
     durable_cell "a547-A1-flush64-k48-t1" "${NGEN}" $(ingest_flags perf-durable 48 "${PUBS_PER_GEN}")
     unset CELL_LOADGEN_ENV
     ;;

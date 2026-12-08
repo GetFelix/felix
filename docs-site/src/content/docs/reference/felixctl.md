@@ -194,7 +194,7 @@ felixctl context rm local
 
 Publish messages to a stream.
 
-The message comes from the DATA argument, from --file, or from stdin. Stdin is read one message per line unless --whole is given. By default each publish waits for the broker's acknowledgement and reports the record's offset when the ack carries one. A broker that owns the shard and acks on enqueue (FELIX_ACK_ON_COMMIT=0, or an in-memory stream) answers before the record has an offset. An --idempotent publish is always answered after the write.
+The message comes from the DATA argument, from --file, or from stdin. Stdin is read one message per line unless --whole is given. By default each publish waits for the broker's acknowledgement and reports the record's offset when the ack carries one. An in-memory stream acks on enqueue and answers before the record has an offset. An --idempotent publish is always answered after the write.
 
 ```text
 felixctl pub [OPTIONS] <STREAM> [DATA]

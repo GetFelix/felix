@@ -12,7 +12,6 @@ use anyhow::{Context, Result, anyhow};
 use felix_broker::{Broker, DurableStorage, StreamMetadata};
 use felix_broker_service::config::BrokerConfig;
 use felix_broker_service::serving::quic;
-use felix_storage::EphemeralCache;
 use felix_storage::log::LogConfig;
 use felix_transport::{QuicClient, QuicConnection, QuicServer, TransportConfig};
 use felix_wire::binary::{self, ProducerSequence};
@@ -22,6 +21,7 @@ use quinn::{RecvStream, SendStream};
 use super::MAX_TEST_FRAME_BYTES;
 use super::checks::{ensure_flag_advertised, ensure_offset_follows, publish_ack_offset};
 use super::commit::COMMIT_STREAM;
+use super::raft::{Groups, log_cache};
 
 /// An in-memory stream, which has no log to commit to.
 const MEMORY_STREAM: &str = "memory_updates";
@@ -37,9 +37,12 @@ pub(crate) async fn run_ack_offsets(
 ) -> Result<()> {
     println!("Running publish ack offset checks...");
     if !suite_acks_on_commit {
-        // Acked on enqueue there is no offset yet, and none may be made up.
+        // Acked on enqueue there is no offset yet, and none may be made up. Only
+        // an in-memory stream is acked that way; a durable one always waits.
         let mut stream = Stream::open(suite, auth).await?;
-        let offset = stream.acked_binary(b"early".to_vec()).await?;
+        let offset = stream
+            .acked_binary_to("conformance", b"early".to_vec())
+            .await?;
         if offset.is_some() {
             return Err(anyhow!(
                 "a publish acked on enqueue reported offset {offset:?}"
@@ -80,11 +83,13 @@ async fn serve(
 ) -> Result<(
     QuicConnection,
     tokio::task::JoinHandle<Result<()>>,
-    tempfile::TempDir,
+    (tempfile::TempDir, Groups),
 )> {
     let storage_dir = tempfile::tempdir().context("create a storage directory")?;
     let storage = DurableStorage::open(storage_dir.path(), LogConfig::default())?;
-    let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
+    let broker =
+        Arc::new(Broker::new(log_cache(storage_dir.path())?).with_durable_storage(storage));
+    let groups = Groups::start(&broker)?;
     broker.register_tenant(&auth.tenant_id).await?;
     broker
         .register_namespace(&auth.tenant_id, "default")
@@ -96,6 +101,7 @@ async fn serve(
             COMMIT_STREAM,
             StreamMetadata {
                 durable: true,
+                replication_factor: Some(1),
                 ..Default::default()
             },
         )
@@ -115,19 +121,15 @@ async fn serve(
         TransportConfig::default(),
     )?);
     let addr = server.local_addr()?;
-    let server_task = tokio::spawn(quic::serve(
-        server,
-        broker,
-        config,
-        Arc::clone(&auth.broker_auth),
-    ));
+    let server_task = groups.serve(server, broker, config, Arc::clone(&auth.broker_auth));
+    super::raft::await_leaders(addr, cert.clone(), auth, None, &[COMMIT_STREAM]).await?;
     let client = QuicClient::bind(
         "0.0.0.0:0".parse()?,
         build_quinn_client_config(cert)?,
         TransportConfig::default(),
     )?;
     let connection = client.connect(addr, "localhost").await?;
-    Ok((connection, server_task, storage_dir))
+    Ok((connection, server_task, (storage_dir, groups)))
 }
 
 /// ack.default_commits_durable: with no setting touched, a durable stream's ack
@@ -337,10 +339,6 @@ impl Stream {
         })
         .await?;
         publish_ack_offset(self.read().await?, request_id)
-    }
-
-    async fn acked_binary(&mut self, payload: Vec<u8>) -> Result<Option<u64>> {
-        self.acked_binary_batch(&[payload]).await
     }
 
     async fn acked_binary_to(&mut self, stream: &str, payload: Vec<u8>) -> Result<Option<u64>> {

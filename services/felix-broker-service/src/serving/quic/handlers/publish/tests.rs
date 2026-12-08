@@ -4,14 +4,12 @@
 mod ack;
 mod admission;
 mod answer_lease;
-mod commit_ack;
 mod control_batch;
 mod control_binary;
 mod declared_width;
 mod direct;
 mod durable_default_ack;
 mod explicit_shard;
-mod group_commit;
 mod idempotent_acks;
 mod ingress;
 mod lanes;

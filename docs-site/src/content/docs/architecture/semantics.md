@@ -118,24 +118,12 @@ crash, and a machine crash or power loss can lose the last interval.
 `FELIX_DURABLE_FSYNC_MODE=on_commit` flushes to the device before the ack. An
 in-memory stream has nothing to commit and answers when the publish is queued.
 
-A broker started with `FELIX_ACK_ON_COMMIT=0` (`ack_on_commit: false`) answers
-on accept instead, when the publish is queued, before the write. It is faster,
-and a record acknowledged that way is lost if
-the leader crashes before writing it, or if a pause outlasts the leader's lease:
-the write is then refused, because another broker may lead the shard by then.
-Near the end of the lease the broker waits for the write anyway, so a lapse
-comes back as `shard_unavailable`, and a loss after an ack is counted in
-`felix_broker_acked_publishes_dropped_total`. For an acknowledgement that
-means the record is written, keep the default or use `Quorum`.
-
-An ack sent on enqueue does not make the record readable yet either. A history
-read, a replay or a consumer-group poll sent right after it can miss the record
-until it is written. A durable stream's default ack has no such gap: on Raft a
-history read, a replay or a consumer-group poll sent after any ack the broker
-gives once the record is written waits for the record to commit and includes
-it. A client of
-a broker that opted out can ask for commit acks on its own connections
-(`ack_on_commit: true` in its `ClientConfig`).
+`FELIX_ACK_ON_COMMIT` does not change that for a durable stream, which runs on
+a Raft group. A `Leader` publish is answered once the leader has written it. A
+`Quorum` publish is answered at the commit, or under `periodic` fsync once a
+majority has written it. Only an in-memory stream follows the setting: it
+answers when the publish is queued, and waits for the write if the setting is
+on.
 
 Under **`Quorum`**, the leader writes durably, ships the record to its replicas
 concurrently, and answers once a **majority of the replica set, counting

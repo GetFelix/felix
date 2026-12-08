@@ -10,7 +10,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use felix_broker::Broker;
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::task::TaskTracker;
 
 use super::admission::ConnId;
@@ -80,8 +79,6 @@ pub(crate) fn build_tracked_publish_context(
         // A forward that outlasts this is cut off with its own answer rather
         // than the waiter's -- see `BrokerConfig::forward_budget`.
         forward_budget: config.forward_budget(),
-        flush_concurrency: config.pub_flush_concurrency.max(1),
-        flush_slots: Mutex::new(FlushSlots::default()),
         waiting: Arc::default(),
         work: work.clone(),
     });
@@ -243,8 +240,6 @@ struct LaneWork {
     ingress: Option<Arc<crate::shards::routing::IngressRouter>>,
     quorum_timeout: Duration,
     forward_budget: Duration,
-    flush_concurrency: usize,
-    flush_slots: Mutex<FlushSlots>,
     waiting: Arc<Waiting>,
     work: TaskTracker,
 }
@@ -262,24 +257,17 @@ impl LaneWork {
             return self.publish_on_raft(job, lane, raft);
         }
         match &job.target {
-            PublishTarget::Resolved { handle, .. } if handle.is_durable() => {
-                let slots = self.flush_slots(handle.id());
-                match Arc::clone(&slots).try_acquire_owned() {
-                    Ok(slot) => self.claim(job, slot, lane).await,
-                    // This shard has as many flushes outstanding as it may.
-                    // Wait for one off the executor; the lane stays held,
-                    // because the claim still has to go in order.
-                    Err(_) => {
-                        let this = Arc::clone(self);
-                        self.work.spawn(async move {
-                            let slot = slots
-                                .acquire_owned()
-                                .await
-                                .expect("flush slots are never closed");
-                            this.claim(job, slot, lane).await;
-                        });
-                    }
-                }
+            // A durable stream's shard always has its Raft group here. One
+            // without has closed since the publish was admitted, so it is
+            // refused rather than written beside a log nothing serves.
+            PublishTarget::Resolved { handle, shard, .. } if handle.is_durable() => {
+                drop(lane);
+                settle(
+                    job.response,
+                    job.acked_on_enqueue,
+                    shard.as_ref(),
+                    Err(fence::Fenced::NotServing.into()),
+                );
             }
             PublishTarget::Resolved { .. } => self.publish_in_memory(job, lane).await,
             // Held for the sequence check and the append, which are one
@@ -338,159 +326,6 @@ impl LaneWork {
                     .map_err(Into::into);
                 drop(lane);
                 settle(job.response, job.acked_on_enqueue, None, result);
-            }
-        }
-    }
-
-    /// Claim a durable publish's offsets on its lane, together with the
-    /// publishes queued behind it there, then let the lane go and finish the
-    /// flush, fanout and quorum wait on a task of its own, so the flushes
-    /// overlap and group commit has something to coalesce (#535).
-    ///
-    /// Claimed together, the jobs are one append, one commit wait and one
-    /// fanout, which is most of what an unbatched durable publish costs. Each
-    /// still gets its own offsets and its own answer, in lane order.
-    async fn claim(&self, job: PublishJob, slot: OwnedSemaphorePermit, lane: LaneGuard) {
-        let PublishJob {
-            target,
-            mut payloads,
-            headers,
-            publisher,
-            response,
-            acked_on_enqueue,
-            admission_permit: _permit,
-        } = job;
-        let PublishTarget::Resolved {
-            handle,
-            shard,
-            generation,
-            ..
-        } = target
-        else {
-            unreachable!("only durable local publishes are claimed")
-        };
-        // The lease check, against the clock: see `fence`.
-        if let Err(refused) = fence::enter(self.ingress.as_deref(), shard.as_ref()) {
-            drop(lane);
-            settle(
-                response,
-                acked_on_enqueue,
-                shard.as_ref(),
-                Err(refused.into()),
-            );
-            return;
-        }
-        let mut group = ClaimGroup {
-            members: vec![GroupMember {
-                response,
-                acked_on_enqueue,
-                records: payloads.len(),
-            }],
-        };
-        // Released with the first job's, when this returns.
-        let mut permits = Vec::new();
-        // An empty publish claims no offsets, so there is nothing to share. A
-        // publish with headers is claimed alone, so the claim's headers stay
-        // one per payload without merging two jobs' lists.
-        if !payloads.is_empty() && headers.is_none() {
-            self.take_queued(
-                &handle,
-                &shard,
-                &lane,
-                publisher.as_ref(),
-                &mut payloads,
-                &mut group,
-                &mut permits,
-            );
-        }
-        metrics::histogram!(PUBLISH_CLAIM_JOBS).record(group.members.len() as f64);
-        // The only ordered part: offsets are consumed here, so the order
-        // claims return in is the order records land on disk.
-        felix_storage::hops::mark(felix_storage::hops::Stage::Handed);
-        let claimed = self
-            .broker
-            .claim_publish(&handle, &payloads, publisher.as_ref(), headers.as_deref())
-            .await;
-        felix_storage::hops::mark(felix_storage::hops::Stage::Written);
-        drop(lane);
-        let claimed = match claimed {
-            Ok(claimed) => claimed,
-            Err(err) => {
-                group.fail(shard.as_ref(), err.into());
-                return;
-            }
-        };
-        let broker = Arc::clone(&self.broker);
-        let engine = Arc::clone(&self.engine);
-        let quorum_timeout = self.quorum_timeout;
-        let ingress = self.ingress.clone();
-        self.work.spawn(async move {
-            let ClaimGroup { members } = group;
-            super::direct::finish_claimed(
-                &broker,
-                &handle,
-                shard.as_ref(),
-                claimed,
-                generation,
-                &engine,
-                quorum_timeout,
-                |result| {
-                    let result = fence::answer(ingress.as_deref(), shard.as_ref(), result);
-                    settle_group(members, shard.as_ref(), result);
-                },
-            )
-            .await;
-            drop(slot);
-        });
-    }
-
-    /// Move the publishes queued on `lane` behind the one being claimed into
-    /// its claim, as many as fit. Each is checked on its own; one the check
-    /// refuses is answered now and left out, as it would have been alone.
-    #[allow(clippy::too_many_arguments)]
-    fn take_queued(
-        &self,
-        handle: &felix_broker::StreamHandle,
-        shard: &Option<ShardKey>,
-        lane: &LaneGuard,
-        publisher: Option<&Bytes>,
-        payloads: &mut Vec<Bytes>,
-        group: &mut ClaimGroup,
-        permits: &mut Vec<super::AdmissionPermit>,
-    ) {
-        let mut bytes = payload_bytes(payloads);
-        // A claim records one publisher for all of it.
-        let records_publishers = self.broker.records_publishers();
-        let taken = lane.take_more(CLAIM_MAX_JOBS - 1, |next, _| {
-            let joins = (!records_publishers || next.publisher.as_ref() == publisher)
-                && next.headers.is_none()
-                && matches!(
-                &next.target,
-                PublishTarget::Resolved { handle: next_handle, .. } if next_handle.id() == handle.id()
-            ) && !next.payloads.is_empty()
-                && bytes + payload_bytes(&next.payloads) <= CLAIM_MAX_BYTES;
-            if joins {
-                bytes += payload_bytes(&next.payloads);
-            }
-            joins
-        });
-        for mut next in taken {
-            match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
-                Ok(()) => {
-                    group.members.push(GroupMember {
-                        response: next.response,
-                        acked_on_enqueue: next.acked_on_enqueue,
-                        records: next.payloads.len(),
-                    });
-                    permits.extend(next.admission_permit);
-                    payloads.append(&mut next.payloads);
-                }
-                Err(refused) => settle(
-                    next.response,
-                    next.acked_on_enqueue,
-                    shard.as_ref(),
-                    Err(refused.into()),
-                ),
             }
         }
     }
@@ -958,21 +793,26 @@ impl LaneWork {
         else {
             unreachable!("only idempotent publishes are written here")
         };
-        // The same check as a plain publish: see above.
-        let entered = match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
-            Ok(()) if handle.is_durable() => Ok(None),
-            Ok(()) => self
-                .engine
-                .write_in_memory(
-                    shard.as_ref(),
-                    *generation,
-                    &job.payloads,
-                    job.headers.as_deref(),
-                )
-                .await
-                .map(Some)
-                .map_err(anyhow::Error::from),
-            Err(refused) => Err(refused.into()),
+        // A durable stream's shard has its Raft group here, and a batch for
+        // it is proposed to that group instead. One without has closed since
+        // the publish was admitted.
+        let entered = if handle.is_durable() {
+            Err(fence::Fenced::NotServing.into())
+        } else {
+            // The same check as a plain publish: see above.
+            match fence::enter(self.ingress.as_deref(), shard.as_ref()) {
+                Ok(()) => self
+                    .engine
+                    .write_in_memory(
+                        shard.as_ref(),
+                        *generation,
+                        &job.payloads,
+                        job.headers.as_deref(),
+                    )
+                    .await
+                    .map_err(anyhow::Error::from),
+                Err(refused) => Err(refused.into()),
+            }
         };
         // On the engine the group's turn is held through the fanout and
         // checks the answer; it goes after the claim.
@@ -983,7 +823,7 @@ impl LaneWork {
                 Err(refused)
             }
             Ok(held) => {
-                turn = held;
+                turn = Some(held);
                 // Only the check and the claim are ordered. Once claimed the
                 // log answers the sequence as held, so the producer's next
                 // batch goes on without waiting for this one's flush, and
@@ -1027,52 +867,12 @@ impl LaneWork {
         };
         let result = match &turn {
             Some(turn) => turn.answer(self.ingress.as_deref(), shard.as_ref(), result),
-            None => fence::answer(self.ingress.as_deref(), shard.as_ref(), result),
+            None => result,
         };
         drop(turn);
         settle(job.response, job.acked_on_enqueue, shard.as_ref(), result);
     }
-
-    /// The flush slots of the shard with this handle id.
-    fn flush_slots(&self, handle_id: u64) -> Arc<Semaphore> {
-        self.flush_slots
-            .lock()
-            .get_or_insert(handle_id, self.flush_concurrency)
-    }
 }
-
-/// Per-shard semaphores bounding durable publishes awaiting their flush.
-///
-/// Per shard rather than per executor, so one shard with a slow device uses
-/// up its own slots and nobody else's.
-#[derive(Default)]
-struct FlushSlots {
-    slots: HashMap<u64, Arc<Semaphore>>,
-    /// Map size at which to next sweep out shards with nothing in flight.
-    prune_at: usize,
-}
-
-impl FlushSlots {
-    fn get_or_insert(&mut self, handle_id: u64, permits: usize) -> Arc<Semaphore> {
-        if let Some(slots) = self.slots.get(&handle_id) {
-            return Arc::clone(slots);
-        }
-        // Kept while a shard has flushes in flight, so the bound holds across
-        // a lane that empties and refills; swept in bulk so the map tracks
-        // busy shards, not every shard ever written.
-        if self.slots.len() >= self.prune_at {
-            self.slots
-                .retain(|_, slots| slots.available_permits() < permits);
-            self.prune_at = (self.slots.len() * 2).max(FLUSH_SLOTS_PRUNE_MIN);
-        }
-        let slots = Arc::new(Semaphore::new(permits));
-        self.slots.insert(handle_id, Arc::clone(&slots));
-        slots
-    }
-}
-
-/// Below this many shards the flush-slot map is not worth sweeping.
-const FLUSH_SLOTS_PRUNE_MIN: usize = 1024;
 
 /// Most publishes one claim takes from its lane, the first included.
 const CLAIM_MAX_JOBS: usize = 64;
@@ -1080,22 +880,10 @@ const CLAIM_MAX_JOBS: usize = 64;
 /// is claimed whatever its size.
 const CLAIM_MAX_BYTES: usize = 1024 * 1024;
 
-/// Publishes per durable claim. Close to 1 means the lanes are not backing up.
+/// Publishes per Raft proposal. Close to 1 means the lanes are not backing up.
 const PUBLISH_CLAIM_JOBS: &str = "felix_broker_publish_claim_jobs";
 
-/// Publishes claimed as one append, in lane order.
-struct ClaimGroup {
-    members: Vec<GroupMember>,
-}
-
-impl ClaimGroup {
-    /// Answer every member with the claim's error: nothing was appended.
-    fn fail(self, shard: Option<&ShardKey>, err: anyhow::Error) {
-        settle_group(self.members, shard, Err(err));
-    }
-}
-
-/// One publish in a [`ClaimGroup`].
+/// One publish in a proposal that carries several.
 struct GroupMember {
     response: Option<super::PublishReply>,
     acked_on_enqueue: bool,
