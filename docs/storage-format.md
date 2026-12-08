@@ -1830,6 +1830,13 @@ build that predates the layout refuses it, as it refuses `FLSP`.
  .   -  groups       the group table, to the end
 ```
 
+A snapshot whose next entry comes after the offset-rule marker (see "The
+offset rule") has magic `"FLSW"` and the same layout. A member that
+restarts its log past such a snapshot starts it switched, so its next
+empty entry takes no offset, as on the members that kept the marker. The
+magic and the next offset sit in the first 16 bytes, which the snapshot
+store reads without decoding the rest.
+
 The snapshot's last entry and membership stay in openraft's snapshot
 metadata and in `raft-snapshot`'s JSON metadata, which have no offset:
 the next offset travels in the data, so the snapshot message and the

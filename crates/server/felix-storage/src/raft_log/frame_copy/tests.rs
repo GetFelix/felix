@@ -226,11 +226,16 @@ async fn an_adopted_base_is_copied_with_its_mark() {
     let dest = root.path().join("dest");
     crate::io::create_dir_all_durable(&source).expect("dir");
     let base: Vec<_> = (1..=5).map(|index| normal(2, index, "base")).collect();
-    let mut staging = Staging::<FrameStore>::begin(&source, 1, &frame_config(FsyncMode::OnCommit))
-        .await
-        .expect("begin");
+    let at = crate::raft_log::CarriedEnd {
+        end: 1,
+        switched: false,
+    };
+    let mut staging =
+        Staging::<FrameStore>::begin(&source, 1, at, &frame_config(FsyncMode::OnCommit))
+            .await
+            .expect("begin");
     staging
-        .append::<Types, Codec>(&Codec, &base, 5)
+        .append::<Types, Codec>(&Codec, &base, at, 5)
         .await
         .expect("stage");
     staging

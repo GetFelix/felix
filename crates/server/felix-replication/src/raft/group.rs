@@ -2052,8 +2052,18 @@ impl Group {
         // voter's purged id sits at the gap's end, with the base below it.
         let disk = self.log.frame_store().clone();
         let floor = move |last: u64| base_floor(&disk, last);
+        let disk = self.log.frame_store().clone();
+        let start_of = move |index: u64| disk.start_of(index).map_err(|err| err.to_string());
         let mut reader = self.log.reader();
-        let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
+        let chunk = super::base_pull::serve(
+            &mut reader,
+            floor,
+            start_of,
+            base,
+            start,
+            max_bytes,
+            max_count,
+        )
             .await
             .map_err(|why| {
                 tracing::warn!(group = %self.id, member = %self.member, learner = %from, start, "refused a base pull: {why}");
@@ -2062,6 +2072,7 @@ impl Group {
         Ok(Reply::Base {
             floor: chunk.floor,
             entries: chunk.entries,
+            start: chunk.start,
         })
     }
 

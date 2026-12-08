@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use felix_storage::raft_log::CarriedEnd;
 use openraft::entry::RaftEntry;
 use openraft::raft::{
     AppendEntriesRequest, AppendError, ConflictHint, SnapshotResponse, TransferLeaderError,
@@ -285,10 +286,26 @@ fn every_reply() -> Vec<Result<RaftReply, Refused>> {
         Ok(RaftReply(Reply::Base {
             floor: 3,
             entries: some_entries(),
+            start: CarriedEnd {
+                end: some_entries()[0].log_id.index,
+                switched: false,
+            },
+        })),
+        Ok(RaftReply(Reply::Base {
+            floor: 3,
+            entries: some_entries(),
+            start: CarriedEnd {
+                end: 40,
+                switched: true,
+            },
         })),
         Ok(RaftReply(Reply::Base {
             floor: 9,
             entries: Vec::new(),
+            start: CarriedEnd {
+                end: 9,
+                switched: false,
+            },
         })),
         Err(Refused::Unreachable("down".into())),
         Err(Refused::NoSuchMember(addressee())),
@@ -367,13 +384,16 @@ fn every_reply_reads_back_as_written() {
                 Ok(RaftReply(Reply::Base {
                     floor: a,
                     entries: x,
+                    start: s,
                 })),
                 Ok(RaftReply(Reply::Base {
                     floor: b,
                     entries: y,
+                    start: t,
                 })),
             ) => {
                 assert_eq!(a, b);
+                assert_eq!(s, t);
                 assert_eq!(x.len(), y.len());
                 for (x, y) in x.iter().zip(y) {
                     assert_eq!(x.log_id, y.log_id);
@@ -1424,8 +1444,22 @@ fn a_base_pull_reads_back_under_its_tags_and_its_cap() {
     let answer = encode_reply(&Ok(RaftReply(Reply::Base {
         floor: 3,
         entries: Vec::new(),
+        start: CarriedEnd {
+            end: 3,
+            switched: false,
+        },
     })));
     assert_eq!(answer[1], 9);
+    // Only a chunk that starts apart from its index names where.
+    let at = encode_reply(&Ok(RaftReply(Reply::Base {
+        floor: 3,
+        entries: some_entries(),
+        start: CarriedEnd {
+            end: 40,
+            switched: false,
+        },
+    })));
+    assert_eq!(at[1], 10);
     let blank = EntryOf::<ShardTypes>::new_blank(log_id(2, 8));
     let mut body = BytesMut::new();
     body.put_u8(LAYOUT);
@@ -1497,5 +1531,5 @@ fn encodings_match_their_golden_digest() {
         &encode_beats(&beats, Duration::from_micros(250)).expect("encode"),
     );
     fnv(&mut hash, &encode_beats_reply(&every_reply()));
-    assert_eq!(hash, 0x74eb_3702_3a4b_8b3b, "digest {hash:#018x}");
+    assert_eq!(hash, 0x9131_abe9_9296_b490, "digest {hash:#018x}");
 }

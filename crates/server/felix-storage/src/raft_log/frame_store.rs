@@ -985,14 +985,43 @@ impl FrameStore {
     /// marker: the gap carries the base's rule over, read from the base's
     /// last frame. `None` when the log does not hold that entry.
     pub fn epoch_switched(&self, base_last: Option<u64>) -> Result<Option<bool>> {
-        let Some(last) = base_last else {
-            return Ok(Some(false));
-        };
+        match base_last {
+            Some(last) => self.switched_after(last),
+            None => Ok(Some(false)),
+        }
+    }
+
+    /// The offset the entry at `index` starts at and the offset rule it is
+    /// under, read from the log, below the purged id too: what a learner
+    /// staging a re-form base from this entry on starts its log at. `None`
+    /// when the log does not hold the entry.
+    pub fn start_of(&self, index: u64) -> Result<Option<super::CarriedEnd>> {
+        self.inner.check_usable()?;
         let log = self.inner.log.read();
         Ok(log
-            .read_held(last, last.saturating_add(1))?
+            .offset_at(index)?
+            .zip(log.switched_at(index)?)
+            .map(|(end, switched)| super::CarriedEnd { end, switched }))
+    }
+
+    /// The offset rule the log's next entry is under while it holds no
+    /// entry, `None` once it holds one.
+    pub fn empty_rule(&self) -> Option<bool> {
+        let log = self.inner.log.read();
+        log.last_held().is_none().then(|| log.next_switched())
+    }
+
+    /// Whether the entry after the one at `index` comes after the
+    /// offset-rule marker, read from that entry's own frame: it is switched
+    /// or is the marker. Below the purged id too, like
+    /// [`Self::end_offset_of`]. `None` when the log does not hold the entry.
+    pub fn switched_after(&self, index: u64) -> Result<Option<bool>> {
+        self.inner.check_usable()?;
+        let log = self.inner.log.read();
+        Ok(log
+            .read_held(index, index.saturating_add(1))?
             .first()
-            .filter(|frame| frame.index == last)
+            .filter(|frame| frame.index == index)
             .map(|frame| frame.switched || frame.kind == FrameKind::OffsetRule))
     }
 

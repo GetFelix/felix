@@ -92,6 +92,11 @@ const READ_INDEX_TAKEN: u8 = 6;
 const BEATS_TAKEN: u8 = 7;
 const WATCHED_TAKEN: u8 = 8;
 const BASE_TAKEN: u8 = 9;
+/// A base chunk whose first entry does not start at its index under the
+/// older offset rule: it names where it starts. Sent only then, which only a
+/// fleet that finalized `raft_snapshot_offsets` writes, so a learner that
+/// predates it is never sent one.
+const BASE_TAKEN_AT: u8 = 10;
 const UNREACHABLE: u8 = 16;
 const NO_SUCH_MEMBER: u8 = 17;
 const STOPPED: u8 = 18;
@@ -510,9 +515,20 @@ fn put_reply(buf: &mut BytesMut, reply: &Result<RaftReply, Refused>) -> io::Resu
         }
         Ok(RaftReply(Reply::Written)) => buf.put_u8(WRITTEN_TAKEN),
         Ok(RaftReply(Reply::Watched)) => buf.put_u8(WATCHED_TAKEN),
-        Ok(RaftReply(Reply::Base { floor, entries })) => {
-            buf.put_u8(BASE_TAKEN);
-            buf.put_u64(*floor);
+        Ok(RaftReply(Reply::Base {
+            floor,
+            entries,
+            start,
+        })) => {
+            if *start == legacy_start(*floor, entries) {
+                buf.put_u8(BASE_TAKEN);
+                buf.put_u64(*floor);
+            } else {
+                buf.put_u8(BASE_TAKEN_AT);
+                buf.put_u64(*floor);
+                buf.put_u64(start.end);
+                buf.put_u8(u8::from(start.switched));
+            }
             buf.put_u32(len_u32(entries.len())?);
             for entry in entries {
                 put_entry(buf, entry)?;
@@ -584,8 +600,15 @@ pub(crate) fn decode_reply(mut buf: Bytes) -> io::Result<Result<RaftReply, Refus
         })),
         WRITTEN_TAKEN => Ok(Reply::Written),
         WATCHED_TAKEN => Ok(Reply::Watched),
-        BASE_TAKEN => {
+        tag @ (BASE_TAKEN | BASE_TAKEN_AT) => {
             let floor = take_u64(&mut buf)?;
+            let start = match tag {
+                BASE_TAKEN_AT => Some(felix_storage::raft_log::CarriedEnd {
+                    end: take_u64(&mut buf)?,
+                    switched: take_bool(&mut buf)?,
+                }),
+                _ => None,
+            };
             let count = take_count(&mut buf, MIN_ENTRY_BYTES)?;
             if count > super::base_pull::MAX_BASE_ENTRIES as usize {
                 return Err(invalid(format!("{count} base entries in one answer")));
@@ -594,7 +617,12 @@ pub(crate) fn decode_reply(mut buf: Bytes) -> io::Result<Result<RaftReply, Refus
             for _ in 0..count {
                 entries.push(take_entry(&mut buf)?);
             }
-            Ok(Reply::Base { floor, entries })
+            let start = start.unwrap_or_else(|| legacy_start(floor, &entries));
+            Ok(Reply::Base {
+                floor,
+                entries,
+                start,
+            })
         }
         READ_INDEX_TAKEN => Ok(Reply::ReadIndex {
             index: match take_u8(&mut buf)? {
@@ -1345,6 +1373,18 @@ fn entry_room(count: usize, left: usize) -> usize {
 
 fn len_u32(len: usize) -> io::Result<u32> {
     u32::try_from(len).map_err(|_| invalid(format!("{len} items")))
+}
+
+/// Where a base chunk starts when it names nothing: its first entry at its
+/// index, under the older rule, as every entry took one offset.
+fn legacy_start(
+    floor: u64,
+    entries: &[EntryOf<ShardTypes>],
+) -> felix_storage::raft_log::CarriedEnd {
+    felix_storage::raft_log::CarriedEnd {
+        end: entries.first().map_or(floor, |entry| entry.log_id.index),
+        switched: false,
+    }
 }
 
 fn expect_layout(buf: &mut Bytes) -> io::Result<()> {

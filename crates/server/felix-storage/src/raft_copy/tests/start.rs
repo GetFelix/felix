@@ -1164,12 +1164,13 @@ async fn an_open_adopts_a_staged_base_or_rolls_its_adoption_forward() {
         let mut staging = Staging::<crate::raft_log::FrameStore>::begin(
             &dir,
             0,
+            at_index(0),
             &crate::raft_log::FrameStoreConfig::from(&config()),
         )
         .await
         .expect("begin");
         staging
-            .append::<Types, Codec>(&Codec, &entries, 5)
+            .append::<Types, Codec>(&Codec, &entries, at_index(0), 5)
             .await
             .expect("append");
         match case {
@@ -1258,12 +1259,13 @@ async fn an_open_discards_a_staged_base_over_a_copy_that_holds_records() {
     let mut staging = Staging::<crate::raft_log::FrameStore>::begin(
         &dir,
         0,
+        at_index(0),
         &crate::raft_log::FrameStoreConfig::from(&config()),
     )
     .await
     .expect("begin");
     staging
-        .append::<Types, Codec>(&Codec, &entries, 5)
+        .append::<Types, Codec>(&Codec, &entries, at_index(0), 5)
         .await
         .expect("append");
     staging.finish(last).await.expect("finish");
@@ -1624,4 +1626,12 @@ async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
         6
     );
     raft.frame_store().close().await.expect("close");
+}
+
+/// Where an entry starts while every entry takes one offset.
+fn at_index(index: u64) -> crate::raft_log::CarriedEnd {
+    crate::raft_log::CarriedEnd {
+        end: index,
+        switched: false,
+    }
 }
