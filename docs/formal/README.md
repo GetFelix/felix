@@ -1250,6 +1250,60 @@ What the model shows about the restore time line:
   offsets a relaxed re-form skips, and both reuse an offset. That is the
   bound `E > 2D + 2B/R` in the design.
 
+### The log-anchored offset switch
+
+Blank, membership and trim entries take one offset today. The switch to
+taking none (#3359) is anchored in the log: once the fleet gate is
+finalized a leader proposes a marker entry, and every entry above a marker
+that holds no record takes no offset. The gate decides only whether a
+leader proposes. Whether an entry is switched is read from the log below it
+(a frame bit storage derives from the last frame), so a cut that drops an
+uncommitted marker drops the rule with it, and a second marker changes
+nothing. A purged id and a stream snapshot carry the rule beside the next
+offset.
+
+The checks, each trivially true without the switch:
+
+- `RuleIsPrefixFunction`: an entry's rule is a function of the log below
+  it, on every member, in every purged id, snapshot and epoch base.
+- `MembersAgree`: a committed index has one base offset on every member
+  that holds or applied it, and a purged id or snapshot at it names the
+  offset after it, installs included.
+- `Monotone`: offsets never go down along a log, and a record's are below
+  every later entry's.
+- `NoOffsetReuse`: two different acknowledged records never share an
+  offset, across members and epochs.
+
+A re-form's gap keeps one offset per index it pads, the code's
+`+ (first - after.index)`. A lost tail took at most one offset per index on
+either side of the marker, so that bound covers it. A gap that follows the
+rule (`+0` above a marker) gives a lost record's offset out again:
+`FelixRaftReformMarkerAloneGapZero.cfg` shows it. Batch entries of more than
+one record need an explicit reservation before they can use this bound.
+
+| Configuration | What it models | Must |
+|---|---|---|
+| `FelixRaftMarker.cfg` | `FelixRaft` with `OffsetSwitch`: two terms, one write, the subscriber reading; a marker can be cut off uncommitted or proposed again | pass every invariant and the four above |
+| `FelixRaftMarkerSnapshot.cfg` | one term and a snapshot: a lagging follower installs one taken above the marker | pass the same |
+| `FelixRaftMarkerSnapDropsRule.cfg` | the snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
+| `FelixRaftMarkerReachRevert.cfg` | witness: a follower cuts off an uncommitted marker and goes back to the old rule | violate `NeverRevertsRule` |
+| `FelixRaftMarkerReachTwo.cfg` | witness: two markers commit | violate `NeverTwoMarkers` |
+| `FelixRaftMarkerReachZeroBlank.cfg` | witness: a blank above a committed marker takes no offset | violate `NeverZeroBlank` |
+| `FelixRaftMarkerCrash.cfg` | two terms, a crash and a snapshot | pass. Not registered: waits for the compute on 12/21 (#3697) |
+| `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
+| `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
+| `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
+| `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above |
+| `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
+| `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
+
+#### What it does not cover yet
+
+`FelixRaftCond`, `FelixRaftRestore` and `FelixRaftSwitch` still have the
+offset equal to the index, so `index_at_point` choosing the last entry that
+starts at a point is not checked. `FelixRaftStreamPurge` with the switch
+does not re-form.
+
 ### Appends in flight to a follower
 
 `FelixRaftPipeline.tla` models the client of `raft/network/client.rs`: up to

@@ -52,6 +52,8 @@
 (*   OffsetNeverReused -- a re-form never gives out again a committed      *)
 (*                        offset that a copy it read held or installed a   *)
 (*                        snapshot or floor for (a history variable).      *)
+(*   MembersAgree, RuleIsPrefixFunction, Monotone, NoOffsetReuse -- with   *)
+(*                        Switch (the offset switch, see below Gap).       *)
 (*   CatchUpPossible   -- a member behind the leader's purge can install   *)
 (*                        the leader's snapshot. Not safety: a member that *)
 (*                        fails it is stuck until a later purge.           *)
@@ -182,6 +184,31 @@ Rec == [kind |-> "rec", f |-> 0, h |-> 0]
 Trim(f, h) == [kind |-> "trim", f |-> f, h |-> h]
 Gap == [kind |-> "gap", f |-> 0, h |-> 0]
 
+\* The offset switch, set by override in a cfg. Without it an offset is the
+\* index. With it the log also holds the switch's marker and a new
+\* leader's blank entry, and an entry above a marker that holds no record
+\* takes no offset. A re-form's gap keeps one offset per index
+\* (FelixRaftReform.tla checks why), and the switch cfgs do not re-form.
+Switch == FALSE
+SwitchOn == TRUE
+SnapDropsRule == FALSE
+Yes == TRUE
+Marker == [kind |-> "marker", f |-> 0, h |-> 0]
+Blank == [kind |-> "blank", f |-> 0, h |-> 0]
+
+\* The offsets log[i] takes under rule `sw`.
+Take(i, sw) == IF log[i].kind \in {"rec", "gap"} \/ ~sw THEN 1 ELSE 0
+
+\* The offset of entry hi, walking from entry lo at offset o under rule sw.
+RECURSIVE OffFrom(_, _, _, _)
+OffFrom(o, sw, lo, hi) ==
+    IF lo >= hi THEN o
+    ELSE OffFrom(o + Take(lo, sw), sw \/ log[lo].kind = "marker", lo + 1, hi)
+
+\* The offset and the rule of entry i, from the whole log.
+GOff(i) == OffFrom(1, FALSE, 1, i)
+GSw(i) == \E j \in 1..(i - 1) : log[j].kind = "marker"
+
 \* Records in log[lo..hi].
 Recs(lo, hi) == Cardinality({i \in lo..hi : log[i].kind = "rec"})
 
@@ -212,6 +239,17 @@ RaiseHiFloor == hiFloor' = [k \in Members |-> Max({hiFloor[k], floor'[k]})]
 \* headers, which are the member's at the purge. mx marks a snapshot an
 \* install under "max" rewrote with the member's higher floor.
 NoSnap == [idx |-> 0, tbl |-> Tbl0, floor |-> 1, hdr |-> 0, mx |-> FALSE]
+
+\* Where a member's own log starts: at its snapshot's carried offset and
+\* rule when it purged there, else at what the log said when it purged
+\* (raft-purged keeps the end it read from the log).
+MStart(m) ==
+    IF Switch /\ purged[m] > 0 /\ snap[m].idx = purged[m]
+    THEN [o |-> snap[m].next, sw |-> snap[m].sw]
+    ELSE [o |-> GOff(purged[m] + 1), sw |-> GSw(purged[m] + 1)]
+\* The offset and rule `m` derives for entry i from its own start.
+MOff(m, i) == OffFrom(MStart(m).o, MStart(m).sw, purged[m] + 1, i)
+MSw(m, i) == MStart(m).sw \/ \E j \in (purged[m] + 1)..(i - 1) : log[j].kind = "marker"
 
 ----------------------------------------------------------------------------
 
@@ -327,6 +365,16 @@ Commit(i) ==
                    tbl, snap, cpFloor, reused, installed, hiFloor, trimF, post,
                    trims, changes, restarts, reforms>>
 
+\* The leader proposes the switch's marker. A second one, as a later leader
+\* that has not seen the first committed proposes it, changes nothing.
+ProposeMarker ==
+    /\ Switch
+    /\ Cardinality({i \in 1..Len(log) : log[i].kind = "marker"}) < 2
+    /\ AppendEntry(Marker)
+    /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
+                   snap, cpFloor, reused, installed, given, hiFloor, trimF, post,
+                   trims, changes, restarts, reforms>>
+
 \* A leader reports its commit to the control plane.
 ReportFloor ==
     /\ cpFloor < commit
@@ -373,12 +421,20 @@ SnapAt(m, p) ==
      hdr |-> IF SnapCarriesHeaders THEN hdr[m] ELSE 0,
      mx |-> FALSE]
 
+\* With Switch the snapshot also carries the next offset and the rule after
+\* it (the FLSO header and its flag).
+SnapAtSw(m, p) ==
+    LET sn == SnapAt(m, p)
+    IN IF Switch
+       THEN [next |-> MOff(m, sn.idx + 1), sw |-> MSw(m, sn.idx + 1) /\ ~SnapDropsRule] @@ sn
+       ELSE sn
+
 \* A purge, step one: write and fsync the snapshot. With DropFirst this is
 \* step two, after the log is gone.
 WriteSnap(m, p) ==
     /\ IF DropFirst THEN m \in live /\ pend[m] # 0 /\ p = pend[m]
                     ELSE PurgeOK(m, p)
-    /\ snap' = [snap EXCEPT ![m] = SnapAt(m, p)]
+    /\ snap' = [snap EXCEPT ![m] = SnapAtSw(m, p)]
     /\ pend' = [pend EXCEPT ![m] = IF DropFirst THEN 0 ELSE p]
     /\ post' = IF ~DropFirst /\ reforms > 0 THEN post \cup {"purge"} ELSE post
     /\ UNCHANGED <<log, commit, leader, live, len, purged, applied, floor, hdr,
@@ -418,8 +474,12 @@ ChangeLeader(n) ==
     /\ changes < MaxChanges
     /\ n \in Voters \cap live /\ n # leader
     /\ len[n] >= commit
-    /\ log' = SubSeq(log, 1, len[n])
-    /\ len' = [m \in Members |-> IF len[m] > len[n] THEN len[n] ELSE len[m]]
+    \* With Switch the new leader appends its blank entry, as Raft does.
+    /\ LET blank == Switch /\ len[n] < MaxIndex
+       IN /\ log' = SubSeq(log, 1, len[n]) \o (IF blank THEN <<Blank>> ELSE <<>>)
+          /\ len' = [m \in Members |->
+                IF m = n THEN len[n] + (IF blank THEN 1 ELSE 0)
+                ELSE IF len[m] > len[n] THEN len[n] ELSE len[m]]
     /\ leader' = n
     /\ changes' = changes + 1
     /\ UNCHANGED <<commit, live, purged, pend, applied, floor, hdr, tbl, snap,
@@ -487,6 +547,7 @@ Reform(R, l) ==
 
 Next ==
     \/ Write
+    \/ ProposeMarker
     \/ \E f \in 1..MaxIndex : ProposeTrim(f)
     \/ \E n \in Members : Replicate(n) \/ Install(n)
     \/ \E i \in 1..MaxIndex : Commit(i)
@@ -500,7 +561,7 @@ Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
 
-Entries == {Rec, Gap} \cup {Trim(f, h) : f \in 1..MaxIndex, h \in 1..MaxTrims}
+Entries == {Rec, Gap, Marker, Blank} \cup {Trim(f, h) : f \in 1..MaxIndex, h \in 1..MaxTrims}
 
 TypeOK ==
     /\ Len(log) <= MaxIndex
@@ -529,6 +590,38 @@ NoAckedLoss ==
 PurgeBelowFloor == \A m \in live : purged[m] > 0 => purged[m] < floor[m]
 
 AppliedCoversPurge == \A m \in live : purged[m] <= applied[m]
+
+\* The offset switch. Each holds trivially without it.
+
+\* Every live member derives, from where its own log starts, the offset
+\* the whole log gives each entry it holds and the one after, across
+\* purges, installs and restarts; and a snapshot names the offset after it.
+MembersAgree ==
+    Switch => \A m \in live :
+        /\ \A i \in (purged[m] + 1)..(len[m] + 1) : MOff(m, i) = GOff(i)
+        /\ snap[m].idx > 0 => snap[m].next = GOff(snap[m].idx + 1)
+
+\* The rule for an entry is a function of the log below it, whether a
+\* member reads it from its log or carries it in its snapshot.
+RuleIsPrefixFunction ==
+    Switch => \A m \in live :
+        /\ \A i \in (purged[m] + 1)..(len[m] + 1) : MSw(m, i) = GSw(i)
+        /\ snap[m].idx > 0 => snap[m].sw = GSw(snap[m].idx + 1)
+
+\* Offsets never go down along the log, and a record's is below every
+\* later entry's.
+Monotone ==
+    Switch => \A i, j \in 1..Len(log) : i < j =>
+        /\ GOff(i) <= GOff(j)
+        /\ log[i].kind = "rec" => GOff(i) < GOff(j)
+
+\* No two records a member holds share an offset.
+NoOffsetReuse ==
+    Switch => \A m \in live : \A i, j \in (purged[m] + 1)..len[m] :
+        (i < j /\ log[i].kind = "rec" /\ log[j].kind = "rec") => MOff(m, i) # MOff(m, j)
+
+\* Witness: a member installs a snapshot taken above a marker.
+NeverInstallsSwitched == Switch => \A m \in installed : ~snap[m].sw
 
 TablesAgree == \A m \in live : tbl[m] = Fold(applied[m])
 
