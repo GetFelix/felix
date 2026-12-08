@@ -636,8 +636,8 @@ impl FrameStore {
 
 /// Cutting a copy back to a backup point, offline.
 impl FrameStore {
-    /// The index of the entry that starts at offset `point`, or the log's
-    /// next index when the log ends at `point`: where a backup point, which
+    /// The index of the last entry that starts at offset `point`, or the
+    /// log's next index when the log ends at `point`: where a backup point, which
     /// names an offset, cuts this log. Refused with
     /// [`StorageError::OutsideLog`] when the log ends before `point` or
     /// begins after it, and when `point` is inside an entry or in a
@@ -655,7 +655,13 @@ impl FrameStore {
         if point == tail {
             return Ok(log.next_index());
         }
-        let index = first_index_at(&log, point)?;
+        let mut index = first_index_at(&log, point)?;
+        // After the offset-rule marker a blank takes no offset and starts
+        // where the next entry does. The cut keeps such blanks, as it does
+        // at the tail, so it is the last entry that starts at the point.
+        while log.end_offset_of(index)? == Some(point) && log.offset_at(index + 1)? == Some(point) {
+            index += 1;
+        }
         // An epoch's first entry sits above a re-form gap, where no entry
         // ends: it starts at the epoch's first offset, as the log's first
         // entry starts at its base.
@@ -678,11 +684,52 @@ impl FrameStore {
         Ok(index)
     }
 
+    /// Whether an entry of `generation` ends where the entry at index
+    /// `point` starts. That entry took the offset below the cut, or is a
+    /// blank after it that took none: a backup point names the term of the
+    /// last entry its leader acknowledged, which may be either. Several
+    /// entries end there only after the offset-rule marker; before it this
+    /// reads the entry at `point - 1` alone. `purged` stands in when the
+    /// walk passes the log's start.
+    async fn ends_with_generation(
+        &self,
+        point: u64,
+        generation: u64,
+        purged: Option<u64>,
+    ) -> Result<bool> {
+        self.blocking(move |inner| {
+            inner.check_usable()?;
+            let log = inner.log.read();
+            let mut at = point;
+            while let Some(index) = at.checked_sub(1)
+                && index >= log.oldest_index()
+            {
+                let Some(frame) = log
+                    .read_held(index, index + 1)?
+                    .into_iter()
+                    .find(|frame| frame.index == index)
+                else {
+                    return Ok(false);
+                };
+                if frame.generation == generation {
+                    return Ok(true);
+                }
+                if frame.end_offset() != Some(frame.base_offset) {
+                    return Ok(false);
+                }
+                at = index;
+            }
+            Ok(at > 0 && purged == Some(generation))
+        })
+        .await
+    }
+
     /// Cut the log back to `point`, an index (see [`Self::index_at_point`]),
     /// and save `point` as one past the committed index, raised or lowered: a restore goes back in time
     /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
     /// ends before `point` or begins after it, and with nothing written
-    /// unless the entry below `point` was written by `generation`. `purged`
+    /// unless an entry ending at `point` was written by `generation` (see
+    /// [`Self::ends_with_generation`]). `purged`
     /// is the generation of the purged or snapshotted id at `point - 1`,
     /// which stands in when the log starts at `point`. Running it again is
     /// a no-op.
@@ -714,7 +761,7 @@ impl FrameStore {
             None => 0,
         };
         if let Some(expect) = generation
-            && below != expect
+            && !self.ends_with_generation(point, expect, purged).await?
         {
             let why = if below == 0 {
                 "no record of its term, so this copy cannot show it holds the point".to_string()

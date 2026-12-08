@@ -86,6 +86,7 @@ pub use runtime::{
     ElectionLoad, FollowerProgress, GroupRuntime, GroupStatus, InitializeError, InvalidTimers,
     NotBlank, OpenError, OpenedMember, Role, RuntimeConfig,
 };
+pub use stream_snapshot::stream_snapshot_end;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::UncheckedRecord;
 pub(crate) use wire::order_key;

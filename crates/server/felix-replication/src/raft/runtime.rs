@@ -1781,6 +1781,16 @@ impl GroupRuntime {
         self.group(shard)?.led_acked()
     }
 
+    /// [`Self::led_acked`] with the offset after that entry, read from the
+    /// log: where a backup point ends. After the offset-rule marker an
+    /// entry need not take one offset, so the index cannot say. `None` also
+    /// when the log cannot say.
+    pub fn led_acked_end(&self, shard: &ShardKey) -> Option<(u64, LogPoint, u64)> {
+        let group = self.group(shard)?;
+        let (term, last) = group.led_acked()?;
+        Some((term, last, group.offset_after_entry(last.index)?))
+    }
+
     /// What `shard`'s log holds, as it changes: written as soon as an
     /// append has handed its entries to the log, flushed once they are
     /// fsynced. A publisher's acknowledgement on a stream that does not

@@ -134,8 +134,31 @@ impl<K, S: RaftStore> Shared<K, S> {
             .and_then(|covering| covering.snapshots.covered_end());
         Ok(match covered {
             Some((last, end)) if last.index == index => end,
-            _ => index.saturating_add(1),
+            _ => {
+                debug_assert!(
+                    !self.known_switched_below(index),
+                    "{}: entry {index} is past the offset-rule marker, so one past its index is not its end",
+                    log.label()
+                );
+                index.saturating_add(1)
+            }
         })
+    }
+
+    /// Whether the purged id or the stored snapshot says the entries after
+    /// it, up to `index`, come after the offset-rule marker.
+    fn known_switched_below(&self, index: u64) -> bool {
+        let purged = self
+            .bounds
+            .lock()
+            .purged()
+            .is_some_and(|purged| purged.switched && purged.index < index);
+        purged
+            || self
+                .covering
+                .get()
+                .and_then(|covering| covering.snapshots.covered_point())
+                .is_some_and(|(last, carried)| carried.switched && last.index < index)
     }
 
     /// The offset of the entry at `first` that an append starts with. Past
@@ -155,6 +178,11 @@ impl<K, S: RaftStore> Shared<K, S> {
             .get()
             .and_then(|covering| covering.snapshots.covered_end())
             .filter(|(last, _)| last.index == below);
+        debug_assert!(
+            covered.is_some() || !self.known_switched_below(first),
+            "{}: entry {first} is past the offset-rule marker with no end below it",
+            self.log.label()
+        );
         Ok(covered.map_or(first, |(_, end)| end))
     }
 

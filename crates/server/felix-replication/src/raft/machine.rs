@@ -1478,6 +1478,7 @@ impl Machine {
                     }
                     .encode();
                 }
+                debug_assert!(next_offset.is_some() || !switched, "FLSW carries its end");
                 let base = meta.last_log_id.map_or(0, |id| {
                     next_offset.unwrap_or_else(|| offsets::after(id.index))
                 });

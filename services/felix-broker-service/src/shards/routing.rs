@@ -822,12 +822,13 @@ pub struct BackupMember {
     /// The entry that membership is from, so the collector can tell which
     /// of several members' memberships is the newest.
     pub membership_at: Option<felix_replication::raft::LogPoint>,
-    /// One past the furthest entry this member acknowledged (its commit
-    /// index, or a write answered before its commit), while it leads `term`
-    /// and serves it. Every write acknowledged before the read is below it.
+    /// The offset after the furthest entry this member acknowledged (its
+    /// commit index, or a write answered before its commit), while it leads
+    /// `term` and serves it. Every write acknowledged before the read is
+    /// below it.
     pub committed_end: Option<u64>,
-    /// The term of the entry below `committed_end`, set with it. A restore
-    /// checks the copy's entry there against it.
+    /// The term of that entry, set with it. A restore checks that the copy
+    /// holds an entry of this term ending at `committed_end`.
     pub end_term: Option<u64>,
 }
 

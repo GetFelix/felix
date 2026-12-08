@@ -378,6 +378,23 @@ impl SnapshotStore {
     }
 }
 
+/// The stored snapshot's last id in `dir`, which no store has open, and the
+/// offset after it: read by `ends` when its data carries one, else one
+/// past its index, which holds only before the offset-rule marker.
+pub(crate) fn end_in(
+    dir: &Path,
+    ends: Option<SnapshotEnd>,
+) -> io::Result<Option<(SnapshotId, Offset)>> {
+    Ok(read(dir)?.and_then(|stored| {
+        let last = stored.last?;
+        let carried = ends.and_then(|ends| ends(prefix(&stored.data)));
+        Some((
+            last,
+            carried.map_or(last.index.saturating_add(1), |carried| carried.end),
+        ))
+    }))
+}
+
 /// What a [`SnapshotEnd`] is shown of `data`.
 fn prefix(data: &[u8]) -> &[u8] {
     &data[..data.len().min(SNAPSHOT_END_PREFIX)]

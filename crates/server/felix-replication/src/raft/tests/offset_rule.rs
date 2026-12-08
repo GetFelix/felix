@@ -232,3 +232,41 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
     assert_eq!(disk.next_position(), (11, 5));
     disk.close().await.expect("close");
 }
+
+/// **A backup point past the marker ends at the offset the log gives.**
+/// A new leader's blank took none, so one past the acknowledged index is
+/// past the end, and a restore at it would find no entry starting there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_point_past_the_marker_ends_where_the_log_does() {
+    let mut cluster = Cluster::new(true);
+    finalized(&cluster, true);
+    cluster.form(0).await;
+    eventually(|| {
+        BROKERS
+            .iter()
+            .all(|broker| switched(&cluster, broker, 0))
+            .then_some(())
+    })
+    .await;
+    let old = cluster.elected(0).await;
+    down(&cluster, &old.broker, true);
+    let new = cluster.elected(0).await;
+    let last = cluster.write(0, b"after the change").await;
+    down(&cluster, &old.broker, false);
+    cluster.committed_everywhere(0, last).await;
+
+    let log = &cluster.logs[&(new.broker.to_string(), 0)];
+    let (next, end) = log.next_position();
+    assert_eq!(next, last + 1);
+    assert!(end < next, "blanks took no offset: {end} vs index {next}");
+    let runtime = cluster.runtime(&new.broker);
+    let (term, acked, at) = eventually(|| {
+        runtime
+            .led_acked_end(&shard(0))
+            .filter(|(_, acked, _)| acked.index == last)
+    })
+    .await;
+    assert_eq!(acked.term, term);
+    assert_eq!(at, end, "the point is the log's offset after the entry");
+    cluster.stop().await;
+}

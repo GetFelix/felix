@@ -1076,22 +1076,27 @@ mechanism:
   and terms only grow, so that majority meets the voters that elected any
   leader that acknowledged a write before the barrier. A joint membership
   needs both majorities; a learner, or a copy back under a new copy id, is
-  in no voter set. A member that reports no voters counts toward none. The point is one past the furthest
-  entry of that term the leader acknowledged, which is its commit index or
+  in no voter set. A member that reports no voters counts toward none. The point is the offset after the furthest
+  entry of that term the leader acknowledged, read from its log, which is its commit index or
   past it: a `Quorum` write on a `Periodic` stream is answered on a written
   majority, and a `Leader` write on the lease, before the commit reaches
   it. The point is the base: every write acknowledged before it was read is
   below it, and everything below it is on the leader's log and so in the
   copied directory. A written-majority entry is in every later leader's
   log, so a leader change before the copy cannot cut it; a lease entry
-  can be, as the `Leader` level allows. The point records the term of the
-  entry below it, and the restore refuses that shard when the copy does not
-  reach the point or holds an entry of another term there, which is what a
-  later leader leaves after it overwrote the lost entry.
+  can be, as the `Leader` level allows. The point records the term of that
+  entry, and the restore refuses that shard when the copy does not reach
+  the point or holds no entry of that term ending there, which is what a
+  later leader leaves after it overwrote the lost entry. Past the
+  offset-rule marker several entries can end at the point (blanks take no
+  offset), so the check accepts any of them.
 - `felix-broker restore-point` rotates the storage id and cuts each
   restored leader copy back to the point. The point is an offset, so the
-  cut ends at the entry that starts at it, and a point inside an entry is
-  refused. The copy's saved commit is set to the cut index (one past the
+  cut ends at the last entry that starts at it, keeping blanks that take no
+  offset there, and a point inside an entry is refused. The checks made
+  before the copy is opened compare offsets: a snapshot or purged id that
+  ends past the point refuses it. The ones that need an index run on the
+  opened log. The copy's saved commit is set to the cut index (one past the
   last entry kept), raised if it was below: the copy may have saved its commit
   before the acknowledged entries committed, or a follower's flush held it
   back, and the operator chose to restore that state. The broker's next open of the

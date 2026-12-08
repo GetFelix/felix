@@ -74,6 +74,13 @@ pub(crate) struct StreamSnapshot {
     pub(crate) switched: bool,
 }
 
+/// The [`felix_storage::raft_log::SnapshotEnd`] of a stream group's
+/// snapshots, for a tool that reads a stopped copy: see
+/// [`StreamSnapshot::next_offset_of`].
+pub fn stream_snapshot_end(data: &[u8]) -> Option<felix_storage::raft_log::CarriedEnd> {
+    StreamSnapshot::next_offset_of(data)
+}
+
 impl StreamSnapshot {
     pub(crate) fn encode(&self) -> Bytes {
         debug_assert!(
@@ -182,6 +189,9 @@ impl StreamSnapshot {
 
     /// The offset after the snapshot's last entry at `index`.
     pub(crate) fn end_after(&self, index: u64) -> u64 {
+        // FLSW always carries its end: one past the index holds only below
+        // the marker.
+        debug_assert!(self.next_offset.is_some() || !self.switched);
         self.next_offset
             .unwrap_or_else(|| super::offsets::after(index))
     }

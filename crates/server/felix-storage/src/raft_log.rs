@@ -663,6 +663,12 @@ pub(crate) fn first_after_purged(dir: &std::path::Path) -> io::Result<Option<Off
     Ok(purged::load(dir)?.map(|purged| purged.index + 1))
 }
 
+/// The purged index saved in `dir` and the offset after its entry. For a
+/// directory no log has open.
+pub(crate) fn purged_end(dir: &std::path::Path) -> io::Result<Option<(Offset, Offset)>> {
+    Ok(purged::load(dir)?.map(|purged| (purged.index, purged.end())))
+}
+
 /// The purged id saved in `dir`, as a log id. For a directory no log has
 /// open.
 pub(crate) fn purged_point(dir: &std::path::Path) -> io::Result<Option<LogPoint>> {
