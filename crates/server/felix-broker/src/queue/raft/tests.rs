@@ -188,6 +188,7 @@ impl GroupConsensus for Fake {
             let at = Proposed {
                 term: state.term(),
                 index: state.next_index,
+                end: state.next_index + 1,
             };
             state.pending.push_back((at, injected));
             if !state.defer_inject {
@@ -200,6 +201,7 @@ impl GroupConsensus for Fake {
             let at = Proposed {
                 term: state.term(),
                 index: state.next_index,
+                end: state.next_index + 1,
             };
             state.pending.push_back((at, entry.clone()));
             proposed = Some(at);
@@ -1931,6 +1933,7 @@ async fn a_deposed_leaders_ack_after_a_seek_back_fails() {
         let at = Proposed {
             term: s.term(),
             index: s.next_index,
+            end: s.next_index + 1,
         };
         let seek = GroupEntry {
             group: G.to_owned(),
@@ -2762,6 +2765,7 @@ async fn an_unwritten_ack_after_its_term_ended_is_not_answered_from_the_table() 
         Proposed {
             term: t2,
             index: 1_000,
+            end: 1_001,
         },
     );
     let answered = fx

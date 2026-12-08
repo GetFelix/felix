@@ -2,7 +2,9 @@ use felix_broker::{BrokerError, NotReadable};
 use felix_replication::engine::CommitError;
 use felix_replication::raft::GroupWriteError;
 
-use super::proposal_error;
+use felix_replication::engine::Written;
+
+use super::{proposal_error, proposed_of, written_of};
 
 fn stopped() -> CommitError {
     CommitError::LeadershipLost {
@@ -49,4 +51,20 @@ fn a_group_write_refused_before_its_append_is_retryable() {
             "{refused:?}"
         );
     }
+}
+
+/// **A group write is waited for at the entry it landed at and woken at
+/// the offset after it.** The entry at index 7 ends at offset 3, as on a log
+/// whose entries took fewer offsets than indexes. Derived from each other,
+/// the wait would check entry 2 and sleep until offset 8.
+#[test]
+fn a_group_write_keeps_its_entry_and_its_end() {
+    let written = Written {
+        end: 3,
+        generation: 4,
+        index: Some(7),
+    };
+    let proposed = proposed_of(written);
+    assert_eq!((proposed.term, proposed.index, proposed.end), (4, 7, 3));
+    assert_eq!(written_of(proposed), written);
 }

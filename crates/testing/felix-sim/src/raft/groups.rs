@@ -227,7 +227,8 @@ impl GroupConsensus for GroupsOnRaft {
             .map_err(proposal_error)?;
         Ok(Proposed {
             term: written.generation,
-            index: written.end - 1,
+            index: written.index.unwrap_or(written.end - 1),
+            end: written.end,
         })
     }
 
@@ -238,9 +239,9 @@ impl GroupConsensus for GroupsOnRaft {
         deadline: std::time::Instant,
     ) -> felix_broker::Result<()> {
         let written = Written {
-            end: proposed.index + 1,
+            end: proposed.end,
             generation: proposed.term,
-            index: None,
+            index: Some(proposed.index),
         };
         // The deadline is on tokio's paused clock, not the system's.
         let timeout = deadline.saturating_duration_since(Instant::now().into_std());

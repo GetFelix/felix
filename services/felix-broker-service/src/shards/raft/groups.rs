@@ -96,11 +96,7 @@ impl GroupConsensus for OnRaft {
             .propose_groups(&shard_of(key), term, now_micros(), entries)
             .await
             .map_err(proposal_error)?;
-        Ok(Proposed {
-            term: written.generation,
-            // A write that landed ends past offset 0.
-            index: felix_replication::raft::entry_below_offset(written.end).unwrap_or(0),
-        })
+        Ok(proposed_of(written))
     }
 
     async fn applied(
@@ -109,11 +105,7 @@ impl GroupConsensus for OnRaft {
         proposed: Proposed,
         deadline: Instant,
     ) -> felix_broker::Result<()> {
-        let written = Written {
-            end: felix_replication::raft::offset_after(proposed.index),
-            generation: proposed.term,
-            index: None,
-        };
+        let written = written_of(proposed);
         let timeout = deadline.saturating_duration_since(Instant::now());
         // Returns once applied: the machine folds a group entry before the
         // commit table moves past it.
@@ -134,6 +126,31 @@ async fn within(
         Err(_) => Err(BrokerError::ProposalsStalled {
             waited: std::time::Duration::ZERO,
         }),
+    }
+}
+
+/// Where a group write landed: its entry, as the engine names it, and the
+/// offset after it. An entry need not take one offset, so neither is
+/// derived from the other.
+fn proposed_of(written: Written) -> Proposed {
+    Proposed {
+        term: written.generation,
+        // Every write the engine proposes names its entry; one that did
+        // not landed past offset 0.
+        index: written
+            .index
+            .or_else(|| felix_replication::raft::entry_below_offset(written.end))
+            .unwrap_or(0),
+        end: written.end,
+    }
+}
+
+/// The write `proposed` names, for the wait on its commit at its entry.
+fn written_of(proposed: Proposed) -> Written {
+    Written {
+        end: proposed.end,
+        generation: proposed.term,
+        index: Some(proposed.index),
     }
 }
 

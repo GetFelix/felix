@@ -869,6 +869,26 @@ impl FrameStore {
         self.inner.exact_offset_at(next)
     }
 
+    /// The offset after the entry at `index`, from that entry's own frame:
+    /// its base offset plus the records it holds. Below the purged id too,
+    /// where a re-formed copy keeps its base; the index after a base's last
+    /// entry is a gap, so no lookup by the next index can say this. `None`
+    /// when the log does not hold the entry. May read its segment.
+    pub fn end_offset_of(&self, index: u64) -> Result<Option<Offset>> {
+        self.inner.check_usable()?;
+        let log = self.inner.log.read();
+        log.end_offset_of(index)
+    }
+
+    /// The index of the entry holding `offset`, or of the first entry
+    /// after it that holds a record, below the purged id too. The log's
+    /// next index when nothing at or past `offset` is held. May read the
+    /// segment holding `offset`.
+    pub fn index_at_offset(&self, offset: Offset) -> Result<u64> {
+        let log = self.inner.log.read();
+        first_index_at(&log, offset)
+    }
+
     /// Whether the log was closed.
     pub fn is_closed(&self) -> bool {
         RaftStore::is_closed(self)
@@ -1023,6 +1043,13 @@ impl FrameStore {
         RaftStore::reset_to(self, base, base).await
     }
 
+    /// Cut the log's entries and start again at index `base`, whose entry
+    /// takes `offset`. Not an API.
+    #[doc(hidden)]
+    pub async fn reset_to_at_for_tests(&self, base: u64, offset: Offset) -> Result<()> {
+        RaftStore::reset_to(self, base, offset).await
+    }
+
     /// Fail this log's next sync, as a failed fsync would: the log is
     /// poisoned and leaves its marker. For tests, in this crate and outside.
     pub fn fail_next_flush(&self) {
@@ -1134,6 +1161,93 @@ impl FrameStore {
             Ok(None) => Err(StorageError::Unsupported("append did not follow the log")),
             Err(_) => Err(StorageError::Unsupported("append refused")),
         }
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl FrameStore {
+    /// Leave `dir`, a copy no log has open whose last entry is `base_last`,
+    /// as a re-form does: `raft-epoch` names an epoch from `first_index`
+    /// and the purged id is the entry before it. Not an API.
+    #[doc(hidden)]
+    pub fn re_form_for_tests(dir: &Path, base_last: u64, first_index: u64) -> Result<()> {
+        use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
+        epoch_file::store(
+            dir,
+            &EpochFile {
+                incarnation: 1,
+                bases: vec![EpochBase {
+                    base_last: Some(EpochLogId {
+                        index: base_last,
+                        epoch: 0,
+                        term: 1,
+                    }),
+                    first_index,
+                }],
+            },
+        )?;
+        purged::store(
+            dir,
+            &purged::Purged {
+                index: first_index - 1,
+                generation: 1,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Append one entry at `index` holding every one of `records`, as a
+    /// batch entry takes one offset per record. Not an API.
+    #[doc(hidden)]
+    pub async fn append_batch_for_tests(
+        &self,
+        index: u64,
+        records: Vec<AppendRecord>,
+        generation: u64,
+    ) -> Result<()> {
+        use crate::segment::frame::{Frame, FrameBody, FrameRecord};
+        self.blocking(move |inner| {
+            let _fence = inner.fenced()?;
+            let mut log = inner.log.write();
+            if index != log.next_index() {
+                return Err(StorageError::Unsupported("append did not follow the log"));
+            }
+            let records = records
+                .into_iter()
+                .map(|record| FrameRecord {
+                    timestamp_micros: record.timestamp_micros,
+                    payload: record.payload,
+                    headers: record.headers.map(|headers| *headers),
+                    publisher: record.publisher,
+                })
+                .collect();
+            let frame = Frame {
+                kind: FrameKind::Data { producer: None },
+                index,
+                generation,
+                base_offset: log.next_offset(),
+                body: FrameBody::Records(records),
+            };
+            log.append(&[frame])?;
+            log.sync()?;
+            inner.moved(&log);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Commit through the entry at `index`, written by `generation`, as a
+    /// Raft log saves it. Not an API.
+    #[doc(hidden)]
+    pub async fn save_committed_for_tests(&self, index: u64, generation: u64) -> Result<()> {
+        RaftStore::save_committed(self, index, generation).await
+    }
+
+    /// Start the epoch [`Self::re_form_for_tests`] named, at `first`. Not
+    /// an API.
+    #[doc(hidden)]
+    pub async fn open_epoch_for_tests(&self, first: u64) -> Result<()> {
+        RaftStore::open_gap(self, first, first).await
     }
 }
 
@@ -3108,29 +3222,16 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
     Ok((producers, FrameHead::rebuild(dir, &trims)?))
 }
 
-/// The producer table of `log`, read from every record it holds.
 /// The index of the entry holding `offset`, or the first one after it.
-/// Offsets skip over a re-form's gap while indexes do not, so a read at an
-/// offset cannot start at the same number as an index.
+/// Offsets and indexes part at a re-form's gap and wherever an entry takes
+/// other than one offset, so this reads frame headers.
 fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
-    let direct = log.read_held(offset, offset.saturating_add(1))?;
-    if direct
-        .first()
-        .is_some_and(|frame| frame.index == offset && frame.base_offset == offset)
-    {
-        return Ok(offset);
-    }
-    let found = log.read_from_offset(offset, 1)?;
-    Ok(found
-        .iter()
-        .find(|frame| frame.end_offset().is_none_or(|end| end > offset))
-        .map(|frame| frame.index)
-        // Below a later re-form's purged id an offset read sees nothing,
-        // though the segments still hold the entries.
-        .or_else(|| log.next_held_index(offset))
+    Ok(log
+        .held_index_at_offset(offset)?
         .unwrap_or_else(|| log.next_index()))
 }
 
+/// The producer table of `log`, read from every record it holds.
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
     let mut from = log.oldest_index();
     FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {

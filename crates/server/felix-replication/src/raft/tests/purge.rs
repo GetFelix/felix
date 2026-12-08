@@ -8,7 +8,10 @@ use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf};
 
 use super::{log_config, open_log};
 use crate::ShardKind;
-use crate::raft::group::{HeldBase, PurgeStep, held_refusal, purge_step, stream_installable};
+use crate::raft::group::{
+    HeldBase, PurgeStep, base_floor, below_floor, end_after, held_base_in, held_refusal,
+    purge_step, stream_installable,
+};
 use crate::raft::machine::{Machine, SnapshotData};
 use crate::raft::stream_snapshot::StreamSnapshot;
 use crate::raft::types::ShardTypes;
@@ -250,4 +253,183 @@ fn a_pass_stopped_after_its_snapshot_is_finished_by_the_next() {
         purge_step(None, None, 5),
         Some(PurgeStep::SnapshotThenPurge)
     );
+}
+
+/// A log reset to index 10 at offset 4, holding records at entries 10 to 13
+/// and offsets 4 to 7: one whose offsets run behind its indexes.
+async fn behind_its_indexes(dir: &std::path::Path) -> FrameStore {
+    use felix_storage::log::{AppendRecord, RecordMark};
+    let log = open_log(dir, "m", 0, log_config());
+    log.reset_to_at_for_tests(10, 4).await.expect("reset");
+    let record = |mark| AppendRecord {
+        payload: Bytes::from_static(b"r"),
+        timestamp_micros: 1,
+        mark,
+        publisher: None,
+        headers: None,
+    };
+    let records = vec![record(RecordMark::None); 4];
+    log.append_for_tests(10, records, 1).await.expect("append");
+    assert_eq!(log.next_offset_after(11).expect("offset"), Some(6));
+    log
+}
+
+/// **Where a committed entry ends, a member's read bound, comes from its
+/// log.** Taken as one past the index, a read on a log whose offsets run
+/// behind would wait for offsets no entry took yet; ahead, it would pass a
+/// committed record. An entry purged below what was applied ends at or
+/// below the applied end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_bound_is_where_the_committed_entry_ends_in_the_log() {
+    use crate::raft::commit::Commits;
+    use felix_storage::raft_log::LogPoint;
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_its_indexes(dir.path()).await;
+    let none = Commits::default();
+    assert_eq!(end_after(&log, &none, 11), Some(6));
+    assert_eq!(end_after(&log, &none, 13), Some(8));
+    // Past the log, or below it with nothing applied there: no bound.
+    assert_eq!(end_after(&log, &none, 20), None);
+    assert_eq!(end_after(&log, &none, 3), None);
+    let applied = Commits::resumed(Some(LogPoint { term: 1, index: 13 }), 8);
+    assert_eq!(end_after(&log, &applied, 3), Some(8));
+    log.close().await.expect("close");
+}
+
+/// **A held re-form base ends where the log says its last entry ends, and
+/// a purge and a base chunk's floor find the entry that holds the trim
+/// floor.** On a log whose offsets run behind its indexes, the offset after
+/// entry 11 is 6, the entry holding offset 6 is 12, and a purge below the
+/// floor 6 reaches entry 11. Read as indexes these would accept a gap
+/// snapshot whose floor is past the base, purge entries above the floor and
+/// send a learner past entries it must pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_floor_and_a_held_base_are_found_in_the_log() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_its_indexes(dir.path()).await;
+    assert_eq!(
+        held_base_in(&log, 11, 20),
+        Some(HeldBase {
+            first: 4,
+            end: 6,
+            first_index: 20,
+        })
+    );
+    assert_eq!(held_base_in(&log, 30, 40), None);
+    assert_eq!(below_floor(&log, 6), Some(11));
+    assert_eq!(below_floor(&log, 4), Some(9));
+    // No trim: the floor is the log's base, offset 4 at entry 10.
+    assert_eq!(base_floor(&log, 12), 10);
+    log.close().await.expect("close");
+}
+
+/// A re-formed voter whose offsets part from its indexes inside its base:
+/// entry 4 at offset 3, a batch of two at 5 (offsets 4 and 5), a trim to 5
+/// at 6 and a record at 7, so the base ends at offset 8 after entry 7. The
+/// epoch starts at 20 past the gap and the purged id is 19.
+async fn re_formed_with_a_batch(root: &std::path::Path) -> FrameStore {
+    use felix_storage::log::{AppendRecord, RecordMark};
+    let record = |mark| AppendRecord {
+        payload: Bytes::from_static(b"r"),
+        timestamp_micros: 1,
+        mark,
+        publisher: None,
+        headers: None,
+    };
+    let log = open_log(root, "m", 0, log_config());
+    log.reset_to_at_for_tests(4, 3).await.expect("reset");
+    log.append_for_tests(4, vec![record(RecordMark::None)], 1)
+        .await
+        .expect("entry 4");
+    let batch = vec![record(RecordMark::None), record(RecordMark::None)];
+    log.append_batch_for_tests(5, batch, 1)
+        .await
+        .expect("batch");
+    let rest = vec![
+        record(RecordMark::Trim { floor: 5 }),
+        record(RecordMark::None),
+    ];
+    log.append_for_tests(6, rest, 1)
+        .await
+        .expect("entries 6, 7");
+    // A batch entry does not read back yet, so the epoch starts on the
+    // open log.
+    FrameStore::re_form_for_tests(log.dir(), 7, 20).expect("re-form");
+    log.open_epoch_for_tests(20).await.expect("epoch start");
+    let epoch = vec![record(RecordMark::None), record(RecordMark::None)];
+    log.append_for_tests(20, epoch, 2).await.expect("epoch");
+    log
+}
+
+/// **On a re-formed voter, a base's end, its chunk floor and a purge cap
+/// are found in the base, below the purged id.** The index after the
+/// base's last entry is in the gap, so only that entry's own frame says
+/// where the base ends; and an offset read that skips what is below the
+/// purged id lands on the epoch's first entry, which would give a base
+/// chunk a floor past the base and the learner would give up on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_formed_voters_base_is_found_below_its_purged_id() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = re_formed_with_a_batch(dir.path()).await;
+    assert_eq!(log.index_at_offset(3).expect("at 3"), 4);
+    assert_eq!(log.index_at_offset(5).expect("at 5"), 5);
+    assert_eq!(log.index_at_offset(6).expect("at 6"), 6);
+    assert_eq!(log.index_at_offset(8).expect("at 8"), 20);
+    assert_eq!(
+        held_base_in(&log, 7, 20),
+        Some(HeldBase {
+            first: 3,
+            end: 8,
+            first_index: 20,
+        })
+    );
+    // The trim to 5 is in force at the base's end; entry 5 holds offset 5.
+    assert_eq!(base_floor(&log, 7), 5);
+    assert_eq!(below_floor(&log, 5), Some(4));
+    assert_eq!(below_floor(&log, 6), Some(5));
+    log.close().await.expect("close");
+}
+
+/// **A restarted re-formed voter still finds where its base ends and the
+/// trim floor in force there.** Entries 0 to 7 with a trim to 3 at 4, the
+/// epoch from 20 committed, reopened. The index after the base's last entry
+/// is in the gap: asked for its offset, the log errs, and a floor read from
+/// it would drop the trim and let a learner pull hidden records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_re_formed_voter_finds_its_base_end_and_floor() {
+    use felix_storage::log::{AppendRecord, RecordMark};
+    let record = |mark| AppendRecord {
+        payload: Bytes::from_static(b"r"),
+        timestamp_micros: 1,
+        mark,
+        publisher: None,
+        headers: None,
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let log = open_log(dir.path(), "m", 0, log_config());
+    let mut base = vec![record(RecordMark::None); 8];
+    base[4] = record(RecordMark::Trim { floor: 3 });
+    log.append_for_tests(0, base, 1).await.expect("base");
+    FrameStore::re_form_for_tests(log.dir(), 7, 20).expect("re-form");
+    log.open_epoch_for_tests(20).await.expect("epoch start");
+    log.append_for_tests(20, vec![record(RecordMark::None)], 2)
+        .await
+        .expect("epoch");
+    // The offsets a reopen keeps in memory start at the commit, past the gap.
+    log.save_committed_for_tests(20, 2).await.expect("commit");
+    log.close().await.expect("close");
+
+    let log = open_log(dir.path(), "m", 0, log_config());
+    assert!(log.next_offset_after(7).is_err(), "the gap holds no offset");
+    assert_eq!(
+        held_base_in(&log, 7, 20),
+        Some(HeldBase {
+            first: 0,
+            end: 8,
+            first_index: 20,
+        })
+    );
+    assert_eq!(base_floor(&log, 7), 3);
+    assert_eq!(below_floor(&log, 3), Some(2));
+    log.close().await.expect("close");
 }

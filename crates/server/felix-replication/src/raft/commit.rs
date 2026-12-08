@@ -386,6 +386,18 @@ impl Commits {
         }
     }
 
+    /// The term of the entry at `index`, once it is applied.
+    pub(crate) fn term_of_entry(&self, index: u64) -> TermAt {
+        if self.applied.is_none_or(|applied| applied.index < index) {
+            return TermAt::Pending;
+        }
+        self.starts
+            .iter()
+            .rev()
+            .find(|(start, _)| start.index <= index)
+            .map_or(TermAt::Forgotten, |(start, _)| TermAt::Term(start.term))
+    }
+
     /// The term of the applied entry that took `offset`.
     pub(crate) fn term_at(&self, offset: u64) -> TermAt {
         if offset >= self.end {
@@ -400,7 +412,9 @@ impl Commits {
 }
 
 /// Wait until the record just below `written.end` is committed as the entry
-/// `written.generation` wrote there.
+/// `written.generation` wrote there. A write that names its entry is
+/// checked at that entry: an entry that takes no offset has no record below
+/// its end.
 ///
 /// The commit index passing the offset is not enough: a leader deposed
 /// before its entry reached a majority has the offset taken by the next
@@ -420,8 +434,13 @@ pub(crate) async fn committed(
     };
     let term = written.generation;
     let reached = async {
-        let term_at =
-            |commits: &Commits| Some(commits.term_at(last)).filter(|at| *at != TermAt::Pending);
+        let term_at = |commits: &Commits| {
+            let at = match written.index {
+                Some(index) => commits.term_of_entry(index),
+                None => commits.term_at(last),
+            };
+            Some(at).filter(|at| *at != TermAt::Pending)
+        };
         applied.wait_for(&commits, written.end, term_at).await.ok()
     };
     let timed_out = async {
