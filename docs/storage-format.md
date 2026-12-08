@@ -862,8 +862,15 @@ derives it on open from its last frame, or from the active segment's
 `SEGMENT_SWITCHED_FLAG` when that segment holds none; a cut that removes
 the marker takes the rule back with it; an append stamped under the other
 rule is refused, as is an open that finds a frame whose bit does not
-follow the frame before it. A restart never takes the rule back. Older
+follow the frame before it, or a segment whose flag is not the rule the
+segment before it leaves. A restart never takes the rule back. Older
 builds refuse code 10, a nonzero `stream` and the segment flag.
+
+There is no downgrade once a log holds the marker. An older build that
+finds a newest segment it cannot scan may delete it as a half-created one
+before it refuses to start, and that segment can hold acknowledged
+entries. The marker is proposed only once the fleet has finalized
+`raft_snapshot_offsets`, which already keeps older brokers out.
 
 Each record in a frame is a 20-byte header and its body:
 

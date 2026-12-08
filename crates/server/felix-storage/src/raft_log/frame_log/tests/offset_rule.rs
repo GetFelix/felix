@@ -145,3 +145,94 @@ fn a_restart_keeps_the_rule_and_never_takes_it_back() {
     assert_eq!(bases(&log, 12), vec![(12, 9), (13, 9)]);
     assert_eq!((log.next_offset(), log.next_switched()), (10, true));
 }
+
+#[test]
+fn a_segment_that_takes_the_rule_back_is_refused_at_open() {
+    let dir = new_dir();
+    let mut log = switched_log(dir.path());
+    log.truncate_after(Some(4)).expect("cut back to the marker");
+    log.start_epoch(LogStart {
+        index: 5,
+        offset: 5,
+    })
+    .expect("roll");
+    drop(log);
+    // The empty segment right after the marker, rewritten to say the
+    // marker is not behind it.
+    let header = FrameSegmentHeader {
+        switched: false,
+        base_offset: 5,
+        first_index: 5,
+        created_at_micros: 0,
+    };
+    std::fs::write(segment_path(dir.path(), 5), header.encode()).expect("write");
+    let err = open(dir.path(), None).expect_err("the rule never goes back");
+    assert!(err.to_string().contains("leaves switched true"), "{err}");
+}
+
+#[test]
+fn a_frame_whose_bit_does_not_follow_is_refused_at_open() {
+    let dir = new_dir();
+    let mut log = open_wide(dir.path(), 1 << 20).expect("open");
+    // A blank stamped switched with no marker below it, written past the
+    // append's own check the way a damaged or foreign segment would hold it.
+    append(&mut log, &[normal(1, 1, "a")]).expect("append");
+    drop(log);
+    let frame = frame_from_entry::<Types, Codec>(&Codec, &blank(1, 2), 2, true, 7).expect("frame");
+    let mut bytes = std::fs::read(segment_path(dir.path(), 1)).expect("read");
+    frame.encode(&mut bytes);
+    std::fs::write(segment_path(dir.path(), 1), bytes).expect("write");
+    open_wide(dir.path(), 1 << 20).expect_err("an underived bit");
+}
+
+#[test]
+fn a_torn_tail_that_held_the_marker_takes_the_rule_back() {
+    let dir = new_dir();
+    let mut log = open_wide(dir.path(), 1 << 20).expect("open");
+    append_ruled(&mut log, &[normal(1, 1, "a"), blank(1, 2)], Some(2)).expect("append");
+    assert!(log.next_switched());
+    drop(log);
+    // Tear the marker's last byte off.
+    let path = segment_path(dir.path(), 1);
+    let len = std::fs::metadata(&path).expect("stat").len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_len(len - 1)
+        .expect("tear");
+    let log = open_wide(dir.path(), 1 << 20).expect("reopen");
+    assert_eq!(
+        (log.next_index(), log.next_offset(), log.next_switched()),
+        (2, 2, false)
+    );
+}
+
+#[test]
+fn a_roll_right_after_the_marker_starts_the_segment_switched() {
+    let dir = new_dir();
+    let mut log = switched_log(dir.path());
+    log.truncate_after(Some(4)).expect("cut back to the marker");
+    // A segment that starts right after the marker holds no frame that
+    // says the rule until its first append: its header says it.
+    log.start_epoch(LogStart {
+        index: 5,
+        offset: 5,
+    })
+    .expect("roll");
+    drop(log);
+    let bytes = std::fs::read(segment_path(dir.path(), 5)).expect("read");
+    let header =
+        FrameSegmentHeader::decode(&bytes[..FRAME_SEGMENT_HEADER_LEN as usize]).expect("header");
+    assert!(header.switched);
+    let mut log = open(dir.path(), None).expect("reopen");
+    assert_eq!((log.next_offset(), log.next_switched()), (5, true));
+    append_ruled(&mut log, &[blank(4, 5), normal(4, 6, "f")], None).expect("append");
+    assert_eq!(bases(&log, 5), vec![(5, 5), (6, 5)]);
+    for first in segment_firsts(dir.path()).expect("firsts") {
+        let bytes = std::fs::read(segment_path(dir.path(), first)).expect("read");
+        let header = FrameSegmentHeader::decode(&bytes[..FRAME_SEGMENT_HEADER_LEN as usize])
+            .expect("header");
+        assert_eq!(header.switched, first > 4, "segment {first}");
+    }
+}

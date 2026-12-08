@@ -820,3 +820,46 @@ async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
     );
     assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 58);
 }
+
+/// **A purge through the whole log past the offset-rule marker keeps the
+/// rule.** The purged id says the next entry is switched, so after a
+/// reopen a blank takes no offset, as it would have in the log.
+#[tokio::test]
+async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
+    use crate::raft_log::RaftStore;
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(
+        &mut raft,
+        &[
+            normal(1, 1, "a"),
+            normal(1, 2, "b"),
+            normal(1, 3, "c"),
+            normal(1, 4, "rule"),
+            blank(2, 5),
+            normal(2, 6, "d"),
+        ],
+    )
+    .await;
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 6);
+    raft.purge(log_id(1, 4)).await.expect("purge below the end");
+    raft.purge(log_id(2, 6))
+        .await
+        .expect("purge through the end");
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    let mut raft = open_frames(&dir);
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 6);
+    append_flushed(&mut raft, &[blank(3, 7), normal(3, 8, "e")]).await;
+    assert_eq!(
+        raft.frame_store().next_offset_after(7).expect("read"),
+        Some(6)
+    );
+    assert_eq!(
+        raft.frame_store().next_offset_after(8).expect("read"),
+        Some(7)
+    );
+    raft.frame_store().close().await.expect("close");
+}

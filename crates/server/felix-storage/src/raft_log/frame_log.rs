@@ -497,11 +497,15 @@ impl FrameLog {
         let mut sealed = Vec::with_capacity(older.len());
         let mut last: Option<FrameHeader> = None;
         let mut expected: Option<(u64, Offset)> = None;
+        // The rule the last sealed segment's tail leaves for the next.
+        let mut rule: Option<bool> = None;
         for &first in older {
             let (segment, tail) = open_sealed(dir, label, &config, first)?;
             resolve_at(epochs, expected)?;
             follows(label, first, &segment.header, expected, &epochs.known)?;
+            follows_rule(label, first, &segment.header, rule)?;
             expected = Some((segment.next_index, derived(&tail)?));
+            rule = Some(switched_after(&tail));
             last = Some(tail);
             sealed.push(segment);
         }
@@ -517,6 +521,7 @@ impl FrameLog {
         )?;
         resolve_at(epochs, expected)?;
         follows(label, last_first, &scan.header, expected, &epochs.known)?;
+        follows_rule(label, last_first, &scan.header, rule)?;
         underived(label, last_first, &scan)?;
         if let Some(tail) = &scan.torn_tail {
             tracing::warn!(
@@ -1933,6 +1938,25 @@ fn derived(header: &FrameHeader) -> Result<Offset> {
 /// Whether the entry after `header`'s comes after the offset-rule marker.
 pub(crate) fn switched_after(header: &FrameHeader) -> bool {
     header.switched || header.kind == FrameKind::OffsetRule
+}
+
+/// Check that a segment's rule flag is the one the segment before it
+/// leaves: a segment never starts switched below the marker, and nothing
+/// takes the rule back. Past a re-form's gap too, since the base the epoch
+/// continues carries the rule across it.
+fn follows_rule(
+    label: &str,
+    first: u64,
+    header: &FrameSegmentHeader,
+    rule: Option<bool>,
+) -> Result<()> {
+    match rule {
+        Some(rule) if rule != header.switched => Err(refused(format!(
+            "{label}: segment {first} starts switched {}, but the segment before it leaves switched {rule}",
+            header.switched
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Give an offset to every epoch gap whose base ends at `expected`, the

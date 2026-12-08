@@ -63,6 +63,7 @@ impl EntryCodec<Types> for Codec {
     fn encode_data(&self, data: &String) -> io::Result<AppendRecord> {
         let mark = match data.strip_prefix("trim:").and_then(|at| at.parse().ok()) {
             Some(floor) => RecordMark::Trim { floor },
+            None if data == "rule" => RecordMark::OffsetRule,
             None => RecordMark::None,
         };
         let mut record = record(mark, data.as_bytes());

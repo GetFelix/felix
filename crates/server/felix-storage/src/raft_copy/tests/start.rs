@@ -10,7 +10,7 @@ use super::*;
 use crate::disk_log::crash_point;
 use crate::log::ReadRange;
 use crate::raft_log::tests::writes::append_flushed;
-use crate::raft_log::tests::{Codec, Types, log_id, normal};
+use crate::raft_log::tests::{Codec, Types, blank, log_id, normal};
 use crate::raft_log::{LogPoint, RaftLog, held, reserved};
 
 const SPACING: u64 = 4096;
@@ -1541,6 +1541,59 @@ async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     raft.frame_store().close().await.expect("close");
     assert_eq!(on_voter, (8, Some(10)));
     assert_eq!(on_learner, on_voter);
+}
+
+/// **A re-formed voter whose base holds the offset-rule marker starts the
+/// epoch under the rule.** The purged id it writes at the gap's end says so,
+/// so an entry after the gap that holds no record takes no offset, as it
+/// does on every member that read the marker from the log.
+#[tokio::test]
+async fn a_re_formed_voter_over_the_marker_starts_the_epoch_switched() {
+    use crate::log::{AppendRecord, RecordMark};
+    let dir = tempfile::tempdir().expect("dir");
+    let record = |mark| AppendRecord {
+        payload: Bytes::from_static(b"r"),
+        timestamp_micros: 1,
+        mark,
+        publisher: None,
+        headers: None,
+    };
+    let generation = crate::raft_log::generation_of(1).expect("generation");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    log.append_for_tests(
+        0,
+        vec![
+            record(RecordMark::None),
+            record(RecordMark::None),
+            record(RecordMark::OffsetRule),
+            record(RecordMark::None),
+            record(RecordMark::None),
+        ],
+        generation,
+    )
+    .await
+    .expect("entries 0 to 4");
+    log.close().await.expect("close");
+    let lock = crate::disk_log::dir_lock::DirLock::take(dir.path()).expect("lock");
+    crate::raft_copy::start::start_with(
+        dir.path(),
+        &start(Role::Voter),
+        &config(),
+        Some(&CarriesEnd),
+        None,
+        lock,
+    )
+    .await
+    .expect("start");
+    let mut raft = raft_on(dir.path());
+    append_flushed(&mut raft, &[blank(2, 8), normal(2, 9, "next")]).await;
+    let store = raft.frame_store();
+    // The base ends at offset 5; the gap still reserves one offset per
+    // index it skips, so entry 8 starts at 8 and, holding no record, takes
+    // none.
+    assert_eq!(store.next_offset_after(8).expect("end"), Some(8));
+    assert_eq!(store.next_offset_after(9).expect("end"), Some(9));
+    store.close().await.expect("close");
 }
 
 /// **A re-formed voter's first append refuses a purged id that ends the
