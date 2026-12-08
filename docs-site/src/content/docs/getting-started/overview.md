@@ -124,8 +124,7 @@ Configured per stream:
   worthless anyway.
 - **Durable streams** persist every record and replay from any retained
   offset. By default a publish is acknowledged after the write, under the
-  fsync policy. `FELIX_ACK_ON_COMMIT=0` acknowledges when it is queued
-  instead, which is faster but can lose an acknowledged record in a crash. With
+  fsync policy. `FELIX_ACK_ON_COMMIT` does not change that. With
   `consistency: quorum`, the acknowledgement additionally waits until a
   majority of the replica set holds the record, so a failover cannot lose an
   acknowledged write.

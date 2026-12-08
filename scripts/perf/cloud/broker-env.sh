@@ -4,7 +4,7 @@
 #
 #   SESSION=<name> ./broker-env.sh show
 #   SESSION=<name> ./broker-env.sh set FELIX_QUIC_LISTENERS=4 FELIX_STORAGE_IO_URING=0
-#   SESSION=<name> ./broker-env.sh unset FELIX_BROKER_PUB_FLUSH_CONCURRENCY
+#   SESSION=<name> ./broker-env.sh unset FELIX_BROKER_PUB_WORKERS_PER_CONN
 #   SESSION=<name> ./broker-env.sh reset            # back to the calibrated base
 #   SESSION=<name> ./broker-env.sh activate <label> # switch build (see BROKER_LABELS)
 #

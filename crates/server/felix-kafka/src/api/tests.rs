@@ -551,10 +551,20 @@ impl Fixture {
             )
             .await
             .expect("log");
-        let offset = log
-            .append_generation_start(7)
-            .await
-            .expect("generation start");
+        let record = felix_storage::log::AppendRecord {
+            payload: Bytes::copy_from_slice(&7u64.to_be_bytes()),
+            timestamp_micros: felix_broker::append_time_now(),
+            mark: felix_storage::log::RecordMark::GenerationStart,
+            publisher: None,
+            headers: None,
+        };
+        let offset = felix_storage::log::AppendOnlyLog::append(
+            log.disk_log().expect("a record log"),
+            std::slice::from_ref(&record),
+        )
+        .await
+        .expect("generation start")
+        .first_offset;
         // The stream has to learn the offset is taken, or the next publish
         // waits on a commit turn nothing will take.
         self.broker

@@ -144,16 +144,32 @@ async fn a_refused_publish_leaves_no_record_and_no_gap() {
 #[tokio::test]
 async fn a_generation_start_moves_the_expected_offset() {
     let dir = tempfile::tempdir().expect("dir");
-    let (broker, handle) = durable_broker(dir.path()).await;
-    broker
-        .publish_batch_at(&handle, &[Bytes::from_static(b"a")], 0, None)
-        .await
-        .expect("first");
-    let generation_start = broker
-        .append_generation_start("t1", "ns", "match", 0, 2)
+    {
+        let (broker, handle) = durable_broker(dir.path()).await;
+        broker
+            .publish_batch_at(&handle, &[Bytes::from_static(b"a")], 0, None)
+            .await
+            .expect("first");
+    }
+    // The blank entry a new term writes, found by the broker that opens next.
+    let storage = DurableStorage::open(
+        dir.path(),
+        LogConfig {
+            fsync_mode: FsyncMode::OnCommit,
+            preallocate_segments: false,
+            ..LogConfig::default()
+        },
+    )
+    .expect("storage");
+    let log = storage.open_stream("t1", "ns", "match", 0).expect("log");
+    let generation_start = log
+        .append_generation_start_for_tests(2)
         .await
         .expect("generation start");
     assert_eq!(generation_start, 1);
+    drop(log);
+    storage.shutdown().await.expect("shutdown");
+    let (broker, handle) = durable_broker(dir.path()).await;
 
     let refused = broker
         .publish_batch_at(&handle, &[Bytes::from_static(b"b")], 1, None)

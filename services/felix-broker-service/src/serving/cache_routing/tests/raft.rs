@@ -462,12 +462,14 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
         .await;
     let engine = fixture::engine(&shards);
     let ingress = fixture::ingress(&shards);
+    // A refusal must come quickly; the leader's commits later in the test get
+    // the usual bound, since a slow runner's sync can outlast 300 ms.
     let short = Duration::from_millis(300);
     let credential = ForwardCredential::from("");
-    let cache = |request: CacheRequest| {
+    let cache = |request: CacheRequest, wait: Duration| {
         apply_cache_request(
             &broker,
-            (&engine, short),
+            (&engine, wait),
             Some(&ingress),
             None,
             &credential,
@@ -479,10 +481,10 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
             None,
         )
     };
-    let counter = |request: CacheRequest| {
+    let counter = |request: CacheRequest, wait: Duration| {
         apply_counter_op(
             &broker,
-            (&engine, short),
+            (&engine, wait),
             Some(&ingress),
             None,
             &credential,
@@ -497,17 +499,22 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
     for (what, refused) in [
         (
             "put",
-            cache(put_request(Bytes::from_static(b"refused"), None))
+            cache(put_request(Bytes::from_static(b"refused"), None), short)
                 .await
                 .err(),
         ),
-        ("delete", cache(CacheRequest::Delete).await.err()),
-        ("get", cache(CacheRequest::Get).await.err()),
+        ("delete", cache(CacheRequest::Delete, short).await.err()),
+        ("get", cache(CacheRequest::Get, short).await.err()),
         (
             "counter add",
-            counter(CacheRequest::CounterAdd { delta: 7 }).await.err(),
+            counter(CacheRequest::CounterAdd { delta: 7 }, short)
+                .await
+                .err(),
         ),
-        ("counter get", counter(CacheRequest::CounterGet).await.err()),
+        (
+            "counter get",
+            counter(CacheRequest::CounterGet, short).await.err(),
+        ),
     ] {
         let refused = refused.unwrap_or_else(|| panic!("a {what} was served without a leader"));
         let client = ClientError::from_anyhow(&refused);
@@ -530,13 +537,17 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
 
     fixture::take_formed(&shards, assigned).await;
     fixture::until("the term is served", || shards.leading(&key).is_some()).await;
-    let before = cache(CacheRequest::Get).await.expect("a get on the leader");
+    let before = cache(CacheRequest::Get, TIMEOUT)
+        .await
+        .expect("a get on the leader");
     assert_eq!(before.value, None, "a refused put landed");
-    let put = cache(put_request(Bytes::from_static(b"v"), None)).await;
+    let put = cache(put_request(Bytes::from_static(b"v"), None), TIMEOUT).await;
     put.expect("a put on the leader");
-    let got = cache(CacheRequest::Get).await.expect("a get on the leader");
+    let got = cache(CacheRequest::Get, TIMEOUT)
+        .await
+        .expect("a get on the leader");
     assert_eq!(got.value, Some(Bytes::from_static(b"v")));
-    let added = counter(CacheRequest::CounterAdd { delta: 5 }).await;
+    let added = counter(CacheRequest::CounterAdd { delta: 5 }, TIMEOUT).await;
     assert_eq!(
         added.expect("a counter add on the leader"),
         Some(5),

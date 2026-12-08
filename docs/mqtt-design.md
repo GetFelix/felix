@@ -237,8 +237,7 @@ costs:
 
 "When the Felix ack would be sent" means exactly the rules in
 `docs/semantics.md`. On a durable `Leader` stream that is after the leader's
-write under the fsync policy, or on enqueue if the operator set
-`FELIX_ACK_ON_COMMIT=0`. On a `Quorum` stream it is once a majority holds the
+write under the fsync policy. On a `Quorum` stream it is once a majority holds the
 record. The listener waits on the same outcome the Kafka listener's `acks=all`
 waits on, so there is no listener-specific rule to drift.
 

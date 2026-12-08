@@ -760,34 +760,8 @@ impl StreamState {
         self.ring_moved.notify_waiters();
     }
 
-    /// A generation-start record sits at `offset` at the tail, the last of
-    /// `run` in a row. The next publish follows it, and the commit order
-    /// moves past it the way `advance_to` moves it past replicated records,
-    /// but the ring and held batches stay.
-    ///
-    /// The stream's sequence moves past it too, unless batches are held:
-    /// then it stays below them, since it is where readers ended by a move
-    /// resume and the held batches have not reached them yet. The next
-    /// publish moves it past the record.
-    ///
-    /// Only before the leader serves: resetting the commit order under a
-    /// publish in flight would let it jump its turn.
-    pub(crate) fn skip_generation_start(&self, offset: u64, run: u64) {
-        let mut state = self.log_state.lock();
-        let next = offset + 1;
-        if state.next_seq < next {
-            if !self.held.is_busy() {
-                state.forget_view_across(next, run);
-                state.next_seq = next;
-                self.ring_moved.notify_waiters();
-            }
-            self.commit_sequencer.reset(next);
-        }
-        state.generation_start_run = Some((next, run));
-    }
-
     /// Move `next_seq` up to `tail`, the log's end, for a broker about to
-    /// lead the shard, whether or not it writes a generation-start record.
+    /// lead the shard.
     /// The `run` offsets just below `tail` are generation-start or trim
     /// records.
     ///
@@ -798,9 +772,8 @@ impl StreamState {
     /// it to `tail`, which waits until the read bound covers `tail`.
     ///
     /// Skipped while batches are held: they are released in order and pin
-    /// their own offsets. Only before the leader serves, as for
-    /// `skip_generation_start`. Subscribers still registered are ended as
-    /// for a move to `to()`, as in `advance_to`.
+    /// their own offsets. Only before the leader serves. Subscribers still
+    /// registered are ended as for a move to `to()`, as in `advance_to`.
     pub(crate) fn lead_from(&self, tail: u64, run: u64, to: impl FnOnce() -> ShardHandoff) {
         let mut state = self.log_state.lock();
         if state.next_seq >= tail || self.held.is_busy() {

@@ -303,9 +303,12 @@ async fn a_paced_leader_spreads_the_wait_and_keeps_answering() {
         took >= paced * 0.8,
         "{WRITES} writes took {took:.3} s; the leader did not pace them ({paced:.3} s)"
     );
+    // A share of the run rather than a fixed time, so a slow runner slows
+    // both alike. Spread, a write waits about 1/20 of it; one write that took
+    // the backlog's whole wait would take nearly all of it.
     assert!(
-        longest < Duration::from_millis(150),
-        "one write waited {longest:?}"
+        longest.as_secs_f64() < took / 5.0,
+        "one write waited {longest:?}, over 1/5 of the {took:.3} s run"
     );
     assert!(
         core < Duration::from_millis(100),

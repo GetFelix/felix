@@ -14,7 +14,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use crate::cluster::lease::LeaseState;
 use crate::config::BrokerConfig;
 use crate::serving::quic::ClusterContext;
-use crate::test_support::leader::{DURABLE, Leader, NAMESPACE, TENANT};
+use crate::test_support::leader::{EPHEMERAL, Leader, NAMESPACE, TENANT};
 
 use super::*;
 
@@ -32,7 +32,7 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
-        let leader = Leader::start_admitting_every_shard().await;
+        let leader = Leader::start().await;
         let lease = Arc::new(LeaseState::on_tokio_clock(LEASE));
         lease.renew();
         leader.bind_lease(Arc::clone(&lease));
@@ -115,7 +115,7 @@ async fn publish_one(h: &Harness, io: &Io) {
         &io.commit_acks,
         TENANT.to_string(),
         NAMESPACE.to_string(),
-        DURABLE.to_string(),
+        EPHEMERAL.to_string(),
         vec![bytes::Bytes::from_static(b"late")],
         None,
         None,
@@ -150,7 +150,7 @@ async fn publish_batch(h: &Harness, io: &Io) {
         &io.commit_acks,
         TENANT.to_string(),
         NAMESPACE.to_string(),
-        DURABLE.to_string(),
+        EPHEMERAL.to_string(),
         vec![
             bytes::Bytes::from_static(b"one"),
             bytes::Bytes::from_static(b"two"),
@@ -197,7 +197,7 @@ async fn a_publish_admitted_near_lease_expiry_waits_for_the_write() {
 
     h.lapse_then_release().await;
     assert_refused_as_fenced(io.out_rx.recv().await.expect("the worker answers"));
-    assert_eq!(h.leader.tail(DURABLE).await, 0);
+    assert_eq!(h.leader.tail(EPHEMERAL).await, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -215,7 +215,7 @@ async fn a_batch_admitted_near_lease_expiry_waits_for_the_write() {
 
     h.lapse_then_release().await;
     assert_refused_as_fenced(io.out_rx.recv().await.expect("the worker answers"));
-    assert_eq!(h.leader.tail(DURABLE).await, 0);
+    assert_eq!(h.leader.tail(EPHEMERAL).await, 0);
 }
 
 /// With the full lease left the publish is acknowledged on enqueue, and a
@@ -253,5 +253,5 @@ async fn an_acked_publish_the_lease_strands_is_counted() {
         "the dropped acked publish was not counted:\n{}",
         handle.render()
     );
-    assert_eq!(h.leader.tail(DURABLE).await, 0);
+    assert_eq!(h.leader.tail(EPHEMERAL).await, 0);
 }
