@@ -52,8 +52,8 @@
 (*   OffsetNeverReused -- a re-form never gives out again a committed      *)
 (*                        offset that a copy it read held or installed a   *)
 (*                        snapshot or floor for (a history variable).      *)
-(*   MembersAgree, RuleIsPrefixFunction, Monotone, NoOffsetReuse -- with   *)
-(*                        Switch (the offset switch, see below Gap).       *)
+(*   MembersAgree, RuleIsPrefixFunction, Monotone, NoOffsetReuse,          *)
+(*   FreshAboveCommitted -- with Switch (the offset switch, see below Gap).*)
 (*   CatchUpPossible   -- a member behind the leader's purge can install   *)
 (*                        the leader's snapshot. Not safety: a member that *)
 (*                        fails it is stuck until a later purge.           *)
@@ -169,11 +169,12 @@ VARIABLES
               \* once a member installed a snapshot carrying a floor below
               \* its own, and "instMx" once a member installed a snapshot
               \* that such an install rewrote
-    trims, changes, restarts, reforms
+    trims, changes, restarts, reforms,
+    hiOff     \* history, with Switch: the highest offset of a committed record
 
 vars == <<log, commit, leader, live, len, purged, pend, applied, floor, hdr,
           tbl, snap, cpFloor, reused, installed, given, hiFloor, trimF, post,
-          trims, changes, restarts, reforms>>
+          trims, changes, restarts, reforms, hiOff>>
 
 Symm == Permutations(Voters) \cup Permutations(Members \ Voters)
 
@@ -188,7 +189,7 @@ Gap == [kind |-> "gap", f |-> 0, h |-> 0]
 \* index. With it the log also holds the switch's marker and a new
 \* leader's blank entry, and an entry above a marker that holds no record
 \* takes no offset. A re-form's gap keeps one offset per index
-\* (FelixRaftReform.tla checks why), and the switch cfgs do not re-form.
+\* (FelixRaftReform.tla checks why).
 Switch == FALSE
 SwitchOn == TRUE
 SnapDropsRule == FALSE
@@ -208,6 +209,14 @@ OffFrom(o, sw, lo, hi) ==
 \* The offset and the rule of entry i, from the whole log.
 GOff(i) == OffFrom(1, FALSE, 1, i)
 GSw(i) == \E j \in 1..(i - 1) : log[j].kind = "marker"
+
+\* hiOff once the log is committed up to index i (a re-form commits its kept
+\* prefix, whose offsets it does not change).
+HiOffTo(i) ==
+    IF Switch
+    THEN Max({hiOff} \cup {GOff(j) : j \in {k \in (commit + 1)..Min({i, Len(log)}) :
+                                                log[k].kind = "rec"}})
+    ELSE hiOff
 
 \* Records in log[lo..hi].
 Recs(lo, hi) == Cardinality({i \in lo..hi : log[i].kind = "rec"})
@@ -268,6 +277,7 @@ Init ==
     /\ snap = [m \in Members |-> NoSnap]
     /\ cpFloor = 0
     /\ reused = FALSE
+    /\ hiOff = 0
     /\ installed = {}
     /\ given = [m \in Members |-> 0]
     /\ hiFloor = [m \in Members |-> 1]
@@ -291,7 +301,7 @@ Write ==
     /\ post' = IF reforms > 0 THEN post \cup {"write"} \cup Mid("writeMid") ELSE post
     /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor, trimF,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, hiOff>>
 
 \* The leader's retention driver proposes a floor above the floor it has
 \* applied and at most the trim's own offset (proposed.rs allows a floor
@@ -305,7 +315,7 @@ ProposeTrim(f) ==
     /\ post' = post \cup Mid("trimMid")
     /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor,
-                   changes, restarts, reforms>>
+                   changes, restarts, reforms, hiOff>>
 
 \* The leader sends a follower its next entry, which it still holds.
 Replicate(n) ==
@@ -316,7 +326,7 @@ Replicate(n) ==
     /\ given' = [given EXCEPT ![n] = Max({@, Min({len[n] + 1, commit})})]
     /\ UNCHANGED <<log, commit, leader, live, purged, pend, applied, floor, hdr,
                    tbl, snap, cpFloor, reused, installed, hiFloor, trimF, post,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, hiOff>>
 
 \* The leader has purged the follower's next entry: it sends its snapshot.
 \* The member compares against its own log end; with terms, the code must
@@ -350,7 +360,7 @@ Install(n) ==
     /\ post' = post \cup (IF s.floor < floor[n] THEN {"lowInst"} ELSE {})
                     \cup (IF s.mx THEN {"instMx"} ELSE {})
     /\ UNCHANGED <<log, commit, leader, live, cpFloor, reused, trimF,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, hiOff>>
 
 Quorum(i) ==
     LET V == Voters \cap live IN
@@ -361,6 +371,7 @@ Commit(i) ==
     /\ Quorum(i)
     /\ commit' = i
     /\ given' = [m \in Members |-> Max({given[m], Min({len[m], i})})]
+    /\ hiOff' = HiOffTo(i)
     /\ UNCHANGED <<log, leader, live, len, purged, pend, applied, floor, hdr,
                    tbl, snap, cpFloor, reused, installed, hiFloor, trimF, post,
                    trims, changes, restarts, reforms>>
@@ -373,7 +384,7 @@ ProposeMarker ==
     /\ AppendEntry(Marker)
     /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor, trimF, post,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, hiOff>>
 
 \* A leader reports its commit to the control plane.
 ReportFloor ==
@@ -381,7 +392,7 @@ ReportFloor ==
     /\ cpFloor' = commit
     /\ UNCHANGED <<log, commit, leader, live, len, purged, pend, applied, floor,
                    hdr, tbl, snap, reused, installed, given, hiFloor, trimF,
-                   post, trims, changes, restarts, reforms>>
+                   post, trims, changes, restarts, reforms, hiOff>>
 
 \* The tables fold against their own floor. With SnapFloorAtP off they fold
 \* against the member's floor, which an install or restart sets to the
@@ -402,7 +413,7 @@ Apply(m) ==
     /\ post' = IF raise THEN post \cup Mid("raiseMid") ELSE post
     /\ UNCHANGED <<log, commit, leader, live, len, purged, pend, snap, cpFloor,
                    reused, installed, given, trimF, trims, changes,
-                   restarts, reforms>>
+                   restarts, reforms, hiOff>>
 
 \* Where a member may purge to.
 PurgeOK(m, p) ==
@@ -439,7 +450,7 @@ WriteSnap(m, p) ==
     /\ post' = IF ~DropFirst /\ reforms > 0 THEN post \cup {"purge"} ELSE post
     /\ UNCHANGED <<log, commit, leader, live, len, purged, applied, floor, hdr,
                    tbl, cpFloor, reused, installed, given, hiFloor, trimF,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, hiOff>>
 
 \* A purge, step two: drop the log up to p.
 DropLog(m, p) ==
@@ -450,7 +461,7 @@ DropLog(m, p) ==
     /\ post' = IF DropFirst /\ reforms > 0 THEN post \cup {"purge"} ELSE post
     /\ UNCHANGED <<log, commit, leader, live, len, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor, trimF,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, hiOff>>
 
 \* A member restarts: its state machine is its snapshot again, and it
 \* applies its log from there. A durable snapshot above the log's start
@@ -466,7 +477,7 @@ Restart(m) ==
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<log, commit, leader, live, len, purged, snap, cpFloor, reused,
                    installed, given, hiFloor, trimF, post, trims, changes,
-                   reforms>>
+                   reforms, hiOff>>
 
 \* A voter holding the committed log is elected. Entries past its log are
 \* dropped; they were never committed.
@@ -484,7 +495,7 @@ ChangeLeader(n) ==
     /\ changes' = changes + 1
     /\ UNCHANGED <<commit, live, purged, pend, applied, floor, hdr, tbl, snap,
                    cpFloor, reused, installed, given, hiFloor, trimF, post,
-                   trims, restarts, reforms>>
+                   trims, restarts, reforms, hiOff>>
 
 \* What a re-form reads as the last offset a copy vouches for. A floor f
 \* vouches for f itself: the trim that named it is at offset f or above,
@@ -542,6 +553,7 @@ Reform(R, l) ==
                       ELSE snap[m]]
               ELSE snap
     /\ reforms' = reforms + 1
+    /\ hiOff' = HiOffTo(keep)
     /\ UNCHANGED <<pend, tbl, cpFloor, installed, trimF, post, trims, changes,
                    restarts>>
 
@@ -619,6 +631,16 @@ Monotone ==
 NoOffsetReuse ==
     Switch => \A m \in live : \A i, j \in (purged[m] + 1)..len[m] :
         (i < j /\ log[i].kind = "rec" /\ log[j].kind = "rec") => MOff(m, i) # MOff(m, j)
+
+\* A record not yet committed is above every committed record's offset,
+\* across re-forms: the gap keeps one offset per index it pads, and a lost
+\* entry took at most one.
+FreshAboveCommitted ==
+    Switch => \A j \in (commit + 1)..Len(log) : log[j].kind = "rec" => GOff(j) > hiOff
+
+\* Witness: a record is written above a marker after a re-form.
+NeverWritesSwitchedAfterReform ==
+    Switch => ~(reforms > 0 /\ "write" \in post /\ GSw(Len(log) + 1))
 
 \* Witness: a member installs a snapshot taken above a marker.
 NeverInstallsSwitched == Switch => \A m \in installed : ~snap[m].sw

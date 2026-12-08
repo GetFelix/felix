@@ -1296,13 +1296,36 @@ one record need an explicit reservation before they can use this bound.
 | `FelixRaftStreamPurgeMarkerSmall.cfg` | `FelixRaftStreamPurgeSmall.cfg` with the switch and no re-form: a new leader's blank, two markers, a purge, an install and a restart across the marker | pass every invariant and the four above |
 | `FelixRaftStreamPurgeMarkerSnapDropsRule.cfg` | the stream snapshot does not carry the rule | violate `RuleIsPrefixFunction` |
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
+| `FelixRaftStreamPurgeMarkerReform.cfg` | the same with one re-form and no restart: the re-form keeps the leader's log and pads to the base with gap entries | pass, with `FreshAboveCommitted`: a record written later is above every committed one |
+| `FelixRaftStreamPurgeMarkerReachReform.cfg` | witness: a record written above the marker after a re-form | violate `NeverWritesSwitchedAfterReform` |
+| `FelixRaftRestoreMarker.cfg` | `FelixRaftRestoreGap.cfg` with blank entries that take no offset and a snapshot in the copy: the point is an offset, and the cut turns it into an index | pass, with `CutEndsAtPoint` |
+| `FelixRaftRestoreMarkerCutFirst.cfg` | `index_at_point` picks the first entry at the point, cutting the blanks after it | violate `RestoresAtPoint`: a copy whose snapshot covers such a blank is refused |
+| `FelixRaftCondMarkerBatch.cfg` | `FelixRaftCondBatch.cfg` with the switch: the leader's blank, a membership entry and a blanked piece take no offset, and readers go by offset | pass |
+| `FelixRaftCondMarkerBatchPrecondition.cfg` | the same with the precondition, which compares the offset the leader's log ends at | pass |
+| `FelixRaftCondMarkerPair.cfg` | one leader: a record at offset 1, then a batch of two naming 1..2 | pass |
+| `FelixRaftCondMarkerPairOffset.cfg` | the same with each piece decided by its offset alone, as `Command::blank_at` does today | violate `WholeBatchesOnly` |
+
+`index_at_point` takes the last entry that ends at or below the point, so a
+cut keeps the blanks after the last record. Taking the first would refuse a
+copy whose snapshot ends on one of those blanks, though it holds every
+record up to the point.
+
+A conditional batch needs a new rule under the switch. A blanked piece
+takes no offset, so when a batch's first piece misses its offset by one,
+the second piece starts at exactly its own expected offset and is kept:
+part of a batch lands. With the switch a piece past the first is kept only
+right after the kept piece before it (`PieceRule = "run"`).
+
+`FelixRaftSwitch` needs no change: its Raft entries all take one offset,
+and the marker is a Raft entry, so it can only come after the base. Its
+offset-equals-index reading holds up to the marker, and `FelixRaft` checks
+the numbering after it.
 
 #### What it does not cover yet
 
-`FelixRaftCond`, `FelixRaftRestore` and `FelixRaftSwitch` still have the
-offset equal to the index, so `index_at_point` choosing the last entry that
-starts at a point is not checked. `FelixRaftStreamPurge` with the switch
-does not re-form.
+`FelixRaftCond` with the switch starts switched (no marker in the log) and
+checks `Hide = "whole"` and `"none"` only. `FelixRaftRestore` has no other
+leader's entries in the copy, as before.
 
 ### Appends in flight to a follower
 
