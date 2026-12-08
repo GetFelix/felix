@@ -348,13 +348,24 @@ where
                         // carries a stream's base, so that would drop it.
                         match reform_gap(log.dir(), tail, first).await? {
                             GapCheck::Gap => {
+                                // The entries' conditionals were decided at
+                                // the purged id's end. A gap ending anywhere
+                                // else would put them at another offset than
+                                // a learner installing the gap snapshot.
+                                let at = shared.append_offset(first)?;
                                 let after = LogStart {
                                     index: tail,
                                     offset: first_offset(log, tail)?,
                                 };
-                                log.open_gap(first, gap_end_offset(after, first))
-                                    .await
-                                    .map_err(io_error)?
+                                let derived = gap_end_offset(after, first);
+                                if at != derived {
+                                    return Err(invalid(format!(
+                                        "{}: the purged id ends the re-form's gap at offset \
+                                         {at}, but the base ends it at {derived}",
+                                        log.label()
+                                    )));
+                                }
+                                log.open_gap(first, at).await.map_err(io_error)?
                             }
                             GapCheck::Other(Some(first_index))
                                 if first <= first_index && log.base_index() < tail =>

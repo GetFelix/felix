@@ -955,6 +955,28 @@ impl FrameStore {
         log.end_offset_of(index)
     }
 
+    /// The offset of a re-form epoch's first entry, at index `first`, over
+    /// a base whose last entry is `base_last` (`None`: an empty base). The
+    /// re-form's purged id and its gap snapshot both carry this end, so a
+    /// voter and a learner that installs the snapshot start the epoch at
+    /// one offset. `None` when the log no longer holds the base's last entry.
+    pub fn epoch_first_offset(&self, base_last: Option<u64>, first: u64) -> Result<Option<Offset>> {
+        let after = match base_last {
+            Some(last) => match self.end_offset_of(last)? {
+                Some(offset) => LogStart {
+                    index: last + 1,
+                    offset,
+                },
+                None => return Ok(None),
+            },
+            None => LogStart {
+                index: 0,
+                offset: 0,
+            },
+        };
+        Ok(Some(super::frame_log::gap_end_offset(after, first)))
+    }
+
     /// The index of the entry holding `offset`, or of the first entry
     /// after it that holds a record, below the purged id too. The log's
     /// next index when nothing at or past `offset` is held. May read the
@@ -1251,10 +1273,16 @@ impl FrameStore {
 #[cfg(any(test, feature = "fault-injection"))]
 impl FrameStore {
     /// Leave `dir`, a copy no log has open whose last entry is `base_last`,
-    /// as a re-form does: `raft-epoch` names an epoch from `first_index`
-    /// and the purged id is the entry before it. Not an API.
+    /// ending at offset `base_end`, as a re-form does: `raft-epoch` names an
+    /// epoch from `first_index` and the purged id is the entry before it,
+    /// ending where the gap does. Not an API.
     #[doc(hidden)]
-    pub fn re_form_for_tests(dir: &Path, base_last: u64, first_index: u64) -> Result<()> {
+    pub fn re_form_for_tests(
+        dir: &Path,
+        base_last: u64,
+        base_end: Offset,
+        first_index: u64,
+    ) -> Result<()> {
         use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
         epoch_file::store(
             dir,
@@ -1270,14 +1298,12 @@ impl FrameStore {
                 }],
             },
         )?;
-        purged::store(
-            dir,
-            &purged::Purged {
-                index: first_index - 1,
-                generation: 1,
-                end: None,
-            },
-        )?;
+        let after = LogStart {
+            index: base_last + 1,
+            offset: base_end,
+        };
+        let end = super::frame_log::gap_end_offset(after, first_index);
+        purged::store(dir, &purged::Purged::ending_at(first_index - 1, 1, end))?;
         Ok(())
     }
 

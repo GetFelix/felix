@@ -354,7 +354,7 @@ async fn re_formed_with_a_batch(root: &std::path::Path) -> FrameStore {
         .expect("entries 6, 7");
     // A batch entry does not read back yet, so the epoch starts on the
     // open log.
-    FrameStore::re_form_for_tests(log.dir(), 7, 20).expect("re-form");
+    FrameStore::re_form_for_tests(log.dir(), 7, 8, 20).expect("re-form");
     log.open_epoch_for_tests(20).await.expect("epoch start");
     let epoch = vec![record(RecordMark::None), record(RecordMark::None)];
     log.append_for_tests(20, epoch, 2).await.expect("epoch");
@@ -410,7 +410,7 @@ async fn a_restarted_re_formed_voter_finds_its_base_end_and_floor() {
     let mut base = vec![record(RecordMark::None); 8];
     base[4] = record(RecordMark::Trim { floor: 3 });
     log.append_for_tests(0, base, 1).await.expect("base");
-    FrameStore::re_form_for_tests(log.dir(), 7, 20).expect("re-form");
+    FrameStore::re_form_for_tests(log.dir(), 7, 8, 20).expect("re-form");
     log.open_epoch_for_tests(20).await.expect("epoch start");
     log.append_for_tests(20, vec![record(RecordMark::None)], 2)
         .await

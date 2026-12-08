@@ -30,7 +30,7 @@ async fn an_epoch_starts_at_its_bases_end_offset_across_reopens() {
         .await
         .expect("base");
     store.close().await.expect("close");
-    FrameStore::re_form_for_tests(dir.path(), 7, 20).expect("re-form");
+    FrameStore::re_form_for_tests(dir.path(), 7, 7, 20).expect("re-form");
 
     // Reopened before the epoch opens: it waits at the base's end.
     let store = open_store(dir.path(), FsyncMode::OnCommit);

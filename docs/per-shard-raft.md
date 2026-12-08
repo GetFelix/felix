@@ -1003,7 +1003,10 @@ anything past the base is cut, so it never folds an entry the re-form
 drops; a stored snapshot past the base is refused. The state machine is
 deterministic and every voter holds the same base, so every voter stores
 the same state whatever snapshot its fold began from, and a learner that installs it from the leader gets the
-same state.
+same state. The purged id the start writes at the gap's end carries the
+offset the fold carries, both read from where the base ends in the log
+(`FrameStore::epoch_first_offset`), so the voter and that learner start the
+epoch's first entry at the same offset.
 
 **The marks follow the start.** A start can leave a log below its marks: a
 learner empties, a voter cuts what it held past the base. The copy's next
@@ -8110,7 +8113,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:104` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:890` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:876` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

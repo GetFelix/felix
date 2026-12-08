@@ -641,20 +641,15 @@ where
 }
 
 /// Write `dir`'s purged id: the log starts after `index`, whose entry is
-/// of generation `generation`. For a directory no log has open.
+/// of generation `generation` and ends at offset `end`. For a directory no
+/// log has open.
 pub(crate) fn store_purged(
     dir: &std::path::Path,
     index: Offset,
     generation: u64,
+    end: Offset,
 ) -> io::Result<()> {
-    purged::store(
-        dir,
-        &purged::Purged {
-            index,
-            generation,
-            end: None,
-        },
-    )
+    purged::store(dir, &purged::Purged::ending_at(index, generation, end))
 }
 
 /// The index the log in `dir` restarts at after its purged id, if one is

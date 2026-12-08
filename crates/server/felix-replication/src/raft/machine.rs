@@ -691,29 +691,15 @@ async fn fold_through(
 /// as the frame log derives it from the base's end. A member that installs
 /// the gap snapshot and one that keeps the base must agree on it.
 fn gap_end_offset(log: &FrameStore, base: Option<LogPoint>, gap_end: LogPoint) -> io::Result<u64> {
-    let after = match base {
-        Some(base) => felix_storage::raft_log::frame_log::LogStart {
-            index: base.index + 1,
-            offset: log
-                .end_offset_of(base.index)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{}: the log no longer holds the base's last entry {}",
-                        log.label(),
-                        base.index
-                    ))
-                })?,
-        },
-        None => felix_storage::raft_log::frame_log::LogStart {
-            index: 0,
-            offset: 0,
-        },
-    };
-    Ok(felix_storage::raft_log::frame_log::gap_end_offset(
-        after,
-        gap_end.index + 1,
-    ))
+    let base = base.map(|base| base.index);
+    log.epoch_first_offset(base, gap_end.index + 1)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            invalid(format!(
+                "{}: the log no longer holds the base's last entry {base:?}",
+                log.label(),
+            ))
+        })
 }
 
 /// Every change in `[from, tail)` that `keep` takes, in offset order, made

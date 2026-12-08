@@ -188,7 +188,7 @@ async fn a_voter_never_starts_from_a_kept_adopted_base() {
     assert!(err.to_string().contains("adopted base"), "{err}");
     assert_eq!(held::read(dir.path(), "t", SPACING).expect("read"), own);
 
-    crate::raft_log::store_purged(kept.path(), 4, 2).expect("purged");
+    crate::raft_log::store_purged(kept.path(), 4, 2, 5).expect("purged");
     start_copy(dir.path(), &from_kept, &config())
         .await
         .expect("an installed base is copied");
@@ -1423,4 +1423,149 @@ async fn a_frame_log_holds_its_directory_while_open() {
         .close()
         .await
         .expect("close");
+}
+
+/// Reads a snapshot's end from the first 8 bytes of its data.
+fn data_end(data: &[u8]) -> Option<crate::log::Offset> {
+    Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+}
+
+/// Folds a snapshot that carries the gap's end offset in its data, as a
+/// stream group's fold does.
+struct CarriesEnd;
+
+impl crate::raft_copy::GapFold for CarriesEnd {
+    fn fold<'a>(
+        &'a self,
+        _dir: &'a Path,
+        log: &'a crate::raft_log::FrameStore,
+        base: Option<LogPoint>,
+        gap_end: LogPoint,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<crate::raft_log::StoredSnapshot>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let end = log
+                .epoch_first_offset(base.map(|base| base.index), gap_end.index + 1)
+                .map_err(std::io::Error::other)?
+                .expect("the base is held");
+            Ok(crate::raft_log::StoredSnapshot {
+                last: Some(crate::raft_log::SnapshotId {
+                    term: gap_end.term,
+                    index: gap_end.index,
+                }),
+                meta: Bytes::new(),
+                data: Bytes::copy_from_slice(&end.to_be_bytes()),
+            })
+        })
+    }
+}
+
+/// A voter started with a base whose entry 4 holds two records, so the
+/// base ends at index 5 but offset 6 and the gap to index 8 ends at offset
+/// 9. Closed.
+async fn started_over_a_batch(dir: &Path) {
+    use crate::log::{AppendRecord, RecordMark};
+    let record = || AppendRecord {
+        payload: Bytes::from_static(b"r"),
+        timestamp_micros: 1,
+        mark: RecordMark::None,
+        publisher: None,
+        headers: None,
+    };
+    let generation = crate::raft_log::generation_of(1).expect("generation");
+    let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
+    log.append_for_tests(0, vec![record(); 4], generation)
+        .await
+        .expect("entries 0 to 3");
+    log.append_batch_for_tests(4, vec![record(), record()], generation)
+        .await
+        .expect("batch");
+    log.close().await.expect("close");
+    let lock = crate::disk_log::dir_lock::DirLock::take(dir).expect("lock");
+    crate::raft_copy::start::start_with(
+        dir,
+        &start(Role::Voter),
+        &config(),
+        Some(&CarriesEnd),
+        None,
+        lock,
+    )
+    .await
+    .expect("start");
+}
+
+fn raft_on(dir: &Path) -> RaftLog<Types, Codec, crate::raft_log::FrameStore> {
+    let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
+    RaftLog::on_frames(log, Codec, crate::raft_log::TailBudget::process()).expect("a Raft log")
+}
+
+/// **A re-formed voter and a learner that installs its gap snapshot put
+/// the epoch's first entry at one offset.** The base ends at offset 6, so
+/// entry 8 starts at offset 9, not at its index. The voter starts there
+/// from its purged id, the learner from the snapshot's end; a purged id
+/// that said 8 would decide the voter's conditionals at another offset than
+/// the learner's.
+#[tokio::test]
+async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
+    let voter = tempfile::tempdir().expect("voter");
+    started_over_a_batch(voter.path()).await;
+    let snapshot = crate::raft_log::snapshot::read(voter.path())
+        .expect("read")
+        .expect("a snapshot");
+    assert_eq!(data_end(&snapshot.data), Some(9));
+    let mut raft = raft_on(voter.path());
+    append_flushed(&mut raft, &[normal(2, 8, "next")]).await;
+    let on_voter = (
+        raft.frame_store().index_at_offset(9).expect("at 9"),
+        raft.frame_store().next_offset_after(8).expect("end"),
+    );
+    raft.frame_store().close().await.expect("close");
+
+    let learner = tempfile::tempdir().expect("learner");
+    let mut raft = raft_on(learner.path());
+    let snapshots = crate::raft_log::SnapshotStore::open_reading_ends(learner.path(), data_end)
+        .expect("snapshots");
+    raft.purge_within(&snapshots).expect("nothing purged");
+    assert!(snapshots.install(snapshot).await.expect("install"));
+    raft.purge(log_id(1, 7)).await.expect("purge");
+    append_flushed(&mut raft, &[normal(2, 8, "next")]).await;
+    let on_learner = (
+        raft.frame_store().index_at_offset(9).expect("at 9"),
+        raft.frame_store().next_offset_after(8).expect("end"),
+    );
+    raft.frame_store().close().await.expect("close");
+    assert_eq!(on_voter, (8, Some(10)));
+    assert_eq!(on_learner, on_voter);
+}
+
+/// **A re-formed voter's first append refuses a purged id that ends the
+/// gap anywhere but where the base does, before it opens the gap.** Its
+/// conditionals are decided at the purged id's end, so opening the gap at
+/// the base's end would put them at one offset and the entries at another.
+#[tokio::test]
+async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    started_over_a_batch(dir.path()).await;
+    let generation = crate::raft_log::generation_of(1).expect("generation");
+    crate::raft_log::store_purged(dir.path(), 7, generation, 8).expect("purged");
+    let mut raft = raft_on(dir.path());
+    let refused = crate::raft_log::tests::writes::append(&mut raft, &[normal(2, 8, "next")])
+        .await
+        .map(drop)
+        .expect_err("the gap ends at 9, the purged id at 8");
+    assert!(
+        refused.to_string().contains("ends the re-form's gap"),
+        "{refused}"
+    );
+    // Refused before the gap opens: the log still ends at the base.
+    assert_eq!(
+        crate::raft_log::RaftStore::tail_offset_now(raft.frame_store()),
+        6
+    );
+    raft.frame_store().close().await.expect("close");
 }

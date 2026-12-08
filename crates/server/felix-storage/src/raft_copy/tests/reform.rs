@@ -382,7 +382,7 @@ async fn started(extra: &[(u64, u64)]) -> TempDir {
     entries.extend(extra.iter().map(|&(term, index)| normal(term, index, "x")));
     append_flushed(&mut raft, &entries).await;
     raft.frame_store().close().await.expect("close");
-    crate::raft_log::store_purged(dir.path(), 7, crate::raft_log::generation_of(1).unwrap())
+    crate::raft_log::store_purged(dir.path(), 7, crate::raft_log::generation_of(1).unwrap(), 8)
         .expect("purged");
     let file = EpochFile {
         incarnation: 1,
@@ -509,7 +509,7 @@ async fn a_survey_reads_an_adopted_base_no_install_purged_over_as_blank() {
     assert_eq!((read.last, read.purged, read.committed), (None, None, None));
     assert_eq!(read.terms, BTreeMap::from([(0, None), (5, None)]));
 
-    crate::raft_log::store_purged(dir.path(), 2, crate::raft_log::generation_of(1).unwrap())
+    crate::raft_log::store_purged(dir.path(), 2, crate::raft_log::generation_of(1).unwrap(), 3)
         .expect("purged");
     let read = read_copy(dir.path(), SPACING, &probes).expect("read");
     assert_eq!(read.last, Some(LogPoint { term: 1, index: 5 }));

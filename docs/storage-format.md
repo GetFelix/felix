@@ -1550,6 +1550,11 @@ refused, and a build that predates version 2 refuses the file. The end
 comes from the log while it holds the entry, and otherwise from the
 stored snapshot when the snapshot ends at that entry: a stream group's
 snapshot carries its end in the `FLSO` layout (`raft_snapshot_offsets`).
+A re-formed voter's start writes the purged id at the gap's end with the
+offset its gap snapshot carries, both derived from where the base ends in
+the log, so the voter's first append and a learner that installs the
+snapshot put the epoch's first entry at one offset. That append refuses a
+purged id whose end is not where the base's end puts the gap's end.
 
 Written through a temporary, an fsync, a rename and a directory sync, before
 the purge deletes any segment. A purge that ends inside the log returns once
