@@ -94,6 +94,70 @@ impl EpochStart {
     }
 }
 
+/// A re-form epoch as the copy's `raft-epoch` file names it, by index: its
+/// base ends at index `after` and its first entry is at index `first`. The
+/// offsets come from the log, which alone knows where the base ends, so
+/// every member that holds the base derives the same [`EpochStart`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochGap {
+    pub after: u64,
+    pub first: u64,
+}
+
+impl EpochGap {
+    /// The epoch's start once its base is known to end at offset `after`.
+    pub fn at(&self, after: Offset) -> EpochStart {
+        let after = LogStart {
+            index: self.after,
+            offset: after,
+        };
+        EpochStart {
+            after,
+            first: LogStart {
+                index: self.first,
+                offset: gap_end_offset(after, self.first),
+            },
+        }
+    }
+}
+
+/// The base offset of a re-form epoch's first entry, at index `first`,
+/// when its base ends at `after`. Each index of the gap takes one offset,
+/// as an entry that holds no record still does. The gap snapshot carries
+/// the same offset, so a member that installs it and one that keeps the
+/// base agree.
+pub fn gap_end_offset(after: LogStart, first: u64) -> Offset {
+    after
+        .offset
+        .saturating_add(first.saturating_sub(after.index))
+}
+
+/// The epochs a log opens with: some named with their offsets, the rest by
+/// index until the open finds where their base ends.
+struct Epochs {
+    known: Vec<EpochStart>,
+    gaps: Vec<EpochGap>,
+}
+
+impl Epochs {
+    /// Give an offset to every gap whose base ends at `next`.
+    fn resolve(&mut self, next: LogStart) -> Result<()> {
+        let mut i = 0;
+        while i < self.gaps.len() {
+            if self.gaps[i].after == next.index {
+                let epoch = self.gaps.remove(i).at(next.offset);
+                epoch.check().map_err(StorageError::Unsupported)?;
+                if !self.known.contains(&epoch) {
+                    self.known.push(epoch);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The last entry a log holds: its index and generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastEntry {
@@ -288,8 +352,50 @@ impl FrameLog {
         purged: Option<u64>,
         epochs: &[EpochStart],
     ) -> Result<Self> {
-        for epoch in epochs {
+        let epochs = Epochs {
+            known: epochs.to_vec(),
+            gaps: Vec::new(),
+        };
+        Self::open_epochs(dir, label, config, start, purged, epochs)
+    }
+
+    /// [`Self::open`] with the epochs named by index, as the copy's
+    /// `raft-epoch` file names them. Each takes its offsets from where the
+    /// log finds its base ending (see [`gap_end_offset`]); one whose base
+    /// the log no longer holds and does not end at is dropped, since no
+    /// segment the log keeps or writes can start at it.
+    pub fn open_with_gaps(
+        dir: &Path,
+        label: &str,
+        config: FrameLogConfig,
+        start: LogStart,
+        purged: Option<u64>,
+        gaps: &[EpochGap],
+    ) -> Result<Self> {
+        let epochs = Epochs {
+            known: Vec::new(),
+            gaps: gaps.to_vec(),
+        };
+        Self::open_epochs(dir, label, config, start, purged, epochs)
+    }
+
+    fn open_epochs(
+        dir: &Path,
+        label: &str,
+        config: FrameLogConfig,
+        start: LogStart,
+        purged: Option<u64>,
+        mut epochs: Epochs,
+    ) -> Result<Self> {
+        for epoch in &epochs.known {
             epoch.check().map_err(StorageError::Unsupported)?;
+        }
+        for gap in &epochs.gaps {
+            if gap.first <= gap.after {
+                return Err(StorageError::Unsupported(
+                    "an epoch must start past its base's end",
+                ));
+            }
         }
         // Before the provisional files are settled: one is judged against
         // the newest segment that holds frames, not one a crash left
@@ -309,9 +415,9 @@ impl FrameLog {
         // A purged id just before an epoch's first entry is the epoch's
         // start, not a purge: the base below it stays, as the start left it.
         let starts_epoch = |purged: u64| {
-            epochs
-                .iter()
-                .any(|epoch| epoch.first.index == purged.saturating_add(1))
+            let first = purged.saturating_add(1);
+            epochs.known.iter().any(|epoch| epoch.first.index == first)
+                || epochs.gaps.iter().any(|gap| gap.first == first)
         };
         if let Some(purged) = purged.filter(|&purged| !starts_epoch(purged)) {
             while firsts.len() > 1 && firsts[1] <= purged.saturating_add(1) {
@@ -322,11 +428,18 @@ impl FrameLog {
         let Some((&last_first, older)) = firsts.split_last() else {
             let active = create_segment(dir, &config, start)?;
             let mut log = Self::with(dir, label, config, Vec::new(), active, purged)?;
-            log.epochs = epochs.to_vec();
+            epochs.resolve(start)?;
+            log.epochs = epochs.known;
             log.provisional = provisional;
             return Ok(log);
         };
-        let mut log = Self::recover(dir, label, config, last_first, older, purged, epochs)?;
+        let mut log = Self::recover(dir, label, config, last_first, older, purged, &mut epochs)?;
+        // A base that ends where the log does: its epoch is still to open.
+        epochs.resolve(LogStart {
+            index: log.next_index(),
+            offset: log.next_offset,
+        })?;
+        log.epochs = epochs.known;
         log.provisional = provisional;
         if purged.is_some_and(|purged| purged >= log.next_index())
             && purged
@@ -345,7 +458,7 @@ impl FrameLog {
         last_first: u64,
         older: &[u64],
         purged: Option<u64>,
-        epochs: &[EpochStart],
+        epochs: &mut Epochs,
     ) -> Result<Self> {
         let mark = mark::load(dir);
         let mut sealed = Vec::with_capacity(older.len());
@@ -353,7 +466,8 @@ impl FrameLog {
         let mut expected: Option<(u64, Offset)> = None;
         for &first in older {
             let (segment, tail) = open_sealed(dir, label, &config, first)?;
-            follows(label, first, &segment.header, expected, epochs)?;
+            resolve_at(epochs, expected)?;
+            follows(label, first, &segment.header, expected, &epochs.known)?;
             expected = Some((segment.next_index, derived(&tail)?));
             last = Some(tail);
             sealed.push(segment);
@@ -368,7 +482,8 @@ impl FrameLog {
                 unsynced_from: mark::unsynced_from(mark, last_first),
             },
         )?;
-        follows(label, last_first, &scan.header, expected, epochs)?;
+        resolve_at(epochs, expected)?;
+        follows(label, last_first, &scan.header, expected, &epochs.known)?;
         underived(label, last_first, &scan)?;
         if let Some(tail) = &scan.torn_tail {
             tracing::warn!(
@@ -391,7 +506,6 @@ impl FrameLog {
             &config,
         );
         let mut log = Self::with(dir, label, config, sealed, active, purged)?;
-        log.epochs = epochs.to_vec();
         log.last = last.map(last_entry);
         log.next_offset = match last {
             Some(h) if h.index + 1 == log.active.next_index() => derived(&h)?,
@@ -1228,18 +1342,22 @@ impl FrameLog {
     }
 
     /// Where the oldest segment would start after [`Self::purge_through`]
-    /// `index`, which removes nothing yet.
-    pub fn oldest_after_purge(&self, index: u64) -> u64 {
-        let firsts: Vec<u64> = self
+    /// `index`, which removes nothing yet: its first index and base offset.
+    pub fn oldest_after_purge(&self, index: u64) -> LogStart {
+        let firsts: Vec<LogStart> = self
             .sealed
             .iter()
-            .map(|s| s.header.first_index)
-            .chain([self.active.header().first_index])
+            .map(|s| &s.header)
+            .chain([self.active.header()])
+            .map(|header| LogStart {
+                index: header.first_index,
+                offset: header.base_offset,
+            })
             .collect();
         firsts
             .windows(2)
-            .find(|pair| pair[1] > index.saturating_add(1))
-            .map_or(self.active.header().first_index, |pair| pair[0])
+            .find(|pair| pair[1].index > index.saturating_add(1))
+            .map_or(firsts[firsts.len() - 1], |pair| pair[0])
     }
 
     /// Every sealed segment, oldest first, as the index after its last
@@ -1722,6 +1840,15 @@ fn derived(header: &FrameHeader) -> Result<Offset> {
     offset_after(header.base_offset, header.count).ok_or(StorageError::Unsupported(
         "frame offsets run past the largest offset",
     ))
+}
+
+/// Give an offset to every epoch gap whose base ends at `expected`, the
+/// end of the segment before the next one checked.
+fn resolve_at(epochs: &mut Epochs, expected: Option<(u64, Offset)>) -> Result<()> {
+    match expected {
+        Some((index, offset)) => epochs.resolve(LogStart { index, offset }),
+        None => Ok(()),
+    }
 }
 
 /// Check that a segment starts where the one before it ends, in index and

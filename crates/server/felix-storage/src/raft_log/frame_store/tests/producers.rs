@@ -168,3 +168,50 @@ async fn an_installed_snapshot_carries_its_cuts() {
     assert_eq!(copy.producer_sequence(9, 1), ProducerSequence::Expired);
     assert_eq!(copy.forgotten_cuts_from(5).await.expect("cuts"), cuts);
 }
+
+/// **A purge and a reopen prune the producer table at the oldest offset.**
+/// Indexes run ten ahead of offsets here, and batch 1, cut, sits at
+/// offsets 40 and 41 in the segment the purge keeps. Pruned at that
+/// segment's first index, which is past 40, the table would set aside as
+/// forgotten a batch whose records it still holds.
+#[tokio::test]
+async fn the_producer_table_is_pruned_at_the_oldest_offset() {
+    let blank = |count| {
+        (0..count)
+            .map(|_| AppendRecord {
+                payload: bytes::Bytes::from_static(b"x"),
+                timestamp_micros: 0,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store.reset_to_at_for_tests(10, 0).await.expect("reset");
+    store
+        .append_for_tests(10, blank(40), 1)
+        .await
+        .expect("below");
+    let batch = vec![piece(1, 0, 3, "c"), piece(1, 1, 3, "d")];
+    store.append_for_tests(50, batch, 1).await.expect("batch");
+    store
+        .append_for_tests(52, blank(20), 1)
+        .await
+        .expect("above");
+    let before = answers(&store);
+    assert!(before[1].1.is_some());
+    store.trim_before(50).await.expect("purge");
+    let (index, offset) = (RaftStore::base_index(&store), store.base_offset());
+    assert!(
+        offset <= 40 && index > 40,
+        "the kept segment starts at index {index}, offset {offset}"
+    );
+    assert_eq!(answers(&store), before, "after the purge");
+    store.close().await.expect("close");
+
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    assert_eq!(answers(&store), before, "after a reopen");
+    store.close().await.expect("close");
+}

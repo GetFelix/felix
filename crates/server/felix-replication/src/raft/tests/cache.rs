@@ -1940,6 +1940,7 @@ async fn gap_snapshots(
             voters,
             Some(base),
             gap_end,
+            false,
         )
         .await
         .unwrap_or_else(|err| panic!("{broker}: {err}"));
@@ -2045,6 +2046,7 @@ async fn a_re_forms_gap_snapshot_folds_the_cache_through_the_base() {
         &voters,
         Some(below),
         gap_end,
+        false,
     )
     .await;
     assert!(refused.is_err(), "folded below its snapshot");

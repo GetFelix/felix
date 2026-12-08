@@ -1090,8 +1090,13 @@ async fn a_reset_cut_short_is_finished_at_open(rounds: usize, interrupted: Inter
         assert_eq!(sender.roll_now().await.expect("roll"), base);
         assert_eq!(saved(&sender_dir).1, base);
     }
-    crate::raft_log::store_purged(sender_dir.path(), tail, sender.accepted_generation())
-        .expect("store purged");
+    crate::raft_log::store_purged(
+        sender_dir.path(),
+        tail,
+        sender.accepted_generation(),
+        tail + 1,
+    )
+    .expect("store purged");
     // The pending-rewind marker's store and the offload step come first.
     let stop = match interrupted {
         Interrupted::BeforeReset => None,

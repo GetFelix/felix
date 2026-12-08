@@ -259,6 +259,11 @@ impl StagedSnapshot {
         drop(self.reading.take());
         let shared = Arc::clone(&self.shared);
         let last = self.last;
+        // Where the data starts in the file, and how much of it a
+        // `SnapshotEnd` is shown.
+        let meta_len = u32::from_be_bytes(self.header[24..28].try_into().expect("4 bytes"));
+        let data_at = HEADER_LEN as u64 + u64::from(meta_len);
+        let prefix_len = self.data_len.min(super::SNAPSHOT_END_PREFIX as u64) as usize;
         let slot = self.slot.take();
         // From here the closure owns the file and the slot: dropped while it
         // runs, this neither deletes the file under the rename nor lets the
@@ -278,11 +283,15 @@ impl StagedSnapshot {
                 }
                 let step = || crash_point::reached(&shared.dir);
                 step()?;
+                let prefix = match shared.ends {
+                    Some(_) => data_prefix(&shared.dir.join(RECEIVE_NAME), data_at, prefix_len)?,
+                    None => Vec::new(),
+                };
                 crate::fs::rename(shared.dir.join(RECEIVE_NAME), shared.dir.join(FILE_NAME))?;
                 step()?;
                 crate::io::sync_dir(&shared.dir)?;
                 *stored = Some(last);
-                *shared.covered.lock() = last;
+                *shared.covered.lock() = shared.covering(last, &prefix);
                 Ok(true)
             })();
             if !matches!(renamed, Ok(true)) {
@@ -440,4 +449,14 @@ fn closed(dir: &Path) -> io::Error {
 /// A blocking call that panicked took the file with it.
 fn broken() -> io::Error {
     io::Error::other("the snapshot file was lost to a failed write")
+}
+
+/// `len` bytes of the file at `path` from `at`: the head of a received
+/// snapshot's data.
+fn data_prefix(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut file = crate::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(at))?;
+    let mut out = vec![0; len];
+    file.read_exact(&mut out)?;
+    Ok(out)
 }

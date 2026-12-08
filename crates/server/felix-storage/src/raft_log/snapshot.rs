@@ -47,6 +47,16 @@ pub struct SnapshotId {
     pub index: Offset,
 }
 
+/// Reads the offset after a snapshot's last entry from the first
+/// [`SNAPSHOT_END_PREFIX`] bytes of its data (fewer when the data is
+/// shorter), `None` when the data carries none. The group that writes the
+/// data knows its layout; a store opened without one counts an entry as one
+/// offset.
+pub type SnapshotEnd = fn(&[u8]) -> Option<Offset>;
+
+/// How much of a snapshot's data a [`SnapshotEnd`] is shown.
+pub const SNAPSHOT_END_PREFIX: usize = 16;
+
 /// A snapshot as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredSnapshot {
@@ -109,9 +119,11 @@ struct Shared {
     /// Whether a snapshot is stored, and the last entry it covers. Held
     /// across a write, so two installs do not interleave.
     stored: parking_lot::Mutex<Option<Option<SnapshotId>>>,
-    /// The last entry the stored snapshot covers, behind a lock that is never
-    /// held across I/O. A purge reads it on a runtime worker.
-    covered: parking_lot::Mutex<Option<SnapshotId>>,
+    /// The last entry the stored snapshot covers and the offset after it
+    /// when the data says, behind a lock that is never held across I/O. A
+    /// purge reads it on a runtime worker.
+    covered: parking_lot::Mutex<Option<(SnapshotId, Option<Offset>)>>,
+    ends: Option<SnapshotEnd>,
     /// Set under `stored`, so an install either finishes before the close
     /// or is refused.
     closed: std::sync::atomic::AtomicBool,
@@ -132,6 +144,17 @@ struct Shared {
 }
 
 impl Shared {
+    /// What `covered` holds for a stored snapshot of `last` whose data
+    /// starts with `data`.
+    fn covering(
+        &self,
+        last: Option<SnapshotId>,
+        data: &[u8],
+    ) -> Option<(SnapshotId, Option<Offset>)> {
+        let end = self.ends.and_then(|ends| ends(prefix(data)));
+        last.map(|last| (last, end))
+    }
+
     /// Wait at a test's gate, if one is set. Nothing outside tests.
     fn pass_gate(&self) {
         #[cfg(test)]
@@ -149,14 +172,30 @@ impl SnapshotStore {
     /// temporary or a partly received snapshot a crash left is deleted;
     /// neither is ever read.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
-        let dir = dir.into();
-        let stored = read(&dir)?.map(|snapshot| snapshot.last);
+        Self::open_inner(dir.into(), None)
+    }
+
+    /// [`Self::open`] for a group whose snapshot data may carry the offset
+    /// after its last entry, read with `ends`. A log purged through the
+    /// snapshot's entry restarts there.
+    pub fn open_reading_ends(dir: impl Into<PathBuf>, ends: SnapshotEnd) -> io::Result<Self> {
+        Self::open_inner(dir.into(), Some(ends))
+    }
+
+    fn open_inner(dir: PathBuf, ends: Option<SnapshotEnd>) -> io::Result<Self> {
+        let snapshot = read(&dir)?;
+        let covered = snapshot.as_ref().and_then(|snapshot| {
+            let end = ends.and_then(|ends| ends(prefix(&snapshot.data)));
+            snapshot.last.map(|last| (last, end))
+        });
+        let stored = snapshot.map(|snapshot| snapshot.last);
         state_file::remove_temporary(&dir, FILE_NAME)?;
         staged::remove_leftover(&dir)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 dir,
-                covered: parking_lot::Mutex::new(stored.flatten()),
+                covered: parking_lot::Mutex::new(covered),
+                ends,
                 stored: parking_lot::Mutex::new(stored),
                 closed: std::sync::atomic::AtomicBool::new(false),
                 keep_alive: parking_lot::Mutex::new(None),
@@ -254,7 +293,16 @@ impl SnapshotStore {
     /// The last entry the stored snapshot covers, or `None` when there is
     /// no snapshot or it covers nothing.
     pub fn covers(&self) -> Option<SnapshotId> {
-        *self.shared.covered.lock()
+        self.shared.covered.lock().map(|(last, _)| last)
+    }
+
+    /// [`Self::covers`] with the offset after that entry: what the data
+    /// carries, else its index plus one.
+    pub fn covered_end(&self) -> Option<(SnapshotId, Offset)> {
+        self.shared
+            .covered
+            .lock()
+            .map(|(last, end)| (last, end.unwrap_or(last.index.saturating_add(1))))
     }
 
     /// Take the lock an install or a read holds across its file I/O.
@@ -297,12 +345,17 @@ impl SnapshotStore {
                 &[&header, &snapshot.meta, &snapshot.data],
             )?;
             *stored = Some(snapshot.last);
-            *shared.covered.lock() = snapshot.last;
+            *shared.covered.lock() = shared.covering(snapshot.last, &snapshot.data);
             Ok(true)
         })
         .await
         .map_err(io::Error::other)?
     }
+}
+
+/// What a [`SnapshotEnd`] is shown of `data`.
+fn prefix(data: &[u8]) -> &[u8] {
+    &data[..data.len().min(SNAPSHOT_END_PREFIX)]
 }
 
 /// Replace the snapshot in `dir`, which no store has open, with `snapshot`.

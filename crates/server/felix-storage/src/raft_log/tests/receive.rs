@@ -465,3 +465,38 @@ async fn a_stored_snapshot_of_the_wrong_length_does_not_open() {
     let err = store.open_current().await.expect_err("a cut header");
     assert!(err.to_string().contains("does not decode"), "{err}");
 }
+
+/// A store that reads ends finds a snapshot's end in its first data bytes,
+/// whether the snapshot was installed, received in small pieces, or found
+/// at open. One opened without a reader counts one offset per entry.
+#[tokio::test]
+async fn a_snapshot_end_is_read_however_the_snapshot_arrived() {
+    fn ends(data: &[u8]) -> Option<crate::log::Offset> {
+        Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+    }
+    let sent = StoredSnapshot {
+        last: Some(SnapshotId { term: 2, index: 9 }),
+        meta: Bytes::new(),
+        data: Bytes::copy_from_slice(&[&30u64.to_be_bytes()[..], b"and the rest"].concat()),
+    };
+    let end = Some((SnapshotId { term: 2, index: 9 }, 30));
+
+    let received = tempdir().expect("dir");
+    let store = SnapshotStore::open_reading_ends(received.path(), ends).expect("open");
+    let mut staged = stage(&store, &sent).await;
+    assert_eq!(staged.read().await.expect("read"), sent);
+    assert!(staged.commit().await.expect("commit"));
+    assert_eq!(store.covered_end(), end);
+    let reopened = SnapshotStore::open_reading_ends(received.path(), ends).expect("open");
+    assert_eq!(reopened.covered_end(), end);
+    let plain = SnapshotStore::open(received.path()).expect("open");
+    assert_eq!(
+        plain.covered_end(),
+        Some((SnapshotId { term: 2, index: 9 }, 10))
+    );
+
+    let installed = tempdir().expect("dir");
+    let store = SnapshotStore::open_reading_ends(installed.path(), ends).expect("open");
+    assert!(store.install(sent).await.expect("install"));
+    assert_eq!(store.covered_end(), end);
+}

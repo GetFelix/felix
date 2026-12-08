@@ -516,8 +516,11 @@ pub(super) async fn start_with(
     }
     // After the floor is raised, so a stream snapshot carries it to a
     // learner that installs from this voter.
-    let folded = match (start.role, gap_end, fold) {
-        (Role::Voter, Some(index), Some(fold)) => {
+    // The purged id carries the offset the fold's snapshot carries for the
+    // gap's end, both read from this log, so the voter's first append and
+    // a learner that installs the snapshot start the epoch at one offset.
+    let (folded, gap_end_at) = match (start.role, gap_end) {
+        (Role::Voter, Some(index)) => {
             let term = base.base_last.map_or(0, |last| last.term);
             let at = LogPoint { term, index };
             let base_last = base.base_last.map(|last| LogPoint {
@@ -525,18 +528,29 @@ pub(super) async fn start_with(
                 index: last.index,
             });
             let log = open_under(dir, &label, config, lock)?;
-            let folded = fold.fold(dir, &log, base_last, at).await;
+            let end = log.epoch_first_offset(base_last.map(|last| last.index), index + 1);
+            let folded = match fold {
+                Some(fold) => Some(fold.fold(dir, &log, base_last, at).await),
+                None => None,
+            };
             lock = close_keeping(&log, dir).await?;
-            let folded = folded?;
-            if folded.last != Some(SnapshotId { term, index }) {
+            let end = end.map_err(io::Error::other)?.ok_or_else(|| {
+                invalid(format!(
+                    "{label}: the log no longer holds the base's last entry {base_last:?}"
+                ))
+            })?;
+            let folded = folded.transpose()?;
+            if let Some(folded) = &folded
+                && folded.last != Some(SnapshotId { term, index })
+            {
                 return Err(invalid(format!(
                     "{label}: the snapshot folded for the gap's end {index} is at {:?}",
                     folded.last
                 )));
             }
-            Some(folded)
+            (folded, Some(end))
         }
-        _ => None,
+        _ => (None, None),
     };
     // Before the purged id: a purged id at the gap's end reads as the base
     // only under the epoch that made the gap.
@@ -544,6 +558,7 @@ pub(super) async fn start_with(
     step()?;
     if start.role == Role::Voter
         && let Some(index) = gap_end
+        && let Some(end) = gap_end_at
     {
         let term = base.base_last.map_or(0, |last| last.term);
         let generation = crate::raft_log::generation_of(term)?;
@@ -556,7 +571,7 @@ pub(super) async fn start_with(
             }),
         )?;
         step()?;
-        crate::raft_log::store_purged(dir, index, generation)?;
+        crate::raft_log::store_purged(dir, index, generation, end)?;
         step()?;
         super::commit_id::store(dir, base.first_index, generation)?;
         step()?;

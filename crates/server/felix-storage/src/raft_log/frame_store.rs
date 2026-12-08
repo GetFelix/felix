@@ -31,8 +31,7 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_from_record, frame_ref, records_from_frame};
 use super::frame_log::{
-    EpochStart, FrameLog, FrameLogConfig, LogStart, OffsetRuns, Wrote, offset_after,
-    remove_segments,
+    EpochGap, FrameLog, FrameLogConfig, LogStart, OffsetRuns, Wrote, offset_after, remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
@@ -436,18 +435,26 @@ impl FrameStore {
         // Keeps a failure an earlier open here saw: nothing in this open
         // rewrites what it may have dropped, as a record log's does.
         let tracked = crate::io::track_dir_syncs(dir, true);
-        let purged = purged::load(dir)?.map(|purged| purged.index);
+        let purged = purged::load(dir)?;
         let epochs = epochs(dir)?;
-        let start = purged.map_or(0, |purged| purged.saturating_add(1));
-        let start = LogStart {
-            index: start,
-            offset: start,
-        };
+        // A log with nothing above the purged id starts where that entry
+        // ends.
+        let start = purged.map_or(
+            LogStart {
+                index: 0,
+                offset: 0,
+            },
+            |purged| LogStart {
+                index: purged.index.saturating_add(1),
+                offset: purged.end(),
+            },
+        );
+        let purged = purged.map(|purged| purged.index);
         // Opened as if nothing were purged, so the open neither removes the
         // segments below the purged id nor restarts past it: the Raft log
         // above decides that on its next purge or append, as it does over
         // a record log (see `removal.rs`).
-        let mut log = FrameLog::open(dir, label, config.frames, start, None, &epochs)?;
+        let mut log = FrameLog::open_with_gaps(dir, label, config.frames, start, None, &epochs)?;
         if let Some(purged) = purged {
             log.hide_through(purged);
         }
@@ -600,8 +607,50 @@ impl FrameStore {
 
 /// Cutting a copy back to a backup point, offline.
 impl FrameStore {
-    /// Cut the log back to `point`, an index, and save `point` as one past
-    /// the committed index, raised or lowered: a restore goes back in time
+    /// The index of the entry that starts at offset `point`, or the log's
+    /// next index when the log ends at `point`: where a backup point, which
+    /// names an offset, cuts this log. Refused with
+    /// [`StorageError::OutsideLog`] when the log ends before `point` or
+    /// begins after it, and when `point` is inside an entry or in a
+    /// re-form's gap, since no cut can end there.
+    pub(crate) fn index_at_point(&self, point: Offset) -> Result<u64> {
+        let log = self.inner.log.read();
+        let (base, tail) = (log.oldest_offset(), log.next_offset());
+        if point > tail || point < base {
+            return Err(StorageError::OutsideLog {
+                offset: point,
+                base,
+                tail,
+            });
+        }
+        if point == tail {
+            return Ok(log.next_index());
+        }
+        let index = first_index_at(&log, point)?;
+        // An epoch's first entry sits above a re-form gap, where no entry
+        // ends: it starts at the epoch's first offset, as the log's first
+        // entry starts at its base.
+        let starts = match index.checked_sub(1) {
+            Some(below) if below >= log.oldest_index() => match log.end_offset_of(below)? {
+                Some(end) => Some(end),
+                None => log.offset_at(index)?,
+            },
+            _ => Some(base),
+        };
+        if starts != Some(point) {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{}: offset {point} is not where an entry starts, so no cut can end there",
+                    self.inner.label
+                ),
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Cut the log back to `point`, an index (see [`Self::index_at_point`]),
+    /// and save `point` as one past the committed index, raised or lowered: a restore goes back in time
     /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
     /// ends before `point` or begins after it, and with nothing written
     /// unless the entry below `point` was written by `generation`. `purged`
@@ -610,7 +659,7 @@ impl FrameStore {
     /// a no-op.
     pub(crate) async fn restore_to(
         &self,
-        point: Offset,
+        point: u64,
         generation: Option<u64>,
         purged: Option<u64>,
     ) -> Result<()> {
@@ -879,6 +928,28 @@ impl FrameStore {
         self.inner.check_usable()?;
         let log = self.inner.log.read();
         log.end_offset_of(index)
+    }
+
+    /// The offset of a re-form epoch's first entry, at index `first`, over
+    /// a base whose last entry is `base_last` (`None`: an empty base). The
+    /// re-form's purged id and its gap snapshot both carry this end, so a
+    /// voter and a learner that installs the snapshot start the epoch at
+    /// one offset. `None` when the log no longer holds the base's last entry.
+    pub fn epoch_first_offset(&self, base_last: Option<u64>, first: u64) -> Result<Option<Offset>> {
+        let after = match base_last {
+            Some(last) => match self.end_offset_of(last)? {
+                Some(offset) => LogStart {
+                    index: last + 1,
+                    offset,
+                },
+                None => return Ok(None),
+            },
+            None => LogStart {
+                index: 0,
+                offset: 0,
+            },
+        };
+        Ok(Some(super::frame_log::gap_end_offset(after, first)))
     }
 
     /// The index of the entry holding `offset`, or of the first entry
@@ -1168,10 +1239,16 @@ impl FrameStore {
 #[cfg(any(test, feature = "fault-injection"))]
 impl FrameStore {
     /// Leave `dir`, a copy no log has open whose last entry is `base_last`,
-    /// as a re-form does: `raft-epoch` names an epoch from `first_index`
-    /// and the purged id is the entry before it. Not an API.
+    /// ending at offset `base_end`, as a re-form does: `raft-epoch` names an
+    /// epoch from `first_index` and the purged id is the entry before it,
+    /// ending where the gap does. Not an API.
     #[doc(hidden)]
-    pub fn re_form_for_tests(dir: &Path, base_last: u64, first_index: u64) -> Result<()> {
+    pub fn re_form_for_tests(
+        dir: &Path,
+        base_last: u64,
+        base_end: Offset,
+        first_index: u64,
+    ) -> Result<()> {
         use crate::raft_copy::epoch_file::{self, EpochBase, EpochFile, EpochLogId};
         epoch_file::store(
             dir,
@@ -1187,13 +1264,12 @@ impl FrameStore {
                 }],
             },
         )?;
-        purged::store(
-            dir,
-            &purged::Purged {
-                index: first_index - 1,
-                generation: 1,
-            },
-        )?;
+        let after = LogStart {
+            index: base_last + 1,
+            offset: base_end,
+        };
+        let end = super::frame_log::gap_end_offset(after, first_index);
+        purged::store(dir, &purged::Purged::ending_at(first_index - 1, 1, end))?;
         Ok(())
     }
 
@@ -1248,7 +1324,15 @@ impl FrameStore {
     /// an API.
     #[doc(hidden)]
     pub async fn open_epoch_for_tests(&self, first: u64) -> Result<()> {
-        RaftStore::open_gap(self, first, first).await
+        let first_offset = {
+            let log = self.inner.log.read();
+            let after = LogStart {
+                index: log.next_index(),
+                offset: log.next_offset(),
+            };
+            super::frame_log::gap_end_offset(after, first)
+        };
+        RaftStore::open_gap(self, first, first_offset).await
     }
 }
 
@@ -2773,7 +2857,7 @@ impl RaftStore for FrameStore {
             }
             // Saved before the records go: a batch the log held part of
             // below the new base stays refused.
-            inner.poison_on("a reset", inner.producers.lock().forget_before(base))?;
+            inner.poison_on("a reset", inner.producers.lock().forget_before(offset))?;
             if let Some(purged) = base.checked_sub(1) {
                 inner.poison_on("a reset", log.purge_through(purged))?;
             }
@@ -2800,14 +2884,11 @@ impl RaftStore for FrameStore {
         first: u64,
         first_offset: Offset,
     ) -> impl Future<Output = Result<()>> + Send {
-        // A new epoch's first offset is its first index until a later
-        // change lets offsets fall behind indexes.
-        debug_assert_eq!(first_offset, first, "an offset is an index");
         self.blocking(move |inner| {
             inner.check_usable()?;
-            let epoch = epochs(&inner.dir)?
+            let gap = epochs(&inner.dir)?
                 .into_iter()
-                .find(|epoch| epoch.first.index == first && epoch.first.offset == first_offset)
+                .find(|gap| gap.first == first)
                 .ok_or_else(|| {
                     StorageError::Io(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -2820,6 +2901,18 @@ impl RaftStore for FrameStore {
             // Starting an epoch finishes a pending seal first.
             let (_fence, _syncing, _seal, mut log) =
                 inner.lock_for_cut(|log| log.sealing().is_some())?;
+            // The base ends where the log does; `open_epoch` refuses any
+            // other end.
+            let epoch = gap.at(log.next_offset());
+            if epoch.first.offset != first_offset {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{}: the epoch at index {first} starts at offset {}, not {first_offset}",
+                        inner.label, epoch.first.offset
+                    ),
+                )));
+            }
             let purged = first.checked_sub(1).ok_or(StorageError::Unsupported(
                 "an epoch cannot start at index 0",
             ))?;
@@ -2852,7 +2945,7 @@ impl RaftStore for FrameStore {
                         inner
                             .producers
                             .lock()
-                            .prune(log.oldest_after_purge(purged))?;
+                            .prune(log.oldest_after_purge(purged).offset)?;
                         let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
                         inner.moved(&log);
                         inner.keep_head(&log);
@@ -3126,9 +3219,9 @@ fn refusal(error: StorageError, records: Option<Vec<AppendRecord>>) -> Refused {
     Refused { error, records }
 }
 
-/// The re-form epochs in `dir`'s `raft-epoch`, as the frame log names them.
-/// Offsets are indexes until offsets leave indexes.
-fn epochs(dir: &Path) -> Result<Vec<EpochStart>> {
+/// The re-form epochs in `dir`'s `raft-epoch`, by index: the frame log
+/// finds their offsets where their bases end.
+fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
     let Some(file) = crate::raft_copy::epoch_file::load(dir)? else {
         return Ok(Vec::new());
     };
@@ -3136,15 +3229,9 @@ fn epochs(dir: &Path) -> Result<Vec<EpochStart>> {
         .bases
         .iter()
         .filter(|base| base.first_index > base.base_end())
-        .map(|base| EpochStart {
-            after: LogStart {
-                index: base.base_end(),
-                offset: base.base_end(),
-            },
-            first: LogStart {
-                index: base.first_index,
-                offset: base.first_index,
-            },
+        .map(|base| EpochGap {
+            after: base.base_end(),
+            first: base.first_index,
         })
         .collect())
 }
@@ -3208,7 +3295,7 @@ pub(crate) fn saved_committed(dir: &Path) -> Result<(Offset, u64)> {
 fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
     let mut trims = Vec::new();
     let mut from = log.oldest_index();
-    let producers = FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+    let producers = FrameProducers::rebuild(dir, log.oldest_offset(), log.next_offset(), || {
         let frames = held_frames(log, from)?;
         if let Some(last) = frames.last() {
             from = last.index + 1;
@@ -3237,7 +3324,7 @@ fn first_index_at(log: &FrameLog, offset: Offset) -> Result<u64> {
 /// The producer table of `log`, read from every record it holds.
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
     let mut from = log.oldest_index();
-    FrameProducers::rebuild(dir, log.oldest_index(), log.next_offset(), || {
+    FrameProducers::rebuild(dir, log.oldest_offset(), log.next_offset(), || {
         let frames = held_frames(log, from)?;
         if let Some(last) = frames.last() {
             from = last.index + 1;

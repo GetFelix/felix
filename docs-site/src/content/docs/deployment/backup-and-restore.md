@@ -210,8 +210,10 @@ offset gap above). Run these in order.
    restored 1 logs to point "nightly-2026-09-27"; start this broker, ...
    ```
 
-   The line marked `(raft)` is a Raft copy cut at the point. The command
-   refuses, and writes nothing to that copy, when the copy holds a snapshot,
+   The line marked `(raft)` is a Raft copy cut at the point, at the entry
+   whose first record is at that offset. The command
+   refuses, and writes nothing to that copy, when the point falls inside an
+   entry, when the copy holds a snapshot,
    a purge or a floor at or past the point: a copy taken after the point
    moved on cannot be cut back. It also refuses when the record below the
    point was written in another term than the point records: the leader

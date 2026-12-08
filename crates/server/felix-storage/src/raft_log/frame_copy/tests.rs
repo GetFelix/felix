@@ -68,6 +68,7 @@ async fn write_source(dir: &Path) {
         &Purged {
             index: 19,
             generation: 2,
+            end: None,
         },
     )
     .expect("purged");

@@ -74,7 +74,8 @@ pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
 pub use reader::LogReader;
 pub use snapshot::{
-    SnapshotData, SnapshotId, SnapshotStore, StagedSnapshot, StoredReader, StoredSnapshot,
+    SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore, StagedSnapshot,
+    StoredReader, StoredSnapshot,
 };
 pub use tail_cache::TailBudget;
 pub use written::{WrittenAt, WrittenPoint, WrittenToken};
@@ -640,13 +641,15 @@ where
 }
 
 /// Write `dir`'s purged id: the log starts after `index`, whose entry is
-/// of generation `generation`. For a directory no log has open.
+/// of generation `generation` and ends at offset `end`. For a directory no
+/// log has open.
 pub(crate) fn store_purged(
     dir: &std::path::Path,
     index: Offset,
     generation: u64,
+    end: Offset,
 ) -> io::Result<()> {
-    purged::store(dir, &purged::Purged { index, generation })
+    purged::store(dir, &purged::Purged::ending_at(index, generation, end))
 }
 
 /// The index the log in `dir` restarts at after its purged id, if one is

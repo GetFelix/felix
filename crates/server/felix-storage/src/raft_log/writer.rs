@@ -17,6 +17,7 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 
 use super::RaftStore;
 use super::codec::record_from_entry;
+use super::frame_log::{LogStart, gap_end_offset};
 use super::purged::Purged;
 use super::slow::WriteTimes;
 use super::{
@@ -275,7 +276,7 @@ where
             // derived from the log below it as every member derives it.
             let at = match base {
                 Some(base) => base,
-                None => first_offset(log, index)?,
+                None => shared.append_offset(index)?,
             };
             let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
             base = Some(log.offset_after_record(index, at, &record)?);
@@ -337,7 +338,6 @@ where
                         )));
                     }
                     if first > tail {
-                        let first_offset = first_offset(log, first)?;
                         // A re-formed voter's base ends at the tail and its
                         // epoch starts at `first`: the offsets between are the
                         // re-form's gap, so the base stays readable below it.
@@ -348,7 +348,24 @@ where
                         // carries a stream's base, so that would drop it.
                         match reform_gap(log.dir(), tail, first).await? {
                             GapCheck::Gap => {
-                                log.open_gap(first, first_offset).await.map_err(io_error)?
+                                // The entries' conditionals were decided at
+                                // the purged id's end. A gap ending anywhere
+                                // else would put them at another offset than
+                                // a learner installing the gap snapshot.
+                                let at = shared.append_offset(first)?;
+                                let after = LogStart {
+                                    index: tail,
+                                    offset: first_offset(log, tail)?,
+                                };
+                                let derived = gap_end_offset(after, first);
+                                if at != derived {
+                                    return Err(invalid(format!(
+                                        "{}: the purged id ends the re-form's gap at offset \
+                                         {at}, but the base ends it at {derived}",
+                                        log.label()
+                                    )));
+                                }
+                                log.open_gap(first, at).await.map_err(io_error)?
                             }
                             GapCheck::Other(Some(first_index))
                                 if first <= first_index && log.base_index() < tail =>
@@ -359,9 +376,10 @@ where
                                     log.label()
                                 )));
                             }
-                            GapCheck::Other(_) => {
-                                log.reset_to(first, first_offset).await.map_err(io_error)?
-                            }
+                            GapCheck::Other(_) => log
+                                .reset_to(first, shared.append_offset(first)?)
+                                .await
+                                .map_err(io_error)?,
                         }
                     }
                 }
@@ -611,10 +629,7 @@ where
             shared.drain_flushes().await?;
         }
         let term = **log_id.committed_leader_id();
-        let purged = Purged {
-            index,
-            generation: generation_of(term)?,
-        };
+        let purged = Purged::ending_at(index, generation_of(term)?, shared.end_of(index)?);
         if shared
             .bounds
             .lock()
@@ -747,7 +762,7 @@ enum GapCheck {
 /// The base offset of an append's first entry, at `first`. Inside the log
 /// it is where the entry before it ends. Past the tail the log starts again
 /// at `first`, and a new epoch starts its offsets at its first index.
-fn first_offset<S: RaftStore>(log: &S, first: u64) -> io::Result<Offset> {
+pub(super) fn first_offset<S: RaftStore>(log: &S, first: u64) -> io::Result<Offset> {
     if first > log.tail_index_now() {
         return Ok(first);
     }

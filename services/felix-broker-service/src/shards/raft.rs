@@ -673,7 +673,10 @@ impl RaftShards {
             // start would fold one that names nobody.
             return Ok(());
         };
-        let fold = felix_replication::raft::GapSnapshot::new(key.kind, voters);
+        let fold = felix_replication::raft::GapSnapshot::new(key.kind, voters).carrying_offsets(
+            self.fleet
+                .supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS),
+        );
         root.start_stopped(
             &felix_replication::raft::mark_name(key),
             dir,
@@ -739,7 +742,10 @@ impl RaftShards {
         let member = MemberId::new(self.local.as_str(), copy);
         // The seed's voters, as a re-form's start takes them: never a set
         // of this broker's own making.
-        let fold = felix_replication::raft::GapSnapshot::new(key.kind, voters);
+        let fold = felix_replication::raft::GapSnapshot::new(key.kind, voters).carrying_offsets(
+            self.fleet
+                .supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS),
+        );
         let started = root
             .start_abandoned(
                 &felix_replication::raft::mark_name(key),

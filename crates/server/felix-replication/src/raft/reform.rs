@@ -64,12 +64,26 @@ pub fn reform_report(
 pub struct GapSnapshot {
     kind: crate::ShardKind,
     voters: BTreeSet<MemberId>,
+    carry_offsets: bool,
 }
 
 impl GapSnapshot {
     /// The fold for a shard of `kind` whose new epoch's voters are `voters`.
+    /// It keeps the older stream snapshot layout.
     pub fn new(kind: crate::ShardKind, voters: BTreeSet<MemberId>) -> Self {
-        Self { kind, voters }
+        Self {
+            kind,
+            voters,
+            carry_offsets: false,
+        }
+    }
+
+    /// Carry the offset after the gap in the snapshot, as a fleet that
+    /// finalized `raft_snapshot_offsets` does. Without it, a gap whose end
+    /// offset is not one past its index is refused.
+    pub fn carrying_offsets(mut self, carry: bool) -> Self {
+        self.carry_offsets = carry;
+        self
     }
 }
 
@@ -88,6 +102,7 @@ impl GapFold for GapSnapshot {
             &self.voters,
             base,
             gap_end,
+            self.carry_offsets,
         ))
     }
 }

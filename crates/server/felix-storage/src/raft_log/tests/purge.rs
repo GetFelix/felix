@@ -404,6 +404,7 @@ async fn a_purge_that_only_wrote_its_id_reads_as_done() {
         let id = Purged {
             index: purged.index,
             generation: **purged.committed_leader_id() + 1,
+            end: None,
         };
         purged::store(dir.path(), &id).expect("store");
 
@@ -484,6 +485,7 @@ async fn a_re_formed_voters_base_stays_below_the_gap() {
             &Purged {
                 index: first - 1,
                 generation: 2,
+                end: None,
             },
         )
         .expect("purged");
@@ -700,4 +702,119 @@ async fn a_call_longer_than_the_threshold_is_warned_about() {
     drop(flushes);
     purge.await.expect("join").expect("purge");
     assert!(warned(&raft), "a 100 ms purge was not warned about");
+}
+
+/// Reads a test snapshot's end: its data is the end as 8 bytes.
+fn test_end(data: &[u8]) -> Option<crate::log::Offset> {
+    Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+}
+
+/// A snapshot of `index` in term 3 whose last entry ends at `end`.
+fn ending_snapshot(index: u64, end: u64) -> StoredSnapshot {
+    StoredSnapshot {
+        last: Some(SnapshotId { term: 3, index }),
+        meta: Bytes::new(),
+        data: Bytes::copy_from_slice(&end.to_be_bytes()),
+    }
+}
+
+/// A snapshot whose data says where its last entry ends: a purge through
+/// that entry past the log's end restarts the log at that offset, not at
+/// the index after it, and the purged id keeps it, so an open that finds
+/// the restart undone restarts there too.
+#[tokio::test]
+async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
+    use crate::raft_log::purged::{self, Purged};
+    use crate::raft_log::{FrameStore, RaftStore, SnapshotStore};
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(&mut raft, &thirty()[..12]).await;
+    let snapshots = SnapshotStore::open_reading_ends(dir.path(), test_end).expect("snapshots");
+    raft.purge_within(&snapshots).expect("nothing purged");
+    assert!(
+        snapshots
+            .install(ending_snapshot(40, 57))
+            .await
+            .expect("install")
+    );
+    raft.purge(log_id(3, 40)).await.expect("purge");
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 57);
+    append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
+    assert_eq!(
+        raft.frame_store().next_offset_after(41).expect("read"),
+        Some(58)
+    );
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    // The purged id was written and the restart never ran: the next
+    // append restarts the log.
+    let id = Purged::ending_at(40, 4, 57);
+    assert_eq!(id.end, Some(57));
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(&mut raft, &thirty()[..12]).await;
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+    purged::store(dir.path(), &id).expect("store");
+    let mut raft = open_frames(&dir);
+    append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
+    assert_eq!(
+        raft.frame_store().next_offset_after(40).expect("read"),
+        Some(57)
+    );
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+
+    // A log with no segment opens at the purged entry's end.
+    let dir = tempdir().expect("dir");
+    purged::store(dir.path(), &id).expect("store");
+    let store = FrameStore::open(
+        dir.path(),
+        "t/ns/raft/0",
+        super::frame_config(crate::log::FsyncMode::OnCommit),
+    )
+    .expect("open");
+    assert_eq!(
+        (
+            RaftStore::tail_index_now(&store),
+            RaftStore::tail_offset_now(&store)
+        ),
+        (41, 57)
+    );
+    store.close().await.expect("close");
+}
+
+/// Under `purge_hides_past`, an append right after the stored snapshot
+/// empties the log through it, and the log restarts where the snapshot's
+/// last entry ends.
+#[tokio::test]
+async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
+    use crate::raft_log::{RaftStore, SnapshotStore};
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(&mut raft, &thirty()[..12]).await;
+    let snapshots = SnapshotStore::open_reading_ends(dir.path(), test_end).expect("snapshots");
+    raft.purge_hides_past(&snapshots).expect("nothing purged");
+    assert!(
+        snapshots
+            .install(ending_snapshot(11, 12))
+            .await
+            .expect("install")
+    );
+    raft.purge(log_id(1, 11)).await.expect("purge");
+    assert!(
+        snapshots
+            .install(ending_snapshot(40, 57))
+            .await
+            .expect("install")
+    );
+    append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
+    assert_eq!(
+        raft.frame_store().next_offset_after(40).expect("read"),
+        Some(57)
+    );
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 58);
 }
