@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use super::super::deliver::{Proposed, settled};
 use super::super::lease;
 use super::super::propose::{Heard, Unacknowledged};
-use super::commit::{Led, led, led_with, lost};
+use super::commit::{Led, led, led_switched, led_with, lost};
 use super::propose::{cut_after_first, write_each};
 use super::*;
 use crate::engine::{CommitError, Written};
@@ -1165,6 +1165,49 @@ async fn a_refused_conditional_publish_appends_nothing() {
         backstop,
         "the append's blank rule fired behind the precondition"
     );
+    led.cluster.stop().await;
+}
+
+/// **Past the offset-rule marker, a conditional publish at an offset the
+/// log has passed or will never reach is refused and the group goes on.**
+/// A second marker takes no offset, so the log's next index runs ahead of
+/// its next offset. The refusals name the next offset, nothing is appended,
+/// and a conditional publish at the tail lands there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_conditional_publish_past_the_marker_is_refused_and_the_group_goes_on() {
+    let mut led = led_switched().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let group = led.cluster.runtime(&led.leader.broker).group(&shard(0));
+    let group = group.expect("group");
+    let again = group.raft().client_write(Command::offset_rule_marker());
+    let again = again.await.expect("a second marker").log_id.index;
+    eventually(|| (group.commits().borrow().applied()?.index >= again).then_some(())).await;
+    let publish_at = |at: u64, payload: &'static [u8]| {
+        let proposed = led.engine.publish_at(
+            &broker,
+            &handle,
+            &shard(0),
+            Some(led.term),
+            vec![Bytes::from_static(payload)],
+            Default::default(),
+            at,
+            AckAt::Flushed,
+            PATIENCE,
+        );
+        tokio::spawn(proposed.expect("proposed").complete())
+    };
+    let at = led.engine.read_bound(&shard(0)).expect("bound");
+    let never = publish_at(u64::MAX, b"never").await.expect("joined");
+    assert_eq!(never, Err(CommitError::OffsetMismatch { tail: at }));
+    let landed = publish_at(at, b"first").await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at, at)));
+    let refused = publish_at(at, b"stale").await.expect("joined");
+    assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at + 1, at + 1)));
+    let landed = publish_at(at + 2, b"at the tail").await.expect("joined");
+    assert_eq!(landed.expect("written").offsets, Some((at + 2, at + 2)));
     led.cluster.stop().await;
 }
 

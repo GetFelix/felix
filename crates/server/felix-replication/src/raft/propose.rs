@@ -910,7 +910,12 @@ pub(super) fn expected_last(
     let Some(ahead) = expected.checked_sub(next_offset) else {
         return never;
     };
-    match (next_index + ahead).checked_sub(1) {
+    // An offset no log reaches, such as `u64::MAX`, overflows once indexes
+    // run ahead of offsets.
+    match next_index
+        .checked_add(ahead)
+        .and_then(|end| end.checked_sub(1))
+    {
         Some(index) => LogIdOf::<ShardTypes>::new(term.into(), index),
         None => never,
     }

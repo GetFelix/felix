@@ -1201,6 +1201,16 @@ fn a_conditional_batch_expects_the_entry_before_its_offset() {
     assert_eq!(expected_last(4, 0, (0, 0)), at(0, 0));
 }
 
+/// **An offset no log reaches expects nothing, and the propose task lives.**
+/// Past the offset-rule marker a log's next index can run ahead of its next
+/// offset, so counting up to `u64::MAX` from the index overflows.
+#[test]
+fn an_offset_past_any_log_expects_no_entry() {
+    let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
+    assert_eq!(expected_last(4, u64::MAX, (12, 9)), at(0, 0));
+    assert_eq!(expected_last(4, u64::MAX, (12, 12)), at(4, u64::MAX - 1));
+}
+
 /// **A batch admitted at one term is not written in the next.** The broker
 /// is elected again between the caller's look and the proposal. Written at
 /// the new term, the batch would commit while its publisher is told it

@@ -96,8 +96,35 @@ pub(super) async fn led() -> Led {
 }
 
 pub(super) async fn led_with(timers: RuntimeConfig) -> Led {
+    led_switched_when(timers, false).await
+}
+
+/// [`led`] on a fleet that finalized snapshot offsets, once every member
+/// has applied the offset-rule marker.
+pub(super) async fn led_switched() -> Led {
+    led_switched_when(timers(), true).await
+}
+
+async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
     let (mut cluster, hosts) = hosted_with(timers);
+    if switched {
+        for runtime in cluster.runtimes() {
+            runtime.carry_snapshot_offsets_when(|| true);
+        }
+    }
     cluster.form(0).await;
+    if switched {
+        eventually(|| {
+            BROKERS
+                .iter()
+                .all(|broker| {
+                    let group = cluster.runtime(broker).group(&shard(0));
+                    group.is_some_and(|group| group.commits().borrow().switched())
+                })
+                .then_some(())
+        })
+        .await;
+    }
     let committed = cluster.write(0, b"committed").await;
     cluster.committed_everywhere(0, committed).await;
     let leader = cluster.elected(0).await;
