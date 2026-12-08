@@ -2320,11 +2320,16 @@ impl Inner {
             }
             'frames: for frame in frames {
                 from = frame.index + 1;
-                // Every entry takes max(count, 1) offsets, so one that holds
-                // no record (a trim, a blank) still moves the read past it.
-                let frame_end = frame
-                    .base_offset
-                    .saturating_add(u64::from(frame.count().max(1)));
+                // Below the offset-rule marker an entry that holds no record
+                // (a trim, a blank) still takes an offset and moves the read
+                // past it. Past the marker it takes none and is not read: it
+                // shares its base offset with the record after it.
+                let frame_end = offset_after(frame.base_offset, frame.count(), frame.switched)
+                    .unwrap_or(Offset::MAX);
+                if frame_end == frame.base_offset {
+                    seen = seen.max(frame_end);
+                    continue;
+                }
                 for record in records_from_frame(frame).map_err(StorageError::Io)? {
                     // A batch entry holding the start has records before it.
                     if record.offset < range.start {

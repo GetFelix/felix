@@ -945,3 +945,63 @@ async fn entries_past_the_marker_read_back_by_index_after_a_reopen() {
     );
     raft.frame_store().close().await.expect("close");
 }
+
+/// **Past the marker, an entry that takes no offset is not in a read by
+/// offset.** A blank there shares its base offset with the record after
+/// it, so a reader handed both would count the blank's offset as holding no
+/// event and then see a record at it.
+#[tokio::test]
+async fn a_read_by_offset_past_the_marker_holds_only_entries_that_take_one() {
+    use crate::log::{AppendOnlyLog, ReadRange};
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    let entries = vec![
+        normal(1, 1, "a"),
+        normal(1, 2, "rule"),
+        blank(2, 3),
+        normal(2, 4, "c"),
+        blank(3, 5),
+        normal(3, 6, "d"),
+        blank(4, 7),
+    ];
+    append_flushed(&mut raft, &entries).await;
+    let store = raft.frame_store();
+    let offsets = |records: Vec<crate::log::LogRecord>| {
+        records
+            .into_iter()
+            .map(|record| (record.offset, record.payload))
+            .collect::<Vec<_>>()
+    };
+    let with_trims = store
+        .read_range_with_trims(ReadRange {
+            start: 1,
+            max_bytes: 1 << 20,
+        })
+        .await
+        .expect("read");
+    assert_eq!(
+        with_trims
+            .iter()
+            .map(|record| record.offset)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4],
+        "one record per offset"
+    );
+    let at = |offset| {
+        store.read_range(ReadRange {
+            start: offset,
+            max_bytes: 1,
+        })
+    };
+    assert_eq!(
+        offsets(at(3).await.expect("read").records)[0],
+        (3, bytes::Bytes::from_static(b"c"))
+    );
+    assert_eq!(
+        offsets(at(4).await.expect("read").records)[0],
+        (4, bytes::Bytes::from_static(b"d"))
+    );
+    assert!(at(5).await.expect("read at the tail").records.is_empty());
+    store.close().await.expect("close");
+}
