@@ -214,7 +214,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1154` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:1159` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:
