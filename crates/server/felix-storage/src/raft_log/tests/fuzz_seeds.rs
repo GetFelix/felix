@@ -44,6 +44,7 @@ fn purged_seeds_are_what_the_code_writes() {
             Purged {
                 index: 0,
                 generation: 1,
+                end: None,
             },
         ),
         (
@@ -51,6 +52,7 @@ fn purged_seeds_are_what_the_code_writes() {
             Purged {
                 index: 41_000,
                 generation: 7,
+                end: None,
             },
         ),
     ] {
@@ -129,10 +131,34 @@ fn a_purged_file_with_reserved_bytes_set_is_refused() {
     let mut bytes = Purged {
         index: 5,
         generation: 2,
+        end: None,
     }
     .encode();
     bytes[6] = 0xc2;
     let crc = crate::segment::format::crc32(&[&bytes[0..24]]);
     bytes[24..28].copy_from_slice(&crc.to_be_bytes());
     assert_eq!(Purged::decode(&bytes), None);
+}
+
+/// A purged id whose entry ends at index + 1 keeps the version 1 bytes; one
+/// that ends elsewhere is version 2 and reads back with its end. A version
+/// 2 file spelling index + 1 is refused, so one end has one encoding.
+#[test]
+fn a_purged_end_is_written_only_when_it_is_not_the_next_index() {
+    let plain = Purged::ending_at(5, 2, 6);
+    let bytes = plain.encode();
+    assert_eq!((bytes.len(), &bytes[4..6]), (28, &[0, 1][..]));
+    assert_eq!(Purged::decode(&bytes), Some(plain));
+
+    let ending = Purged::ending_at(5, 2, 9);
+    let bytes = ending.encode();
+    assert_eq!((bytes.len(), &bytes[4..6]), (36, &[0, 2][..]));
+    let read = Purged::decode(&bytes).expect("decodes");
+    assert_eq!((read, read.end()), (ending, 9));
+
+    let mut spelled = bytes.clone();
+    spelled[24..32].copy_from_slice(&6u64.to_be_bytes());
+    let crc = crate::segment::format::crc32(&[&spelled[..32]]);
+    spelled[32..36].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(Purged::decode(&spelled), None);
 }

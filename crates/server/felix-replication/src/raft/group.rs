@@ -812,7 +812,7 @@ impl Group {
             .map_or_else(tokio::runtime::Handle::current, |thread| {
                 thread.handle().clone()
             });
-        let snapshots = SnapshotStore::open(log.dir())?;
+        let snapshots = snapshot_store(log.dir(), id.shard.kind)?;
         let log =
             RaftLog::<ShardTypes, ShardCodec, FrameStore>::on_frames(log, ShardCodec, tail_budget)?;
         let own_saves = Arc::new(AtomicU64::new(0));
@@ -1913,12 +1913,10 @@ impl Group {
         meta: &openraft::type_config::alias::SnapshotMetaOf<ShardTypes>,
         bytes: &[u8],
     ) {
-        // No floor means the stream was never trimmed: the base starts at
-        // the log's start, and a voter's chunk raises it to what it serves.
         let Ok(snapshot) = super::stream_snapshot::StreamSnapshot::decode(bytes) else {
             return;
         };
-        let floor = snapshot.purge.map_or(0, |purge| purge.floor);
+        let floor = super::base_pull::pull_floor(&snapshot);
         let voters: Vec<MemberId> = meta
             .last_membership
             .membership()
@@ -3875,4 +3873,20 @@ enum Known {
     /// The member holds no membership.
     Blank,
     Outsider,
+}
+
+/// The snapshot store of a group of `kind` in `dir`. A purge through the
+/// snapshot's entry keeps the offset after it, which only a stream
+/// snapshot carries.
+pub(crate) fn snapshot_store(
+    dir: &std::path::Path,
+    kind: ShardKind,
+) -> std::io::Result<SnapshotStore> {
+    match kind {
+        ShardKind::Stream => SnapshotStore::open_reading_ends(
+            dir,
+            super::stream_snapshot::StreamSnapshot::next_offset_of,
+        ),
+        ShardKind::Cache => SnapshotStore::open(dir),
+    }
 }

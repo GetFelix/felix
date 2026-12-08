@@ -74,7 +74,8 @@ pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
 pub use reader::LogReader;
 pub use snapshot::{
-    SnapshotData, SnapshotId, SnapshotStore, StagedSnapshot, StoredReader, StoredSnapshot,
+    SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore, StagedSnapshot,
+    StoredReader, StoredSnapshot,
 };
 pub use tail_cache::TailBudget;
 pub use written::{WrittenAt, WrittenPoint, WrittenToken};
@@ -646,7 +647,14 @@ pub(crate) fn store_purged(
     index: Offset,
     generation: u64,
 ) -> io::Result<()> {
-    purged::store(dir, &purged::Purged { index, generation })
+    purged::store(
+        dir,
+        &purged::Purged {
+            index,
+            generation,
+            end: None,
+        },
+    )
 }
 
 /// The index the log in `dir` restarts at after its purged id, if one is

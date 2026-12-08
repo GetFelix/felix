@@ -168,6 +168,20 @@ impl Default for PullPace {
     }
 }
 
+/// The index a learner starts pulling a re-form base from, given the
+/// snapshot it was refused with. A pull starts low and a voter's chunk
+/// raises it to the floor the voter serves.
+///
+/// The snapshot's floor is an offset. Without a next offset in the snapshot
+/// every entry took one offset, so it is also the floor's index. With one,
+/// the learner holds nothing to map it to an index, so it starts at 0.
+pub(crate) fn pull_floor(snapshot: &super::stream_snapshot::StreamSnapshot) -> u64 {
+    match (&snapshot.purge, snapshot.next_offset) {
+        (Some(purge), None) => purge.floor,
+        _ => 0,
+    }
+}
+
 /// Pull `floor..=base` from `voters` into the staging log of `copy`, one
 /// chunk in memory at a time. The whole pull comes from one voter: any
 /// refusal, error or mismatch discards what is staged and starts over with

@@ -144,6 +144,18 @@ impl StreamSnapshot {
         out.freeze()
     }
 
+    /// The next offset an FLSO layout carries, read from the data's first
+    /// [`felix_storage::raft_log::SNAPSHOT_END_PREFIX`] bytes: the
+    /// [`felix_storage::raft_log::SnapshotEnd`] of a stream group's snapshot
+    /// store. The crc is not checked here: the store checked the file's,
+    /// and the machine refuses damaged data whole.
+    pub(crate) fn next_offset_of(data: &[u8]) -> Option<u64> {
+        let magic = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+        (magic == OFFSET_MAGIC)
+            .then(|| Some(u64::from_be_bytes(data.get(8..16)?.try_into().ok()?)))
+            .flatten()
+    }
+
     /// The offset after the snapshot's last entry at `index`.
     pub(crate) fn end_after(&self, index: u64) -> u64 {
         self.next_offset

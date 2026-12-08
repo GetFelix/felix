@@ -455,13 +455,21 @@ impl FrameStore {
         // Keeps a failure an earlier open here saw: nothing in this open
         // rewrites what it may have dropped, as a record log's does.
         let tracked = crate::io::track_dir_syncs(dir, true);
-        let purged = purged::load(dir)?.map(|purged| purged.index);
+        let purged = purged::load(dir)?;
         let epochs = epochs(dir)?;
-        let start = purged.map_or(0, |purged| purged.saturating_add(1));
-        let start = LogStart {
-            index: start,
-            offset: start,
-        };
+        // A log with nothing above the purged id starts where that entry
+        // ends.
+        let start = purged.map_or(
+            LogStart {
+                index: 0,
+                offset: 0,
+            },
+            |purged| LogStart {
+                index: purged.index.saturating_add(1),
+                offset: purged.end(),
+            },
+        );
+        let purged = purged.map(|purged| purged.index);
         // Opened as if nothing were purged, so the open neither removes the
         // segments below the purged id nor restarts past it: the Raft log
         // above decides that on its next purge or append, as it does over
@@ -1267,6 +1275,7 @@ impl FrameStore {
             &purged::Purged {
                 index: first_index - 1,
                 generation: 1,
+                end: None,
             },
         )?;
         Ok(())

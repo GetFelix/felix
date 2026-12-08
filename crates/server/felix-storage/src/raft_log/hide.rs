@@ -119,6 +119,45 @@ impl<K, S: RaftStore> Shared<K, S> {
         }
     }
 
+    /// The offset after the entry at `index`, which a purge through it
+    /// keeps with the id: read from the log while it holds the entry, else
+    /// the stored snapshot's end when the snapshot ends at that entry. Past
+    /// both, `index + 1`, which holds while every entry takes one offset.
+    pub(super) fn end_of(&self, index: u64) -> io::Result<Offset> {
+        let log = &self.log;
+        if index >= self.first_index() && index < log.tail_index_now() {
+            return log.next_offset_after(index).map_err(io_error);
+        }
+        let covered = self
+            .covering
+            .get()
+            .and_then(|covering| covering.snapshots.covered_end());
+        Ok(match covered {
+            Some((last, end)) if last.index == index => end,
+            _ => index.saturating_add(1),
+        })
+    }
+
+    /// The offset of the entry at `first` that an append starts with. Past
+    /// the log's end the append restarts the log, right after the purged id
+    /// or the stored snapshot, where that entry ends. With neither below
+    /// `first` there is no entry to end, and `first` stands in.
+    pub(super) fn append_offset(&self, first: u64) -> io::Result<Offset> {
+        if first <= self.log.tail_index_now() {
+            return super::writer::first_offset(&self.log, first);
+        }
+        let below = first - 1;
+        if let Some(purged) = self.bounds.lock().purged().filter(|p| p.index == below) {
+            return Ok(purged.end());
+        }
+        let covered = self
+            .covering
+            .get()
+            .and_then(|covering| covering.snapshots.covered_end())
+            .filter(|(last, _)| last.index == below);
+        Ok(covered.map_or(first, |(_, end)| end))
+    }
+
     /// Fails when the log holds an entry at `id`'s index with another term.
     pub(super) async fn check_held(&self, id: Purged) -> io::Result<()> {
         let log = &self.log;
@@ -146,11 +185,8 @@ impl<K, S: RaftStore> Shared<K, S> {
         self.store_purged(purged).await?;
         let log = &self.log;
         let first = purged.index + 1;
-        // The offset after the purged entry: its index plus one while every
-        // entry takes one offset.
-        let first_offset: Offset = first;
         if first >= log.tail_index().await.map_err(io_error)? {
-            log.reset_to(first, first_offset).await.map_err(io_error)
+            log.reset_to(first, purged.end()).await.map_err(io_error)
         } else {
             if behind {
                 self.removals.behind(log, first);
@@ -282,10 +318,9 @@ impl<K, S: RaftStore> Shared<K, S> {
             self.remove_through(purge, false).await?;
         }
         if first > log.tail_index().await.map_err(io_error)? {
-            // The offset of the entry at `first`, which an append starts at:
-            // its index while every entry takes one offset.
-            let first_offset: Offset = first;
-            log.reset_to(first, first_offset).await.map_err(io_error)?;
+            log.reset_to(first, self.append_offset(first)?)
+                .await
+                .map_err(io_error)?;
         }
         Ok(())
     }
@@ -348,15 +383,17 @@ fn admission(
     }
 }
 
-/// The last entry the stored snapshot covers, as a purged id.
+/// The last entry the stored snapshot covers, as a purged id that ends
+/// where the snapshot does.
 fn stored(snapshots: &SnapshotStore) -> io::Result<Option<Purged>> {
     snapshots
-        .covers()
-        .map(|last| {
-            Ok(Purged {
-                index: last.index,
-                generation: generation_of(last.term)?,
-            })
+        .covered_end()
+        .map(|(last, end)| {
+            Ok(Purged::ending_at(
+                last.index,
+                generation_of(last.term)?,
+                end,
+            ))
         })
         .transpose()
 }

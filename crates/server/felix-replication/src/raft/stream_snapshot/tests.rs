@@ -185,3 +185,74 @@ fn an_envelope_with_an_empty_table_is_refused() {
     bytes.extend_from_slice(&body);
     assert!(StreamSnapshot::decode(&bytes).is_err());
 }
+
+/// A stream group's snapshot store reads the next offset from the first
+/// bytes of an FLSO layout, and finds none in any other.
+#[test]
+fn the_next_offset_is_read_from_the_head_of_the_data() {
+    let carried = StreamSnapshot {
+        cuts: cuts(),
+        groups: groups(),
+        purge: Some(floors()),
+        next_offset: Some(57),
+    }
+    .encode();
+    let prefix = &carried[..felix_storage::raft_log::SNAPSHOT_END_PREFIX];
+    assert_eq!(StreamSnapshot::next_offset_of(prefix), Some(57));
+    assert_eq!(StreamSnapshot::next_offset_of(&prefix[..12]), None);
+    let older = StreamSnapshot {
+        next_offset: None,
+        ..StreamSnapshot::decode(&carried).expect("decodes")
+    }
+    .encode();
+    assert_eq!(StreamSnapshot::next_offset_of(&older), None);
+    assert_eq!(StreamSnapshot::next_offset_of(&[]), None);
+}
+
+/// A learner pulls a re-form base from the snapshot's floor only while that
+/// offset is also an index: once the snapshot carries a next offset it
+/// starts at 0 and lets a voter's chunk raise it.
+#[test]
+fn a_base_pull_starts_at_the_floor_only_while_it_is_an_index() {
+    let mut snapshot = StreamSnapshot {
+        cuts: cuts(),
+        groups: groups(),
+        purge: Some(floors()),
+        next_offset: None,
+    };
+    assert_eq!(crate::raft::base_pull::pull_floor(&snapshot), 6);
+    snapshot.next_offset = Some(57);
+    assert_eq!(crate::raft::base_pull::pull_floor(&snapshot), 0);
+    snapshot.purge = None;
+    assert_eq!(crate::raft::base_pull::pull_floor(&snapshot), 0);
+}
+
+/// A stream group's snapshot store hands a purge the end its snapshot
+/// carries; a cache group's counts one offset per entry.
+#[tokio::test]
+async fn a_stream_groups_snapshot_store_reads_the_carried_end() {
+    use felix_storage::raft_log::{SnapshotId, StoredSnapshot};
+
+    let data = StreamSnapshot {
+        cuts: cuts(),
+        groups: groups(),
+        purge: None,
+        next_offset: Some(57),
+    }
+    .encode();
+    let last = SnapshotId { term: 3, index: 40 };
+    for (kind, end) in [
+        (crate::ShardKind::Stream, 57),
+        (crate::ShardKind::Cache, 41),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::raft::group::snapshot_store(dir.path(), kind).expect("open");
+        let snapshot = StoredSnapshot {
+            last: Some(last),
+            meta: Bytes::new(),
+            data: data.clone(),
+        };
+        assert!(store.install(snapshot).await.expect("install"));
+        assert_eq!(store.covered_end(), Some((last, end)), "{kind:?}");
+    }
+}

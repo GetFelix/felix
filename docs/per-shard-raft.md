@@ -1742,8 +1742,12 @@ refuses it and gets the records first:
 1. **The refused snapshot starts a pull.** The learner asks one voter at a
    time for the base, from the snapshot's floor (0 for a stream never
    trimmed) to the base's last entry, in chunks of at most 4,096 entries
-   or 8 MiB. Only a voter that offers `RAFT_BASE_PULL`
-   ([internal protocol](internal-protocol.md)) is asked; a voter built
+   or 8 MiB. The floor is an offset, so the learner starts from it only
+   when the snapshot carries no next offset and every entry took one
+   offset. A snapshot that carries one (`raft_snapshot_offsets`) gives the
+   learner nothing to turn the floor into an index, so it starts at 0 and
+   the voter's first chunk names its floor instead. Only a voter that
+   offers `RAFT_BASE_PULL` ([internal protocol](internal-protocol.md)) is asked; a voter built
    before it is never sent the message. A voter reads the chunk from its
    log alone, below its purged id, and serves nothing past the base. Base
    entries are committed and never change.
@@ -8097,7 +8101,7 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:398` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:399` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:155` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:169` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:531` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |

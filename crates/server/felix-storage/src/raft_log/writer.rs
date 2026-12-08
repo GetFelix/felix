@@ -276,7 +276,7 @@ where
             // derived from the log below it as every member derives it.
             let at = match base {
                 Some(base) => base,
-                None => first_offset(log, index)?,
+                None => shared.append_offset(index)?,
             };
             let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
             base = Some(log.offset_after_record(index, at, &record)?);
@@ -366,7 +366,7 @@ where
                                 )));
                             }
                             GapCheck::Other(_) => log
-                                .reset_to(first, first_offset(log, first)?)
+                                .reset_to(first, shared.append_offset(first)?)
                                 .await
                                 .map_err(io_error)?,
                         }
@@ -618,10 +618,7 @@ where
             shared.drain_flushes().await?;
         }
         let term = **log_id.committed_leader_id();
-        let purged = Purged {
-            index,
-            generation: generation_of(term)?,
-        };
+        let purged = Purged::ending_at(index, generation_of(term)?, shared.end_of(index)?);
         if shared
             .bounds
             .lock()
@@ -754,7 +751,7 @@ enum GapCheck {
 /// The base offset of an append's first entry, at `first`. Inside the log
 /// it is where the entry before it ends. Past the tail the log starts again
 /// at `first`, and a new epoch starts its offsets at its first index.
-fn first_offset<S: RaftStore>(log: &S, first: u64) -> io::Result<Offset> {
+pub(super) fn first_offset<S: RaftStore>(log: &S, first: u64) -> io::Result<Offset> {
     if first > log.tail_index_now() {
         return Ok(first);
     }

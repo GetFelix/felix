@@ -1528,17 +1528,28 @@ its directory.
 ## `raft-purged`: a Raft log's last purged id
 
 A Raft log (`LogConfig::raft_log`) that has purged entries holds a
-`raft-purged` file: the index of the last purged entry and the generation
-that stands for its term (the term plus one).
+`raft-purged` file: the index of the last purged entry, the generation
+that stands for its term (the term plus one) and, in version 2, the offset
+after that entry.
 
 ```text
  0   4  magic        u32  "FLPG"
- 4   2  version      u16  1
+ 4   2  version      u16  1, or 2 with the end below
  6   2  reserved     u16  zero
  8   8  index        u64  index of the last purged entry
 16   8  generation   u64  that entry's term plus one, never zero
-24   4  crc          u32  crc32 over bytes 0..24
+24   8  end          u64  version 2 only: the offset after that entry
+24   4  crc          u32  version 1: crc32 over bytes 0..24
+32   4  crc          u32  version 2: crc32 over bytes 0..32
 ```
+
+Version 1 means the entry ends at `index + 1`. Version 2 is written only
+when it ends anywhere else, so while every entry takes one offset the file
+is byte for byte what it was. A version 2 file that spells `index + 1` is
+refused, and a build that predates version 2 refuses the file. The end
+comes from the log while it holds the entry, and otherwise from the
+stored snapshot when the snapshot ends at that entry: a stream group's
+snapshot carries its end in the `FLSO` layout (`raft_snapshot_offsets`).
 
 Written through a temporary, an fsync, a rename and a directory sync, before
 the purge deletes any segment. A purge that ends inside the log returns once
@@ -1553,7 +1564,10 @@ reset would leave it beside the new base. The log's first index is one past `ind
 or the oldest segment's base when that is higher. Records at or below
 `index` that remain in a segment are not entries. When `index` is at or
 past the log's last record the log is empty, and the purge resets the
-segments to start at `index + 1`. After a snapshot install, the records it
+segments to start at `index + 1`, at the offset the file's end names.
+An append that restarts an empty log right after the purged id or the
+stored snapshot starts at that entry's end too, and an open that finds no
+segment starts there. After a snapshot install, the records it
 drops may be ones the leader never had. A crash between writing the file and
 that reset leaves them, so the next open finishes the reset before the log
 serves when an install at `index + 1` is still pending in

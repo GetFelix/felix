@@ -6,6 +6,11 @@
 //! id it names whatever bytes remain below.
 //!
 //! Nothing can rebuild it, so a file that does not decode fails the open.
+//!
+//! Version 2 adds the offset after the purged entry, written only when it
+//! is not the entry's index plus one. A log that restarts empty after the
+//! id starts there. Version 1 bytes stay what they were while every entry
+//! takes one offset, and a build that predates version 2 refuses it.
 
 use std::io;
 use std::path::Path;
@@ -16,8 +21,12 @@ use crate::log::Offset;
 /// `"FLPG"`.
 const MAGIC: u32 = 0x464C_5047;
 const VERSION: u16 = 1;
+/// Carries [`Purged::end`].
+const VERSION_END: u16 = 2;
 /// magic(4) + version(2) + reserved(2) + index(8) + generation(8) + crc(4)
 const ENCODED_LEN: usize = 28;
+/// Version 2: the end(8) before the crc.
+const ENCODED_END_LEN: usize = 36;
 pub(crate) const FILE_NAME: &str = "raft-purged";
 
 /// The last purged entry: its index and the generation that stands for its
@@ -26,42 +35,85 @@ pub(crate) const FILE_NAME: &str = "raft-purged";
 pub(super) struct Purged {
     pub(super) index: Offset,
     pub(super) generation: u64,
+    /// The offset after the entry, when it is not `index + 1`. Build with
+    /// [`Purged::ending_at`] so one end has one spelling.
+    pub(super) end: Option<Offset>,
 }
 
 impl Purged {
-    pub(super) fn encode(&self) -> [u8; ENCODED_LEN] {
-        let mut out = [0u8; ENCODED_LEN];
+    /// The purged id at `index` whose entry ends at offset `end`.
+    pub(super) fn ending_at(index: Offset, generation: u64, end: Offset) -> Self {
+        Self {
+            index,
+            generation,
+            end: (end != index.saturating_add(1)).then_some(end),
+        }
+    }
+
+    /// The offset after the purged entry, where a log emptied by the purge
+    /// starts.
+    pub(super) fn end(&self) -> Offset {
+        self.end.unwrap_or(self.index.saturating_add(1))
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let (version, len) = match self.end {
+            None => (VERSION, ENCODED_LEN),
+            Some(_) => (VERSION_END, ENCODED_END_LEN),
+        };
+        let mut out = vec![0u8; len];
         out[0..4].copy_from_slice(&MAGIC.to_be_bytes());
-        out[4..6].copy_from_slice(&VERSION.to_be_bytes());
+        out[4..6].copy_from_slice(&version.to_be_bytes());
         out[8..16].copy_from_slice(&self.index.to_be_bytes());
         out[16..24].copy_from_slice(&self.generation.to_be_bytes());
-        let crc = crate::segment::format::crc32(&[&out[0..24]]);
-        out[24..28].copy_from_slice(&crc.to_be_bytes());
+        if let Some(end) = self.end {
+            out[24..32].copy_from_slice(&end.to_be_bytes());
+        }
+        let crc = crate::segment::format::crc32(&[&out[..len - 4]]);
+        out[len - 4..].copy_from_slice(&crc.to_be_bytes());
         out
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != ENCODED_LEN {
+        if bytes.len() < 6 {
             return None;
         }
         let magic = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
         let version = u16::from_be_bytes(bytes[4..6].try_into().ok()?);
-        let crc = u32::from_be_bytes(bytes[24..28].try_into().ok()?);
-        if magic != MAGIC || version != VERSION {
+        let len = match version {
+            VERSION => ENCODED_LEN,
+            VERSION_END => ENCODED_END_LEN,
+            _ => return None,
+        };
+        if magic != MAGIC || bytes.len() != len {
             return None;
         }
         // A later version may give these bytes a meaning this build would ignore.
         if bytes[6..8] != [0, 0] {
             return None;
         }
-        if crate::segment::format::crc32(&[&bytes[0..24]]) != crc {
+        let crc = u32::from_be_bytes(bytes[len - 4..].try_into().ok()?);
+        if crate::segment::format::crc32(&[&bytes[..len - 4]]) != crc {
             return None;
         }
+        let index = u64::from_be_bytes(bytes[8..16].try_into().ok()?);
         let generation = u64::from_be_bytes(bytes[16..24].try_into().ok()?);
+        let end = match version {
+            VERSION => None,
+            _ => {
+                let end = u64::from_be_bytes(bytes[24..32].try_into().ok()?);
+                // An end that is index + 1 is written as version 1.
+                if end == index.saturating_add(1) {
+                    return None;
+                }
+                Some(end)
+            }
+        };
         // Generation 0 is no term, so it names no entry.
         (generation != 0).then_some(Self {
-            index: u64::from_be_bytes(bytes[8..16].try_into().ok()?),
+            index,
             generation,
+            end,
         })
     }
 }
