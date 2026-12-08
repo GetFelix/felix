@@ -158,12 +158,14 @@ impl Machine {
         };
         let data = stored.map(|stored| stored.data).unwrap_or_default();
         let mut snapshot_end = None;
+        let mut snapshot_rule = false;
         let (cache, groups) = match kind {
             // The table as of the snapshot's last entry; openraft applies
             // the group entries above it again.
             ShardKind::Stream => {
                 let carried = StreamSnapshot::decode(&data)?;
                 snapshot_end = state.last_applied.map(|id| carried.end_after(id.index));
+                snapshot_rule = carried.switched;
                 let mut groups = ShardGroups::default();
                 groups.reset(carried.groups);
                 (None, Some(Arc::new(parking_lot::RwLock::new(groups))))
@@ -176,7 +178,14 @@ impl Machine {
         };
         let applied = state.last_applied.as_ref().map(point);
         let end = applied_end(log, applied, snapshot_end)?;
-        let commits = Commits::resumed(applied, end)
+        let switched = match (log.filter(|_| matches!(kind, ShardKind::Stream)), applied) {
+            (Some(log), Some(at)) => log
+                .switched_after(at.index)
+                .map_err(io::Error::other)?
+                .unwrap_or(snapshot_rule),
+            _ => snapshot_rule,
+        };
+        let commits = Commits::resumed(applied, end, switched)
             .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
         let (published, watched) = watch::channel(commits.clone());
         let applied = Queue::new();
@@ -1305,6 +1314,7 @@ impl Machine {
             // the same from the entries below it.
             let base = self.commits.base_of(entry.log_id.index);
             let holds = match &entry.payload {
+                EntryPayload::Normal(command) if command.offset_rule => Holds::Marker,
                 EntryPayload::Normal(command) if command.holds_record_at(base) => {
                     match command.cond {
                         Some(CondPlace { position, len }) => Holds::Piece { position, len },
@@ -1440,6 +1450,7 @@ impl Machine {
         // the old snapshot and only more refusals, which the next install
         // repeats.
         let mut installed_end = None;
+        let mut installed_rule = false;
         let groups = match (&self.log, carried) {
             (
                 Some(log),
@@ -1471,6 +1482,7 @@ impl Machine {
                     next_offset.unwrap_or_else(|| offsets::after(id.index))
                 });
                 installed_end = Some(base);
+                installed_rule = switched;
                 log.remember_forgotten_cuts(base, cuts)
                     .await
                     .map_err(io::Error::other)?;
@@ -1503,9 +1515,11 @@ impl Machine {
         // A stream snapshot's end is the one it carries, as the forgotten
         // cuts' base above is. A cache shard's offsets are its indexes.
         let end = installed_end.unwrap_or_else(|| applied.map_or(0, |at| offsets::after(at.index)));
-        if end > self.commits.applied_end() {
+        // By index: past the marker, entries that hold no record take no
+        // offset, so a snapshot can be ahead at the same end.
+        if applied.map(|at| at.index) > self.commits.applied().map(|at| at.index) {
             let batch = open_batch(self.log.as_ref(), end).await?;
-            self.commits = Commits::resumed(applied, end).in_batch(batch);
+            self.commits = Commits::resumed(applied, end, installed_rule).in_batch(batch);
             self.quiet = 0..0;
             if self.publish() {
                 self.wake();

@@ -3936,6 +3936,58 @@ member of a group being formed.
 > `a_group_restarted_whole_with_its_leader_first_has_a_leader_within_its_holds` and
 > `a_held_member_handed_the_leadership_stands_and_is_ticked`.
 
+### The offset rule
+
+Every entry of a group's log has an index, and a stream shard's entries
+also have record offsets. While every entry takes one offset the two are
+equal, and a leader's blank entry, a membership change, a trim and a group
+write each use up an offset that holds no record. Once the fleet has
+finalized `raft_snapshot_offsets`, a stream shard's leader appends one
+**offset-rule marker** (`Command::offset_rule_marker`, frame kind 10, wire
+entry tag 11). Entries at or below the first marker take one offset each,
+the marker included; entries after it take one per record they hold, so an
+entry that holds none takes none.
+
+The rule is a function of the log prefix, never of the fleet gate. The gate
+only decides whether the leader proposes the marker; members see the fleet
+finalize at different moments, so a check at apply or append time would
+number one entry two ways. Every member applies the same entries and counts
+the same offsets (`offsets::taken`, `Commits::apply`), and storage reads
+the rule from each frame's `FRAME_SWITCHED` bit (`docs/storage-format.md`,
+"The offset rule").
+
+- **Who proposes it.** A leader of a stream shard whose term is open, on
+  its timer check, while its applied log holds no marker
+  (`Group::offer_offset_rule`). It does not wait for the answer: the
+  applied log says whether the marker took, and one that did not is
+  offered again after 10 s. A cache shard never gets one: its offsets are
+  its indexes.
+- **Two markers.** Two leaders can both propose one. The first committed
+  marker switches the rule; a later one is an entry that holds no record,
+  so after the first it takes no offset and changes nothing.
+- **A marker that does not commit.** A new leader cuts it like any other
+  uncommitted entry, and storage takes the rule back with it.
+- **Older builds.** A member that predates the rule refuses wire tag 11
+  and frame kind 10, which is why only a finalized fleet proposes it.
+- **Snapshots, purges and re-forms.** A stream snapshot taken past the
+  marker carries the rule (`FLSW`), a purge keeps it in `raft-purged`
+  (version 3), and a learner pulling a re-formed group's base is told the
+  first entry's offset and rule (base answer 10). A re-form's gap still
+  reserves one offset for every index a lost tail could have held, marker
+  or not: counting fewer could give out an acknowledged offset again.
+- **Conditional writes.** A conditional batch expects the log id of the
+  entry its offset follows, read from the leader's log
+  (`propose::expected_last`), since an offset no longer names an index.
+  A batch is kept as one run from its first piece: once a piece misses,
+  the rest miss too, so a missed piece that takes no offset cannot leave a
+  later one at its own expected offset (`Command::misses_its_run`).
+
+> **Tests:** `raft::tests::offset_rule::a_finalized_fleet_switches_at_one_index_and_blanks_after_take_no_offset`,
+> `raft::tests::offset_rule::an_unfinalized_fleet_never_proposes_the_marker`,
+> `raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`,
+> `raft::tests::commit::entries_after_the_marker_take_one_offset_per_record` and
+> `raft::wire::tests::an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else`.
+
 ### Reads
 
 `read_bound` is the commit index plus one, for every stream and every
@@ -8117,7 +8169,7 @@ before `save_vote` returns in every mode.
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
 | A saved commit index ahead of the durable log is capped in a kept directory too: an open lowers it (`raft_log/writer.rs:104` `save_committed`), but the re-form reads kept directories without opening them, so it must cap it the same way | `felix-storage/src/raft_copy/reform.rs` (`read_kept`), read by `felix_replication::raft::reform_report` | a kept directory whose saved commit is past its last entry that decodes is cut at the entry, not at the saved index |
-| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:918` `sync` | a snapshot never covers an entry above `flushed` |
+| Snapshot waits for the durable bound | `felix-replication/src/raft/machine.rs:927` `sync` | a snapshot never covers an entry above `flushed` |
 | The periodic flusher's failure poisons a Raft log and rotates the copy | `felix-storage/src/disk_log/sync.rs:270` `PeriodicSyncer` | a failed tick rotates, as a failed commit flush does |
 | The re-form reads every reservation and pads above the highest (with the re-form command) | `raft_copy/vouch.rs` (`ReformPlan::first_index`), used by the re-form command | `raft_shards/reform.rs`: `a_relaxed_leader_and_follower_lose_power_and_the_re_form_keeps_every_ack` gives out no offset again |
 

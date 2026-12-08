@@ -20,20 +20,20 @@ A conditional write carries the offset its first record must land at:
 record of a batch of several also carries its place in the batch
 (`crates/server/felix-replication/src/raft/types.rs:225` `cond`), which the
 log stores as a `CondPiece` mark
-(`crates/server/felix-replication/src/raft/codec.rs:146` `CondPiece`).
+(`crates/server/felix-replication/src/raft/codec.rs:160` `CondPiece`).
 
 **Where the condition is checked.** Only where the leader's log appends the
 entry, at its final place. The Raft log codec asks `blank_at`
-(`crates/server/felix-storage/src/raft_log/codec.rs:133` `blank_at`), which
+(`crates/server/felix-storage/src/raft_log/codec.rs:141` `blank_at`), which
 compares the entry's base offset with `expected` plus the record's place
-(`crates/server/felix-replication/src/raft/types.rs:273` `blank_at`). Off
+(`crates/server/felix-replication/src/raft/types.rs:282` `blank_at`). Off
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1308` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1318` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
-(`crates/server/felix-replication/src/raft/propose.rs:862` `WriteOption::expect_leader`).
+(`crates/server/felix-replication/src/raft/propose.rs:877` `WriteOption::expect_leader`).
 
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
@@ -121,7 +121,7 @@ WriteOption::expect_leader(T).with_last_log_id(LogId(T, X - 1))
 
 The term alone names the entry's leader because Felix declares openraft's
 `leader_id_std`, whose committed leader id is just the term
-(`crates/server/felix-replication/src/raft/types.rs:578` `leader_id_std`);
+(`crates/server/felix-replication/src/raft/types.rs:644` `leader_id_std`);
 under `leader_id_adv` it would carry the leader's node id too.
 
 By the previous section this is not an approximation: the precondition holds
@@ -136,7 +136,7 @@ proposing, with the leader's tail.
 Once offsets part from indexes (a re-form's gap, a snapshot's carried end,
 an empty entry after the offset-rule marker taking no offset), `X - 1` is
 no longer the entry before `X`. The propose task then finds it through the
-leader's log (`crates/server/felix-replication/src/raft/propose.rs:889` `expected_last`): when the
+leader's log (`crates/server/felix-replication/src/raft/propose.rs:882` `expected_last`): when the
 log's next offset is `X`, the expected id is the log's last entry. Past the
 log's end it counts one offset for each entry openraft holds that the log
 does not yet, which holds for the single-record entries a leader writes; a
@@ -150,7 +150,7 @@ index `X - 1`. All `n` land at `X .. X + n - 1` or none is appended.
 
 **The propose queue.** One task per group hands every stream write to
 openraft in queue order, and drains several queued batches into one
-`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:673` `drain`,
+`write_many` call (`crates/server/felix-replication/src/raft/propose.rs:688` `drain`,
 `:688` `run`). It does not wait for one call to be answered before
 the next; openraft takes calls in the order they are sent. Because RaftCore
 compares at its own append, a conditional write sees every write the task
@@ -214,7 +214,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1139` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:1154` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:
@@ -303,6 +303,23 @@ The step-4 mapping:
 Each resend needs a fresh count-0 entry to land in a gap of microseconds, so
 the bound is rarely reached. The bound keeps a stream with heavy consumer
 group traffic from starving a conditional writer.
+
+**A batch is kept as one run.** Once a missed piece takes no offset, the
+per-piece offset check alone can keep part of a batch: a first piece that
+misses by one takes nothing, so the second sits at `expected + 1` and would
+be kept. So a piece past the first is kept only when the entry right below
+it is the kept piece before it in the same batch; once one piece misses,
+the rest miss too (`Command::misses_its_run`, the codec's `blank_at`). Below
+the offset-rule marker this changes no outcome, because a missed piece
+takes an offset there and no later piece of its batch can land on its own.
+TLA: `FelixRaftCond` with `PieceRule = "run"`. Test:
+`raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`.
+
+**What is built.** Mapping step 1: `propose::expected_last` reads the
+leader's log, so the precondition compares the offset the log ends at,
+never an index derived from the offset. Steps 2 and 3 (resending past
+count-0 entries) are not built: after the marker a conditional that races a
+blank is refused with `offset_mismatch` and the writer retries.
 
 **Order.** This design should land before #3359's adapter. It touches no
 bytes on disk, the adapter is still unbuilt (only its models are on main),

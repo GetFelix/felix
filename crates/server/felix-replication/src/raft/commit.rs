@@ -52,6 +52,9 @@ pub(crate) struct Commits {
     /// The conditional batch the applied entries end inside, undecided until
     /// its last piece or another entry is applied. See `log::conditional`.
     batch: Option<OpenBatch>,
+    /// Whether an applied entry is the offset-rule marker, so the next
+    /// entry takes one offset per record it holds: [`offsets::taken`].
+    switched: bool,
 }
 
 /// A conditional batch whose pieces from `first` up to the last applied
@@ -77,6 +80,9 @@ pub(crate) enum Holds {
         len: u32,
     },
     Nothing,
+    /// The offset-rule marker: holds no record, and switches the rule for
+    /// the entries after it.
+    Marker,
 }
 
 /// How many offsets just below each applied record hold no record, as the
@@ -201,16 +207,24 @@ pub(crate) enum TermAt {
 
 impl Commits {
     /// A member that starts with `applied` as its last applied entry and
-    /// `end` as the offset after it. The term is known only from `end` on:
-    /// where the last applied entry's own records start is not known here.
-    pub(crate) fn resumed(applied: Option<LogPoint>, end: u64) -> Self {
+    /// `end` as the offset after it, `switched` when the entries after it
+    /// are past the offset-rule marker. The term is known only from `end`
+    /// on: where the last applied entry's own records start is not known
+    /// here.
+    pub(crate) fn resumed(applied: Option<LogPoint>, end: u64, switched: bool) -> Self {
         Self {
             applied,
             end,
             starts: applied.into_iter().map(|at| (at, end)).collect(),
             quiet: VecDeque::new(),
             batch: None,
+            switched,
         }
+    }
+
+    /// Whether the applied entries hold the offset-rule marker.
+    pub(crate) fn switched(&self) -> bool {
+        self.switched
     }
 
     /// `self` with the last applied entry inside `batch`, as a member that
@@ -265,7 +279,8 @@ impl Commits {
         // Everything below is in offsets: the entry's base offset, and
         // where the offsets it takes end.
         let index = self.base_of(at.index);
-        self.advance(at, offsets::taken(holds));
+        self.advance(at, offsets::taken(holds, self.switched));
+        self.switched |= holds == Holds::Marker;
         let end = self.end;
         if let Some(open) = self.batch.take() {
             match holds {
@@ -307,7 +322,7 @@ impl Commits {
             // A last piece with no batch below it is kept, as `resolve`
             // keeps it. One past its batch's length is no batch's.
             Holds::Piece { position, len } => position < len,
-            Holds::Nothing => false,
+            Holds::Nothing | Holds::Marker => false,
         };
         if record {
             if quiet.end == index && !quiet.is_empty() {

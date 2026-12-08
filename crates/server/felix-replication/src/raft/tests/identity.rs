@@ -1718,6 +1718,7 @@ async fn a_poisoned_single_copy_group_comes_back_empty_and_serves_nothing() {
         let member = runtime.group(&shard(0)).expect("group");
         async move {
             let command = Command {
+                offset_rule: false,
                 timestamp_micros: 1_700_000_000,
                 payload: Bytes::from_static(payload),
                 producer: None,
@@ -2243,6 +2244,7 @@ async fn a_follower_reopens_at_once_after_a_close_under_load() {
             tokio::spawn(async move {
                 for _ in 0..50 {
                     let command = Command {
+                        offset_rule: false,
                         timestamp_micros: 1_700_000_000,
                         payload: Bytes::from_static(b"load"),
                         producer: None,

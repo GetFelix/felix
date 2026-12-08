@@ -80,6 +80,7 @@ fn every_request() -> Vec<RaftRequest> {
         EntryOf::<ShardTypes>::new_normal(
             log_id(2, 6),
             Command {
+                offset_rule: false,
                 timestamp_micros: 99,
                 payload: Bytes::from_static(b"a record"),
                 producer: None,
@@ -97,6 +98,7 @@ fn every_request() -> Vec<RaftRequest> {
         EntryOf::<ShardTypes>::new_normal(
             log_id(2, 8),
             Command {
+                offset_rule: false,
                 timestamp_micros: 100,
                 payload: Bytes::from_static(b"a producer's batch"),
                 producer: Some(ProducerMark {
@@ -118,6 +120,7 @@ fn every_request() -> Vec<RaftRequest> {
         EntryOf::<ShardTypes>::new_normal(
             log_id(2, 9),
             Command {
+                offset_rule: false,
                 timestamp_micros: 101,
                 payload: Bytes::from_static(b"a piece of a batch"),
                 producer: Some(ProducerMark {
@@ -139,6 +142,7 @@ fn every_request() -> Vec<RaftRequest> {
         EntryOf::<ShardTypes>::new_normal(
             log_id(2, 10),
             Command {
+                offset_rule: false,
                 timestamp_micros: 102,
                 payload: Bytes::from_static(b"a conditional publish"),
                 producer: None,
@@ -155,6 +159,7 @@ fn every_request() -> Vec<RaftRequest> {
         EntryOf::<ShardTypes>::new_normal(
             log_id(2, 11),
             Command {
+                offset_rule: false,
                 timestamp_micros: 103,
                 payload: Bytes::from_static(b"a trim's headers"),
                 producer: None,
@@ -604,6 +609,7 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
         entries: vec![EntryOf::<ShardTypes>::new_normal(
             log_id(2, 10),
             Command {
+                offset_rule: false,
                 timestamp_micros: 102,
                 payload: payload.clone(),
                 producer: None,
@@ -628,7 +634,7 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
     const { assert!(ENTRY_CONDITIONAL > ENTRY_PIECE) };
     // An older build takes 5 the way this one takes any tag it lacks.
     let mut unknown = BytesMut::from(&bytes[..]);
-    unknown[at] = ENTRY_COND_PIECE + 1;
+    unknown[at] = ENTRY_OFFSET_RULE + 1;
     let refused = decode_request(unknown.freeze()).expect_err("refused");
     assert!(
         refused.to_string().contains("is not an entry payload"),
@@ -642,6 +648,7 @@ fn a_conditional_entry_is_refused_by_its_tag_on_an_older_build() {
 fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
     let payload = Bytes::from_static(b"a trim's headers");
     let trim = |expected, producer| Command {
+        offset_rule: false,
         timestamp_micros: 103,
         payload: payload.clone(),
         producer,
@@ -671,7 +678,7 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
     // Tags 0 to 5 are what the build before this one reads.
     const { assert!(ENTRY_TRIM == ENTRY_CONDITIONAL + 1) };
     let mut older = BytesMut::from(&bytes[..]);
-    older[at] = ENTRY_COND_PIECE + 1;
+    older[at] = ENTRY_OFFSET_RULE + 1;
     let refused = decode_request(older.freeze()).expect_err("refused");
     assert!(
         refused.to_string().contains("is not an entry payload"),
@@ -698,6 +705,7 @@ fn a_trim_entry_is_refused_by_its_tag_on_an_older_build() {
 fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     let payload = Bytes::from_static(b"an encoded commit");
     let commit = |expected, producer, publisher| Command {
+        offset_rule: false,
         timestamp_micros: 104,
         payload: payload.clone(),
         producer,
@@ -733,7 +741,7 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
         let at = bytes.len() - payload.len() - 4 - 8 - 1;
         assert_eq!(bytes[at], ENTRY_COMMIT);
         let mut older = BytesMut::from(&bytes[..]);
-        older[at] = ENTRY_COND_PIECE + 1;
+        older[at] = ENTRY_OFFSET_RULE + 1;
         let refused = decode_request(older.freeze()).expect_err("refused");
         assert!(refused.to_string().contains("is not"), "{refused}");
     }
@@ -759,6 +767,7 @@ fn a_commit_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
 fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     let payload = Bytes::from_static(b"an encoded group entry");
     let group = || Command {
+        offset_rule: false,
         timestamp_micros: 105,
         payload: payload.clone(),
         producer: None,
@@ -796,7 +805,7 @@ fn a_group_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() {
     // Tags 0 to 8 are what the build before this one reads.
     const { assert!(ENTRY_GROUP == ENTRY_COMMIT + 1) };
     let mut older = BytesMut::from(&bytes[..]);
-    older[at] = ENTRY_COND_PIECE + 1;
+    older[at] = ENTRY_OFFSET_RULE + 1;
     let refused = decode_request(older.freeze()).expect_err("refused");
     assert!(
         refused.to_string().contains("is not an entry payload"),
@@ -851,6 +860,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
     let publisher = Bytes::from_static(b"svc-orders");
     let headers = Bytes::from_static(b"\x00\x01k\x00\x01v");
     let record = |producer, expected, publisher: Option<Bytes>, headers: Option<Bytes>| Command {
+        offset_rule: false,
         timestamp_micros: 104,
         payload: payload.clone(),
         producer,
@@ -918,7 +928,7 @@ fn an_attributed_entry_reads_back_and_is_refused_by_its_tag_on_an_older_build() 
             // Tags 0 to 6 are what the build before this one reads.
             const { assert!(ENTRY_ATTRIBUTED == ENTRY_TRIM + 1) };
             let mut older = BytesMut::from(&bytes[..]);
-            older[at] = ENTRY_COND_PIECE + 1;
+            older[at] = ENTRY_OFFSET_RULE + 1;
             let refused = decode_request(older.freeze()).expect_err("refused");
             assert!(
                 refused.to_string().contains("is not an entry payload"),
@@ -999,6 +1009,7 @@ fn a_large_append_is_cut_to_fit_a_frame() {
             EntryOf::<ShardTypes>::new_normal(
                 log_id(2, index),
                 Command {
+                    offset_rule: false,
                     timestamp_micros: 1,
                     payload: record.clone(),
                     producer: None,
@@ -1052,6 +1063,7 @@ fn an_append_is_cut_to_what_crosses_a_gigabit_link_in_time() {
             EntryOf::<ShardTypes>::new_normal(
                 log_id(2, index),
                 Command {
+                    offset_rule: false,
                     timestamp_micros: 1,
                     payload: record.clone(),
                     producer: None,
@@ -1155,6 +1167,7 @@ fn a_membership_entry_with_no_voters_is_refused() {
 #[test]
 fn an_entry_that_continues_a_batch_is_refused() {
     let record = Command {
+        offset_rule: false,
         timestamp_micros: 100,
         payload: Bytes::from_static(b"a record"),
         producer: None,
@@ -1204,6 +1217,7 @@ fn piece_entry(expected: Option<u64>, position: u32, len: u32) -> Request {
         entries: vec![EntryOf::<ShardTypes>::new_normal(
             log_id(2, 11),
             Command {
+                offset_rule: false,
                 timestamp_micros: 103,
                 payload: Bytes::from_static(b"a piece"),
                 producer: None,
@@ -1532,4 +1546,54 @@ fn encodings_match_their_golden_digest() {
     );
     fnv(&mut hash, &encode_beats_reply(&every_reply()));
     assert_eq!(hash, 0x9131_abe9_9296_b490, "digest {hash:#018x}");
+}
+
+/// **The offset-rule marker is a new tag.** It round-trips as a bare
+/// marker, a build that predates it refuses the entry by its tag rather
+/// than store an empty record that takes an offset, and a marker that
+/// names anything else is neither sent nor read.
+#[test]
+fn an_offset_rule_marker_is_its_own_tag_and_carries_nothing_else() {
+    let append = |command| {
+        request(Request::Append(AppendEntriesRequest {
+            vote: vote(2, true),
+            prev_log_id: None,
+            entries: vec![EntryOf::<ShardTypes>::new_normal(log_id(2, 13), command)],
+            leader_commit: None,
+        }))
+    };
+    let marker = Command::offset_rule_marker();
+    let bytes = encode_request(&append(marker.clone())).expect("encode");
+    assert_eq!(bytes[0], 7, "the layout is unchanged");
+    let Request::Append(read) = decode_request(bytes.clone()).expect("decode").body else {
+        panic!("not an append");
+    };
+    let EntryPayload::Normal(command) = &read.entries[0].payload else {
+        panic!("not a normal entry");
+    };
+    assert_eq!(*command, marker);
+    assert!(command.offset_rule && command.is_bare_marker());
+    // The tag, then a zero time and a zero length.
+    let at = bytes.len() - 4 - 8 - 1;
+    assert_eq!(bytes[at], ENTRY_OFFSET_RULE);
+    const { assert!(ENTRY_OFFSET_RULE == ENTRY_COND_PIECE + 1) };
+    let mut older = BytesMut::from(&bytes[..]);
+    older[at] = ENTRY_OFFSET_RULE + 1;
+    let refused = decode_request(older.freeze()).expect_err("refused");
+    assert!(
+        refused.to_string().contains("is not an entry payload"),
+        "{refused}"
+    );
+    // A marker with a record is never sent, and never read.
+    let mut loaded = marker.clone();
+    loaded.payload = Bytes::from_static(b"x");
+    assert!(encode_request(&append(loaded)).is_err());
+    let mut forged = BytesMut::from(&bytes[..bytes.len() - 4]);
+    forged.put_u32(1);
+    forged.put_u8(b'x');
+    let refused = decode_request(forged.freeze()).expect_err("refused");
+    assert!(
+        refused.to_string().contains("names something else"),
+        "{refused}"
+    );
 }

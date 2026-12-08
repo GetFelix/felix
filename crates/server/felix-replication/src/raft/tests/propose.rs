@@ -662,6 +662,7 @@ async fn a_token_does_not_leave_with_an_append() {
     );
     let (token, written) = WrittenToken::channel();
     let command = Command {
+        offset_rule: false,
         expected: None,
         trim: None,
         commit: false,
@@ -790,6 +791,7 @@ async fn a_record_past_the_heartbeat_gets_the_time_it_needs() {
     );
     // 240 ms on the link, past a 200 ms heartbeat.
     let command = Command {
+        offset_rule: false,
         expected: None,
         trim: None,
         commit: false,
@@ -953,6 +955,7 @@ pub(super) async fn cut_after_first(
 ) -> Result<Span, Unacknowledged> {
     use super::super::propose::write;
     let command = |payload: &&'static [u8]| Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,
@@ -1038,6 +1041,7 @@ async fn a_term_bound_drain_lands_as_one_run_beside_another_writer() {
     let member = cluster.runtime(&leader.broker).group(&shard(0));
     let raft = member.expect("group").raft().clone();
     let command = |payload: &'static [u8]| Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(payload),
         producer: None,

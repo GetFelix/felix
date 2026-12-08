@@ -1183,6 +1183,7 @@ async fn a_conditional_entry_off_its_offset_is_a_blank_on_every_member() {
     let at = led.committed + 1;
     let raft = leader_member(&led).raft().clone();
     let off = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"off"),
         producer: None,
@@ -1224,6 +1225,7 @@ async fn the_backstop_blanks_and_counts_a_proposed_entry_off_its_offset() {
     let raft = leader_member(&led).raft().clone();
     let (token, _written) = felix_storage::raft_log::WrittenToken::channel();
     let off = Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"off"),
         producer: None,

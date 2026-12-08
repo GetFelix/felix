@@ -100,6 +100,20 @@ impl StoredMembership {
 
 impl EntryCodec<ShardTypes> for ShardCodec {
     fn encode_data(&self, data: &Command) -> io::Result<AppendRecord> {
+        // The marker's frame carries nothing, so anything else it named
+        // would be dropped on the way to disk.
+        if data.offset_rule {
+            if !data.is_bare_marker() {
+                return Err(invalid("an offset-rule marker names something else".into()));
+            }
+            return Ok(AppendRecord {
+                payload: Bytes::new(),
+                timestamp_micros: data.timestamp_micros,
+                mark: RecordMark::OffsetRule,
+                publisher: None,
+                headers: None,
+            });
+        }
         if data.trim.is_some() && data.producer.is_some() {
             return Err(invalid("a trim names a producer".into()));
         }
@@ -162,6 +176,12 @@ impl EntryCodec<ShardTypes> for ShardCodec {
                 "a group record names a publisher or headers".into(),
             ));
         }
+        if record.mark.is_offset_rule() && (record.publisher.is_some() || record.headers.is_some())
+        {
+            return Err(invalid(
+                "an offset-rule marker names a publisher or headers".into(),
+            ));
+        }
         let trim = match record.mark {
             RecordMark::Trim { floor } => Some(floor),
             _ => None,
@@ -171,6 +191,7 @@ impl EntryCodec<ShardTypes> for ShardCodec {
             _ => None,
         };
         Ok(Command {
+            offset_rule: record.mark.is_offset_rule(),
             timestamp_micros: record.timestamp_micros,
             payload: record.payload,
             producer: ProducerMark::of_record(record.mark)?,
@@ -185,8 +206,13 @@ impl EntryCodec<ShardTypes> for ShardCodec {
         })
     }
 
-    fn blank_at(&self, data: &Command, offset: u64) -> bool {
-        let blank = data.blank_at(offset);
+    fn blank_at(
+        &self,
+        data: &Command,
+        offset: u64,
+        below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
+    ) -> io::Result<bool> {
+        let blank = data.blank_at(offset) || data.misses_its_run(below)?;
         // Only the leader's own append of a proposed command carries a
         // token, and the propose task sends every conditional batch with a
         // log-id precondition. A blank here means that check let through a
@@ -195,7 +221,7 @@ impl EntryCodec<ShardTypes> for ShardCodec {
         if blank && data.written.is_some() && data.cond.is_none_or(|cond| cond.position == 0) {
             backstop_blanked(data, offset);
         }
-        blank
+        Ok(blank)
     }
 
     fn written_token(&self, data: &Command) -> Option<WrittenToken> {

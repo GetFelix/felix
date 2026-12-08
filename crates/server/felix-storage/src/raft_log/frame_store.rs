@@ -46,8 +46,8 @@ use crate::disk_log::{
     InlineWrites, ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::{
-    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
-    ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
+    ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
@@ -2822,6 +2822,24 @@ impl RaftStore for FrameStore {
             return Err(StorageError::Closed(self.inner.label.clone()));
         }
         write().map_err(StorageError::Io)
+    }
+
+    fn cond_piece_at(&self, index: u64) -> Result<Option<CondPiece>> {
+        let log = self.inner.log.read();
+        if index < log.oldest_index() || index >= log.next_index() {
+            return Ok(None);
+        }
+        Ok(log
+            .read_held(index, index + 1)?
+            .first()
+            .filter(|frame| frame.index == index)
+            .and_then(|frame| match frame.kind {
+                FrameKind::Piece(piece) => match super::entry_frame::mark_of(piece) {
+                    Some(RecordMark::CondPiece(piece)) => Some(piece),
+                    _ => None,
+                },
+                _ => None,
+            }))
     }
 
     fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send {

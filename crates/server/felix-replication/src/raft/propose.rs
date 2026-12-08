@@ -518,6 +518,7 @@ pub(crate) fn split(batch: Batch) -> Result<(Proposal, Waiting), CommitError> {
             };
             bytes += record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len);
             Command {
+                offset_rule: false,
                 timestamp_micros: record.timestamp_micros,
                 payload: record.payload,
                 producer: first.map(|first| match per_record {
@@ -561,6 +562,7 @@ pub(crate) fn split_group(
     let commands = entries
         .into_iter()
         .map(|payload| Command {
+            offset_rule: false,
             timestamp_micros,
             payload,
             producer: None,
@@ -577,12 +579,25 @@ pub(crate) fn split_group(
     queued(commands, Vec::new(), Some(term), bytes, AckAt::Written)
 }
 
+/// The offset-rule marker, appended only while this member leads `term`.
+/// Acknowledged once written; whether it took is read from the apply.
+pub(crate) fn split_marker(term: u64) -> Result<(Proposal, Waiting), CommitError> {
+    queued(
+        vec![Command::offset_rule_marker()],
+        Vec::new(),
+        Some(term),
+        0,
+        AckAt::Written,
+    )
+}
+
 /// The same for a cache shard's writes. Each is one entry, and the batch
 /// is acknowledged once written: its caller waits for the commit.
 pub(crate) fn split_cache(writes: Vec<Unstamped>) -> Result<(Proposal, Waiting), CommitError> {
     let commands = writes
         .iter()
         .map(|_| Command {
+            offset_rule: false,
             timestamp_micros: 0,
             payload: Bytes::new(),
             producer: None,

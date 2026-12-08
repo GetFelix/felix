@@ -39,6 +39,7 @@ fn add(key: &str, delta: i64, sequence: u64) -> CacheCommand {
 /// against whoever leads next until `PATIENCE` is spent.
 async fn write(cluster: &Cluster, stamp: u64, command: CacheCommand) -> u64 {
     let command = Command {
+        offset_rule: false,
         timestamp_micros: stamp,
         payload: command.encode(),
         producer: None,
@@ -224,6 +225,7 @@ async fn a_stamp_taken_in_one_term_is_not_written_in_another() {
     let (_, group) = leading(&cluster).await;
     let term = group.open_term().expect("open");
     let command = |sequence| Command {
+        offset_rule: false,
         timestamp_micros: 10,
         payload: put("k", b"one", sequence).encode(),
         producer: None,
@@ -470,6 +472,7 @@ async fn a_read_waits_until_the_leader_has_applied_what_is_committed() {
 
     let held = Arc::clone(&group.apply_hold).lock_owned().await;
     let second = Command {
+        offset_rule: false,
         timestamp_micros: 20,
         payload: put("k", b"two", 2).encode(),
         producer: None,
@@ -511,6 +514,7 @@ async fn a_read_whose_apply_lags_past_the_election_timeout_waits_out_its_own_dea
 
     let held = Arc::clone(&group.apply_hold).lock_owned().await;
     let second = Command {
+        offset_rule: false,
         timestamp_micros: 20,
         payload: put("k", b"two", 2).encode(),
         producer: None,
@@ -562,6 +566,7 @@ async fn a_snapshot_holds_the_state_as_of_the_entry_it_names() {
     let cache = cache.expect("a cache group");
     let entry = |index: u64, command: CacheCommand| {
         let command = Command {
+            offset_rule: false,
             timestamp_micros: index * 10,
             payload: command.encode(),
             producer: None,
@@ -617,6 +622,7 @@ fn entries(
     let entries: Vec<_> = (first..=last)
         .map(|index| {
             let command = Command {
+                offset_rule: false,
                 timestamp_micros: index * 10,
                 payload: command(index).encode(),
                 producer: None,
@@ -1530,6 +1536,7 @@ async fn what_a_write_call_per_entry_costs() {
             let started = std::time::Instant::now();
             for round in 0..ROUNDS {
                 let commands = (0..entries).map(|entry| Command {
+                    offset_rule: false,
                     timestamp_micros: 10,
                     payload: put("k", b"value", (mode * ROUNDS + round) * 1_000 + entry).encode(),
                     producer: None,
@@ -1667,6 +1674,7 @@ async fn a_snapshot_syncs_a_written_commit_log_first() {
         super::super::machine::Machine::open(snapshots, ShardKind::Cache, Some(&log), None).await;
     let super::super::machine::Opened { mut machine, .. } = opened.expect("open");
     let command = Command {
+        offset_rule: false,
         timestamp_micros: 10,
         payload: put("k", b"one", 1).encode(),
         producer: None,

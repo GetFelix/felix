@@ -9,7 +9,7 @@ use openraft::entry::{Entry, EntryPayload, RaftEntry};
 use openraft::type_config::alias::CommittedLeaderIdOf;
 
 use super::{LogTypes, WrittenToken, generation_of, invalid, log_id, term_of};
-use crate::log::{AppendRecord, LogRecord, Offset, RecordMark};
+use crate::log::{AppendRecord, CondPiece, LogRecord, Offset, RecordMark};
 
 /// How one user of the log stores what only it understands: its commands,
 /// its membership and its node ids.
@@ -29,11 +29,18 @@ pub trait EntryCodec<C: RaftTypeConfig>: Send + Sync + 'static {
     fn decode_data(&self, record: LogRecord) -> io::Result<C::D>;
 
     /// Whether `data`, as an entry whose base offset is `offset`, is stored
-    /// as a blank entry instead of its record. It must depend on `data` and
-    /// `offset` alone: the leader's append decides at the entry's final
-    /// place, and followers copy what it stored.
-    fn blank_at(&self, _data: &C::D, _offset: Offset) -> bool {
-        false
+    /// as a blank entry instead of its record. It must depend on `data`,
+    /// `offset` and the entry below alone: the leader's append decides at
+    /// the entry's final place, and followers copy what it stored. `below`
+    /// reads the kept conditional piece the entry just below is, if it is
+    /// one; a codec asks only for a piece past a batch's first.
+    fn blank_at(
+        &self,
+        _data: &C::D,
+        _offset: Offset,
+        _below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
+    ) -> io::Result<bool> {
+        Ok(false)
     }
 
     /// The token `data` carries, when its proposer waits to hear where it
@@ -103,12 +110,13 @@ pub(crate) type LogEntry<C> = Entry<
 >;
 
 /// The record that holds `entry`, whose base offset is `base_offset`, and
-/// the generation to stamp it with.
+/// the generation to stamp it with. `below` is [`EntryCodec::blank_at`]'s.
 pub(crate) fn record_from_entry<C, K>(
     codec: &K,
     entry: &LogEntry<C>,
     base_offset: Offset,
     timestamp_micros: u64,
+    below: &mut dyn FnMut() -> io::Result<Option<CondPiece>>,
 ) -> io::Result<(AppendRecord, u64)>
 where
     C: LogTypes,
@@ -129,8 +137,12 @@ where
             Bytes::copy_from_slice(&generation.to_be_bytes()),
         )
     };
+    let blanked = match &entry.payload {
+        EntryPayload::Normal(data) => codec.blank_at(data, base_offset, below)?,
+        _ => false,
+    };
     let record = match &entry.payload {
-        EntryPayload::Normal(data) if codec.blank_at(data, base_offset) => blank(generation),
+        _ if blanked => blank(generation),
         EntryPayload::Blank => blank(generation),
         EntryPayload::Membership(membership) => {
             internal(RecordMark::Membership, codec.encode_membership(membership)?)

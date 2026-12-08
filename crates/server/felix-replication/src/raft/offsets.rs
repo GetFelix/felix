@@ -10,13 +10,18 @@ use felix_storage::log::Offset;
 
 use super::commit::Holds;
 
-/// How many offsets an applied entry holding `holds` takes. One for every
-/// entry while a count-0 entry still advances the offset by one; the step
-/// that lets an offset differ from its index makes an entry that holds no
-/// record take none. Every member applies the same entries, so every member
-/// counts the same offsets.
-pub(crate) fn taken(_holds: Holds) -> u64 {
-    1
+/// How many offsets an applied entry holding `holds` takes, `switched`
+/// when an earlier entry of the log is the offset-rule marker. Below it
+/// every entry takes one, the marker included; after it an entry takes one
+/// per record it holds. The rule is a function of the log prefix, so every
+/// member counts the same offsets. See `docs/per-shard-raft.md`, "The
+/// offset rule".
+pub(crate) fn taken(holds: Holds, switched: bool) -> u64 {
+    match holds {
+        _ if !switched => 1,
+        Holds::Record | Holds::Piece { .. } => 1,
+        Holds::Nothing | Holds::Marker => 0,
+    }
 }
 
 /// The offset after the entry at `index`: its next entry's base offset, and
@@ -41,6 +46,21 @@ pub(crate) fn genesis_offset(index: u64) -> Offset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn past_the_marker_only_records_take_offsets() {
+        let piece = Holds::Piece {
+            position: 0,
+            len: 2,
+        };
+        for holds in [Holds::Record, piece, Holds::Nothing, Holds::Marker] {
+            assert_eq!(taken(holds, false), 1, "{holds:?} below the marker");
+        }
+        assert_eq!(taken(Holds::Record, true), 1);
+        assert_eq!(taken(piece, true), 1);
+        assert_eq!(taken(Holds::Nothing, true), 0);
+        assert_eq!(taken(Holds::Marker, true), 0);
+    }
 
     #[test]
     fn an_entry_takes_one_offset() {

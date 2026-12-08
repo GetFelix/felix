@@ -208,6 +208,7 @@ async fn a_watch_joins_at_the_applied_edge_and_loses_no_write() {
 
     let held = Arc::clone(&group.apply_hold).lock_owned().await;
     let pending = Command {
+        offset_rule: false,
         timestamp_micros: 20,
         payload: put("b", b"two", 2).encode(),
         producer: None,

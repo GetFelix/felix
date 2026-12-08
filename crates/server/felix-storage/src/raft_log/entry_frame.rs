@@ -42,7 +42,9 @@ where
     K: EntryCodec<C>,
 {
     let (record, generation) =
-        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros)?;
+        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros, &mut || {
+            Ok(None)
+        })?;
     frame_from_record(
         record,
         generation,
@@ -358,7 +360,7 @@ fn record_of(
 
 /// The mark a piece frame was written from. `None` for a place no batch
 /// has.
-fn mark_of(piece: PieceTag) -> Option<RecordMark> {
+pub(crate) fn mark_of(piece: PieceTag) -> Option<RecordMark> {
     if !piece.well_formed() {
         return None;
     }

@@ -1,0 +1,234 @@
+//! The offset-rule marker on a running group: who proposes it, where it
+//! lands, and what the entries after it take. See `docs/per-shard-raft.md`,
+//! "The offset rule".
+
+use super::*;
+
+/// Let every broker's members carry snapshot offsets, and so propose the
+/// marker, when `finalized`. Set before the groups open.
+fn finalized(cluster: &Cluster, finalized: bool) {
+    for runtime in cluster.runtimes() {
+        runtime.carry_snapshot_offsets_when(move || finalized);
+    }
+}
+
+fn switched(cluster: &Cluster, broker: &str, n: u32) -> bool {
+    let group = cluster.runtime(broker).group(&shard(n)).expect("group");
+    group.commits().borrow().switched()
+}
+
+/// The index of the marker in `broker`'s log of group `n`, which holds
+/// every entry: the first one the next entry is switched after.
+fn marker_index(cluster: &Cluster, broker: &str, n: u32) -> Option<u64> {
+    let log = &cluster.logs[&(broker.to_string(), n)];
+    let (next, _) = log.next_position();
+    (0..next).find(|&index| log.switched_after(index).expect("read") == Some(true))
+}
+
+/// The offsets the entry at `index` takes in `broker`'s log of group `n`.
+fn taken(cluster: &Cluster, broker: &str, n: u32, index: u64) -> u64 {
+    let log = &cluster.logs[&(broker.to_string(), n)];
+    let at = |index| log.start_of(index).expect("read").expect("held").end;
+    at(index + 1) - at(index)
+}
+
+/// **A finalized fleet switches once, at one index on every member.** The
+/// leader proposes the marker once its term is open. A later leader's blank
+/// takes no offset on any member, a second marker changes nothing, and the
+/// commit table counts the same end as the log everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finalized_fleet_switches_at_one_index_and_blanks_after_take_no_offset() {
+    let mut cluster = Cluster::new(true);
+    finalized(&cluster, true);
+    cluster.form(0).await;
+    eventually(|| {
+        BROKERS
+            .iter()
+            .all(|broker| switched(&cluster, broker, 0))
+            .then_some(())
+    })
+    .await;
+    let at = marker_index(&cluster, "a", 0).expect("a marker");
+    for broker in BROKERS {
+        assert_eq!(marker_index(&cluster, broker, 0), Some(at), "{broker}");
+        assert_eq!(taken(&cluster, broker, 0, at), 1, "the marker takes one");
+    }
+
+    // A new leader's blank, after the marker.
+    let old = cluster.elected(0).await;
+    down(&cluster, &old.broker, true);
+    let new = cluster.elected(0).await;
+    assert_ne!(new, old);
+    let record_at = cluster.write(0, b"after the change").await;
+    down(&cluster, &old.broker, false);
+    // A second marker, then a record.
+    let group = cluster
+        .runtime(&new.broker)
+        .group(&shard(0))
+        .expect("group");
+    let again = group
+        .raft()
+        .client_write(Command::offset_rule_marker())
+        .await
+        .expect("a second marker")
+        .log_id
+        .index;
+    let last = cluster.write(0, b"after the second marker").await;
+    cluster.committed_everywhere(0, last).await;
+    for broker in BROKERS {
+        eventually(|| (cluster.last_applied(broker, 0)?.index >= last).then_some(())).await;
+        assert_eq!(
+            taken(&cluster, broker, 0, record_at - 1),
+            0,
+            "{broker}: the blank"
+        );
+        assert_eq!(
+            taken(&cluster, broker, 0, record_at),
+            1,
+            "{broker}: the record"
+        );
+        assert_eq!(
+            taken(&cluster, broker, 0, again),
+            0,
+            "{broker}: the second marker"
+        );
+        let log = &cluster.logs[&(broker.to_string(), 0)];
+        let group = cluster.runtime(broker).group(&shard(0)).expect("group");
+        assert_eq!(
+            group.commits().borrow().applied_end(),
+            log.next_position().1,
+            "{broker}: the commit table and the log agree"
+        );
+    }
+    cluster.stop().await;
+}
+
+/// **A fleet that has not finalized never proposes the marker.** Old
+/// builds would refuse it, so every entry keeps taking one offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinalized_fleet_never_proposes_the_marker() {
+    let mut cluster = Cluster::new(true);
+    finalized(&cluster, false);
+    cluster.form(0).await;
+    let last = cluster.write(0, b"a record").await;
+    cluster.committed_everywhere(0, last).await;
+    // Several of the leader's ticks.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for broker in BROKERS {
+        assert!(!switched(&cluster, broker, 0), "{broker}");
+        assert_eq!(marker_index(&cluster, broker, 0), None, "{broker}");
+        let log = &cluster.logs[&(broker.to_string(), 0)];
+        let (next, offset) = log.next_position();
+        assert_eq!(offset, next, "{broker}: every entry took one offset");
+    }
+    cluster.stop().await;
+}
+
+/// A conditional piece of a batch of `len` expected at `expected`.
+fn piece(
+    index: u64,
+    expected: u64,
+    position: u32,
+    len: u32,
+) -> openraft::type_config::alias::EntryOf<ShardTypes> {
+    use openraft::entry::RaftEntry;
+    let mut command = Command::offset_rule_marker();
+    command.offset_rule = false;
+    command.payload = Bytes::from_static(b"piece");
+    command.expected = Some(expected);
+    command.cond = Some(super::super::types::CondPlace { position, len });
+    openraft::type_config::alias::EntryOf::<ShardTypes>::new_normal(log_id(index), command)
+}
+
+fn log_id(index: u64) -> openraft::type_config::alias::LogIdOf<ShardTypes> {
+    openraft::type_config::alias::LogIdOf::<ShardTypes>::new(2u64.into(), index)
+}
+
+async fn append(
+    raft: &mut felix_storage::raft_log::RaftLog<ShardTypes, ShardCodec, FrameStore>,
+    entries: Vec<openraft::type_config::alias::EntryOf<ShardTypes>>,
+) {
+    use openraft::storage::{IOFlushed, RaftLogStorage};
+    use openraft::type_config::TypeConfigExt;
+    let (tx, rx) = ShardTypes::oneshot();
+    raft.append(entries, IOFlushed::signal(tx))
+        .await
+        .expect("append");
+    rx.await.expect("callback").expect("flush");
+}
+
+/// Which of the entries `from..to` hold a record, as stored.
+async fn kept(
+    raft: &mut felix_storage::raft_log::RaftLog<ShardTypes, ShardCodec, FrameStore>,
+    from: u64,
+    to: u64,
+) -> Vec<bool> {
+    use openraft::storage::{RaftLogReader, RaftLogStorage};
+    raft.get_log_reader()
+        .await
+        .try_get_log_entries(from..to)
+        .await
+        .expect("read")
+        .iter()
+        .map(|entry| matches!(entry.payload, openraft::EntryPayload::Normal(_)))
+        .collect()
+}
+
+/// **A conditional batch is kept as one run from its first piece.** Past
+/// the marker a missed piece takes no offset, so the piece after it can
+/// sit at its own expected offset. A batch whose first piece misses by
+/// one keeps none of it, and a batch whose first piece is kept keeps
+/// nothing after an entry that cuts it, though the next piece then lands
+/// at its expected offset. Offsets here are not indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
+    use openraft::entry::RaftEntry;
+    use openraft::type_config::alias::EntryOf;
+    let dir = tempfile::tempdir().expect("dir");
+    let disk = open_log(dir.path(), "a", 0, log_config());
+    let mut raft = felix_storage::raft_log::RaftLog::on_frames(
+        disk.clone(),
+        ShardCodec,
+        felix_storage::raft_log::TailBudget::process(),
+    )
+    .expect("raft log");
+    // A blank at 0 and the marker at 1, offsets 0 and 1.
+    append(
+        &mut raft,
+        vec![
+            EntryOf::<ShardTypes>::new_blank(log_id(0)),
+            EntryOf::<ShardTypes>::new_normal(log_id(1), Command::offset_rule_marker()),
+        ],
+    )
+    .await;
+    assert_eq!(disk.next_position(), (2, 2));
+
+    // Expected at 1, its first piece lands at 2 and misses; the second
+    // would sit at 2 = 1 + 1, the third at 3.
+    append(
+        &mut raft,
+        (0..3)
+            .map(|at| piece(2 + u64::from(at), 1, at, 3))
+            .collect(),
+    )
+    .await;
+    assert_eq!(kept(&mut raft, 2, 5).await, [false, false, false]);
+    assert_eq!(disk.next_position(), (5, 2), "missed pieces take no offset");
+
+    // Expected at 2: the first piece lands; a blank cuts the batch, and the
+    // second piece then sits at 3 = 2 + 1. One entry per append, so the
+    // piece below is read back from the log.
+    append(&mut raft, vec![piece(5, 2, 0, 3)]).await;
+    append(&mut raft, vec![EntryOf::<ShardTypes>::new_blank(log_id(6))]).await;
+    append(&mut raft, vec![piece(7, 2, 1, 3)]).await;
+    append(&mut raft, vec![piece(8, 2, 2, 3)]).await;
+    assert_eq!(kept(&mut raft, 5, 9).await, [true, false, false, false]);
+    assert_eq!(disk.next_position(), (9, 3));
+
+    // A whole batch, one piece per append, is kept.
+    append(&mut raft, vec![piece(9, 3, 0, 2)]).await;
+    append(&mut raft, vec![piece(10, 3, 1, 2)]).await;
+    assert_eq!(kept(&mut raft, 9, 11).await, [true, true]);
+    assert_eq!(disk.next_position(), (11, 5));
+    disk.close().await.expect("close");
+}

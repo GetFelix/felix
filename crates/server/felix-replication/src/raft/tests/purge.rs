@@ -291,7 +291,7 @@ async fn a_read_bound_is_where_the_committed_entry_ends_in_the_log() {
     // Past the log, or below it with nothing applied there: no bound.
     assert_eq!(end_after(&log, &none, 20), None);
     assert_eq!(end_after(&log, &none, 3), None);
-    let applied = Commits::resumed(Some(LogPoint { term: 1, index: 13 }), 8);
+    let applied = Commits::resumed(Some(LogPoint { term: 1, index: 13 }), 8, false);
     assert_eq!(end_after(&log, &applied, 3), Some(8));
     log.close().await.expect("close");
 }

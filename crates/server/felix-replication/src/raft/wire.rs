@@ -870,6 +870,10 @@ const ENTRY_GROUP: u8 = 9;
 /// build without it refuses the entry rather than store a piece as a plain
 /// record its readers would show apart from the rest of its batch.
 const ENTRY_COND_PIECE: u8 = 10;
+/// The offset-rule marker: laid out as [`ENTRY_RECORD`] with no time and
+/// no record. A new tag so a build that predates the rule refuses the
+/// entry rather than store it as an empty record taking an offset.
+const ENTRY_OFFSET_RULE: u8 = 11;
 /// [`ENTRY_ATTRIBUTED`] flags.
 const HAS_PUBLISHER: u8 = 1;
 const HAS_HEADERS: u8 = 2;
@@ -878,6 +882,16 @@ fn put_entry(buf: &mut BytesMut, entry: &EntryOf<ShardTypes>) -> io::Result<()> 
     put_log_id(buf, &entry.log_id);
     match &entry.payload {
         EntryPayload::Blank => buf.put_u8(0),
+        EntryPayload::Normal(command) if command.offset_rule => {
+            if !command.is_bare_marker() {
+                return Err(invalid(
+                    "an offset-rule marker names something else".to_string(),
+                ));
+            }
+            buf.put_u8(ENTRY_OFFSET_RULE);
+            buf.put_u64(0);
+            buf.put_u32(0);
+        }
         EntryPayload::Normal(command) => {
             if command.publisher.is_some() || command.headers.is_some() {
                 if command.trim.is_some() {
@@ -1052,6 +1066,13 @@ fn take_entry(buf: &mut Bytes) -> io::Result<EntryOf<ShardTypes>> {
         | ENTRY_COMMIT | ENTRY_GROUP | ENTRY_COND_PIECE) => {
             EntryOf::<ShardTypes>::new_normal(log_id, take_command(buf, tag)?)
         }
+        ENTRY_OFFSET_RULE => {
+            let command = take_command(buf, ENTRY_OFFSET_RULE)?;
+            if !command.is_bare_marker() {
+                return Err(invalid("an offset-rule marker names something else".into()));
+            }
+            EntryOf::<ShardTypes>::new_normal(log_id, command)
+        }
         2 => {
             // A config with no voters would let a joint quorum pass with no
             // votes. Only a snapshot's default membership is empty.
@@ -1119,6 +1140,7 @@ fn take_command(buf: &mut Bytes, tag: u8) -> io::Result<Command> {
     // A slice of the frame: the record is not copied.
     let payload = buf.split_to(len);
     Ok(Command {
+        offset_rule: tag == ENTRY_OFFSET_RULE,
         timestamp_micros,
         payload,
         producer,
