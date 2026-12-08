@@ -761,7 +761,7 @@ impl StreamState {
     }
 
     /// Move `next_seq` up to `tail`, the log's end, for a broker about to
-    /// lead the shard, whether or not it writes a generation-start record.
+    /// lead the shard.
     /// The `run` offsets just below `tail` are generation-start or trim
     /// records.
     ///
@@ -772,8 +772,8 @@ impl StreamState {
     /// it to `tail`, which waits until the read bound covers `tail`.
     ///
     /// Skipped while batches are held: they are released in order and pin
-    /// their own offsets. Only before the leader serves. Subscribers still registered are ended as
-    /// for a move to `to()`, as in `advance_to`.
+    /// their own offsets. Only before the leader serves. Subscribers still
+    /// registered are ended as for a move to `to()`, as in `advance_to`.
     pub(crate) fn lead_from(&self, tail: u64, run: u64, to: impl FnOnce() -> ShardHandoff) {
         let mut state = self.log_state.lock();
         if state.next_seq >= tail || self.held.is_busy() {

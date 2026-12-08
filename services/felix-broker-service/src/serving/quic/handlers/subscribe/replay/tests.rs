@@ -170,11 +170,6 @@ async fn publish(broker: &Broker, values: &[&str]) {
     }
 }
 
-/// A generation-start record at the tail, as a promoted leader writes it.
-async fn generation_start(broker: &Broker) -> u64 {
-    crate::test_support::generation_start(broker, TENANT, NAMESPACE, STREAM, 2).await
-}
-
 const SKIPS: EventFormat = EventFormat {
     offsets: true,
     skips: true,
@@ -317,9 +312,9 @@ async fn the_history_range_stops_before_its_end() {
 /// passed over held nothing, so the jump does not read as a drop.
 #[tokio::test]
 async fn history_across_a_generation_start_reports_the_skip() {
-    let (broker, _dir) = durable_broker().await;
+    let (broker, dir) = durable_broker().await;
     publish(&broker, &["a", "b"]).await;
-    assert_eq!(generation_start(&broker).await, 2);
+    let broker = restarted_after_generation_start(broker, &dir).await;
     publish(&broker, &["c", "d"]).await;
     let mut subscription = broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
@@ -419,9 +414,9 @@ async fn history_across_membership_and_counter_records_reports_the_skip() {
 /// Resuming exactly at a generation start's offset starts at the next event.
 #[tokio::test]
 async fn a_resume_at_a_generation_start_begins_with_the_next_event() {
-    let (broker, _dir) = durable_broker().await;
+    let (broker, dir) = durable_broker().await;
     publish(&broker, &["a", "b"]).await;
-    generation_start(&broker).await;
+    let broker = restarted_after_generation_start(broker, &dir).await;
     publish(&broker, &["c", "d"]).await;
     let mut subscription = broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
@@ -453,9 +448,9 @@ async fn a_resume_at_a_generation_start_begins_with_the_next_event() {
 /// step past it would read the same page forever.
 #[tokio::test]
 async fn a_history_range_ending_on_a_generation_start_finishes() {
-    let (broker, _dir) = durable_broker().await;
+    let (broker, dir) = durable_broker().await;
     publish(&broker, &["a", "b"]).await;
-    generation_start(&broker).await;
+    let broker = restarted_after_generation_start(broker, &dir).await;
     publish(&broker, &["c"]).await;
     let mut subscription = broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
@@ -533,9 +528,9 @@ async fn a_backlog_across_a_generation_start_reports_the_skip() {
 /// before: offsets, and a jump where the generation start is.
 #[tokio::test]
 async fn a_client_without_the_skip_bit_gets_offsets_only() {
-    let (broker, _dir) = durable_broker().await;
+    let (broker, dir) = durable_broker().await;
     publish(&broker, &["a", "b"]).await;
-    generation_start(&broker).await;
+    let broker = restarted_after_generation_start(broker, &dir).await;
     publish(&broker, &["c"]).await;
     let mut subscription = broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)

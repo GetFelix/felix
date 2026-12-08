@@ -71,9 +71,7 @@ pub(crate) async fn get_with_context(client: &Client, url: &str, phase: &str) ->
 mod tests;
 
 /// Write a generation-start record at the tail of a record log, the entry a
-/// new Raft term's leader leaves, and return its offset. Nothing tells a
-/// stream about it: a caller with a live stream follows with
-/// [`generation_start`].
+/// new Raft term's leader leaves, and return its offset.
 pub(crate) async fn write_generation_start(log: &felix_broker::StreamLog, generation: u64) -> u64 {
     use felix_storage::log::{AppendOnlyLog, AppendRecord, RecordMark};
     let record = AppendRecord {
@@ -89,27 +87,6 @@ pub(crate) async fn write_generation_start(log: &felix_broker::StreamLog, genera
         .await
         .expect("generation start")
         .first_offset
-}
-
-/// [`write_generation_start`] on a stream's shard 0, then tell the stream the
-/// offset is taken, as replication does for records it writes to the log.
-pub(crate) async fn generation_start(
-    broker: &felix_broker::Broker,
-    tenant: &str,
-    namespace: &str,
-    stream: &str,
-    generation: u64,
-) -> u64 {
-    let log = broker
-        .shard_log(felix_broker::LogKind::Stream, tenant, namespace, stream, 0)
-        .await
-        .expect("log");
-    let offset = write_generation_start(&log, generation).await;
-    broker
-        .adopt_replicated(tenant, namespace, stream, 0, offset + 1)
-        .await
-        .expect("adopt");
-    offset
 }
 
 /// Leave generation-start records at the tail of a stream's log and reopen
