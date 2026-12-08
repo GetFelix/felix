@@ -816,7 +816,13 @@ pub(crate) async fn run(
         // A write cut short by `stop` drops its responders, which answer
         // their batches as stopped.
         let Some(sent) = until_stopped(
-            Box::pin(write(&raft, commands, responders, term, expected)),
+            Box::pin(write(
+                &raft,
+                commands,
+                responders,
+                term,
+                expected.map(|expected| (expected, &log)),
+            )),
             &stop,
         )
         .await
@@ -839,16 +845,17 @@ pub(crate) async fn run(
 /// never lands in another. openraft admits or refuses the write whole, for
 /// the term and for its lease alike, and appends it at consecutive indexes.
 ///
-/// A conditional batch (`expected`) is also appended only if the leader's
-/// last log id is `(term, expected - 1)`, which openraft checks in the same
-/// step: exactly when its first record would land at `expected`. Otherwise
-/// nothing is appended and the batch is refused with the log id there.
+/// A conditional batch (`expected`, with the leader's log) is also appended
+/// only if the leader's last log id is the one [`expected_last`] resolves,
+/// which openraft checks in the same step: exactly when its first record
+/// would land at `expected`. Otherwise nothing is appended and the batch is
+/// refused with the log id there.
 pub(super) async fn write(
     raft: &Raft<ShardTypes, Machine>,
     commands: Vec<Command>,
     responders: Vec<Respond<ClientWriteResult<ShardTypes>>>,
     term: Option<u64>,
-    expected: Option<u64>,
+    expected: Option<(u64, &FrameStore)>,
 ) -> Result<(), Fatal<ShardTypes>> {
     debug_assert_eq!(commands.len(), responders.len());
     let option = match term {
@@ -856,7 +863,9 @@ pub(super) async fn write(
         None => WriteOption::default(),
     };
     let option = match (term, expected) {
-        (Some(term), Some(expected)) => option.with_last_log_id(expected_last(term, expected)),
+        (Some(term), Some((expected, log))) => {
+            option.with_last_log_id(expected_last(term, expected, log.next_position()))
+        }
         _ => option,
     };
     let writes = commands.into_iter().zip(responders.into_iter().map(Some));
@@ -864,14 +873,31 @@ pub(super) async fn write(
 }
 
 /// The last log id a leader of `term` has when its next entry lands at
-/// `expected`. A leader appends a blank of its own term before it takes any
-/// write, so its last entry is always of its own term and the index alone
-/// decides. With `expected` 0 no entry can land there: term 0 is never a
-/// leader's, so nothing matches.
-pub(super) fn expected_last(term: u64, expected: u64) -> LogIdOf<ShardTypes> {
-    match offsets::entry_below(expected) {
+/// `expected`, from its log's next index and offset, `next`. Offsets are
+/// not indexes (a re-form's gap, a snapshot's end, blanks past the
+/// offset-rule marker), so the entry is found through the log: the one
+/// before `next` when the log ends at `expected`. Past the log's end it
+/// counts one offset for each entry openraft holds that the log does not
+/// yet, which holds for the single-record entries a leader writes; a guess
+/// that is wrong only refuses the batch, and the log's own check at the
+/// offset (`blank_at`) still stops a batch at the wrong place. A leader
+/// appends a blank of its own term before it takes any write, so its last
+/// entry is of its own term and the index decides.
+///
+/// Below the log's end, or with no entry before `expected`, no last log id
+/// can match: term 0 is never a leader's.
+pub(super) fn expected_last(
+    term: u64,
+    expected: u64,
+    (next_index, next_offset): (u64, u64),
+) -> LogIdOf<ShardTypes> {
+    let never = LogIdOf::<ShardTypes>::new(0_u64.into(), 0);
+    let Some(ahead) = expected.checked_sub(next_offset) else {
+        return never;
+    };
+    match (next_index + ahead).checked_sub(1) {
         Some(index) => LogIdOf::<ShardTypes>::new(term.into(), index),
-        None => LogIdOf::<ShardTypes>::new(0_u64.into(), 0),
+        None => never,
     }
 }
 

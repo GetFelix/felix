@@ -1193,8 +1193,8 @@ fn a_conditional_batch_with_no_term_is_not_proposed() {
 #[test]
 fn a_conditional_batch_expects_the_entry_before_its_offset() {
     let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
-    assert_eq!(expected_last(4, 12), at(4, 11));
-    assert_eq!(expected_last(4, 0), at(0, 0));
+    assert_eq!(expected_last(4, 12, (12, 12)), at(4, 11));
+    assert_eq!(expected_last(4, 0, (0, 0)), at(0, 0));
 }
 
 /// **A batch admitted at one term is not written in the next.** The broker

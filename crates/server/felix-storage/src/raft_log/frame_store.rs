@@ -1004,6 +1004,11 @@ impl FrameStore {
             .map(|(end, switched)| super::CarriedEnd { end, switched }))
     }
 
+    /// The index and the offset the log's next entry takes, read together.
+    pub fn next_position(&self) -> (u64, Offset) {
+        self.inner.tail_at.lock().offsets.next()
+    }
+
     /// The offset rule the log's next entry is under while it holds no
     /// entry, `None` once it holds one.
     pub fn empty_rule(&self) -> Option<bool> {

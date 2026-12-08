@@ -646,6 +646,24 @@ async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
     log.close().await.expect("close");
 }
 
+/// **A conditional batch expects the entry its offset follows, found
+/// through the log.** Entries 10 to 13 hold offsets 4 to 7, so a batch
+/// expected at 8 follows entry 13; one below the offset, entry 7, would
+/// refuse every conditional on this log. Past the log's end each entry not
+/// yet in it counts one offset; below it nothing can match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conditional_batch_expects_the_entry_its_offset_follows() {
+    use crate::raft::propose::expected_last;
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_its_indexes(dir.path()).await;
+    let at = |term: u64, index: u64| LogIdOf::<ShardTypes>::new(term.into(), index);
+    assert_eq!(log.next_position(), (14, 8));
+    assert_eq!(expected_last(3, 8, log.next_position()), at(3, 13));
+    assert_eq!(expected_last(3, 10, log.next_position()), at(3, 15));
+    assert_eq!(expected_last(3, 6, log.next_position()), at(0, 0));
+    log.close().await.expect("close");
+}
+
 /// **A re-form's gap snapshot ends where the epoch's first entry starts.**
 /// The base's entries 10 to 13 hold offsets 4 to 7, and the gap runs from
 /// index 14 to 19, one offset each, so the epoch starts at offset 14, as
