@@ -90,6 +90,7 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_ALONE_REFORM,
     RAFT_ABANDON,
     RAFT_MEMORY_SHARDS,
+    RAFT_SNAPSHOT_OFFSETS,
 ];
 
 /// A leader writes a generation-start record whenever it starts leading a
@@ -220,6 +221,14 @@ pub const RAFT_CONDITIONAL_BATCHES: FleetFeature = FleetFeature::new("raft_condi
 /// path to serve them on. It still reports the name, so a fleet that
 /// finalized it admits the broker. See `docs/memory-groups-design.md`.
 pub const RAFT_MEMORY_SHARDS: FleetFeature = FleetFeature::new("raft_memory_shards");
+
+/// A stream snapshot on the Raft engine carries the offset after its last
+/// entry, so a member that installs it resumes there and not one past the
+/// entry's index. The layout that carries it is one a build that predates
+/// this refuses, so it waits for the whole fleet. Until then a snapshot
+/// keeps the older layout, which is right while an entry takes one offset.
+/// See `docs/per-shard-raft.md` ("Purging below the floor").
+pub const RAFT_SNAPSHOT_OFFSETS: FleetFeature = FleetFeature::new("raft_snapshot_offsets");
 
 /// A broker holding the only copy of a replication factor 1 Raft group
 /// re-forms it itself after a machine crash that rotated its storage id,

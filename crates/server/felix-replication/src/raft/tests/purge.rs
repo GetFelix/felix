@@ -433,3 +433,160 @@ async fn a_restarted_re_formed_voter_finds_its_base_end_and_floor() {
     assert_eq!(below_floor(&log, 3), Some(2));
     log.close().await.expect("close");
 }
+
+/// A stream snapshot at `last` carrying `next_offset`, and `floor` when
+/// given.
+fn snapshot_ending(floor: Option<u64>, next_offset: u64) -> Bytes {
+    StreamSnapshot {
+        purge: floor.map(|floor| CarriedFloor {
+            offset: floor,
+            floor,
+            headers: Bytes::from_static(b"why"),
+        }),
+        next_offset: Some(next_offset),
+        ..StreamSnapshot::default()
+    }
+    .encode()
+}
+
+/// **A snapshot that ends below its floor installs, whatever its index.**
+/// The floor is an offset, so it is compared with where the snapshot ends.
+/// Entry 5 ending at offset 3 skips nothing at floor 4; entry 2 ending at 5
+/// would.
+#[test]
+fn a_snapshot_is_installable_by_where_it_ends() {
+    assert!(stream_installable(&meta(5), &snapshot_ending(Some(4), 3), None).is_ok());
+    assert!(stream_installable(&meta(5), &snapshot_ending(Some(4), 4), None).is_ok());
+    assert!(stream_installable(&meta(2), &snapshot_ending(Some(4), 5), None).is_err());
+}
+
+/// A log reset to index 10 at offset 4 with one record per entry 10 to 13
+/// (offsets 4 to 7), producer 7's batch of one at the entry `batch`.
+async fn behind_with_a_batch(dir: &std::path::Path, batch: u64) -> FrameStore {
+    use felix_storage::log::{AppendRecord, ProducerBatch, RecordMark};
+    let log = open_log(dir, "m", 0, log_config());
+    log.reset_to_at_for_tests(10, 4).await.expect("reset");
+    let records = (10..14)
+        .map(|index| AppendRecord {
+            payload: Bytes::from_static(b"r"),
+            timestamp_micros: 1,
+            mark: if index == batch {
+                RecordMark::Opens(ProducerBatch {
+                    producer_id: 7,
+                    sequence: 0,
+                    len: 1,
+                })
+            } else {
+                RecordMark::None
+            },
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    log.append_for_tests(10, records, 1).await.expect("append");
+    log
+}
+
+/// A stream machine over `log` in `dir`, with what it has applied.
+async fn watched_machine(
+    dir: &std::path::Path,
+    log: &FrameStore,
+    carry: bool,
+) -> (
+    Machine,
+    tokio::sync::watch::Receiver<crate::raft::commit::Commits>,
+) {
+    let snapshots = felix_storage::raft_log::SnapshotStore::open(dir).expect("store");
+    let opened = Machine::open(snapshots, ShardKind::Stream, Some(log), None)
+        .await
+        .expect("open");
+    let mut machine = opened.machine;
+    machine.carry_offsets_when(std::sync::Arc::new(move || carry));
+    (machine, opened.commits)
+}
+
+/// **An installed snapshot's end is the offset it carries, and so is the
+/// base of what a snapshot built over it refuses.** Entry 11 ends at offset
+/// 6 here. Taken from the index, the member would resume at 12, past
+/// records it has not applied, and would forget producer 7, whose only
+/// batch is at offset 6, above the snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installed_snapshot_resumes_at_the_offset_it_carries() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = behind_with_a_batch(dir.path(), 12).await;
+    let (mut machine, commits) = watched_machine(dir.path(), &log, true).await;
+    machine
+        .install_snapshot(&meta(11), data(snapshot_ending(None, 6)))
+        .await
+        .expect("install");
+    assert_eq!(commits.borrow().applied_end(), 6);
+
+    let built = machine
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build");
+    let built = StreamSnapshot::decode(&built.snapshot.bytes).expect("decode");
+    assert_eq!(built.next_offset, Some(6));
+    assert_eq!(built.cuts.sequence(7), None, "producer 7 writes above 6");
+    log.close().await.expect("close");
+}
+
+/// **A fleet that has not finalized snapshot offsets writes the older
+/// layout, and refuses a snapshot it would read wrong.** With offsets equal
+/// to indexes the bytes are the older layout's. Where they part, the build
+/// fails rather than send an older member an end one past the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinalized_fleet_keeps_the_older_layout() {
+    let dir = tempfile::tempdir().expect("dir");
+    let empty = open_log(dir.path(), "m", 0, log_config());
+    let (mut machine, commits) = watched_machine(dir.path(), &empty, false).await;
+    machine
+        .install_snapshot(&meta(3), data(snapshot(4)))
+        .await
+        .expect("install an older snapshot");
+    assert_eq!(commits.borrow().applied_end(), 4);
+    let built = machine
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build");
+    let decoded = StreamSnapshot::decode(&built.snapshot.bytes).expect("decode");
+    assert_eq!(decoded.next_offset, None);
+    assert_eq!(built.snapshot.bytes, snapshot(4));
+    empty.close().await.expect("close");
+
+    let other = tempfile::tempdir().expect("dir");
+    let log = behind_with_a_batch(other.path(), 11).await;
+    let (mut machine, _commits) = watched_machine(other.path(), &log, false).await;
+    machine
+        .install_snapshot(&meta(11), data(snapshot_ending(None, 6)))
+        .await
+        .expect("a newer member reads it");
+    let refused = machine.get_snapshot_builder().await.build_snapshot().await;
+    assert!(refused.is_err());
+    log.close().await.expect("close");
+}
+
+/// **A member that restarts over an installed snapshot its log no longer
+/// holds resumes at the snapshot's offset.** Its log is empty, so only the
+/// snapshot can say entry 13 ends at 8; one past the index would be 14.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_over_an_installed_snapshot_resumes_at_its_offset() {
+    let dir = tempfile::tempdir().expect("dir");
+    let log = open_log(dir.path(), "m", 0, log_config());
+    let (mut machine, _) = watched_machine(dir.path(), &log, true).await;
+    machine
+        .install_snapshot(&meta(13), data(snapshot_ending(Some(9), 8)))
+        .await
+        .expect("install");
+    drop(machine);
+    log.close().await.expect("close");
+
+    let log = open_log(dir.path(), "m", 0, log_config());
+    let (_machine, commits) = watched_machine(dir.path(), &log, true).await;
+    assert_eq!(commits.borrow().applied_end(), 8);
+    log.close().await.expect("close");
+}

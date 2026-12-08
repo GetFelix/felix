@@ -17,7 +17,20 @@
 //! u64  carried trim's offset, u64 carried floor
 //! u32  carried headers length, then the headers
 //! GroupTable::encode, to the end
+//!
+//! u32  magic "FLSO"           with the next offset (`raft_snapshot_offsets`):
+//! u32  crc32 of the rest
+//! u64  the offset after the snapshot's last entry
+//! u8   1 when a carried floor follows, else 0
+//!      (u64 trim's offset, u64 floor, u32 headers length, headers)
+//! u32  cut batches length, then ForgottenCuts::encode (or nothing)
+//! GroupTable::encode, to the end
 //! ```
+//!
+//! Without a next offset the snapshot's end is one past its last entry's
+//! index, which holds for every snapshot written while an entry took one
+//! offset. Only a fleet that finalized `raft_snapshot_offsets` writes one; a
+//! member that predates it refuses the layout, as it refuses a purge one.
 //!
 //! A snapshot with no group writes keeps the older layout, so a member that
 //! predates group tables still reads every snapshot a fleet without them
@@ -34,6 +47,7 @@ use super::codec::invalid;
 
 const MAGIC: u32 = 0x464C_5354;
 const PURGE_MAGIC: u32 = 0x464C_5350;
+const OFFSET_MAGIC: u32 = 0x464C_534F;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamSnapshot {
@@ -45,10 +59,16 @@ pub(crate) struct StreamSnapshot {
     /// serves, with its trim's headers. Every entry the snapshot covers is
     /// below it.
     pub(crate) purge: Option<CarriedFloor>,
+    /// The offset after the snapshot's last entry, when its writer's fleet
+    /// carries one. `None` means one past the entry's index.
+    pub(crate) next_offset: Option<u64>,
 }
 
 impl StreamSnapshot {
     pub(crate) fn encode(&self) -> Bytes {
+        if let Some(next_offset) = self.next_offset {
+            return self.encode_with_offset(next_offset);
+        }
         if let Some(purge) = &self.purge {
             return self.encode_purge(purge);
         }
@@ -96,6 +116,40 @@ impl StreamSnapshot {
         out.freeze()
     }
 
+    fn encode_with_offset(&self, next_offset: u64) -> Bytes {
+        let mut body = BytesMut::new();
+        body.put_u64(next_offset);
+        match &self.purge {
+            Some(carried) => {
+                body.put_u8(1);
+                body.put_u64(carried.offset);
+                body.put_u64(carried.floor);
+                body.put_u32(carried.headers.len() as u32);
+                body.put_slice(&carried.headers);
+            }
+            None => body.put_u8(0),
+        }
+        let cuts = if self.cuts.is_empty() {
+            Vec::new()
+        } else {
+            self.cuts.encode()
+        };
+        body.put_u32(cuts.len() as u32);
+        body.put_slice(&cuts);
+        body.put_slice(&self.groups.encode());
+        let mut out = BytesMut::with_capacity(8 + body.len());
+        out.put_u32(OFFSET_MAGIC);
+        out.put_u32(crc32fast::hash(&body));
+        out.put_slice(&body);
+        out.freeze()
+    }
+
+    /// The offset after the snapshot's last entry at `index`.
+    pub(crate) fn end_after(&self, index: u64) -> u64 {
+        self.next_offset
+            .unwrap_or_else(|| super::offsets::after(index))
+    }
+
     /// Refused when the data is not one of the layouts above: a member that
     /// loaded part of it would refuse or fold differently from the others.
     pub(crate) fn decode(data: &[u8]) -> io::Result<Self> {
@@ -107,11 +161,15 @@ impl StreamSnapshot {
         if magic == Some(PURGE_MAGIC) {
             return decode_purge(data);
         }
+        if magic == Some(OFFSET_MAGIC) {
+            return decode_with_offset(data);
+        }
         if magic != Some(MAGIC) {
             return Ok(Self {
                 cuts: decode_cuts(data)?,
                 groups: GroupTable::default(),
                 purge: None,
+                next_offset: None,
             });
         }
         let crc = u32::from_be_bytes(data[4..8].try_into().expect("4 bytes"));
@@ -139,6 +197,7 @@ impl StreamSnapshot {
             cuts,
             groups,
             purge: None,
+            next_offset: None,
         })
     }
 }
@@ -176,6 +235,52 @@ fn decode_purge(data: &[u8]) -> io::Result<StreamSnapshot> {
             floor,
             headers,
         }),
+        next_offset: None,
+    })
+}
+
+fn decode_with_offset(data: &[u8]) -> io::Result<StreamSnapshot> {
+    let crc = u32::from_be_bytes(data[4..8].try_into().expect("4 bytes"));
+    let mut body = &data[8..];
+    if crc32fast::hash(body) != crc {
+        return Err(damaged());
+    }
+    let mut take = |n: usize| -> io::Result<&[u8]> {
+        let (head, rest) = body.split_at_checked(n).ok_or_else(damaged)?;
+        body = rest;
+        Ok(head)
+    };
+    let u32_of = |b: &[u8]| u32::from_be_bytes(b.try_into().expect("4 bytes")) as usize;
+    let u64_of = |b: &[u8]| u64::from_be_bytes(b.try_into().expect("8 bytes"));
+    let next_offset = u64_of(take(8)?);
+    let purge = match take(1)?[0] {
+        0 => None,
+        1 => {
+            let offset = u64_of(take(8)?);
+            let floor = u64_of(take(8)?);
+            let len = u32_of(take(4)?);
+            let headers = Bytes::copy_from_slice(take(len)?);
+            Some(CarriedFloor {
+                offset,
+                floor,
+                headers,
+            })
+        }
+        _ => return Err(damaged()),
+    };
+    let len = u32_of(take(4)?);
+    let cuts = take(len)?;
+    let cuts = if cuts.is_empty() {
+        ForgottenCuts::default()
+    } else {
+        decode_cuts(cuts)?
+    };
+    let groups = GroupTable::decode(body).map_err(refused)?;
+    Ok(StreamSnapshot {
+        cuts,
+        groups,
+        purge,
+        next_offset: Some(next_offset),
     })
 }
 

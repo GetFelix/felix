@@ -1075,14 +1075,17 @@ fn write_outcome(
     match result {
         Some(Ok(applied)) => {
             felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-            // An applied answer names the entry's id only, so its next
-            // offset comes from the index.
+            // The state machine answers where the entry ends. A memory
+            // group does not, and its offsets are its indexes.
             Ok(WrittenPoint {
                 point: LogPoint {
                     term: **applied.log_id.committed_leader_id(),
                     index: applied.log_id.index,
                 },
-                next_offset: offsets::after(applied.log_id.index),
+                next_offset: applied
+                    .data
+                    .end
+                    .unwrap_or_else(|| offsets::after(applied.log_id.index)),
             })
         }
         // Refused before anything was appended: openraft answers an

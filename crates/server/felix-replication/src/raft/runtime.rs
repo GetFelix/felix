@@ -694,6 +694,8 @@ struct Inner {
     admitted_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// See [`GroupRuntime::stand_after`].
     stands_after: OnceLock<CancellationToken>,
+    /// See [`GroupRuntime::carry_snapshot_offsets_when`].
+    carry_offsets: OnceLock<super::machine::CarryOffsets>,
     /// See [`RuntimeConfig::group_threads`].
     threads: Option<GroupThreads>,
     /// See [`start_cache_threads`].
@@ -793,6 +795,7 @@ impl GroupRuntime {
                 admitted: parking_lot::Mutex::default(),
                 admitted_until: parking_lot::Mutex::default(),
                 stands_after: OnceLock::new(),
+                carry_offsets: OnceLock::new(),
                 placement: config.placement,
                 threads: start_group_threads(config.group_threads),
                 cache_threads: start_cache_threads(config.cache_threads),
@@ -839,6 +842,15 @@ impl GroupRuntime {
     /// counts.
     pub fn stand_after(&self, registered: CancellationToken) {
         let _ = self.inner.stands_after.set(registered);
+    }
+
+    /// Stream snapshots of members opened from here on carry the offset
+    /// after their last entry whenever `gate` says so: once the fleet has
+    /// finalized `raft_snapshot_offsets`, which a member that predates it
+    /// would refuse. Until then they keep the layout every member reads.
+    /// Only the first call counts.
+    pub fn carry_snapshot_offsets_when(&self, gate: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.inner.carry_offsets.set(Arc::new(gate));
     }
 
     pub(crate) fn start_ticker(&self) {
@@ -1121,6 +1133,7 @@ impl GroupRuntime {
             acked: Arc::clone(&inner.acked),
             cache_changes: inner.cache_changes.get().cloned(),
             stands_after: inner.stands_after.get().cloned(),
+            carry_offsets: inner.carry_offsets.get().cloned(),
             thread: inner.place(group.shard.kind),
         };
         let raft = match group.shard.kind {

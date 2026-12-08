@@ -334,6 +334,11 @@ impl RaftShards {
         if let Some(hub) = broker.cache_watches() {
             runtime.report_cache_changes(Arc::clone(hub) as Arc<dyn felix_storage::CacheObserver>);
         }
+        // A member that predates snapshot offsets refuses the layout.
+        let offsets = Arc::clone(&fleet);
+        runtime.carry_snapshot_offsets_when(move || {
+            offsets.supports(felix_common::fleet::RAFT_SNAPSHOT_OFFSETS)
+        });
         let memory = memory::EngineMemory::new(local.clone(), Arc::clone(&broker), runtime.clone());
         let shards = Arc::new_cyclic(|me| Self {
             me: me.clone(),

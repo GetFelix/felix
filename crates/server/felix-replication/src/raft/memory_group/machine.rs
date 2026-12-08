@@ -74,7 +74,7 @@ impl RaftStateMachine<ShardTypes> for MemoryMachine {
             self.log.applied(applied);
         }
         for responder in answers {
-            responder.send(Applied);
+            responder.send(Applied::default());
         }
         Ok(())
     }

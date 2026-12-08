@@ -78,9 +78,15 @@ struct State {
     membership: StoredMembershipOf<ShardTypes>,
 }
 
+/// Whether this member's fleet finalized `raft_snapshot_offsets`, so a
+/// stream snapshot it writes may carry its next offset.
+pub(crate) type CarryOffsets = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub(crate) struct Machine {
     snapshots: SnapshotStore,
     state: State,
+    /// See [`CarryOffsets`]. Off until the runtime sets it.
+    carry_offsets: CarryOffsets,
     /// What this member has applied, and so knows committed.
     commits: Commits,
     /// `commits` as the read bound and the commit waits see it, moved once
@@ -151,12 +157,15 @@ impl Machine {
             None => State::default(),
         };
         let data = stored.map(|stored| stored.data).unwrap_or_default();
+        let mut snapshot_end = None;
         let (cache, groups) = match kind {
             // The table as of the snapshot's last entry; openraft applies
             // the group entries above it again.
             ShardKind::Stream => {
+                let carried = StreamSnapshot::decode(&data)?;
+                snapshot_end = state.last_applied.map(|id| carried.end_after(id.index));
                 let mut groups = ShardGroups::default();
-                groups.reset(StreamSnapshot::decode(&data)?.groups);
+                groups.reset(carried.groups);
                 (None, Some(Arc::new(parking_lot::RwLock::new(groups))))
             }
             ShardKind::Cache => {
@@ -166,7 +175,7 @@ impl Machine {
             }
         };
         let applied = state.last_applied.as_ref().map(point);
-        let end = applied_end(log, applied)?;
+        let end = applied_end(log, applied, snapshot_end)?;
         let commits = Commits::resumed(applied, end)
             .in_batch(open_batch(log.filter(|_| matches!(kind, ShardKind::Stream)), end).await?);
         let (published, watched) = watch::channel(commits.clone());
@@ -176,6 +185,7 @@ impl Machine {
         let machine = Self {
             snapshots,
             state,
+            carry_offsets: Arc::new(|| false),
             commits,
             published,
             applied,
@@ -227,17 +237,40 @@ impl Machine {
 /// holds the entry or the one after it. A state machine can be ahead of its
 /// log at open (a crash between a snapshot install and the purge openraft
 /// runs at startup), and then the log's tail says nothing about the
-/// snapshot's end. The snapshot carries no offset yet, so that end comes
-/// from the index, which every member computes the same while an entry
-/// takes one offset. A log that holds the entry and cannot read it fails
-/// the open: resuming at a guessed offset would set this member apart.
-fn applied_end(log: Option<&FrameStore>, applied: Option<LogPoint>) -> io::Result<u64> {
+/// snapshot's end: that comes from the stream snapshot, `snapshot_end`, or
+/// for a cache shard from the index. A log that holds the entry and cannot
+/// read it fails the open: resuming at a guessed offset would set this
+/// member apart.
+fn applied_end(
+    log: Option<&FrameStore>,
+    applied: Option<LogPoint>,
+    snapshot_end: Option<u64>,
+) -> io::Result<u64> {
     let Some(at) = applied else { return Ok(0) };
     let held = match log {
         Some(log) => log.next_offset_after(at.index).map_err(io::Error::other)?,
         None => None,
     };
-    Ok(held.unwrap_or_else(|| offsets::after(at.index)))
+    Ok(held
+        .or(snapshot_end)
+        .unwrap_or_else(|| offsets::after(at.index)))
+}
+
+/// The next offset a stream snapshot at the entry `index` ending at `end`
+/// carries: always once the fleet carries them, else none, which a reader
+/// takes as one past the index. A snapshot that would be read wrong that
+/// way is refused instead of written.
+fn carried_end(carry: bool, index: Option<u64>, end: u64) -> io::Result<Option<u64>> {
+    if carry {
+        return Ok(Some(end));
+    }
+    let implied = index.map_or(0, offsets::after);
+    if end != implied {
+        return Err(invalid(format!(
+            "a stream snapshot at entry {index:?} ends at offset {end}, which a fleet that has not finalized raft_snapshot_offsets reads as {implied}"
+        )));
+    }
+    Ok(None)
 }
 
 /// The conditional batch a stream shard's log holds the applied entries
@@ -645,6 +678,7 @@ async fn fold_through(
         cuts,
         groups: groups.table().clone(),
         purge,
+        next_offset: None,
     }
     .encode())
 }
@@ -753,6 +787,10 @@ fn meta(state: &State) -> SnapshotMetaOf<ShardTypes> {
 pub(crate) struct Builder {
     snapshots: SnapshotStore,
     state: State,
+    /// The offset after `state.last_applied`.
+    applied_end: u64,
+    /// See [`CarryOffsets`], read when the builder was taken.
+    carry_offsets: bool,
     /// The projection as of `state.last_applied`. Let go, the apply task
     /// folds the writes made since back into the live maps.
     cut: Option<Cut>,
@@ -804,7 +842,9 @@ impl Builder {
             (Some(cut), _) => cpu(move || cut.snapshot()).await?,
             (None, Some(log)) => {
                 let groups = self.groups.take().unwrap_or_default();
-                stream_data(log, &self.state, groups).await?
+                let index = self.state.last_applied.map(|id| id.index);
+                let next_offset = carried_end(self.carry_offsets, index, self.applied_end)?;
+                stream_data(log, self.applied_end, next_offset, groups).await?
             }
             (None, None) => Bytes::new(),
         };
@@ -841,14 +881,24 @@ impl Builder {
         // state machine task) and reset the log past the stored snapshot
         // read here. The entries to fold are then gone, and the build
         // starts over from the snapshot the install stored.
-        let (state, groups) = 'build: loop {
+        let (state, groups, end) = 'build: loop {
             let stored = self.snapshots.current().await?;
             let (mut state, data) = match &stored {
                 Some(stored) => (StoredMeta::state(&stored.meta)?, stored.data.clone()),
                 None => (State::default(), Bytes::new()),
             };
             let from = state.last_applied.map_or(0, |id| id.index + 1);
-            let below_floor = log.head_trim().is_some_and(|trim| at < trim.floor);
+            // Below the floor when every record of `at` is: where it ends,
+            // not its index, is what the floor is compared with. A log that
+            // no longer holds `at` lost it to an install, which the fold
+            // below finds.
+            let held_end = match from <= at {
+                true => log.end_offset_of(at).map_err(io::Error::other)?,
+                false => None,
+            };
+            let below_floor = log
+                .head_trim()
+                .is_some_and(|trim| held_end.is_none_or(|end| end <= trim.floor));
             if from > at || !below_floor {
                 return Ok(SnapshotOf::<ShardTypes, SnapshotData> {
                     meta: meta(&state),
@@ -899,10 +949,22 @@ impl Builder {
                 }
                 next = end + 1;
             }
-            break (state, groups);
+            match log.end_offset_of(at).map_err(io::Error::other)? {
+                Some(end) => break (state, groups, end),
+                None if self.snapshots.current().await?.map(|now| now.last)
+                    != stored.as_ref().map(|was| was.last) =>
+                {
+                    continue 'build;
+                }
+                None => {
+                    return Err(io::Error::other(format!(
+                        "the log does not hold entry {at} to end a purge snapshot at"
+                    )));
+                }
+            }
         };
         let cuts = log
-            .forgotten_cuts_from(at + 1)
+            .forgotten_cuts_from(end)
             .await
             .map_err(io::Error::other)?;
         let trim = log
@@ -916,6 +978,7 @@ impl Builder {
                 floor: trim.floor,
                 headers: trim.headers,
             }),
+            next_offset: carried_end(self.carry_offsets, Some(at), end)?,
         }
         .encode();
         if let Some(raft_log) = &self.raft_log
@@ -946,8 +1009,12 @@ impl Builder {
 /// passes on the floor it serves, the higher of its own and any it
 /// installed, never only the bytes it was sent: a member that installs from
 /// it skips the trim records too.
-async fn stream_data(log: &FrameStore, state: &State, groups: GroupTable) -> io::Result<Bytes> {
-    let base = state.last_applied.map_or(0, |id| offsets::after(id.index));
+async fn stream_data(
+    log: &FrameStore,
+    base: u64,
+    next_offset: Option<u64>,
+    groups: GroupTable,
+) -> io::Result<Bytes> {
     let cuts = log
         .forgotten_cuts_from(base)
         .await
@@ -966,6 +1033,7 @@ async fn stream_data(log: &FrameStore, state: &State, groups: GroupTable) -> io:
         cuts,
         groups,
         purge,
+        next_offset,
     }
     .encode())
 }
@@ -1016,6 +1084,8 @@ impl Machine {
             purge,
             snapshots: self.snapshots.clone(),
             state: self.state.clone(),
+            applied_end: self.commits.applied_end(),
+            carry_offsets: (self.carry_offsets)(),
             cut,
             groups: self
                 .groups
@@ -1026,6 +1096,12 @@ impl Machine {
             #[cfg(test)]
             fold_gate: Arc::clone(&self.fold_gate),
         }
+    }
+
+    /// Let snapshots this member writes carry their next offset whenever
+    /// `gate` says so. See [`CarryOffsets`].
+    pub(crate) fn carry_offsets_when(&mut self, gate: CarryOffsets) {
+        self.carry_offsets = gate;
     }
 
     /// Let the purge driver ask for a stream snapshot below the applied
@@ -1183,7 +1259,8 @@ impl Machine {
                 let seen = longest.entry(Arc::as_ptr(&self.hold) as usize).or_default();
                 *seen = (*seen).max(entries_seen);
             }
-            answers.extend(responder);
+            let end = self.commits.applied_end();
+            answers.extend(responder.map(|responder| (responder, end)));
         }
         self.report_applied();
         // Once for the run, whatever ended it: a waiter is woken per append,
@@ -1192,8 +1269,8 @@ impl Machine {
         if skips.applied(bound, &skipped, || self.publish()) {
             self.wake();
         }
-        for responder in answers {
-            responder.send(Applied);
+        for (responder, end) in answers {
+            responder.send(Applied { end: Some(end) });
         }
         // After the publish and the answers, so neither is held by it.
         self.fold_back(written);
@@ -1294,6 +1371,7 @@ impl Machine {
         // it holds nothing below the snapshot. A crash in between leaves
         // the old snapshot and only more refusals, which the next install
         // repeats.
+        let mut installed_end = None;
         let groups = match (&self.log, carried) {
             (
                 Some(log),
@@ -1301,6 +1379,7 @@ impl Machine {
                     cuts,
                     groups,
                     purge,
+                    next_offset,
                 }),
             ) => {
                 let rewrite = purge.is_some();
@@ -1314,10 +1393,14 @@ impl Machine {
                         cuts: cuts.clone(),
                         groups: groups.clone(),
                         purge: log.carried_floor(),
+                        next_offset,
                     }
                     .encode();
                 }
-                let base = meta.last_log_id.map_or(0, |id| offsets::after(id.index));
+                let base = meta.last_log_id.map_or(0, |id| {
+                    next_offset.unwrap_or_else(|| offsets::after(id.index))
+                });
+                installed_end = Some(base);
                 log.remember_forgotten_cuts(base, cuts)
                     .await
                     .map_err(io::Error::other)?;
@@ -1347,9 +1430,9 @@ impl Machine {
         self.report_applied();
         // Only the snapshot's last entry is known by term now.
         let applied = meta.last_log_id.as_ref().map(point);
-        // The snapshot carries no offset yet, so its end comes from the
-        // index, as the forgotten cuts' base above does.
-        let end = applied.map_or(0, |at| offsets::after(at.index));
+        // A stream snapshot's end is the one it carries, as the forgotten
+        // cuts' base above is. A cache shard's offsets are its indexes.
+        let end = installed_end.unwrap_or_else(|| applied.map_or(0, |at| offsets::after(at.index)));
         if end > self.commits.applied_end() {
             let batch = open_batch(self.log.as_ref(), end).await?;
             self.commits = Commits::resumed(applied, end).in_batch(batch);
