@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796717027653,
+  "lastUpdate": 1796720627220,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83460,6 +83460,58 @@ window.BENCHMARK_DATA = {
             "range": "8411.52",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 847294.20\nmean: 847739.99\nstdev: 8411.52\ncv: 0.99%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "43a7ff7a8fce6704a0b2db86e2c5aa320114f8f5",
+          "message": "broker: delete append_generation_start (Closes #3750) (#3766)\n\n* broker: delete append_generation_start, port its tests (WIP, Refs #3750)\n\nSpec-Unaffected: removes a hybrid-only log call; the TLA models cover the Raft write path.\n\n* broker: delete append_generation_start and the test-only generation-start hold\n\nCloses #3750.\n\nSpec-Unaffected: removes a hybrid-only record writer; the Raft model has no such action.\n\n* broker: restart-based tests for the last generation-start callers, docs say Raft blank entry\n\nSpec-Unaffected: test and doc wording only.",
+          "timestamp": "2026-12-08T08:58:07Z",
+          "tree_id": "49937163d79a1e1645207f7a06b97bc5d4d2ce9e",
+          "url": "https://github.com/GetFelix/felix/commit/43a7ff7a8fce6704a0b2db86e2c5aa320114f8f5"
+        },
+        "date": 1796720626391,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 522556.57,
+            "range": "32203.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 522556.57\nmean: 529933.74\nstdev: 32203.88\ncv: 6.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 522556.57,
+            "range": "32203.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 522556.57\nmean: 529933.74\nstdev: 32203.88\ncv: 6.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129230.09,
+            "range": "908.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129230.09\nmean: 128930.93\nstdev: 908.17\ncv: 0.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1292300.85,
+            "range": "9081.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1292300.85\nmean: 1289309.25\nstdev: 9081.67\ncv: 0.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
