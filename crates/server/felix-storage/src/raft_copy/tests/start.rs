@@ -1426,8 +1426,11 @@ async fn a_frame_log_holds_its_directory_while_open() {
 }
 
 /// Reads a snapshot's end from the first 8 bytes of its data.
-fn data_end(data: &[u8]) -> Option<crate::log::Offset> {
-    Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+fn data_end(data: &[u8]) -> Option<crate::raft_log::CarriedEnd> {
+    Some(crate::raft_log::CarriedEnd {
+        end: u64::from_be_bytes(data.get(..8)?.try_into().ok()?),
+        switched: data.get(8) == Some(&1),
+    })
 }
 
 /// Folds a snapshot that carries the gap's end offset in its data, as a
@@ -1517,7 +1520,7 @@ async fn a_re_formed_voter_and_a_learner_start_the_epoch_at_one_offset() {
     let snapshot = crate::raft_log::snapshot::read(voter.path())
         .expect("read")
         .expect("a snapshot");
-    assert_eq!(data_end(&snapshot.data), Some(9));
+    assert_eq!(data_end(&snapshot.data).map(|carried| carried.end), Some(9));
     let mut raft = raft_on(voter.path());
     append_flushed(&mut raft, &[normal(2, 8, "next")]).await;
     let on_voter = (

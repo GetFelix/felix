@@ -160,21 +160,23 @@ impl<K, S: RaftStore> Shared<K, S> {
 
     /// Whether the entry at `first` an append starts with comes after the
     /// offset-rule marker, from the same place [`Self::append_offset`]
-    /// takes its offset: the log, else the purged id just below.
-    ///
-    /// A snapshot does not say yet, so past both the rule is the old one.
-    /// Nothing proposes the marker until snapshots carry it.
+    /// takes its offset: the log, else the purged id just below, else the
+    /// stored snapshot that ends there. With none of them below `first`
+    /// nothing was switched: the marker is an entry, and some member's log
+    /// or snapshot below it would say so.
     pub(super) fn append_rule(&self, first: u64) -> io::Result<bool> {
         if first <= self.log.tail_index_now() {
             return self.log.switched_at(first).map_err(io_error);
         }
         let below = first - 1;
+        if let Some(purged) = self.bounds.lock().purged().filter(|p| p.index == below) {
+            return Ok(purged.switched);
+        }
         Ok(self
-            .bounds
-            .lock()
-            .purged()
-            .filter(|p| p.index == below)
-            .is_some_and(|purged| purged.switched))
+            .covering
+            .get()
+            .and_then(|covering| covering.snapshots.covered_point())
+            .is_some_and(|(last, carried)| last.index == below && carried.switched))
     }
 
     /// Fails when the log holds an entry at `id`'s index with another term.
@@ -408,15 +410,13 @@ fn admission(
 /// where the snapshot does.
 fn stored(snapshots: &SnapshotStore) -> io::Result<Option<Purged>> {
     snapshots
-        .covered_end()
-        .map(|(last, end)| {
-            // The snapshot does not carry the offset rule yet; see
-            // `append_rule`.
+        .covered_point()
+        .map(|(last, carried)| {
             Ok(Purged::ending_at(
                 last.index,
                 generation_of(last.term)?,
-                end,
-                false,
+                carried.end,
+                carried.switched,
             ))
         })
         .transpose()

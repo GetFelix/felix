@@ -74,8 +74,8 @@ pub use frame_store::{FramePending, FrameStore, FrameStoreConfig};
 pub use openraft::type_config::alias::CommittedLeaderIdOf;
 pub use reader::LogReader;
 pub use snapshot::{
-    SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore, StagedSnapshot,
-    StoredReader, StoredSnapshot,
+    CarriedEnd, SNAPSHOT_END_PREFIX, SnapshotData, SnapshotEnd, SnapshotId, SnapshotStore,
+    StagedSnapshot, StoredReader, StoredSnapshot,
 };
 pub use tail_cache::TailBudget;
 pub use written::{WrittenAt, WrittenPoint, WrittenToken};

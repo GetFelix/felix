@@ -707,8 +707,11 @@ async fn a_call_longer_than_the_threshold_is_warned_about() {
 }
 
 /// Reads a test snapshot's end: its data is the end as 8 bytes.
-fn test_end(data: &[u8]) -> Option<crate::log::Offset> {
-    Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+fn test_end(data: &[u8]) -> Option<crate::raft_log::CarriedEnd> {
+    Some(crate::raft_log::CarriedEnd {
+        end: u64::from_be_bytes(data.get(..8)?.try_into().ok()?),
+        switched: data.get(8) == Some(&1),
+    })
 }
 
 /// A snapshot of `index` in term 3 whose last entry ends at `end`.
@@ -861,5 +864,34 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
         raft.frame_store().next_offset_after(8).expect("read"),
         Some(7)
     );
+    raft.frame_store().close().await.expect("close");
+}
+
+/// **A log that ends below the marker and installs a snapshot past it takes
+/// the snapshot's rule.** The purge past its end restarts it switched, so
+/// the next blank takes no offset, as on the members that hold the marker.
+#[tokio::test]
+async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
+    use crate::raft_log::{RaftStore, SnapshotStore};
+
+    let dir = tempdir().expect("dir");
+    let mut raft = open_frames(&dir);
+    append_flushed(&mut raft, &thirty()[..4]).await;
+    let snapshots = SnapshotStore::open_reading_ends(dir.path(), test_end).expect("snapshots");
+    raft.purge_within(&snapshots).expect("nothing purged");
+    let mut snapshot = ending_snapshot(40, 30);
+    snapshot.data = Bytes::copy_from_slice(&[&30u64.to_be_bytes()[..], &[1]].concat());
+    assert!(snapshots.install(snapshot).await.expect("install"));
+    raft.purge(log_id(3, 40)).await.expect("purge");
+    append_flushed(&mut raft, &[blank(4, 41), normal(4, 42, "next")]).await;
+    assert_eq!(
+        raft.frame_store().next_offset_after(41).expect("read"),
+        Some(30)
+    );
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 31);
+    raft.frame_store().close().await.expect("close");
+    drop(raft);
+    let raft = open_frames(&dir);
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 31);
     raft.frame_store().close().await.expect("close");
 }

@@ -198,7 +198,10 @@ fn the_next_offset_is_read_from_the_head_of_the_data() {
     }
     .encode();
     let prefix = &carried[..felix_storage::raft_log::SNAPSHOT_END_PREFIX];
-    assert_eq!(StreamSnapshot::next_offset_of(prefix), Some(57));
+    assert_eq!(
+        StreamSnapshot::next_offset_of(prefix).map(|carried| carried.end),
+        Some(57)
+    );
     assert_eq!(StreamSnapshot::next_offset_of(&prefix[..12]), None);
     let older = StreamSnapshot {
         next_offset: None,
