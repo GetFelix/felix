@@ -577,7 +577,15 @@ fn a_clean_group_run_steps_down_lost_terms_and_polls_deposed_leaders() {
 /// them succeeds. The run is long, so virtual time is well ahead of the wall
 /// clock; a hand-over deadline read from the system clock is then already
 /// past, and every flush after the first seconds falls back to redelivery.
+///
+/// Needs `--cfg tokio_unstable`: unseeded, `select!` picks branches at random
+/// and an operation can hold a group's slot past the hand-over's drain, so
+/// roughly one run in six skips a group and counts a failed flush.
 #[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "run with RUSTFLAGS=\"--cfg tokio_unstable\" (task sim:determinism)"
+)]
 fn a_planned_transfer_flushes_leader_held_claims() {
     let config = RaftSimConfig {
         groups: Some(ClaimsSetting::Leader),

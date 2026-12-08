@@ -373,8 +373,7 @@ async fn a_lost_plain_answer_closes_the_stream() -> Result<()> {
 }
 
 /// **Commit acks sent by the tasks that settle them each reach the client
-/// once.** Sixty-four publishes pipelined over four streams, two durable and
-/// two in memory, settle on different executors and commit tasks in whatever
+/// once.** Sixty-four publishes pipelined over four in-memory streams settle on different executors and commit tasks in whatever
 /// order they finish, and are answered as they complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_commit_acks_each_reach_the_client() -> Result<()> {
@@ -398,7 +397,7 @@ async fn pipelined_commit_acks_each_reach_the_client() -> Result<()> {
                 "default",
                 &format!("s{stream}"),
                 felix_broker::StreamMetadata {
-                    durable: stream < 2,
+                    durable: false,
                     shards: 1,
                     ..Default::default()
                 },

@@ -48,9 +48,8 @@ brokers keep running, are cut back to the point on restore.
   command fails naming it. A single-broker shard needs only that broker.
 
 "Acknowledged" means what the ack promised. A durable `Leader` publish is acknowledged
-after the write unless the broker runs with `FELIX_ACK_ON_COMMIT=0`, so with
-that set, a record acknowledged just before the barrier may not yet be in
-any log. See
+after the leader's write, so a record acknowledged before the barrier is in
+the leader's log. See
 [delivery semantics](https://github.com/GetFelix/felix/blob/main/docs/semantics.md).
 
 ## What it does not guarantee

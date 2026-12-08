@@ -428,7 +428,6 @@ mod frames {
         refused(log.append(&payloads(&["x"])).await.map(drop));
         refused(log.truncate(1).await);
         refused(log.rebuild_at(0).await);
-        refused(log.append_generation_start(2).await.map(drop));
         refused(log.enforce_retention_now().await.map(drop));
         refused(log.record_generation(2, 3).map(drop));
         refused(log.advance_commit_offset(1).await);

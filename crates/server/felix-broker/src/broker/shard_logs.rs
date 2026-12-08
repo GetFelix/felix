@@ -566,38 +566,6 @@ impl Broker {
         Ok(())
     }
 
-    /// Append a generation-start record for `generation` to a durable
-    /// stream's log and move the stream past it. Returns its offset.
-    ///
-    /// For a promoted leader, before it serves. Writing through the
-    /// [`StreamLog`] alone leaves the stream's commit order waiting on the
-    /// record's offset, and the first publish after it would report a drop to
-    /// every subscriber reading offsets. This keeps both straight, counting any
-    /// generation-start records inherited just before this one into the skip.
-    pub async fn append_generation_start(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        shard: u32,
-        generation: u64,
-    ) -> Result<u64> {
-        let handle = self
-            .resolve_stream_handle(tenant_id, namespace, stream, shard)
-            .await?;
-        let Some(log) = &handle.state.durable else {
-            return Err(crate::error::BrokerError::StreamNotDurable {
-                tenant_id: tenant_id.to_string(),
-                namespace: namespace.to_string(),
-                stream: stream.to_string(),
-            });
-        };
-        let offset = log.append_generation_start(generation).await?;
-        let run = offset + 1 - log.event_end(0, offset + 1).await?;
-        handle.state.skip_generation_start(offset, run);
-        Ok(offset)
-    }
-
     /// The stream's log was rebuilt from `base_offset`; forget the tail the
     /// old copy had. The counterpart of [`Self::adopt_replicated`] for a
     /// follower that discarded its records rather than storing more.

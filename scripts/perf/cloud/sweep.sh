@@ -9,8 +9,8 @@
 # client: knob is exported on the generators. --durable wipes storage before
 # each cell. Example:
 #
-#   SESSION=v060-a ./sweep.sh --name flushconc --durable \
-#     FELIX_BROKER_PUB_FLUSH_CONCURRENCY=16,32,64 client:FELIX_PUB_CONN_POOL=4 -- \
+#   SESSION=v060-a ./sweep.sh --name workers --durable \
+#     FELIX_BROKER_PUB_WORKERS_PER_CONN=2,4,8 client:FELIX_PUB_CONN_POOL=4 -- \
 #     --scenario ingest --stream perf-durable --payload-bytes 4096 --batch 64 \
 #     --concurrency 16 --total 3200000 --keys 48
 set -uo pipefail

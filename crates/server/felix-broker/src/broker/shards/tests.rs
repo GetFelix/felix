@@ -59,7 +59,12 @@ async fn a_log_ending_in_a_generation_start_still_hydrates_the_ring() {
                 .expect("publish");
         }
         let log = storage.open_stream("t1", "ns", "orders", 0).expect("log");
-        assert_eq!(log.append_generation_start(2).await.expect("marker"), 2);
+        assert_eq!(
+            log.append_generation_start_for_tests(2)
+                .await
+                .expect("marker"),
+            2
+        );
         storage.shutdown().await.expect("shutdown");
     }
 
@@ -670,7 +675,12 @@ mod engine_log {
             subscription.expect("subscribe").into_parts()
         };
         append(&log, &["a"], 1).await;
-        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        assert_eq!(
+            log.append_generation_start_for_tests(2)
+                .await
+                .expect("marker"),
+            1
+        );
         append(&log, &["b", "c"], 2).await;
         append(&log, &["d"], 3).await;
 
@@ -793,7 +803,12 @@ mod engine_log {
     async fn leading_finishes_the_log_and_keeps_its_subscribers() {
         let dir = tempfile::tempdir().expect("dir");
         let log = engine_log(dir.path(), 2).await;
-        assert_eq!(log.append_generation_start(2).await.expect("marker"), 2);
+        assert_eq!(
+            log.append_generation_start_for_tests(2)
+                .await
+                .expect("marker"),
+            2
+        );
         let (broker, bound) = broker(ReadBound::Committed(0)).await;
         let handle = open(&broker, &log).await;
         let (mut receiver, _guard) = {
@@ -1798,7 +1813,12 @@ mod engine_log {
         let (broker, bound) = broker(ReadBound::Committed(0)).await;
         let handle = open(&broker, &log).await;
         append(&log, &["a"], 1).await;
-        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        assert_eq!(
+            log.append_generation_start_for_tests(2)
+                .await
+                .expect("marker"),
+            1
+        );
         *bound.0.lock() = ReadBound::Committed(2);
         handle.deliver_from_log().await.expect("pass");
 
@@ -1827,7 +1847,12 @@ mod engine_log {
         let (broker, bound) = broker(ReadBound::Committed(0)).await;
         let handle = open(&broker, &log).await;
         append(&log, &["a"], 1).await;
-        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        assert_eq!(
+            log.append_generation_start_for_tests(2)
+                .await
+                .expect("marker"),
+            1
+        );
         *bound.0.lock() = ReadBound::Committed(2);
         handle.deliver_from_log().await.expect("pass");
 
@@ -1837,7 +1862,12 @@ mod engine_log {
             .expect("subscribe");
         assert_eq!(resumed.join.expect("durable join").start_offset, 1);
         let (mut receiver, _guard) = resumed.subscription.into_parts();
-        assert_eq!(log.append_generation_start(3).await.expect("marker"), 2);
+        assert_eq!(
+            log.append_generation_start_for_tests(3)
+                .await
+                .expect("marker"),
+            2
+        );
         *bound.0.lock() = ReadBound::Committed(3);
         handle.deliver_from_log().await.expect("pass");
         quiet(&mut receiver).await;
@@ -1857,7 +1887,12 @@ mod engine_log {
         let (broker, bound) = broker(ReadBound::Committed(0)).await;
         let handle = open(&broker, &log).await;
         append(&log, &["a"], 1).await;
-        assert_eq!(log.append_generation_start(2).await.expect("marker"), 1);
+        assert_eq!(
+            log.append_generation_start_for_tests(2)
+                .await
+                .expect("marker"),
+            1
+        );
         *bound.0.lock() = ReadBound::Committed(2);
         handle.deliver_from_log().await.expect("pass");
 

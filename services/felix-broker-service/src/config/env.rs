@@ -277,10 +277,6 @@ impl BrokerConfig {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_PUB_WORKERS_PER_CONN);
-        let pub_flush_concurrency = std::env::var("FELIX_BROKER_PUB_FLUSH_CONCURRENCY")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_PUB_FLUSH_CONCURRENCY);
         let pub_queue_depth = std::env::var("FELIX_BROKER_PUB_QUEUE_DEPTH")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -476,7 +472,6 @@ impl BrokerConfig {
             event_batch_max_delay_us,
             fanout_batch_size,
             pub_workers_per_conn,
-            pub_flush_concurrency,
             pub_queue_depth,
             pub_inflight_bytes,
             pub_conn_inflight_bytes,

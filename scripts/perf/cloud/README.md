@@ -370,8 +370,8 @@ cell of a driver run; add `RUN_TAG=<tag>` so those cells land beside the
 defaults instead of being skipped as done. A sweep is one line:
 
 ```bash
-SESSION=v060-a ./sweep.sh --name flushconc --durable \
-  FELIX_BROKER_PUB_FLUSH_CONCURRENCY=16,32,64 client:FELIX_PUB_CONN_POOL=4,8 -- \
+SESSION=v060-a ./sweep.sh --name workers --durable \
+  FELIX_BROKER_PUB_WORKERS_PER_CONN=2,4,8 client:FELIX_PUB_CONN_POOL=4,8 -- \
   --scenario ingest --stream perf-durable --payload-bytes 4096 --batch 64 \
   --concurrency 16 --duration-secs 90 --keys 48
 ```

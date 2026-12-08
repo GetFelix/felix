@@ -127,9 +127,9 @@ Rules to know when writing a browser app:
   `publish_failed` may still have landed, and only the app knows whether a
   retry is safe.
 - An `ack` carries an offset only when the broker acknowledges after writing
-  the record. A durable stream gives one by default; an in-memory stream, or a broker run with
-  [`FELIX_ACK_ON_COMMIT=0`](/reference/environment-variables/#felix_ack_on_commit),
-  answers with `offset: null`.
+  the record. A durable stream always gives one; an in-memory stream answers
+  with `offset: null` unless the broker is set to
+  [`FELIX_ACK_ON_COMMIT`](/reference/environment-variables/#felix_ack_on_commit).
 - When a cache holds a snapshot of a stream up to some offset, subscribe first,
   wait for `subscribed`, then read the cache. Reading first loses whatever is
   published in between. Felix follows the same order itself when it registers

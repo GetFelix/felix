@@ -567,6 +567,29 @@ async fn put(store: &FrameStore, first: u64, count: u64) {
     );
 }
 
+/// 2 MiB more as four entries from index `at`, in one append.
+async fn put_big(store: &FrameStore, at: u64) {
+    let records = (0..4)
+        .map(|_| AppendRecord {
+            payload: bytes::Bytes::from(vec![7_u8; 512 * 1024]),
+            timestamp_micros: 0,
+            mark: RecordMark::None,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    store
+        .append_pending_at_timed(at, records, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append")
+        .expect("followed the log");
+}
+
 /// Poll `done` for up to [`BOUND`].
 async fn until(done: impl Fn() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + BOUND;

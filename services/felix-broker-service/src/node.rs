@@ -137,11 +137,14 @@ impl StandaloneEngine {
 }
 
 /// For tests: run `broker`'s durable shards as a standalone broker does, each
-/// a Raft group of one; call before anything registers.
+/// a Raft group of one; call before anything registers. With `serving`, it
+/// routes by shard as a cluster member does, which a bare standalone broker
+/// does not: it treats every stream as one shard wide.
 #[doc(hidden)]
 #[cfg(feature = "raft")]
 pub fn start_standalone_engine(
     broker: &Arc<felix_broker::Broker>,
+    serving: Option<Arc<shard_routing::IngressRouter>>,
     cache_snapshot_every: Option<u64>,
     stop: &CancellationToken,
     writers: &TaskTracker,
@@ -149,7 +152,8 @@ pub fn start_standalone_engine(
     startup::refuse_logless_cache(crate::config::ShardEngine::Raft, broker)?;
     shard_routing::leave_stores_to_engines(broker);
     let fleet = Arc::new(crate::shards::raft::standalone::fleet_of_one());
-    let engine = Arc::new(shard_routing::StreamEngine::new(None).with_fleet(Arc::clone(&fleet)));
+    let engine =
+        Arc::new(shard_routing::StreamEngine::new(serving.clone()).with_fleet(Arc::clone(&fleet)));
     let root = broker
         .durable_storage()
         .context("a standalone broker runs Raft shards only on durable storage")?
@@ -166,6 +170,9 @@ pub fn start_standalone_engine(
     let shards = started
         .engine_shards
         .context("a standalone start has engine shards")?;
+    if let Some(serving) = &serving {
+        serving.set_engine_shards(Arc::clone(&shards));
+    }
     Ok(StandaloneEngine { engine, shards })
 }
 

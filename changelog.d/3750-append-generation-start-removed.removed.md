@@ -1,0 +1,1 @@
+Removed the hybrid-only `Broker::append_generation_start` and the stint-start bookkeeping behind it. A Raft leader's new term is recorded by its blank entry, so nothing writes a generation-start record on the publish path. (#3750)
