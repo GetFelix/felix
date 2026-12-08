@@ -433,7 +433,7 @@ async fn skipped_records_propose_nothing() {
     let fx = fixture(5);
     for generation in 2..52 {
         fx.log
-            .append_generation_start(generation)
+            .append_generation_start_for_tests(generation)
             .await
             .expect("start");
     }

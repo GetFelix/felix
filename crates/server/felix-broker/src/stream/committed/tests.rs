@@ -81,6 +81,15 @@ async fn broker_bounded_by(dir: &std::path::Path, bounds: Arc<dyn ReadBounds>) -
     broker
 }
 
+/// Write a generation-start record at the log's tail, as the blank entry of
+/// a new term lands there, and return its offset.
+async fn generation_start(broker: &Broker, generation: u64) -> u64 {
+    broker
+        .generation_start_for_tests("t1", "ns", "quorum", 0, generation)
+        .await
+        .expect("generation start")
+}
+
 async fn publish(broker: &Broker, stream: &str, payload: &'static [u8]) -> crate::PublishOutcome {
     let handle = broker
         .resolve_stream_handle("t1", "ns", stream, 0)
@@ -299,10 +308,7 @@ async fn a_move_resumes_readers_at_a_held_batch_below_a_generation_start() {
     let held = publish(&broker, "quorum", b"held").await;
     assert_eq!(held.offsets, Some((1, 1)));
 
-    let start = broker
-        .append_generation_start("t1", "ns", "quorum", 0, 2)
-        .await
-        .expect("generation start");
+    let start = generation_start(&broker, 2).await;
     assert_eq!(start, 2);
     let handoff = crate::ShardHandoff {
         node_id: Some("next".to_string()),
@@ -340,10 +346,7 @@ async fn a_batch_held_across_a_generation_start_is_released_and_publishes_follow
         .await
         .expect("subscribe");
     publish(&broker, "quorum", b"held").await;
-    broker
-        .append_generation_start("t1", "ns", "quorum", 0, 2)
-        .await
-        .expect("generation start");
+    generation_start(&broker, 2).await;
 
     bounds.set(ReadBound::Committed(2));
     release(&broker, "quorum").await;
@@ -677,10 +680,7 @@ async fn a_commit_dropped_from_the_hold_is_in_the_state_once_led_again() {
     );
     assert_eq!(broker.discard_uncommitted("t1", "ns", "quorum", 0).await, 1);
 
-    let start = broker
-        .append_generation_start("t1", "ns", "quorum", 0, 2)
-        .await
-        .expect("generation start");
+    let start = generation_start(&broker, 2).await;
     assert_eq!(start, 2);
     bounds.set(ReadBound::Unbounded);
     assert_eq!(readable(&broker).await, vec![0, 1]);
@@ -842,13 +842,7 @@ async fn a_hold_carried_across_a_generation_start_keeps_the_state_view() {
 
     bounds.set(ReadBound::Committed(1));
     commit(&broker, "state", b"held").await;
-    assert_eq!(
-        broker
-            .append_generation_start("t1", "ns", "quorum", 0, 2)
-            .await
-            .expect("generation start"),
-        2
-    );
+    assert_eq!(generation_start(&broker, 2).await, 2);
     let handle = broker
         .resolve_stream_handle("t1", "ns", "quorum", 0)
         .await

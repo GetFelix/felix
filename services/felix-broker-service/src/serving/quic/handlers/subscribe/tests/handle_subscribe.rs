@@ -676,17 +676,14 @@ async fn frames_across_generation_starts(
             .publish("t1", "default", "orders", Bytes::from(value))
             .await?;
     }
-    broker
-        .append_generation_start("t1", "default", "orders", 0, 2)
-        .await?;
+    crate::test_support::generation_start(&broker, "t1", "default", "orders", 2).await;
     broker
         .publish("t1", "default", "orders", Bytes::from_static(b"c"))
         .await?;
     if trailing {
         for generation in [3, 4] {
-            broker
-                .append_generation_start("t1", "default", "orders", 0, generation)
-                .await?;
+            crate::test_support::generation_start(&broker, "t1", "default", "orders", generation)
+                .await;
         }
     }
 
@@ -756,9 +753,7 @@ async fn frames_across_generation_starts(
         .expect("hello");
 
     // Live: the leader changes again with the subscription open.
-    broker
-        .append_generation_start("t1", "default", "orders", 0, 5)
-        .await?;
+    crate::test_support::generation_start(&broker, "t1", "default", "orders", 5).await;
     broker
         .publish("t1", "default", "orders", Bytes::from_static(b"d"))
         .await?;

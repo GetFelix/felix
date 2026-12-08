@@ -346,8 +346,7 @@ step to the next record is `36 + 24 + payload_len`.
 ### Generation-start records
 
 **Bit 29** of `payload_len` marks a leader's generation-start record: the first
-record a leader writes at a new generation, before it serves, and again when
-it opens a new stint at a generation it already started. Its payload
+record a leader writes at a new generation, before it serves. Its payload
 is the generation, a big-endian `u64`, and it has no tag. It is the Raft
 leader's blank entry, not a client's (see
 [Records as Raft entries](#records-as-raft-entries)).

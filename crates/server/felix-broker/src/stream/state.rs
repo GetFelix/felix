@@ -772,6 +772,7 @@ impl StreamState {
     ///
     /// Only before the leader serves: resetting the commit order under a
     /// publish in flight would let it jump its turn.
+    #[cfg(test)]
     pub(crate) fn skip_generation_start(&self, offset: u64, run: u64) {
         let mut state = self.log_state.lock();
         let next = offset + 1;

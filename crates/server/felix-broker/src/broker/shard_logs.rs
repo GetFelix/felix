@@ -566,15 +566,11 @@ impl Broker {
         Ok(())
     }
 
-    /// Append a generation-start record for `generation` to a durable
-    /// stream's log and move the stream past it. Returns its offset.
-    ///
-    /// For a promoted leader, before it serves. Writing through the
-    /// [`StreamLog`] alone leaves the stream's commit order waiting on the
-    /// record's offset, and the first publish after it would report a drop to
-    /// every subscriber reading offsets. This keeps both straight, counting any
-    /// generation-start records inherited just before this one into the skip.
-    pub async fn append_generation_start(
+    /// Write a generation-start record to a durable stream's log and move the
+    /// stream's commit order past it, keeping batches held below it. The
+    /// stand-in for a new term's blank entry in tests of the commit hold.
+    #[cfg(test)]
+    pub(crate) async fn generation_start_for_tests(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -585,14 +581,8 @@ impl Broker {
         let handle = self
             .resolve_stream_handle(tenant_id, namespace, stream, shard)
             .await?;
-        let Some(log) = &handle.state.durable else {
-            return Err(crate::error::BrokerError::StreamNotDurable {
-                tenant_id: tenant_id.to_string(),
-                namespace: namespace.to_string(),
-                stream: stream.to_string(),
-            });
-        };
-        let offset = log.append_generation_start(generation).await?;
+        let log = handle.state.durable.as_ref().expect("a durable stream");
+        let offset = log.append_generation_start_for_tests(generation).await?;
         let run = offset + 1 - log.event_end(0, offset + 1).await?;
         handle.state.skip_generation_start(offset, run);
         Ok(offset)

@@ -157,10 +157,7 @@ async fn publish(broker: &Broker, values: &[&str]) {
 
 /// A generation-start record at the tail, as a promoted leader writes it.
 async fn generation_start(broker: &Broker) -> u64 {
-    broker
-        .append_generation_start(TENANT, NAMESPACE, STREAM, 0, 2)
-        .await
-        .expect("generation start")
+    crate::test_support::generation_start(broker, TENANT, NAMESPACE, STREAM, 2).await
 }
 
 const SKIPS: EventFormat = EventFormat {
