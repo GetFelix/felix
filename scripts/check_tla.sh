@@ -1164,7 +1164,7 @@ weights=(
   "FelixRaftStreamPurgeInstallKeepsFloorSmall 2"
   "FelixRaftStreamPurgeReachRewrittenInstall 15"
   "FelixRaftStreamPurgeMarkerSmall 11"
-  "FelixRaftStreamPurgeMarkerReform 15"
+  "FelixRaftStreamPurgeMarkerReform 172"
   "FelixRaftReformMarkerAlone 33"
   "FelixRaftStreamPurgeNoCapSmallRefuse 12"
   "FelixRaftCond 300"
@@ -1175,8 +1175,8 @@ weights=(
   "FelixRaftCondBatchPrecondition 31"
   "FelixRaftCondPreconditionThreeTerms 15"
   "FelixRaftCondBatchPreconditionThreeTerms 20"
-  "FelixRaftCondMarkerBatch 20"
-  "FelixRaftCondMarkerBatchPrecondition 31"
+  "FelixRaftCondMarkerBatch 172"
+  "FelixRaftCondMarkerBatchPrecondition 172"
   "FelixRaftIdempotent 20"
   "FelixRaftReads 8"
   "FelixRaftReadsWritten 1"
@@ -1239,6 +1239,9 @@ weights=(
   "FelixRaftGroupsDurableFirstCountLost 1"
   "FelixRaftGroupsStaleAckFinishesRedrive 1"
   "FelixRaftReplace 70"
+  # Unmeasured: each ran past its PR job limit (run 48101010173), so it
+  # gets a job of its own up to the runner's six hours.
+  "FelixRaftMarker 172"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
