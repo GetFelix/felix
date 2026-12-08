@@ -238,6 +238,7 @@ SaveCommit ==
     /\ Running
     /\ \E c \in (saved + 1)..Min(commit, written) : saved' = c
     /\ UNCHANGED <<acked, commit, written, reserve, leads, floor, point, bkFloor, log, snap>>
+    /\ UNCHANGED copied /\ UNCHANGED restored
 
 \* With the switch the copy may snapshot up to its saved commit.
 Snapshot ==

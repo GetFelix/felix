@@ -553,7 +553,13 @@ Reform(R, l) ==
                       ELSE snap[m]]
               ELSE snap
     /\ reforms' = reforms + 1
-    /\ hiOff' = HiOffTo(keep)
+    \* Committed records past b sit on copies the operator chose not to read,
+    \* so the history restarts from what the re-form kept (OffsetNeverReused
+    \* is scoped the same way).
+    /\ hiOff' = IF Switch
+              THEN Max({0} \cup {GOff(j) : j \in {k \in 1..Min({Max({commit, keep}), b, Len(log)}) :
+                                                     log[k].kind = "rec"}})
+              ELSE hiOff
     /\ UNCHANGED <<pend, tbl, cpFloor, installed, trimF, post, trims, changes,
                    restarts>>
 
@@ -634,7 +640,7 @@ NoOffsetReuse ==
 
 \* A record not yet committed is above every committed record's offset,
 \* across re-forms: the gap keeps one offset per index it pads, and a lost
-\* entry took at most one.
+\* entry took at most one. A re-form counts only the records it kept.
 FreshAboveCommitted ==
     Switch => \A j \in (commit + 1)..Len(log) : log[j].kind = "rec" => GOff(j) > hiOff
 
