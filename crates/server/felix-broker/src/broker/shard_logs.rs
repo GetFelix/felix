@@ -566,28 +566,6 @@ impl Broker {
         Ok(())
     }
 
-    /// Write a generation-start record to a durable stream's log and move the
-    /// stream's commit order past it, keeping batches held below it. The
-    /// stand-in for a new term's blank entry in tests of the commit hold.
-    #[cfg(test)]
-    pub(crate) async fn generation_start_for_tests(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        shard: u32,
-        generation: u64,
-    ) -> Result<u64> {
-        let handle = self
-            .resolve_stream_handle(tenant_id, namespace, stream, shard)
-            .await?;
-        let log = handle.state.durable.as_ref().expect("a durable stream");
-        let offset = log.append_generation_start_for_tests(generation).await?;
-        let run = offset + 1 - log.event_end(0, offset + 1).await?;
-        handle.state.skip_generation_start(offset, run);
-        Ok(offset)
-    }
-
     /// The stream's log was rebuilt from `base_offset`; forget the tail the
     /// old copy had. The counterpart of [`Self::adopt_replicated`] for a
     /// follower that discarded its records rather than storing more.

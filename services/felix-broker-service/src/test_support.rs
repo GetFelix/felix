@@ -111,3 +111,42 @@ pub(crate) async fn generation_start(
         .expect("adopt");
     offset
 }
+
+/// Leave generation-start records at the tail of a stream's log and reopen
+/// the broker over the same directory, as a restart does: the new term's
+/// entry ends the log and nothing is live yet. `broker` must be the only
+/// holder of its storage.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn restart_after_generation_starts(
+    broker: std::sync::Arc<felix_broker::Broker>,
+    dir: &std::path::Path,
+    config: felix_storage::log::LogConfig,
+    tenant: &str,
+    namespace: &str,
+    stream: &str,
+    metadata: felix_broker::StreamMetadata,
+    generations: &[u64],
+) -> std::sync::Arc<felix_broker::Broker> {
+    let log = broker
+        .shard_log(felix_broker::LogKind::Stream, tenant, namespace, stream, 0)
+        .await
+        .expect("log");
+    for generation in generations {
+        write_generation_start(&log, *generation).await;
+    }
+    drop(log);
+    drop(broker);
+    let storage = felix_broker::DurableStorage::open(dir, config).expect("reopen storage");
+    let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into())
+        .with_durable_storage(storage);
+    broker.register_tenant(tenant).await.expect("tenant");
+    broker
+        .register_namespace(tenant, namespace)
+        .await
+        .expect("namespace");
+    broker
+        .register_stream(tenant, namespace, stream, metadata)
+        .await
+        .expect("stream");
+    std::sync::Arc::new(broker)
+}

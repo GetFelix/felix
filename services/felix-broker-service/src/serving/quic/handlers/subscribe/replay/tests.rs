@@ -107,19 +107,43 @@ async fn durable_broker_holding(capacity: usize) -> (Arc<Broker>, TempDir) {
     durable_broker_with(|broker| broker.with_topic_capacity(capacity).expect("capacity")).await
 }
 
+fn log_config() -> LogConfig {
+    LogConfig {
+        segment_size_bytes: 4 * 1024,
+        index_spacing_bytes: 256,
+        fsync_mode: FsyncMode::None,
+        preallocate_segments: false,
+        ..LogConfig::default()
+    }
+}
+
+fn stream_metadata() -> StreamMetadata {
+    StreamMetadata {
+        durable: true,
+        shards: 1,
+        ..Default::default()
+    }
+}
+
+/// Restart the broker over its directory with a generation-start record at
+/// the tail of the log, as a new term's blank entry leaves it.
+async fn restarted_after_generation_start(broker: Arc<Broker>, dir: &TempDir) -> Arc<Broker> {
+    crate::test_support::restart_after_generation_starts(
+        broker,
+        dir.path(),
+        log_config(),
+        TENANT,
+        NAMESPACE,
+        STREAM,
+        stream_metadata(),
+        &[2],
+    )
+    .await
+}
+
 async fn durable_broker_with(configure: impl FnOnce(Broker) -> Broker) -> (Arc<Broker>, TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let storage = felix_broker::DurableStorage::open(
-        dir.path(),
-        LogConfig {
-            segment_size_bytes: 4 * 1024,
-            index_spacing_bytes: 256,
-            fsync_mode: FsyncMode::None,
-            preallocate_segments: false,
-            ..LogConfig::default()
-        },
-    )
-    .expect("storage");
+    let storage = felix_broker::DurableStorage::open(dir.path(), log_config()).expect("storage");
     let broker = configure(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
     broker.register_tenant(TENANT).await.expect("tenant");
     broker
@@ -127,16 +151,7 @@ async fn durable_broker_with(configure: impl FnOnce(Broker) -> Broker) -> (Arc<B
         .await
         .expect("namespace");
     broker
-        .register_stream(
-            TENANT,
-            NAMESPACE,
-            STREAM,
-            StreamMetadata {
-                durable: true,
-                shards: 1,
-                ..Default::default()
-            },
-        )
+        .register_stream(TENANT, NAMESPACE, STREAM, stream_metadata())
         .await
         .expect("stream");
     (Arc::new(broker), dir)
@@ -472,13 +487,13 @@ async fn a_history_range_ending_on_a_generation_start_finishes() {
     assert_eq!(sink.skips(), vec![(3, 1)]);
 }
 
-/// The ring never holds a generation start, so a backlog straddling one has a
-/// hole. The hole is read from disk and becomes a skip.
+/// A backlog straddling a generation start has a hole. The hole is read from
+/// disk and becomes a skip.
 #[tokio::test]
 async fn a_backlog_across_a_generation_start_reports_the_skip() {
-    let (broker, _dir) = durable_broker().await;
+    let (broker, dir) = durable_broker().await;
     publish(&broker, &["a", "b"]).await;
-    generation_start(&broker).await;
+    let broker = restarted_after_generation_start(broker, &dir).await;
     publish(&broker, &["c"]).await;
     let resumed = broker
         .subscribe_from(
@@ -558,13 +573,13 @@ async fn a_client_without_the_skip_bit_gets_offsets_only() {
 /// the skip on its envelope, the one every subscriber shares.
 #[tokio::test]
 async fn the_first_publish_after_a_generation_start_carries_the_skip() {
-    let (broker, _dir) = durable_broker().await;
+    let (broker, dir) = durable_broker().await;
     publish(&broker, &["a"]).await;
+    let broker = restarted_after_generation_start(broker, &dir).await;
     let mut subscription = broker
         .subscribe(TENANT, NAMESPACE, STREAM, 0)
         .await
         .expect("subscribe");
-    generation_start(&broker).await;
     publish(&broker, &["b", "c"]).await;
 
     let ready = subscription.drain_ready();
