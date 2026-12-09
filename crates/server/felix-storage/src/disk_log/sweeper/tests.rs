@@ -344,3 +344,34 @@ async fn a_detached_entry_ticks_until_it_is_finished() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(starts.load(Ordering::SeqCst), seen);
 }
+
+/// A panic in `finished` must not take a log off the grid for good.
+#[tokio::test(start_paused = true)]
+async fn a_panicking_finished_check_keeps_the_entry_ticking() {
+    const INTERVAL: Duration = Duration::from_millis(10);
+    struct PanicsOnce {
+        starts: Arc<AtomicUsize>,
+        asked: AtomicUsize,
+    }
+    impl Job for PanicsOnce {
+        fn start(&self) -> Option<Work> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Some(Box::pin(async {}))
+        }
+        fn finished(&self) -> bool {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("injected finished panic");
+            }
+            false
+        }
+    }
+    let starts = Arc::new(AtomicUsize::new(0));
+    let job = PanicsOnce {
+        starts: Arc::clone(&starts),
+        asked: AtomicUsize::new(0),
+    };
+    assert!(detach_aligned(INTERVAL, job));
+    tokio::time::sleep(INTERVAL * 5 + Duration::from_millis(5)).await;
+    let seen = starts.load(Ordering::SeqCst);
+    assert!(seen >= 4, "only {seen} ticks after the panic");
+}

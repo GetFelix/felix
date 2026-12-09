@@ -297,8 +297,21 @@ impl Sweeper {
     /// `fired`. Never waits for the work: that is what keeps one slow log
     /// off the others' deadlines.
     fn fire(self: Arc<Self>, entry: Arc<Entry>, deadline: Instant, fired: Instant) {
+        // A panicking check counts as not finished: ending the entry would
+        // take the log off periodic sync for good.
         let finished = matches!(entry.placement, Placement::Detached)
-            && std::panic::catch_unwind(AssertUnwindSafe(|| entry.job.finished())).unwrap_or(true);
+            && match std::panic::catch_unwind(AssertUnwindSafe(|| entry.job.finished())) {
+                Ok(finished) => finished,
+                Err(panic) => {
+                    tracing::error!(
+                        reason = panic_reason(&*panic),
+                        interval_ms = entry.interval.as_millis() as u64,
+                        entry = ?Arc::as_ptr(&entry),
+                        "a periodic log job panicked in its finished check; keeping it scheduled"
+                    );
+                    false
+                }
+            };
         {
             let mut state = entry.state.lock();
             if finished {
@@ -332,13 +345,8 @@ impl Sweeper {
             Ok(Some(work)) => work,
             Ok(None) => return,
             Err(panic) => {
-                let reason = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("non-string panic");
                 tracing::error!(
-                    reason,
+                    reason = panic_reason(&*panic),
                     "a periodic log job panicked while starting; retrying next tick"
                 );
                 return;
@@ -351,6 +359,14 @@ impl Sweeper {
             work.await;
         });
     }
+}
+
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic")
 }
 
 /// Marks its sweeper dead when the driver future is dropped, polled or not.
