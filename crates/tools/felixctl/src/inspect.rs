@@ -92,15 +92,6 @@ async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> an
     )?;
     let broker = Broker::connect(settings).await?;
     let client = broker.cluster.client().await;
-    let dialled = broker
-        .cluster
-        .endpoints()
-        .await
-        .first()
-        .map_or_else(|| settings.brokers.join(","), ToString::to_string);
-    if !client.supports_inspect() {
-        return Err(unsupported(&dialled));
-    }
     let addresses: BTreeMap<String, String> = client
         .topology()
         .await
@@ -173,13 +164,6 @@ async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> an
     Ok(())
 }
 
-fn unsupported(broker: &str) -> anyhow::Error {
-    fail(
-        Exit::Server,
-        format!("broker {broker} does not support inspect; upgrade it to use felixctl inspect"),
-    )
-}
-
 async fn ask(client: &Connection, target: &Target, shard: u32) -> anyhow::Result<ShardInspection> {
     client
         .inspect_shard(
@@ -233,9 +217,6 @@ impl Peers<'_> {
             config.cache_streams_per_conn = 1;
             config.event_conn_pool = 1;
             let client = Connection::connect(addr, &server_name(self.settings), config).await?;
-            if !client.supports_inspect() {
-                return Err(unsupported(node));
-            }
             self.connected.insert(node.to_string(), client);
         }
         Ok(&self.connected[node])

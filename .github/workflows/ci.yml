@@ -1139,7 +1139,12 @@ jobs:
           mkdir -p "sdks/dotnet/runtimes/$rid"
           cp "target/release/$lib" "sdks/dotnet/runtimes/$rid/"
           dotnet pack sdks/dotnet/src/Felix.Client -c Release -p:Version=0.0.0-ci -o nupkg-smoke
-          unzip -Z1 nupkg-smoke/Felix.Client.0.0.0-ci.nupkg | grep -x "runtimes/$rid/native/$lib"
+          # The Windows images dropped unzip; PowerShell is on all of them.
+          if command -v unzip >/dev/null; then
+            unzip -Z1 nupkg-smoke/Felix.Client.0.0.0-ci.nupkg
+          else
+            pwsh -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead('nupkg-smoke/Felix.Client.0.0.0-ci.nupkg').Entries.FullName" | tr -d '\r'
+          fi | grep -x "runtimes/$rid/native/$lib"
 
       # The fixture only runs on Linux x64, which round-trips a record in the scenarios step.
       - name: Package smoke test (native library loads from the package)

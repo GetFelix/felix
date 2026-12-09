@@ -200,7 +200,6 @@ async fn a_client_that_did_not_ask_for_commit_acks_is_still_acked_at_commit() ->
     let mut asking = build_client_config(cert.clone(), &auth)?;
     asking.ack_on_commit = true;
     let client = Connection::connect(addr, "localhost", asking).await?;
-    assert!(client.supports_ack_on_commit());
     let publisher = client.publisher().await?;
     let first = publisher
         .publish(

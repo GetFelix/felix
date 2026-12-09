@@ -45,8 +45,7 @@ acknowledged publish, in-memory streams included, without turning
 `FELIX_ACK_ON_COMMIT` on for the whole broker, set `ack_on_commit: true` in the
 `ClientConfig`. That client's connections ask for commit acks
 (`FEATURE_ACK_ON_COMMIT`), and every other client on the broker keeps the
-broker's default. `Connection::supports_ack_on_commit()` tells you whether the
-broker honours it. A broker that predates it answers as before.
+broker's default. Every 0.8 broker honours it.
 
 ### The routing key decides the shard
 

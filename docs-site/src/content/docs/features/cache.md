@@ -579,7 +579,7 @@ async fn cache_delete(
 
 - `Ok(Some(value))`: The key was there; this is what was removed
 - `Ok(None)`: The key was not there (this is not an error)
-- `Err(e)`: Operation failed, or the broker predates `FEATURE_CACHE_DELETE`
+- `Err(e)`: Operation failed
 
 ### cache_put_if / cache_delete_if / cache_get_versioned
 
@@ -619,8 +619,7 @@ async fn cache_get_versioned(
 
 **Returns**: `CacheConditionResult { applied, version }`. Applied, `version` is
 the one the put wrote; refused, it is the key's current version, or `None` when
-the key has none. `Err(e)` when the operation failed, or the broker predates
-`FEATURE_CACHE_CONDITIONAL`.
+the key has none. `Err(e)` when the operation failed.
 
 ### watch_cache
 

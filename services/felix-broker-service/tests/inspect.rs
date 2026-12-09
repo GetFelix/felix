@@ -142,8 +142,6 @@ async fn start() -> Result<Running> {
 async fn an_operator_inspects_any_tenants_shard() -> Result<()> {
     let running = start().await?;
     let client = running.client(&["node.view:cluster:*"]).await?;
-    assert!(client.supports_inspect());
-
     let view = client
         .inspect_shard(ShardKind::Stream, "acme", "default", "orders", 0)
         .await?;
