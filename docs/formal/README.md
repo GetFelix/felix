@@ -1329,6 +1329,8 @@ the entry the floor starts at loses a record.
 | `FelixRaftCondMarkerBatchPrecondition.cfg` | the same with the precondition, which compares the offset the leader's log ends at | pass. Not registered: ran past the 6 h CI job; waits for the compute on 12/21 (#3697) |
 | `FelixRaftCondMarkerPair.cfg` | one leader: a record at offset 1, then a batch of two naming 1..2 | pass |
 | `FelixRaftCondMarkerPairOffset.cfg` | the same with each piece decided by its offset alone: `Command::blank_at` without the run rule `Command::misses_its_run` adds | violate `WholeBatchesOnly` |
+| `FelixRaftCondMarkerPreconditionRetry.cfg` | the precondition past the marker as the code checks it (`RetryRefusal`): a batch whose log ends right before its offset may still be refused, when `ProposeLog::caught_up` gives up and the per-entry guess is wrong, or when a membership entry lands between the read and openraft's check; two terms, one membership entry, two records naming offset 1, backstop off | pass, with `RefusedOnlyOnMismatch` holding for mismatch refusals only and `RetryableAtExpected` for the rest: such a refusal appends nothing and reports the batch's own offset as the tail |
+| `FelixRaftCondMarkerReachRetry.cfg` | witness, one term: such a refusal at the right offset is answered | violate `NeverRetryableRefusalAnswered` |
 
 `index_at_point` takes the last entry that ends at or below the point, so a
 cut keeps the blanks after the last record. Taking the first would refuse a

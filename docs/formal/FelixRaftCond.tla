@@ -72,9 +72,13 @@
 (*                         and what a reader sees below it never changes.  *)
 (*   RefusedNeverAppended -- a batch the precondition refused is in no     *)
 (*                         member's log, ever.                             *)
-(*   RefusedOnlyOnMismatch -- the precondition refuses only a batch whose  *)
+(*   RefusedOnlyOnMismatch -- a mismatch refusal is only of a batch whose  *)
 (*                         leader's log did not end right before its       *)
 (*                         expected offset.                                *)
+(*   RetryableAtExpected -- a retryable refusal (RetryRefusal below) is    *)
+(*                         only of a batch whose leader's log ended right  *)
+(*                         before its expected offset, so the tail the     *)
+(*                         client hears is its own offset.                 *)
 (*   MismatchCommitted  -- a refusal is answered "mismatch" only once the  *)
 (*                         refusing member's commit index has reached the  *)
 (*                         end of the log it checked, while it still led   *)
@@ -157,6 +161,22 @@
 (*                           would decide (broken: a blanked first piece   *)
 (*                           takes no offset, so a later one can land at   *)
 (*                           its own and a batch is kept in part).         *)
+(*                                                                         *)
+(* RetryRefusal (an override, FALSE by default; needs the switch and a     *)
+(* precondition): the code's check is not exact past the marker. It reads  *)
+(* the log id to expect from the log, then openraft compares it, so it can *)
+(* refuse a batch whose log does end right before its offset:              *)
+(*   - the propose task waits up to one lease for the log to hold what     *)
+(*     openraft does (`ProposeLog::caught_up`); given up on, it guesses    *)
+(*     one offset per entry in flight, and a blank or trim in flight       *)
+(*     takes none;                                                         *)
+(*   - a membership entry or a leader's blank bypasses the propose task,   *)
+(*     and one landing between the read and the write changes the last     *)
+(*     log id but not the offset.                                          *)
+(* Both are modelled as one choice: a batch that matches may be refused    *)
+(* all the same, with nothing appended. That refusal is "retry": the code  *)
+(* answers it as a mismatch whose tail is the batch's own expected offset, *)
+(* which tells the client a retry at the same offset may land.             *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -179,6 +199,8 @@ Switch == FALSE
 SwitchOn == TRUE
 PieceRule == "run"
 PieceRuleOffset == "offset"
+RetryRefusal == FALSE
+RetryRefusalOn == TRUE
 
 ASSUME
     /\ MaxTerm \in Nat /\ MaxLog \in Nat /\ MaxPlain \in Nat /\ MaxMembers \in Nat
@@ -193,6 +215,7 @@ ASSUME
     /\ Pre # "off" => ~LeaderDecides
     /\ Nobody \notin Servers
     /\ Switch => ~LeaderDecides /\ Hide \in {"whole", "none"}
+    /\ RetryRefusal => Switch /\ Pre # "off"
 
 VARIABLES
     term,       \* per member: its current term
@@ -220,7 +243,9 @@ Quorum(Q) == 2 * Cardinality(Q) > Cardinality(Servers)
 \* An answer records the answering member's commit index and term.
 NoAnswer == [r |-> "none", at |-> 0, commit |-> 0, term |-> 0]
 
-NotRefused == [r |-> FALSE, at |-> 0, off |-> 0, term |-> 0, by |-> Nobody]
+\* `why` is "mismatch" when the check failed, "retry" when it would have
+\* passed (RetryRefusal).
+NotRefused == [r |-> FALSE, at |-> 0, off |-> 0, term |-> 0, by |-> Nobody, why |-> "none"]
 
 Entry(t, k, c) == [term |-> t, kind |-> k, id |-> c, pos |-> 0, len |-> 1, kept |-> FALSE]
 
@@ -410,11 +435,11 @@ DropStale(i) ==
 
 \* Drop the write of n entries at the head of i's queue, client c's
 \* conditional batch among them, with nothing appended.
-Refuse(i, c, n) ==
+Refuse(i, c, n, why) ==
     /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
     /\ refused' = [refused EXCEPT ![c] =
           [r |-> TRUE, at |-> Len(log[i]), off |-> NextOff(log[i]), term |-> term[i],
-           by |-> i]]
+           by |-> i, why |-> why]]
     /\ answer' = IF Pre = "early"
                  THEN [answer EXCEPT ![c] = [r |-> "mismatch", at |-> Len(log[i]),
                                              commit |-> commit[i], term |-> term[i]]]
@@ -422,14 +447,17 @@ Refuse(i, c, n) ==
     /\ UNCHANGED log
 
 \* The n entries at the head of i's queue, checked against client c's
-\* precondition: appended at once, or refused.
+\* precondition: appended at once, or refused. With RetryRefusal a match may
+\* be refused too.
 AppendChecked(i, c, n) ==
     IF Matches(i, c, Head(queue[i]).term)
-    THEN /\ Len(log[i]) + n <= MaxLog
-         /\ log' = [log EXCEPT ![i] = StoreAll(@, SubSeq(queue[i], 1, n))]
-         /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
-         /\ UNCHANGED <<refused, answer>>
-    ELSE Refuse(i, c, n)
+    THEN \/ /\ Len(log[i]) + n <= MaxLog
+            /\ log' = [log EXCEPT ![i] = StoreAll(@, SubSeq(queue[i], 1, n))]
+            /\ queue' = [queue EXCEPT ![i] = SubSeq(@, n + 1, Len(@))]
+            /\ UNCHANGED <<refused, answer>>
+         \/ /\ RetryRefusal
+            /\ Refuse(i, c, n, "retry")
+    ELSE Refuse(i, c, n, "mismatch")
 
 \* A conditional batch at the head of the queue is its own write.
 AppendIf(i) ==
@@ -575,7 +603,8 @@ TypeOK ==
     /\ answer \in [Clients -> [r : {"none", "ok", "mismatch"}, at : 0..MaxLog,
                                commit : 0..MaxLog, term : 0..MaxTerm]]
     /\ refused \in [Clients -> [r : BOOLEAN, at : 0..MaxLog, off : 0..(MaxLog + 1),
-                                term : 0..MaxTerm, by : Servers \cup {Nobody}]]
+                                term : 0..MaxTerm, by : Servers \cup {Nobody},
+                                why : {"none", "mismatch", "retry"}]]
 
 \* Index k is committed on member s.
 Committed(s, k) == k \in 1..commit[s]
@@ -633,12 +662,20 @@ RefusedNeverAppended ==
         \A s \in Servers : \A k \in 1..Len(log[s]) :
             ~(log[s][k].kind = "cond" /\ log[s][k].id = c)
 
-\* The check refuses only a batch that would have missed: the leader's log
-\* did not end right before its expected offset. With expect_leader passed,
-\* the leader's last entry is in its own term, so the index alone decides.
+\* A failed check refuses only a batch that would have missed: the leader's
+\* log did not end right before its expected offset. With expect_leader
+\* passed, the leader's last entry is in its own term, so the index alone
+\* decides.
 RefusedOnlyOnMismatch ==
-    \A c \in Clients : refused[c].r =>
+    \A c \in Clients : refused[c].r /\ refused[c].why = "mismatch" =>
         IF Switch THEN refused[c].off # Expected[c] ELSE refused[c].at # Expected[c] - 1
+
+\* A retryable refusal is of a batch that would have landed, and the tail it
+\* reports is the batch's own offset, which is how a client tells it apart.
+RetryableAtExpected ==
+    \A c \in Clients : refused[c].r /\ refused[c].why = "retry" =>
+        /\ RetryRefusal
+        /\ refused[c].off = Expected[c]
 
 MismatchCommitted ==
     \A c \in Clients : (answer[c].r = "mismatch" /\ refused[c].r) =>
@@ -744,6 +781,13 @@ NeverOk == ~\E c \in Clients : answer[c].r = "ok"
 NeverRefusalAnswered ==
     ~\E c \in Clients : answer[c].r = "mismatch" /\ refused[c].r
 
+\* A retryable refusal, of a batch whose log ended right before its offset, is
+\* answered.
+NeverRetryableRefusalAnswered ==
+    ~\E c \in Clients :
+        answer[c].r = "mismatch" /\ refused[c].r /\ refused[c].why = "retry"
+            /\ refused[c].off = Expected[c]
+
 \* A reader sees a record of a batch of more than one.
 NeverReadsBatch ==
     ~\E s \in Servers : \E k \in 1..commit[s] :
@@ -768,5 +812,8 @@ TwoAtOne == <<1, 1, 2>>
 \* the batch's first piece misses and the second is at offset 2.
 OneThenPair == <<1, 1>>
 OneThenPairLens == <<1, 2>>
+\* Two one-record publishes naming offset 1.
+PairAtOne == <<1, 1>>
+PairLens == <<1, 1>>
 
 =============================================================================

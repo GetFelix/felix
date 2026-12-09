@@ -431,6 +431,8 @@ expectations=(
   "FelixRaftCondMarkerBatch pass"
   "FelixRaftCondMarkerPair pass"
   "FelixRaftCondMarkerPairOffset violates WholeBatchesOnly"
+  "FelixRaftCondMarkerPreconditionRetry pass"
+  "FelixRaftCondMarkerReachRetry violates NeverRetryableRefusalAnswered"
   "FelixRaftReads pass"
   "FelixRaftReadsWritten pass"
   "FelixRaftReadsNoRound violates NoStaleRead"
@@ -1245,9 +1247,10 @@ weights=(
   # Unmeasured: each ran past its PR job limit (run 48101010173), so it
   # gets a job of its own up to the runner's six hours.
   "FelixRaftMarker 172"
+  "FelixRaftMarkerTwoWrites 10"
   # Guesses until a run measures them.
-  "FelixRaftMarkerTwoWrites 90"
   "FelixRaftMarkerSnapNextIsLast 20"
+  "FelixRaftCondMarkerPreconditionRetry 10"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
