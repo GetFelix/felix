@@ -121,11 +121,6 @@ impl Connection {
     ///
     /// `Ok(None)` means the key was not there. Both are answers: a delete is not
     /// an error just because there was nothing to remove.
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_CACHE_DELETE`]. An unrecognised message type is
-    /// fatal to a broker's control loop, so probing one that predates this would
-    /// cost the connection rather than return an error.
     pub async fn cache_delete(
         &self,
         tenant_id: &str,
@@ -169,9 +164,6 @@ impl Connection {
     /// The value stored under `key` with its version, or `None` when there is
     /// none. Pass the version to [`Self::cache_put_if`] or
     /// [`Self::cache_delete_if`] to write only if nothing changed since.
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_CACHE_CONDITIONAL`].
     pub async fn cache_get_versioned(
         &self,
         tenant_id: &str,
@@ -206,10 +198,6 @@ impl Connection {
     /// The check and the write are atomic on the key's owner. A refusal is an
     /// answer, not an error: `applied` is false and `version` is the key's
     /// current version. Applied, `version` is the one this put wrote.
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_CACHE_CONDITIONAL`]; an older broker would not
-    /// know the request.
     #[allow(clippy::too_many_arguments)]
     pub async fn cache_put_if(
         &self,
@@ -357,8 +345,8 @@ impl Connection {
     /// outside the counter.
     ///
     /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_COUNTERS`] — probing an older broker would cost
-    /// the connection.
+    /// [`felix_wire::FEATURE_COUNTERS`], which it does only with a counter
+    /// log: an unrecognised message type is fatal to a broker's control loop.
     pub async fn counter_add(
         &self,
         tenant_id: &str,

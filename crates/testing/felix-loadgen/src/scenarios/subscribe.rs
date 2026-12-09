@@ -119,15 +119,11 @@ pub(crate) async fn subscribe(
         1
     } else {
         let probe = client(common, common.brokers[0]).await?;
-        if probe.supports_stream_shards() {
-            probe
-                .stream_routing(&common.tenant, &common.namespace, stream)
-                .await
-                .map(|(shards, _)| shards)
-                .with_context(|| format!("look up {stream}"))?
-        } else {
-            1
-        }
+        probe
+            .stream_routing(&common.tenant, &common.namespace, stream)
+            .await
+            .map(|(shards, _)| shards)
+            .with_context(|| format!("look up {stream}"))?
     };
     if shards == 0 {
         bail!("the broker does not know stream {stream}");

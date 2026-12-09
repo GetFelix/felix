@@ -43,9 +43,7 @@ match client.cache_delete("acme", "prod", "sessions", "user-abc").await? {
 }
 ```
 
-Needs a broker advertising `FEATURE_CACHE_DELETE`. The client returns an error
-instead of probing, because a broker that does not advertise
-`FEATURE_UNSUPPORTED` ends its control loop on an unrecognised message type.
+Every 0.8 broker serves it.
 
 ### Conditional writes
 

@@ -305,12 +305,13 @@ impl Client {
     pub async fn supports(&self) -> Result<Supports> {
         let connection = self.cluster()?.client().await;
         Ok(Supports {
-            inspect: connection.supports_inspect(),
+            // Every 0.8 broker answers all but topology.
+            inspect: true,
             topology: connection.supports_topology(),
-            ack_on_commit: connection.supports_ack_on_commit(),
-            stream_shards: connection.supports_stream_shards(),
-            cache_shards: connection.supports_cache_shards(),
-            shard_owners: connection.supports_shard_owners(),
+            ack_on_commit: true,
+            stream_shards: true,
+            cache_shards: true,
+            shard_owners: true,
         })
     }
 

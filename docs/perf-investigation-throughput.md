@@ -563,7 +563,7 @@ removing 2 hops cannot recover anything either.
 - **Removing the client publisher round trip.** Same argument: it is per-batch,
   and batch rate varies 4× across payload sizes with no change in byte rate.
 - **Flow control.** Checked: the client's event stream window is already 64 MiB
-  and its connection window 256 MiB (`crates/sdk/felix-client/src/config.rs:174-175` `DEFAULT_EVENT_STREAM_RECV_WINDOW`).
+  and its connection window 256 MiB (`crates/sdk/felix-client/src/config.rs:173-174` `DEFAULT_EVENT_STREAM_RECV_WINDOW`).
   At 73 MB/s that is 0.86 s of buffering, so not window-limited.
 
 ## Where this leaves it

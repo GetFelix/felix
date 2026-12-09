@@ -21,12 +21,6 @@ pub struct SubscriptionsPage {
 }
 
 impl Connection {
-    /// Whether this broker answers [`Connection::inspect_shard`] and
-    /// [`Connection::list_subscriptions`].
-    pub fn supports_inspect(&self) -> bool {
-        felix_wire::supports_feature(self.server_features_hi, felix_wire::FEATURE_INSPECT)
-    }
-
     /// This broker's own view of one shard: its phase and generation, the
     /// fence, its lease and tail, and, where it leads, every replica's
     /// position. Not forwarded: ask each broker for its own.
