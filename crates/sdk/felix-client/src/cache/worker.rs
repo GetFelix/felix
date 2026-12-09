@@ -214,7 +214,7 @@ async fn handle_cache_request(
                 // Every cache store keeps versions, so a read answered without
                 // one is a malformed frame.
                 (Some(_), None) => Err(anyhow::anyhow!(
-                    "the broker answered without a version: the key's owner does not keep them"
+                    "malformed cache answer: a value without a version"
                 )),
             }));
             stream
