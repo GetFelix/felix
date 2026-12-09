@@ -490,8 +490,16 @@ where
         // write that failed returned above and dropped its tokens unresolved.
         let mut written = Vec::with_capacity(tokens.len());
         for (token, point) in tokens {
+            let base_offset = first_offset(log, point.index)?;
             let next_offset = log.next_offset_after(point.index).map_err(io_error)?;
-            written.push((token, WrittenPoint { point, next_offset }));
+            written.push((
+                token,
+                WrittenPoint {
+                    point,
+                    base_offset,
+                    next_offset,
+                },
+            ));
         }
         for (token, point) in written {
             token.resolve(point);

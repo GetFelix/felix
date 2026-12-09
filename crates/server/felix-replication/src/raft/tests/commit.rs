@@ -367,12 +367,14 @@ async fn a_commit_wait_for_a_named_entry_checks_that_entry() {
         at(3, 16),
     ]);
     let mut wait = machine.wait_written(Written {
+        first: 25,
         end: 26,
         generation: 2,
         index: Some(11),
     });
     assert_eq!(wait.as_mut().now_or_never(), Some(Ok(())));
     let mut discarded = machine.wait_written(Written {
+        first: 20,
         end: 21,
         generation: 2,
         index: Some(12),
@@ -384,6 +386,7 @@ async fn a_commit_wait_for_a_named_entry_checks_that_entry() {
     );
     machine.leads.send_replace((true, 3));
     let mut pending = machine.wait_written(Written {
+        first: 20,
         end: 21,
         generation: 3,
         index: Some(17),
@@ -436,6 +439,7 @@ impl Applying {
     /// A write in term 2 ending at offset `end`, waiting for its commit.
     fn wait_end(&self, end: u64) -> Wait {
         self.wait_written(Written {
+            first: end,
             end,
             generation: 2,
             index: None,
@@ -564,6 +568,7 @@ async fn a_write_whose_index_commits_under_another_term_is_refused() {
     assert_eq!(
         written,
         Written {
+            first: led.committed + 1,
             end: led.committed + 2,
             generation: led.term,
             index: Some(led.committed + 1),
@@ -1365,6 +1370,7 @@ async fn a_read_after_a_lease_answer_waits_for_that_entry() {
     let past = group.read_bound() + 5;
     group
         .admit_local_ack_of(Written {
+            first: past - 1,
             end: past,
             generation: led.term,
             index: Some(past - 1),

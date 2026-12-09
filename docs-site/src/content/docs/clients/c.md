@@ -1410,13 +1410,13 @@ commit is not sent again. The semantics are in
 `felix_client_trim_before` hides the records of one shard of a durable stream below an offset, for a
 single writer that owns the shard's history, such as a state machine that has snapshotted. It is
 conditional like `felix_client_publish_if_on_shard`: it writes only if the shard's next offset is
-`expected_offset`, and the trim is a record of its own that lands there, so `before` can be at most
-`expected_offset`. `headers`, null for none, are kept with the trim.
+`expected_offset`, and `before` can be at most `expected_offset`. The trim takes no offset of its own,
+so the next write still expects `expected_offset`. `headers`, null for none, are kept with the trim.
 
 ```c
 struct trim_result {
     FelixStatus status;
-    uint64_t next;  /* the writer's next offset, updated when a trim lands */
+    uint64_t next;  /* the writer's next offset; a trim takes none */
 };
 
 static void on_trim(void *user_data, FelixStatus status, const char *message,
@@ -1430,10 +1430,6 @@ static void on_trim(void *user_data, FelixStatus status, const char *message,
                 outcome->tail);
     } else {
         printf("reads now start at %" PRIu64 "\n", outcome->oldest);
-        /* A trim that landed took an offset, so the next write expects the one after it. */
-        if (outcome->has_offset) {
-            result->next = outcome->offset + 1;
-        }
     }
 }
 
@@ -1456,7 +1452,7 @@ such as the struct that holds the client, and do not return from the function th
 callback has fired. The callback gets a borrowed `FelixTrimOutcome`, valid only while it runs, and null unless the status is
 `FELIX_STATUS_OK`. `trimmed` false is a stale tail: an answer, not an error, with the shard's next
 offset in `tail`, and nothing written. When `trimmed` is true, `oldest` is the offset reads start at
-now, and `has_offset` says whether the trim wrote a record at `offset`. It is false when the floor
+now, and `has_offset` says whether the trim was written, at `offset`. It is false when the floor
 already stood at or past `before`.
 
 | Status | Meaning | Retry |
@@ -1465,9 +1461,10 @@ already stood at or past `before`.
 | `FELIX_STATUS_ERROR` | the fleet has not finalized head trims, the stream holds atomic commits, `before` is past `expected_offset`, or the stream is not durable; the message names which | not until fixed |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |
 
-Do not send a timed-out trim again as it is. If it landed, the same call is refused with a tail one past
-the trim, which looks like a lost race. Read the shard's earliest offset, or read below the floor you
-asked for, to tell the two apart. A read below the floor completes with `FELIX_STATUS_CURSOR`, and
+A timed-out trim can be sent again as it is. If it landed, the same call finds its floor in force and
+completes `trimmed` with `has_offset` false; if it did not, it is written now. A stale tail then means
+another writer moved the shard. To tell whether the first one landed, read the shard's earliest offset,
+or read below the floor you asked for. A read below the floor completes with `FELIX_STATUS_CURSOR`, and
 [`felix_last_cursor_error`](#when-a-start-offset-is-refused) gives the trim's headers.
 
 ## Idempotent producers

@@ -1338,7 +1338,7 @@ impl Machine {
                 *seen = (*seen).max(entries_seen);
             }
             let end = self.commits.applied_end();
-            answers.extend(responder.map(|responder| (responder, end)));
+            answers.extend(responder.map(|responder| (responder, base, end)));
         }
         self.report_applied();
         // Once for the run, whatever ended it: a waiter is woken per append,
@@ -1347,8 +1347,11 @@ impl Machine {
         if skips.applied(bound, &skipped, || self.publish()) {
             self.wake();
         }
-        for (responder, end) in answers {
-            responder.send(Applied { end: Some(end) });
+        for (responder, base, end) in answers {
+            responder.send(Applied {
+                base: Some(base),
+                end: Some(end),
+            });
         }
         // After the publish and the answers, so neither is held by it.
         self.fold_back(written);

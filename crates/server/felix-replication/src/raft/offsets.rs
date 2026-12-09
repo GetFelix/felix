@@ -24,6 +24,11 @@ pub(crate) fn taken(holds: Holds, switched: bool) -> u64 {
     }
 }
 
+/// The base offset of the entry at `index`.
+pub(crate) fn at(index: u64) -> Offset {
+    index
+}
+
 /// The offset after the entry at `index`: its next entry's base offset, and
 /// one past a read that must include it.
 pub fn after(index: u64) -> Offset {

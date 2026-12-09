@@ -2287,6 +2287,7 @@ async fn a_proposed_record_is_reported_written_before_it_commits() {
                 term,
                 index: before + 1
             },
+            base_offset: before + 1,
             next_offset: before + 2,
         }
     );

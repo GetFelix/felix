@@ -361,11 +361,13 @@ impl fmt::Display for Command {
     }
 }
 
-/// What applying an entry answers: the offset after it, which the entry's
-/// index does not tell once an entry can take other than one offset. `None`
-/// from a group that keeps no offsets of its own.
+/// What applying an entry answers: its base offset and the offset after
+/// it, which the entry's index does not tell once an entry can take other
+/// than one offset. `None` from a group that keeps no offsets of its own.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Applied {
+    #[serde(default)]
+    pub(crate) base: Option<u64>,
     pub(crate) end: Option<u64>,
 }
 

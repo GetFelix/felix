@@ -113,6 +113,7 @@ async fn batches_queued_together_go_to_openraft_in_one_call() {
         assert_eq!(
             written,
             Ok(Written {
+                first: end - 2,
                 end,
                 generation,
                 index
@@ -255,6 +256,7 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
     assert_eq!(
         written,
         Ok(Written {
+            first: end - 2,
             end,
             generation,
             index
@@ -269,6 +271,7 @@ async fn an_ack_follows_the_policy_and_not_the_commit() {
     assert_eq!(
         flushed,
         Ok(Written {
+            first: end - 1,
             end,
             generation,
             index
@@ -304,6 +307,7 @@ async fn a_write_after_a_silence_renews_the_lease_first() {
     assert_eq!(
         written,
         Ok(Written {
+            first: end - 1,
             end,
             generation,
             index
@@ -1304,6 +1308,7 @@ const TERM: u64 = 3;
 fn sent(term: u64, index: u64) -> WrittenPoint {
     WrittenPoint {
         point: LogPoint { term, index },
+        base_offset: index,
         next_offset: index + 1,
     }
 }
@@ -1361,6 +1366,7 @@ impl Signals {
         // An entry takes one offset until a later change.
         let point = |point: LogPoint| WrittenPoint {
             point,
+            base_offset: point.index,
             next_offset: point.index + 1,
         };
         self.first
@@ -1393,6 +1399,7 @@ impl Signals {
 }
 
 const LANDED: Written = Written {
+    first: 5,
     end: 8,
     generation: TERM,
     index: Some(7),
@@ -1647,25 +1654,29 @@ fn only_an_unappended_refusal_is_told_as_not_appended() {
     }
 }
 
-/// A batch's end is the offset its last entry's token reported, not a
-/// number worked out from the entry's index.
+/// A batch's end is the offset its last entry's token reported, and its
+/// first the base its first entry's token reported, not numbers worked out
+/// from the entries' indexes.
 #[test]
 fn a_written_batch_ends_at_the_offset_its_last_entry_reported() {
-    let at = |index, next_offset| WrittenPoint {
+    let at = |index, base_offset, next_offset| WrittenPoint {
         point: LogPoint { term: 3, index },
+        base_offset,
         next_offset,
     };
     let span = Span {
-        first: at(10, 40),
-        last: at(11, 90),
+        first: at(10, 39, 40),
+        last: at(11, 89, 90),
     };
     let written = span.written(2).expect("one run");
+    assert_eq!(written.first, 39);
     assert_eq!(written.end, 90);
     assert_eq!(written.generation, 3);
 }
 
-/// **An applied write's next offset is where the state machine says the
-/// entry ends, not one past its index.** Entry 9 here ends at offset 4.
+/// **An applied write's offsets are where the state machine says the entry
+/// starts and ends, not its index.** Entry 9 here takes no offset at 4, as
+/// a trim past the offset-rule marker does.
 #[tokio::test]
 async fn an_applied_write_ends_where_the_machine_says() {
     use openraft::raft::ClientWriteResponse;
@@ -1677,11 +1688,15 @@ async fn an_applied_write_ends_where_the_machine_says() {
         .expect("a responder");
     responder.on_complete(Ok(ClientWriteResponse::<ShardTypes> {
         log_id: LogIdOf::<ShardTypes>::new(3.into(), 9),
-        data: super::super::types::Applied { end: Some(4) },
+        data: super::super::types::Applied {
+            base: Some(4),
+            end: Some(4),
+        },
         membership: None,
     }));
     let ends = WrittenPoint {
         point: at(3, 9),
+        base_offset: 4,
         next_offset: 4,
     };
     assert_eq!(

@@ -64,6 +64,10 @@ pub enum Unreadable {
 /// generation it was written at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Written {
+    /// The offset of the write's first record; `end` for a write that took
+    /// no offset, as a trim past the offset-rule marker takes none. A wait
+    /// on a commit that names only an end sets it to `end`.
+    pub first: u64,
     pub end: u64,
     pub generation: u64,
     /// The Raft index of the entry holding the last record, when the write
@@ -77,8 +81,9 @@ impl Written {
     /// Where the batch in `outcome`, written at `generation`, landed. `None`
     /// for an ephemeral stream, which has no offsets.
     pub fn of(outcome: &felix_broker::PublishOutcome, generation: u64) -> Option<Self> {
-        let (_, last) = outcome.offsets?;
+        let (first, last) = outcome.offsets?;
         Some(Self {
+            first,
             end: last + 1,
             generation,
             index: None,

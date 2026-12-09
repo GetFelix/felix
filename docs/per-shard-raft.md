@@ -5058,9 +5058,14 @@ nothing and answers with the floor.
 
 Otherwise the trim is one entry, conditional on landing at
 `expected_offset` exactly as a conditional publish is. Its record is a trim
-record holding the floor and the trim's headers. Only a tail that moved between the check and the append
-costs an offset: the leader's log stores a blank there, and the answer is
-`offset_mismatch` with the offset after it.
+record holding the floor and the trim's headers. Below the offset-rule
+marker the entry takes one offset, `expected_offset`, as a record does.
+Past it the entry takes none: the answer still names `expected_offset`,
+and the next record lands there. A retry with the same `expected_offset`
+then finds the tail unchanged and the floor in force, and is answered as a
+no-op. A tail that moved between the check and the append is refused with
+`offset_mismatch`; the leader's log stores a blank there, which below the
+marker costs an offset and past it costs none.
 
 The floor comes from the log on every member. A Raft log applies a trim
 record's floor once the record is below its commit offset, and rebuilds it

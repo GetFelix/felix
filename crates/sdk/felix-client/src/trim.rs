@@ -11,9 +11,10 @@ pub enum ConditionalTrim {
     /// The trim is durable (on a `Quorum` stream, on a majority). Reads of
     /// the shard below `oldest` are refused.
     Trimmed {
-        /// Where the trim record landed, so the shard's next offset is one
-        /// past it. `None` when the floor already stood at or past `before`
-        /// and nothing was written.
+        /// The expected offset the trim was written at. The trim takes no
+        /// offset of its own, so the shard's next record lands there too.
+        /// `None` when the floor already stood at or past `before` and
+        /// nothing was written.
         offset: Option<u64>,
         /// The oldest offset reads of the shard start at now.
         oldest: u64,

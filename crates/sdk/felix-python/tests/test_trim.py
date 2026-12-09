@@ -54,15 +54,18 @@ def test_a_trim_at_the_tail_lands_there_and_a_stale_one_is_refused(trimmer, fixt
     assert trimmed.trimmed
     assert (trimmed.offset, trimmed.oldest, trimmed.tail) == (tail, tail - 1, None)
 
-    # The trim took the offset the first one expected.
+    # The trim took no offset, so sent again it finds its floor in force.
     again = trimmer.trim_before(*scope, 0, tail - 1, tail, headers=b"who")
-    assert not again.trimmed
-    assert (again.offset, again.oldest, again.tail) == (None, None, tail + 1)
+    assert again.trimmed
+    assert (again.offset, again.oldest) == (None, tail - 1)
 
     # At or below the floor nothing is written, but the tail must still match.
-    noop = trimmer.trim_before(*scope, 0, tail - 2, tail + 1)
+    noop = trimmer.trim_before(*scope, 0, tail - 2, tail)
     assert noop.trimmed
     assert (noop.offset, noop.oldest) == (None, tail - 1)
+    stale = trimmer.trim_before(*scope, 0, tail - 2, tail - 1)
+    assert not stale.trimmed
+    assert (stale.offset, stale.oldest, stale.tail) == (None, None, tail)
 
     # A reader refused below the floor learns where to resume and who trimmed.
     with pytest.raises(felix.CursorError) as refused:

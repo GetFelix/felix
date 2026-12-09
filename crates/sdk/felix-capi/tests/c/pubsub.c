@@ -4082,18 +4082,23 @@ static void head_trims(const struct fixture *f) {
         "a trim at the tail %" PRIu64 " gave %d, trimmed %d, offset %" PRIu64
         ", oldest %" PRIu64,
         tail, (int)status, (int)t.o.trimmed, t.o.offset, t.o.oldest);
-  /* The trim took the offset the first one expected. */
+  /* The trim took no offset, so sent again it finds its floor in force. */
   status = c_trim(client, f, stream, tail - 1, tail, "who", &t);
-  CHECK(status == FELIX_STATUS_OK && t.has_outcome && !t.o.trimmed &&
-            t.o.tail == tail + 1,
-        "the same trim again gave %d, trimmed %d, tail %" PRIu64, (int)status,
-        (int)t.o.trimmed, t.o.tail);
+  CHECK(status == FELIX_STATUS_OK && t.has_outcome && t.o.trimmed &&
+            !t.o.has_offset && t.o.oldest == tail - 1,
+        "the same trim again gave %d, trimmed %d, has_offset %d", (int)status,
+        (int)t.o.trimmed, (int)t.o.has_offset);
   /* At or below the floor nothing is written, but the tail must still match. */
-  status = c_trim(client, f, stream, tail - 2, tail + 1, NULL, &t);
+  status = c_trim(client, f, stream, tail - 2, tail, NULL, &t);
   CHECK(status == FELIX_STATUS_OK && t.has_outcome && t.o.trimmed &&
             !t.o.has_offset && t.o.oldest == tail - 1,
         "a trim below the floor gave %d, trimmed %d, has_offset %d", (int)status,
         (int)t.o.trimmed, (int)t.o.has_offset);
+  status = c_trim(client, f, stream, tail - 2, tail - 1, NULL, &t);
+  CHECK(status == FELIX_STATUS_OK && t.has_outcome && !t.o.trimmed &&
+            t.o.tail == tail,
+        "a trim below the floor at a stale offset gave %d, trimmed %d, tail %" PRIu64,
+        (int)status, (int)t.o.trimmed, t.o.tail);
   /* A reader refused below the floor learns where to resume and who trimmed. */
   {
     struct cursor_waiter c;

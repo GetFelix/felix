@@ -55,6 +55,7 @@ impl Engine {
                 .flatten()
                 .map_err(|err| ProposalFailed::written(err, end))?;
             Ok(ProposalCommitted {
+                first: end - records,
                 end,
                 skipped_before: skipped,
             })
@@ -807,6 +808,67 @@ async fn a_refused_conditional_publish_keeps_the_ring() {
         0,
         "the ring still holds offset 0"
     );
+}
+
+/// **A conditional publish stored as a blank that took no offset holds and
+/// moves nothing.** Past the offset-rule marker a blank takes none, so the
+/// engine answers it starting where it ends. Read as `end` less its record
+/// count, it would start at the expected offset and go out as a record.
+#[tokio::test]
+async fn a_blank_that_took_no_offset_holds_and_moves_nothing() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    let publish = |payload: &'static [u8]| {
+        let engine = Arc::clone(&engine);
+        let proposed = broker.propose_publish(
+            &handle,
+            vec![Bytes::from_static(payload)],
+            Duration::MAX,
+            move |_| engine.propose(1),
+        );
+        tokio::spawn(proposed.expect("handed over").complete())
+    };
+    let first = publish(b"a");
+    engine.commit(0, Ok(()));
+    assert_eq!(
+        first.await.expect("joined").expect("committed").offsets,
+        Some((0, 0))
+    );
+    let (told, tail) = oneshot::channel();
+    let blank = broker
+        .propose_publish_at(
+            &handle,
+            vec![Bytes::from_static(b"stale")],
+            crate::Attribution::default(),
+            0,
+            Duration::MAX,
+            move |tail| {
+                let _ = told.send(tail);
+                "offset mismatch"
+            },
+            |_| async {
+                Ok(ProposalCommitted {
+                    first: 1,
+                    end: 1,
+                    skipped_before: 0,
+                })
+            },
+        )
+        .expect("handed over");
+    assert_eq!(blank.complete().await.err(), Some("offset mismatch"));
+    assert_eq!(tail.await, Ok(1));
+    let last = publish(b"b");
+    engine.commit(1, Ok(()));
+    assert_eq!(
+        last.await.expect("joined").expect("committed").offsets,
+        Some((1, 1))
+    );
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(1));
+    assert_eq!(envelope.payloads(), [Bytes::from_static(b"b")]);
+    assert_eq!(envelope.skipped_before(), 0, "the blank took no offset");
 }
 
 /// **A conditional publish the engine refused before appending it keeps the

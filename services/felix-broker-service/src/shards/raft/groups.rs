@@ -148,6 +148,7 @@ fn proposed_of(written: Written) -> Proposed {
 /// The write `proposed` names, for the wait on its commit at its entry.
 fn written_of(proposed: Proposed) -> Written {
     Written {
+        first: proposed.end,
         end: proposed.end,
         generation: proposed.term,
         index: Some(proposed.index),

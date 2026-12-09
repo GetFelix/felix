@@ -260,10 +260,13 @@ lead the shard answers `not_leader` to a client that offered
 bidirectional stream, and only to a broker that advertised
 `FEATURE_HEAD_TRIM`.
 
-A trim whose answer was lost, or that timed out, may have landed. A retry with
-the same `expected_offset` is then refused with `offset_mismatch`, because the
-trim record took that offset. The writer reads the shard to learn which:
-below `before` is `too_old` once the trim landed. On a `Leader` stream an
+A trim whose answer was lost, or that timed out, may have landed. On a Raft
+shard past the offset-rule marker the trim takes no offset, so a retry with
+the same `expected_offset` finds its floor in force and is answered with
+`trim_ok` without an `offset`. Before the marker the trim took that offset,
+and the retry is refused with `offset_mismatch`. Either way the writer can
+read the shard to learn whether it landed: below `before` is `too_old` once
+it did. On a `Leader` stream an
 acknowledged trim can be lost at a failover, like any record there; on a
 `Quorum` stream it cannot. Every later reader, including `earliest`, starts at
 the floor. See
@@ -273,7 +276,9 @@ the floor. See
 ```
 { "type": "trim_ok", "request_id": <u64>, "offset": <u64, optional>, "oldest": <u64> }
 ```
-`offset` is where the trim record landed, so the shard's next offset is
+`offset` is the offset the trim was written at, `expected_offset`. Past the
+offset-rule marker the trim takes no offset and the shard's next offset is
+still `offset`; before it the trim took that offset and the next is
 `offset + 1`. It is absent for a no-op, which wrote nothing. `oldest` is where
 reads of the shard start now: at least `before`.
 

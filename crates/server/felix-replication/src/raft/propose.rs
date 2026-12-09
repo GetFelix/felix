@@ -264,6 +264,7 @@ impl Span {
             return Err(lost(UNKNOWN));
         }
         Ok(Written {
+            first: self.first.base_offset,
             end: self.last.next_offset,
             generation: last.term,
             index: Some(last.index),
@@ -1121,13 +1122,17 @@ fn write_outcome(
     match result {
         Some(Ok(applied)) => {
             felix_storage::hops::mark(felix_storage::hops::Stage::Applied);
-            // The state machine answers where the entry ends. A memory
-            // group does not, and its offsets are its indexes.
+            // The state machine answers where the entry starts and ends. A
+            // memory group does not, and its offsets are its indexes.
             Ok(WrittenPoint {
                 point: LogPoint {
                     term: **applied.log_id.committed_leader_id(),
                     index: applied.log_id.index,
                 },
+                base_offset: applied
+                    .data
+                    .base
+                    .unwrap_or_else(|| offsets::at(applied.log_id.index)),
                 next_offset: applied
                     .data
                     .end

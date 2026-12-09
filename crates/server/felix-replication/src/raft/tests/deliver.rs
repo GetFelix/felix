@@ -458,7 +458,6 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
             skips: None,
             group: engine.looked_up(&shard(0)),
             term: Some(term),
-            count: 2,
             timeout: PATIENCE,
             on_lease: None,
             on_majority: None,
@@ -594,7 +593,6 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
             skips: None,
             group: engine.looked_up(&shard(0)),
             term,
-            count: 1,
             timeout: PATIENCE,
             on_lease: Some((AckAt::Flushed, on_lease)),
             on_majority: None,
@@ -760,7 +758,6 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
         skips: None,
         group: led.engine.looked_up(&shard(0)),
         term: Some(written.generation + 1),
-        count: 1,
         timeout: PATIENCE,
         on_lease: Some((AckAt::Flushed, on_lease)),
         on_majority: None,
@@ -1856,6 +1853,51 @@ async fn a_trim_entry_is_counted_as_skipped() {
     let envelope = next(&mut receiver).await;
     assert_eq!(envelope.base_offset(), Some(at + 2));
     assert_eq!(envelope.skipped_before(), 1, "the trim's offset was a drop");
+    led.cluster.stop().await;
+}
+
+/// **Past the offset-rule marker a trim takes no offset.** It is answered at
+/// the offset it expected, a retry finds its floor in force, and the next
+/// record lands at that same offset with nothing reported skipped. The
+/// trim's entry still takes an index, so the offsets run behind the indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trim_past_the_marker_takes_no_offset() {
+    let mut led = led_switched().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_head_trims_when(|| true);
+    let (mut receiver, _guard) = subscriber(&broker).await;
+
+    let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
+    let outcome = first.await.expect("joined").expect("committed");
+    let (at, _) = outcome.offsets.expect("offsets");
+    let key = shard(0);
+    let trim = |before: u64, expected: u64| {
+        led.engine.trim_at(
+            &broker,
+            &handle,
+            &key,
+            None,
+            before,
+            expected,
+            Bytes::from_static(b"holder"),
+            AckAt::Flushed,
+            PATIENCE,
+        )
+    };
+    let trimmed = trim(at, at + 1).await.expect("proposed").complete().await;
+    let trimmed = trimmed.expect("trimmed");
+    assert_eq!((trimmed.offset, trimmed.oldest), (Some(at + 1), at));
+    let again = trim(at, at + 1).await.expect("proposed").complete().await;
+    assert_eq!(again.expect("a floor in force").offset, None);
+
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((at + 1, at + 1)), "the trim took none");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(at));
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(at + 1));
+    assert_eq!(envelope.skipped_before(), 0, "the trim took no offset");
     led.cluster.stop().await;
 }
 
