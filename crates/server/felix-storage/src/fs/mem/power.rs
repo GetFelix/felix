@@ -103,11 +103,31 @@ pub(super) fn torn_append(
     (out, whole)
 }
 
-/// The end of the last record of `segment[from..]` that ends at or before
-/// `limit`, or `from`. The bytes are the writer's own, so a header that does
-/// not decode means this is not a segment of records, and nothing is whole.
+/// The end of the last record, or Raft frame, of `segment[from..]` that ends
+/// at or before `limit`, or `from`. The bytes are the writer's own, so a
+/// header that does not decode means this is not a segment, and nothing is
+/// whole.
 fn whole_records(segment: &[u8], from: usize, limit: usize) -> usize {
     use crate::segment::format::{RecordHeader, SEGMENT_HEADER_LEN, SegmentHeader};
+    use crate::segment::frame::{
+        FRAME_SEGMENT_HEADER_LEN, FrameSegmentHeader, decode_frame_header,
+    };
+    // A Raft append writes several frames at once, so it can come back as
+    // some of them, whole, which is a clean log too.
+    if let Some(Ok(_)) = segment
+        .get(..FRAME_SEGMENT_HEADER_LEN as usize)
+        .map(FrameSegmentHeader::decode)
+    {
+        let mut at = from;
+        while let Ok(frame) = decode_frame_header(&segment[at..]) {
+            let next = at + frame.total_len as usize;
+            if next > limit {
+                break;
+            }
+            at = next;
+        }
+        return at;
+    }
     let Some(Ok(_)) = segment
         .get(..SEGMENT_HEADER_LEN as usize)
         .map(SegmentHeader::decode)
