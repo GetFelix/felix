@@ -123,13 +123,17 @@ impl EpochGap {
 
 /// The base offset of a re-form epoch's first entry, at index `first`,
 /// when its base ends at `after`. Each index of the gap takes one offset,
-/// as an entry that holds no record still does. The gap snapshot carries
-/// the same offset, so a member that installs it and one that keeps the
-/// base agree.
+/// as an entry that holds no record still does, and the epoch starts no
+/// lower than `first`: an entry never takes more than one offset, so no
+/// lost tail below `first` held an offset at or past it, whatever blanks
+/// past the offset-rule marker left the base's offsets behind its indexes.
+/// The gap snapshot carries the same offset, so a member that installs it
+/// and one that keeps the base agree.
 pub fn gap_end_offset(after: LogStart, first: u64) -> Offset {
     after
         .offset
         .saturating_add(first.saturating_sub(after.index))
+        .max(first)
 }
 
 /// The epochs a log opens with: some named with their offsets, the rest by

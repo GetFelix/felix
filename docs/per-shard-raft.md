@@ -3979,7 +3979,11 @@ the rule from each frame's `FRAME_SWITCHED` bit (`docs/storage-format.md`,
   (version 3), and a learner pulling a re-formed group's base is told the
   first entry's offset and rule (base answer 10). A re-form's gap still
   reserves one offset for every index a lost tail could have held, marker
-  or not: counting fewer could give out an acknowledged offset again.
+  or not: counting fewer could give out an acknowledged offset again. The
+  epoch also starts no lower than its first index: no entry takes more
+  than one offset, so no lost tail below that index held an offset at or
+  past it, however far blanks left the base's offsets behind its indexes
+  (`frame_log::gap_end_offset`).
 - **Conditional writes.** A conditional batch expects the log id of the
   entry its offset follows, read from the leader's log
   (`propose::expected_last`), since an offset no longer names an index.

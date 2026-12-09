@@ -236,3 +236,27 @@ fn a_roll_right_after_the_marker_starts_the_segment_switched() {
         assert_eq!(header.switched, first > 4, "segment {first}");
     }
 }
+
+/// **A re-form's epoch starts no lower than its first index.** Past the
+/// marker a base's offsets run behind its indexes, and an entry never takes
+/// more than one offset, so starting at the first index is past any offset
+/// a lost tail below it could have held. Below the marker offsets equal
+/// indexes and nothing changes.
+#[test]
+fn an_epoch_starts_no_lower_than_its_first_index() {
+    let behind = LogStart {
+        index: 30,
+        offset: 24,
+    };
+    assert_eq!(gap_end_offset(behind, 1 << 20), 1 << 20);
+    let even = LogStart {
+        index: 30,
+        offset: 30,
+    };
+    assert_eq!(gap_end_offset(even, 1 << 20), 1 << 20);
+    let ahead = LogStart {
+        index: 30,
+        offset: 40,
+    };
+    assert_eq!(gap_end_offset(ahead, 1 << 20), (1 << 20) + 10);
+}
