@@ -79,9 +79,7 @@ impl Connection {
     /// [`Connection::read`].
     ///
     /// `end` is the offset after the last record wanted, so a range read up to
-    /// [`Subscription::live_offset`] ends there. Fails when the broker does not
-    /// advertise [`felix_wire::FEATURE_SUBSCRIBE_END`], rather than letting an
-    /// older broker run on into live delivery, and when the stream is not
+    /// [`Subscription::live_offset`] ends there. Fails when the stream is not
     /// durable. Falling behind ends the subscription with
     /// [`crate::SubscriptionLagged`] like any other.
     pub async fn subscribe_range(

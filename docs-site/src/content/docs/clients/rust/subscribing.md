@@ -187,9 +187,7 @@ if !range.reached_end() {
 A range below the committed tail is read from disk and never joins fanout.
 Falling behind ends the range with a `SubscriptionLagged` error, which says
 where to resume. A shard that moves mid-range also surfaces as an error from
-`next_event`, so resume after the last offset applied. `subscribe_range` fails
-without sending anything when the broker does not advertise
-`FEATURE_SUBSCRIBE_END`, so an older broker never runs on into live delivery.
+`next_event`, so resume after the last offset applied.
 `Client::subscribe_range` finds the broker that leads the shard but does not
 follow a move, since a followed subscription would resume without its bound.
 

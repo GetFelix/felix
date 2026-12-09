@@ -13,7 +13,7 @@ use felix_client::{
 };
 use serde_json::{Value, json};
 
-use super::{Peers, Target, unsupported};
+use super::{Peers, Target};
 use crate::cli::InspectSubsArgs;
 use crate::connect::Broker;
 use crate::context::Settings;
@@ -42,9 +42,6 @@ pub(super) async fn run(
         .await
         .first()
         .map_or_else(|| settings.brokers.join(","), ToString::to_string);
-    if !client.supports_inspect() {
-        return Err(unsupported(&dialled));
-    }
     let addresses: BTreeMap<String, String> = client
         .topology()
         .await

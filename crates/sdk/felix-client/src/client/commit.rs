@@ -44,10 +44,6 @@ impl Connection {
     /// A refusal is an answer, not an error: [`ConditionalWrite::Refused`]
     /// carries the shard's tail, and nothing was written. Retry at that
     /// tail, after reading the state again.
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_PUBLISH_CONDITIONAL`]: an older broker ignores
-    /// the expected offset and would commit unconditionally.
     pub async fn commit_if(
         &self,
         tenant_id: &str,
@@ -80,10 +76,6 @@ impl Connection {
     /// commit, but does not choose the shard. A shard the stream does not
     /// have is refused with `invalid_request`, and nothing is written. Read
     /// what it wrote with [`Self::state_get_on_shard`].
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_EXPLICIT_SHARD`]: an older broker would ignore
-    /// the shard and commit wherever `entity_key` hashes.
     pub async fn commit_on_shard(
         &self,
         tenant_id: &str,
@@ -182,8 +174,6 @@ impl Connection {
     ///
     /// Bound to this broker: a shard led elsewhere is refused with a
     /// [`crate::NotLeaderError`], which a [`crate::Client`] follows.
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_PUBLISH_CONDITIONAL`].
     pub async fn publish_if(
         &self,
         tenant_id: &str,
@@ -209,8 +199,6 @@ impl Connection {
     /// key would hash to. `expected_offset` is that shard's next offset.
     ///
     /// A shard the stream does not have is refused with `invalid_request`.
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_EXPLICIT_SHARD`].
     pub async fn publish_if_on_shard(
         &self,
         tenant_id: &str,
@@ -285,9 +273,7 @@ impl Connection {
     }
 
     /// `key` in the state of `shard` of `stream`, as
-    /// [`Self::commit_on_shard`] wrote it. Fails without sending anything
-    /// when the broker did not advertise
-    /// [`felix_wire::FEATURE_EXPLICIT_SHARD`].
+    /// [`Self::commit_on_shard`] wrote it.
     pub async fn state_get_on_shard(
         &self,
         tenant_id: &str,

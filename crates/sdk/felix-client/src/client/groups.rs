@@ -165,9 +165,7 @@ impl Connection {
     /// the principal this client authenticated as. A process that restarts
     /// under the same name with [`GroupMember::reclaim`] gets back the records
     /// its predecessor held, before anything else and over as many polls as it
-    /// takes, instead of waiting out the visibility timeout. A member is
-    /// refused by a broker that predates it, which would silently ignore the
-    /// name.
+    /// takes, instead of waiting out the visibility timeout.
     #[allow(clippy::too_many_arguments)]
     pub async fn group_poll_as(
         &self,
@@ -213,10 +211,6 @@ impl Connection {
     ) -> Result<Vec<felix_wire::GroupRecord>> {
         self.require_groups()?;
         let member = options.member.as_ref();
-        require_member_support(self.server_features, member)?;
-        if options.visibility.is_some() {
-            self.require_claim_control()?;
-        }
         let wait = options.wait;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupPoll {
@@ -321,15 +315,7 @@ impl Connection {
         record: &felix_wire::GroupRecord,
         delay: std::time::Duration,
     ) -> Result<()> {
-        if !delay.is_zero() {
-            self.require_claim_control()?;
-        }
-        // An older broker never sees the field, so its frames are unchanged.
-        let attempts = if self.supports_group_claim_control() {
-            record.attempts
-        } else {
-            0
-        };
+        let attempts = record.attempts;
         self.settle_group(
             tenant_id,
             namespace,
@@ -356,7 +342,7 @@ impl Connection {
         group: &str,
         offset: u64,
     ) -> Result<()> {
-        self.require_claim_control()?;
+        self.require_groups()?;
         self.settle_group(
             tenant_id,
             namespace,
@@ -391,7 +377,7 @@ impl Connection {
         record: &felix_wire::GroupRecord,
         extend: std::time::Duration,
     ) -> Result<std::time::Duration> {
-        self.require_claim_control()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupExtend {
             tenant_id: tenant_id.to_string(),
@@ -417,16 +403,6 @@ impl Connection {
         }
     }
 
-    /// Whether the broker serves [`Connection::group_extend`],
-    /// [`Connection::group_nack_after`], [`Connection::group_dead_letter`] and
-    /// [`GroupPollOptions::visibility`].
-    pub fn supports_group_claim_control(&self) -> bool {
-        felix_wire::supports_feature(
-            self.server_features,
-            felix_wire::FEATURE_GROUP_CLAIM_CONTROL,
-        )
-    }
-
     /// Offsets this group gave up on, lowest first.
     ///
     /// The records are still in the stream's log at these offsets, readable by
@@ -439,7 +415,7 @@ impl Connection {
         shard: u32,
         group: &str,
     ) -> Result<Vec<u64>> {
-        self.require_dead_letters()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupDeadLetters {
             tenant_id: tenant_id.to_string(),
@@ -543,7 +519,7 @@ impl Connection {
         shard: u32,
         group: &str,
     ) -> Result<GroupInfo> {
-        self.require_group_admin()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupDescribe {
             tenant_id: tenant_id.to_string(),
@@ -591,7 +567,7 @@ impl Connection {
         shard: u32,
         group: &str,
     ) -> Result<bool> {
-        self.require_group_admin()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupDelete {
             tenant_id: tenant_id.to_string(),
@@ -634,7 +610,7 @@ impl Connection {
         group: &str,
         claims: GroupClaims,
     ) -> Result<GroupClaims> {
-        self.require_group_admin()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupConfigure {
             tenant_id: tenant_id.to_string(),
@@ -656,13 +632,6 @@ impl Connection {
         }
     }
 
-    /// Whether the broker serves [`Connection::group_seek`],
-    /// [`Connection::group_create`], [`Connection::group_describe`],
-    /// [`Connection::group_delete`] and [`Connection::group_configure`].
-    pub fn supports_group_admin(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_GROUP_ADMIN)
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn seek_group(
         &self,
@@ -674,7 +643,7 @@ impl Connection {
         start: StartPosition,
         if_new: bool,
     ) -> Result<GroupPosition> {
-        self.require_group_admin()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = Message::GroupSeek {
             tenant_id: tenant_id.to_string(),
@@ -900,7 +869,7 @@ impl Connection {
         offset: u64,
         redrive: bool,
     ) -> Result<()> {
-        self.require_dead_letters()?;
+        self.require_groups()?;
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let message = if redrive {
             Message::GroupRedrive {
@@ -938,34 +907,10 @@ impl Connection {
         if felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_CONSUMER_GROUP) {
             return Ok(());
         }
-        // Refused here rather than sent. An unrecognised message type ends the
-        // broker's control loop, so probing one that predates this costs the
-        // connection instead of returning an error.
+        // Refused here rather than sent: a broker without a group store does
+        // not know the message, and an unrecognised type ends its control loop.
         Err(anyhow::anyhow!(
             "this broker does not serve consumer groups",
-        ))
-    }
-
-    fn require_dead_letters(&self) -> Result<()> {
-        if felix_wire::supports_feature(
-            self.server_features,
-            felix_wire::FEATURE_GROUP_DEAD_LETTERS,
-        ) {
-            return Ok(());
-        }
-        Err(anyhow::anyhow!("this broker does not serve dead letters",))
-    }
-
-    fn require_claim_control(&self) -> Result<()> {
-        require_claim_control(self.server_features)
-    }
-
-    fn require_group_admin(&self) -> Result<()> {
-        if self.supports_group_admin() {
-            return Ok(());
-        }
-        Err(anyhow::anyhow!(
-            "this broker cannot create, move, describe or delete a consumer group",
         ))
     }
 }
@@ -1002,29 +947,6 @@ fn group_response_id(message: &Message) -> Option<u64> {
         | Message::CacheOk { request_id } => Some(*request_id),
         _ => None,
     }
-}
-
-/// Refuse a named poll to a broker without `FEATURE_GROUP_CONSUMER`. It would
-/// ignore the name, so a reclaim would silently do nothing.
-fn require_member_support(server_features: u32, member: Option<&GroupMember>) -> Result<()> {
-    if member.is_some()
-        && !felix_wire::supports_feature(server_features, felix_wire::FEATURE_GROUP_CONSUMER)
-    {
-        anyhow::bail!("this broker does not record which member holds a group's records");
-    }
-    Ok(())
-}
-
-/// Refuse claim control to a broker without `FEATURE_GROUP_CLAIM_CONTROL`.
-/// Checked for the new fields too, not only the new requests: an older broker
-/// ignores `delay_ms` and `visibility_ms` and says nothing.
-fn require_claim_control(server_features: u32) -> Result<()> {
-    if felix_wire::supports_feature(server_features, felix_wire::FEATURE_GROUP_CLAIM_CONTROL) {
-        return Ok(());
-    }
-    Err(anyhow::anyhow!(
-        "this broker cannot extend a claim, delay a nack, dead-letter a record, or claim for a chosen time",
-    ))
 }
 
 /// The operation a refused redrive or discard is reported as. It is not
