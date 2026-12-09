@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796856105219,
+  "lastUpdate": 1796857519760,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -106392,6 +106392,72 @@ window.BENCHMARK_DATA = {
             "range": "260.27",
             "unit": "us",
             "extra": "trials: 5\nmedian: 563.00\nmean: 503.60\nstdev: 260.27\ncv: 51.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "073c7a169a090a50d5bdfdd473883b4438ab9156",
+          "message": "ci: list the nupkg with PowerShell where the runner has no unzip (#3779)\n\n* ci: list the nupkg with 7-Zip where the runner has no unzip\n\nwindows-latest dropped unzip on 12/09, so the C# SDK package check failed\non every PR before it looked at the package.\n\nSpec-Unaffected: CI workflow only\n\n* ci: read the nupkg listing with PowerShell where unzip is missing\n\nwindows-11-arm dropped unzip too, and 7-Zip is not certain on every\nWindows image; PowerShell is.\n\nSpec-Unaffected: CI workflow only",
+          "timestamp": "2026-12-09T15:59:43-07:00",
+          "tree_id": "04f7f4b5fe05d04222f7edfd36206ae07692fde0",
+          "url": "https://github.com/GetFelix/felix/commit/073c7a169a090a50d5bdfdd473883b4438ab9156"
+        },
+        "date": 1796857483825,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 90,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 89.60\nstdev: 0.55\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 123,
+            "range": "4.69",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 125.00\nstdev: 4.69\ncv: 3.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 168,
+            "range": "32.02",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 179.80\nstdev: 32.02\ncv: 17.81%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 119.80\nstdev: 0.84\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 249,
+            "range": "14.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 249.00\nmean: 252.80\nstdev: 14.60\ncv: 5.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 373,
+            "range": "749.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 373.00\nmean: 689.40\nstdev: 749.22\ncv: 108.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
