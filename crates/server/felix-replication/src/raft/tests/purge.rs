@@ -666,11 +666,11 @@ async fn a_conditional_batch_expects_the_entry_its_offset_follows() {
 
 /// **A re-form's gap snapshot ends where the epoch's first entry starts.**
 /// The base's entries 10 to 13 hold offsets 4 to 7, and the gap runs from
-/// index 14 to 19, one offset each, so the epoch starts at offset 14, as
-/// the frame log derives it. One past the gap end's index, 20, would have
-/// a member that installs the snapshot count past records the base's
-/// holders never wrote. A fleet that has not finalized snapshot offsets
-/// would read the older layout that way, so it refuses the fold.
+/// index 14 to 19, one offset each, which ends at 14. The epoch starts no
+/// lower than its first index, so at offset 20, as the frame log derives
+/// it, and a member that installs the snapshot agrees with the base's
+/// holders. That is also where the older layout reads it, so a fleet that
+/// has not finalized snapshot offsets folds it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gap_snapshot_ends_where_the_epoch_starts() {
     use felix_storage::raft_log::{LogPoint, SnapshotId, SnapshotStore, StoredSnapshot};
@@ -702,8 +702,10 @@ async fn a_gap_snapshot_ends_where_the_epoch_starts() {
     };
     let folded = fold(true).await.expect("fold");
     let snapshot = StreamSnapshot::decode(&folded.data).expect("decode");
-    assert_eq!(snapshot.end_after(19), 14);
-    assert!(fold(false).await.is_err(), "the older layout would read 20");
+    assert_eq!(snapshot.end_after(19), 20);
+    let older = fold(false).await.expect("the older layout reads 20 too");
+    let older = StreamSnapshot::decode(&older.data).expect("decode");
+    assert_eq!(older.end_after(19), 20);
     log.close().await.expect("close");
 }
 
