@@ -911,7 +911,12 @@ impl FrameStore {
             let now = now_micros();
             let mut cut = None;
             for (next, bytes) in sealed {
-                let hidden = next <= hidden_below;
+                // The segment ends at an index. Past the offset-rule marker
+                // its offset can be lower, and the cut is a trim's floor.
+                let Some(end) = inner.log.read().offset_at(next)? else {
+                    break;
+                };
+                let hidden = end <= hidden_below;
                 let over_size = bounds.bytes.is_some_and(|max| total > max);
                 // The newest entry decides, so nothing younger than the
                 // bound goes; a segment whose last entry cannot be read is
@@ -927,7 +932,7 @@ impl FrameStore {
                     break;
                 }
                 total = total.saturating_sub(bytes);
-                cut = Some(next);
+                cut = Some(end);
             }
             Ok(cut)
         })
@@ -2391,8 +2396,8 @@ impl Inner {
         Ok(entries)
     }
 
-    /// The time of the entry just below `next`.
-    fn newest_timestamp(&self, next: Offset) -> Result<Option<u64>> {
+    /// The time of the entry just below index `next`.
+    fn newest_timestamp(&self, next: u64) -> Result<Option<u64>> {
         let Some(last) = next.checked_sub(1) else {
             return Ok(None);
         };

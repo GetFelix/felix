@@ -180,6 +180,69 @@ async fn retention_cuts_at_a_sealed_boundary() {
     assert_eq!(store.base_offset(), 0, "nothing was deleted");
 }
 
+/// **Past the offset-rule marker retention cuts at a segment's end
+/// offset, not its end index.** Entries that take no offset leave the
+/// indexes ahead, and a cut read as an index would hide records newer than
+/// the age bound.
+#[tokio::test]
+async fn retention_past_the_marker_cuts_at_an_offset() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    append_marks(&store, 10, std::iter::once(RecordMark::OffsetRule)).await;
+    append_marks(&store, 11, (0..20).map(|_| RecordMark::Trim { floor: 0 })).await;
+    put(&store, 31, 30).await;
+    let first_new = store.end_offset_of(60).expect("read").expect("held");
+    put_now(&store, 61, 30).await;
+    assert!(first_new < 61, "offsets run behind indexes: {first_new}");
+    let cut = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut")
+        .expect("the old segments go");
+    let (sealed, _) = store.inner.log.read().sealed_sizes();
+    let ends: Vec<u64> = sealed
+        .iter()
+        .map(|(next, _)| {
+            store
+                .inner
+                .log
+                .read()
+                .offset_at(*next)
+                .expect("read")
+                .expect("held")
+        })
+        .collect();
+    assert!(ends.contains(&cut), "{cut} in {ends:?}");
+    assert!(cut <= first_new, "{cut} hides records newer than the bound");
+}
+
+/// `marks` as one-record entries from index `first`, written by generation 1.
+async fn append_marks(store: &FrameStore, first: u64, marks: impl Iterator<Item = RecordMark>) {
+    let records = marks
+        .map(|mark| AppendRecord {
+            payload: bytes::Bytes::new(),
+            timestamp_micros: 0,
+            mark,
+            publisher: None,
+            headers: None,
+        })
+        .collect();
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(first, records, writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(
+        appended.is_some(),
+        "the entries at {first} did not follow the log"
+    );
+}
+
 /// **Segments a head trim hides count as gone.** They are taken whatever
 /// their age, so the cut can pass them.
 #[tokio::test]
