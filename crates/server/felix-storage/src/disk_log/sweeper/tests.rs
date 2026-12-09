@@ -5,7 +5,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use super::{Job, Registration, SWEEPERS, Work};
+use super::{Job, Registration, SWEEPERS, Work, detach_aligned};
 
 /// A log as the syncer sees it: writes bump `written`, a flush makes
 /// everything written before it `synced`.
@@ -65,6 +65,16 @@ fn counting(work: Duration) -> (Counting, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 /// flush itself), for every log, however slow another log's flush is.
 #[tokio::test(start_paused = true)]
 async fn every_write_is_synced_within_its_interval_while_one_log_is_slow() {
+    synced_within_interval(Registration::register).await;
+}
+
+/// The same promise with the flushes aligned on one grid.
+#[tokio::test(start_paused = true)]
+async fn every_aligned_write_is_synced_within_its_interval_while_one_log_is_slow() {
+    synced_within_interval(Registration::register_aligned).await;
+}
+
+async fn synced_within_interval(register: fn(Duration, FlushFake) -> Option<Registration>) {
     const LOGS: usize = 64;
     const INTERVAL: Duration = Duration::from_millis(10);
     const FAST: Duration = Duration::from_millis(1);
@@ -80,7 +90,7 @@ async fn every_write_is_synced_within_its_interval_while_one_log_is_slow() {
         .collect();
     let _registrations: Vec<Registration> = logs
         .iter()
-        .map(|log| Registration::register(INTERVAL, FlushFake(Arc::clone(log))).expect("runtime"))
+        .map(|log| register(INTERVAL, FlushFake(Arc::clone(log))).expect("runtime"))
         .collect();
 
     let late = Arc::new(Mutex::new(Vec::new()));
@@ -256,4 +266,81 @@ async fn a_panicking_start_stops_neither_the_other_logs_nor_stop() {
 fn registering_outside_a_runtime_is_refused() {
     let (job, _, _) = counting(Duration::ZERO);
     assert!(Registration::register(Duration::from_millis(1), job).is_none());
+}
+
+/// Records when each of its ticks started.
+struct Stamps(Arc<Mutex<Vec<Instant>>>);
+
+impl Job for Stamps {
+    fn start(&self) -> Option<Work> {
+        self.0.lock().push(Instant::now());
+        Some(Box::pin(async {}))
+    }
+}
+
+/// Logs opened at different moments still flush on the same ticks, so N
+/// logs cost one tick's worth of syncs per interval, not N spread out.
+#[tokio::test(start_paused = true)]
+async fn aligned_entries_registered_apart_tick_together() {
+    const LOGS: usize = 16;
+    const INTERVAL: Duration = Duration::from_millis(50);
+    let stamps = Arc::new(Mutex::new(Vec::new()));
+    let mut registrations = Vec::new();
+    let mut opened = Vec::new();
+    for _ in 0..LOGS {
+        opened.push(Instant::now());
+        registrations
+            .push(Registration::register_aligned(INTERVAL, Stamps(Arc::clone(&stamps))).unwrap());
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let start = Instant::now();
+    tokio::time::sleep(INTERVAL * 10).await;
+
+    let stamps = stamps.lock();
+    let after: Vec<Instant> = stamps.iter().copied().filter(|at| *at >= start).collect();
+    let mut ticks = after.clone();
+    ticks.sort();
+    ticks.dedup();
+    assert_eq!(after.len(), LOGS * 10, "every log ticks once per interval");
+    assert_eq!(
+        ticks.len(),
+        10,
+        "the logs' ticks did not line up: {ticks:?}"
+    );
+    // No log waits longer than one interval for its first tick.
+    let first = stamps.iter().min().copied().unwrap();
+    assert!(first - opened[0] <= INTERVAL);
+    drop(registrations);
+}
+
+/// A detached entry needs no registration to keep ticking, and comes off
+/// the heap once its job says it is finished.
+#[tokio::test(start_paused = true)]
+async fn a_detached_entry_ticks_until_it_is_finished() {
+    struct Ends {
+        starts: Arc<AtomicUsize>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Job for Ends {
+        fn start(&self) -> Option<Work> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Some(Box::pin(async {}))
+        }
+        fn finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+    }
+    let starts = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job = Ends {
+        starts: Arc::clone(&starts),
+        finished: Arc::clone(&finished),
+    };
+    assert!(detach_aligned(Duration::from_millis(10), job));
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    let seen = starts.load(Ordering::SeqCst);
+    assert!(seen >= 5, "only {seen} ticks");
+    finished.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(starts.load(Ordering::SeqCst), seen);
 }

@@ -416,6 +416,32 @@ writeback tests in `raft_log/frame_store/tests/writeback.rs`.
 process, with the active segment past the ceiling and its predecessor
 unsynced.
 
+### 15. Periodic flushes start together
+
+Under `Periodic` every log on a runtime flushes on the same ticks (see
+`docs/durable-storage.md`, "Periodic timers"). A timer that started when its
+log opened would leave a broker with 2,000 Raft groups spreading its
+`fdatasync` calls across the whole interval.
+
+That spread is expensive on ext4. Preallocation keeps the file size where the
+records end (section 5), so every append moves the size, and a `fdatasync`
+that has to record a new size commits the journal. Spread out, each sync
+starts or waits on a commit of its own, and the writes of every other log
+queue behind those commits. Started together, the syncs join one running
+transaction and share its commit. A GCP RF 3 `Quorum` run on `periodic`
+(#3687) showed the symptom: about half as many syncs as v0.7.3, each 10 to 15
+times longer, with three to four times as much dirty data per sync.
+
+The other fix, preallocating with the size changed so a sync has no size to
+record, was left out. The file would then end in zeros past the last record,
+and recovery could no longer take "valid bytes end at EOF" as given; it would
+have to tell a zero-filled reservation from a torn or corrupt tail, which is
+exactly the distinction it refuses to guess about.
+
+`aligned_entries_registered_apart_tick_together` registers 16 logs 3 ms apart
+and checks they tick 10 times in 10 intervals, not 160. The effect on the
+GCP gap has not been measured yet.
+
 ## Where the time goes
 
 ```mermaid
