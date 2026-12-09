@@ -438,9 +438,6 @@ impl Client {
     /// say. A shard whose owner has no usable client address is `None`.
     async fn ask_cache_owners(&self, cache_key: &StreamKey) -> CacheOwners {
         let client = self.client().await;
-        if !client.supports_shard_owners() {
-            return Vec::new();
-        }
         let (tenant_id, namespace, cache) = cache_key;
         match client
             .shard_owners(tenant_id, namespace, cache, crate::ShardKind::Cache)

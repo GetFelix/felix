@@ -198,12 +198,7 @@ impl Running {
         // broker acks a publish once it is queued, before the write, and a poll
         // that lands first misses it. Commit acks make the ack mean written.
         config.ack_on_commit = true;
-        let client = Connection::connect(self.addr, "localhost", config).await?;
-        anyhow::ensure!(
-            client.supports_ack_on_commit(),
-            "the broker did not take commit acks"
-        );
-        Ok(client)
+        Connection::connect(self.addr, "localhost", config).await
     }
 
     /// Until the cache's group has opened and leads; before that the broker
@@ -1218,7 +1213,6 @@ async fn a_group_is_created_moved_described_and_deleted() -> Result<()> {
     let running = start(dir.path()).await?;
     let client = running.client().await?;
     let base = running.base;
-    assert!(client.supports_group_admin());
     let publisher = client.publisher().await?;
     let publish = |payload: &'static [u8]| {
         publisher.publish(
@@ -1377,7 +1371,6 @@ async fn a_consumer_extends_delays_and_dead_letters_its_claims() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let running = start(dir.path()).await?;
     let client = running.client().await?;
-    assert!(client.supports_group_claim_control());
     let publisher = client.publisher().await?;
     for payload in [&b"slow"[..], b"retry", b"poison"] {
         publisher

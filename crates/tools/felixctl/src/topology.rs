@@ -3,8 +3,7 @@
 //!
 //! The shard count, the owners and the brokers come from a broker. Replicas
 //! and assignment state are the control plane's, so they are added when a
-//! control-plane URL is configured; its leader is used only for a broker too
-//! old to name owners.
+//! control-plane URL is configured.
 
 use felix_client::{ShardKind, ShardOwner};
 use serde_json::Value;
@@ -48,20 +47,14 @@ pub(crate) async fn run(
         .map(|endpoint| (endpoint.node_id, endpoint.addr))
         .collect();
 
-    let owners = if client.supports_shard_owners() {
-        let shard_kind = if args.cache {
-            ShardKind::Cache
-        } else {
-            ShardKind::Stream
-        };
-        Some(
-            client
-                .shard_owners(tenant, namespace, name, shard_kind)
-                .await?,
-        )
+    let shard_kind = if args.cache {
+        ShardKind::Cache
     } else {
-        None
+        ShardKind::Stream
     };
+    let owners = client
+        .shard_owners(tenant, namespace, name, shard_kind)
+        .await?;
     let assignments = match &settings.controlplane_url {
         Some(_) => {
             let api = Api::new(settings)?;
@@ -75,13 +68,10 @@ pub(crate) async fn run(
         }
         None => None,
     };
-    let owners_known = owners.is_some() || assignments.is_some();
 
     let shard_rows: Vec<Value> = (0..shards)
         .map(|shard| {
-            let owner = owners
-                .as_ref()
-                .and_then(|owners| owners.iter().find(|o| o.shard == shard));
+            let owner = owners.iter().find(|o| o.shard == shard);
             let assignment = assignments
                 .as_ref()
                 .and_then(|assignments| assignments.iter().find(|a| a["shard"] == shard));
@@ -97,7 +87,7 @@ pub(crate) async fn run(
             "kind": kind,
             "shards": shards,
             "routing": routing,
-            "owners_known": owners_known,
+            "owners_known": true,
             "shard_owners": shard_rows,
             "brokers": brokers
                 .iter()
@@ -115,32 +105,26 @@ pub(crate) async fn run(
         ));
     }
     text.push_str("\n\n");
-    if owners_known {
-        let rows = shard_rows
+    let rows = shard_rows
+        .iter()
+        .map(|row| {
+            [
+                "shard",
+                "leader",
+                "leader_addr",
+                "replicas",
+                "generation",
+                "state",
+            ]
             .iter()
-            .map(|row| {
-                [
-                    "shard",
-                    "leader",
-                    "leader_addr",
-                    "replicas",
-                    "generation",
-                    "state",
-                ]
-                .iter()
-                .map(|field| cell(&row[*field]))
-                .collect()
-            })
-            .collect();
-        text.push_str(&table(
-            &["SHARD", "LEADER", "ADDR", "REPLICAS", "GENERATION", "STATE"],
-            rows,
-        ));
-    } else {
-        text.push_str(
-            "owners: unknown; this broker does not report them, so set a control-plane URL (--controlplane-url)",
-        );
-    }
+            .map(|field| cell(&row[*field]))
+            .collect()
+        })
+        .collect();
+    text.push_str(&table(
+        &["SHARD", "LEADER", "ADDR", "REPLICAS", "GENERATION", "STATE"],
+        rows,
+    ));
     text.push_str("\n\n");
     if brokers.is_empty() {
         text.push_str("brokers: none advertised; the cluster has not been told client addresses");

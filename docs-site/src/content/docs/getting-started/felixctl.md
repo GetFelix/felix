@@ -669,9 +669,7 @@ an offset. See
 ### Permissions
 
 Every `inspect` command needs a broker token allowed `node.view` on
-`cluster:*`, which no tenant grant reaches. A broker from before inspection
-does not answer it, and felixctl says `broker ADDR does not support inspect`
-instead of guessing. [Diagnosing a cluster](/deployment/diagnosing/) goes
+`cluster:*`, which no tenant grant reaches. [Diagnosing a cluster](/deployment/diagnosing/) goes
 through what to look for, symptom by symptom.
 
 ## Tools that run on the server host

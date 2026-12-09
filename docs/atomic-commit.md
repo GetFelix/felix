@@ -175,9 +175,8 @@ match client
 A shard the stream does not have is refused with `invalid_request` and nothing
 is written. Everything else is the same as for a hashed shard: the leader takes
 the write, `Client` follows its redirect, and the fleet must have
-finalized `atomic_commit`. The broker must advertise `FEATURE_EXPLICIT_SHARD`;
-the client refuses to send otherwise, because an older broker would ignore the
-shard and commit wherever the key hashes. The Rust, TypeScript, .NET and Python
+finalized `atomic_commit`. Every 0.8 broker advertises `FEATURE_EXPLICIT_SHARD`.
+The Rust, TypeScript, .NET and Python
 clients all offer it. See
 [Named shards](protocol.md#named-shards).
 

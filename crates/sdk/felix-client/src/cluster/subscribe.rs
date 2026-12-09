@@ -425,11 +425,6 @@ impl Client {
         namespace: &str,
         stream: &str,
     ) -> Result<u32> {
-        anyhow::ensure!(
-            client.supports_stream_shards(),
-            "this broker does not report stream shard counts, so the number of shards to \
-             subscribe to cannot be established"
-        );
         client
             .stream_shards(tenant_id, namespace, stream)
             .await
