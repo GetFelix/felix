@@ -392,12 +392,13 @@ pub unsafe extern "C" fn felix_client_supports(
         let ask = async move {
             let broker = cluster.client().await;
             Ok(support_flags(
-                broker.supports_inspect(),
+                // Every 0.8 broker answers these, so they are always set.
+                true,
                 broker.supports_topology(),
-                broker.supports_ack_on_commit(),
-                broker.supports_stream_shards(),
-                broker.supports_cache_shards(),
-                broker.supports_shard_owners(),
+                true,
+                true,
+                true,
+                true,
             ))
         };
         spawn_read(client, user, done, ask, Supports);

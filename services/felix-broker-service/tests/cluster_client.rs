@@ -177,8 +177,6 @@ async fn a_keyed_idempotent_publish_lands_once() -> Result<()> {
 async fn a_single_broker_reports_itself_as_every_owner() -> Result<()> {
     let running = start().await?;
     let client = running.cluster.client().await;
-    assert!(client.supports_shard_owners());
-
     let owners = client
         .shard_owners("t1", "default", "orders", ShardKind::Stream)
         .await?;

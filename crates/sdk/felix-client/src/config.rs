@@ -111,9 +111,7 @@ pub struct ClientConfig {
     pub bench_embed_ts: bool,
     /// Ask every broker to answer acknowledged publishes after the write,
     /// with the offset, as `FELIX_ACK_ON_COMMIT=true` does broker-wide. Slower
-    /// per publish. A broker that predates it ignores it, and
-    /// [`crate::Connection::supports_ack_on_commit`] says whether a broker
-    /// honours it.
+    /// per publish.
     pub ack_on_commit: bool,
     /// Ask brokers to say who published each event: [`crate::Event::publisher`]
     /// and the `publisher` of a consumer-group record. Off by default, since
