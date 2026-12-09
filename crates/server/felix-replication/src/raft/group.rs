@@ -2795,6 +2795,8 @@ impl Group {
                     last: 0,
                 }),
                 self.log.frame_store().clone(),
+                #[cfg(feature = "testing")]
+                Arc::clone(&self.id.shard),
             );
             #[cfg(test)]
             let run = propose::Polled {
