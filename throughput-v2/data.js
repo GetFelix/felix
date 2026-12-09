@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796856108563,
+  "lastUpdate": 1796857524891,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83772,6 +83772,58 @@ window.BENCHMARK_DATA = {
             "range": "22590.24",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1325487.95\nmean: 1322184.52\nstdev: 22590.24\ncv: 1.71%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "073c7a169a090a50d5bdfdd473883b4438ab9156",
+          "message": "ci: list the nupkg with PowerShell where the runner has no unzip (#3779)\n\n* ci: list the nupkg with 7-Zip where the runner has no unzip\n\nwindows-latest dropped unzip on 12/09, so the C# SDK package check failed\non every PR before it looked at the package.\n\nSpec-Unaffected: CI workflow only\n\n* ci: read the nupkg listing with PowerShell where unzip is missing\n\nwindows-11-arm dropped unzip too, and 7-Zip is not certain on every\nWindows image; PowerShell is.\n\nSpec-Unaffected: CI workflow only",
+          "timestamp": "2026-12-09T15:59:43-07:00",
+          "tree_id": "04f7f4b5fe05d04222f7edfd36206ae07692fde0",
+          "url": "https://github.com/GetFelix/felix/commit/073c7a169a090a50d5bdfdd473883b4438ab9156"
+        },
+        "date": 1796857523872,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 543797.45,
+            "range": "30252.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 543797.45\nmean: 535953.46\nstdev: 30252.24\ncv: 5.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 543797.45,
+            "range": "30252.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 543797.45\nmean: 535953.46\nstdev: 30252.24\ncv: 5.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 125714.93,
+            "range": "1284.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 125714.93\nmean: 125602.42\nstdev: 1284.83\ncv: 1.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1257149.27,
+            "range": "12848.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1257149.27\nmean: 1256024.15\nstdev: 12848.32\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
