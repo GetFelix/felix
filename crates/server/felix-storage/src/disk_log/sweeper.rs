@@ -95,6 +95,7 @@ impl Registration {
 
 /// [`Registration::register_aligned`] for a job that ends itself: the sweeper
 /// holds it until [`Job::finished`] says so. False outside a Tokio runtime.
+#[cfg_attr(not(feature = "raft"), allow(dead_code))]
 pub(super) fn detach_aligned(interval: Duration, job: impl Job) -> bool {
     let Some(sweeper) = Sweeper::current() else {
         return false;
@@ -141,7 +142,9 @@ enum Placement {
     Free,
     /// On the grid, held by a [`Registration`].
     Aligned,
-    /// On the grid, held by the heap until [`Job::finished`].
+    /// On the grid, held by the heap until [`Job::finished`]. Only Raft
+    /// frame logs use it.
+    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     Detached,
 }
 

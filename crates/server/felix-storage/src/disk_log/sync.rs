@@ -356,6 +356,7 @@ impl PeriodicSyncer {
 /// that interval on this runtime, until `done` says the log is gone or
 /// stopped. For a Raft frame log, which keeps no handle to stop it by.
 /// False outside a Tokio runtime.
+#[cfg_attr(not(feature = "raft"), allow(dead_code))]
 pub(crate) fn sync_aligned<D, F, Fut>(interval: Duration, done: D, sync: F) -> bool
 where
     D: Fn() -> bool + Send + Sync + 'static,
