@@ -118,7 +118,6 @@ where
 
 /// For tests: what [`start_standalone_engine`] started.
 #[doc(hidden)]
-#[cfg(feature = "raft")]
 pub struct StandaloneEngine {
     /// The engine to serve the shards with, as
     /// [`ClusterContext::engine`](crate::serving::quic::ClusterContext).
@@ -126,7 +125,6 @@ pub struct StandaloneEngine {
     shards: Arc<dyn shard_routing::EngineShards>,
 }
 
-#[cfg(feature = "raft")]
 impl StandaloneEngine {
     /// Close every member's log, so the data directory can be opened again.
     /// Call it once the groups' feed is stopped. False if a member did not
@@ -141,7 +139,6 @@ impl StandaloneEngine {
 /// routes by shard as a cluster member does, which a bare standalone broker
 /// does not: it treats every stream as one shard wide.
 #[doc(hidden)]
-#[cfg(feature = "raft")]
 pub fn start_standalone_engine(
     broker: &Arc<felix_broker::Broker>,
     serving: Option<Arc<shard_routing::IngressRouter>>,
@@ -206,7 +203,7 @@ where
     // Before anything opens: there is no engine but Raft to fall back on.
     crate::config::refuse_retired_shard_engine()?;
     let raft_prerequisites = crate::config::RaftPrerequisites {
-        compiled: cfg!(feature = "raft"),
+        compiled: true,
         membership: config.membership.is_some(),
         peer_transport: config.peer_transport.is_some(),
         durable_storage: durable_config.is_some(),
@@ -214,7 +211,6 @@ where
     let shard_engine = raft_prerequisites.resolve()?;
     let shard_raft = crate::config::shard_raft_settings()?;
     // Before storage opens, so nothing is claimed on a root Raft cannot use.
-    #[cfg(feature = "raft")]
     startup::refuse_unservable_root(
         durable_config
             .as_ref()
@@ -450,7 +446,6 @@ where
         config.membership.is_none() && shard_engine == crate::config::ShardEngine::Raft;
     let fleet = Arc::new(match &view {
         Some(view) => felix_common::fleet::FleetGate::seeded(reported, &view.fleet),
-        #[cfg(feature = "raft")]
         None if standalone_raft => crate::shards::raft::standalone::fleet_of_one(),
         None => felix_common::fleet::FleetGate::new(reported),
     });
@@ -471,7 +466,6 @@ where
     if shard_engine == crate::config::ShardEngine::Raft {
         crate::shards::routing::leave_stores_to_engines(&broker);
     }
-    #[cfg(feature = "raft")]
     let raft_shards = if standalone_raft {
         cluster::start_standalone_raft_shards(
             shard_raft,
@@ -487,11 +481,6 @@ where
             &config, shard_raft, &cluster, &peers, &broker, &engine, &fleet,
         )?
     } else {
-        cluster::RaftShards::default()
-    };
-    #[cfg(not(feature = "raft"))]
-    let raft_shards = {
-        let _ = shard_raft;
         cluster::RaftShards::default()
     };
     cluster::route_engine_shards(&engine, &raft_shards);
@@ -548,7 +537,6 @@ where
         }));
     }
     let root_rotated = CancellationToken::new();
-    #[cfg(feature = "raft")]
     if let (Some(root), Some(membership)) = (&durable_root, &config.membership) {
         cluster::open_raft_root(
             &raft_shards,
@@ -832,7 +820,6 @@ where
         fleet: &fleet,
         nodes: view.as_ref().map(from_view::nodes).unwrap_or_default(),
         engine_shards: raft_shards.engine_shards.clone(),
-        #[cfg(feature = "raft")]
         raft_members: raft_shards.members.clone(),
         sync_shutdown: &sync_shutdown,
     });

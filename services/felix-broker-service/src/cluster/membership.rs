@@ -340,7 +340,6 @@ impl RootSequenceSlot {
     /// This process's last registration, as (incarnation,
     /// `registered_at_millis`). `None` before it registered, and when the
     /// control plane did not say when it registered the node.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn registration(&self) -> Option<(u64, u64)> {
         let (incarnation, at) = (*self.registration.lock())?;
         Some((incarnation, at?))
@@ -348,7 +347,6 @@ impl RootSequenceSlot {
 
     /// True once this process registered with a control plane that did not
     /// say when it registered the node.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn registered_untimed(&self) -> bool {
         matches!(*self.registration.lock(), Some((_, None)))
     }
@@ -424,18 +422,8 @@ impl RootSequenceSlot {
     }
 }
 
-#[cfg(feature = "raft")]
 fn write_placement_ack(root: &std::path::Path, told: u64) -> std::io::Result<u64> {
     felix_storage::raft_copy::ack_placement_incarnation(root, told)
-}
-
-// Only the Raft restore gate sets a placement root, so a build without the
-// Raft engine never reaches this.
-#[cfg(not(feature = "raft"))]
-fn write_placement_ack(_root: &std::path::Path, _told: u64) -> std::io::Result<u64> {
-    Err(std::io::Error::other(
-        "placement acknowledgements need the Raft engine",
-    ))
 }
 
 impl std::fmt::Debug for RootSequenceSlot {

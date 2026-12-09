@@ -468,7 +468,6 @@ fn usable_millis(lease: Duration) -> u64 {
 
 /// A memory group reads the lease against the clock before it admits a
 /// write, before it answers one and before it takes a new reader.
-#[cfg(feature = "raft")]
 impl felix_replication::raft::BrokerLease for LeaseState {
     fn holds(&self) -> bool {
         self.is_valid_now()

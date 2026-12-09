@@ -213,7 +213,6 @@ async fn a_single_node_broker_is_unaffected() {
 /// group's term, with no broker lease held.** The term is what a Raft
 /// leader holds the shard by, and the write has no place in the hybrid's
 /// fence.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_shard_led_here_resolves_without_the_broker_lease() {
     use crate::shards::raft::tests as fixture;

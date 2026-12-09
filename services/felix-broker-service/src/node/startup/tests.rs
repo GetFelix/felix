@@ -69,7 +69,6 @@ async fn wiring_registers_no_stream_a_directory_holds() {
 }
 
 /// Writes a hybrid-style shard directory: a segment file, no copy file.
-#[cfg(feature = "raft")]
 fn hybrid_shard_dir(root: &std::path::Path) {
     let dir = root.join("t-n-s-0123456789abcdef");
     std::fs::create_dir_all(&dir).expect("dir");
@@ -78,7 +77,6 @@ fn hybrid_shard_dir(root: &std::path::Path) {
 
 /// **A standalone broker refuses a root the hybrid wrote**, saying to start on
 /// an empty directory, rather than starting with every shard refused.
-#[cfg(feature = "raft")]
 #[test]
 fn a_hybrid_data_root_is_refused_on_raft() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -93,7 +91,6 @@ fn a_hybrid_data_root_is_refused_on_raft() {
 /// **Hybrid data in any of the other stores' roots is refused too**: a
 /// counter, consumer-group or dead-letter log 0.7 wrote is as unservable on
 /// Raft as a stream's.
-#[cfg(feature = "raft")]
 #[test]
 fn hybrid_data_in_any_store_is_refused_on_raft() {
     for store in ["caches", "counters", "groups", "dead-letters"] {
@@ -105,7 +102,6 @@ fn hybrid_data_in_any_store_is_refused_on_raft() {
 }
 
 /// **An empty or missing root starts on Raft.**
-#[cfg(feature = "raft")]
 #[test]
 fn an_empty_data_root_starts_on_raft() {
     let root = tempfile::tempdir().expect("tempdir");

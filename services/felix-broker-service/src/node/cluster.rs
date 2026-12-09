@@ -123,13 +123,11 @@ pub(super) struct RaftShards {
     pub(super) handler: Option<Arc<dyn peer::RaftHandler>>,
     /// The members, for [`open_raft_root`] to let open and for the
     /// in-memory shards' memory groups.
-    #[cfg(feature = "raft")]
     pub(super) members: Option<Arc<crate::shards::raft::RaftShards>>,
 }
 
 /// Start the group runtime and hand it this broker's Raft shards. Call it
 /// before the peer listener binds and before the routing feed starts.
-#[cfg(feature = "raft")]
 pub(super) fn start_raft_shards(
     config: &BrokerConfig,
     settings: crate::config::RaftSettings,
@@ -178,7 +176,6 @@ pub(super) fn start_raft_shards(
 ///
 /// [`standalone::LOCAL_MEMBER`]: crate::shards::raft::standalone::LOCAL_MEMBER
 /// [`standalone::run`]: crate::shards::raft::standalone::run
-#[cfg(feature = "raft")]
 pub(super) fn start_standalone_raft_shards(
     settings: crate::config::RaftSettings,
     broker: &Arc<Broker>,
@@ -258,7 +255,6 @@ pub(super) fn start_standalone_raft_shards(
 }
 
 /// The runtime's timers, with what the environment changed.
-#[cfg(feature = "raft")]
 fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeConfig {
     let mut timers = replication::raft::RuntimeConfig::default();
     if let Some(lease) = settings.lease {
@@ -290,11 +286,9 @@ fn timers(settings: crate::config::RaftSettings) -> replication::raft::RuntimeCo
 }
 
 /// How often a data root the restore gate holds is checked again.
-#[cfg(feature = "raft")]
 const ROOT_RETRY: Duration = Duration::from_secs(5);
 
 /// What [`open_raft_root`] judges the data root on.
-#[cfg(feature = "raft")]
 pub(super) struct RaftRoot<L> {
     pub(super) root: std::path::PathBuf,
     pub(super) witness: Option<std::path::PathBuf>,
@@ -335,7 +329,6 @@ pub(super) struct RaftRoot<L> {
 /// restore check: the run witness is the proof that the root is the one the
 /// last run left, so its members vote while the control plane is down. See
 /// `docs/per-shard-raft.md`, "Voting before the restore check".
-#[cfg(feature = "raft")]
 pub(super) fn open_raft_root<L: ControlPlaneLink>(
     shards: &RaftShards,
     on: RaftRoot<L>,
@@ -484,7 +477,6 @@ pub(super) fn open_raft_root<L: ControlPlaneLink>(
 /// Report the committed log id of every Raft group this broker leads, once
 /// a second until `stop`. Only a broker that runs Raft shards and is a
 /// cluster member has any to report.
-#[cfg(feature = "raft")]
 pub(super) fn report_raft_floors<L: ControlPlaneLink>(
     shards: &RaftShards,
     link: Option<L>,
@@ -504,7 +496,6 @@ pub(super) fn report_raft_floors<L: ControlPlaneLink>(
 /// Report the copy id of every Raft member open here, so the control plane
 /// can write each shard's target. Only a broker that runs Raft shards and is
 /// a cluster member has any to report.
-#[cfg(feature = "raft")]
 pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
     shards: &RaftShards,
     link: Option<L>,
@@ -529,7 +520,6 @@ pub(super) fn report_raft_copy_ids<L: ControlPlaneLink>(
 
 /// Answer the stream fences heartbeats carry with the Raft members this
 /// broker has stopped. Only a broker that runs Raft shards holds any.
-#[cfg(feature = "raft")]
 pub(super) fn answer_stream_fences(
     shards: &RaftShards,
     slot: &crate::cluster::membership::RootSequenceSlot,
@@ -546,7 +536,6 @@ pub(super) fn answer_stream_fences(
 /// Answer the control plane's re-form surveys about the Raft copies held
 /// here. Only a broker that runs Raft shards and is a cluster member holds
 /// any.
-#[cfg(feature = "raft")]
 pub(super) fn answer_reform_surveys<L: ControlPlaneLink>(
     shards: &RaftShards,
     link: Option<L>,
@@ -565,7 +554,6 @@ pub(super) fn answer_reform_surveys<L: ControlPlaneLink>(
 
 /// Let this broker's RF 1 Raft shards ask the control plane to record their
 /// re-formed epoch after a relaxed crash.
-#[cfg(feature = "raft")]
 pub(super) fn write_alone_reforms<L: ControlPlaneLink>(
     shards: &RaftShards,
     link: Option<L>,
@@ -710,7 +698,6 @@ pub(super) struct ShardTaskDeps<'a, L> {
     pub(super) engine_shards: Option<Arc<dyn shard_routing::EngineShards>>,
     /// The Raft engine's members, whose runtime runs the in-memory shards'
     /// memory groups.
-    #[cfg(feature = "raft")]
     pub(super) raft_members: Option<Arc<crate::shards::raft::RaftShards>>,
     pub(super) sync_shutdown: &'a CancellationToken,
 }
@@ -732,7 +719,6 @@ where
         fleet,
         nodes,
         engine_shards,
-        #[cfg(feature = "raft")]
         raft_members,
         sync_shutdown,
     } = deps;
@@ -740,7 +726,6 @@ where
         (Some((_, ingress, ownership)), Some(link)) => {
             let readers = shard_lifecycle::ShardReaders::new(Arc::clone(broker))
                 .with_endpoints(Arc::clone(client_endpoints));
-            #[cfg(feature = "raft")]
             if let Some(members) = &raft_members {
                 members.memory().set_readers(readers.clone());
             }
