@@ -1893,11 +1893,54 @@ async fn a_trim_past_the_marker_takes_no_offset() {
 
     let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
     let outcome = after.await.expect("joined").expect("committed");
-    assert_eq!(outcome.offsets, Some((at + 1, at + 1)), "the trim took none");
+    assert_eq!(
+        outcome.offsets,
+        Some((at + 1, at + 1)),
+        "the trim took none"
+    );
     assert_eq!(next(&mut receiver).await.base_offset(), Some(at));
     let envelope = next(&mut receiver).await;
     assert_eq!(envelope.base_offset(), Some(at + 1));
     assert_eq!(envelope.skipped_before(), 0, "the trim took no offset");
+    led.cluster.stop().await;
+}
+
+/// **A conditional publish queued right behind a trim lands at the tail
+/// the trim left.** Past the marker the trim takes no offset, so the tail
+/// is where the last record ended. The precondition must not count an
+/// offset for the trim while openraft holds it and the log does not yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conditional_publish_behind_a_trim_in_flight_lands_at_the_tail() {
+    let mut led = led_switched().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_head_trims_when(|| true);
+    let key = shard(0);
+    for round in 0..20 {
+        let written = publish(&led, &broker, &handle, Bytes::from_static(b"record"));
+        let outcome = written.await.expect("joined").expect("committed");
+        let (_, last) = outcome.offsets.expect("offsets");
+        let tail = last + 1;
+        let trim = led
+            .engine
+            .trim_below(
+                &broker,
+                &handle,
+                &key,
+                None,
+                tail,
+                Bytes::from_static(b"holder"),
+                AckAt::Flushed,
+                PATIENCE,
+            )
+            .await
+            .expect("proposed");
+        let landed = publish_at_within(&led, &broker, &handle, b"behind", tail, PATIENCE);
+        trim.complete().await.expect("trimmed");
+        let landed = landed.await.expect("joined");
+        let landed = landed.map(|outcome| outcome.offsets);
+        assert_eq!(landed, Ok(Some((tail, tail))), "round {round}");
+    }
     led.cluster.stop().await;
 }
 

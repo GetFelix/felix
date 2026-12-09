@@ -3983,11 +3983,15 @@ the rule from each frame's `FRAME_SWITCHED` bit (`docs/storage-format.md`,
 - **Conditional writes.** A conditional batch expects the log id of the
   entry its offset follows, read from the leader's log
   (`propose::expected_last`), since an offset no longer names an index.
+  The propose task first waits until the log holds every entry openraft
+  does, so a trim or blank still in flight, which takes no offset, does
+  not get a guessed one and refuse a batch at the right offset.
   A batch is kept as one run from its first piece: once a piece misses,
   the rest miss too, so a missed piece that takes no offset cannot leave a
   later one at its own expected offset (`Command::misses_its_run`).
 
 > **Tests:** `raft::tests::offset_rule::a_finalized_fleet_switches_at_one_index_and_blanks_after_take_no_offset`,
+> `raft::tests::deliver::a_conditional_publish_behind_a_trim_in_flight_lands_at_the_tail`,
 > `raft::tests::offset_rule::an_unfinalized_fleet_never_proposes_the_marker`,
 > `raft::tests::offset_rule::a_conditional_batch_past_the_marker_is_kept_as_one_run`,
 > `raft::tests::commit::entries_after_the_marker_take_one_offset_per_record` and

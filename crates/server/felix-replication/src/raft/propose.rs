@@ -747,7 +747,7 @@ pub(crate) async fn run(
     calls: Arc<AtomicU64>,
     lease: Lease,
     mut stamper: Option<Stamper>,
-    log: FrameStore,
+    mut log: Box<ProposeLog>,
 ) {
     let mut held = None;
     loop {
@@ -792,8 +792,8 @@ pub(crate) async fn run(
             // Paced here, off the Raft core: a leader whose log is ahead of
             // its disk spreads the wait across writes, and the core keeps
             // sending heartbeats. Followers append what they are sent.
-            if log.paced()
-                && until_stopped(log.admit(bytes as u64), &stop)
+            if log.store.paced()
+                && until_stopped(log.store.admit(bytes as u64), &stop)
                     .await
                     .is_none()
             {
@@ -827,6 +827,13 @@ pub(crate) async fn run(
             stamper.gate.stamped.fetch_add(1, Ordering::Relaxed);
             drop(stamper.gate.shut.lock().await);
         }
+        if expected.is_some()
+            && until_stopped(Box::pin(log.caught_up(&raft, lease.length)), &stop)
+                .await
+                .is_none()
+        {
+            return;
+        }
         calls.fetch_add(1, Ordering::Relaxed);
         let responders = respond(answers, term.is_some());
         // A write cut short by `stop` drops its responders, which answer
@@ -837,7 +844,7 @@ pub(crate) async fn run(
                 commands,
                 responders,
                 term,
-                expected.map(|expected| (expected, &log)),
+                expected.map(|expected| (expected, &log.store)),
             )),
             &stop,
         )
@@ -851,6 +858,40 @@ pub(crate) async fn run(
             // answer every batch as stopped.
             tracing::warn!(error = %fatal, "a stopped Raft group took no write");
         }
+    }
+}
+
+/// The shard's log as the propose task reads it. Boxed, so the task's
+/// future, which every group keeps, stays small.
+pub(crate) struct ProposeLog {
+    pub(crate) store: FrameStore,
+    pub(crate) positions: watch::Receiver<LogPositions>,
+}
+
+impl ProposeLog {
+    /// Wait, for up to `patience`, until the log holds every entry openraft
+    /// does, so [`expected_last`] reads the next offset from the log instead
+    /// of guessing one per entry still in flight. Past the offset-rule
+    /// marker a trim or blank in flight takes no offset, and the guess would
+    /// refuse a conditional batch at the right one. openraft's last entry is
+    /// read through its core, behind every write this task already handed
+    /// it; its metrics can lag those. Given up on, the guess stands: a wrong
+    /// one only refuses.
+    async fn caught_up(&mut self, raft: &Raft<ShardTypes, Machine>, patience: Duration) {
+        let wait = async {
+            let last = raft
+                .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+                .await;
+            let Ok(Some(last)) = last else {
+                return;
+            };
+            while self.store.next_position().0 <= last {
+                if self.positions.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(patience, wait).await;
     }
 }
 
@@ -892,11 +933,12 @@ pub(super) async fn write(
 /// `expected`, from its log's next index and offset, `next`. Offsets are
 /// not indexes (a re-form's gap, a snapshot's end, blanks past the
 /// offset-rule marker), so the entry is found through the log: the one
-/// before `next` when the log ends at `expected`. Past the log's end it
-/// counts one offset for each entry openraft holds that the log does not
-/// yet, which holds for the single-record entries a leader writes; a guess
-/// that is wrong only refuses the batch, and the log's own check at the
-/// offset (`blank_at`) still stops a batch at the wrong place. A leader
+/// before `next` when the log ends at `expected`. The propose task first
+/// waits for the log to hold what openraft does ([`ProposeLog::caught_up`]).
+/// Should that wait give up, past the log's end this counts one offset for
+/// each entry openraft holds that the log does not yet; a guess that is
+/// wrong only refuses the batch, and the log's own check at the offset
+/// (`blank_at`) still stops a batch at the wrong place. A leader
 /// appends a blank of its own term before it takes any write, so its last
 /// entry is of its own term and the index decides.
 ///
