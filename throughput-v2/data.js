@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796767588897,
+  "lastUpdate": 1796856108563,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83720,6 +83720,58 @@ window.BENCHMARK_DATA = {
             "range": "21882.82",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 847450.66\nmean: 838131.41\nstdev: 21882.82\ncv: 2.61%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "de80a058af0246ca19e53b7f41303fe496dbcb7f",
+          "message": "client: delete feature probes for what every 0.8 broker advertises (Refs #3362) (#3774)\n\n* client: delete feature probes for what every 0.8 broker advertises (Refs #3362)\n\nThe handshake already refuses a broker below the baseline, so the\nper-feature probes and their fallback errors for shard counts, shard\nowners, inspect, ack-on-commit, retained watch and the group sub-features\nare dead. felixctl, loadgen and the bindings stop asking.\n\nSpec-Unaffected: client-side checks only, no wire or model change\n\n* client: name a version-less cache answer as malformed (Refs #3362)\n\nSpec-Unaffected: error text only",
+          "timestamp": "2026-12-09T22:33:04Z",
+          "tree_id": "c051132175d471659d52fb64ceb8ce98663b816b",
+          "url": "https://github.com/GetFelix/felix/commit/de80a058af0246ca19e53b7f41303fe496dbcb7f"
+        },
+        "date": 1796856107769,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 544462.71,
+            "range": "39966.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544462.71\nmean: 557233.94\nstdev: 39966.67\ncv: 7.17%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 544462.71,
+            "range": "39966.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 544462.71\nmean: 557233.94\nstdev: 39966.67\ncv: 7.17%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 132548.8,
+            "range": "2259.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 132548.80\nmean: 132218.45\nstdev: 2259.03\ncv: 1.71%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1325487.95,
+            "range": "22590.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1325487.95\nmean: 1322184.52\nstdev: 22590.24\ncv: 1.71%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
