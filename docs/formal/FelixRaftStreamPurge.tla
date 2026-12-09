@@ -3,10 +3,13 @@
 (* Freeing disk on a Raft stream shard: purging the log below a head trim  *)
 (* and installing a stream snapshot (issue 2602).                          *)
 (*                                                                         *)
-(* An offset is a Raft index. A head trim is an entry trim(f): every       *)
-(* record below offset f is unreadable once a member applies it. A trim    *)
-(* names a floor no higher than its own offset (the trim proposal allows   *)
-(* the offset it lands at), so the trim entry is never below its floor.    *)
+(* An offset is a Raft index, except with Switch (defined below Gap). A   *)
+(* head trim is an entry trim(f): every record below offset f is           *)
+(* unreadable once a member applies it. A trim names a floor no higher     *)
+(* than its own offset (the trim proposal allows the offset it lands at),  *)
+(* so the trim entry is never below its floor. Floors are offsets: a purge *)
+(* reaches the last entry of the member's log wholly below its floor, an   *)
+(* index it finds by walking its own log (`below_floor`).                  *)
 (* A member answers a read below its floor with the trim's headers, so the *)
 (* headers travel with the floor.                                          *)
 (*                                                                         *)
@@ -61,7 +64,10 @@
 (* Each knob removes one rule:                                             *)
 (*                                                                         *)
 (*   PurgeBelowFloorRule = FALSE -- a purge is bounded by the applied      *)
-(*                        entry only, not by floor - 1.                    *)
+(*                        entry only, not by the floor.                    *)
+(*   PurgeFloorEntry      -- (override) a purge also takes the entry the   *)
+(*                        floor offset starts at, so a record at the floor *)
+(*                        goes with it.                                    *)
 (*   InstallRule = FALSE  -- a member installs any snapshot ahead of it.   *)
 (*   InstallFloor         -- what an install does to the member's durable  *)
 (*                        floor. "replace" stores the leader's snapshot as *)
@@ -193,6 +199,7 @@ Gap == [kind |-> "gap", f |-> 0, h |-> 0]
 Switch == FALSE
 SwitchOn == TRUE
 SnapDropsRule == FALSE
+PurgeFloorEntry == FALSE
 Yes == TRUE
 Marker == [kind |-> "marker", f |-> 0, h |-> 0]
 Blank == [kind |-> "blank", f |-> 0, h |-> 0]
@@ -209,6 +216,9 @@ OffFrom(o, sw, lo, hi) ==
 \* The offset and the rule of entry i, from the whole log.
 GOff(i) == OffFrom(1, FALSE, 1, i)
 GSw(i) == \E j \in 1..(i - 1) : log[j].kind = "marker"
+\* Without Switch the offset is the index, and skipping the walk keeps those
+\* configs' cost as it was.
+Off(i) == IF Switch THEN GOff(i) ELSE i
 
 \* hiOff once the log is committed up to index i (a re-form commits its kept
 \* prefix, whose offsets it does not change).
@@ -260,6 +270,16 @@ MStart(m) ==
 MOff(m, i) == OffFrom(MStart(m).o, MStart(m).sw, purged[m] + 1, i)
 MSw(m, i) == MStart(m).sw \/ \E j \in (purged[m] + 1)..(i - 1) : log[j].kind = "marker"
 
+\* The highest index a purge by `m` may reach: the last entry of its log
+\* wholly below its floor, which is an offset (group.rs `below_floor` over
+\* `index_at_offset`). An entry ends where the next one starts. Without
+\* Switch that is floor - 1.
+PurgeTop(m) ==
+    IF ~Switch THEN floor[m] - 1
+    ELSE Max({purged[m]} \cup {p \in (purged[m] + 1)..len[m] :
+                IF PurgeFloorEntry THEN MOff(m, p) <= floor[m]
+                ELSE MOff(m, p + 1) <= floor[m]})
+
 ----------------------------------------------------------------------------
 
 Init ==
@@ -308,7 +328,7 @@ Write ==
 \* equal to the tail the trim lands at).
 ProposeTrim(f) ==
     /\ trims < MaxTrims
-    /\ f \in (floor[leader] + 1)..(Len(log) + 1)
+    /\ f \in (floor[leader] + 1)..Off(Len(log) + 1)
     /\ AppendEntry(Trim(f, trims + 1))
     /\ trimF' = Append(trimF, f)
     /\ trims' = trims + 1
@@ -333,7 +353,7 @@ Replicate(n) ==
 \* compare against its matching index and drop a divergent tail.
 Installable(s, n) ==
     /\ s.idx > len[n]
-    /\ InstallRule => s.idx <= s.floor - 1
+    /\ InstallRule => IF Switch THEN s.next <= s.floor ELSE s.idx <= s.floor - 1
     /\ InstallFloor = "refuse" => s.floor >= floor[n]
 
 Install(n) ==
@@ -419,7 +439,7 @@ Apply(m) ==
 PurgeOK(m, p) ==
     /\ m \in live /\ pend[m] = 0
     /\ p \in (purged[m] + 1)..applied[m]
-    /\ PurgeBelowFloorRule => p <= floor[m] - 1
+    /\ PurgeBelowFloorRule => p <= PurgeTop(m)
     /\ (LeaderCaps /\ m = leader) => \A n \in live \ {leader} : p <= len[n]
 
 \* The snapshot for a purge to p. Its tables are built from the previous
@@ -499,7 +519,8 @@ ChangeLeader(n) ==
 
 \* What a re-form reads as the last offset a copy vouches for. A floor f
 \* vouches for f itself: the trim that named it is at offset f or above,
-\* and it was committed.
+\* and it was committed. With Switch the base is an index and f an offset;
+\* no entry takes more than one offset, so the trim's index is f or above.
 ReadLast(m) ==
     CASE ReformReads = "full" ->
            Max({len[m], purged[m], IF floor[m] > 1 THEN floor[m] ELSE 0})
@@ -596,16 +617,17 @@ TypeOK ==
 Serving(m) == m = leader /\ applied[m] = commit
 
 Readable(m) ==
-    {i \in (purged[m] + 1)..applied[m] : log[i].kind = "rec" /\ i >= floor[m]}
+    {i \in (purged[m] + 1)..applied[m] : log[i].kind = "rec" /\ Off(i) >= floor[m]}
 
 NoReadBelowFloor ==
-    \A m \in live : Serving(m) => \A i \in Readable(m) : i >= CommittedFloor
+    \A m \in live : Serving(m) => \A i \in Readable(m) : Off(i) >= CommittedFloor
 
 NoAckedLoss ==
     \A m \in live, i \in 1..commit :
-        (log[i].kind = "rec" /\ i >= CommittedFloor /\ i <= len[m]) => i > purged[m]
+        (log[i].kind = "rec" /\ Off(i) >= CommittedFloor /\ i <= len[m]) => i > purged[m]
 
-PurgeBelowFloor == \A m \in live : purged[m] > 0 => purged[m] < floor[m]
+\* Every purged entry ends at or below the floor.
+PurgeBelowFloor == \A m \in live : purged[m] > 0 => Off(purged[m] + 1) <= floor[m]
 
 AppliedCoversPurge == \A m \in live : purged[m] <= applied[m]
 
@@ -650,6 +672,14 @@ NeverWritesSwitchedAfterReform ==
 
 \* Witness: a member installs a snapshot taken above a marker.
 NeverInstallsSwitched == Switch => \A m \in installed : ~snap[m].sw
+
+\* Witness: a member purges by the floor of a committed trim above the
+\* marker, where offsets have fallen behind indexes.
+NeverPurgesBySwitchedTrim ==
+    Switch => ~\E m \in live :
+        /\ purged[m] > 0
+        /\ GOff(purged[m] + 1) < purged[m] + 1
+        /\ \E i \in 1..commit : log[i].kind = "trim" /\ GSw(i) /\ log[i].f = floor[m]
 
 TablesAgree == \A m \in live : tbl[m] = Fold(applied[m])
 

@@ -985,6 +985,12 @@ NeverRevertsRule ==
 NeverTwoMarkers ==
     Cardinality({k \in 1..Len(committed) : committed[k].e.kind = "marker"}) <= 1
 
+\* A membership entry above a marker commits, and two records are
+\* acknowledged, so NoOffsetReuse has a pair to compare.
+NeverSwitchedMemberTwoAcked ==
+    ~(/\ \E k \in 1..Len(committed) : committed[k].e.kind = "member" /\ committed[k].e.z
+      /\ Cardinality(acked) >= 2)
+
 \* A blank entry takes no offset above a committed marker.
 NeverZeroBlank ==
     ~\E k \in 2..Len(committed) :

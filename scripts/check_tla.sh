@@ -217,6 +217,9 @@ expectations=(
   "FelixRaftMarkerReachRevert violates NeverRevertsRule"
   "FelixRaftMarkerReachTwo violates NeverTwoMarkers"
   "FelixRaftMarkerReachZeroBlank violates NeverZeroBlank"
+  "FelixRaftMarkerTwoWrites pass"
+  "FelixRaftMarkerReachMemberTwoAcked violates NeverSwitchedMemberTwoAcked"
+  "FelixRaftMarkerSnapNextIsLast violates NoOffsetReuse"
   "FelixRaftAckBeforeFlush violates AckedSurvive"
   "FelixRaftVoteNotDurable violates OneLeaderPerTerm"
   "FelixRaftLeaderResumes violates LogMatching"
@@ -399,6 +402,8 @@ expectations=(
   "FelixRaftStreamPurgeMarkerReachInstall violates NeverInstallsSwitched"
   "FelixRaftStreamPurgeMarkerReform pass"
   "FelixRaftStreamPurgeMarkerReachReform violates NeverWritesSwitchedAfterReform"
+  "FelixRaftStreamPurgeMarkerReachTrim violates NeverPurgesBySwitchedTrim"
+  "FelixRaftStreamPurgeMarkerFloorEntry violates NoAckedLoss"
   "FelixRaftCond pass"
   "FelixRaftCondTwoTerms pass"
   "FelixRaftCondLeaderDecides violates CondKeptAtExpected"
@@ -1240,6 +1245,9 @@ weights=(
   # Unmeasured: each ran past its PR job limit (run 48101010173), so it
   # gets a job of its own up to the runner's six hours.
   "FelixRaftMarker 172"
+  # Guesses until a run measures them.
+  "FelixRaftMarkerTwoWrites 90"
+  "FelixRaftMarkerSnapNextIsLast 20"
 )
 
 # Minutes a configuration took on a pull request's runner, from the `Finished
