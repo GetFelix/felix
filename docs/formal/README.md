@@ -1281,6 +1281,26 @@ rule (`+0` above a marker) gives a lost record's offset out again:
 `FelixRaftReformMarkerAloneGapZero.cfg` shows it. Batch entries of more than
 one record need an explicit reservation before they can use this bound.
 
+In `FelixRaft` a mixed-up rule cannot reuse a record's offset: offsets are
+stamped by the leader, and a record always takes its count. What can is a
+carried next offset below a record's end, and the switch makes it worse,
+because the next leader's blank no longer covers the gap
+(`FelixRaftMarkerSnapNextIsLast.cfg`). `FelixRaftMarkerTwoWrites.cfg` gives
+`NoOffsetReuse` two acknowledged records to compare, and
+`FelixRaftMarkerReachMemberTwoAcked.cfg` shows it gets them.
+
+Trims past the marker take no offset, and a trim's floor is an offset. In
+`FelixRaftStreamPurge` with the switch the floor, the reads it hides and
+the purge it allows are all in offsets: a member purges up to the last
+entry of its own log wholly below its floor, as `below_floor` finds it
+through `index_at_offset`. No entry takes more than one offset, so an
+offset is never above its index: reading the floor as an index would be
+safe but would keep entries the offset reading frees, and `NoAckedLoss`
+checks the offset reading frees no record at or above the floor.
+`FelixRaftStreamPurgeMarkerReachTrim.cfg` shows a purge where the two
+differ, and `FelixRaftStreamPurgeMarkerFloorEntry.cfg` shows that taking
+the entry the floor starts at loses a record.
+
 | Configuration | What it models | Must |
 |---|---|---|
 | `FelixRaftMarker.cfg` | `FelixRaft` with `OffsetSwitch`: two terms, one write, the subscriber reading; a marker can be cut off uncommitted or proposed again | pass every invariant and the four above |
@@ -1290,6 +1310,9 @@ one record need an explicit reservation before they can use this bound.
 | `FelixRaftMarkerReachTwo.cfg` | witness: two markers commit | violate `NeverTwoMarkers` |
 | `FelixRaftMarkerReachZeroBlank.cfg` | witness: a blank above a committed marker takes no offset | violate `NeverZeroBlank` |
 | `FelixRaftMarkerCrash.cfg` | two terms, a crash and a snapshot | pass. Not registered: waits for the compute on 12/21 (#3697) |
+| `FelixRaftMarkerTwoWrites.cfg` | two brokers, two terms, two writes and a membership entry, the subscriber reading: two acknowledged records for `NoOffsetReuse` to compare, and a membership entry above a committed marker | pass every invariant and the four above |
+| `FelixRaftMarkerReachMemberTwoAcked.cfg` | witness: a membership entry above the marker commits and two records are acknowledged | violate `NeverSwitchedMemberTwoAcked` |
+| `FelixRaftMarkerSnapNextIsLast.cfg` | `FelixRaftEntriesSnapNextIsLast.cfg` with the switch: a snapshot above the marker carries its last record's offset as the next one, and the broker that installed it leads | violate `NoOffsetReuse`: its blank takes no offset, so its record lands on an acknowledged record's offset |
 | `FelixRaftReformMarkerAlone.cfg` | `FelixRaftReformBatchAloneIndexOne.cfg` with the switch: a power cut can take a tail holding the marker, or keep it and lose records above it | pass, with `RuleIsPrefixFunction` |
 | `FelixRaftReformMarkerAloneGapZero.cfg` | the gap takes no offset above the marker | violate `NoOffsetReuse` |
 | `FelixRaftReformMarkerAloneReachLost.cfg` | witness: a re-form whose base lost an acknowledged marker | violate `NeverLosesMarker` |
@@ -1298,12 +1321,14 @@ one record need an explicit reservation before they can use this bound.
 | `FelixRaftStreamPurgeMarkerReachInstall.cfg` | witness: a member installs a snapshot taken above the marker | violate `NeverInstallsSwitched` |
 | `FelixRaftStreamPurgeMarkerReform.cfg` | the same with one re-form and no restart: the re-form keeps the leader's log and pads to the base with gap entries | pass, with `FreshAboveCommitted`: a record written later is above every committed one |
 | `FelixRaftStreamPurgeMarkerReachReform.cfg` | witness: a record written above the marker after a re-form | violate `NeverWritesSwitchedAfterReform` |
+| `FelixRaftStreamPurgeMarkerReachTrim.cfg` | witness: a member purges by the floor of a committed trim above the marker, where the floor offset is below the index the purge reaches | violate `NeverPurgesBySwitchedTrim` |
+| `FelixRaftStreamPurgeMarkerFloorEntry.cfg` | the purge also takes the entry its floor offset starts at | violate `NoAckedLoss` |
 | `FelixRaftRestoreMarker.cfg` | `FelixRaftRestoreGap.cfg` with blank entries that take no offset and a snapshot in the copy: the point is an offset, and the cut turns it into an index | pass, with `CutEndsAtPoint` |
 | `FelixRaftRestoreMarkerCutFirst.cfg` | `index_at_point` picks the first entry at the point, cutting the blanks after it | violate `RestoresAtPoint`: a copy whose snapshot covers such a blank is refused |
 | `FelixRaftCondMarkerBatch.cfg` | `FelixRaftCondBatch.cfg` with the switch: the leader's blank, a membership entry and a blanked piece take no offset, and readers go by offset | pass |
 | `FelixRaftCondMarkerBatchPrecondition.cfg` | the same with the precondition, which compares the offset the leader's log ends at | pass. Not registered: ran past the 6 h CI job; waits for the compute on 12/21 (#3697) |
 | `FelixRaftCondMarkerPair.cfg` | one leader: a record at offset 1, then a batch of two naming 1..2 | pass |
-| `FelixRaftCondMarkerPairOffset.cfg` | the same with each piece decided by its offset alone, as `Command::blank_at` does today | violate `WholeBatchesOnly` |
+| `FelixRaftCondMarkerPairOffset.cfg` | the same with each piece decided by its offset alone: `Command::blank_at` without the run rule `Command::misses_its_run` adds | violate `WholeBatchesOnly` |
 
 `index_at_point` takes the last entry that ends at or below the point, so a
 cut keeps the blanks after the last record. Taking the first would refuse a
@@ -1326,6 +1351,15 @@ the numbering after it.
 `FelixRaftCond` with the switch starts switched (no marker in the log) and
 checks `Hide = "whole"` and `"none"` only. `FelixRaftRestore` has no other
 leader's entries in the copy, as before.
+
+Two acknowledged records on three brokers across two terms, where a marker
+can also be cut off, are not checked: `FelixRaftMarker.cfg` with one write
+already needs a job of its own. `FelixRaftMarkerTwoWrites.cfg` has two
+brokers, which cannot cut off an uncommitted marker, and a membership entry
+above a marker is checked only there and in `FelixRaftCond`, which starts
+switched. `FelixRaftStreamPurge` reads a re-form's base and its history of
+given offsets as indexes; a floor carried into them is an offset, which is
+at or below its trim's index, so the reading is conservative but not exact.
 
 ### Appends in flight to a follower
 
