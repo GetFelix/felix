@@ -19,7 +19,12 @@ pub(crate) fn standalone(
 ) -> (Arc<RaftShards>, Arc<StreamEngine>, CancellationToken) {
     let (shards, engine) = members(broker, Arc::new(fleet_of_one()));
     let stop = CancellationToken::new();
-    tokio::spawn(run(Arc::clone(&shards), Arc::clone(broker), stop.clone()));
+    tokio::spawn(run(
+        Arc::clone(&shards),
+        Arc::clone(broker),
+        Disk::Root,
+        stop.clone(),
+    ));
     (shards, engine, stop)
 }
 
@@ -105,7 +110,7 @@ pub(in crate::shards::raft) async fn led(shards: &Arc<RaftShards>) -> u64 {
 /// **A standalone broker runs a durable stream shard as a Raft group of
 /// one**, with no peer and no control plane: the feed opens, forms and
 /// leads it off the broker's own registration. The hybrid never opens its
-/// log, and an in-memory stream stays local with no Raft key.
+/// log.
 #[tokio::test]
 async fn a_standalone_durable_shard_is_a_group_of_one() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -120,11 +125,6 @@ async fn a_standalone_durable_shard_is_a_group_of_one() {
         dispatch(None, &engine, &orders),
         Dispatch::Local { generation: term }
     );
-    assert_eq!(
-        dispatch(None, &engine, &key("scratch", 0)),
-        Dispatch::Local { generation: 0 }
-    );
-    assert!(shard_key_at(None, Some(&engine), "t1", "ns", "scratch", 0).is_none());
     let storage = broker.durable_storage().expect("storage");
     assert!(
         storage
@@ -183,6 +183,146 @@ async fn a_standalone_group_keeps_its_records_across_a_restart() {
     assert!(next >= end, "offset {next} reused below {end}");
     stop.cancel();
     EngineShards::shutdown(&*shards).await;
+}
+
+/// Write `payloads` to the in-memory stream `scratch` the way the publish
+/// path does: routed by `resolve_route` with no ingress router, then passed
+/// to the shard's memory group at the generation routing answered. True if
+/// the group took it.
+async fn write_scratch(broker: &Broker, engine: &StreamEngine, payloads: &[&'static [u8]]) -> bool {
+    let route = resolve_route(
+        broker,
+        Authority {
+            ingress: None,
+            lease: None,
+            engine: Some(engine),
+        },
+        &mut StreamHandleCache::default(),
+        &mut String::new(),
+        "t1",
+        "ns",
+        "scratch",
+        0,
+    )
+    .await;
+    let PublishRoute::Local { generation, .. } = route else {
+        panic!("not routed here: {route:?}");
+    };
+    let shard = shard_key_at(None, Some(engine), "t1", "ns", "scratch", 0);
+    let payloads: Vec<_> = payloads
+        .iter()
+        .map(|p| bytes::Bytes::from_static(p))
+        .collect();
+    engine
+        .write_in_memory(shard.as_ref(), generation, &payloads, None)
+        .await
+        .expect("written")
+        .on_engine()
+}
+
+/// **A standalone broker runs an in-memory stream shard as a memory
+/// group**, as a cluster member does: the feed opens it off the broker's
+/// own registration, and a write passes through it in the group's order.
+#[tokio::test]
+async fn a_standalone_in_memory_shard_runs_as_a_memory_group() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let (shards, engine, stop) = standalone(&broker);
+    let scratch = key("scratch", 0);
+    until("the feed serves the in-memory shard", || {
+        shards.memory().serves(&scratch)
+    })
+    .await;
+
+    assert!(!engine.on_raft(&scratch), "a memory group has no log");
+    assert_eq!(
+        dispatch(None, &engine, &scratch),
+        Dispatch::Local {
+            generation: ALONE_GENERATION
+        }
+    );
+    assert!(
+        write_scratch(&broker, &engine, &[b"one", b"two"]).await,
+        "the write bypassed the memory group"
+    );
+    stop.cancel();
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **The first write to an in-memory stream opens its memory group** when
+/// the feed has not got to it yet, rather than being refused or written
+/// beside the group.
+#[tokio::test]
+async fn the_first_write_to_an_in_memory_stream_opens_its_group() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    // No feed runs: only the write can open the group.
+    let (shards, engine) = members(&broker, Arc::new(fleet_of_one()));
+    shards.memory.follow_lease(Arc::new(AlwaysHeld));
+    let scratch = key("scratch", 0);
+    assert!(!shards.memory().serves(&scratch));
+
+    assert!(
+        write_scratch(&broker, &engine, &[b"first"]).await,
+        "the first write bypassed the memory group"
+    );
+    assert!(shards.memory().serves(&scratch));
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **A broker without a disk runs its in-memory streams as memory groups**
+/// on the memory-only runtime.
+#[tokio::test]
+async fn a_broker_without_a_disk_runs_only_memory_groups() {
+    let broker = Arc::new(Broker::new(felix_storage::EphemeralCache::new().into()));
+    broker.register_tenant("t1").await.expect("tenant");
+    broker.register_namespace("t1", "ns").await.expect("ns");
+    broker
+        .register_stream("t1", "ns", "scratch", Default::default())
+        .await
+        .expect("scratch");
+    let runtime =
+        GroupRuntime::start(LOCAL_MEMBER, Default::default(), Arc::new(NoPeers)).expect("runtime");
+    let shards = RaftShards::new(
+        Arc::clone(&broker),
+        runtime,
+        LOCAL_MEMBER.to_string(),
+        Arc::new(fleet_of_one()),
+    );
+    let engine = Arc::new(StreamEngine::default());
+    engine.set_raft(Arc::clone(&shards));
+    let stop = CancellationToken::new();
+    tokio::spawn(run(
+        Arc::clone(&shards),
+        Arc::clone(&broker),
+        Disk::None,
+        stop.clone(),
+    ));
+    let scratch = key("scratch", 0);
+    until("the feed serves the in-memory shard", || {
+        shards.memory().serves(&scratch)
+    })
+    .await;
+    assert!(
+        write_scratch(&broker, &engine, &[b"one"]).await,
+        "the write bypassed the memory group"
+    );
+    stop.cancel();
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// A broker without a disk cannot register a durable stream, but a durable
+/// shard that reached its feed anyway is dropped rather than left waiting
+/// for a data root, and logged once.
+#[test]
+fn a_feed_without_a_disk_drops_durable_shards() {
+    let orders = key("orders", 0);
+    let mut assignments = HashMap::default();
+    assignments.insert(orders.clone(), alone(orders.clone(), 1, None));
+    let mut refused = BTreeSet::new();
+    refuse_without_disk(&mut assignments, &mut refused);
+    assert!(assignments.is_empty());
+    assert_eq!(refused, BTreeSet::from([orders]));
 }
 
 /// A standalone broker is its whole fleet, so no Raft feature waits for a

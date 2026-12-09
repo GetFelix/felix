@@ -290,6 +290,7 @@ deleted, and so is the fleet switch between the two:
 | Publish and fanout | Every write path (`publish_in_memory`, idempotent, direct, forwarded and MQTT publishes) writes through the memory group, then `publish_in_memory` and the broker's fanout. A shard with no memory group here takes no write. Acknowledged on enqueue. `StreamEngine::await_commit` returns at once for a publish with no offsets, so neither branch reaches the hybrid | None |
 | Idempotent sequences | The stream's `ProducerTable`, in memory, empty on a new owner | None |
 | Reports | One: the heartbeat's `released_shards`, the shards the control plane released from this broker that it has closed. A release (`Draining`, this broker leader, a successor named) is never served, and a closing shard refuses at their answer the writes still unanswered once its two-second wait is over, before it is listed | None |
+| Standalone brokers | A broker with no node id runs each in-memory stream shard as a memory group too, fed off its own registrations by `shards/raft/standalone.rs` at generation 1, under a lease that always holds: nothing can place its shards elsewhere. Without durable storage it starts the memory-only runtime (`start_memory_only_shards`), which opens no group on a disk and refuses a durable shard. A publish that finds no group yet opens it (`serve_alone_in_memory`) rather than being refused | `publish_in_memory`'s branch without a group, for a build without the `raft` feature |
 | Brokers without a disk | A broker with a node id and no durable storage starts on the Raft engine, runs memory groups only and registers `felix.dev/node-storage=none` (#3067). The control plane places only in-memory stream shards on it, at metadata level 54 and above. It serves those as memory groups, routes a cache's shard to its group like any broker outside it, and never registers a durable stream | None |
 | Control plane | Its own step, `cluster/placement/in_memory.rs` (#3066): one owner from `choose` and no followers, kept while it is live, placed again in the same pass when it is down or gone. An owner that is up but draining, internal or outside the stream's region, or that an operator moves the shard off, is released first, and the successor is named owner only on the owner's report that it closed the shard, or once it is down. No replica report is read. Every owner change is a new assignment at the next generation | No |
 
@@ -312,8 +313,8 @@ The design, in three issues that block the deletion:
    for durable shards, and #2262 can delete `promote`, `readmit`, catch-up
    and replica reports without touching them.
 3. **Brokers without a disk (#3067, done).** A broker with a node id and no
-   `FELIX_DURABLE_STORAGE_DIR` starts on the Raft engine, runs no group and
-   registers the label `felix.dev/node-storage=none`. Placement keeps every
+   `FELIX_DURABLE_STORAGE_DIR` starts on the Raft engine, runs only memory
+   groups and registers the label `felix.dev/node-storage=none`. Placement keeps every
    durable stream shard and every cache shard off it, and moves one already
    there. It refuses a control plane that predates the label, and a control
    plane below metadata level 54 refuses it. In a Raft cluster every cache is

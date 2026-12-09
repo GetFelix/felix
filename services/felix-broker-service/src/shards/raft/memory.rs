@@ -38,6 +38,9 @@ pub(crate) struct EngineMemory {
     /// Shards released from this broker and closed here, by the release's
     /// generation. The heartbeat reports them.
     released: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+    /// Held by each feed pass and by [`Self::serve_now`], so a shard is
+    /// never opened by both at once.
+    applying: tokio::sync::Mutex<()>,
 }
 
 /// The applied entries a memory group's log keeps. Nothing reads them back:
@@ -54,6 +57,7 @@ impl EngineMemory {
             readers: std::sync::OnceLock::new(),
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
+            applying: tokio::sync::Mutex::default(),
         }
     }
 
@@ -122,6 +126,7 @@ impl EngineMemory {
     /// Bring the shards served here in line with `assignments`: every
     /// in-memory stream shard of this pass's feed.
     pub(super) async fn apply(&self, assignments: &HashMap<ShardKey, ShardAssignment>) {
+        let _applying = self.applying.lock().await;
         let mut keys: Vec<&ShardKey> = assignments.keys().collect();
         keys.sort();
         let mut closes = Vec::new();
@@ -202,6 +207,31 @@ impl EngineMemory {
             .map(|(key, assignment)| (key.clone(), assignment.generation))
             .collect();
         *self.released.lock() = released;
+    }
+
+    /// Serve `key` at `generation` now, ahead of the feed, unless it is
+    /// served already. Returns the generation it serves at, `None` if its
+    /// group did not open. For a standalone broker, whose feed would open
+    /// the same group at the same generation.
+    pub(super) async fn serve_now(
+        &self,
+        key: &ShardKey,
+        generation: u64,
+        incarnation: u64,
+    ) -> Option<u64> {
+        let _applying = self.applying.lock().await;
+        if let Some(served) = self.served.lock().get(key) {
+            return Some(served.generation);
+        }
+        self.open(
+            key,
+            Served {
+                generation,
+                incarnation,
+            },
+        )
+        .await;
+        self.served.lock().get(key).map(|served| served.generation)
     }
 
     /// Whether `key` is a shard of a stream registered here in memory, at
