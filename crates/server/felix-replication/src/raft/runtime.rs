@@ -531,6 +531,9 @@ pub struct GroupStatus {
     pub client_writes: u64,
     /// Where the membership stands against the control plane's target.
     pub membership: MembershipProgress,
+    /// The member's applied log holds the offset-rule marker: from here on
+    /// an entry that holds no record takes no offset.
+    pub offset_rule: bool,
 }
 
 /// A leader's replication to one other member of its group.

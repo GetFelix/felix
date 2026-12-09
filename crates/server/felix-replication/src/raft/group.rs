@@ -3381,6 +3381,7 @@ impl Group {
             dropped_ticks: self.dropped_ticks.load(Ordering::Relaxed),
             client_writes: self.client_writes.load(Ordering::Relaxed),
             membership: self.membership_progress(),
+            offset_rule: self.commits.borrow().switched(),
         }
     }
 
