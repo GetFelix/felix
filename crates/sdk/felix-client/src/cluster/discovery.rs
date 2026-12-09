@@ -229,8 +229,8 @@ impl Discovery {
         state.finish(snapshot);
     }
 
-    /// Ask the entry broker. `None` when it cannot say: it predates the
-    /// question, does not answer in time, or describes another width than the
+    /// Ask the entry broker. `None` when it cannot say: it does not
+    /// answer in time, or describes another width than the
     /// stream's (which is changing).
     async fn ask(&self, key: &StreamKey) -> Option<Snapshot> {
         tokio::time::timeout(ASK_TIMEOUT, self.ask_unbounded(key))
@@ -243,9 +243,6 @@ impl Discovery {
 
     async fn ask_unbounded(&self, key: &StreamKey) -> Option<Snapshot> {
         let client = Arc::clone(&*self.client.read().await);
-        if !client.supports_shard_owners() {
-            return None;
-        }
         let asked = tokio::time::timeout(
             DISCOVERY_TIMEOUT,
             client.shard_owners(&key.0, &key.1, &key.2, crate::ShardKind::Stream),

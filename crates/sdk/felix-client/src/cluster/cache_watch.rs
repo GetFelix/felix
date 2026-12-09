@@ -219,11 +219,6 @@ impl Client {
         cache: &str,
     ) -> Result<u32> {
         let ask = |client: Arc<Connection>| async move {
-            anyhow::ensure!(
-                client.supports_cache_shards(),
-                "this broker does not report cache shard counts, so the number of shards to \
-                 watch cannot be established"
-            );
             client
                 .cache_shards(tenant_id, namespace, cache)
                 .await

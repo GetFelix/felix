@@ -577,9 +577,8 @@ hand-backs or lapsed claims free room.
 `visibility_ms` is how long this poll's claims stand before the records are
 owed to the group again. Omitted or `0` is the broker's
 `FELIX_GROUP_VISIBILITY_TIMEOUT_MS`, and the broker caps it at
-`FELIX_GROUP_MAX_VISIBILITY_MS`. Only a broker that advertised
-`FEATURE_GROUP_CLAIM_CONTROL` honours it. An older one ignores the field and
-claims for its own timeout, so a client sends it only after checking the bit.
+`FELIX_GROUP_MAX_VISIBILITY_MS`. A broker with consumer groups honours it
+(`FEATURE_GROUP_CLAIM_CONTROL` is advertised with them).
 
 ### GroupRecords (server -> client)
 ```
@@ -797,9 +796,8 @@ retry without holding the record itself. Until then it keeps its place in
 flight, counted against `FELIX_GROUP_MAX_IN_FLIGHT`, and nobody holds it, so it
 cannot be extended. The redelivery counts as the next attempt as usual. The
 broker caps the delay at `FELIX_GROUP_MAX_VISIBILITY_MS`. Omitted or `0` is at
-once, so the frame is the one a nack always was. Only a broker that advertised
-`FEATURE_GROUP_CLAIM_CONTROL` honours it; an older one ignores the field and
-redelivers at once, so a client sends it only after checking the bit.
+once, so the frame is the one a nack always was. A broker with consumer groups
+honours it.
 
 `group_nack` also takes an optional `attempts`, naming the delivery being
 handed back as `attempts` does on `group_extend`. When it is set, the nack is
@@ -810,9 +808,7 @@ back from everyone. A delayed nack is not a claim, so a second nack naming the
 same delivery is refused too. Omitted or `0` hands back whatever claim stands,
 as a nack always did. Sent only to a broker that advertised
 `FEATURE_GROUP_CLAIM_CONTROL`; felix-client sends it with every nack, delayed
-or not, and so do the Python and Node bindings. A broker released before the field ignores
-it and hands back whatever claim stands, which is no worse than a nack that
-leaves it out.
+or not, and so do the Python and Node bindings.
 
 ### GroupExtend / GroupExtended
 ```

@@ -31,9 +31,8 @@ impl Connection {
     /// [`Connection::watch_cache_shard`] once per shard.
     ///
     /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_CACHE_WATCH`]: an unrecognised message type is
-    /// fatal to a broker's control loop, so probing an older broker would cost
-    /// the connection.
+    /// [`felix_wire::FEATURE_CACHE_WATCH`], which it does only with a log-backed
+    /// cache: an unrecognised message type is fatal to a broker's control loop.
     ///
     /// [`CacheWatchItem::Lagged`]: crate::CacheWatchItem::Lagged
     pub async fn watch_cache(
@@ -58,11 +57,6 @@ impl Connection {
     /// `Some(0)` rather than a silence indistinguishable from a slow key. A
     /// retained value arrives at the offset of the write that produced it;
     /// everything at [`CacheWatch::resume_offset`] or later is live.
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_CACHE_WATCH_RETAINED`]: an older watch-capable
-    /// broker would ignore the request's retained field and serve a live-only
-    /// watch — silently missing exactly the state the caller joined for.
     pub async fn watch_cache_retained(
         &self,
         tenant_id: &str,
@@ -108,14 +102,6 @@ impl Connection {
         filter: CacheWatchFilter,
         shard: Option<u32>,
     ) -> Result<CacheWatch> {
-        if !felix_wire::supports_feature(
-            self.server_features,
-            felix_wire::FEATURE_CACHE_WATCH_RETAINED,
-        ) {
-            return Err(anyhow::anyhow!(
-                "this broker does not support retained cache watch"
-            ));
-        }
         self.establish_cache_watch(tenant_id, namespace, cache, filter, shard, None, true)
             .await
     }

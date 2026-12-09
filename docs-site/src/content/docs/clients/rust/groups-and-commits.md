@@ -70,7 +70,7 @@ the stream's log at that offset, so an ordinary replay can read it.
 ### Creating, moving and deleting a group
 
 A group starts at offset 0 on its first poll unless it was created first. These
-need `FEATURE_GROUP_ADMIN` (`Connection::supports_group_admin`):
+need a broker with durable storage:
 
 ```rust
 use felix_client::StartPosition;
@@ -110,8 +110,7 @@ with `shard_unavailable` (reason `not_ready`). `Client` backs off and asks again
 under its reconnect policy; if the call still fails, nothing changed, so call it
 again.
 
-A consumer can also manage each claim itself on a broker that advertises
-`FEATURE_GROUP_CLAIM_CONTROL` (`Connection::supports_group_claim_control`):
+A consumer can also manage each claim itself:
 
 ```rust
 use std::time::Duration;
@@ -275,9 +274,8 @@ for tick in ticks {
 }
 ```
 
-A refusal comes back as an answer, not an error, and writes nothing. Both need
-`FEATURE_PUBLISH_CONDITIONAL`, and fail without sending anything against a
-broker that did not advertise it. `Client` follows the leader; neither
+A refusal comes back as an answer, not an error, and writes nothing. `Client`
+follows the leader; neither
 is forwarded between brokers. Do not resend one whose answer was lost: read
 the shard at the expected offset instead.
 

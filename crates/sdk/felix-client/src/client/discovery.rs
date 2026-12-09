@@ -38,27 +38,6 @@ impl Connection {
         felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_TOPOLOGY)
     }
 
-    /// Whether this broker answers acknowledged publishes after the write when
-    /// [`crate::ClientConfig::ack_on_commit`] asks it to.
-    pub fn supports_ack_on_commit(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_ACK_ON_COMMIT)
-    }
-
-    /// Whether this broker answers [`Connection::stream_shards`].
-    pub fn supports_stream_shards(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_STREAM_SHARDS)
-    }
-
-    /// Whether this broker answers [`Connection::cache_shards`].
-    pub fn supports_cache_shards(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_CACHE_SHARDS)
-    }
-
-    /// Whether this broker answers [`Connection::shard_owners`].
-    pub fn supports_shard_owners(&self) -> bool {
-        felix_wire::supports_feature(self.server_features, felix_wire::FEATURE_SHARD_OWNERS)
-    }
-
     /// Ask the broker which brokers a client may connect to.
     ///
     /// Returns an empty list when the cluster has told this broker of no
@@ -66,10 +45,11 @@ impl Connection {
     /// brokers do not advertise where clients reach them. That is not an error:
     /// it means discovery has nothing to add to what the caller already has.
     ///
-    /// Fails rather than returning empty when the broker predates the request.
-    /// Sending it anyway would be a protocol error the broker's control loop
-    /// treats as fatal, so the caller has to be told the difference between "no
-    /// brokers to report" and "cannot ask".
+    /// Fails rather than returning empty when the broker did not advertise
+    /// topology (it is not in a cluster). Sending the request anyway would be a
+    /// protocol error the broker's control loop treats as fatal, so the caller
+    /// has to be told the difference between "no brokers to report" and
+    /// "cannot ask".
     pub async fn topology(&self) -> Result<Vec<felix_wire::BrokerEndpoint>> {
         if !self.supports_topology() {
             anyhow::bail!("broker does not support topology discovery");
@@ -125,10 +105,6 @@ impl Connection {
     ///
     /// `0` means this broker knows nothing of the stream — which is *not* the
     /// same as one shard, and is why it is not silently rounded up.
-    ///
-    /// Fails rather than guessing when the broker predates the request, for the
-    /// same reason [`Connection::topology`] does: sending it anyway is a protocol
-    /// error the broker's control loop treats as fatal.
     pub async fn stream_shards(
         &self,
         tenant_id: &str,
@@ -155,18 +131,14 @@ impl Connection {
     /// What the broker says an acknowledged publish to `stream` means, or
     /// `None` when it does not say.
     ///
-    /// `None` means the broker predates the field (it did not advertise
-    /// [`felix_wire::FEATURE_ACK_DURABILITY`]) or does not know the stream. It
-    /// is not "no guarantee": the broker simply gave no answer.
+    /// `None` means the broker does not know the stream. It is not "no
+    /// guarantee": the broker simply gave no answer.
     ///
     /// The answer describes the broker asked, as it is configured now, and
     /// what it says about the sync policy is that broker's own. It does not
     /// promise what another broker in the cluster, or a later configuration,
     /// will do. See [`AckDurability`](felix_wire::AckDurability) for what each
     /// field does and does not guarantee.
-    ///
-    /// Fails when the broker does not report stream shard counts, since this
-    /// rides the same request.
     pub async fn stream_ack_durability(
         &self,
         tenant_id: &str,
@@ -183,9 +155,6 @@ impl Connection {
         namespace: &str,
         stream: &str,
     ) -> Result<StreamView> {
-        if !self.supports_stream_shards() {
-            anyhow::bail!("broker does not report stream shard counts");
-        }
         if tenant_id != self.auth_tenant_id {
             return Err(anyhow::anyhow!(
                 "tenant mismatch: client auth is scoped to {}",
@@ -211,12 +180,8 @@ impl Connection {
     ///
     /// A prefix watch reads one shard, so this is what a client needs before it
     /// can watch a prefix across a whole cache. `0` means this broker knows
-    /// nothing of the cache. Fails without sending anything when the broker
-    /// did not advertise [`felix_wire::FEATURE_CACHE_SHARDS`].
+    /// nothing of the cache.
     pub async fn cache_shards(&self, tenant_id: &str, namespace: &str, cache: &str) -> Result<u32> {
-        if !self.supports_cache_shards() {
-            anyhow::bail!("broker does not report cache shard counts");
-        }
         if tenant_id != self.auth_tenant_id {
             return Err(anyhow::anyhow!(
                 "tenant mismatch: client auth is scoped to {}",
@@ -285,9 +250,6 @@ impl Connection {
     /// A shard nobody can serve right now has no node id and says why in
     /// `unavailable`. The answer is a snapshot and can be stale the way a
     /// redirect can; a request sent on it is still routed correctly.
-    ///
-    /// Fails without sending anything when the broker did not advertise
-    /// [`felix_wire::FEATURE_SHARD_OWNERS`].
     pub async fn shard_owners(
         &self,
         tenant_id: &str,
@@ -295,9 +257,6 @@ impl Connection {
         name: &str,
         kind: crate::ShardKind,
     ) -> Result<Vec<crate::ShardOwner>> {
-        if !self.supports_shard_owners() {
-            anyhow::bail!("broker does not report shard owners");
-        }
         if tenant_id != self.auth_tenant_id {
             return Err(anyhow::anyhow!(
                 "tenant mismatch: client auth is scoped to {}",
