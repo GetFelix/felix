@@ -71,13 +71,13 @@ that goes to the old shard lifecycle.
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:209` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:239` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:326` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:356` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
-owner if one is known (`shards/raft/memory.rs:255` `close`,
-`shards/raft/memory.rs:341` `handoff`). A new owner starts empty.
+owner if one is known (`shards/raft/memory.rs:285` `close`,
+`shards/raft/memory.rs:371` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -124,7 +124,7 @@ lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
 (`shards/lifecycle.rs:90` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
-(`publish/route.rs:138` `looks_valid`), or wait when it is about to run
+(`publish/route.rs:146` `looks_valid`), or wait when it is about to run
 out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
 lapse (`handlers/redirect.rs:195` `lease_valid`).
 
@@ -350,10 +350,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:326` `continues_to`),
+(`shards/raft/memory.rs:356` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:127` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:132` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
