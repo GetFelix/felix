@@ -1301,7 +1301,7 @@ one record need an explicit reservation before they can use this bound.
 | `FelixRaftRestoreMarker.cfg` | `FelixRaftRestoreGap.cfg` with blank entries that take no offset and a snapshot in the copy: the point is an offset, and the cut turns it into an index | pass, with `CutEndsAtPoint` |
 | `FelixRaftRestoreMarkerCutFirst.cfg` | `index_at_point` picks the first entry at the point, cutting the blanks after it | violate `RestoresAtPoint`: a copy whose snapshot covers such a blank is refused |
 | `FelixRaftCondMarkerBatch.cfg` | `FelixRaftCondBatch.cfg` with the switch: the leader's blank, a membership entry and a blanked piece take no offset, and readers go by offset | pass |
-| `FelixRaftCondMarkerBatchPrecondition.cfg` | the same with the precondition, which compares the offset the leader's log ends at | pass |
+| `FelixRaftCondMarkerBatchPrecondition.cfg` | the same with the precondition, which compares the offset the leader's log ends at | pass. Not registered: ran past the 6 h CI job; waits for the compute on 12/21 (#3697) |
 | `FelixRaftCondMarkerPair.cfg` | one leader: a record at offset 1, then a batch of two naming 1..2 | pass |
 | `FelixRaftCondMarkerPairOffset.cfg` | the same with each piece decided by its offset alone, as `Command::blank_at` does today | violate `WholeBatchesOnly` |
 
