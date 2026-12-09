@@ -192,12 +192,13 @@ pub(crate) async fn supports(
 ) -> std::collections::BTreeMap<&'static str, bool> {
     let broker = client.client().await;
     std::collections::BTreeMap::from([
-        ("inspect", broker.supports_inspect()),
+        // Every 0.8 broker answers all but topology.
+        ("inspect", true),
         ("topology", broker.supports_topology()),
-        ("ack_on_commit", broker.supports_ack_on_commit()),
-        ("stream_shards", broker.supports_stream_shards()),
-        ("cache_shards", broker.supports_cache_shards()),
-        ("shard_owners", broker.supports_shard_owners()),
+        ("ack_on_commit", true),
+        ("stream_shards", true),
+        ("cache_shards", true),
+        ("shard_owners", true),
     ])
 }
 

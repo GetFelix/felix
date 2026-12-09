@@ -1035,14 +1035,10 @@ async fn key_names(
             ShardRouting::default(),
         );
     }
-    let learned = if client.supports_stream_shards() {
-        client
-            .stream_routing(&common.tenant, &common.namespace, stream)
-            .await
-            .ok()
-    } else {
-        None
-    };
+    let learned = client
+        .stream_routing(&common.tenant, &common.namespace, stream)
+        .await
+        .ok();
     if let (Some(given), Some((asked, _))) = (opts.shards, learned)
         && given != asked
     {
