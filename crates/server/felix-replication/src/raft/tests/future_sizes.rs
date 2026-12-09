@@ -11,13 +11,7 @@ fn size5<A, B, C, D, E, R>(_: impl Fn(A, B, C, D, E) -> R) -> usize {
     std::mem::size_of::<R>()
 }
 
-#[cfg(not(feature = "testing"))]
 fn size8<A, B, C, D, E, F, G, H, R>(_: impl Fn(A, B, C, D, E, F, G, H) -> R) -> usize {
-    std::mem::size_of::<R>()
-}
-
-#[cfg(feature = "testing")]
-fn size8<A, B, C, D, E, F, G, H, I, R>(_: impl Fn(A, B, C, D, E, F, G, H, I) -> R) -> usize {
     std::mem::size_of::<R>()
 }
 

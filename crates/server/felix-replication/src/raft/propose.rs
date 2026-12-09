@@ -732,7 +732,6 @@ pub(crate) async fn run(
     lease: Lease,
     mut stamper: Option<Stamper>,
     log: FrameStore,
-    #[cfg(feature = "testing")] shard: Arc<crate::ShardKey>,
 ) {
     let mut held = None;
     loop {
@@ -813,7 +812,7 @@ pub(crate) async fn run(
             drop(stamper.gate.shut.lock().await);
         }
         #[cfg(feature = "testing")]
-        if until_stopped(super::write_hold::until_released(&shard), &stop)
+        if until_stopped(super::write_hold::until_released(&pace.shard), &stop)
             .await
             .is_none()
         {
