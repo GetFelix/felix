@@ -439,16 +439,25 @@ impl StreamEngine {
         }
     }
 
-    /// On a standalone broker, open the memory group of `key` now if its
-    /// stream is registered here in memory and no group serves it yet, and
-    /// return its generation. `None` on any other broker, or when no group
-    /// serves it.
-    pub(crate) async fn serve_alone_in_memory(&self, key: &ShardKey) -> Option<u64> {
+    /// [`Self::standalone_dispatch`] for a write: an in-memory stream
+    /// registered since the feed's last pass has its memory group opened
+    /// here, so its first write is served rather than refused. Every
+    /// front-end's standalone write goes through this.
+    pub(crate) async fn standalone_dispatch_write(
+        &self,
+        key: &ShardKey,
+    ) -> Option<super::routing::Dispatch> {
         if self.serving().is_some() {
             return None;
         }
+        if let Some(dispatch) = self.standalone_dispatch(key) {
+            return Some(dispatch);
+        }
         #[cfg(feature = "raft")]
-        return self.raft.get()?.serve_alone_in_memory(key).await;
+        {
+            let generation = self.raft.get()?.serve_alone_in_memory(key).await?;
+            Some(super::routing::Dispatch::Local { generation })
+        }
         #[cfg(not(feature = "raft"))]
         {
             let _ = key;

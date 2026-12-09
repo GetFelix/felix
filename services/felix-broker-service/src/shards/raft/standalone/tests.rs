@@ -238,7 +238,7 @@ async fn a_standalone_in_memory_shard_runs_as_a_memory_group() {
     assert_eq!(
         dispatch(None, &engine, &scratch),
         Dispatch::Local {
-            generation: ALONE_GENERATION
+            generation: alone_memory_generation(0)
         }
     );
     assert!(
@@ -308,6 +308,205 @@ async fn a_broker_without_a_disk_runs_only_memory_groups() {
         "the write bypassed the memory group"
     );
     stop.cancel();
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// A standalone broker without a disk, with `scratch` registered in memory
+/// at `incarnation`, set up as [`run`] sets it up but with no feed running:
+/// the test runs each pass with [`RaftShards::feed_memory_alone`].
+async fn alone_in_memory(incarnation: u64) -> (Arc<Broker>, Arc<RaftShards>, Arc<StreamEngine>) {
+    let broker = Arc::new(Broker::new(felix_storage::EphemeralCache::new().into()));
+    broker.register_tenant("t1").await.expect("tenant");
+    broker.register_namespace("t1", "ns").await.expect("ns");
+    register_scratch(&broker, incarnation).await;
+    let runtime =
+        GroupRuntime::start(LOCAL_MEMBER, Default::default(), Arc::new(NoPeers)).expect("runtime");
+    let shards = RaftShards::new(
+        Arc::clone(&broker),
+        runtime,
+        LOCAL_MEMBER.to_string(),
+        Arc::new(fleet_of_one()),
+    );
+    shards.alone.store(true, Ordering::Release);
+    shards.memory.follow_lease(Arc::new(AlwaysHeld));
+    let engine = Arc::new(StreamEngine::default());
+    engine.set_raft(Arc::clone(&shards));
+    (broker, shards, engine)
+}
+
+async fn register_scratch(broker: &Broker, incarnation: u64) {
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "scratch",
+            felix_broker::StreamMetadata {
+                durable: false,
+                incarnation,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("scratch");
+}
+
+/// Publish `payloads` to `scratch` as an in-process client does, and wait
+/// for the acknowledgement.
+async fn publish_scratch(broker: &Broker, engine: &StreamEngine, payloads: &[&'static [u8]]) {
+    use crate::serving::direct_publish::{Resolution, publish_direct, resolve_publish};
+    let Ok(Resolution::Local(target)) = resolve_publish(
+        broker,
+        None,
+        None,
+        Some(engine),
+        "t1",
+        "ns",
+        "scratch",
+        None,
+        None,
+    )
+    .await
+    else {
+        panic!("scratch is served here");
+    };
+    assert!(target.shard.is_some(), "written beside the memory group");
+    let payloads: Vec<_> = payloads
+        .iter()
+        .map(|p| bytes::Bytes::from_static(p))
+        .collect();
+    publish_direct(
+        broker,
+        None,
+        engine,
+        target,
+        &payloads,
+        None,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("acknowledged");
+}
+
+/// What `scratch`'s ring holds: each record's offset and payload.
+async fn scratch_ring(broker: &Broker) -> Vec<(u64, bytes::Bytes)> {
+    broker
+        .subscribe_from(
+            "t1",
+            "ns",
+            "scratch",
+            0,
+            felix_broker::StartPosition::Earliest,
+        )
+        .await
+        .expect("subscribed")
+        .backlog
+        .into_iter()
+        .map(|record| (record.offset, record.payload))
+        .collect()
+}
+
+/// **A stream deleted and created again between two feed passes keeps
+/// every record acknowledged to the new incarnation**, at offsets that only
+/// grow. The delete closes the old incarnation's group at once, so the next
+/// pass has nothing of the old one left to close, and a write to the new
+/// one opens its own group.
+#[tokio::test]
+async fn a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass() {
+    let (broker, shards, engine) = alone_in_memory(1).await;
+    assert!(shards.feed_memory_alone().await);
+    let scratch = key("scratch", 0);
+    publish_scratch(&broker, &engine, &[b"old"]).await;
+
+    // Deleted and created again inside one pass.
+    assert!(
+        broker
+            .delete_stream_through("t1", "ns", "scratch", 1)
+            .await
+            .expect("deleted")
+    );
+    register_scratch(&broker, 2).await;
+    publish_scratch(&broker, &engine, &[b"a", b"b"]).await;
+    let mut live = broker
+        .subscribe_from(
+            "t1",
+            "ns",
+            "scratch",
+            0,
+            felix_broker::StartPosition::Latest,
+        )
+        .await
+        .expect("subscribed")
+        .subscription;
+
+    assert!(shards.feed_memory_alone().await);
+    assert_eq!(
+        engine.standalone_dispatch(&scratch),
+        Some(Dispatch::Local {
+            generation: alone_memory_generation(2)
+        })
+    );
+    publish_scratch(&broker, &engine, &[b"c"]).await;
+    let delivered = tokio::time::timeout(Duration::from_secs(5), live.recv())
+        .await
+        .expect("delivered");
+    assert_eq!(
+        delivered.as_deref(),
+        Some(&b"c"[..]),
+        "the subscriber was ended"
+    );
+    let b = |payload: &'static [u8]| bytes::Bytes::from_static(payload);
+    assert_eq!(
+        scratch_ring(&broker).await,
+        vec![(0, b(b"a")), (1, b(b"b")), (2, b(b"c"))],
+        "a record acknowledged to the new incarnation was lost, or its offset used again"
+    );
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **A write routed to a deleted incarnation's group is refused by the
+/// next one's**, rather than landing in the new stream.
+#[tokio::test]
+async fn a_write_routed_before_a_recreate_is_refused_after_it() {
+    let (broker, shards, engine) = alone_in_memory(1).await;
+    assert!(shards.feed_memory_alone().await);
+    let scratch = key("scratch", 0);
+    let Some(Dispatch::Local { generation: stale }) = engine.standalone_dispatch(&scratch) else {
+        panic!("scratch is served here");
+    };
+    broker
+        .delete_stream_through("t1", "ns", "scratch", 1)
+        .await
+        .expect("deleted");
+    register_scratch(&broker, 2).await;
+    publish_scratch(&broker, &engine, &[b"new"]).await;
+
+    let written = engine
+        .write_in_memory(
+            Some(&scratch),
+            stale,
+            &[bytes::Bytes::from_static(b"stale")],
+            None,
+        )
+        .await;
+    assert!(written.is_err(), "a stale route was written");
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **Every front-end's standalone write opens the memory group of a new
+/// in-memory stream**: the shared write dispatch answers at the group's
+/// generation instead of the groupless default.
+#[tokio::test]
+async fn a_standalone_write_dispatch_opens_the_group() {
+    let (_broker, shards, engine) = alone_in_memory(3).await;
+    let scratch = key("scratch", 0);
+    assert!(!shards.memory().serves(&scratch));
+    assert_eq!(
+        crate::shards::routing::dispatch_write(None, &engine, &scratch).await,
+        Dispatch::Local {
+            generation: alone_memory_generation(3)
+        }
+    );
+    assert!(shards.memory().serves(&scratch));
     EngineShards::shutdown(&*shards).await;
 }
 

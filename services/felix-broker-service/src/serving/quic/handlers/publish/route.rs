@@ -118,7 +118,7 @@ pub(crate) async fn resolve_route(
         // A standalone broker's durable shard is a Raft group of one, written
         // at the term it leads, and its in-memory shard a memory group.
         // Nothing else answers for them.
-        match engine.standalone_dispatch(key) {
+        match engine.standalone_dispatch_write(key).await {
             Some(Dispatch::Local { generation: term }) => generation = term,
             Some(Dispatch::Unavailable(reason)) => {
                 count_publish("unroutable");
@@ -127,14 +127,7 @@ pub(crate) async fn resolve_route(
                     reason.to_string(),
                 ));
             }
-            Some(Dispatch::Forward { .. }) => {}
-            // An in-memory stream registered since the feed's last pass: its
-            // group opens here rather than the publish being refused.
-            None => {
-                if let Some(at) = engine.serve_alone_in_memory(key).await {
-                    generation = at;
-                }
-            }
+            Some(Dispatch::Forward { .. }) | None => {}
         }
     }
 

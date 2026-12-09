@@ -64,20 +64,20 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1019` `durable_rf`,
 `shards/raft.rs:1038` `Durable`), and `take` skips it
 (`shards/raft.rs:1686` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1128` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1131` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
 `shards/raft/memory.rs`) served a shard when the assignment names this broker
 as leader, the shard is not draining, and the stream is registered here in
 memory at the assignment's incarnation
-(`shards/raft/memory.rs:239` `in_memory_at`). It opened the shard's write
+(`shards/raft/memory.rs:314` `in_memory_at`). It opened the shard's write
 fence at the assigned generation. The next generation on the same owner
-carries on with what it holds (`shards/raft/memory.rs:356` `continues_to`);
+carries on with what it holds (`shards/raft/memory.rs:431` `continues_to`);
 any other change closes the shard, waits up to `QUIESCE_BOUND` for writes in
 flight, and ends every reader with the generation it moved at and the next
-owner if one is known (`shards/raft/memory.rs:285` `close`,
-`shards/raft/memory.rs:371` `handoff`). A new owner starts empty.
+owner if one is known (`shards/raft/memory.rs:360` `close`,
+`shards/raft/memory.rs:446` `handoff`). A new owner starts empty.
 
 ### Writing
 
@@ -124,7 +124,7 @@ lapse, `watch_leadership` ends the readers of every shard the lifecycle holds
 and every shard the engine serves in memory
 (`shards/lifecycle.rs:90` `watch_leadership`). Publishes are also shed at
 admission when the lease looks lapsed
-(`publish/route.rs:146` `looks_valid`), or wait when it is about to run
+(`publish/route.rs:139` `looks_valid`), or wait when it is about to run
 out (`handlers/publish.rs:248` `must_wait_for_write`). Reads are refused on a
 lapse (`handlers/redirect.rs:195` `lease_valid`).
 
@@ -350,10 +350,10 @@ monotonic per-shard number the control plane writes now.
 
 The same owner at the next generation keeps its group and raises the
 generation it reports and admits at, as `continues_to` keeps the shard
-(`shards/raft/memory.rs:356` `continues_to`),
+(`shards/raft/memory.rs:431` `continues_to`),
 unless that generation is a release (see "Moving a live owner's shard"). Any
 other generation change on the same broker closes the group and opens a new,
-empty one, as `apply` does (`shards/raft/memory.rs:132` `closes`). A
+empty one, as `apply` does (`shards/raft/memory.rs:150` `closes`). A
 restart that the control plane did not see reopens at the same generation, as
 today.
 
@@ -611,13 +611,28 @@ group and drops any durable shard with an error, since no root ever opens.
 A standalone broker with a disk serves its in-memory shards the same way
 beside its durable groups. Its groups read a lease that always holds
 (`AlwaysHeld`): nothing places a standalone broker's shards anywhere else,
-so there is no second owner to fence. Every assignment is at generation 1.
+so there is no second owner to fence. A durable shard's assignment is at
+generation 1, and a memory group's at its stream's incarnation plus one
+(`alone_memory_generation`), so a write routed to a deleted incarnation's
+group is refused by the next one's.
 
 The feed opens a new stream's group within a pass, 50 ms after the catalog
-changes. A publish that arrives first opens it itself
-(`serve_alone_in_memory`), under the same lock as the feed, so the first
-write to a new stream is served rather than refused
-(`the_first_write_to_an_in_memory_stream_opens_its_group`). A broker built
+changes. A write that arrives first opens it itself, from the write dispatch
+every front-end shares (`standalone_dispatch_write`), under the same lock as
+the feed, so the first write to a new stream is served rather than refused
+(`the_first_write_to_an_in_memory_stream_opens_its_group`). The feed reads
+the catalog under that lock too, so a pass never closes a group a write
+opened for a stream newer than the pass's read.
+
+Deleting a stream, or registering a later incarnation over it, closes its
+memory groups at once (`close_through` in `shards/raft/memory.rs`), before
+the next incarnation can register. A standalone broker has no control plane
+to move the shard, so nothing else would close the old group before the
+feed's next pass, and a write to the new incarnation meanwhile would pass
+through the old group and be dropped when the pass closed it
+(`a_recreated_stream_keeps_what_it_acknowledged_before_the_next_pass`). The
+delete has already ended the old incarnation's subscribers; the new one
+starts empty at offset 0. A broker built
 without the `raft` feature has no groups and keeps the old in-memory path.
 
 ## Cost
@@ -915,8 +930,8 @@ memory groups. The fast path for durable RF 1 shards is #3482's own question.
 
 Settled with the memory-only runtime: a standalone broker's in-memory
 stream moves too, before the deletion rather than after it, so the deletion
-has one in-memory publish path to keep. Its lease always holds and its
-generation is fixed at 1.
+has one in-memory publish path to keep. Its lease always holds, and its
+generation changes only with the stream's incarnation.
 
 Settled after PR 3 measured it: an idle memory group costs about 72 KB, mostly
 openraft's tasks and channels, and that cost is accepted. The 32 KiB

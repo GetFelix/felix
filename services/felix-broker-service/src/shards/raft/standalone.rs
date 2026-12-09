@@ -42,9 +42,16 @@ const IDLE_PASS: Duration = Duration::from_secs(5);
 /// shard is not yet led.
 const BUSY_PASS: Duration = Duration::from_millis(50);
 
-/// The generation every standalone assignment is at. No control plane ever
-/// places a shard anywhere else, so it never changes.
+/// The generation every standalone durable assignment is at. No control
+/// plane ever places a shard anywhere else, so it never changes.
 const ALONE_GENERATION: u64 = 1;
+
+/// The generation a standalone memory group serves `incarnation` at. One
+/// per incarnation, so a write routed to a deleted incarnation's group is
+/// refused by the next one's rather than landing in it.
+pub(crate) fn alone_memory_generation(incarnation: u64) -> u64 {
+    incarnation.saturating_add(1)
+}
 
 /// Whether a standalone broker has a data root for durable groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +157,7 @@ impl RaftShards {
 
     /// Every shard of every in-memory stream registered here, each served as
     /// a memory group led by this broker alone.
-    pub(crate) async fn standalone_memory_assignments(&self) -> HashMap<ShardKey, ShardAssignment> {
+    async fn standalone_memory_assignments(&self) -> HashMap<ShardKey, ShardAssignment> {
         let mut all = HashMap::default();
         for tenant in self.broker.tenant_ids().await {
             for (namespace, stream, metadata) in self.broker.tenant_streams(&tenant).await {
@@ -165,11 +172,24 @@ impl RaftShards {
                         shard,
                         kind: ShardKind::Stream,
                     };
-                    all.insert(key.clone(), alone(key, metadata.incarnation, None));
+                    let mut assignment = alone(key.clone(), metadata.incarnation, None);
+                    assignment.generation = alone_memory_generation(metadata.incarnation);
+                    all.insert(key, assignment);
                 }
             }
         }
         all
+    }
+
+    /// One pass of the standalone feed over the in-memory streams: serve
+    /// each shard as a memory group. True once every one is served. The
+    /// assignments are read under the lock an on-demand open takes, so a
+    /// pass never closes a group opened for a stream newer than its read.
+    pub(crate) async fn feed_memory_alone(&self) -> bool {
+        let applying = self.memory.lock_applying().await;
+        let memory = self.standalone_memory_assignments().await;
+        self.memory.apply_locked(&memory, &applying).await;
+        memory.keys().all(|key| self.memory.serves(key))
     }
 
     /// Open `key`'s memory group now, on a standalone broker, if its stream
@@ -181,14 +201,7 @@ impl RaftShards {
         if key.kind != ShardKind::Stream {
             return None;
         }
-        let metadata = self
-            .broker
-            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
-            .await
-            .filter(|metadata| !metadata.durable && key.shard < metadata.shards.max(1))?;
-        self.memory
-            .serve_now(key, ALONE_GENERATION, metadata.incarnation)
-            .await
+        self.memory.serve_now(key, alone_memory_generation).await
     }
 
     /// Re-form the group of one in `dir` if a relaxed crash rotated its
@@ -304,9 +317,8 @@ pub(crate) async fn run(
             let fed: Vec<ShardKey> = assignments.keys().cloned().collect();
             shards.take(&mut assignments).await;
             shards.answered(Some(tokio::time::Instant::now()), None);
-            let memory = shards.standalone_memory_assignments().await;
-            shards.memory.apply(&memory).await;
-            settled = shards.all_led(&fed) && memory.keys().all(|key| shards.memory.serves(key));
+            let memory_served = shards.feed_memory_alone().await;
+            settled = shards.all_led(&fed) && memory_served;
         }
         tokio::select! {
             () = stop.cancelled() => return,
