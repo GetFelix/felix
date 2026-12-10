@@ -326,7 +326,9 @@ The two sides use different loadgens: head's ingest runs a `learn_owners` warm-u
 Failover, MQTT, resume and follower tail cannot run against v0.7.3 (its loadgen lacks the
 scenarios), so they ran on Raft only. The failover loadgen number (first ack after the kill, 0.06 to 1.4 ms) is the gap to the next ack on any shard, not a leader election time, so it is not reported; the raw JSON is in `loadgen-json/`. `rf3-mqtt-tail` did not measure on Raft in any round, and
 `rf3-idle-tput` did not measure on v0.7.3 in any round (its loadgen reported no publish for 30 s with 2,000 idle groups beside it; cause not determined, and v0.7.3's loadgen has no retry for shards still opening). The periodic-fsync RF 3 batched cells are a repeatable gap in all four
-rounds, not noise; their root cause is not measured here.
+rounds, not noise; their root cause is not measured here. The fanout delivery p99 is not a
+delivery-path regression: the cell overloads both engines, and below saturation Raft's delivery
+p99 is lower than v0.7.3's (`docs/perf-investigation-fanout-p99.md`, #3688).
 
 Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size):
 
