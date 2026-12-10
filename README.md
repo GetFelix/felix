@@ -94,6 +94,9 @@ Two processes run a cluster: brokers, which hold the data and serve clients over
 QUIC, and a control plane, which holds the metadata and decides which broker
 leads each shard. [ARCHITECTURE.md](ARCHITECTURE.md) maps the code: what each
 crate is, where things live, and the invariants that hold across them.
+[An interactive 3D map](https://www.celesketch.com/p/dzthbpxkq4ggimzkad83e89a7e1b4c23)
+follows a publish from the client front ends through the broker, Raft replication and
+storage to fanout.
 
 Pub/sub data flow (happy path):
 - Client opens a bidirectional control stream to publish/subscribe and receive acks.
