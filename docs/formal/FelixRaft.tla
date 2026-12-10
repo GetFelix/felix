@@ -998,4 +998,30 @@ NeverZeroBlank ==
     ~\E k \in 2..Len(committed) :
         committed[k - 1].e.kind = "blank" /\ EOff(committed[k].e, k) = EOff(committed[k - 1].e, k - 1)
 
+----------------------------------------------------------------------------
+\* Scope for FelixRaftMarkerSnapNextIsLast.cfg, whose full search runs past
+\* CI's hour. Each bound keeps the shape of the bug it must find: one marker,
+\* written before any record; the first record snapshotted before a second
+\* is written; and the second term stood for only by a broker whose log
+\* starts past that snapshot.
+
+\* The terms of the markers still in some log.
+MarkerTerms ==
+    UNION {{EntryAt(s, k).term : k \in {k \in (base[s].idx + 1)..LastIdx(s) :
+                                          EntryAt(s, k).kind = "marker"}} : s \in Servers}
+
+OneMarkerTerm == Cardinality(MarkerTerms) <= 1
+
+\* A record is written only once a marker is, and no new marker after one.
+MarkerBeforeRecords ==
+    /\ used'.writes = used.writes \/ MarkerTerms # {}
+    /\ used.writes = 0 \/ MarkerTerms' \subseteq MarkerTerms
+
+SecondWriteAfterSnapshot == used.writes <= 1 \/ used.snaps >= 1
+
+\* Only a broker whose log starts past a snapshot, purged or installed,
+\* stands in the second term.
+SecondTermByInstaller ==
+    \A s \in Servers : role[s] = "candidate" /\ vote[s].term = 2 => base[s].idx > 0
+
 =============================================================================

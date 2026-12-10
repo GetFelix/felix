@@ -1248,8 +1248,9 @@ weights=(
   # gets a job of its own up to the runner's six hours.
   "FelixRaftMarker 172"
   "FelixRaftMarkerTwoWrites 10"
+  # Bounded to the bug's shape: 2.7M distinct, 2.5 min on four local cores.
+  "FelixRaftMarkerSnapNextIsLast 4"
   # Guesses until a run measures them.
-  "FelixRaftMarkerSnapNextIsLast 20"
   "FelixRaftCondMarkerPreconditionRetry 10"
 )
 
