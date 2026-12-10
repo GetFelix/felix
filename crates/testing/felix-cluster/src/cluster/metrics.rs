@@ -410,7 +410,11 @@ impl Cluster {
     ) -> Vec<(String, felix_wire::InspectedRaft)> {
         let mut members = Vec::new();
         for id in self.node_ids() {
-            let Some(node) = self.node(&id) else { continue };
+            // A connect to a stopped broker takes seconds to fail, long enough
+            // for a check with a bound to miss an election that already ran.
+            let Some(node) = self.node(&id).filter(|node| node.is_running()) else {
+                continue;
+            };
             let Ok(client) =
                 crate::client::connect(node.client_addr, &self.tenant_id, &self.inspector_token())
                     .await
