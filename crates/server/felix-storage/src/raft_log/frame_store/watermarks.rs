@@ -1,7 +1,20 @@
 //! The durable and committed watermarks of a [`FrameStore`], and the
 //! commit file the committed one is saved in.
 
-use super::*;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tokio::sync::watch;
+
+use super::{FrameStore, Inner};
+use crate::disk_log::COMMIT_PERSIST_INTERVAL;
+use crate::log::Offset;
+use crate::raft_log::frame_log::FrameLog;
+use crate::raft_log::purged;
+use crate::raft_log::store::RaftStore;
+use crate::{Result, StorageError};
 
 /// The file the commit id is kept in.
 pub(crate) const COMMITTED_FILE: &str = "raft-committed";
@@ -9,22 +22,236 @@ pub(crate) const COMMITTED_FILE: &str = "raft-committed";
 /// Everything below `through` is on disk. `stopped` is set once the log is
 /// poisoned or closed, so waiters stop waiting.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Durable {
-    pub(super) through: Offset,
-    pub(super) stopped: bool,
-    /// [`Inner::bytes_written`] as of the last sync that raised `through`.
-    pub(super) bytes: u64,
+struct Durable {
+    through: Offset,
+    stopped: bool,
+    /// The bytes written as of the last sync that raised `through`.
+    bytes: u64,
+}
+
+/// How far syncs have made the log durable, which only a cut lowers, and
+/// whether the log stopped. Waiters watch it.
+pub(super) struct DurableMark {
+    state: watch::Sender<Durable>,
+    /// [`Durable::bytes`], read without the watch's lock.
+    bytes: AtomicU64,
+}
+
+impl DurableMark {
+    /// A mark at `through`: the open synced what it found.
+    pub(super) fn new(through: u64) -> Self {
+        Self {
+            state: watch::Sender::new(Durable {
+                through,
+                stopped: false,
+                bytes: 0,
+            }),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Every entry below this index survives a crash.
+    pub(super) fn through(&self) -> u64 {
+        self.state.borrow().through
+    }
+
+    /// The bytes written as of the last sync that covered any. Relaxed: for
+    /// a backlog estimate, not an ordering.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn covers(&self, target: u64) -> bool {
+        self.through() >= target
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.state.borrow().stopped
+    }
+
+    /// Wake every waiter, to find the log stopped.
+    pub(super) fn stop(&self) {
+        self.state.send_modify(|durable| durable.stopped = true);
+    }
+
+    /// A sync that began with the log's next index at `through` and `bytes`
+    /// written returned. Returns how many more bytes it made durable.
+    pub(super) fn synced(&self, through: u64, bytes: u64) -> u64 {
+        let mut covered = 0;
+        self.state.send_if_modified(|durable| {
+            let raised = through > durable.through || bytes > durable.bytes;
+            covered = bytes.saturating_sub(durable.bytes);
+            durable.through = durable.through.max(through);
+            durable.bytes = durable.bytes.max(bytes);
+            self.bytes.store(durable.bytes, Ordering::Release);
+            raised
+        });
+        covered
+    }
+
+    /// A cut left the log ending at `tail`: nothing past it is durable.
+    pub(super) fn lower_to(&self, tail: u64) {
+        self.state
+            .send_modify(|durable| durable.through = durable.through.min(tail));
+    }
+
+    /// A reset left nothing below `base`, so nothing there is owed.
+    pub(super) fn raise_to(&self, base: u64) {
+        self.state
+            .send_modify(|durable| durable.through = durable.through.max(base));
+    }
+
+    /// Wait until the mark covers `target` or the log stops.
+    pub(super) async fn wait_for(&self, target: u64) {
+        let mut durable = self.state.subscribe();
+        let _ = durable
+            .wait_for(|durable| durable.through >= target || durable.stopped)
+            .await;
+    }
+
+    /// Wait until the log stops.
+    pub(super) async fn wait_stopped(&self) {
+        let mut durable = self.state.subscribe();
+        let _ = durable.wait_for(|durable| durable.stopped).await;
+    }
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Committed {
+struct Committed {
     /// One past the committed index, and its generation.
-    pub(super) offset: Offset,
-    pub(super) generation: u64,
+    offset: Offset,
+    generation: u64,
     /// When the id was last written to disk.
-    pub(super) saved_at: Option<tokio::time::Instant>,
+    saved_at: Option<tokio::time::Instant>,
     /// What was last written.
-    pub(super) on_disk: (Offset, u64),
+    on_disk: (Offset, u64),
+}
+
+/// The commit id in memory and what the commit file holds. A save raises
+/// it in memory at once; the file follows, at most once per
+/// [`COMMIT_PERSIST_INTERVAL`].
+pub(super) struct CommitMark {
+    state: parking_lot::Mutex<Committed>,
+    /// Held across each write of the commit file, so the last one to land
+    /// is of the newest id. `state` is never held across one: every save
+    /// and read takes it.
+    write: parking_lot::Mutex<()>,
+    /// A write of the commit id waits for its interval.
+    trailing: AtomicBool,
+}
+
+impl CommitMark {
+    /// A mark at `saved`, which the commit file holds.
+    pub(super) fn new(saved: (Offset, u64)) -> Self {
+        Self {
+            state: parking_lot::Mutex::new(Committed {
+                offset: saved.0,
+                generation: saved.1,
+                saved_at: None,
+                on_disk: saved,
+            }),
+            write: parking_lot::Mutex::new(()),
+            trailing: AtomicBool::new(false),
+        }
+    }
+
+    /// One past the committed index, and its generation.
+    pub(super) fn get(&self) -> (Offset, u64) {
+        let committed = self.state.lock();
+        (committed.offset, committed.generation)
+    }
+
+    /// One past the committed index.
+    pub(super) fn offset(&self) -> Offset {
+        self.state.lock().offset
+    }
+
+    /// One past the committed index the file holds, capped at the one in
+    /// memory: what a restart reads back.
+    pub(super) fn saved_next_index(&self) -> u64 {
+        let committed = self.state.lock();
+        committed.on_disk.0.min(committed.offset)
+    }
+
+    /// Raise the commit to `offset`, written by `generation`. `None` when
+    /// that is no raise; otherwise whether the interval since the last
+    /// write has passed, so the caller writes it now rather than later.
+    pub(super) fn raise(&self, offset: Offset, generation: u64) -> Option<bool> {
+        let mut committed = self.state.lock();
+        if offset <= committed.offset {
+            return None;
+        }
+        committed.offset = offset;
+        committed.generation = generation;
+        let due = committed
+            .saved_at
+            .is_none_or(|at| at.elapsed() >= COMMIT_PERSIST_INTERVAL);
+        if due {
+            committed.saved_at = Some(tokio::time::Instant::now());
+        }
+        Some(due)
+    }
+
+    /// Write the commit id as it stands through `store`, if the file holds
+    /// another.
+    pub(super) fn persist(&self, store: impl FnOnce((Offset, u64)) -> Result<()>) -> Result<()> {
+        let _writing = self.write.lock();
+        let (now, on_disk) = {
+            let committed = self.state.lock();
+            ((committed.offset, committed.generation), committed.on_disk)
+        };
+        if on_disk != now {
+            store(now)?;
+            self.state.lock().on_disk = now;
+        }
+        Ok(())
+    }
+
+    /// Set the commit to `id`, below the one in memory or not, writing it
+    /// through `store` first if the file holds another.
+    pub(super) fn reset(
+        &self,
+        id: (Offset, u64),
+        store: impl FnOnce((Offset, u64)) -> Result<()>,
+    ) -> Result<()> {
+        let _writing = self.write.lock();
+        if self.state.lock().on_disk != id {
+            store(id)?;
+        }
+        let mut committed = self.state.lock();
+        committed.on_disk = id;
+        (committed.offset, committed.generation) = id;
+        Ok(())
+    }
+
+    /// Note a write that the interval held back has landed.
+    pub(super) fn saved_now(&self) {
+        self.state.lock().saved_at = Some(tokio::time::Instant::now());
+    }
+
+    /// Arm the trailing write. False when one is armed already.
+    pub(super) fn arm_trailing(&self) -> bool {
+        !self.trailing.swap(true, Ordering::AcqRel)
+    }
+
+    /// Disarm it, before the write, so a commit that lands during the write
+    /// arms another.
+    pub(super) fn disarm_trailing(&self) {
+        self.trailing.store(false, Ordering::Release);
+    }
+
+    /// Whether the file holds the id in memory.
+    #[cfg(test)]
+    pub(super) fn is_written(&self) -> bool {
+        let committed = self.state.lock();
+        committed.on_disk == (committed.offset, committed.generation)
+    }
+
+    /// Move the commit in memory and leave the file.
+    #[cfg(test)]
+    pub(super) fn move_offset(&self, offset: Offset) {
+        self.state.lock().offset = offset;
+    }
 }
 
 impl FrameStore {
@@ -38,9 +265,7 @@ impl FrameStore {
     pub fn committed_offset(&self) -> Offset {
         self.inner.next_offset_at(self.committed_next_index())
     }
-}
 
-impl FrameStore {
     /// Wait until the commit file holds the id in memory: `save_committed`
     /// writes it behind the call. Panics after ten seconds of wall time
     /// (paused test time would race past a write on the blocking pool), so
@@ -48,13 +273,7 @@ impl FrameStore {
     #[cfg(test)]
     pub(crate) async fn commit_written(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            {
-                let committed = self.inner.committed.lock();
-                if committed.on_disk == (committed.offset, committed.generation) {
-                    return;
-                }
-            }
+        while !self.inner.committed.is_written() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "{}: the commit was never written",
@@ -68,15 +287,14 @@ impl FrameStore {
     /// nothing outside a test can do.
     #[cfg(test)]
     pub(crate) fn move_commit_offset_for_tests(&self, offset: Offset) {
-        self.inner.committed.lock().offset = offset;
+        self.inner.committed.move_offset(offset);
     }
 
     /// One past the committed index the commit file holds: what a restart
     /// reads back. At or below [`Self::committed_next_index`], which is
     /// saved behind the caller.
     pub fn saved_committed_next_index(&self) -> u64 {
-        let committed = self.inner.committed.lock();
-        committed.on_disk.0.min(committed.offset)
+        self.inner.committed.saved_next_index()
     }
 
     /// The offset form of [`Self::saved_committed_next_index`].
@@ -86,7 +304,7 @@ impl FrameStore {
 
     /// Every entry below this index survives a crash.
     pub fn durable_next_index(&self) -> u64 {
-        self.inner.durable.borrow().through
+        self.inner.durable.through()
     }
 
     /// Everything below this offset survives a crash.
@@ -98,23 +316,16 @@ impl FrameStore {
 impl Inner {
     /// Write the commit id as it stands, if the file holds another.
     pub(super) fn persist_commit(&self) -> Result<()> {
-        let _writing = self.commit_write.lock();
-        let (now, on_disk) = {
-            let committed = self.committed.lock();
-            ((committed.offset, committed.generation), committed.on_disk)
-        };
-        if on_disk != now {
+        self.committed.persist(|(offset, generation)| {
             self.poison_on_sync_failure(
                 "the commit file",
-                store_committed(&self.dir, now.0, now.1),
-            )?;
-            self.committed.lock().on_disk = now;
-        }
-        Ok(())
+                store_committed(&self.dir, offset, generation),
+            )
+        })
     }
 
     pub(super) fn synced_now(&self, target: Offset) -> Option<Result<()>> {
-        if self.durable.borrow().through >= target {
+        if self.durable.covers(target) {
             return Some(Ok(()));
         }
         self.check_usable().err().map(Err)
@@ -142,7 +353,7 @@ impl FrameStore {
     /// A commit the interval held back is written once it passes, so a
     /// group that goes quiet leaves the file at its last commit.
     pub(super) fn write_commit_later(&self) {
-        if self.inner.commit_trailing.swap(true, Ordering::AcqRel) {
+        if !self.inner.committed.arm_trailing() {
             return;
         }
         let inner = Arc::downgrade(&self.inner);
@@ -151,15 +362,13 @@ impl FrameStore {
             let Some(inner) = inner.upgrade() else {
                 return;
             };
-            // Before the write, so a commit that lands during it schedules
-            // another.
-            inner.commit_trailing.store(false, Ordering::Release);
+            inner.committed.disarm_trailing();
             let store = FrameStore { inner };
             let _ = store
                 .blocking(|inner| {
                     let _fence = inner.fenced()?;
                     inner.persist_commit()?;
-                    inner.committed.lock().saved_at = Some(tokio::time::Instant::now());
+                    inner.committed.saved_now();
                     Ok(())
                 })
                 .await;
@@ -168,18 +377,8 @@ impl FrameStore {
 
     /// Wait for a sync someone else starts.
     pub(super) async fn wait_durable(&self, target: Offset) -> Result<()> {
-        let mut durable = self.inner.durable.subscribe();
-        let _ = durable
-            .wait_for(|durable| durable.through >= target || durable.stopped)
-            .await;
+        self.inner.durable.wait_for(target).await;
         self.inner.synced_now(target).unwrap_or(Ok(()))
-    }
-}
-
-#[cfg(test)]
-impl FrameStore {
-    pub(crate) fn durable_through(&self) -> Offset {
-        self.inner.durable.borrow().through
     }
 }
 
@@ -251,3 +450,6 @@ pub(super) fn load_committed(dir: &Path, log: &FrameLog) -> Result<(Offset, u64)
         _ => (0, 0),
     })
 }
+
+#[cfg(test)]
+mod tests;

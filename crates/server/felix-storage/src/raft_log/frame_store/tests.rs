@@ -24,6 +24,7 @@ use openraft::type_config::alias::VoteOf;
 use openraft::vote::{RaftLeaderId, RaftVote};
 use tempfile::tempdir;
 
+use super::writer::{AppendStep, apply_extensions};
 use super::*;
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::{append, append_flushed};
@@ -192,7 +193,7 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, first).await;
     let next = until(|| store.fsyncs_started() > started + 1).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     let early = second.as_mut().now_or_never().is_some();
     store.release_fsyncs();
     answered.expect("fires after its fsync").expect("flushed");
@@ -209,7 +210,7 @@ async fn an_append_and_a_read_complete_while_an_fsync_is_held() {
         .await
         .expect("fires after its fsync")
         .expect("flushed");
-    assert_eq!(store.inner.durable.borrow().through, 3);
+    assert_eq!(store.durable_next_index(), 3);
 }
 
 /// **A cut during an fsync keeps that fsync from vouching for the ids the
@@ -241,7 +242,7 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
     // Let the first fsync through, and hold the one after it.
     store.pass_fsyncs(1);
     let second = until(|| store.fsyncs_started() > started + 1).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     let early = syncing.is_finished();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
@@ -260,7 +261,7 @@ async fn an_fsync_that_spans_a_cut_raises_nothing() {
         .expect("synced")
         .expect("task")
         .expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, 5);
+    assert_eq!(store.durable_next_index(), 5);
 }
 
 /// **A truncation below the log's first index is refused**, and the log
@@ -537,14 +538,14 @@ async fn a_roll_during_an_fsync_keeps_the_bound_at_what_it_covered() {
     let rolled = store.seals() > 0;
     store.pass_fsyncs(1);
     let answered = tokio::time::timeout(BOUND, syncing).await;
-    let through = store.inner.durable.borrow().through;
+    let through = store.durable_next_index();
     store.release_fsyncs();
     assert!(reached, "the sync never reached its fsync");
     assert!(rolled, "the appends did not roll a segment");
     answered.expect("synced").expect("task").expect("sync");
     assert_eq!(through, 2, "the bound passed what the held fsync covered");
     store.sync().await.expect("sync");
-    assert_eq!(store.inner.durable.borrow().through, tail);
+    assert_eq!(store.durable_next_index(), tail);
 }
 
 /// Append `count` one-record entries at `first`, written by generation 1.
