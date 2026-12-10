@@ -59,8 +59,9 @@ use crate::store::{ControlPlaneStore, StoreError};
 /// # Errors
 /// - 400 when `storage_id` is not 32 lowercase hex digits.
 /// - 409 when the identity or advertised address is invalid, the address
-///   already belongs to another node, or the broker lacks a fleet feature
-///   every other serving broker reported.
+///   already belongs to another node, the broker lacks a 0.8 baseline fleet
+///   feature (`below_baseline`), or it lacks a fleet feature the fleet has
+///   enabled.
 pub(crate) async fn register_node(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -73,6 +74,21 @@ pub(crate) async fn register_node(
     if let Some(storage_id) = &request.storage_id {
         crate::model::validate_storage_id(storage_id)
             .map_err(|err| api_validation_error(&err.to_string()))?;
+    }
+    // Before proposing, so the stored registration rule stays what every
+    // member applies. A broker that lacks the baseline predates 0.8, which
+    // has no upgrade path from it.
+    let below = felix_common::fleet::below_baseline(&request.features);
+    if !below.is_empty() {
+        return Err(api_conflict(
+            "below_baseline",
+            &format!(
+                "node {} does not report the 0.8 baseline fleet feature(s) {}; it predates \
+                 0.8: run a 0.8 build",
+                request.node_id,
+                below.join(", "),
+            ),
+        ));
     }
     let now = now_millis();
     let node = Node {

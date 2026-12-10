@@ -150,7 +150,7 @@ A removed variable that is still set is reported once at start as retired,
 by name, and has no effect. It does not stop the broker.
 
 `FELIX_PUBLISH_QUORUM_TIMEOUT_MS`, `FELIX_ACK_ON_COMMIT`,
-`FELIX_ACK_WAIT_TIMEOUT_MS`, `FELIX_QUORUM_READS`, the rebuild limits and the
+`FELIX_ACK_WAIT_TIMEOUT_MS`, the rebuild limits and the
 move limits stay. They describe what a client waits for, not how the engine
 gets there.
 

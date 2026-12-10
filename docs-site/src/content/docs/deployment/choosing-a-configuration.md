@@ -66,7 +66,6 @@ FELIX_DURABLE_RETENTION_BYTES=10737418240 # per shard; unset keeps everything
 ```
 
 Run at least three brokers in at least three zones. Leave
-`FELIX_QUORUM_READS` unset, and leave
 `FELIX_ACK_ON_COMMIT` unset so a publish is answered after it is written.
 
 ```bash
@@ -163,9 +162,7 @@ felixctl cache create sessions --shards 4 --replication 3 --consistency quorum
 `lease_free_reads` change nothing on a Raft shard.
 
 **Trade-off.** Every read costs a round trip to the nearest majority, shared
-by concurrent reads of the shard. `FELIX_QUORUM_READS=lease` does not make
-reads cheaper on Raft (see
-[`FELIX_QUORUM_READS`](/reference/environment-variables/)). A `Leader` cache is faster still
+by concurrent reads of the shard. A `Leader` cache is faster
 and can lose its newest writes on a failover.
 
 Depth: [Cache](/features/cache/#6-consistency-levels),

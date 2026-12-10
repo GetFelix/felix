@@ -177,30 +177,20 @@ answers, for up to ten minutes. If it gives up, it logs a warning, and the
 features are finalized as on an upgraded cluster, with the runbook below. Everything below applies to a cluster upgraded from an older
 release, and to `publisher_principal`.
 
-#### A new cluster: the first broker's configuration wins
+#### The 0.8 baseline
 
-`FELIX_QUORUM_READS=lease` drops `lease_free_reads` from what a broker
-reports. (`FELIX_INTERNAL_FENCE=false` used to drop more; it is retired and
-ignored.) The first broker to register decides what a new cluster
-finalizes, and finalizing is one-way, so give every broker the same values
-before any of them starts.
-
-A broker started later with a setting the first one did not have is refused
-at registration with 409, logs the reason and exits:
+Every 0.8 broker reports the same baseline of fleet features: everything it
+implements except `publisher_principal`. No setting removes one. The control
+plane refuses a broker that does not report the whole baseline at
+registration with 409 (`below_baseline`), whether or not the feature is
+finalized yet, because such a broker predates 0.8:
 
 ```text
-node broker-2 does not support fleet feature(s) lease_free_reads that the
-fleet has enabled; run a build that has them, since an enabled feature cannot
-be disabled; a broker started with FELIX_QUORUM_READS=lease does not support
-lease_free_reads: unset FELIX_QUORUM_READS (the default reads by a round) and
-restart the broker
+node broker-2 does not report the 0.8 baseline fleet feature(s)
+generation_start, majority_ack; it predates 0.8: run a 0.8 build
 ```
 
-To recover, remove the setting from
-that broker and restart it; it registers normally. If you meant the whole
-cluster to run with the setting, the features cannot be turned off again:
-create the cluster afresh (a new control-plane store and empty broker data
-directories) with the setting on every broker from the start.
+Run a 0.8 build on that broker. There is no rolling upgrade from 0.7.
 
 #### Runbook: rolling out a fleet feature
 
@@ -260,13 +250,9 @@ shard's commit index. A cache get or watch confirms leadership with a read-index
 round, and a group or atomic-commit state read takes one too (see
 [Semantics](/architecture/semantics/)).
 
-What the feature still does is gate the finalize. A broker reports it unless it
-runs with `FELIX_QUORUM_READS=lease`, so one such broker keeps the fleet from
-finalizing it, and once it is enabled a broker started with that setting is
-refused at registration. The refusal names `FELIX_QUORUM_READS`: unset it and
-restart the broker. A new cluster takes its first broker's setting, so give
-every broker the same value before any of them starts. The control plane
-refuses to finalize it until `generation_start` and `majority_ack` are enabled.
+Every 0.8 broker reports it as part of the [baseline](#the-08-baseline). The
+control plane refuses to finalize it until `generation_start` and
+`majority_ack` are enabled.
 
 #### `atomic_commit`
 

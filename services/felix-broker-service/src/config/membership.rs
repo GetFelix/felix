@@ -178,19 +178,12 @@ fn reported_features() -> std::collections::BTreeSet<String> {
     // `FELIX_INTERNAL_FENCE` and `FELIX_INTERNAL_ELECTION` are retired
     // with the hybrid: a broker reports what their defaults reported.
     let (fences, election) = (true, false);
-    // Unreadable reads as the lease, the side that reports less.
-    let reads_by_lease = crate::config::quorum_reads_by_lease().unwrap_or(true);
-    cluster_features(fences, reads_by_lease, election)
+    cluster_features(fences, election)
 }
 
-/// The features a broker reports with the fence, lease reads and election as
-/// given.
-pub(crate) fn cluster_features(
-    fences: bool,
-    reads_by_lease: bool,
-    election: bool,
-) -> std::collections::BTreeSet<String> {
-    let mut features = features_for(fences, reads_by_lease);
+/// The features a broker reports with the fence and election as given.
+pub(crate) fn cluster_features(fences: bool, election: bool) -> std::collections::BTreeSet<String> {
+    let mut features = features_for(fences);
     if election {
         features.extend(election_features());
     }
@@ -207,21 +200,17 @@ fn election_features() -> impl Iterator<Item = String> {
 }
 
 /// The features a broker can honestly report, given whether it fences what
-/// it is promoted to and whether its reads stay on the lease.
+/// it is promoted to.
 ///
 /// Acknowledging by the followers, reading without the lease, and fencing
-/// caches are safe only if every broker fences what it is promoted to. A
-/// broker whose reads stay on the lease does not report `lease_free_reads`:
-/// placement takes the enabled feature to mean no leader still serves reads
-/// on its lease.
-fn features_for(fences: bool, reads_by_lease: bool) -> std::collections::BTreeSet<String> {
+/// caches are safe only if every broker fences what it is promoted to.
+fn features_for(fences: bool) -> std::collections::BTreeSet<String> {
     use felix_common::fleet::{FENCED_CACHES, LEASE_FREE_READS, MAJORITY_ACK};
     felix_common::fleet::IMPLEMENTED
         .iter()
         .filter(|feature| {
             fences || !matches!(**feature, MAJORITY_ACK | LEASE_FREE_READS | FENCED_CACHES)
         })
-        .filter(|feature| !(reads_by_lease && matches!(**feature, LEASE_FREE_READS)))
         .map(|feature| feature.name().to_string())
         // A broker that fences fences every leadership it takes
         // (`begin_open` in shards/lifecycle.rs).

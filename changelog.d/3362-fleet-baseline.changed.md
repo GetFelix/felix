@@ -1,0 +1,1 @@
+- The control plane refuses, at registration and with 409 `below_baseline`, a broker that does not report every 0.8 fleet feature except `publisher_principal`, since such a broker predates 0.8. A broker treats that baseline as enabled from its first heartbeat, before the control plane answers, rather than holding those features off until it does (#3362).

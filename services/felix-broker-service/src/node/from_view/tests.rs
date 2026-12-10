@@ -13,7 +13,7 @@ const ME: &str = "broker-a";
 /// What a release fleet finalizes, and this build reports: every broker
 /// fences, none offers the hybrid's election.
 fn release_fleet() -> Vec<String> {
-    crate::config::cluster_features(true, false, false)
+    crate::config::cluster_features(true, false)
         .into_iter()
         .collect()
 }
