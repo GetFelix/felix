@@ -430,9 +430,10 @@ async fn a_refused_cut_writes_nothing_to_the_copy() {
     assert_eq!(files(), before);
 }
 
-/// A copy past the offset-rule marker: "a" at offset 0, the marker at 1,
-/// "b" at 2, then blanks of terms 2 and 3 at offset 3 that take none, and
-/// "c" of term 3 at offset 3. Entries 3, 4 and 5 all start at offset 3.
+/// A copy past the offset-rule marker: "a" at offset 0, the marker and "b"
+/// at 1 (the marker takes none), then blanks of terms 2 and 3 at offset 2
+/// that take none, and "c" of term 3 at offset 2. Entries 3, 4 and 5 all
+/// start at offset 2.
 async fn switched_copy() -> TempDir {
     use crate::raft_log::tests::blank;
     let dir = tempfile::tempdir().expect("dir");
@@ -455,14 +456,14 @@ async fn switched_copy() -> TempDir {
     raft.save_committed(Some(log_id(3, 5))).await.expect("save");
     assert_eq!(
         crate::raft_log::RaftStore::tail_offset_now(raft.frame_store()),
-        4
+        3
     );
     raft.frame_store().close().await.expect("close");
     dir
 }
 
 /// **After the marker, a point is cut after the blanks that end at it, and
-/// checked against any entry ending there.** Offset 3 is where entries 3, 4
+/// checked against any entry ending there.** Offset 2 is where entries 3, 4
 /// and 5 start; the cut keeps the blanks, as a cut at the tail does. The
 /// point names the term of the last entry its leader acknowledged, which
 /// is "b" of term 1 or a blank of term 2 or 3, so each is accepted and term
@@ -475,7 +476,7 @@ async fn a_point_after_the_marker_keeps_the_blanks_that_end_at_it() {
         restore_copy(
             dir.path(),
             "t/ns/raft/0",
-            3,
+            2,
             Some(term),
             broker_config(),
             None,
@@ -484,19 +485,19 @@ async fn a_point_after_the_marker_keeps_the_blanks_that_end_at_it() {
         .unwrap_or_else(|err| panic!("restore at term {term}: {err}"));
         let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("reopen");
         assert_eq!(log.tail_index_now(), 5, "term {term}");
-        assert_eq!(log.tail_offset_now(), 3, "term {term}");
+        assert_eq!(log.tail_offset_now(), 2, "term {term}");
         assert_eq!(RaftStore::committed(&log).0, 5, "term {term}");
         log.close().await.expect("close");
     }
     let dir = switched_copy().await;
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 3, Some(4), broker_config(), None)
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 2, Some(4), broker_config(), None)
         .await
         .expect_err("no entry of term 4 ends at the point");
     assert!(err.to_string().contains("another leader"), "{err}");
 }
 
 /// **A snapshot of the blanks at the point does not refuse the cut**: its
-/// data says it ends at offset 3, though its index, 4, is past the offset.
+/// data says it ends at offset 2, though its index, 4, is past the offset.
 /// One that ends past the point refuses, before the copy is opened.
 #[tokio::test]
 async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
@@ -513,11 +514,11 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
         data: bytes::Bytes::copy_from_slice(&[end]),
     };
     let dir = switched_copy().await;
-    snapshot::store_in(dir.path(), &stored(4, 3)).expect("store");
+    snapshot::store_in(dir.path(), &stored(4, 2)).expect("store");
     restore_copy(
         dir.path(),
         "t/ns/raft/0",
-        3,
+        2,
         Some(1),
         broker_config(),
         Some(ends),
@@ -526,11 +527,11 @@ async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
     .expect("restore");
 
     let dir = switched_copy().await;
-    snapshot::store_in(dir.path(), &stored(5, 4)).expect("store");
+    snapshot::store_in(dir.path(), &stored(5, 3)).expect("store");
     let err = restore_copy(
         dir.path(),
         "t/ns/raft/0",
-        3,
+        2,
         Some(1),
         broker_config(),
         Some(ends),

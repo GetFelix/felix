@@ -816,7 +816,7 @@ written. Damage to it is always an error.
 | 12 | 8 | `generation` | the leader's term plus one |
 | 20 | 8 | `base_offset` | offset of the first record; for a frame with none, the next offset |
 | 28 | 4 | `count` | records in the frame |
-| 32 | 4 | `stream` | bit 0 (`FRAME_SWITCHED`): the frame comes after the offset-rule marker; every other bit `0`, reserved for groups that hold several streams |
+| 32 | 4 | `stream` | bit 0 (`FRAME_SWITCHED`): the frame is the offset-rule marker or comes after it; every other bit `0`, reserved for groups that hold several streams |
 | 36 | t | kind tag | see below |
 | 36+t | 4 | `header_crc` | CRC-32 over bytes `0..36+t` |
 | 40+t | 4 | `checksum` | CRC-32 over bytes `0..40+t` and the body |
@@ -849,14 +849,14 @@ read.
 
 A frame before the log's first offset-rule marker takes at least one
 offset, records or not, so those offsets equal the indexes, as older builds
-wrote them. Every frame after the first marker carries `FRAME_SWITCHED` and
-takes one offset per record, so a frame that holds none (a blank, a
-membership change, a trim, a group write, a later marker) takes no offset:
-the frame after it carries the same base offset. The marker itself takes
-one offset, as the frames before it do.
+wrote them. The first marker and every frame after it carry `FRAME_SWITCHED`
+and take one offset per record, so a frame that holds none (the marker, a
+blank, a membership change, a trim, a group write, a later marker) takes no
+offset: the frame after it carries the same base offset. The switch
+therefore leaves no gap in a stream's offsets.
 
-The rule is a function of the log below a frame: the frame after a marker
-or after a switched frame is switched, and no other is. A frame log
+The rule is a function of the log below a frame: a marker, or any frame
+after a switched frame, is switched, and no other is. A frame log
 derives it on open from its last frame, or from the active segment's
 `SEGMENT_SWITCHED_FLAG` when that segment holds none; a cut that removes
 the marker takes the rule back with it; an append stamped under the other

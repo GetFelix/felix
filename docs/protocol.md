@@ -2818,10 +2818,10 @@ counted in `skipped_before` like a generation start (`docs/storage-format.md`,
 "Record kinds").
 
 On a Raft shard of a fleet that has finalized `raft_snapshot_offsets`, the
-shard's leader appends one offset-rule marker, which takes one offset and holds
-no event, as the rest of these do. After it a shard's offsets count records
-only: a new leader's blank entry, a membership change, a trim and a group write
-take no offset, so they leave no gap and add nothing to `skipped_before`
+shard's leader appends one offset-rule marker. From it on a shard's offsets
+count records only: the marker, a new leader's blank entry, a membership
+change, a trim and a group write take no offset, so they leave no gap and add
+nothing to `skipped_before`
 (`docs/per-shard-raft.md`, "The offset rule"). Offsets below the marker keep
 the numbers they were given.
 

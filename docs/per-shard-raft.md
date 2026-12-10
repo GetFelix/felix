@@ -3949,9 +3949,10 @@ equal, and a leader's blank entry, a membership change, a trim and a group
 write each use up an offset that holds no record. Once the fleet has
 finalized `raft_snapshot_offsets`, a stream shard's leader appends one
 **offset-rule marker** (`Command::offset_rule_marker`, frame kind 10, wire
-entry tag 11). Entries at or below the first marker take one offset each,
-the marker included; entries after it take one per record they hold, so an
-entry that holds none takes none.
+entry tag 11). Entries below the first marker take one offset each; from
+the marker on an entry takes one per record it holds, so an entry that
+holds none, the marker included, takes none. A subscriber sees no gap where
+the rule switches.
 
 The rule is a function of the log prefix, never of the fleet gate. The gate
 only decides whether the leader proposes the marker; members see the fleet
@@ -3968,8 +3969,8 @@ the rule from each frame's `FRAME_SWITCHED` bit (`docs/storage-format.md`,
   offered again after 10 s. A cache shard never gets one: its offsets are
   its indexes.
 - **Two markers.** Two leaders can both propose one. The first committed
-  marker switches the rule; a later one is an entry that holds no record,
-  so after the first it takes no offset and changes nothing.
+  marker switches the rule; a later one changes nothing. Neither takes an
+  offset.
 - **A marker that does not commit.** A new leader cuts it like any other
   uncommitted entry, and storage takes the rule back with it.
 - **Older builds.** A member that predates the rule refuses wire tag 11

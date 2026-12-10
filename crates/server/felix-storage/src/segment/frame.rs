@@ -20,18 +20,24 @@ use crate::{Corruption, CorruptionKind};
 /// records: the base offset the frame after it must carry in the same
 /// segment. `None` past `u64::MAX`.
 ///
-/// A frame written before its log's offset-rule marker (`switched` unset)
-/// takes at least one offset, records or not, so those offsets equal the
-/// indexes as older builds wrote them. A frame after the marker takes one
-/// offset per record and none when it holds none. This is the one place
+/// A frame below its log's offset-rule marker (`switched` unset) takes at
+/// least one offset, records or not, so those offsets equal the indexes as
+/// older builds wrote them. The marker and every frame after it take one
+/// offset per record and none when they hold none. This is the one place
 /// the rule lives.
 pub fn offset_after(base_offset: Offset, count: u32, switched: bool) -> Option<Offset> {
     let taken = if switched { count } else { count.max(1) };
     base_offset.checked_add(u64::from(taken))
 }
 
-/// The bit in a frame's `stream` word that says the frame comes after its
-/// log's offset-rule marker. Every other bit of the word stays 0.
+/// Whether a frame of `kind` is switched, `rule` when the frame below it is.
+/// The first marker is switched itself, so it takes no offset.
+pub(crate) fn stamp(rule: bool, kind: FrameKind) -> bool {
+    rule || kind == FrameKind::OffsetRule
+}
+
+/// The bit in a frame's `stream` word that says the frame is its log's
+/// offset-rule marker or comes after it. Every other bit of the word stays 0.
 pub const FRAME_SWITCHED: u32 = 1;
 
 /// The segment header flag that says the segment's first frame comes after
@@ -402,7 +408,7 @@ pub trait WriteFrame {
     fn index(&self) -> u64;
     fn generation(&self) -> u64;
     fn base_offset(&self) -> Offset;
-    /// Whether the frame comes after the offset-rule marker.
+    /// Whether the frame is the offset-rule marker or comes after it.
     fn switched(&self) -> bool;
     fn kind(&self) -> FrameKind;
     /// Records in the frame: the offsets it holds.
@@ -546,7 +552,7 @@ pub struct Frame {
     /// The offset of the first record, or for a frame with none, the next
     /// offset.
     pub base_offset: Offset,
-    /// The frame comes after its log's offset-rule marker; see
+    /// The frame is its log's offset-rule marker or comes after it; see
     /// [`offset_after`].
     pub switched: bool,
     pub body: FrameBody,
@@ -695,7 +701,7 @@ impl FrameHeader {
 /// 12   8  generation   u64
 /// 20   8  base_offset  u64
 /// 28   4  count        u32
-/// 32   4  stream       u32  bit 0: after the offset-rule marker; the rest 0
+/// 32   4  stream       u32  bit 0: the marker or after it; the rest 0
 ///                           until a group holds several streams
 /// 36   t  kind tag          producer id and first sequence, a trim floor,
 ///                           or a refused batch's expected offset

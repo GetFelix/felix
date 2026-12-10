@@ -35,6 +35,7 @@ use crate::segment::frame::FRAME_SEGMENT_SUFFIX as SEGMENT_SUFFIX;
 const INDEX_SUFFIX: &str = ".fidx";
 
 pub use crate::segment::frame::offset_after;
+use crate::segment::frame::stamp;
 
 mod mark;
 mod offset_runs;
@@ -678,18 +679,36 @@ impl FrameLog {
         self.next_switched
     }
 
-    /// Whether the entry at `index` comes after the offset-rule marker,
-    /// from its own frame header, or for the next index from the log's end.
+    /// Whether the entry at `index` comes after the offset-rule marker: the
+    /// rule it was appended under. For the next index, from the log's end.
     /// `None` for an index the log does not hold.
     pub(crate) fn switched_at(&self, index: u64) -> Result<Option<bool>> {
         if index == self.next_index() {
             return Ok(Some(self.next_switched));
         }
-        Ok(self
+        let Some(frame) = self
             .read_held(index, index.saturating_add(1))?
+            .into_iter()
+            .find(|frame| frame.index == index)
+        else {
+            return Ok(None);
+        };
+        if frame.kind != FrameKind::OffsetRule {
+            return Ok(Some(frame.switched));
+        }
+        // A marker stamps itself switched, so the rule it came under is the
+        // one the frame below it, or its segment, leaves.
+        if let Some(segment) = self
+            .segments()
+            .iter()
+            .find(|segment| segment.header.first_index == index)
+        {
+            return Ok(Some(segment.header.switched));
+        }
+        Ok(self
+            .read_held(index - 1, index)?
             .first()
-            .filter(|frame| frame.index == index)
-            .map(|frame| frame.switched))
+            .map(|below| below.switched))
     }
 
     /// The base offset of the entry at `index`, or the next offset when
@@ -828,6 +847,7 @@ impl FrameLog {
                     frame.base_offset()
                 )));
             }
+            switched = stamp(switched, frame.kind());
             if frame.switched() != switched {
                 return Err(refused(format!(
                     "{}: entry {index} is stamped switched {}, but the log derives {switched}",
@@ -848,7 +868,6 @@ impl FrameLog {
                 offset_after(frame.base_offset(), frame.count(), switched).ok_or_else(|| {
                     StorageError::Unsupported("frame offsets run past the largest offset")
                 })?;
-            switched = switched || frame.kind() == FrameKind::OffsetRule;
             generation = Some(frame.generation());
         }
         // Only once every frame checked out, so a refused append leaves the
@@ -859,7 +878,11 @@ impl FrameLog {
         // A new segment starts between frames once the active one is full,
         // so a large append spans segments as a run of small ones would.
         let (mut from, mut size) = (0, self.active.size_bytes());
+        // The rule entering each frame, which a segment it starts records.
+        // Not the frame's own stamp: the marker stamps itself switched.
+        let mut rule = self.next_switched;
         for (at, frame) in frames.iter().enumerate() {
+            let entering = std::mem::replace(&mut rule, frame.switched());
             let holds_any =
                 at > from || self.active.next_index() > self.active.header().first_index;
             if size >= self.config.segment_bytes && holds_any {
@@ -889,7 +912,7 @@ impl FrameLog {
                         index: frame.index(),
                         offset: frame.base_offset(),
                     },
-                    frame.switched(),
+                    entering,
                 )?;
                 (from, size) = (at, self.active.size_bytes());
             }
@@ -946,7 +969,7 @@ impl FrameLog {
             .ok_or_else(|| {
                 StorageError::Unsupported("frame offsets run past the largest offset")
             })?;
-        self.next_switched = last.switched() || last.kind() == FrameKind::OffsetRule;
+        self.next_switched = last.switched();
         Ok(())
     }
 
@@ -1913,7 +1936,7 @@ fn derived(header: &FrameHeader) -> Result<Offset> {
 
 /// Whether the entry after `header`'s comes after the offset-rule marker.
 pub(crate) fn switched_after(header: &FrameHeader) -> bool {
-    header.switched || header.kind == FrameKind::OffsetRule
+    header.switched
 }
 
 /// Check that a segment's rule flag is the one the segment before it

@@ -130,8 +130,15 @@ async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
     let leader = cluster.elected(0).await;
     let runtime = cluster.runtime(&leader.broker);
     let term = runtime.status(&shard(0)).expect("status").term;
+    let group = runtime.group(&shard(0)).expect("group");
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(committed + 1)).then_some(())).await;
+    // Past the marker an offset is not an index: wait for the one the
+    // leader's log puts after the write.
+    eventually(|| {
+        let end = group.offset_after_entry(committed)?;
+        (engine.read_bound(&shard(0)) == Ok(end)).then_some(())
+    })
+    .await;
     Led {
         cluster,
         hosts,
@@ -2083,10 +2090,10 @@ async fn a_commit_goes_to_the_followers_on_the_next_append() {
     cluster.stop().await;
 }
 
-/// **Past the offset-rule marker an entry takes one offset per record.**
-/// The marker itself takes one, as every entry below it does; the blanks
-/// after it take none, and a second marker changes nothing. The skip below
-/// the first record after the marker counts the blank and the marker only.
+/// **From the offset-rule marker on an entry takes one offset per record.**
+/// The marker takes none, nor do the blanks after it, and a second marker
+/// changes nothing. The skip below the first record after the marker
+/// counts the blank below the marker only.
 #[test]
 fn entries_after_the_marker_take_one_offset_per_record() {
     let mut commits = Commits::default();
@@ -2102,7 +2109,7 @@ fn entries_after_the_marker_take_one_offset_per_record() {
     let skipped = apply_run(&mut commits, &mut quiet, 2, &[Holds::Marker]);
     assert!(skipped.is_empty());
     assert!(commits.switched());
-    assert_eq!(commits.applied_end(), 3, "the marker takes one offset");
+    assert_eq!(commits.applied_end(), 2, "the marker takes no offset");
     let skipped = apply_run(
         &mut commits,
         &mut quiet,
@@ -2116,9 +2123,9 @@ fn entries_after_the_marker_take_one_offset_per_record() {
             Holds::Record,
         ],
     );
-    assert_eq!(skipped, [(3, 2)], "the blank at 1 and the marker at 2");
-    assert_eq!(commits.applied_end(), 5, "two records past the marker");
-    assert_eq!(commits.read_bound(), 5);
+    assert_eq!(skipped, [(2, 1)], "the blank at 1");
+    assert_eq!(commits.applied_end(), 4, "two records past the marker");
+    assert_eq!(commits.read_bound(), 4);
     assert_eq!(commits.applied().map(|at| at.index), Some(8));
-    assert_eq!(commits.term_at(4), TermAt::Term(1));
+    assert_eq!(commits.term_at(3), TermAt::Term(1));
 }

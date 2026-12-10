@@ -1044,8 +1044,8 @@ impl FrameStore {
     }
 
     /// Whether the entry after the one at `index` comes after the
-    /// offset-rule marker, read from that entry's own frame: it is switched
-    /// or is the marker. Below the purged id too, like
+    /// offset-rule marker, read from that entry's own frame. Below the
+    /// purged id too, like
     /// [`Self::end_offset_of`]. `None` when the log does not hold the entry.
     pub fn switched_after(&self, index: u64) -> Result<Option<bool>> {
         self.inner.check_usable()?;
@@ -1059,7 +1059,7 @@ impl FrameStore {
             .read_held(index, index.saturating_add(1))?
             .first()
             .filter(|frame| frame.index == index)
-            .map(|frame| frame.switched || frame.kind == FrameKind::OffsetRule))
+            .map(|frame| frame.switched))
     }
 
     /// The index of the entry holding `offset`, or of the first entry
@@ -2807,7 +2807,7 @@ impl RaftStore for FrameStore {
         let frame = frame_ref(record, UNKNOWN_WRITER, index, base, switched)?;
         #[cfg(test)]
         let base = base + self.inner.skew_offset_after_record.load(Ordering::Acquire);
-        offset_after(base, frame.count(), switched)
+        offset_after(base, frame.count(), frame.switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))
     }
 
@@ -3301,9 +3301,9 @@ fn frames<'a>(
             generation = run.generation;
         }
         let frame = frame_ref(record, generation, index, offset, switched)?;
-        offset = offset_after(offset, frame.count(), switched)
+        offset = offset_after(offset, frame.count(), frame.switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))?;
-        switched = switched || frame.kind == FrameKind::OffsetRule;
+        switched = frame.switched;
         frames.push(frame);
     }
     Ok(frames)

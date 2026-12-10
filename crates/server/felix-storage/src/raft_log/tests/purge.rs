@@ -845,7 +845,7 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
         ],
     )
     .await;
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 6);
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 5);
     raft.purge(log_id(1, 4)).await.expect("purge below the end");
     raft.purge(log_id(2, 6))
         .await
@@ -854,15 +854,15 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
     drop(raft);
 
     let mut raft = open_frames(&dir);
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 6);
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 5);
     append_flushed(&mut raft, &[blank(3, 7), normal(3, 8, "e")]).await;
     assert_eq!(
         raft.frame_store().next_offset_after(7).expect("read"),
-        Some(6)
+        Some(5)
     );
     assert_eq!(
         raft.frame_store().next_offset_after(8).expect("read"),
-        Some(7)
+        Some(6)
     );
     raft.frame_store().close().await.expect("close");
 }
@@ -918,8 +918,8 @@ async fn entries_past_the_marker_read_back_by_index_after_a_reopen() {
         blank(5, 9),
     ];
     append_flushed(&mut raft, &entries).await;
-    // Four blanks past the marker took no offset.
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 6);
+    // The marker and the four blanks after it took no offset.
+    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 5);
     raft.frame_store().close().await.expect("close");
     drop(raft);
 
@@ -985,7 +985,7 @@ async fn a_read_by_offset_past_the_marker_holds_only_entries_that_take_one() {
             .iter()
             .map(|record| record.offset)
             .collect::<Vec<_>>(),
-        [1, 2, 3, 4],
+        [1, 2, 3],
         "one record per offset"
     );
     let at = |offset| {
@@ -995,13 +995,13 @@ async fn a_read_by_offset_past_the_marker_holds_only_entries_that_take_one() {
         })
     };
     assert_eq!(
-        offsets(at(3).await.expect("read").records)[0],
-        (3, bytes::Bytes::from_static(b"c"))
+        offsets(at(2).await.expect("read").records)[0],
+        (2, bytes::Bytes::from_static(b"c"))
     );
     assert_eq!(
-        offsets(at(4).await.expect("read").records)[0],
-        (4, bytes::Bytes::from_static(b"d"))
+        offsets(at(3).await.expect("read").records)[0],
+        (3, bytes::Bytes::from_static(b"d"))
     );
-    assert!(at(5).await.expect("read at the tail").records.is_empty());
+    assert!(at(4).await.expect("read at the tail").records.is_empty());
     store.close().await.expect("close");
 }

@@ -11,9 +11,9 @@ use felix_storage::log::Offset;
 use super::commit::Holds;
 
 /// How many offsets an applied entry holding `holds` takes, `switched`
-/// when an earlier entry of the log is the offset-rule marker. Below it
-/// every entry takes one, the marker included; after it an entry takes one
-/// per record it holds. The rule is a function of the log prefix, so every
+/// when it is the offset-rule marker or comes after it. Below the marker
+/// every entry takes one; from it on an entry takes one per record it
+/// holds. The rule is a function of the log prefix, so every
 /// member counts the same offsets. See `docs/per-shard-raft.md`, "The
 /// offset rule".
 pub(crate) fn taken(holds: Holds, switched: bool) -> u64 {

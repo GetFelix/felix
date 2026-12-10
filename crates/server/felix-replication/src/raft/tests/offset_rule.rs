@@ -51,7 +51,7 @@ async fn a_finalized_fleet_switches_at_one_index_and_blanks_after_take_no_offset
     let at = marker_index(&cluster, "a", 0).expect("a marker");
     for broker in BROKERS {
         assert_eq!(marker_index(&cluster, broker, 0), Some(at), "{broker}");
-        assert_eq!(taken(&cluster, broker, 0, at), 1, "the marker takes one");
+        assert_eq!(taken(&cluster, broker, 0, at), 0, "the marker takes none");
     }
 
     // A new leader's blank, after the marker.
@@ -192,7 +192,7 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
         felix_storage::raft_log::TailBudget::process(),
     )
     .expect("raft log");
-    // A blank at 0 and the marker at 1, offsets 0 and 1.
+    // A blank at 0, offset 0, and the marker at 1, which takes none.
     append(
         &mut raft,
         vec![
@@ -201,35 +201,35 @@ async fn a_conditional_batch_past_the_marker_is_kept_as_one_run() {
         ],
     )
     .await;
-    assert_eq!(disk.next_position(), (2, 2));
+    assert_eq!(disk.next_position(), (2, 1));
 
-    // Expected at 1, its first piece lands at 2 and misses; the second
-    // would sit at 2 = 1 + 1, the third at 3.
+    // Expected at 0, its first piece lands at 1 and misses; the second
+    // would sit at 1 = 0 + 1, the third at 2.
     append(
         &mut raft,
         (0..3)
-            .map(|at| piece(2 + u64::from(at), 1, at, 3))
+            .map(|at| piece(2 + u64::from(at), 0, at, 3))
             .collect(),
     )
     .await;
     assert_eq!(kept(&mut raft, 2, 5).await, [false, false, false]);
-    assert_eq!(disk.next_position(), (5, 2), "missed pieces take no offset");
+    assert_eq!(disk.next_position(), (5, 1), "missed pieces take no offset");
 
-    // Expected at 2: the first piece lands; a blank cuts the batch, and the
-    // second piece then sits at 3 = 2 + 1. One entry per append, so the
+    // Expected at 1: the first piece lands; a blank cuts the batch, and the
+    // second piece then sits at 2 = 1 + 1. One entry per append, so the
     // piece below is read back from the log.
-    append(&mut raft, vec![piece(5, 2, 0, 3)]).await;
+    append(&mut raft, vec![piece(5, 1, 0, 3)]).await;
     append(&mut raft, vec![EntryOf::<ShardTypes>::new_blank(log_id(6))]).await;
-    append(&mut raft, vec![piece(7, 2, 1, 3)]).await;
-    append(&mut raft, vec![piece(8, 2, 2, 3)]).await;
+    append(&mut raft, vec![piece(7, 1, 1, 3)]).await;
+    append(&mut raft, vec![piece(8, 1, 2, 3)]).await;
     assert_eq!(kept(&mut raft, 5, 9).await, [true, false, false, false]);
-    assert_eq!(disk.next_position(), (9, 3));
+    assert_eq!(disk.next_position(), (9, 2));
 
     // A whole batch, one piece per append, is kept.
-    append(&mut raft, vec![piece(9, 3, 0, 2)]).await;
-    append(&mut raft, vec![piece(10, 3, 1, 2)]).await;
+    append(&mut raft, vec![piece(9, 2, 0, 2)]).await;
+    append(&mut raft, vec![piece(10, 2, 1, 2)]).await;
     assert_eq!(kept(&mut raft, 9, 11).await, [true, true]);
-    assert_eq!(disk.next_position(), (11, 5));
+    assert_eq!(disk.next_position(), (11, 4));
     disk.close().await.expect("close");
 }
 
@@ -326,7 +326,7 @@ async fn a_purge_an_install_and_a_restart_across_the_marker_keep_the_rule() {
     let last = cluster.write(0, b"after the marker").await;
     let leader_log = &cluster.logs[&(leader.broker.to_string(), 0)];
     let (next, end) = leader_log.next_position();
-    assert_eq!((next, end), (last + 1, last), "the second marker took none");
+    assert_eq!((next, end), (last + 1, last - 1), "neither marker took one");
     assert_eq!(taken(&cluster, &leader.broker, 0, again), 0);
 
     let holders: Vec<_> = BROKERS.iter().filter(|b| **b != behind).collect();

@@ -30,8 +30,8 @@ fn append_ruled(log: &mut FrameLog, entries: &[TestEntry], marker_at: Option<u64
         } else {
             frame_from_entry::<Types, Codec>(&Codec, entry, offset, switched, 7).expect("frame")
         };
-        offset = offset_after(offset, frame.count(), switched).expect("offset");
-        switched = switched || frame.kind == FrameKind::OffsetRule;
+        offset = offset_after(offset, frame.count(), frame.switched).expect("offset");
+        switched = frame.switched;
         frames.push(frame);
     }
     log.append(&frames)
@@ -59,20 +59,19 @@ fn switched_log(dir: &Path) -> FrameLog {
 fn an_empty_entry_after_the_marker_takes_no_offset_across_a_reopen() {
     let dir = new_dir();
     let log = switched_log(dir.path());
-    // The marker takes one offset as every entry before it does; the blanks
-    // after it take none.
+    // The marker takes no offset, and nor do the blanks after it.
     let expected = vec![
         (1, 1),
         (2, 2),
         (3, 3),
         (4, 4),
-        (5, 5),
-        (6, 5),
-        (7, 6),
-        (8, 6),
+        (5, 4),
+        (6, 4),
+        (7, 5),
+        (8, 5),
     ];
     assert_eq!(bases(&log, 1), expected);
-    assert_eq!((log.next_offset(), log.next_switched()), (7, true));
+    assert_eq!((log.next_offset(), log.next_switched()), (6, true));
     let switched: Vec<bool> = log
         .read_range(1, 9)
         .expect("read")
@@ -81,13 +80,13 @@ fn an_empty_entry_after_the_marker_takes_no_offset_across_a_reopen() {
         .collect();
     assert_eq!(
         switched,
-        [false, false, false, false, true, true, true, true]
+        [false, false, false, true, true, true, true, true]
     );
     drop(log);
 
     let log = open(dir.path(), None).expect("reopen");
     assert_eq!(bases(&log, 1), expected);
-    assert_eq!((log.next_offset(), log.next_switched()), (7, true));
+    assert_eq!((log.next_offset(), log.next_switched()), (6, true));
 }
 
 #[test]
@@ -108,7 +107,7 @@ fn a_cut_after_the_marker_keeps_the_rule() {
     let dir = new_dir();
     let mut log = switched_log(dir.path());
     log.truncate_after(Some(4)).expect("truncate");
-    assert_eq!((log.next_offset(), log.next_switched()), (5, true));
+    assert_eq!((log.next_offset(), log.next_switched()), (4, true));
 }
 
 #[test]
@@ -119,7 +118,7 @@ fn a_frame_stamped_under_the_wrong_rule_is_refused() {
     log.append(&[early])
         .expect_err("switched before any marker");
     let mut log = switched_log(dir.path());
-    let late = frame_from_entry::<Types, Codec>(&Codec, &blank(3, 9), 7, false, 7).expect("frame");
+    let late = frame_from_entry::<Types, Codec>(&Codec, &blank(3, 9), 6, false, 7).expect("frame");
     log.append(&[late])
         .expect_err("unswitched after the marker");
 }
@@ -153,7 +152,7 @@ fn a_segment_that_takes_the_rule_back_is_refused_at_open() {
     log.truncate_after(Some(4)).expect("cut back to the marker");
     log.start_epoch(LogStart {
         index: 5,
-        offset: 5,
+        offset: 4,
     })
     .expect("roll");
     drop(log);
@@ -161,7 +160,7 @@ fn a_segment_that_takes_the_rule_back_is_refused_at_open() {
     // marker is not behind it.
     let header = FrameSegmentHeader {
         switched: false,
-        base_offset: 5,
+        base_offset: 4,
         first_index: 5,
         created_at_micros: 0,
     };
@@ -217,7 +216,7 @@ fn a_roll_right_after_the_marker_starts_the_segment_switched() {
     // says the rule until its first append: its header says it.
     log.start_epoch(LogStart {
         index: 5,
-        offset: 5,
+        offset: 4,
     })
     .expect("roll");
     drop(log);
@@ -226,9 +225,9 @@ fn a_roll_right_after_the_marker_starts_the_segment_switched() {
         FrameSegmentHeader::decode(&bytes[..FRAME_SEGMENT_HEADER_LEN as usize]).expect("header");
     assert!(header.switched);
     let mut log = open(dir.path(), None).expect("reopen");
-    assert_eq!((log.next_offset(), log.next_switched()), (5, true));
+    assert_eq!((log.next_offset(), log.next_switched()), (4, true));
     append_ruled(&mut log, &[blank(4, 5), normal(4, 6, "f")], None).expect("append");
-    assert_eq!(bases(&log, 5), vec![(5, 5), (6, 5)]);
+    assert_eq!(bases(&log, 5), vec![(5, 4), (6, 4)]);
     for first in segment_firsts(dir.path()).expect("firsts") {
         let bytes = std::fs::read(segment_path(dir.path(), first)).expect("read");
         let header = FrameSegmentHeader::decode(&bytes[..FRAME_SEGMENT_HEADER_LEN as usize])

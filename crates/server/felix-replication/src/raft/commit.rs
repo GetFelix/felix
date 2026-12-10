@@ -279,8 +279,9 @@ impl Commits {
         // Everything below is in offsets: the entry's base offset, and
         // where the offsets it takes end.
         let index = self.base_of(at.index);
-        self.advance(at, offsets::taken(holds, self.switched));
+        // The marker switches itself, so it takes no offset.
         self.switched |= holds == Holds::Marker;
+        self.advance(at, offsets::taken(holds, self.switched));
         let end = self.end;
         if let Some(open) = self.batch.take() {
             match holds {

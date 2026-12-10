@@ -20,7 +20,7 @@ use crate::log::{
 };
 use crate::segment::frame::{
     BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, PIECE_CONDITIONAL, PieceTag,
-    ProducerTag, RecordRef,
+    ProducerTag, RecordRef, stamp,
 };
 
 /// The frame that holds `entry` at `base_offset`.
@@ -55,15 +55,17 @@ where
 }
 
 /// The frame that holds the record an entry was stored as, at `index` and
-/// `base_offset`, `switched` when it comes after the offset-rule marker.
+/// `base_offset`. `rule` is whether the entry below it is switched; the
+/// frame is switched then, or when it is the offset-rule marker itself.
 pub(crate) fn frame_from_record(
     record: AppendRecord,
     generation: u64,
     index: u64,
     base_offset: Offset,
-    switched: bool,
+    rule: bool,
 ) -> io::Result<Frame> {
     let (kind, holds_record) = kind_of(&record, index)?;
+    let switched = stamp(rule, kind);
     let body = if holds_record {
         one(record)
     } else {
@@ -92,9 +94,10 @@ pub(crate) fn frame_ref(
     generation: u64,
     index: u64,
     base_offset: Offset,
-    switched: bool,
+    rule: bool,
 ) -> io::Result<FrameRef<'_>> {
     let (kind, holds_record) = kind_of(record, index)?;
+    let switched = stamp(rule, kind);
     let body = if holds_record {
         BodyRef::Record(RecordRef {
             timestamp_micros: record.timestamp_micros,
