@@ -7575,6 +7575,9 @@ batched cells read as throughput only. Functional runs are in Actions. The
 real-network cells run on cloud VMs with separate disks per broker.
 
 A miss is fixed in the engine or upstream. It is not written up as a limit.
+One exception, for 0.8.0 only: the single-node cell's per-publish cost (about 12-18 us
+at p50, 11-15% batched throughput, measured on GCP on Dec 5 2026) is accepted, with
+bounds that admit that cost and no more (release-gate.md, "Single node in 0.8.0").
 If the single-node or RF 3 steady latency cells miss because of
 `client_write`, adoption is the fix, modelled first ("Later, only if the
 gate's latency cells need it, and modelled first").
