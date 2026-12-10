@@ -7,6 +7,7 @@
 //! away leaves its batch in place and the one behind keeps its offsets. See
 //! `docs/per-shard-raft.md`, "Writing through openraft".
 
+use felix_storage::log::position::one_per_entry;
 use felix_storage::log::{Index, Offset};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +32,6 @@ use super::cache::{self, CacheCommand};
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
-use super::offsets;
 use super::types::{Command, CondPlace, ProducerMark, ShardTypes};
 use super::wire;
 use crate::engine::{CommitError, Written};
@@ -1204,7 +1204,7 @@ fn write_outcome(
                 ..
             },
         ))) => Err(CommitError::OffsetMismatch {
-            tail: offsets::after(Index::new(actual.index)),
+            tail: one_per_entry::offset_after(Index::new(actual.index)),
         }),
         Some(Err(ClientWriteError::PreconditionFailed(_))) => Err(lost(NO_TERM)),
         Some(Err(_)) => Err(lost(DISCARDED)),

@@ -28,6 +28,7 @@ use super::{
 use crate::DiskLog;
 use crate::StorageError;
 use crate::disk_log::{WriteClock, WriterAt};
+use crate::log::position::one_per_entry;
 use crate::log::{
     AppendRecord, Epoch, Index, LogRecord, Offset, RecordMark, UNKNOWN_WRITER, WrittenBy,
 };
@@ -812,7 +813,7 @@ enum GapCheck {
 /// at `first`, and a new epoch starts its offsets at its first index.
 pub(super) fn first_offset<S: RaftStore>(log: &S, first: Index) -> io::Result<Offset> {
     if first > log.tail_index_now() {
-        return Ok(first.get());
+        return Ok(one_per_entry::offset_at(first));
     }
     first.prev().map_or(Ok(0), |below| {
         log.next_offset_after(below).map_err(io_error)

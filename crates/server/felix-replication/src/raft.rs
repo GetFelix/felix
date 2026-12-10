@@ -74,12 +74,14 @@ pub use engine::{
     CacheCondition, CacheOp, CacheReplay, CacheReplayed, CacheReply, CacheWatchPoint,
     GroupWriteError, ProducerRequest, RaftEngine,
 };
+pub use felix_storage::log::position::one_per_entry::{
+    entry_below as entry_below_offset, offset_after,
+};
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};
 pub use memory_group::{BrokerLease, MemoryRefusal, MemoryWrite};
 pub use network::{Addressee, AgreeingPeers, RaftReply, RaftRequest, RaftTransport, Refused};
-pub use offsets::{after as offset_after, entry_below as entry_below_offset};
 pub use peer::{PeerAddresses, PeerTransport};
 pub use propose::{AckAt, AnswerAt, Batch, Record, Sequenced};
 pub use reform::{GapSnapshot, reform_report};

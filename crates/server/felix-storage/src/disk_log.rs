@@ -1658,7 +1658,7 @@ impl DiskLog {
                 crate::raft_log::first_after_purged(&inner.dir).map_err(StorageError::Io)?
         {
             // A record log's offsets are its indexes.
-            let first = first.get();
+            let first = crate::log::position::one_per_entry::offset_at(first);
             let (base, tail) = {
                 let segments = inner.segments.read();
                 (segments.base_offset(), segments.tail_offset())

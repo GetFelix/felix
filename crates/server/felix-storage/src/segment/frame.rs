@@ -16,19 +16,8 @@ use crate::segment::format::{
 };
 use crate::{Corruption, CorruptionKind};
 
-/// One past the offsets of a frame at `base_offset` holding `count`
-/// records: the base offset the frame after it must carry in the same
-/// segment. `None` past `u64::MAX`.
-///
-/// A frame below its log's offset-rule marker (`switched` unset) takes at
-/// least one offset, records or not, so those offsets equal the indexes as
-/// older builds wrote them. The marker and every frame after it take one
-/// offset per record and none when they hold none. This is the one place
-/// the rule lives.
-pub fn offset_after(base_offset: Offset, count: u32, switched: bool) -> Option<Offset> {
-    let taken = if switched { count } else { count.max(1) };
-    base_offset.checked_add(u64::from(taken))
-}
+/// The offset rule for frames: see [`crate::log::position::offset_after`].
+pub use crate::log::position::offset_after;
 
 /// Whether a frame of `kind` is switched, `rule` when the frame below it is.
 /// The first marker is switched itself, so it takes no offset.

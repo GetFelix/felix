@@ -26,6 +26,7 @@ use bytes::Bytes;
 use super::{generation_of, invalid, state_file, term_of_generation};
 use crate::log::Index;
 use crate::log::Offset;
+use crate::log::position::one_per_entry;
 
 /// `"FLSS"`.
 const MAGIC: u32 = 0x464C_5353;
@@ -324,7 +325,7 @@ impl SnapshotStore {
             (
                 last,
                 carried.unwrap_or(CarriedEnd {
-                    end: last.index.saturating_next().get(),
+                    end: one_per_entry::offset_after(last.index),
                     switched: false,
                 }),
             )
@@ -391,7 +392,9 @@ pub(crate) fn end_in(
         let carried = ends.and_then(|ends| ends(prefix(&stored.data)));
         Some((
             last,
-            carried.map_or(last.index.saturating_next().get(), |carried| carried.end),
+            carried.map_or(one_per_entry::offset_after(last.index), |carried| {
+                carried.end
+            }),
         ))
     }))
 }

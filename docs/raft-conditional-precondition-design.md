@@ -16,9 +16,9 @@ it. The append-time blank stays as a backstop that should never fire.
 
 A conditional write carries the offset its first record must land at:
 `Command::expected`
-(`crates/server/felix-replication/src/raft/types.rs:191` `expected`). Each
+(`crates/server/felix-replication/src/raft/types.rs:192` `expected`). Each
 record of a batch of several also carries its place in the batch
-(`crates/server/felix-replication/src/raft/types.rs:226` `cond`), which the
+(`crates/server/felix-replication/src/raft/types.rs:227` `cond`), which the
 log stores as a `CondPiece` mark
 (`crates/server/felix-replication/src/raft/codec.rs:160` `CondPiece`).
 
@@ -26,7 +26,7 @@ log stores as a `CondPiece` mark
 entry, at its final place. The Raft log codec asks `blank_at`
 (`crates/server/felix-storage/src/raft_log/codec.rs:143` `blank_at`), which
 compares the entry's base offset with `expected` plus the record's place
-(`crates/server/felix-replication/src/raft/types.rs:283` `blank_at`). Off
+(`crates/server/felix-replication/src/raft/types.rs:284` `blank_at`). Off
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
@@ -121,7 +121,7 @@ WriteOption::expect_leader(T).with_last_log_id(LogId(T, X - 1))
 
 The term alone names the entry's leader because Felix declares openraft's
 `leader_id_std`, whose committed leader id is just the term
-(`crates/server/felix-replication/src/raft/types.rs:658` `leader_id_std`);
+(`crates/server/felix-replication/src/raft/types.rs:659` `leader_id_std`);
 under `leader_id_adv` it would carry the leader's node id too.
 
 By the previous section this is not an approximation: the precondition holds

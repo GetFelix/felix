@@ -24,6 +24,7 @@ use super::purged::{self, Purged};
 use super::snapshot::SnapshotStore;
 use super::writer::io_error;
 use super::{EntryCodec, LogTypes, RaftLog, Shared, generation_of, invalid, term_at, term_of};
+use crate::log::position::one_per_entry;
 use crate::log::{Index, Offset};
 use openraft::type_config::alias::CommittedLeaderIdOf;
 
@@ -141,7 +142,7 @@ impl<K, S: RaftStore> Shared<K, S> {
                     "{}: entry {index} is past the offset-rule marker, so one past its index is not its end",
                     log.label()
                 );
-                index.saturating_next().get()
+                one_per_entry::offset_after(index)
             }
         })
     }
@@ -186,7 +187,7 @@ impl<K, S: RaftStore> Shared<K, S> {
             "{}: entry {first} is past the offset-rule marker with no end below it",
             self.log.label()
         );
-        Ok(covered.map_or(first.get(), |(_, end)| end))
+        Ok(covered.map_or(one_per_entry::offset_at(first), |(_, end)| end))
     }
 
     /// Whether the entry at `first` an append starts with comes after the

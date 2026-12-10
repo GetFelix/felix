@@ -7,6 +7,7 @@
 //! `docs/per-shard-raft.md`, "Reads" and "Acknowledging a write".
 
 use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -398,7 +399,7 @@ impl Commits {
         // with its first offset at its first index. A member that resumes
         // anywhere else does so from a snapshot, with `applied` set.
         match self.applied {
-            None => self.end.max(offsets::genesis_offset(Index::new(index))),
+            None => self.end.max(one_per_entry::offset_at(Index::new(index))),
             Some(_) => self.end,
         }
     }

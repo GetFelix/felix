@@ -21,6 +21,7 @@ use std::io;
 use std::path::Path;
 
 use super::{invalid, state_file};
+use crate::log::position::one_per_entry;
 use crate::log::{Index, Offset};
 
 /// `"FLPG"`.
@@ -56,7 +57,7 @@ impl Purged {
         Self {
             index,
             generation,
-            end: (switched || end != index.saturating_next().get()).then_some(end),
+            end: (switched || end != one_per_entry::offset_after(index)).then_some(end),
             switched,
         }
     }
@@ -64,7 +65,7 @@ impl Purged {
     /// The offset after the purged entry, where a log emptied by the purge
     /// starts.
     pub(super) fn end(&self) -> Offset {
-        self.end.unwrap_or(self.index.saturating_next().get())
+        self.end.unwrap_or(one_per_entry::offset_after(self.index))
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
@@ -116,7 +117,7 @@ impl Purged {
                 let end = u64::from_be_bytes(bytes[24..32].try_into().ok()?);
                 // An end that is index + 1 is written as version 1 unless
                 // the id is switched.
-                if version == VERSION_END && end == index.saturating_next().get() {
+                if version == VERSION_END && end == one_per_entry::offset_after(index) {
                     return None;
                 }
                 Some(end)

@@ -278,7 +278,7 @@ pub(crate) fn probes<B>(
     for report in reports.values() {
         for read in std::iter::once(&report.copies.current).chain(&report.copies.kept) {
             ends.insert(read.committed.map_or(0, |c| c + 1));
-            ends.insert(read.last.map_or(0, |last| last.index.get() + 1));
+            ends.insert(read.last.map_or(0, |last| last.index.next().get()));
         }
     }
     out.extend(ends.into_iter().filter_map(|end| end.checked_sub(1)));
@@ -817,7 +817,7 @@ impl<B: Clone> Rule<'_, B> {
             source,
             read,
             epoch,
-            end: read.last.map_or(0, |last| last.index.get() + 1),
+            end: read.last.map_or(0, |last| last.index.next().get()),
             last: None,
         };
         if epoch.is_some()

@@ -19,6 +19,8 @@ use crate::disk_log::durable_mark::DurableMark;
 use crate::fs::{OpenOptions, read_dir, remove_file, rename};
 use crate::io::{sync_data, sync_dir};
 use crate::log::Offset;
+pub(crate) use crate::log::position::OffsetRuns;
+use crate::log::position::one_per_entry;
 use crate::segment::frame::index::FrameIndex;
 use crate::segment::frame::reader::FrameReader;
 use crate::segment::frame::scan::{FrameScan, scan_frames};
@@ -29,7 +31,6 @@ use crate::segment::frame::{
 };
 use crate::segment::scan::TailRepair;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
-pub(crate) use offset_runs::OffsetRuns;
 
 use crate::segment::frame::FRAME_SEGMENT_SUFFIX as SEGMENT_SUFFIX;
 const INDEX_SUFFIX: &str = ".fidx";
@@ -39,7 +40,6 @@ pub use crate::segment::frame::offset_after;
 use crate::segment::frame::stamp;
 
 mod mark;
-mod offset_runs;
 pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
 
 /// How a [`FrameLog`] lays out its segments.
@@ -135,7 +135,7 @@ pub fn gap_end_offset(after: LogStart, first: Index) -> Offset {
     after
         .offset
         .saturating_add(first.entries_since(after.index))
-        .max(first.get())
+        .max(one_per_entry::offset_at(first))
 }
 
 /// The epochs a log opens with: some named with their offsets, the rest by

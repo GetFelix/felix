@@ -41,6 +41,7 @@ use crate::disk_log::{
     InlineWrites, ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::Index;
+use crate::log::position::one_per_entry;
 use crate::log::{
     AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
     ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
@@ -827,7 +828,7 @@ impl FrameStore {
                     let carried = inner.producers.lock().carried_from();
                     (log.oldest_index(), log.oldest_index(), carried)
                 };
-                while from.get() < base {
+                while one_per_entry::offset_at(from) < base {
                     let frames = {
                         let log = inner.log.read();
                         inner.check_usable()?;
@@ -1331,7 +1332,7 @@ impl FrameStore {
         }
         // The durable bound counts entries, and `target` is a record offset:
         // the two agree only below the offset-rule marker.
-        self.sync_through(Index::new(target)).await
+        self.sync_through(one_per_entry::entry_at(target)).await
     }
 }
 
@@ -1637,7 +1638,7 @@ impl Inner {
     fn next_offset_at(&self, next_index: Index) -> Offset {
         match self.exact_offset_at(next_index) {
             Ok(Some(offset)) => offset,
-            Ok(None) => next_index.get(),
+            Ok(None) => one_per_entry::offset_at(next_index),
             // The oldest offset is below any the entry could have, so a
             // bound built on it holds readers back rather than passing them
             // over an uncommitted record. Only for a reader: anything that
@@ -2305,7 +2306,7 @@ impl Inner {
         };
         let log = self.log.read();
         if skip {
-            let base = log.oldest_index().get();
+            let base = one_per_entry::offset_at(log.oldest_index());
             let mut head = self.head.lock();
             self.apply_head(&mut head);
             let oldest = base.max(head.floor());

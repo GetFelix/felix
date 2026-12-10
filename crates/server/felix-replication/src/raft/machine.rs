@@ -12,6 +12,7 @@
 //! snapshot's last entry.
 
 use felix_storage::log::Index;
+use felix_storage::log::position::one_per_entry;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
@@ -36,7 +37,6 @@ use tokio::sync::{Semaphore, watch};
 use super::cache::{CacheCommand, CacheState, CacheWatch, Cut};
 use super::codec::{ShardCodec, StoredMembership, invalid};
 use super::commit::{Commits, Holds, OpenBatch, Skips};
-use super::offsets;
 use super::stream_snapshot::StreamSnapshot;
 use super::types::{Applied, CondPlace, ShardTypes};
 use crate::ShardKind;
@@ -263,7 +263,7 @@ fn applied_end(
     };
     Ok(held
         .or(snapshot_end)
-        .unwrap_or_else(|| offsets::after(at.index)))
+        .unwrap_or_else(|| one_per_entry::offset_after(at.index)))
 }
 
 /// The next offset a stream snapshot at the entry `index` ending at `end`
@@ -280,7 +280,7 @@ fn carried_end(
     if carry || switched {
         return Ok(Some(end));
     }
-    let implied = index.map_or(0, |index| offsets::after(Index::new(index)));
+    let implied = index.map_or(0, |index| one_per_entry::offset_after(Index::new(index)));
     if end != implied {
         return Err(invalid(format!(
             "a stream snapshot at entry {index:?} ends at offset {end}, which a fleet that has not finalized raft_snapshot_offsets reads as {implied}"
@@ -626,7 +626,7 @@ pub(crate) async fn gap_snapshot(
                 id.index
             )));
         }
-        Some(id) => id.index.get() + 1,
+        Some(id) => id.index.next().get(),
         None => 0,
     };
     let data = stored.map(|stored| stored.data).unwrap_or_default();
@@ -792,7 +792,7 @@ pub(crate) async fn replay_from_log(
             Some(reader) => {
                 let start = match reader.last() {
                     Some(id) if id.index >= Index::new(from) => return Ok(None),
-                    Some(id) => id.index.get() + 1,
+                    Some(id) => id.index.next().get(),
                     None => 0,
                 };
                 (start, read_snapshot_data(reader).await?)
@@ -1500,7 +1500,7 @@ impl Machine {
                 }
                 debug_assert!(next_offset.is_some() || !switched, "FLSW carries its end");
                 let base = meta.last_log_id.map_or(0, |id| {
-                    next_offset.unwrap_or_else(|| offsets::after(Index::new(id.index)))
+                    next_offset.unwrap_or_else(|| one_per_entry::offset_after(Index::new(id.index)))
                 });
                 installed_end = Some(base);
                 installed_rule = switched;
@@ -1535,7 +1535,8 @@ impl Machine {
         let applied = meta.last_log_id.as_ref().map(point);
         // A stream snapshot's end is the one it carries, as the forgotten
         // cuts' base above is. A cache shard's offsets are its indexes.
-        let end = installed_end.unwrap_or_else(|| applied.map_or(0, |at| offsets::after(at.index)));
+        let end = installed_end
+            .unwrap_or_else(|| applied.map_or(0, |at| one_per_entry::offset_after(at.index)));
         // By index: past the marker, entries that hold no record take no
         // offset, so a snapshot can be ahead at the same end.
         if applied.map(|at| at.index) > self.commits.applied().map(|at| at.index) {

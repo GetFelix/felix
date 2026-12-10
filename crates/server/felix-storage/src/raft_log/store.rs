@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::disk_log::Refused;
 use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
 use crate::log::Index;
+use crate::log::position::one_per_entry;
 use crate::log::{
     AppendOnlyLog, AppendRecord, CondPiece, FsyncMode, LogRecord, Offset, ReadRange, WrittenBy,
 };
@@ -195,10 +196,11 @@ impl RaftStore for DiskLog {
         self.config().segment_size_bytes
     }
 
-    // A record log is one record per entry at offset = index: only the
-    // control plane's metadata log, which never separates the two.
+    // A record log is one record per entry at offset = index
+    // (`one_per_entry`): only the control plane's metadata log, which never
+    // separates the two.
     fn base_index(&self) -> Index {
-        index_of(DiskLog::base_offset(self))
+        one_per_entry::entry_at(DiskLog::base_offset(self))
     }
 
     fn base_offset(&self) -> Offset {
@@ -206,11 +208,13 @@ impl RaftStore for DiskLog {
     }
 
     fn tail_index_now(&self) -> Index {
-        index_of(DiskLog::tail_now(self))
+        one_per_entry::entry_at(DiskLog::tail_now(self))
     }
 
     async fn tail_index(&self) -> Result<Index> {
-        AppendOnlyLog::tail_offset(self).await.map(index_of)
+        AppendOnlyLog::tail_offset(self)
+            .await
+            .map(one_per_entry::entry_at)
     }
 
     fn tail_offset_now(&self) -> Offset {
@@ -222,7 +226,7 @@ impl RaftStore for DiskLog {
     }
 
     fn next_offset_after(&self, index: Index) -> Result<Offset> {
-        Ok(offset_of(index.next()))
+        Ok(one_per_entry::offset_after(index))
     }
 
     fn offset_after_record(
@@ -269,12 +273,12 @@ impl RaftStore for DiskLog {
     // A record log's entries take one offset each, so its offsets are the
     // indexes.
     fn writer_at(&self, index: Index) -> impl Future<Output = Result<WriterAt>> + Send {
-        DiskLog::writer_at(self, offset_of(index))
+        DiskLog::writer_at(self, one_per_entry::offset_at(index))
     }
 
     async fn last_writer(&self) -> Result<Option<(Index, WriterAt)>> {
         let last = DiskLog::last_writer(self).await?;
-        Ok(last.map(|(offset, writer)| (index_of(offset), writer)))
+        Ok(last.map(|(offset, writer)| (one_per_entry::entry_at(offset), writer)))
     }
 
     fn read_range_with_trims(
@@ -289,12 +293,12 @@ impl RaftStore for DiskLog {
         start: Index,
         max_bytes: usize,
     ) -> Result<Vec<(Index, LogRecord)>> {
-        let start = offset_of(start);
+        let start = one_per_entry::offset_at(start);
         let records =
             AppendOnlyLog::read_range_with_trims(self, ReadRange { start, max_bytes }).await?;
         Ok(records
             .into_iter()
-            .map(|record| (index_of(record.offset), record))
+            .map(|record| (one_per_entry::entry_at(record.offset), record))
             .collect())
     }
 
@@ -305,11 +309,17 @@ impl RaftStore for DiskLog {
         writers: WrittenBy,
         clock: Option<&Arc<WriteClock>>,
     ) -> impl Future<Output = Appended<Self::Pending>> + Send {
-        DiskLog::append_pending_at_timed(self, offset_of(first), records, writers, clock)
+        DiskLog::append_pending_at_timed(
+            self,
+            one_per_entry::offset_at(first),
+            records,
+            writers,
+            clock,
+        )
     }
 
     fn sync_target(&self, pending: &Self::Pending) -> Option<Index> {
-        pending.sync_target(self).map(index_of)
+        pending.sync_target(self).map(one_per_entry::entry_at)
     }
 
     fn commit_now(&self, pending: &Self::Pending) -> Option<Result<()>> {
@@ -321,7 +331,7 @@ impl RaftStore for DiskLog {
     }
 
     fn synced_now(&self, target: Index) -> Option<Result<()>> {
-        DiskLog::synced_now(self, offset_of(target))
+        DiskLog::synced_now(self, one_per_entry::offset_at(target))
     }
 
     fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool {
@@ -333,7 +343,7 @@ impl RaftStore for DiskLog {
     }
 
     fn truncate(&self, index: Index) -> impl Future<Output = Result<()>> + Send {
-        AppendOnlyLog::truncate(self, offset_of(index))
+        AppendOnlyLog::truncate(self, one_per_entry::offset_at(index))
     }
 
     fn reset_to(
@@ -344,11 +354,11 @@ impl RaftStore for DiskLog {
     ) -> impl Future<Output = Result<()>> + Send {
         debug_assert_eq!(
             offset,
-            offset_of(index),
+            one_per_entry::offset_at(index),
             "a record log's offset is its index"
         );
         debug_assert!(!switched, "a record log never switches its offset rule");
-        DiskLog::reset_to(self, offset_of(index))
+        DiskLog::reset_to(self, one_per_entry::offset_at(index))
     }
 
     /// Refused: a record log is only the control plane's metadata log,
@@ -360,7 +370,7 @@ impl RaftStore for DiskLog {
     }
 
     async fn trim_before(&self, before: Index) -> Result<()> {
-        DiskLog::trim_before(self, offset_of(before))
+        DiskLog::trim_before(self, one_per_entry::offset_at(before))
             .await
             .map(drop)
     }
@@ -380,7 +390,7 @@ impl RaftStore for DiskLog {
 
     fn committed(&self) -> (Index, u64) {
         let (next, generation) = DiskLog::committed(self);
-        (index_of(next), generation)
+        (one_per_entry::entry_at(next), generation)
     }
 
     fn save_committed(
@@ -388,17 +398,6 @@ impl RaftStore for DiskLog {
         index: Index,
         generation: u64,
     ) -> impl Future<Output = Result<()>> + Send {
-        DiskLog::save_committed(self, offset_of(index), generation)
+        DiskLog::save_committed(self, one_per_entry::offset_at(index), generation)
     }
-}
-
-/// A record log holds one record per entry, so an entry's offset is its
-/// index. Only [`DiskLog`]'s side of [`RaftStore`] may assume it.
-fn offset_of(index: Index) -> Offset {
-    index.get()
-}
-
-/// The entry a record log keeps at `offset`; see [`offset_of`].
-fn index_of(offset: Offset) -> Index {
-    Index::new(offset)
 }
