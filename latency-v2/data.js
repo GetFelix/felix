@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796915060797,
+  "lastUpdate": 1796915609468,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -107052,6 +107052,72 @@ window.BENCHMARK_DATA = {
             "range": "182.61",
             "unit": "us",
             "extra": "trials: 5\nmedian: 281.00\nmean: 360.40\nstdev: 182.61\ncv: 50.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "18f29ed22e3dd08b50829807a8e42fa42c34cc86",
+          "message": "broker: refuse a conditional write to an in-memory stream before dispatch (#3786)\n\nA conditional publish or commit on a shard not on Raft took\nleader_write, which dispatched and entered the fence before the broker\nrefused the expected offset. On a standalone broker the dispatch alone\nopened the stream's memory group. Refuse it first, with the error the\nbroker gave.\n\nKafka produce needs no change: an in-memory stream is not a topic, and\napi/tests/produce.rs already pins that.\n\nRefs #3780",
+          "timestamp": "2026-12-10T07:57:24-07:00",
+          "tree_id": "517c9927a4df5bbbfab1a35f546efb33b974a924",
+          "url": "https://github.com/GetFelix/felix/commit/18f29ed22e3dd08b50829807a8e42fa42c34cc86"
+        },
+        "date": 1796915565398,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 142,
+            "range": "3.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 143.60\nstdev: 3.78\ncv: 2.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 198,
+            "range": "374.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 198.00\nmean: 468.00\nstdev: 374.55\ncv: 80.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 265,
+            "range": "568.56",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 265.00\nmean: 669.20\nstdev: 568.56\ncv: 84.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 183,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 183.20\nstdev: 0.45\ncv: 0.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 370,
+            "range": "7.02",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 370.00\nmean: 369.40\nstdev: 7.02\ncv: 1.90%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 733,
+            "range": "823.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 733.00\nmean: 1131.20\nstdev: 823.26\ncv: 72.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
