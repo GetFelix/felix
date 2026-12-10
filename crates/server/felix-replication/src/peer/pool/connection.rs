@@ -254,28 +254,32 @@ impl PeerConnection {
         Ok(peer)
     }
 
-    /// Exchange `Hello`, and check the peer is who the catalog said.
-    ///
-    /// Offers this build's capabilities first. A peer that predates them
-    /// refuses the kind, and is greeted again the way it always was: it then
-    /// has none, so nothing that needs one is ever sent to it.
+    /// Exchange `Hello`, and check the peer is who the catalog said and offers
+    /// [`PeerCapabilities::BASELINE`]. A build from before 0.8 refuses the
+    /// capable `Hello` or answers without the baseline; either way it is not
+    /// a peer this broker can forward to.
     pub(super) async fn handshake(
         &self,
         local_node_id: String,
         local_capabilities: PeerCapabilities,
         timeout: Duration,
     ) -> Result<()> {
-        let offered = self.hello(local_node_id.clone(), Some(local_capabilities), timeout);
-        let response = match offered.await? {
-            InternalMessage::ForwardPublishError(err) if err.code == ErrorCode::UnsupportedKind => {
-                self.hello(local_node_id, None, timeout).await?
-            }
-            other => other,
-        };
-
+        let response = self
+            .hello(local_node_id, local_capabilities, timeout)
+            .await?;
         match response {
             InternalMessage::HelloOk(ok) if ok.node_id == self.node_id => {
                 let capabilities = ok.capabilities.unwrap_or(PeerCapabilities::NONE);
+                if !capabilities.contains(PeerCapabilities::BASELINE) {
+                    self.close("peer below the 0.8 baseline");
+                    bail!(
+                        "{} offers capabilities {:#x}, without the 0.8 baseline {:#x}; \
+                         upgrade it to 0.8",
+                        self.node_id,
+                        capabilities.bits(),
+                        PeerCapabilities::BASELINE.bits()
+                    )
+                }
                 *self.capabilities.lock() = capabilities;
                 *self.raft_layouts.lock() = ok.raft_layouts;
                 *self.identity.lock() = PeerIdentity {
@@ -295,6 +299,13 @@ impl PeerConnection {
                     ok.node_id
                 )
             }
+            InternalMessage::ForwardPublishError(err) if err.code == ErrorCode::UnsupportedKind => {
+                self.close("peer below the 0.8 baseline");
+                bail!(
+                    "{} refused the capability handshake, so it predates 0.8; upgrade it",
+                    self.node_id
+                )
+            }
             other => {
                 self.close("unexpected handshake response");
                 bail!("expected HelloOk, got {:?}", other.kind())
@@ -305,13 +316,13 @@ impl PeerConnection {
     async fn hello(
         &self,
         node_id: String,
-        capabilities: Option<PeerCapabilities>,
+        capabilities: PeerCapabilities,
         timeout: Duration,
     ) -> Result<InternalMessage> {
         let hello = InternalMessage::Hello(Hello {
             correlation_id: self.next_correlation.fetch_add(1, Ordering::Relaxed),
             node_id,
-            capabilities,
+            capabilities: Some(capabilities),
         });
         let shutdown = CancellationToken::new();
         self.request(hello, timeout, &shutdown)

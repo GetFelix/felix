@@ -103,6 +103,17 @@ impl PeerCapabilities {
     /// voter that offers it, and with none stays a learner.
     pub const RAFT_BASE_PULL: Self = Self(1 << 30);
 
+    /// What every 0.8 broker offers as a listener, whatever its
+    /// configuration. A caller refuses a peer whose `HelloOk` lacks any of
+    /// it, so nothing below it needs a fallback for an older owner.
+    pub const BASELINE: Self = Self::FORWARD_OFFSETS
+        .union(Self::PING)
+        .union(Self::FORWARD_INCARNATION)
+        .union(Self::RECORD_HEADERS)
+        .union(Self::SEQUENCED_FORWARDS)
+        .union(Self::PLAIN_SEQUENCED_FORWARDS)
+        .union(Self::RECORD_SEQUENCED_FORWARDS);
+
     pub fn from_bits(bits: u64) -> Self {
         Self(bits)
     }

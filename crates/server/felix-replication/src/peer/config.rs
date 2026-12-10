@@ -253,14 +253,7 @@ impl PeerTransportConfig {
     /// What this broker offers its peers in the handshake.
     pub fn capabilities(&self) -> felix_wire::internal::PeerCapabilities {
         use felix_wire::internal::PeerCapabilities;
-        PeerCapabilities::FORWARD_OFFSETS
-            .union(PeerCapabilities::FORWARD_INCARNATION)
-            .union(PeerCapabilities::PING)
-            .union(PeerCapabilities::RECORD_HEADERS)
-            .union(PeerCapabilities::SEQUENCED_FORWARDS)
-            .union(PeerCapabilities::PLAIN_SEQUENCED_FORWARDS)
-            .union(PeerCapabilities::RECORD_SEQUENCED_FORWARDS)
-            .union(if self.client_certs {
+        PeerCapabilities::BASELINE.union(if self.client_certs {
                 PeerCapabilities::CLIENT_CERTS
             } else {
                 PeerCapabilities::NONE
