@@ -1482,10 +1482,12 @@ async fn the_startup_lookup_waits_for_an_answer() {
         let _ = handle.await;
     }
 
-    // Nothing listening at all: still waiting when the test gives up.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
+    // Nothing listening at all: still waiting when the test gives up. The
+    // port stays bound, never listening, so no other test can take it and
+    // answer.
+    let held = tokio::net::TcpSocket::new_v4().expect("socket");
+    held.bind("127.0.0.1:0".parse().expect("addr")).expect("bind");
+    let addr = held.local_addr().expect("addr");
     let client = build_test_client().expect("client");
     let credential = crate::cluster::credential::NodeCredential::new("a-node-token");
     let waiting = tokio::time::timeout(
@@ -1498,6 +1500,7 @@ async fn the_startup_lookup_waits_for_an_answer() {
     )
     .await;
     assert!(waiting.is_err(), "returned without an answer: {waiting:?}");
+    drop(held);
 }
 
 /// A refusal does not change by asking again, so the start fails with it.
