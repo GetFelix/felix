@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796873767309,
+  "lastUpdate": 1796874109683,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83980,6 +83980,58 @@ window.BENCHMARK_DATA = {
             "range": "27932.80",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1288961.28\nmean: 1280834.69\nstdev: 27932.80\ncv: 2.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "55e07b48df0ee8dd06a04a02b0724c512b2f63e7",
+          "message": "broker: standalone in-memory streams run as memory groups; memory-only runtime for a broker without a disk (#3361) (#3778)\n\n* broker: run standalone in-memory streams as memory groups, with a memory-only runtime for a broker without a disk\n\nA standalone broker now serves each in-memory stream shard as a memory\ngroup, fed off its own registrations at generation 1 under a lease that\nalways holds. One without durable storage starts the memory-only runtime,\nwhich opens no group on a disk and drops a durable shard with an error.\nA publish that finds no group yet opens it instead of being refused.\n\nRefs #3361\n\nSpec-Unaffected: a standalone memory group has one owner that is never placed elsewhere, so FelixRaftReplace's two-group cases do not arise; no model state changes.\n\n* changelog: standalone in-memory streams run as memory groups\n\nRefs #3361\n\nSpec-Unaffected: changelog only.\n\n* docs: move the memory-groups design's line citations\n\nRefs #3361\n\nSpec-Unaffected: docs only.\n\n* broker: a standalone stream's delete closes its memory group at once\n\nA stream deleted and created again within one standalone feed pass kept\nits old memory group: writes to the new incarnation passed through it and\nwere acknowledged, and the next pass closed the shard, dropping them and\nreusing their offsets.\n\n- Deleting or replacing an incarnation closes its memory groups through\n  the broker's engine-logs hook, before the next one can register.\n- A standalone memory group's generation is its incarnation plus one, so\n  a write routed to a deleted incarnation's group is refused.\n- The on-demand open reads the stream under the feed's lock, and the feed\n  reads the catalog under it, so neither acts on a stale view.\n- The on-demand open moves into the write dispatch every front-end shares.\n- resolve_publish takes the engine, so a standalone direct publish goes\n  through the group.\n\nRefs #3361\n\nSpec-Unaffected: standalone broker wiring only; the memory-group and Raft models are unchanged.",
+          "timestamp": "2026-12-09T20:31:06-07:00",
+          "tree_id": "8fe891a0bd33908139851993a9c2ef078e50038b",
+          "url": "https://github.com/GetFelix/felix/commit/55e07b48df0ee8dd06a04a02b0724c512b2f63e7"
+        },
+        "date": 1796874109145,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 543062.52,
+            "range": "28013.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 543062.52\nmean: 551881.82\nstdev: 28013.85\ncv: 5.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 543062.52,
+            "range": "28013.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 543062.52\nmean: 551881.82\nstdev: 28013.85\ncv: 5.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129738.19,
+            "range": "3007.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129738.19\nmean: 128536.66\nstdev: 3007.34\ncv: 2.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1297381.9,
+            "range": "30073.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1297381.90\nmean: 1285366.61\nstdev: 30073.44\ncv: 2.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
