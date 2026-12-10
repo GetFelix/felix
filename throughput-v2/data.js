@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796915064221,
+  "lastUpdate": 1796915614499,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84292,6 +84292,58 @@ window.BENCHMARK_DATA = {
             "range": "102666.47",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1288129.39\nmean: 1249824.93\nstdev: 102666.47\ncv: 8.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "18f29ed22e3dd08b50829807a8e42fa42c34cc86",
+          "message": "broker: refuse a conditional write to an in-memory stream before dispatch (#3786)\n\nA conditional publish or commit on a shard not on Raft took\nleader_write, which dispatched and entered the fence before the broker\nrefused the expected offset. On a standalone broker the dispatch alone\nopened the stream's memory group. Refuse it first, with the error the\nbroker gave.\n\nKafka produce needs no change: an in-memory stream is not a topic, and\napi/tests/produce.rs already pins that.\n\nRefs #3780",
+          "timestamp": "2026-12-10T07:57:24-07:00",
+          "tree_id": "517c9927a4df5bbbfab1a35f546efb33b974a924",
+          "url": "https://github.com/GetFelix/felix/commit/18f29ed22e3dd08b50829807a8e42fa42c34cc86"
+        },
+        "date": 1796915613899,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 365283.65,
+            "range": "5166.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 365283.65\nmean: 366643.35\nstdev: 5166.91\ncv: 1.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 365283.65,
+            "range": "5166.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 365283.65\nmean: 366643.35\nstdev: 5166.91\ncv: 1.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84109.26,
+            "range": "6232.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84109.26\nmean: 81622.84\nstdev: 6232.45\ncv: 7.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 841092.64,
+            "range": "62324.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 841092.64\nmean: 816228.44\nstdev: 62324.47\ncv: 7.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
