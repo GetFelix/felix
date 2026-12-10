@@ -86,6 +86,53 @@ async fn a_client_read_skips_trims_and_stops_at_the_floor() {
     assert_eq!(offsets(&all), [0, 1, 2, 3, 4, 5, 6]);
 }
 
+/// **A client read from the oldest offset is served** when offsets run
+/// behind indexes, and one below it is refused naming that offset, not the
+/// oldest index.
+#[tokio::test]
+async fn a_client_read_is_floored_at_the_oldest_offset() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    // Entries 10..=12 hold offsets 4..=6.
+    store
+        .reset_to(Index::new(10), 4, false)
+        .await
+        .expect("reset");
+    put(&store, 10, 3).await;
+    store
+        .save_committed(Index::new(12), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+
+    let page = AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: 4,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    .expect("read");
+    assert_eq!(offsets(&page.records), [4, 5, 6]);
+    match AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: 3,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    {
+        Err(StorageError::Trimmed {
+            requested: 3,
+            oldest: 4,
+            ..
+        }) => {}
+        other => panic!("not refused at the oldest offset: {other:?}"),
+    }
+}
+
 /// **A page of only trims moves the next read past them.**
 #[tokio::test]
 async fn a_page_of_trims_moves_past_them() {

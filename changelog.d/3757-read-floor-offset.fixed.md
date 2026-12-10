@@ -1,0 +1,1 @@
+- A read of a Raft stream from its oldest offset is no longer refused as trimmed when the stream's offsets run behind its entry indexes, as they do past the offset-rule marker or after a re-form. The refusal below the oldest offset now names that offset (#3757).

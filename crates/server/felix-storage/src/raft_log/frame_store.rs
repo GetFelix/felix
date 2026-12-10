@@ -2306,7 +2306,7 @@ impl Inner {
         };
         let log = self.log.read();
         if skip {
-            let base = one_per_entry::offset_at(log.oldest_index());
+            let base = log.oldest_offset();
             let mut head = self.head.lock();
             self.apply_head(&mut head);
             let oldest = base.max(head.floor());
