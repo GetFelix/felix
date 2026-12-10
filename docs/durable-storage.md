@@ -206,7 +206,7 @@ reaches a subscriber.
 | `Periodic { interval }` | background timer | bytes reach the page cache | one interval |
 | `OnCommit` | the append itself | bytes reach the device | none |
 
-Every open log keeps its own `Periodic` schedule, and a tick with nothing to
+Every open log flushes on the same `Periodic` ticks, and a tick with nothing to
 flush does not flush: no unsynced bytes, no retired segment awaiting its seal,
 and the durable offset already at the tail. A broker with hundreds of idle shard
 logs therefore issues no fsyncs, and `felix_storage_sync_total` tracks the logs
@@ -309,11 +309,20 @@ one task that sleeps until the earliest. When a log's deadline comes, the
 sweeper asks it whether there is anything to do. An idle log answers no and
 goes back on the heap one interval later, so it costs no task, no future and no
 fsync. A log with work gets a task of its own for that one flush or sweep.
+Raft frame logs flush on the same sweeper.
+
+Flush deadlines sit on one grid per runtime: the sweeper's start plus whole
+intervals. Every log with a flush due therefore starts its `fdatasync` at the
+same moment, wherever its own schedule would have started. On ext4 a
+`fdatasync` that has to record a new file size commits the journal, and syncs
+that arrive together share one commit, while syncs spread across the interval
+each pay for their own. Retention passes are not aligned.
 
 That keeps the `Periodic` promise per log:
 
 - **A write is flushed within one interval of being written, plus the flush
-  itself.** A log's next deadline is one interval after its last one fired.
+  itself.** A log's next deadline is the next grid point after its last one,
+  never more than one interval away.
 - **A slow fsync delays only its own log.** The sweeper never waits for a
   flush; it starts it and moves on to the next deadline. The fsync itself runs
   on the log's flush thread, as above.
@@ -322,9 +331,13 @@ That keeps the `Periodic` promise per log:
 - **One flush at a time per log.** A log is back on the heap only once its
   flush has ended. The flush lock it takes is the one group commit uses, so a
   periodic flush and an appender's flush still coalesce.
-- **The first tick is one interval after open**, never at open. For retention
-  this matters: a sweep racing `open` could delete records before the caller
+- **A flush's first tick is the next grid point after open**, so at most one
+  interval away. A retention pass's first tick is one interval after open,
+  never at open: a sweep racing `open` could delete records before the caller
   has read anything. `enforce_retention_now` is the immediate pass.
+- **A flush that overran its interval comes back to the grid.** It runs again
+  as soon as it ends, off the grid, and the deadline after that is the next
+  grid point.
 - **Shutdown takes the log off and waits out a flush in flight**, then flushes
   once more. Retention does no final pass.
 

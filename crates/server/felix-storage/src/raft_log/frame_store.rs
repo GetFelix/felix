@@ -558,11 +558,12 @@ impl FrameStore {
             skew_offset_after_record: AtomicU64::new(0),
         });
         build_spare(&inner);
-        if let FsyncMode::Periodic { interval } = config.fsync_mode {
-            let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-                StorageError::Unsupported("a periodically synced frame log needs a Tokio runtime")
-            })?;
-            handle.spawn(sync_every(Arc::downgrade(&inner), interval));
+        if let FsyncMode::Periodic { interval } = config.fsync_mode
+            && !sync_every(Arc::downgrade(&inner), interval)
+        {
+            return Err(StorageError::Unsupported(
+                "a periodically synced frame log needs a Tokio runtime",
+            ));
         }
         Ok(Self { inner })
     }
@@ -3457,22 +3458,30 @@ fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
         .collect())
 }
 
-/// Sync every `interval` while something written is not yet durable. Ends
-/// once the log is gone or stopped.
-async fn sync_every(inner: Weak<Inner>, interval: Duration) {
-    loop {
-        tokio::time::sleep(interval).await;
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        if inner.durable.borrow().stopped {
-            return;
+/// Sync every `interval` while something written is not yet durable, on the
+/// same ticks as every other periodic log flush. Ends once the log is gone
+/// or stopped. False outside a Tokio runtime.
+fn sync_every(inner: Weak<Inner>, interval: Duration) -> bool {
+    let ended = Arc::new(AtomicBool::new(false));
+    let done = {
+        let (ended, inner) = (Arc::clone(&ended), inner.clone());
+        move || ended.load(Ordering::Acquire) || inner.strong_count() == 0
+    };
+    crate::disk_log::sync::sync_aligned(interval, done, move || {
+        let (ended, inner) = (Arc::clone(&ended), inner.clone());
+        async move {
+            let Some(inner) = inner.upgrade() else {
+                return ended.store(true, Ordering::Release);
+            };
+            if inner.durable.borrow().stopped {
+                return ended.store(true, Ordering::Release);
+            }
+            let store = FrameStore { inner };
+            let tail = store.tail_index_now();
+            // A failure poisons the log, which ends these ticks next time round.
+            let _ = store.sync_through(tail).await;
         }
-        let store = FrameStore { inner };
-        let tail = store.tail_index_now();
-        // A failure poisons the log, which ends this task next time round.
-        let _ = store.sync_through(tail).await;
-    }
+    })
 }
 
 fn now_micros() -> u64 {

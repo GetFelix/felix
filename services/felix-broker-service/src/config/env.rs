@@ -648,7 +648,8 @@ pub(crate) fn quorum_reads_by_lease() -> Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShardEngine {
     /// A standalone broker without durable storage: every stream and cache
-    /// is in memory, and no engine runs any of them.
+    /// is in memory. Its streams run as memory groups on the memory-only
+    /// runtime; no group runs on a disk.
     InMemory,
     Raft,
 }
@@ -831,8 +832,8 @@ pub(crate) struct RaftPrerequisites {
 
 impl RaftPrerequisites {
     /// Why this broker cannot run Raft shards, if it cannot. A cluster member
-    /// without durable storage runs no Raft group and is given only
-    /// in-memory stream shards, so it needs no disk. A standalone broker
+    /// without durable storage is given only in-memory stream shards, which
+    /// run as memory groups, so it needs no disk. A standalone broker
     /// without durable storage needs nothing.
     pub(crate) fn missing(&self) -> Option<&'static str> {
         if !self.compiled && (self.membership || self.durable_storage) {

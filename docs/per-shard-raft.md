@@ -2858,8 +2858,8 @@ flight.
 The runtime is built, in `crates/server/felix-replication/src/raft.rs`,
 behind the `raft` cargo feature of `felix-replication`, which the broker
 service turns on by default. A broker with a node id runs it, and refuses to start without
-the internal listener. Without durable storage it runs no group, and the
-control plane gives it only in-memory stream shards (`docs/control-plane.md`,
+the internal listener. Without durable storage it runs only memory groups, and
+the control plane gives it only in-memory stream shards (`docs/control-plane.md`,
 "Nodes without durable storage"). A standalone broker, with no node
 id, runs it too, when it has durable storage: each durable stream shard and
 each durable cache shard is a group of one voter, named `standalone`, with
@@ -2874,8 +2874,9 @@ when the data directory's run is one a crash rotates
 (`run_state::rotates_on_crash`), a commit waits only for the write and a
 synced offset reservation: the log fsyncs on the broker's `Periodic`
 schedule, and once a second under `None`. Otherwise it fsyncs on every
-commit ("Proposal: commit on a written majority on relaxed brokers"). A standalone broker with no durable storage keeps every
-stream in memory and runs no group. `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
+commit ("Proposal: commit on a written majority on relaxed brokers"). A standalone broker serves each in-memory stream shard as a memory group
+of one (`docs/memory-groups-design.md`), and one with no durable storage
+runs only those, on a runtime that opens no group on a disk. `FELIX_SHARD_ENGINE=hybrid` is refused at start. After a machine crash under `Periodic` or
 `None` fsync each group re-forms itself from its own copy ("A standalone
 broker re-forms itself"). A standalone data directory written by 0.7 is refused at startup; 0.8 does not migrate it.
 The cluster test suites run on Raft only (see

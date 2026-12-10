@@ -33,7 +33,7 @@ command ever reaches it unstored
 (`crates/server/felix-replication/src/raft/machine.rs:1318` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
-(`crates/server/felix-replication/src/raft/propose.rs:919` `WriteOption::expect_leader`).
+(`crates/server/felix-replication/src/raft/propose.rs:926` `WriteOption::expect_leader`).
 
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
@@ -121,7 +121,7 @@ WriteOption::expect_leader(T).with_last_log_id(LogId(T, X - 1))
 
 The term alone names the entry's leader because Felix declares openraft's
 `leader_id_std`, whose committed leader id is just the term
-(`crates/server/felix-replication/src/raft/types.rs:646` `leader_id_std`);
+(`crates/server/felix-replication/src/raft/types.rs:657` `leader_id_std`);
 under `leader_id_adv` it would carry the leader's node id too.
 
 By the previous section this is not an approximation: the precondition holds
@@ -136,7 +136,7 @@ proposing, with the leader's tail.
 Once offsets part from indexes (a re-form's gap, a snapshot's carried end,
 an empty entry after the offset-rule marker taking no offset), `X - 1` is
 no longer the entry before `X`. The propose task then finds it through the
-leader's log (`crates/server/felix-replication/src/raft/propose.rs:924` `expected_last`): when the
+leader's log (`crates/server/felix-replication/src/raft/propose.rs:931` `expected_last`): when the
 log's next offset is `X`, the expected id is the log's last entry. Past the
 log's end it counts one offset for each entry openraft holds that the log
 does not yet, which holds for the single-record entries a leader writes; a
