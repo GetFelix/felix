@@ -151,6 +151,9 @@ pub struct RaftGroups<C> {
     last_proposed: parking_lot::Mutex<HashMap<ShardId, Proposed>>,
     /// Per shard, how many planned hand-overs fence it.
     fences: Arc<parking_lot::Mutex<HashMap<ShardId, usize>>>,
+    /// Bumped whenever a fence goes up, so an operation waiting before it
+    /// hands anything out can give way to the drain.
+    fence_raised: tokio::sync::watch::Sender<()>,
 }
 
 /// A shard fenced for a planned transfer by [`RaftGroups::hand_over`]. The
@@ -277,6 +280,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             slots: parking_lot::Mutex::default(),
             last_proposed: parking_lot::Mutex::default(),
             fences: Arc::default(),
+            fence_raised: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -361,7 +365,13 @@ impl<C: GroupConsensus> RaftGroups<C> {
         if read == Read::Skipped {
             // What the read index would cover here: every publish this
             // leader acknowledged before the poll, early acks included.
-            self.consensus.caught_up(key, fresh.term, deadline).await?;
+            let raised = self.fence_raised.subscribe();
+            self.unless_fenced(
+                key,
+                raised,
+                self.consensus.caught_up(key, fresh.term, deadline),
+            )
+            .await?;
         }
         // After the read index `current` ran, not before: a bound taken
         // first misses a publish acknowledged ahead of its commit.
@@ -1200,6 +1210,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
     ) -> (Fenced, Result<()>) {
         let id = shard_id(shard);
         *self.fences.lock().entry(id.clone()).or_default() += 1;
+        self.fence_raised.send_replace(());
         let fenced = Fenced {
             fences: Arc::clone(&self.fences),
             shard: id.clone(),
@@ -1618,6 +1629,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             self.evict_idle(now);
         }
         let mut guard = slot.lock_owned().await;
+        let raised = self.fence_raised.subscribe();
         // Checked once the slot is ours, so an operation either finished
         // before a hand-over's drain took the slot or sees its fence.
         if self.fences.lock().contains_key(&shard_id(key)) {
@@ -1642,18 +1654,51 @@ impl<C: GroupConsensus> RaftGroups<C> {
         {
             return Ok((leading, guard, Read::Skipped));
         }
-        let fresh = self.consensus.fresh(key, deadline).await?;
+        let fresh = self
+            .unless_fenced(key, raised.clone(), self.consensus.fresh(key, deadline))
+            .await?;
         let current = |guard: &Option<Tracked>| current_in(&fresh, guard);
         // A hydrate always waits: it reads the table, which must hold every
         // entry this leader may already have answered from its tracker.
         if wait == Await::All || !current(&guard) {
-            self.own_applied(key, fresh.term, deadline).await?;
+            self.unless_fenced(key, raised, self.own_applied(key, fresh.term, deadline))
+                .await?;
         }
         self.saw_term(key, fresh.term);
         if !current(&guard) {
             *guard = None;
         }
         Ok((fresh, guard, Read::Index))
+    }
+
+    /// `work`, unless a hand-over fences the shard first: then refused as
+    /// [`Self::locked_with`] refuses once fenced. For the waits an operation
+    /// makes before it hands anything out, so a slow read index or apply
+    /// gives the slot to the drain instead of making it skip the group.
+    async fn unless_fenced<T>(
+        &self,
+        key: &GroupKey,
+        mut raised: tokio::sync::watch::Receiver<()>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let id = shard_id(key);
+        let fenced = async {
+            loop {
+                if self.fences.lock().contains_key(&id) {
+                    return;
+                }
+                if raised.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            done = work => done,
+            () = fenced => Err(BrokerError::StateNotReadable(
+                crate::error::NotReadable::Refused,
+            )),
+        }
     }
 
     /// [`Self::locked`], hydrating the tracker from the table if there is none.
