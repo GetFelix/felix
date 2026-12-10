@@ -2760,6 +2760,18 @@ impl RaftStore for FrameStore {
             })
     }
 
+    fn switched_at(&self, index: u64) -> Result<bool> {
+        self.inner
+            .log
+            .read()
+            .switched_at(index)?
+            .ok_or(StorageError::Trimmed {
+                requested: index,
+                oldest: RaftStore::base_index(self),
+                trim_headers: None,
+            })
+    }
+
     fn next_offset_after(&self, index: u64) -> Result<Offset> {
         // `None` is below the log, where a caller that derives offsets has
         // nothing to derive from.
@@ -2857,6 +2869,17 @@ impl RaftStore for FrameStore {
                 .read()
                 .last_held()
                 .map(|last| (last.index, WriterAt::Generation(last.generation))))
+        })
+    }
+
+    fn read_entries(
+        &self,
+        start: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<(u64, LogRecord)>>> + Send {
+        self.blocking(move |inner| {
+            inner.check_open()?;
+            inner.read_entries(start, max_bytes)
         })
     }
 
