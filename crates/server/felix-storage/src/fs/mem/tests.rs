@@ -851,6 +851,83 @@ fn a_cut_reports_where_the_whole_records_end() {
     assert!(clean > 0 && torn > 0, "{clean} clean, {torn} torn");
 }
 
+/// The same for a Raft frame segment, whose appends write several frames
+/// at once: a cut that keeps some of them whole reports their end, so the
+/// clean log it leaves owes no repair.
+#[test]
+fn a_cut_reports_where_the_whole_frames_end() {
+    use crate::segment::frame::scan::scan_frames;
+    use crate::segment::frame::{
+        Frame, FrameBody, FrameKind, FrameRecord, FrameSegmentHeader, encode_frame,
+    };
+    use crate::segment::scan::TailRepair;
+
+    let header = FrameSegmentHeader {
+        base_offset: 0,
+        first_index: 0,
+        created_at_micros: 7,
+    }
+    .encode()
+    .to_vec();
+    let mut frames = Vec::new();
+    let mut ends = Vec::new();
+    for index in 0..8 {
+        let frame = Frame {
+            kind: FrameKind::Data { producer: None },
+            index,
+            generation: 2,
+            base_offset: index,
+            body: FrameBody::Records(vec![FrameRecord {
+                timestamp_micros: 100 + index,
+                payload: bytes::Bytes::from_static(b"12345678"),
+                headers: None,
+                publisher: None,
+            }]),
+        };
+        encode_frame(&mut frames, &frame);
+        ends.push((header.len() + frames.len()) as u64);
+    }
+    let (mut clean, mut torn) = (0, 0);
+    for seed in 0..2000 {
+        let sim = Sim::new("whole-frames");
+        let segment = sim.path("00000000000000000000.frames");
+        durable_file(&segment, &header);
+        let seg = OpenOptions::new().write(true).open(&segment).expect("open");
+        let reported = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&reported);
+        sim_fs::arm_power_cut(&sim.root, seed, move |_, from| {
+            *slot.lock().unwrap() = Some(from);
+        })
+        .expect("arm");
+        io::write_at(&seg, &frames, header.len() as u64).expect("append");
+        assert!(sim_fs::reboot(&sim.root).expect("reboot"));
+
+        let reported = reported.lock().unwrap().expect("cut");
+        let len = fs::metadata(&segment).expect("stat").len();
+        assert!(
+            reported == header.len() as u64 || ends.contains(&reported),
+            "seed {seed}: {reported} is between frames"
+        );
+        let repair = TailRepair {
+            checksum_tail: true,
+            unsynced_from: None,
+        };
+        let scan = scan_frames(&segment, 0, "t/ns/s/0", 4096, repair);
+        let nothing_to_repair = scan.is_ok_and(|scan| scan.torn_tail.is_none());
+        assert_eq!(
+            nothing_to_repair,
+            len <= reported,
+            "seed {seed}: {len} bytes came back, whole frames end at {reported}"
+        );
+        if nothing_to_repair {
+            clean += 1;
+        } else {
+            torn += 1;
+        }
+    }
+    assert!(clean > 0 && torn > 0, "{clean} clean, {torn} torn");
+}
+
 /// Unsynced records before the append can be lost while records of the
 /// append come back whole. Recovery owes a cut there, so the cut must not
 /// report the append's whole records as the end of a clean log.
