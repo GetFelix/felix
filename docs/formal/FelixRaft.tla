@@ -24,11 +24,12 @@
 (*                      the design, they take none.                        *)
 (*   MaxBatch        -- 1, or MaxBatchTwo: records in one batch.           *)
 (*   OffsetSwitch    -- FALSE, or OffsetSwitchOn: a leader may propose the *)
-(*                      switch's marker, and an entry above a marker with  *)
-(*                      no record takes no offset. The rule is a frame bit *)
-(*                      each member derives from its own log; a purged id  *)
-(*                      and a snapshot carry it. SnapDropsRule: a snapshot *)
-(*                      that does not.                                     *)
+(*                      switch's marker, and from a marker on an entry     *)
+(*                      with no record takes no offset, the marker         *)
+(*                      included. The rule is a frame bit each member      *)
+(*                      derives from its own log; a purged id and a        *)
+(*                      snapshot carry it. SnapDropsRule: a snapshot that  *)
+(*                      does not.                                          *)
 (*                                                                         *)
 (* A subscriber is delivered one committed batch at a time, from its next  *)
 (* offset to the batch's end.                                              *)
@@ -231,9 +232,9 @@ Batch == ~ZeroTakesOffset \/ MaxBatch > 1 \/ SplitBatch \/ OffsetSwitch
 
 \* An entry: `n` records from position `pos` of batch `val`, which holds
 \* `of`, and the base offset `off` its leader stamped.
-\* With OffsetSwitch an entry also carries `z`, the frame bit: a marker is
-\* below it, so it takes only the offsets its records need. The appender sets
-\* it from its own log (`Stamp`); this builds it clear.
+\* With OffsetSwitch an entry also carries `z`, the frame bit: it is a marker
+\* or one is below it, so it takes only the offsets its records need. The
+\* appender sets it from its own log (`Stamp`); this builds it clear.
 Entry(t, k, v, p, n, of, o) ==
     IF OffsetSwitch
     THEN [term |-> t, kind |-> k, val |-> v, pos |-> p, n |-> n, of |-> of, off |-> o, z |-> FALSE]
@@ -260,8 +261,8 @@ SnapRecSw(i, t, nx, st, sw) ==
     IF OffsetSwitch THEN [idx |-> i, term |-> t, next |-> nx, state |-> st, sw |-> sw]
     ELSE SnapRec(i, t, nx, st)
 SnapSw(sn) == OffsetSwitch /\ sn.sw
-\* Whether the entry after `e` is switched: `e` is switched or the marker.
-SwAfter(e) == OffsetSwitch /\ (e.z \/ e.kind = "marker")
+\* Whether the entry after `e` is switched: `e` is. A marker stamps itself.
+SwAfter(e) == OffsetSwitch /\ e.z
 
 \* A delivery: `cnt` records of batch `val` from position `pos` at offset
 \* `off`, `tail` when it ends the batch.
@@ -279,8 +280,9 @@ NoInstall == [step |-> "none", snap |-> NoSnap]
 \* What a shard's state machine holds where its log lost an applied entry.
 Lost == Entry(0, "lost", 0, 0, 0, 0, 0)
 
-\* The offsets an entry takes. Above a marker an entry with no record takes
-\* none; at and below it the rule is the one the cfg sets.
+\* The offsets an entry takes. From a marker on an entry with no record
+\* takes none, the marker included; below it the rule is the one the cfg
+\* sets.
 Adv(e) ==
     IF OffsetSwitch /\ e.z THEN EN(e)
     ELSE IF ZeroTakesOffset THEN Max(EN(e), 1) ELSE EN(e)
@@ -317,7 +319,7 @@ NextOff(s) == NextAfter(s, LastIdx(s))
 BaseSw(s) == OffsetSwitch /\ base[s].sw
 SwOf(s, i) == IF i = base[s].idx THEN BaseSw(s) ELSE SwAfter(EntryAt(s, i))
 \* Entry `e` as `s` stores it after index i.
-Stamp(s, i, e) == IF OffsetSwitch THEN [e EXCEPT !.z = SwOf(s, i)] ELSE e
+Stamp(s, i, e) == IF OffsetSwitch THEN [e EXCEPT !.z = SwOf(s, i) \/ e.kind = "marker"] ELSE e
 
 \* Where two logs agree by (index, term), which is all a follower checks.
 Common(i, j) ==
@@ -437,9 +439,9 @@ AppendMember(i) ==
 
 \* The offset switch's marker (`OffsetRule`). The fleet gate only decides
 \* whether a leader proposes it, so the model lets any leader whose log
-\* shows no committed marker propose one, once per term. A second marker
-\* takes no offset and changes nothing; a cut that drops an uncommitted one
-\* reverts the rule with it.
+\* shows no committed marker propose one, once per term. No marker takes an
+\* offset, so the switch leaves no gap; a second one changes nothing, and a
+\* cut that drops an uncommitted one reverts the rule with it.
 AppendMarker(i) ==
     /\ OffsetSwitch
     /\ ~\E k \in (base[i].idx + 1)..LastIdx(i) :
@@ -857,13 +859,13 @@ MarkedBy(p) == \E k \in 1..Min(p, Len(committed)) : committed[k].e.kind = "marke
 \* there, and a log's bits follow from its own prefix.
 RuleIsPrefixFunction ==
     OffsetSwitch =>
-        /\ \A i \in 1..Len(committed) : committed[i].e.z = MarkedBy(i - 1)
+        /\ \A i \in 1..Len(committed) : committed[i].e.z = MarkedBy(i)
         /\ \A s \in Servers :
             /\ BaseSw(s) = MarkedBy(base[s].idx)
             /\ SnapSw(snap[s]) = MarkedBy(snap[s].idx)
             /\ \A i \in (base[s].idx + 1)..LastIdx(s) :
                 EntryAt(s, i).z =
-                    (BaseSw(s) \/ \E k \in (base[s].idx + 1)..(i - 1) : EntryAt(s, k).kind = "marker")
+                    (BaseSw(s) \/ \E k \in (base[s].idx + 1)..i : EntryAt(s, k).kind = "marker")
 
 \* Every entry `s` holds or applied, with its index.
 Copies(s) ==

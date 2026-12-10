@@ -410,7 +410,7 @@ Yes == TRUE
 ZeroN == IF Batch THEN 0 ELSE 1
 
 \* With Switch, what an entry with no record takes when appended after `l`:
-\* one offset at and below the marker, none above it. The rule comes from
+\* one offset below the marker, none after it. The rule comes from
 \* the log, so a cut that drops the marker drops the rule.
 HasMarker(l) == \E j \in 1..Len(l) : l[j].k = "marker"
 NoRecN(l) == IF Switch THEN (IF HasMarker(l) THEN 0 ELSE 1) ELSE ZeroN
@@ -602,12 +602,12 @@ ClientWrite(l) ==
     /\ UNCHANGED diskVars
 
 \* The offset switch's marker. A leader whose log holds none proposes it;
-\* it takes one offset, as an entry at the marker does.
+\* it takes no offset, as no entry with no record does from it on.
 ProposeMarker(l) ==
     /\ Switch
     /\ Leads(l)
     /\ ~HasMarker(log[l])
-    /\ log' = [log EXCEPT ![l] = Append(@, [e |-> ep[l], t |-> term[l], k |-> "marker", v |-> 0, n |-> 1])]
+    /\ log' = [log EXCEPT ![l] = Append(@, [e |-> ep[l], t |-> term[l], k |-> "marker", v |-> 0, n |-> 0])]
     /\ UNCHANGED <<ep, cid, term, role, commit, match, retired, boot, msgs, acked, elected>>
     /\ UNCHANGED <<cpVars, counters>>
     /\ UNCHANGED diskVars

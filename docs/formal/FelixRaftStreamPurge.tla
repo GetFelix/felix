@@ -193,8 +193,8 @@ Gap == [kind |-> "gap", f |-> 0, h |-> 0]
 
 \* The offset switch, set by override in a cfg. Without it an offset is the
 \* index. With it the log also holds the switch's marker and a new
-\* leader's blank entry, and an entry above a marker that holds no record
-\* takes no offset. A re-form's gap keeps one offset per index
+\* leader's blank entry, and from a marker on an entry that holds no
+\* record, the marker included, takes no offset. A re-form's gap keeps one offset per index
 \* (FelixRaftReform.tla checks why).
 Switch == FALSE
 SwitchOn == TRUE
@@ -204,8 +204,10 @@ Yes == TRUE
 Marker == [kind |-> "marker", f |-> 0, h |-> 0]
 Blank == [kind |-> "blank", f |-> 0, h |-> 0]
 
-\* The offsets log[i] takes under rule `sw`.
-Take(i, sw) == IF log[i].kind \in {"rec", "gap"} \/ ~sw THEN 1 ELSE 0
+\* The offsets log[i] takes when it comes under rule `sw`. A marker is
+\* switched itself, so it takes none.
+Take(i, sw) ==
+    IF log[i].kind \in {"rec", "gap"} \/ ~(sw \/ log[i].kind = "marker") THEN 1 ELSE 0
 
 \* The offset of entry hi, walking from entry lo at offset o under rule sw.
 RECURSIVE OffFrom(_, _, _, _)
