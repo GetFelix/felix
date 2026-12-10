@@ -1,0 +1,1 @@
+- A retried idempotent publish to a Raft stream under `FsyncMode::OnCommit` now waits for the original batch to be synced before it is answered as a duplicate. Past the offset-rule marker the wait read its offset as an entry index, so it could return before the batch was on disk, or fail claiming the entries were cut (#3757).

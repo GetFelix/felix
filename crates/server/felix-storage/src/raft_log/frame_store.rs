@@ -1330,9 +1330,18 @@ impl FrameStore {
         if self.inner.written_commit() {
             return Ok(());
         }
-        // The durable bound counts entries, and `target` is a record offset:
-        // the two agree only below the offset-rule marker.
-        self.sync_through(one_per_entry::entry_at(target)).await
+        let Some(last) = target.checked_sub(1) else {
+            return Ok(());
+        };
+        // The durable bound counts entries, so sync through the entry holding
+        // the last offset: past the offset-rule marker an offset is not an
+        // index. Capped at the tail, since an offset the log never took is
+        // what a cut would leave too.
+        let holding = self
+            .blocking(move |inner| first_index_at(&inner.log.read(), last))
+            .await?;
+        let through = holding.saturating_next().min(self.tail_index_now());
+        self.sync_through(through).await
     }
 }
 

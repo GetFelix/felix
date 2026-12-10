@@ -379,6 +379,40 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     );
 }
 
+/// **A durable wait by offset syncs the entry holding that offset.** With
+/// offsets behind indexes, reading the offset as an index lands below the
+/// durable bound and returns with nothing synced; with offsets ahead, it
+/// lands past the tail and fails as if the entries were cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_wait_by_offset_syncs_the_entry_holding_it() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    // Entries 10..=12 hold offsets 4..=6.
+    store
+        .reset_to(Index::new(10), 4, false)
+        .await
+        .expect("reset");
+    put(&store, 10, 3).await;
+    assert_eq!(
+        store.durable_next_index(),
+        Index::new(10),
+        "nothing synced yet"
+    );
+    store.ensure_durable(7).await.expect("durable");
+    assert_eq!(store.durable_next_index(), Index::new(13));
+
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    // Entries 2..=4 hold offsets 10..=12.
+    store
+        .reset_to(Index::new(2), 10, false)
+        .await
+        .expect("reset");
+    put(&store, 2, 3).await;
+    store.ensure_durable(13).await.expect("durable");
+    assert_eq!(store.durable_next_index(), Index::new(5));
+}
+
 /// **A conditional is decided at the offset its entry lands at.** In a log
 /// whose offsets run behind its indexes, entry 10 lands at offset 4; decided
 /// at its index it would be stored as a blank.
