@@ -278,13 +278,7 @@ impl ForwardingHandler {
                 // not for whichever one this path happened to provide.
                 if let Err(err) = self
                     .engine
-                    .await_commit(
-                        &handle,
-                        Some(&key),
-                        &outcome,
-                        publish.shard.generation,
-                        self.quorum_timeout,
-                    )
+                    .await_commit(&handle, Some(&key), &outcome)
                     .await
                 {
                     metrics::record_served(metrics::OUTCOME_ERROR);

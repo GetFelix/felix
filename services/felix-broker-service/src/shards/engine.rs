@@ -987,24 +987,23 @@ impl StreamEngine {
 }
 
 impl StreamEngine {
-    /// Wait until the batch in `outcome`, written at `generation`, is
-    /// committed. Returns at once for a stream that does not acknowledge by
+    /// Whether the batch in `outcome`, written to a shard no Raft member
+    /// runs here, may be acknowledged. It never waits: such a shard has no
+    /// follower to wait on. Ok for a stream that does not acknowledge by
     /// its replicas, or when `shard` is `None`. An error means this broker
-    /// cannot say the batch is committed, not that it is lost.
+    /// cannot say the batch is committed, not that it is lost. A Raft
+    /// shard's publish waits through its `RaftShard` instead.
     pub async fn await_commit(
         &self,
         handle: &felix_broker::StreamHandle,
         shard: Option<&ShardKey>,
         outcome: &felix_broker::PublishOutcome,
-        generation: u64,
-        timeout: Duration,
     ) -> anyhow::Result<()> {
         // An in-memory publish takes no offset, so there is nothing to
         // commit: it was acknowledged when it was enqueued.
         if outcome.offsets.is_none() {
             return Ok(());
         }
-        let _ = (generation, timeout);
         Ok(self
             .local
             .await_commit(handle.consistency(), shard, outcome.offsets)?)

@@ -311,7 +311,7 @@ impl Cluster for BrokerCluster {
         shard: &ShardRef<'_>,
         handle: &StreamHandle,
         outcome: &PublishOutcome,
-        generation: u64,
+        _generation: u64,
     ) -> Result<(), WriteError> {
         // `produce` answered at what the level asks for, or later.
         if self.replication.on_raft(&Self::key(shard)) {
@@ -321,13 +321,7 @@ impl Cluster for BrokerCluster {
         let key = serving.map(|_| Self::key(shard));
         let committed = self
             .replication
-            .await_commit(
-                handle,
-                key.as_ref(),
-                outcome,
-                generation,
-                self.quorum_timeout,
-            )
+            .await_commit(handle, key.as_ref(), outcome)
             .await;
         fence::answer(serving.map(|ingress| &**ingress), key.as_ref(), committed).map_err(|err| {
             match err.downcast_ref::<CommitError>() {

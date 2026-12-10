@@ -110,12 +110,16 @@ followers, which store it at the leader's offsets.
 ### 2. Commit mark
 
 The commit mark is openraft's commit index. `RaftShard::await_commit`
-(`raft/engine.rs:225` `await_commit`) waits on it, and the service calls it through
-`StreamEngine::await_commit`:
+(`raft/engine.rs:225` `await_commit`) waits on it. A publish to a Raft shard
+reaches it through the shard's `RaftShard`, which `StreamEngine::raft` looks
+up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
+`services/felix-broker-service/src/shards/engine.rs`). Any other shard, in
+memory or on a standalone broker without durable storage, has no follower to
+wait on, and `StreamEngine::await_commit` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:756` `await_commit` and `:857` `await_commit`,
-  `serving/quic/handlers/publish/direct.rs:248` `await_commit`
-- MQTT: `serving/mqtt/writes.rs:465` `await_commit`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:754` `await_commit` and `:849` `await_commit`,
+  `serving/quic/handlers/publish/direct.rs:238` `await_commit`
+- MQTT: `serving/mqtt/writes.rs:462` `await_commit`
 - Kafka: `serving/kafka.rs:324` `await_commit`
 - Atomic commits: `serving/commit_ops.rs:418` `await_commit`
 - Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
@@ -164,8 +168,8 @@ core's readers take it through `StreamEngine::committed_bound`
 reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
-lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:347` `read_bound`,
-`serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:471` `confirm_read_leader`,
+lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:341` `read_bound`,
+`serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:465` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -1325,7 +1329,7 @@ path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
-- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:347` `read_bound`).
+- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:341` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
 - Group reads and atomic-commit state reads take a read-index round on a
   Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,

@@ -459,11 +459,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 offsets: written.outcome.offsets,
             };
             let shard = self.engine.serving().map(|_| key);
-            let wait = self.wait_within(deadline);
-            let quorum = self
-                .engine
-                .await_commit(handle, shard, &outcome, generation, wait)
-                .await;
+            let quorum = self.engine.await_commit(handle, shard, &outcome).await;
             if let Err(err) = quorum {
                 return match err.downcast_ref::<CommitError>() {
                     Some(CommitError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
