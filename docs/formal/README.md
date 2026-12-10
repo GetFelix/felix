@@ -404,7 +404,7 @@ registered, run by a workflow, nor listed there.
 | `FelixRaftPlacementSameIdGhostClaimCounts.cfg` | `SameIdGhost` where the claimant answers appends before its claim commits | violate `AckedSurvive`: a member that missed the claim still counts the old process |
 | `FelixRaftPlacementSameIdGhostUnrecorded.cfg` | `SameIdGhost` from slots that record no incarnation; a receiver refuses every incarnation but the recorded one. Under `LiveView` | expected to pass. Not registered: unfinished at seven hours on a 4-worker box (144M distinct states, 65.8M queued, no violation). Its two-term scope does not finish under the view, so this one was not run again |
 | `FelixRaftPlacementSameIdGhostUnrecordedTwoTerms.cfg` | `SameIdGhostUnrecorded` with two terms, under `LiveView` | expected to pass. Not registered: unfinished at seven hours on a 4-worker box (58.1M distinct states, 21M queued, no violation), and under the view still unfinished at 4 h 17 min on 4 workers (66.0M distinct states, 11.3M queued and growing, no violation) |
-| `FelixRaftPlacementSameIdGhostRetiredOnly.cfg` | `SameIdGhostUnrecorded` where a receiver refuses only incarnations its membership retired; the slot retired nothing, so the old process votes | violate `AckedSurvive`. Not registered: no violation at 9M distinct states after 27 minutes on a CI runner |
+| `FelixRaftPlacementSameIdGhostRetiredOnly.cfg` | `SameIdGhostUnrecorded` where a receiver refuses only incarnations its membership retired; the slot retired nothing, so the old process votes. Under `LiveView` | violate `AckedSurvive` (6.7M distinct states under the view, depth 20, 14 minutes on 4 workers). Without the view a CI runner found no violation at 9M distinct states in 27 minutes |
 | `FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms.cfg` | `SameIdGhostRetiredOnly` with two terms, under `LiveView` | violate `AckedSurvive` (1.9M distinct states under the view, depth 20, 5 minutes on 4 workers; 6.7M, depth 19 and 48 minutes without it) |
 | `FelixRaftPlacementSameIdGhostReachVotes.cfg` | witness: `SameIdGhostTwoTerms` under `LiveView`, where the wiped member claims its slot and votes again beside its old process, and a write is acknowledged | violate `NeverVotesBesideGhost` (132K distinct states, depth 18, under a minute) |
 | `FelixRaftPlacementSameIdGhostUnrecordedReachVotes.cfg` | witness: `SameIdGhostUnrecordedTwoTerms` under `LiveView`, where the wiped member claims a slot no membership recorded and votes again beside its old process, and a write is acknowledged | violate `NeverVotesBesideGhostUnrecorded` (1.0M distinct states, depth 18, 2 minutes) |
@@ -1814,7 +1814,8 @@ hide that bug. `SameIdGhostReachVotes` and `SameIdGhostUnrecordedReachVotes`
 show the wiped member still claims its slot, recorded or not, and votes
 beside its old process.
 With the view `SameIdGhost` finishes over three terms (10.7M distinct
-states, 39 minutes). The unrecorded ones do not: a slot that records no
+states, 39 minutes), and `SameIdGhostRetiredOnly` finds its violation
+(14 minutes). The unrecorded ones do not: a slot that records no
 incarnation lets every voting process, the old one included, write a
 record entry, and those entries multiply the logs. Most of that space is
 the Raft state itself, not history or dead state: dropping `elected`,

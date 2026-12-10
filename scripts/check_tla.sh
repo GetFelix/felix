@@ -488,6 +488,7 @@ expectations=(
   "FelixRaftPlacementSameIdGhostClaimCounts violates AckedSurvive"
   "FelixRaftPlacementSameIdGhost pass"
   "FelixRaftPlacementSameIdGhostTwoTerms pass"
+  "FelixRaftPlacementSameIdGhostRetiredOnly violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostReachVotes violates NeverVotesBesideGhost"
   "FelixRaftPlacementSameIdGhostUnrecordedReachVotes violates NeverVotesBesideGhostUnrecorded"
@@ -1007,7 +1008,8 @@ fi
 # not finish: 66.0M distinct, 11.3M queued and growing at 4 h 17 min on 4
 # workers, and SameIdGhostUnrecorded is larger and was not run again.
 # SameIdGhost itself passes under the view (10.7M distinct, depth 39, 39
-# minutes on 4 workers) and is registered.
+# minutes on 4 workers) and SameIdGhostRetiredOnly violates AckedSurvive
+# (6.7M distinct, depth 20, 14 minutes); both are registered.
 # The two-term scopes are checked too, under LiveView: SameIdGhostTwoTerms
 # (pass, 432K distinct, 2 minutes on 4 workers, 3.2M without the view) and
 # SameIdGhostRetiredOnlyTwoTerms (violates AckedSurvive at depth 20, 1.9M
@@ -1090,6 +1092,7 @@ weights=(
   "FelixRaftPlacementRewindSpareCommitted 114"
   "FelixRaftPlacementSameIdGhost 45"
   "FelixRaftPlacementSameIdGhostTwoTerms 3"
+  "FelixRaftPlacementSameIdGhostRetiredOnly 17"
   "FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms 6"
   "FelixRaftPlacementSameIdGhostUnrecordedReachVotes 3"
   "FelixRaftPlacementDirectTermsNoBarrier 19"
