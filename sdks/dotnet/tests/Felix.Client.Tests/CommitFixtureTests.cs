@@ -298,13 +298,15 @@ public class CommitFixtureTests
         var trimmed = await client.TrimBeforeAsync(f.Tenant, f.Namespace, f.TrimStream!, 0, tail - 1, tail, Bytes("who"));
         Assert.Equal(new ConditionalTrim(true, tail, tail - 1, null), trimmed);
 
-        // The trim took the offset the first one expected.
+        // The trim took no offset, so sent again it finds its floor in force.
         var again = await client.TrimBeforeAsync(f.Tenant, f.Namespace, f.TrimStream!, 0, tail - 1, tail, Bytes("who"));
-        Assert.Equal(new ConditionalTrim(false, null, null, tail + 1), again);
+        Assert.Equal(new ConditionalTrim(true, null, tail - 1, null), again);
 
         // At or below the floor nothing is written, but the tail must still match.
-        var noop = await client.TrimBeforeAsync(f.Tenant, f.Namespace, f.TrimStream!, 0, tail - 2, tail + 1);
+        var noop = await client.TrimBeforeAsync(f.Tenant, f.Namespace, f.TrimStream!, 0, tail - 2, tail);
         Assert.Equal(new ConditionalTrim(true, null, tail - 1, null), noop);
+        var stale = await client.TrimBeforeAsync(f.Tenant, f.Namespace, f.TrimStream!, 0, tail - 2, tail - 1);
+        Assert.Equal(new ConditionalTrim(false, null, null, tail), stale);
 
         var cursor = await Assert.ThrowsAsync<FelixException>(async () =>
         {

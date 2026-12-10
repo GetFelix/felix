@@ -25,7 +25,7 @@ use crate::broker::Broker;
 use crate::broker::shards::StreamHandle;
 use crate::commit::StateOp;
 use crate::error::{BrokerError, Result};
-use crate::stream::HeldBatch;
+use crate::stream::{HeldBatch, TrimRecord};
 
 type Committing<E> =
     Pin<Box<dyn Future<Output = std::result::Result<ProposalCommitted, ProposalFailed<E>>> + Send>>;
@@ -497,6 +497,10 @@ pub enum IdempotentProposal<E: Send + 'static> {
 /// Where an engine committed a proposed batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProposalCommitted {
+    /// The batch's first offset, `end` when it took none: past the
+    /// offset-rule marker a trim takes none, so `end` less the batch's
+    /// record count is not where it starts.
+    pub first: u64,
     /// One past the batch's last offset.
     pub end: u64,
     /// How many offsets just below the batch hold no record (a leader's
@@ -829,9 +833,11 @@ async fn finish<E>(
         refused: failed.refused,
     });
     let count = payloads.len() as u64;
+    // Where the engine says the batch starts. It took at most one offset
+    // per record.
     let first_offset = match &committed {
-        Ok(at) => at.end.checked_sub(count),
-        Err(_) => None,
+        Ok(at) if at.first <= at.end && at.end - at.first <= count => Some(at.first),
+        _ => None,
     };
     // Off its offset, the leader's log stored a blank, which followers copy.
     // Its outcome is known, so it is held as a blank, not a gap: nothing is
@@ -842,9 +848,10 @@ async fn finish<E>(
     };
     if let (Ok(at), None) = (&committed, first_offset) {
         tracing::error!(
+            first = at.first,
             end = at.end,
             count,
-            "an engine's committed end is below its batch"
+            "an engine's committed batch does not fit its records"
         );
     }
     // Never reset, so a wait cannot be refused.
@@ -861,11 +868,19 @@ async fn finish<E>(
         None => (None, None),
     };
     let batch = match (&committed, first_offset) {
-        (Ok(_), Some(first_offset)) if missed.is_some() => HeldBatch::blank(first_offset, count),
+        // Past the offset-rule marker a blank takes no offset, so it holds
+        // and moves nothing, as a refused batch does.
+        (Ok(at), Some(first_offset)) if missed.is_some() => match at.end - first_offset {
+            0 => HeldBatch::refused(),
+            taken => HeldBatch::blank(first_offset, taken),
+        },
         (Ok(at), Some(first_offset)) if let Some(trim) = trim => HeldBatch {
             payloads,
             first_offset,
-            trim: Some(trim.before),
+            trim: Some(TrimRecord {
+                floor: trim.before,
+                taken: at.end - first_offset,
+            }),
             ring_applied: Some(trim.applied),
             skipped_before: at.skipped_before,
             gap: false,

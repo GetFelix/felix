@@ -436,6 +436,7 @@ async fn a_batch_cut_by_a_leader_change_is_finished_by_its_resend() {
     let group = group.expect("group");
     for (position, payload) in [b"b", b"c"].into_iter().enumerate() {
         let command = Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {
@@ -622,6 +623,7 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
     let group = group.expect("group");
     for (sequence, payload) in [(2, b"b"), (3, b"c")] {
         let command = Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {
@@ -695,6 +697,7 @@ async fn a_cut_batch_finished_with_headers_keeps_each_records_own() {
     let group = group.expect("group");
     for (position, payload) in [b"b", b"c"].into_iter().enumerate() {
         let command = Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {
@@ -846,6 +849,7 @@ async fn a_member_installed_past_a_cut_batch_refuses_its_resend() {
     let group = group.expect("group");
     for (position, payload) in [b"a", b"b"].into_iter().enumerate() {
         let command = Command {
+            offset_rule: false,
             timestamp_micros: 1_700_000_000,
             payload: Bytes::from_static(payload),
             producer: Some(ProducerMark {

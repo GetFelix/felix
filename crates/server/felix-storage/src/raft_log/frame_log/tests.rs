@@ -9,6 +9,7 @@ use crate::segment::frame::FRAME_SEGMENT_HEADER_LEN;
 
 fn segment_header(first_index: u64, base_offset: u64) -> [u8; FRAME_SEGMENT_HEADER_LEN as usize] {
     FrameSegmentHeader {
+        switched: false,
         base_offset,
         first_index,
         created_at_micros: 0,
@@ -52,8 +53,9 @@ fn append(log: &mut FrameLog, entries: &[TestEntry]) -> Result<()> {
     let mut frames = Vec::new();
     let mut offset = log.next_offset();
     for entry in entries {
-        let frame = frame_from_entry::<Types, Codec>(&Codec, entry, offset, 7).expect("frame");
-        offset = offset_after(frame.base_offset, frame.count()).expect("offset");
+        let frame =
+            frame_from_entry::<Types, Codec>(&Codec, entry, offset, false, 7).expect("frame");
+        offset = offset_after(frame.base_offset, frame.count(), false).expect("offset");
         frames.push(frame);
     }
     log.append(&frames)
@@ -119,8 +121,8 @@ fn filled(dir: &Path, to: u64) -> FrameLog {
 /// index.
 fn roll_pending(log: &mut FrameLog, entries: &[TestEntry]) -> u64 {
     for entry in entries {
-        let frame =
-            frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), 7).expect("frame");
+        let frame = frame_from_entry::<Types, Codec>(&Codec, entry, log.next_offset(), false, 7)
+            .expect("frame");
         assert_eq!(
             log.append_until_sealed(std::slice::from_ref(&frame))
                 .expect("append"),
@@ -187,7 +189,7 @@ fn a_frame_stamped_off_the_derived_base_is_refused() {
     let dir = new_dir();
     let mut log = filled(dir.path(), 3);
     for stamped in [3, 5] {
-        let frame = frame_from_entry::<Types, Codec>(&Codec, &normal(1, 4, "x"), stamped, 7)
+        let frame = frame_from_entry::<Types, Codec>(&Codec, &normal(1, 4, "x"), stamped, false, 7)
             .expect("frame");
         let err = log.append(&[frame]).expect_err("refused");
         assert!(err.to_string().contains("derives 4"), "{err}");
@@ -310,19 +312,19 @@ fn a_purge_past_the_end_restarts_at_the_snapshot() {
         index: 31,
         offset: 8,
     };
-    log.restart_at(below)
+    log.restart_at(below, false)
         .expect_err("an offset the log gave out");
     let early = LogStart {
         index: 30,
         offset: 31,
     };
-    log.restart_at(early)
+    log.restart_at(early, false)
         .expect_err("not the entry after the purged id");
     let start = LogStart {
         index: 31,
         offset: 31,
     };
-    log.restart_at(start).expect("restart");
+    log.restart_at(start, false).expect("restart");
     assert_eq!(segment_files(dir.path()), vec![31]);
     append(&mut log, &history(31, 33)).expect("append");
     assert_eq!(bases(&log, 31), vec![(31, 31), (32, 32), (33, 33)]);
@@ -345,7 +347,7 @@ fn a_crash_between_a_restart_and_its_removals_leaves_only_the_restart() {
         index: 41,
         offset: 41,
     };
-    create_segment(dir.path(), &config(), start).expect("create");
+    create_segment(dir.path(), &config(), start, false).expect("create");
 
     let log = open(dir.path(), Some(40)).expect("reopen");
     assert_eq!(segment_files(dir.path()), vec![41]);
@@ -417,7 +419,7 @@ fn a_hole_between_segments_fails_the_open() {
         index: 41,
         offset: 21,
     };
-    create_segment(dir.path(), &config(), start).expect("create");
+    create_segment(dir.path(), &config(), start, false).expect("create");
     // No purge covers the entries between them.
     let err = open(dir.path(), Some(20)).expect_err("a hole");
     assert!(matches!(err, StorageError::Corruption(_)), "{err}");
@@ -435,7 +437,7 @@ fn a_segment_whose_base_is_not_derived_fails_the_open() {
         index: next,
         offset: next - 1,
     };
-    create_segment(dir.path(), &config(), start).expect("create");
+    create_segment(dir.path(), &config(), start, false).expect("create");
     let err = open(dir.path(), None).expect_err("not derived");
     assert!(err.to_string().contains("offset out of order"), "{err}");
 }
@@ -583,6 +585,7 @@ fn record_frame(index: u64, piece: Option<(u32, u32)>) -> Frame {
         None => FrameKind::Data { producer: None },
     };
     Frame {
+        switched: false,
         kind,
         index,
         generation: 2,
@@ -642,6 +645,7 @@ fn a_conditional_batch_is_read_by_offset_only_whole() {
     // entry between them, which no single batch could be.
     use crate::segment::frame::{FrameBody, FrameKind};
     let blank = Frame {
+        switched: false,
         kind: FrameKind::Blank,
         index: 17,
         generation: 2,
@@ -839,3 +843,4 @@ fn a_crash_creating_a_restart_segment_keeps_a_pending_seal() {
 mod crash_points;
 
 mod epoch_start;
+mod offset_rule;

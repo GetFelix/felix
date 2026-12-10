@@ -866,6 +866,7 @@ fn a_cut_reports_where_the_whole_frames_end() {
         base_offset: 0,
         first_index: 0,
         created_at_micros: 7,
+        switched: false,
     }
     .encode()
     .to_vec();
@@ -877,6 +878,7 @@ fn a_cut_reports_where_the_whole_frames_end() {
             index,
             generation: 2,
             base_offset: index,
+            switched: false,
             body: FrameBody::Records(vec![FrameRecord {
                 timestamp_micros: 100 + index,
                 payload: bytes::Bytes::from_static(b"12345678"),

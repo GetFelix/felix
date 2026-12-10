@@ -20,7 +20,7 @@ use crate::log::{
 };
 use crate::segment::frame::{
     BodyRef, Frame, FrameBody, FrameKind, FrameRecord, FrameRef, PIECE_CONDITIONAL, PieceTag,
-    ProducerTag, RecordRef,
+    ProducerTag, RecordRef, stamp,
 };
 
 /// The frame that holds `entry` at `base_offset`.
@@ -33,6 +33,7 @@ pub fn frame_from_entry<C, K>(
     codec: &K,
     entry: &C::Entry,
     base_offset: Offset,
+    switched: bool,
     timestamp_micros: u64,
 ) -> io::Result<Frame>
 where
@@ -41,19 +42,30 @@ where
     K: EntryCodec<C>,
 {
     let (record, generation) =
-        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros)?;
-    frame_from_record(record, generation, entry.log_id.index, base_offset)
+        record_from_entry::<C, K>(codec, entry, base_offset, timestamp_micros, &mut || {
+            Ok(None)
+        })?;
+    frame_from_record(
+        record,
+        generation,
+        entry.log_id.index,
+        base_offset,
+        switched,
+    )
 }
 
 /// The frame that holds the record an entry was stored as, at `index` and
-/// `base_offset`.
+/// `base_offset`. `rule` is whether the entry below it is switched; the
+/// frame is switched then, or when it is the offset-rule marker itself.
 pub(crate) fn frame_from_record(
     record: AppendRecord,
     generation: u64,
     index: u64,
     base_offset: Offset,
+    rule: bool,
 ) -> io::Result<Frame> {
     let (kind, holds_record) = kind_of(&record, index)?;
+    let switched = stamp(rule, kind);
     let body = if holds_record {
         one(record)
     } else {
@@ -64,6 +76,7 @@ pub(crate) fn frame_from_record(
         index,
         generation,
         base_offset,
+        switched,
         body,
     };
     frame
@@ -81,8 +94,10 @@ pub(crate) fn frame_ref(
     generation: u64,
     index: u64,
     base_offset: Offset,
+    rule: bool,
 ) -> io::Result<FrameRef<'_>> {
     let (kind, holds_record) = kind_of(record, index)?;
+    let switched = stamp(rule, kind);
     let body = if holds_record {
         BodyRef::Record(RecordRef {
             timestamp_micros: record.timestamp_micros,
@@ -98,6 +113,7 @@ pub(crate) fn frame_ref(
         index,
         generation,
         base_offset,
+        switched,
         body,
     })
 }
@@ -118,6 +134,7 @@ fn kind_of(record: &AppendRecord, index: u64) -> io::Result<(FrameKind, bool)> {
         RecordMark::Membership => opaque(FrameKind::Membership)?,
         RecordMark::Trim { floor } => opaque(FrameKind::Trim { floor })?,
         RecordMark::Group => opaque(FrameKind::Group)?,
+        RecordMark::OffsetRule => opaque(FrameKind::OffsetRule)?,
         RecordMark::Commit => (FrameKind::Commit, true),
         RecordMark::None => (FrameKind::Data { producer: None }, true),
         RecordMark::Opens(batch) if batch.len == 1 => {
@@ -236,6 +253,7 @@ pub(crate) fn record_from_frame(frame: Frame) -> io::Result<LogRecord> {
 /// reads as the opening record and its pieces, as an entry per record does.
 pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
     let (index, base, generation) = (frame.index, frame.base_offset, frame.generation);
+    let switched = frame.switched;
     let (producer, records) = match (frame.kind, frame.body) {
         (FrameKind::Data { producer }, FrameBody::Records(records)) if records.len() > 1 => {
             (producer, records)
@@ -246,6 +264,7 @@ pub(crate) fn records_from_frame(frame: Frame) -> io::Result<Vec<LogRecord>> {
                 index,
                 generation,
                 base_offset: base,
+                switched,
                 body,
             };
             return record_from_frame(frame).map(|record| vec![record]);
@@ -297,6 +316,9 @@ fn record_of(
             (RecordMark::Trim { floor }, bare(payload))
         }
         (FrameKind::Group, FrameBody::Opaque(payload)) => (RecordMark::Group, bare(payload)),
+        (FrameKind::OffsetRule, FrameBody::Opaque(payload)) => {
+            (RecordMark::OffsetRule, bare(payload))
+        }
         (kind, FrameBody::Records(mut records)) if records.len() == 1 => {
             let mark = match kind {
                 FrameKind::Commit => RecordMark::Commit,
@@ -341,7 +363,7 @@ fn record_of(
 
 /// The mark a piece frame was written from. `None` for a place no batch
 /// has.
-fn mark_of(piece: PieceTag) -> Option<RecordMark> {
+pub(crate) fn mark_of(piece: PieceTag) -> Option<RecordMark> {
     if !piece.well_formed() {
         return None;
     }

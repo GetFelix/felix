@@ -1095,6 +1095,7 @@ async fn a_reset_cut_short_is_finished_at_open(rounds: usize, interrupted: Inter
         tail,
         sender.accepted_generation(),
         tail + 1,
+        false,
     )
     .expect("store purged");
     // The pending-rewind marker's store and the offload step come first.

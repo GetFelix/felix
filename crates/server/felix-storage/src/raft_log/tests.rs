@@ -63,6 +63,7 @@ impl EntryCodec<Types> for Codec {
     fn encode_data(&self, data: &String) -> io::Result<AppendRecord> {
         let mark = match data.strip_prefix("trim:").and_then(|at| at.parse().ok()) {
             Some(floor) => RecordMark::Trim { floor },
+            None if data == "rule" => RecordMark::OffsetRule,
             None => RecordMark::None,
         };
         let mut record = record(mark, data.as_bytes());
@@ -77,10 +78,16 @@ impl EntryCodec<Types> for Codec {
     }
 
     /// `at:<n>` holds its record only at offset `n`.
-    fn blank_at(&self, data: &String, offset: Offset) -> bool {
-        data.strip_prefix("at:")
+    fn blank_at(
+        &self,
+        data: &String,
+        offset: Offset,
+        _below: &mut dyn FnMut() -> std::io::Result<Option<crate::log::CondPiece>>,
+    ) -> std::io::Result<bool> {
+        Ok(data
+            .strip_prefix("at:")
             .and_then(|at| at.parse::<Offset>().ok())
-            .is_some_and(|at| at != offset)
+            .is_some_and(|at| at != offset))
     }
 
     fn encode_membership(&self, membership: &Membership) -> io::Result<Bytes> {
@@ -228,6 +235,7 @@ pub(crate) async fn store(raft: &RaftLog<Types, Codec>, entries: &[TestEntry]) -
                 entry,
                 entry.log_id.index(),
                 1_700_000_000,
+                &mut || Ok(None),
             )?;
             generation = stamped;
             records.push(record);
@@ -531,12 +539,14 @@ async fn a_record_below_the_first_index_is_no_entry() {
         })
         .await
         .expect("read");
-    let err = entry_from_record::<Types, Codec>(&Codec, records[0].clone(), 1).expect_err("below");
+    let err =
+        entry_from_record::<Types, Codec>(&Codec, 0, records[0].clone(), 1).expect_err("below");
     assert!(
         err.to_string().contains("below the log's first index"),
         "{err}"
     );
-    entry_from_record::<Types, Codec>(&Codec, records[1].clone(), 1).expect("at the first index");
+    entry_from_record::<Types, Codec>(&Codec, 1, records[1].clone(), 1)
+        .expect("at the first index");
 
     // A log placed at a base holds nothing below it, and reads that way.
     let placed = tempdir().expect("dir");

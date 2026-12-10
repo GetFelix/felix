@@ -14,9 +14,10 @@ fn records(count: usize) -> Vec<AppendRecord> {
         .collect()
 }
 
-/// **An epoch starts where its base ends, plus its gap, across reopens.**
-/// The base's entries 4 to 7 hold offsets 3 to 6, so the base ends at
-/// index 8 but offset 7, and the epoch from index 20 starts at offset 19.
+/// **An epoch starts past where its base ends, plus its gap, across
+/// reopens.** The base's entries 4 to 7 hold offsets 3 to 6, so the base
+/// ends at index 8 but offset 7. Its end plus the gap is 19, below the
+/// epoch's first index, so the epoch from index 20 starts at offset 20.
 /// `raft-epoch` names indexes only: taken as offsets, the reopened log
 /// would not find the epoch its base waits for, and once the epoch is
 /// written it would not open past the jump.
@@ -39,12 +40,12 @@ async fn an_epoch_starts_at_its_bases_end_offset_across_reopens() {
         .append_for_tests(20, records(1), 2)
         .await
         .expect("epoch");
-    assert_eq!(store.next_offset_after(20).expect("read"), Some(20));
+    assert_eq!(store.next_offset_after(20).expect("read"), Some(21));
     store.close().await.expect("close");
 
     let store = open_store(dir.path(), FsyncMode::OnCommit);
     assert_eq!(store.next_offset_after(6).expect("base"), Some(6));
-    assert_eq!(store.index_at_offset(19).expect("at 19"), 20);
-    assert_eq!(store.next_offset_after(20).expect("read"), Some(20));
+    assert_eq!(store.index_at_offset(20).expect("at 20"), 20);
+    assert_eq!(store.next_offset_after(20).expect("read"), Some(21));
     store.close().await.expect("close");
 }

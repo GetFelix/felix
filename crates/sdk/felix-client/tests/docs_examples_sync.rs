@@ -517,7 +517,7 @@ const RUST_MD_EXAMPLES: &[Example] = &[
         "Trimming a shard's head",
         1,
         Body {
-            params: "client: &Client, floor: u64, mut next: u64",
+            params: "client: &Client, floor: u64, next: u64",
             context: "",
         },
     ),

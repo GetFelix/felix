@@ -147,6 +147,11 @@ pub(crate) struct Group {
     incoming: Arc<Incoming>,
     /// What a cache shard's leader stamps entries and judges expiry by.
     clock: Clock,
+    /// Whether the fleet finalized `raft_snapshot_offsets`, which lets this
+    /// member, leading a stream shard, propose the offset-rule marker.
+    rule_gate: Option<machine::CarryOffsets>,
+    /// The term this member last proposed the marker in, and when.
+    rule_offered: parking_lot::Mutex<Option<(u64, u64)>>,
     #[cfg(test)]
     pub(crate) gate: Arc<propose::Gate>,
     #[cfg(test)]
@@ -771,6 +776,10 @@ fn wall_clock_nanos() -> u64 {
 /// Expired values deleted by one pass of the expiry task.
 const EXPIRE_AT_ONCE: usize = 256;
 
+/// How long a leader waits for its offset-rule marker to apply before it
+/// proposes another.
+const RULE_RETRY_MS: u64 = 10_000;
+
 /// How long a stop waits for the member's queued flushes.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -880,6 +889,7 @@ impl Group {
             }),
         )
         .await?;
+        let rule_gate = carry_offsets.clone();
         if let Some(gate) = carry_offsets {
             machine.carry_offsets_when(gate);
         }
@@ -996,6 +1006,8 @@ impl Group {
             groups,
             incoming: Arc::default(),
             clock,
+            rule_gate,
+            rule_offered: parking_lot::Mutex::default(),
             #[cfg(test)]
             gate: Arc::default(),
             #[cfg(test)]
@@ -1176,6 +1188,9 @@ impl Group {
         // The ticker found a leader's heartbeat due by its own gap, so it
         // is sent whatever openraft's timer says: that timer runs at the
         // peer deadline, which is longer than the gap.
+        if self.leads() {
+            self.offer_offset_rule();
+        }
         let ticked = match self.leads() {
             true => self.raft.trigger().heartbeat().await,
             false => self.raft.trigger().tick().await,
@@ -1187,6 +1202,37 @@ impl Group {
         {
             tracing::warn!(group = %self.id, member = %self.member, error = %err, "a Raft group stopped and is no longer ticked");
         }
+    }
+
+    /// Propose the offset-rule marker, leading a stream shard whose fleet
+    /// finalized `raft_snapshot_offsets` and whose applied log holds no
+    /// marker yet. Only once the term is open, so the marker follows the
+    /// term's blank. A marker that does not commit is offered again after
+    /// [`RULE_RETRY_MS`]; a second one that does is a no-op. Apply depends
+    /// on the log alone, never on this gate, which members can see change
+    /// at different moments.
+    fn offer_offset_rule(&self) {
+        if self.cache.is_some()
+            || self.commits.borrow().switched()
+            || !self.rule_gate.as_ref().is_some_and(|gate| gate())
+        {
+            return;
+        }
+        let lead = self.leadership.lead();
+        let Some(term) = lead.term.filter(|_| lead.open) else {
+            return;
+        };
+        let now = self.pace.timers.now();
+        {
+            let mut offered = self.rule_offered.lock();
+            if offered.is_some_and(|(at, when)| at == term && now < when + RULE_RETRY_MS) {
+                return;
+            }
+            *offered = Some((term, now));
+        }
+        tracing::info!(group = %self.id, term, "proposing the offset-rule marker");
+        // Its answer is not waited on: the applied log says whether it took.
+        let _ = self.send(propose::split_marker(term));
     }
 
     /// Turn openraft's election timer on: this member's pace has run out,
@@ -2058,8 +2104,18 @@ impl Group {
         // voter's purged id sits at the gap's end, with the base below it.
         let disk = self.log.frame_store().clone();
         let floor = move |last: u64| base_floor(&disk, last);
+        let disk = self.log.frame_store().clone();
+        let start_of = move |index: u64| disk.start_of(index).map_err(|err| err.to_string());
         let mut reader = self.log.reader();
-        let chunk = super::base_pull::serve(&mut reader, floor, base, start, max_bytes, max_count)
+        let chunk = super::base_pull::serve(
+            &mut reader,
+            floor,
+            start_of,
+            base,
+            start,
+            max_bytes,
+            max_count,
+        )
             .await
             .map_err(|why| {
                 tracing::warn!(group = %self.id, member = %self.member, learner = %from, start, "refused a base pull: {why}");
@@ -2068,6 +2124,7 @@ impl Group {
         Ok(Reply::Base {
             floor: chunk.floor,
             entries: chunk.entries,
+            start: chunk.start,
         })
     }
 
@@ -2800,7 +2857,10 @@ impl Group {
                     clock: Arc::clone(&self.clock),
                     last: 0,
                 }),
-                self.log.frame_store().clone(),
+                Box::new(propose::ProposeLog {
+                    store: self.log.frame_store().clone(),
+                    positions: self.log.positions(),
+                }),
             );
             #[cfg(test)]
             let run = propose::Polled {
@@ -3327,6 +3387,7 @@ impl Group {
             dropped_ticks: self.dropped_ticks.load(Ordering::Relaxed),
             client_writes: self.client_writes.load(Ordering::Relaxed),
             membership: self.membership_progress(),
+            offset_rule: self.commits.borrow().switched(),
         }
     }
 
@@ -3726,7 +3787,7 @@ pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
     // From the entry's own frame: on a re-formed copy the index after the
     // base's last entry is a gap.
     let as_of = match store.end_offset_of(last) {
-        Ok(Some(end)) => end.checked_sub(1).map_or(0, |at| store.floor_as_of(at)),
+        Ok(Some(_)) => store.floor_as_of(last),
         // No floor is better known than the log's base, which a learner
         // must not pull below either.
         Ok(None) | Err(_) => 0,

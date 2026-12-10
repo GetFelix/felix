@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::entry_frame::{frame_from_record, frame_ref, records_from_frame};
+use super::entry_frame::{frame_from_record, frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
     EpochGap, FrameLog, FrameLogConfig, LogStart, OffsetRuns, Wrote, offset_after, remove_segments,
 };
@@ -41,8 +41,8 @@ use crate::disk_log::{
     InlineWrites, ProducerSequence, Refused, UnfinishedBatch, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::{
-    AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
-    ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    AppendRecord, AppendResult, BoxFuture, CondPiece, FsyncMode, LogConfig, LogRecord, Offset,
+    ReadPage, ReadRange, RecordMark, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
 use crate::segment::frame::writer::BlankSegment;
@@ -143,6 +143,8 @@ type Fence<'a> = parking_lot::RwLockReadGuard<'a, ()>;
 
 /// What [`Inner::tail_at`] keeps.
 struct TailAt {
+    /// The oldest index. `offsets.next()` pairs the next index with the
+    /// next offset.
     base: u64,
     offsets: OffsetRuns,
 }
@@ -449,12 +451,14 @@ impl FrameStore {
                 offset: purged.end(),
             },
         );
+        let switched = purged.is_some_and(|purged| purged.switched);
         let purged = purged.map(|purged| purged.index);
         // Opened as if nothing were purged, so the open neither removes the
         // segments below the purged id nor restarts past it: the Raft log
         // above decides that on its next purge or append, as it does over
         // a record log (see `removal.rs`).
-        let mut log = FrameLog::open_with_gaps(dir, label, config.frames, start, None, &epochs)?;
+        let mut log =
+            FrameLog::open_with_gaps(dir, label, config.frames, start, switched, None, &epochs)?;
         if let Some(purged) = purged {
             log.hide_through(purged);
         }
@@ -608,8 +612,8 @@ impl FrameStore {
 
 /// Cutting a copy back to a backup point, offline.
 impl FrameStore {
-    /// The index of the entry that starts at offset `point`, or the log's
-    /// next index when the log ends at `point`: where a backup point, which
+    /// The index of the last entry that starts at offset `point`, or the
+    /// log's next index when the log ends at `point`: where a backup point, which
     /// names an offset, cuts this log. Refused with
     /// [`StorageError::OutsideLog`] when the log ends before `point` or
     /// begins after it, and when `point` is inside an entry or in a
@@ -627,7 +631,13 @@ impl FrameStore {
         if point == tail {
             return Ok(log.next_index());
         }
-        let index = first_index_at(&log, point)?;
+        let mut index = first_index_at(&log, point)?;
+        // After the offset-rule marker a blank takes no offset and starts
+        // where the next entry does. The cut keeps such blanks, as it does
+        // at the tail, so it is the last entry that starts at the point.
+        while log.end_offset_of(index)? == Some(point) && log.offset_at(index + 1)? == Some(point) {
+            index += 1;
+        }
         // An epoch's first entry sits above a re-form gap, where no entry
         // ends: it starts at the epoch's first offset, as the log's first
         // entry starts at its base.
@@ -650,11 +660,52 @@ impl FrameStore {
         Ok(index)
     }
 
+    /// Whether an entry of `generation` ends where the entry at index
+    /// `point` starts. That entry took the offset below the cut, or is a
+    /// blank after it that took none: a backup point names the term of the
+    /// last entry its leader acknowledged, which may be either. Several
+    /// entries end there only after the offset-rule marker; before it this
+    /// reads the entry at `point - 1` alone. `purged` stands in when the
+    /// walk passes the log's start.
+    async fn ends_with_generation(
+        &self,
+        point: u64,
+        generation: u64,
+        purged: Option<u64>,
+    ) -> Result<bool> {
+        self.blocking(move |inner| {
+            inner.check_usable()?;
+            let log = inner.log.read();
+            let mut at = point;
+            while let Some(index) = at.checked_sub(1)
+                && index >= log.oldest_index()
+            {
+                let Some(frame) = log
+                    .read_held(index, index + 1)?
+                    .into_iter()
+                    .find(|frame| frame.index == index)
+                else {
+                    return Ok(false);
+                };
+                if frame.generation == generation {
+                    return Ok(true);
+                }
+                if frame.end_offset() != Some(frame.base_offset) {
+                    return Ok(false);
+                }
+                at = index;
+            }
+            Ok(at > 0 && purged == Some(generation))
+        })
+        .await
+    }
+
     /// Cut the log back to `point`, an index (see [`Self::index_at_point`]),
     /// and save `point` as one past the committed index, raised or lowered: a restore goes back in time
     /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
     /// ends before `point` or begins after it, and with nothing written
-    /// unless the entry below `point` was written by `generation`. `purged`
+    /// unless an entry ending at `point` was written by `generation` (see
+    /// [`Self::ends_with_generation`]). `purged`
     /// is the generation of the purged or snapshotted id at `point - 1`,
     /// which stands in when the log starts at `point`. Running it again is
     /// a no-op.
@@ -686,7 +737,7 @@ impl FrameStore {
             None => 0,
         };
         if let Some(expect) = generation
-            && below != expect
+            && !self.ends_with_generation(point, expect, purged).await?
         {
             let why = if below == 0 {
                 "no record of its term, so this copy cannot show it holds the point".to_string()
@@ -835,7 +886,9 @@ impl FrameStore {
         head.pending_floor()
     }
 
-    pub fn floor_as_of(&self, index: Offset) -> Offset {
+    /// The floor the trims at or below the entry at `index` set, committed
+    /// or not.
+    pub fn floor_as_of(&self, index: u64) -> Offset {
         self.inner.head.lock().floor_as_of(index)
     }
 
@@ -861,7 +914,12 @@ impl FrameStore {
             let now = now_micros();
             let mut cut = None;
             for (next, bytes) in sealed {
-                let hidden = next <= hidden_below;
+                // The segment ends at an index. Past the offset-rule marker
+                // its offset can be lower, and the cut is a trim's floor.
+                let Some(end) = inner.log.read().offset_at(next)? else {
+                    break;
+                };
+                let hidden = end <= hidden_below;
                 let over_size = bounds.bytes.is_some_and(|max| total > max);
                 // The newest entry decides, so nothing younger than the
                 // bound goes; a segment whose last entry cannot be read is
@@ -877,7 +935,7 @@ impl FrameStore {
                     break;
                 }
                 total = total.saturating_sub(bytes);
-                cut = Some(next);
+                cut = Some(end);
             }
             Ok(cut)
         })
@@ -951,6 +1009,60 @@ impl FrameStore {
             },
         };
         Ok(Some(super::frame_log::gap_end_offset(after, first)))
+    }
+
+    /// Whether a re-form epoch after `base_last` comes after the offset-rule
+    /// marker: the gap carries the base's rule over, read from the base's
+    /// last frame. `None` when the log does not hold that entry.
+    pub fn epoch_switched(&self, base_last: Option<u64>) -> Result<Option<bool>> {
+        match base_last {
+            Some(last) => self.switched_after(last),
+            None => Ok(Some(false)),
+        }
+    }
+
+    /// The offset the entry at `index` starts at and the offset rule it is
+    /// under, read from the log, below the purged id too: what a learner
+    /// staging a re-form base from this entry on starts its log at. `None`
+    /// when the log does not hold the entry.
+    pub fn start_of(&self, index: u64) -> Result<Option<super::CarriedEnd>> {
+        self.inner.check_usable()?;
+        let log = self.inner.log.read();
+        Ok(log
+            .offset_at(index)?
+            .zip(log.switched_at(index)?)
+            .map(|(end, switched)| super::CarriedEnd { end, switched }))
+    }
+
+    /// The index and the offset the log's next entry takes, read together.
+    pub fn next_position(&self) -> (u64, Offset) {
+        self.inner.tail_at.lock().offsets.next()
+    }
+
+    /// The offset rule the log's next entry is under while it holds no
+    /// entry, `None` once it holds one.
+    pub fn empty_rule(&self) -> Option<bool> {
+        let log = self.inner.log.read();
+        log.last_held().is_none().then(|| log.next_switched())
+    }
+
+    /// Whether the entry after the one at `index` comes after the
+    /// offset-rule marker, read from that entry's own frame. Below the
+    /// purged id too, like
+    /// [`Self::end_offset_of`]. `None` when the log does not hold the entry.
+    pub fn switched_after(&self, index: u64) -> Result<Option<bool>> {
+        self.inner.check_usable()?;
+        let log = self.inner.log.read();
+        // A read below the oldest entry is refused as trimmed; a log purged
+        // past the entry simply does not hold it.
+        if index < log.oldest_index() {
+            return Ok(None);
+        }
+        Ok(log
+            .read_held(index, index.saturating_add(1))?
+            .first()
+            .filter(|frame| frame.index == index)
+            .map(|frame| frame.switched))
     }
 
     /// The index of the entry holding `offset`, or of the first entry
@@ -1113,14 +1225,14 @@ impl FrameStore {
     /// Cut the log's entries and start again at `base`. Not an API.
     #[doc(hidden)]
     pub async fn reset_to_for_tests(&self, base: Offset) -> Result<()> {
-        RaftStore::reset_to(self, base, base).await
+        RaftStore::reset_to(self, base, base, false).await
     }
 
     /// Cut the log's entries and start again at index `base`, whose entry
     /// takes `offset`. Not an API.
     #[doc(hidden)]
     pub async fn reset_to_at_for_tests(&self, base: u64, offset: Offset) -> Result<()> {
-        RaftStore::reset_to(self, base, offset).await
+        RaftStore::reset_to(self, base, offset, false).await
     }
 
     /// Fail this log's next sync, as a failed fsync would: the log is
@@ -1270,7 +1382,10 @@ impl FrameStore {
             offset: base_end,
         };
         let end = super::frame_log::gap_end_offset(after, first_index);
-        purged::store(dir, &purged::Purged::ending_at(first_index - 1, 1, end))?;
+        purged::store(
+            dir,
+            &purged::Purged::ending_at(first_index - 1, 1, end, false),
+        )?;
         Ok(())
     }
 
@@ -1300,6 +1415,7 @@ impl FrameStore {
                 })
                 .collect();
             let frame = Frame {
+                switched: log.next_switched(),
                 kind: FrameKind::Data { producer: None },
                 index,
                 generation,
@@ -1724,7 +1840,12 @@ impl Inner {
         if first != log.next_index() {
             return Ok(AppendStep::Stale);
         }
-        let frames = match frames(&records, first, log.next_offset(), &writers) {
+        let frames = match frames(
+            &records,
+            first,
+            (log.next_offset(), log.next_switched()),
+            &writers,
+        ) {
             Ok(frames) => frames,
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
@@ -1764,7 +1885,12 @@ impl Inner {
         if first != log.next_index() {
             return Ok(Ok(AppendStep::Stale));
         }
-        let frames = match frames(&records, first, log.next_offset(), &writers) {
+        let frames = match frames(
+            &records,
+            first,
+            (log.next_offset(), log.next_switched()),
+            &writers,
+        ) {
             Ok(frames) => frames,
             Err(err) => return Ok(Err(refusal(StorageError::Io(err), None))),
         };
@@ -1848,6 +1974,7 @@ impl Inner {
                             frame.generation,
                             frame.index,
                             frame.base_offset,
+                            frame.switched,
                         )
                     })
                     .collect::<io::Result<Vec<_>>>();
@@ -1870,7 +1997,7 @@ impl Inner {
             .iter()
             .any(|record| matches!(record.mark, RecordMark::Trim { .. }));
         if holds_trim {
-            self.head.lock().observe(first_offset, records);
+            self.head.lock().observe(first, records);
             self.head_pending.store(true, Ordering::Release);
         }
         self.moved(log);
@@ -2201,11 +2328,16 @@ impl Inner {
             }
             'frames: for frame in frames {
                 from = frame.index + 1;
-                // Every entry takes max(count, 1) offsets, so one that holds
-                // no record (a trim, a blank) still moves the read past it.
-                let frame_end = frame
-                    .base_offset
-                    .saturating_add(u64::from(frame.count().max(1)));
+                // Below the offset-rule marker an entry that holds no record
+                // (a trim, a blank) still takes an offset and moves the read
+                // past it. Past the marker it takes none and is not read: it
+                // shares its base offset with the record after it.
+                let frame_end = offset_after(frame.base_offset, frame.count(), frame.switched)
+                    .unwrap_or(Offset::MAX);
+                if frame_end == frame.base_offset {
+                    seen = seen.max(frame_end);
+                    continue;
+                }
                 for record in records_from_frame(frame).map_err(StorageError::Io)? {
                     // A batch entry holding the start has records before it.
                     if record.offset < range.start {
@@ -2227,8 +2359,48 @@ impl Inner {
         Ok((records, seen))
     }
 
-    /// The time of the entry just below `next`.
-    fn newest_timestamp(&self, next: Offset) -> Result<Option<u64>> {
+    /// See [`RaftStore::read_entries`]. Each entry is one frame: its index is
+    /// the frame's, never one derived from the record's offset.
+    fn read_entries(&self, start: u64, max_bytes: usize) -> Result<Vec<(u64, LogRecord)>> {
+        let log = self.log.read();
+        let end = log.next_index();
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        // Below the oldest segment there is nothing to read; the caller sees
+        // the first index it gets back and decides.
+        let mut from = start.max(log.oldest_index());
+        const STEP: u64 = 64;
+        while from < end && (entries.is_empty() || bytes < max_bytes) {
+            let until = from.saturating_add(STEP).min(end);
+            let mut frames = log.read_held(from, until)?;
+            if frames.is_empty() {
+                // A re-form's gap has no indexes, as in `read_records`.
+                match log.next_held_index(until) {
+                    Some(next) => {
+                        frames = log.read_held(next, next.saturating_add(STEP).min(end))?
+                    }
+                    None => break,
+                }
+                if frames.is_empty() {
+                    break;
+                }
+            }
+            for frame in frames {
+                from = frame.index + 1;
+                let index = frame.index;
+                let record = record_from_frame(frame).map_err(StorageError::Io)?;
+                bytes += record.payload.len();
+                entries.push((index, record));
+                if bytes >= max_bytes {
+                    return Ok(entries);
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The time of the entry just below index `next`.
+    fn newest_timestamp(&self, next: u64) -> Result<Option<u64>> {
         let Some(last) = next.checked_sub(1) else {
             return Ok(None);
         };
@@ -2604,6 +2776,18 @@ impl RaftStore for FrameStore {
         Ok(self.tail_offset_now())
     }
 
+    fn switched_at(&self, index: u64) -> Result<bool> {
+        self.inner
+            .log
+            .read()
+            .switched_at(index)?
+            .ok_or(StorageError::Trimmed {
+                requested: index,
+                oldest: RaftStore::base_index(self),
+                trim_headers: None,
+            })
+    }
+
     fn next_offset_after(&self, index: u64) -> Result<Offset> {
         // `None` is below the log, where a caller that derives offsets has
         // nothing to derive from.
@@ -2621,11 +2805,12 @@ impl RaftStore for FrameStore {
         index: u64,
         base: Offset,
         record: &AppendRecord,
+        switched: bool,
     ) -> io::Result<Offset> {
-        let frame = frame_ref(record, UNKNOWN_WRITER, index, base)?;
+        let frame = frame_ref(record, UNKNOWN_WRITER, index, base, switched)?;
         #[cfg(test)]
         let base = base + self.inner.skew_offset_after_record.load(Ordering::Acquire);
-        offset_after(base, frame.count())
+        offset_after(base, frame.count(), frame.switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))
     }
 
@@ -2660,21 +2845,39 @@ impl RaftStore for FrameStore {
         write().map_err(StorageError::Io)
     }
 
-    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send {
+    fn cond_piece_at(&self, index: u64) -> Result<Option<CondPiece>> {
+        let log = self.inner.log.read();
+        if index < log.oldest_index() || index >= log.next_index() {
+            return Ok(None);
+        }
+        Ok(log
+            .read_held(index, index + 1)?
+            .first()
+            .filter(|frame| frame.index == index)
+            .and_then(|frame| match frame.kind {
+                FrameKind::Piece(piece) => match super::entry_frame::mark_of(piece) {
+                    Some(RecordMark::CondPiece(piece)) => Some(piece),
+                    _ => None,
+                },
+                _ => None,
+            }))
+    }
+
+    fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send {
         self.blocking(move |inner| {
             inner.check_usable()?;
             let log = inner.log.read();
-            if offset < log.oldest_index() || offset >= log.next_index() {
+            if index < log.oldest_index() || index >= log.next_index() {
                 return Ok(WriterAt::Absent);
             }
-            Ok(match log.read_held(offset, offset + 1)?.first() {
-                Some(frame) if frame.index == offset => WriterAt::Generation(frame.generation),
+            Ok(match log.read_held(index, index + 1)?.first() {
+                Some(frame) if frame.index == index => WriterAt::Generation(frame.generation),
                 _ => WriterAt::Absent,
             })
         })
     }
 
-    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send {
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send {
         self.blocking(|inner| {
             inner.check_usable()?;
             Ok(inner
@@ -2694,6 +2897,17 @@ impl RaftStore for FrameStore {
             inner
                 .read_records(range, TrimRecords::Include)
                 .map(|(records, _)| records)
+        })
+    }
+
+    fn read_entries(
+        &self,
+        start: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<(u64, LogRecord)>>> + Send {
+        self.blocking(move |inner| {
+            inner.check_open()?;
+            inner.read_entries(start, max_bytes)
         })
     }
 
@@ -2848,7 +3062,12 @@ impl RaftStore for FrameStore {
         })
     }
 
-    fn reset_to(&self, base: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+    fn reset_to(
+        &self,
+        base: u64,
+        offset: Offset,
+        switched: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
             let _seal = inner.seal.lock();
@@ -2866,7 +3085,7 @@ impl RaftStore for FrameStore {
                 index: base,
                 offset,
             };
-            inner.poison_on("a reset", log.restart_at(start))?;
+            inner.poison_on("a reset", log.restart_at(start, switched))?;
             inner.cut(&log);
             inner.poison_on("a reset", inner.producers.lock().reset_done())?;
             inner.keep_head(&log);
@@ -3063,11 +3282,12 @@ fn written_through_raft() -> StorageError {
 }
 
 /// The frames that hold `records` from index `first`, each at the base
-/// offset the one before it derives, borrowing the records.
+/// offset and under the offset rule the one before it derives, borrowing
+/// the records. `start` is the log's next offset and rule.
 fn frames<'a>(
     records: &'a [AppendRecord],
     first: Offset,
-    mut offset: Offset,
+    (mut offset, mut switched): (Offset, bool),
     writers: &WrittenBy,
 ) -> io::Result<Vec<FrameRef<'a>>> {
     let WrittenBy::Writers(runs) = writers else {
@@ -3083,9 +3303,10 @@ fn frames<'a>(
         while let Some(run) = runs.next_if(|run| run.start_offset <= index) {
             generation = run.generation;
         }
-        let frame = frame_ref(record, generation, index, offset)?;
-        offset = offset_after(offset, frame.count())
+        let frame = frame_ref(record, generation, index, offset, switched)?;
+        offset = offset_after(offset, frame.count(), frame.switched)
             .ok_or_else(|| io::Error::other("frame offsets run past the largest offset"))?;
+        switched = frame.switched;
         frames.push(frame);
     }
     Ok(frames)
@@ -3309,14 +3530,15 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
         if let Some(last) = frames.last() {
             from = last.index + 1;
         }
-        let records = records_of(frames)?;
-        trims.extend(
-            records
-                .iter()
-                .filter(|record| record.mark.is_trim())
-                .cloned(),
-        );
-        Ok(records)
+        for frame in frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::Trim { .. }))
+        {
+            let index = frame.index;
+            let record = record_from_frame(frame.clone()).map_err(StorageError::Io)?;
+            trims.push((index, record));
+        }
+        records_of(frames)
     })?;
     Ok((producers, FrameHead::rebuild(dir, &trims)?))
 }

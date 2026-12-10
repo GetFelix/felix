@@ -25,12 +25,15 @@ use crate::log::Offset;
 #[derive(Clone)]
 pub struct WrittenToken(Arc<parking_lot::Mutex<Option<oneshot::Sender<WrittenPoint>>>>);
 
-/// Where a token's entry was written: its log point, and the offset after
-/// the entry's last record, which is the next entry's base offset. Equal to
-/// `point.index + 1` while every entry takes one offset.
+/// Where a token's entry was written: its log point, its base offset, and
+/// the offset after its last record, which is the next entry's base offset.
+/// The two are equal for an entry that takes no offset (a trim past the
+/// offset-rule marker). While every entry takes one, `base_offset` is
+/// `point.index` and `next_offset` is `point.index + 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WrittenPoint {
     pub point: LogPoint,
+    pub base_offset: Offset,
     pub next_offset: Offset,
 }
 

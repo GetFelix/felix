@@ -96,15 +96,49 @@ pub(super) async fn led() -> Led {
 }
 
 pub(super) async fn led_with(timers: RuntimeConfig) -> Led {
+    led_switched_when(timers, false).await
+}
+
+/// [`led`] on a fleet that finalized snapshot offsets, once every member
+/// has applied the offset-rule marker.
+pub(super) async fn led_switched() -> Led {
+    led_switched_when(timers(), true).await
+}
+
+async fn led_switched_when(timers: RuntimeConfig, switched: bool) -> Led {
     let (mut cluster, hosts) = hosted_with(timers);
+    if switched {
+        for runtime in cluster.runtimes() {
+            runtime.carry_snapshot_offsets_when(|| true);
+        }
+    }
     cluster.form(0).await;
+    if switched {
+        eventually(|| {
+            BROKERS
+                .iter()
+                .all(|broker| {
+                    let group = cluster.runtime(broker).group(&shard(0));
+                    group.is_some_and(|group| group.commits().borrow().switched())
+                })
+                .then_some(())
+        })
+        .await;
+    }
     let committed = cluster.write(0, b"committed").await;
     cluster.committed_everywhere(0, committed).await;
     let leader = cluster.elected(0).await;
     let runtime = cluster.runtime(&leader.broker);
     let term = runtime.status(&shard(0)).expect("status").term;
+    let group = runtime.group(&shard(0)).expect("group");
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(committed + 1)).then_some(())).await;
+    // Past the marker an offset is not an index: wait for the one the
+    // leader's log puts after the write.
+    eventually(|| {
+        let end = group.offset_after_entry(committed)?;
+        (engine.read_bound(&shard(0)) == Ok(end)).then_some(())
+    })
+    .await;
     Led {
         cluster,
         hosts,
@@ -258,7 +292,7 @@ fn the_commit_table_knows_the_term_at_every_applied_index() {
 
     // A member that resumes knows no term below where it resumed: where
     // the last applied entry's records start is not known there.
-    let mut resumed = Commits::resumed(Some(at(3, 10)), 11);
+    let mut resumed = Commits::resumed(Some(at(3, 10)), 11, false);
     assert_eq!(resumed.read_bound(), 11);
     assert_eq!(resumed.term_at(10), TermAt::Forgotten);
     assert_eq!(resumed.term_at(11), TermAt::Pending);
@@ -274,7 +308,7 @@ fn the_commit_table_knows_the_term_at_every_applied_index() {
 /// never given out, or answers a write for a record not yet committed.
 #[test]
 fn the_commit_table_counts_offsets_apart_from_indexes() {
-    let mut commits = Commits::resumed(Some(at(3, 10)), 4);
+    let mut commits = Commits::resumed(Some(at(3, 10)), 4, false);
     assert_eq!(commits.read_bound(), 4);
     assert_eq!(commits.term_at(4), TermAt::Pending);
     let mut quiet = 0..0;
@@ -306,7 +340,7 @@ fn the_commit_table_counts_offsets_apart_from_indexes() {
 /// index 20.
 #[tokio::test(flavor = "current_thread")]
 async fn a_commit_wait_is_keyed_by_offset_not_index() {
-    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20));
+    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20, false));
     let mut wait = machine.wait_end(21);
     assert!(wait.as_mut().now_or_never().is_none());
     machine.apply(&[at(2, 11)]);
@@ -330,7 +364,7 @@ async fn a_commit_wait_is_keyed_by_offset_not_index() {
 /// a write that is committed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_commit_wait_for_a_named_entry_checks_that_entry() {
-    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20));
+    let mut machine = Applying::resumed(Commits::resumed(Some(at(2, 10)), 20, false));
     machine.apply(&[
         at(2, 11),
         at(3, 12),
@@ -340,12 +374,14 @@ async fn a_commit_wait_for_a_named_entry_checks_that_entry() {
         at(3, 16),
     ]);
     let mut wait = machine.wait_written(Written {
+        first: 25,
         end: 26,
         generation: 2,
         index: Some(11),
     });
     assert_eq!(wait.as_mut().now_or_never(), Some(Ok(())));
     let mut discarded = machine.wait_written(Written {
+        first: 20,
         end: 21,
         generation: 2,
         index: Some(12),
@@ -357,6 +393,7 @@ async fn a_commit_wait_for_a_named_entry_checks_that_entry() {
     );
     machine.leads.send_replace((true, 3));
     let mut pending = machine.wait_written(Written {
+        first: 20,
         end: 21,
         generation: 3,
         index: Some(17),
@@ -409,6 +446,7 @@ impl Applying {
     /// A write in term 2 ending at offset `end`, waiting for its commit.
     fn wait_end(&self, end: u64) -> Wait {
         self.wait_written(Written {
+            first: end,
             end,
             generation: 2,
             index: None,
@@ -537,6 +575,7 @@ async fn a_write_whose_index_commits_under_another_term_is_refused() {
     assert_eq!(
         written,
         Written {
+            first: led.committed + 1,
             end: led.committed + 2,
             generation: led.term,
             index: Some(led.committed + 1),
@@ -705,6 +744,7 @@ fn resolved(from: u64, marks: &[Holds]) -> Vec<u64> {
                     RecordMark::CondPiece(CondPiece { position, len })
                 }
                 Holds::Nothing => RecordMark::GenerationStart,
+                Holds::Marker => RecordMark::OffsetRule,
             },
             publisher: None,
             headers: None,
@@ -729,7 +769,7 @@ fn resolved(from: u64, marks: &[Holds]) -> Vec<u64> {
 #[test]
 fn a_batch_applied_from_mid_way_is_counted_as_resolve_reads_it() {
     let whole = [piece(1, 4), piece(2, 4), piece(3, 4), Holds::Record];
-    let mut commits = Commits::resumed(Some(at(1, 10)), 11);
+    let mut commits = Commits::resumed(Some(at(1, 10)), 11, false);
     let mut quiet = 0..0;
     let skipped = apply_run(&mut commits, &mut quiet, 11, &whole[..2]);
     assert!(skipped.is_empty());
@@ -740,7 +780,7 @@ fn a_batch_applied_from_mid_way_is_counted_as_resolve_reads_it() {
     assert_eq!(resolved(11, &whole), [11, 12, 13, 14]);
 
     let cut = [piece(1, 4), piece(2, 4), Holds::Nothing, Holds::Record];
-    let mut commits = Commits::resumed(Some(at(1, 10)), 11);
+    let mut commits = Commits::resumed(Some(at(1, 10)), 11, false);
     let mut quiet = 0..0;
     let skipped = apply_run(&mut commits, &mut quiet, 11, &cut);
     assert_eq!(skipped, [(14, 3)]);
@@ -757,7 +797,7 @@ fn a_member_resumed_inside_a_batch_keeps_its_bound_there() {
         next: 2,
         len: 3,
     };
-    let mut commits = Commits::resumed(Some(at(1, 8)), 9).in_batch(Some(batch));
+    let mut commits = Commits::resumed(Some(at(1, 8)), 9, false).in_batch(Some(batch));
     assert_eq!(commits.read_bound(), 7);
     assert_eq!(commits.applied_end(), 9);
     let mut quiet = 0..0;
@@ -1337,6 +1377,7 @@ async fn a_read_after_a_lease_answer_waits_for_that_entry() {
     let past = group.read_bound() + 5;
     group
         .admit_local_ack_of(Written {
+            first: past - 1,
             end: past,
             generation: led.term,
             index: Some(past - 1),
@@ -1558,6 +1599,7 @@ mod skipped_counts {
             .map(|index| {
                 let entry = if records.contains(&index) {
                     let command = Command {
+                        offset_rule: false,
                         timestamp_micros: index,
                         payload: bytes::Bytes::from_static(b"record"),
                         producer: None,
@@ -1668,13 +1710,17 @@ fn entries(
             let id = LogIdOf::<ShardTypes>::new(term.into(), index);
             let cond = match holds {
                 Holds::Piece { position, len } => Some(types::CondPlace { position, len }),
-                Holds::Record | Holds::Nothing => None,
+                Holds::Record | Holds::Nothing | Holds::Marker => None,
             };
             let entry = match holds {
                 Holds::Nothing => EntryOf::<ShardTypes>::new_blank(id),
+                Holds::Marker => {
+                    EntryOf::<ShardTypes>::new_normal(id, Command::offset_rule_marker())
+                }
                 Holds::Record | Holds::Piece { .. } => EntryOf::<ShardTypes>::new_normal(
                     id,
                     Command {
+                        offset_rule: false,
                         timestamp_micros: index,
                         payload: Bytes::from_static(b"r"),
                         producer: None,
@@ -2042,4 +2088,44 @@ async fn a_commit_goes_to_the_followers_on_the_next_append() {
     );
     cluster.committed_everywhere(0, last).await;
     cluster.stop().await;
+}
+
+/// **From the offset-rule marker on an entry takes one offset per record.**
+/// The marker takes none, nor do the blanks after it, and a second marker
+/// changes nothing. The skip below the first record after the marker
+/// counts the blank below the marker only.
+#[test]
+fn entries_after_the_marker_take_one_offset_per_record() {
+    let mut commits = Commits::default();
+    let mut quiet = 0..0;
+    let skipped = apply_run(
+        &mut commits,
+        &mut quiet,
+        0,
+        &[Holds::Record, Holds::Nothing],
+    );
+    assert!(skipped.is_empty());
+    assert!(!commits.switched());
+    let skipped = apply_run(&mut commits, &mut quiet, 2, &[Holds::Marker]);
+    assert!(skipped.is_empty());
+    assert!(commits.switched());
+    assert_eq!(commits.applied_end(), 2, "the marker takes no offset");
+    let skipped = apply_run(
+        &mut commits,
+        &mut quiet,
+        3,
+        &[
+            Holds::Nothing,
+            Holds::Record,
+            Holds::Marker,
+            Holds::Nothing,
+            Holds::Nothing,
+            Holds::Record,
+        ],
+    );
+    assert_eq!(skipped, [(2, 1)], "the blank at 1");
+    assert_eq!(commits.applied_end(), 4, "two records past the marker");
+    assert_eq!(commits.read_bound(), 4);
+    assert_eq!(commits.applied().map(|at| at.index), Some(8));
+    assert_eq!(commits.term_at(3), TermAt::Term(1));
 }

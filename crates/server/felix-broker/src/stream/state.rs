@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use super::budget::{QueueBytes, SubscriberBytes};
 use super::catch_up::CatchUp;
-use super::committed::{CommitHold, ProposalOrder, ReadBound};
+use super::committed::{CommitHold, ProposalOrder, ReadBound, TrimRecord};
 use super::delivery::{QueuedDelivery, SubQueuePolicy, queue_metrics};
 use super::producers::ProducerTable;
 use super::ring::{LogEntry, Ring, RingBytes};
@@ -711,8 +711,8 @@ impl StreamState {
     }
 
     /// The trim record at `offset` reached the ring in its turn: drop every
-    /// entry below `floor`, and move past the record as past a
-    /// generation-start record, so the next publish reports it as skipped
+    /// entry below its floor, and move past the offsets it took as past a
+    /// generation-start record, so the next publish reports them as skipped
     /// rather than as a drop. `false`, and nothing changed, if a reset
     /// superseded `turn`.
     ///
@@ -721,14 +721,14 @@ impl StreamState {
     pub(crate) fn apply_trim(
         &self,
         offset: u64,
-        floor: u64,
+        trim: TrimRecord,
         turn: Option<&CommitTurn<'_>>,
     ) -> bool {
         let mut state = self.log_state.lock();
         if turn.is_some_and(|turn| !turn.is_current()) {
             return false;
         }
-        state.log.drop_below(floor);
+        state.log.drop_below(trim.floor);
         // A released trim behind a gap on a broker that no longer leads
         // leaves the sequence to the pass over the log, as a blank does.
         if turn.is_none()
@@ -738,7 +738,7 @@ impl StreamState {
         {
             return true;
         }
-        state.pass_blank(offset, 1);
+        state.pass_blank(offset, trim.taken);
         self.ring_moved.notify_waiters();
         true
     }
