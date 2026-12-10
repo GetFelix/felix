@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796857524891,
+  "lastUpdate": 1796865584808,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83824,6 +83824,58 @@ window.BENCHMARK_DATA = {
             "range": "12848.32",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1257149.27\nmean: 1256024.15\nstdev: 12848.32\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d0d159f9b9ca6f68512a517faa87793376c50b87",
+          "message": "sim: a cut that keeps whole Raft frames reports their end (Closes #3772) (#3776)\n\n* sim: a cut that keeps whole Raft frames reports their end (Closes #3772)\n\nSeed 1687 of the raft-majority-cut sweep failed with \"b3 opened\n00000000000000000000.frames again after a power cut tore it and did not\nrepair its tail\". Recovery was right; the sim's check was wrong.\n\nA Raft append writes several frames in one write. The power cut model\nkeeps a random prefix of it, and reports where the whole records of the\nappend end so the sim only expects a repair when bytes remain past them.\nThat end came from whole_records, which only decoded record segments. For\na frame segment it always reported the start of the append, so a cut that\nkept exactly some whole frames left a clean log that the sim still\ncounted as torn. whole_records now walks frame headers too.\n\nThe replay of seed 1687 now reports 2 torn tails, 2 repaired, and passes.\nWithout the fix it fails as the nightly did. The new storage test fails\nwithout it on seed 119 (324 bytes came back, whole frames end at 36).\n\nSpec-Unaffected: simulation fault model only; no broker or storage code changes.\n\n* test(storage): let one paced admission take up to a third of the run\n\na_log_ahead_of_its_disk_spreads_the_wait_across_writes failed on two PRs\nwith one admission at 0.18 and 0.23 of the run, from a scheduler stall on\na loaded runner rather than the pacing. The bug it guards against is one\nwrite taking nearly the whole run, which a third still catches.",
+          "timestamp": "2026-12-10T01:09:22Z",
+          "tree_id": "37a5fa8189945f3ec81aee4ca48ee5840d7d65dc",
+          "url": "https://github.com/GetFelix/felix/commit/d0d159f9b9ca6f68512a517faa87793376c50b87"
+        },
+        "date": 1796865584129,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 536265.94,
+            "range": "25040.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 536265.94\nmean: 547939.01\nstdev: 25040.64\ncv: 4.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 536265.94,
+            "range": "25040.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 536265.94\nmean: 547939.01\nstdev: 25040.64\ncv: 4.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128676.99,
+            "range": "861.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128676.99\nmean: 128622.51\nstdev: 861.85\ncv: 0.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1286769.92,
+            "range": "8618.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1286769.92\nmean: 1286225.12\nstdev: 8618.54\ncv: 0.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
