@@ -441,6 +441,7 @@ pub(super) fn payload(record: Record) -> PayloadOf<ShardTypes> {
 
 pub(super) fn command(record: Record) -> Command {
     Command {
+        offset_rule: false,
         timestamp_micros: record.timestamp_micros,
         payload: record.payload,
         producer: None,

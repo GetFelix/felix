@@ -60,6 +60,7 @@ fn a_group_write_refused_before_its_append_is_retryable() {
 #[test]
 fn a_group_write_keeps_its_entry_and_its_end() {
     let written = Written {
+        first: 3,
         end: 3,
         generation: 4,
         index: Some(7),

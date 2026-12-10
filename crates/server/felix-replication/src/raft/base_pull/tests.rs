@@ -24,6 +24,7 @@ fn record(index: u64, payload: &'static [u8]) -> EntryOf<ShardTypes> {
     EntryOf::<ShardTypes>::new_normal(
         log_id(2, index),
         Command {
+            offset_rule: false,
             timestamp_micros: 7,
             payload: Bytes::from_static(payload),
             producer: None,
@@ -85,18 +86,18 @@ async fn a_chunk_stops_at_the_base_and_at_its_count() {
     let dir = tempfile::tempdir().expect("dir");
     let raft = log(dir.path()).await;
     let mut reader = raft.reader();
-    let chunk = serve(&mut reader, |_| 0, base(), 2, u32::MAX, u32::MAX)
+    let chunk = serve(&mut reader, |_| 0, at_index, base(), 2, u32::MAX, u32::MAX)
         .await
         .expect("served");
     // Entries 8 and 9 are in the log but past the base: never served.
     assert_eq!(indexes(&chunk), (2..=7).collect::<Vec<_>>());
     assert_eq!(chunk.floor, 0);
-    let chunk = serve(&mut reader, |_| 0, base(), 1, u32::MAX, 3)
+    let chunk = serve(&mut reader, |_| 0, at_index, base(), 1, u32::MAX, 3)
         .await
         .expect("served");
     assert_eq!(indexes(&chunk), vec![1, 2, 3]);
     // A count of 0 still moves.
-    let chunk = serve(&mut reader, |_| 0, base(), 4, u32::MAX, 0)
+    let chunk = serve(&mut reader, |_| 0, at_index, base(), 4, u32::MAX, 0)
         .await
         .expect("served");
     assert_eq!(indexes(&chunk), vec![4]);
@@ -108,13 +109,21 @@ async fn a_chunk_stops_at_its_bytes_but_carries_its_first_entry() {
     let raft = log(dir.path()).await;
     let mut reader = raft.reader();
     let one = entry_bytes(&record(1, b"a record of some bytes")) as u32;
-    let chunk = serve(&mut reader, |_| 0, base(), 1, 1, u32::MAX)
+    let chunk = serve(&mut reader, |_| 0, at_index, base(), 1, 1, u32::MAX)
         .await
         .expect("served");
     assert_eq!(indexes(&chunk), vec![1]);
-    let chunk = serve(&mut reader, |_| 0, base(), 1, 2 * one + 1, u32::MAX)
-        .await
-        .expect("served");
+    let chunk = serve(
+        &mut reader,
+        |_| 0,
+        at_index,
+        base(),
+        1,
+        2 * one + 1,
+        u32::MAX,
+    )
+    .await
+    .expect("served");
     assert_eq!(indexes(&chunk), vec![1, 2]);
 }
 
@@ -123,15 +132,15 @@ async fn a_pull_past_the_base_or_without_one_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let raft = log(dir.path()).await;
     let mut reader = raft.reader();
-    let past = serve(&mut reader, |_| 0, base(), 8, u32::MAX, u32::MAX).await;
+    let past = serve(&mut reader, |_| 0, at_index, base(), 8, u32::MAX, u32::MAX).await;
     assert!(past.expect_err("refused").contains("past the base"));
-    let none = serve(&mut reader, |_| 0, None, 1, u32::MAX, u32::MAX).await;
+    let none = serve(&mut reader, |_| 0, at_index, None, 1, u32::MAX, u32::MAX).await;
     assert!(none.expect_err("refused").contains("no re-form base"));
     let empty = Some(EpochBase {
         base_last: None,
         first_index: 20,
     });
-    let empty = serve(&mut reader, |_| 0, empty, 0, u32::MAX, u32::MAX).await;
+    let empty = serve(&mut reader, |_| 0, at_index, empty, 0, u32::MAX, u32::MAX).await;
     assert!(empty.expect_err("refused").contains("no re-form base"));
 }
 
@@ -142,7 +151,7 @@ async fn a_pull_below_the_first_index_names_it() {
     let dir = tempfile::tempdir().expect("dir");
     let raft = log(dir.path()).await;
     let mut reader = raft.reader();
-    let chunk = serve(&mut reader, |_| 4, base(), 2, u32::MAX, u32::MAX)
+    let chunk = serve(&mut reader, |_| 4, at_index, base(), 2, u32::MAX, u32::MAX)
         .await
         .expect("served");
     assert_eq!(chunk.floor, 4);
@@ -163,13 +172,13 @@ async fn a_floor_that_moves_under_the_read_restarts_the_pull() {
         reads.set(reads.get() + 1);
         if reads.get() == 1 { 0 } else { 5 }
     };
-    let chunk = serve(&mut reader, floor, base(), 2, u32::MAX, u32::MAX)
+    let chunk = serve(&mut reader, floor, at_index, base(), 2, u32::MAX, u32::MAX)
         .await
         .expect("served");
     assert_eq!(chunk.floor, 5);
     assert!(chunk.entries.is_empty());
     // A floor at or below the start does not stop the chunk.
-    let chunk = serve(&mut reader, |_| 2, base(), 2, u32::MAX, u32::MAX)
+    let chunk = serve(&mut reader, |_| 2, at_index, base(), 2, u32::MAX, u32::MAX)
         .await
         .expect("served");
     assert_eq!(chunk.floor, 2);
@@ -180,6 +189,8 @@ async fn a_floor_that_moves_under_the_read_restarts_the_pull() {
 /// `raised` from the `after`th chunk on, and a cap of two entries a chunk.
 struct FakeVoter {
     entries: Vec<EntryOf<ShardTypes>>,
+    /// Where the entry at an index starts in this voter's log.
+    starts: fn(u64) -> CarriedEnd,
     floor: u64,
     raised: Option<(usize, u64)>,
     refuses: bool,
@@ -216,6 +227,7 @@ impl ChunkSource for FakeSource {
             return Ok(BaseChunk {
                 floor,
                 entries: Vec::new(),
+                start: (fake.starts)(floor),
             });
         }
         let entries = fake
@@ -225,7 +237,11 @@ impl ChunkSource for FakeSource {
             .take(2)
             .cloned()
             .collect();
-        Ok(BaseChunk { floor, entries })
+        Ok(BaseChunk {
+            floor,
+            entries,
+            start: (fake.starts)(start),
+        })
     }
 }
 
@@ -256,6 +272,10 @@ fn source(voters: Vec<(&str, FakeVoter)>) -> FakeSource {
 fn good() -> FakeVoter {
     FakeVoter {
         entries: history(|_| 2),
+        starts: |index| CarriedEnd {
+            end: index,
+            switched: false,
+        },
         floor: 0,
         raised: None,
         refuses: false,
@@ -295,6 +315,15 @@ async fn staged(copy: &std::path::Path) -> Vec<(u64, u64)> {
         .iter()
         .map(|entry| (entry.log_id.index, entry.log_id.leader_id.term))
         .collect()
+}
+
+/// Where a log that holds the entry starts it, while every entry takes one
+/// offset.
+fn at_index(index: u64) -> Result<Option<CarriedEnd>, String> {
+    Ok(Some(CarriedEnd {
+        end: index,
+        switched: false,
+    }))
 }
 
 fn base_last() -> EpochLogId {
@@ -464,4 +493,117 @@ fn spent_discards_are_reported_once() {
     assert!(state.exhausted());
     assert!(!state.exhausted());
     assert!(!state.exhausted());
+}
+
+/// **A voter names where its chunk starts, read from its log.** Its
+/// offsets run four ahead of its indexes, so entry 2 starts at 6.
+#[tokio::test]
+async fn a_chunk_names_where_its_first_entry_starts() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = LogConfig {
+        fsync_mode: FsyncMode::OnCommit,
+        preallocate_segments: false,
+        raft_log: true,
+        ..LogConfig::default()
+    };
+    let disk = FrameStore::open(dir.path(), "t/ns/orders/0", FrameStoreConfig::from(&config))
+        .expect("open");
+    disk.reset_to_at_for_tests(1, 5).await.expect("reset");
+    let mut raft =
+        RaftLog::on_frames(disk.clone(), ShardCodec, TailBudget::process()).expect("raft log");
+    let entries: Vec<_> = (1..10).map(|index| record(index, b"r")).collect();
+    let (tx, rx) = ShardTypes::oneshot();
+    raft.append(entries, IOFlushed::signal(tx))
+        .await
+        .expect("append");
+    rx.await.expect("callback").expect("flush");
+    let mut reader = raft.reader();
+    let start_of = |index| disk.start_of(index).map_err(|err| err.to_string());
+    let chunk = serve(&mut reader, |_| 0, start_of, base(), 2, u32::MAX, 2)
+        .await
+        .expect("served");
+    assert_eq!(indexes(&chunk), vec![2, 3]);
+    assert_eq!(
+        chunk.start,
+        CarriedEnd {
+            end: 6,
+            switched: false
+        }
+    );
+    disk.close().await.expect("close");
+}
+
+/// **A learner stages a base past the offset-rule marker at the voter's
+/// offsets.** The voter's entry 1 starts at 101 and the blank at 3 takes
+/// no offset there, so entry 4 starts at 103. Staged from the index, entry
+/// 4 would start at 4 and the gap's end would part from the voters'.
+#[tokio::test]
+async fn a_learner_stages_a_switched_base_at_the_voters_offsets() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut entries = history(|_| 2);
+    entries[3] = EntryOf::<ShardTypes>::new_blank(log_id(2, 3));
+    let voter_starts = |index: u64| CarriedEnd {
+        end: 100 + index - u64::from(index > 3),
+        switched: true,
+    };
+    let switched = FakeVoter {
+        entries,
+        starts: voter_starts,
+        ..good()
+    };
+    let source = source(vec![("a", switched)]);
+    let base = base().expect("base");
+    let pulled = pull(
+        &source,
+        &[voter("a")],
+        &base,
+        1,
+        dir.path(),
+        &staging_config(),
+        quick(),
+    )
+    .await
+    .expect("pull");
+    assert_eq!(pulled, Pulled::Staged(base_last()));
+    let staged = FrameStore::open(&dir.path().join("base-staging"), "staged", staging_config())
+        .expect("open staged");
+    for index in 1..=7 {
+        assert_eq!(
+            staged.start_of(index).expect("read"),
+            Some(voter_starts(index)),
+            "entry {index}"
+        );
+    }
+    staged.close().await.expect("close");
+}
+
+/// **A voter whose chunk starts where the staged log does not end is left
+/// for the next.** Its second chunk claims the blank took an offset.
+#[tokio::test]
+async fn a_chunk_that_starts_apart_from_the_staged_log_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut entries = history(|_| 2);
+    entries[3] = EntryOf::<ShardTypes>::new_blank(log_id(2, 3));
+    let parted = FakeVoter {
+        entries,
+        starts: |index| CarriedEnd {
+            end: 100 + index,
+            switched: true,
+        },
+        ..good()
+    };
+    let source = source(vec![("a", parted)]);
+    let base = base().expect("base");
+    let pulled = pull(
+        &source,
+        &[voter("a")],
+        &base,
+        1,
+        dir.path(),
+        &staging_config(),
+        quick(),
+    )
+    .await
+    .expect("pull");
+    assert_eq!(pulled, Pulled::GaveUp);
 }

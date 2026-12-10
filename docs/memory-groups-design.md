@@ -64,7 +64,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1019` `durable_rf`,
 `shards/raft.rs:1038` `Durable`), and `take` skips it
 (`shards/raft.rs:1686` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:1131` `in_memory`), and anything left after
+shard left (`shards/routing.rs:1132` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -142,7 +142,7 @@ one is seeded from the restore incarnation and the change sequence
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:140-141` `reader_and_log`, `serving/group_ops.rs:729` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2356` `head`, `shards/raft.rs:2373` `placement`) | Kept, reduced (see "The fence") |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2354` `head`, `shards/raft.rs:2372` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -192,7 +192,7 @@ tests for the move:
 Nothing openraft can use. `RaftLog` is a log of records read as an
 openraft log, over a `RaftStore`: a `DiskLog`, or the frame log that no group
 opens on yet (`raft_log.rs:141` `RaftLog`,
-`raft_log/store.rs:30` `RaftStore`). The
+`raft_log/store.rs:32` `RaftStore`). The
 `AppendOnlyLog` trait has one implementation, the disk log
 (`felix-storage/src/log.rs:26` `AppendOnlyLog`), and `RaftLog` holds the
 concrete type, not the trait.
@@ -374,7 +374,7 @@ So a memory group is a **replaceable** group: it may admit or answer a write
 only while the broker's control-plane lease holds. The check moves from the
 fence into the engine, at the two places every Raft write already passes:
 admission into `propose` (next to the term check) and the answer
-(`raft/group.rs:2754` `admit`).
+(`raft/group.rs:2811` `admit`).
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
@@ -681,9 +681,9 @@ members toward the 5,000 gate. Today the same shards cost their ring and a
 few map entries.
 
 Each member also runs its own tasks: the leadership task
-(`raft/group.rs:958` `lead`), the target driver
-(`raft/group.rs:1045` `driver`), the propose queue
-(`raft/group.rs:2810` `spawn`), and openraft's core and state machine worker.
+(`raft/group.rs:968` `lead`), the target driver
+(`raft/group.rs:1057` `driver`), the propose queue
+(`raft/group.rs:2870` `spawn`), and openraft's core and state machine worker.
 That is five tasks a group, 5,000 at 1,000 memory shards.
 
 A memory group needs less of this, and PR 3 builds it lighter. It has no

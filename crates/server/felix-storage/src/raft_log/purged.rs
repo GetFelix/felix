@@ -11,6 +11,11 @@
 //! is not the entry's index plus one. A log that restarts empty after the
 //! id starts there. Version 1 bytes stay what they were while every entry
 //! takes one offset, and a build that predates version 2 refuses it.
+//!
+//! Version 3 is version 2's layout, end always written, for an id past the
+//! offset-rule marker: the entry after it takes no offset when it holds no
+//! record. Older builds refuse it, so none restarts a switched log under
+//! the old rule.
 
 use std::io;
 use std::path::Path;
@@ -23,6 +28,8 @@ const MAGIC: u32 = 0x464C_5047;
 const VERSION: u16 = 1;
 /// Carries [`Purged::end`].
 const VERSION_END: u16 = 2;
+/// Carries [`Purged::end`] and says the entry after is switched.
+const VERSION_SWITCHED: u16 = 3;
 /// magic(4) + version(2) + reserved(2) + index(8) + generation(8) + crc(4)
 const ENCODED_LEN: usize = 28;
 /// Version 2: the end(8) before the crc.
@@ -38,15 +45,19 @@ pub(super) struct Purged {
     /// The offset after the entry, when it is not `index + 1`. Build with
     /// [`Purged::ending_at`] so one end has one spelling.
     pub(super) end: Option<Offset>,
+    /// The entry after the id comes after the offset-rule marker.
+    pub(super) switched: bool,
 }
 
 impl Purged {
-    /// The purged id at `index` whose entry ends at offset `end`.
-    pub(super) fn ending_at(index: Offset, generation: u64, end: Offset) -> Self {
+    /// The purged id at `index` whose entry ends at offset `end`, with
+    /// `switched` when the entry after it comes after the offset-rule marker.
+    pub(super) fn ending_at(index: Offset, generation: u64, end: Offset, switched: bool) -> Self {
         Self {
             index,
             generation,
-            end: (end != index.saturating_add(1)).then_some(end),
+            end: (switched || end != index.saturating_add(1)).then_some(end),
+            switched,
         }
     }
 
@@ -58,6 +69,7 @@ impl Purged {
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let (version, len) = match self.end {
+            _ if self.switched => (VERSION_SWITCHED, ENCODED_END_LEN),
             None => (VERSION, ENCODED_LEN),
             Some(_) => (VERSION_END, ENCODED_END_LEN),
         };
@@ -82,7 +94,7 @@ impl Purged {
         let version = u16::from_be_bytes(bytes[4..6].try_into().ok()?);
         let len = match version {
             VERSION => ENCODED_LEN,
-            VERSION_END => ENCODED_END_LEN,
+            VERSION_END | VERSION_SWITCHED => ENCODED_END_LEN,
             _ => return None,
         };
         if magic != MAGIC || bytes.len() != len {
@@ -102,8 +114,9 @@ impl Purged {
             VERSION => None,
             _ => {
                 let end = u64::from_be_bytes(bytes[24..32].try_into().ok()?);
-                // An end that is index + 1 is written as version 1.
-                if end == index.saturating_add(1) {
+                // An end that is index + 1 is written as version 1 unless
+                // the id is switched.
+                if version == VERSION_END && end == index.saturating_add(1) {
                     return None;
                 }
                 Some(end)
@@ -114,6 +127,7 @@ impl Purged {
             index,
             generation,
             end,
+            switched: version == VERSION_SWITCHED,
         })
     }
 }

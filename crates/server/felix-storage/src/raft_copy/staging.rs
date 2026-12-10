@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use super::epoch_file::EpochLogId;
 use crate::log::{Epoch, WrittenBy};
 use crate::raft_log::{
-    CommittedLeaderIdOf, EntryCodec, FrameStore, FrameStoreConfig, LogEntry, LogTypes, RaftStore,
-    record_from_entry,
+    CarriedEnd, CommittedLeaderIdOf, EntryCodec, FrameStore, FrameStoreConfig, LogEntry, LogTypes,
+    RaftStore, record_from_entry,
 };
 
 /// The staging log's directory, inside the copy's.
@@ -54,31 +54,47 @@ pub struct Staging<S: StagingStore = FrameStore> {
     dir: PathBuf,
     log: S,
     next: u64,
+    /// The offset and offset rule the entry at `next` starts at.
+    at: CarriedEnd,
 }
 
 impl<S: StagingStore> Staging<S> {
-    /// An empty staging log in `copy` starting at `floor`. One left by an
-    /// earlier pull, finished or not, is discarded first.
-    pub async fn begin(copy: &Path, floor: u64, config: &S::Config) -> io::Result<Self> {
+    /// An empty staging log in `copy` starting at `floor`, whose entry
+    /// starts at the offset and rule `at` the voter's log gives it. One left
+    /// by an earlier pull, finished or not, is discarded first.
+    pub async fn begin(
+        copy: &Path,
+        floor: u64,
+        at: CarriedEnd,
+        config: &S::Config,
+    ) -> io::Result<Self> {
         discard(copy)?;
         let dir = copy.join(STAGING_DIR);
         crate::fs::create_dir_all(&dir)?;
         crate::io::sync_dir(copy)?;
         let label = format!("{} (staging)", copy.display());
         let log = S::open_staging(&dir, label, config).map_err(io::Error::other)?;
-        let mut staging = Self { dir, log, next: 0 };
-        staging.restart(floor).await?;
+        let mut staging = Self {
+            dir,
+            log,
+            next: 0,
+            at,
+        };
+        staging.restart(floor, at).await?;
         Ok(staging)
     }
 
-    /// Empty the log and start again at `floor`, for a pull whose voters'
-    /// floor rose under it.
-    pub async fn restart(&mut self, floor: u64) -> io::Result<()> {
+    /// Empty the log and start again at `floor`, at `at`, for a pull whose
+    /// voters' floor rose under it. The base's offsets are the voter's, so
+    /// they are never derived from the index: a base past the offset-rule
+    /// marker, or with batches in it, would be renumbered.
+    pub async fn restart(&mut self, floor: u64, at: CarriedEnd) -> io::Result<()> {
         self.log
-            .reset_to(floor, floor)
+            .reset_to(floor, at.end, at.switched)
             .await
             .map_err(io::Error::other)?;
         self.next = floor;
+        self.at = at;
         Ok(())
     }
 
@@ -89,12 +105,15 @@ impl<S: StagingStore> Staging<S> {
 
     /// Write `entries`, which must start at [`Self::next`] and run on
     /// without a hole, each stamped with the generation that wrote it, and
-    /// sync them. A blank or membership entry's record carries `now`, as on
-    /// any follower; a command's carries its own time.
+    /// sync them. `at` is where the voter's log starts the first of them,
+    /// and must be where the staged log ends: a voter whose offsets part
+    /// from what is staged is refused. A blank or membership entry's record
+    /// carries `now`, as on any follower; a command's carries its own time.
     pub async fn append<C, K>(
         &mut self,
         codec: &K,
         entries: &[LogEntry<C>],
+        at: CarriedEnd,
         now: u64,
     ) -> io::Result<()>
     where
@@ -113,6 +132,14 @@ impl<S: StagingStore> Staging<S> {
                 self.next
             )));
         }
+        if at != self.at {
+            return Err(invalid(format!(
+                "{}: the voter starts entry {start} at {at:?}, the staged log at {:?}",
+                self.dir.display(),
+                self.at
+            )));
+        }
+        let (mut offset, mut switched) = (at.end, at.switched);
         let mut records = Vec::with_capacity(entries.len());
         let mut writers: Vec<Epoch> = Vec::new();
         for (at, entry) in entries.iter().enumerate() {
@@ -124,9 +151,20 @@ impl<S: StagingStore> Staging<S> {
                     entry.log_id.index
                 )));
             }
-            // The staged log is a record log: one record per entry, at its
-            // index.
-            let (record, generation) = record_from_entry::<C, K>(codec, entry, index, now)?;
+            // One record per entry, at the offset the entries before it
+            // end at, as the writer derives it.
+            let (record, generation) = record_from_entry::<C, K>(
+                codec,
+                entry,
+                offset,
+                now,
+                // A voter sends stored outcomes, which decide nothing again.
+                &mut || Ok(None),
+            )?;
+            offset = self
+                .log
+                .offset_after_record(index, offset, &record, switched)?;
+            switched = switched || record.mark.is_offset_rule();
             if writers
                 .last()
                 .is_none_or(|run| run.generation != generation)
@@ -151,7 +189,17 @@ impl<S: StagingStore> Staging<S> {
         }
         self.log.sync().await.map_err(io::Error::other)?;
         self.next = start + entries.len() as u64;
+        self.at = CarriedEnd {
+            end: offset,
+            switched,
+        };
         Ok(())
+    }
+
+    /// Close the log unmarked: what it holds is never adopted, and the next
+    /// pull or open discards it.
+    pub async fn close(self) -> io::Result<()> {
+        self.log.close_staging().await.map_err(io::Error::other)
     }
 
     /// Close the log, synced, and mark it the whole of `base`. Called only

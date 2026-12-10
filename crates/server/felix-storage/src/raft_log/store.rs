@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::disk_log::Refused;
 use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
-use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode, LogRecord, Offset, ReadRange, WrittenBy};
+use crate::log::{
+    AppendOnlyLog, AppendRecord, CondPiece, FsyncMode, LogRecord, Offset, ReadRange, WrittenBy,
+};
 use crate::{DiskLog, Result};
 
 /// What an append returns: the pending flush and the records back, `None`
@@ -63,7 +65,15 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
         index: u64,
         base: Offset,
         record: &AppendRecord,
+        switched: bool,
     ) -> io::Result<Offset>;
+    /// Whether the entry at `index` comes after the offset-rule marker, for
+    /// an `index` the log holds or its next index. Read from the log, never
+    /// guessed: every member derives offsets from it.
+    fn switched_at(&self, index: u64) -> Result<bool>;
+    /// The conditional piece the entry at `index` holds, kept as a record,
+    /// or `None` for any other entry or one the log does not hold.
+    fn cond_piece_at(&self, index: u64) -> Result<Option<CondPiece>>;
     /// Counts cuts and restarts: a read that sees it change may have joined
     /// records from before one to records from after it.
     fn cuts(&self) -> u64;
@@ -74,12 +84,25 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// log is closed.
     fn write_while_open<T>(&self, write: impl FnOnce() -> io::Result<T>) -> Result<T>;
 
-    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send;
-    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send;
+    /// Who wrote the entry at `index`.
+    fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send;
+    /// The last entry's index and who wrote it.
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send;
     fn read_range_with_trims(
         &self,
         range: ReadRange,
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send;
+    /// Entries from index `start` on, each as its index and the record it
+    /// holds, about `max_bytes` of payload and at least one if the log
+    /// holds any. Stepped by index, not offset: after the offset-rule
+    /// marker a blank takes no offset, so offsets fall behind indexes. A
+    /// re-form's gap is stepped over, so a caller sees it as indexes that
+    /// jump.
+    fn read_entries(
+        &self,
+        start: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<(u64, LogRecord)>>> + Send;
 
     /// Write `records` from `first`. `Ok(None)` when `first` is not the
     /// tail. A refused write hands the records back when nothing of them
@@ -111,7 +134,14 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     fn truncate(&self, offset: Offset) -> impl Future<Output = Result<()>> + Send;
     /// Drop every record and start again at entry `index`, whose first
     /// record has offset `offset`.
-    fn reset_to(&self, index: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send;
+    /// `switched`: whether the entry at `index` comes after the
+    /// offset-rule marker.
+    fn reset_to(
+        &self,
+        index: u64,
+        offset: Offset,
+        switched: bool,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Keep every record and continue at entry `first_index`, whose first
     /// record has offset `first_offset`, past the tail: a re-form epoch's
     /// start.
@@ -200,8 +230,20 @@ impl RaftStore for DiskLog {
         _index: u64,
         base: Offset,
         _record: &AppendRecord,
+        _switched: bool,
     ) -> io::Result<Offset> {
         Ok(base + 1)
+    }
+
+    /// A record log refuses the marker, so it never switches.
+    fn switched_at(&self, _index: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// A record log's Raft logs (the metadata store's) take no conditional
+    /// batch.
+    fn cond_piece_at(&self, _index: u64) -> Result<Option<CondPiece>> {
+        Ok(None)
     }
 
     fn cuts(&self) -> u64 {
@@ -224,11 +266,13 @@ impl RaftStore for DiskLog {
         DiskLog::write_while_open(self, write)
     }
 
-    fn writer_at(&self, offset: Offset) -> impl Future<Output = Result<WriterAt>> + Send {
-        DiskLog::writer_at(self, offset)
+    // A record log's entries take one offset each, so its offsets are the
+    // indexes.
+    fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send {
+        DiskLog::writer_at(self, index)
     }
 
-    fn last_writer(&self) -> impl Future<Output = Result<Option<(Offset, WriterAt)>>> + Send {
+    fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send {
         DiskLog::last_writer(self)
     }
 
@@ -237,6 +281,15 @@ impl RaftStore for DiskLog {
         range: ReadRange,
     ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
         AppendOnlyLog::read_range_with_trims(self, range)
+    }
+
+    async fn read_entries(&self, start: u64, max_bytes: usize) -> Result<Vec<(u64, LogRecord)>> {
+        let records =
+            AppendOnlyLog::read_range_with_trims(self, ReadRange { start, max_bytes }).await?;
+        Ok(records
+            .into_iter()
+            .map(|record| (record.offset, record))
+            .collect())
     }
 
     fn append_pending_at_timed(
@@ -277,8 +330,14 @@ impl RaftStore for DiskLog {
         AppendOnlyLog::truncate(self, offset)
     }
 
-    fn reset_to(&self, index: u64, offset: Offset) -> impl Future<Output = Result<()>> + Send {
+    fn reset_to(
+        &self,
+        index: u64,
+        offset: Offset,
+        switched: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
         debug_assert_eq!(offset, index, "a record log's offset is its index");
+        debug_assert!(!switched, "a record log never switches its offset rule");
         DiskLog::reset_to(self, index)
     }
 

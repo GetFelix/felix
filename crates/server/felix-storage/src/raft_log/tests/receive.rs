@@ -471,8 +471,11 @@ async fn a_stored_snapshot_of_the_wrong_length_does_not_open() {
 /// at open. One opened without a reader counts one offset per entry.
 #[tokio::test]
 async fn a_snapshot_end_is_read_however_the_snapshot_arrived() {
-    fn ends(data: &[u8]) -> Option<crate::log::Offset> {
-        Some(u64::from_be_bytes(data.get(..8)?.try_into().ok()?))
+    fn ends(data: &[u8]) -> Option<crate::raft_log::CarriedEnd> {
+        Some(crate::raft_log::CarriedEnd {
+            end: u64::from_be_bytes(data.get(..8)?.try_into().ok()?),
+            switched: false,
+        })
     }
     let sent = StoredSnapshot {
         last: Some(SnapshotId { term: 2, index: 9 }),

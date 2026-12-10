@@ -335,7 +335,7 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     assert_eq!(RaftStore::tail_offset_now(&store), 6);
     assert_eq!(store.durable_offset(), 6);
 
-    store.reset_to(100, 100).await.expect("reset");
+    store.reset_to(100, 100, false).await.expect("reset");
     check(100, 100, 4, 100);
     put(&store, 100, 2).await;
     check(102, 100, 4, 100);
@@ -352,7 +352,9 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
 async fn an_append_decides_a_conditional_at_the_derived_offset() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, 10, 4, false)
+        .await
+        .expect("reset");
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
         .expect("a Raft log");
     let entries = [normal(1, 10, "at:4"), blank(1, 11), normal(1, 12, "at:6")];
@@ -373,7 +375,9 @@ async fn an_append_decides_a_conditional_at_the_derived_offset() {
 async fn an_append_the_store_counts_differently_fails() {
     let dir = tempdir().expect("dir");
     let store = open_store(dir.path(), FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, 10, 4, false)
+        .await
+        .expect("reset");
     let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
         .expect("a Raft log");
     store.skew_offset_after_record(1);
@@ -395,7 +399,9 @@ async fn reopen(dir: &Path, store: FrameStore) -> FrameStore {
 /// up have their offsets in memory.
 async fn reopened_behind_its_commit(dir: &Path) -> FrameStore {
     let store = open_store(dir, FsyncMode::OnCommit);
-    RaftStore::reset_to(&store, 10, 4).await.expect("reset");
+    RaftStore::reset_to(&store, 10, 4, false)
+        .await
+        .expect("reset");
     put(&store, 10, 20).await;
     store.sync().await.expect("sync");
     RaftStore::save_committed(&store, 14, 1)
@@ -1279,4 +1285,57 @@ async fn a_restore_between_a_moves_stores_checks_one_base() {
     let restored = store.restore_to(1, None, None).await;
     store.inner.base.store(0, Ordering::Release);
     restored.expect("point 1 is inside the log");
+}
+
+/// A restore point is an index, so the log's index range bounds it, not its
+/// offsets. Entries 4 to 7 hold offsets 2 to 6, entry 5 two of them: the
+/// log's next index 8 is its tail and 9 is past it, though offset 7 ends the
+/// log. Index 4, its first, has offset 2 at the base.
+#[tokio::test]
+async fn a_restore_point_is_bounded_by_the_logs_indexes() {
+    let records = |count| {
+        vec![
+            AppendRecord {
+                payload: bytes::Bytes::from_static(b"r"),
+                timestamp_micros: 1,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            };
+            count
+        ]
+    };
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    store.reset_to_at_for_tests(4, 2).await.expect("reset");
+    store
+        .append_for_tests(4, records(1), 1)
+        .await
+        .expect("entry 4");
+    store
+        .append_batch_for_tests(5, records(2), 1)
+        .await
+        .expect("batch");
+    store
+        .append_for_tests(6, records(2), 1)
+        .await
+        .expect("entries 6, 7");
+
+    let past = store.restore_to(9, Some(1), None).await;
+    assert!(
+        matches!(past, Err(StorageError::OutsideLog { .. })),
+        "{past:?}"
+    );
+    store
+        .restore_to(8, Some(1), None)
+        .await
+        .expect("the tail is in the log");
+    assert_eq!(RaftStore::committed(&store).0, 8);
+    assert_eq!(store.tail_index_now(), 8);
+    store
+        .restore_to(4, None, Some(1))
+        .await
+        .expect("the first index is in the log");
+    assert_eq!(store.tail_index_now(), 4);
+    store.close().await.expect("close");
 }

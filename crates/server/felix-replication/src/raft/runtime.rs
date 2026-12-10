@@ -531,6 +531,9 @@ pub struct GroupStatus {
     pub client_writes: u64,
     /// Where the membership stands against the control plane's target.
     pub membership: MembershipProgress,
+    /// The member's applied log holds the offset-rule marker: from here on
+    /// an entry that holds no record takes no offset.
+    pub offset_rule: bool,
 }
 
 /// A leader's replication to one other member of its group.
@@ -1779,6 +1782,16 @@ impl GroupRuntime {
     /// reads.
     pub fn led_acked(&self, shard: &ShardKey) -> Option<(u64, LogPoint)> {
         self.group(shard)?.led_acked()
+    }
+
+    /// [`Self::led_acked`] with the offset after that entry, read from the
+    /// log: where a backup point ends. After the offset-rule marker an
+    /// entry need not take one offset, so the index cannot say. `None` also
+    /// when the log cannot say.
+    pub fn led_acked_end(&self, shard: &ShardKey) -> Option<(u64, LogPoint, u64)> {
+        let group = self.group(shard)?;
+        let (term, last) = group.led_acked()?;
+        Some((term, last, group.offset_after_entry(last.index)?))
     }
 
     /// What `shard`'s log holds, as it changes: written as soon as an

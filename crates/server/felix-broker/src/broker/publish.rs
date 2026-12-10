@@ -324,7 +324,11 @@ impl Broker {
                     .await?
                     .map_err(|tail| BrokerError::OffsetMismatch { expected, tail })?,
                 Append::Trim { before, expected } => {
-                    claimed.trim = Some(before);
+                    // The hybrid's trim record takes its one offset.
+                    claimed.trim = Some(crate::stream::TrimRecord {
+                        floor: before,
+                        taken: 1,
+                    });
                     durable
                         .begin_trim_if(
                             expected,
@@ -797,9 +801,9 @@ pub struct ClaimedPublish {
     timestamp_micros: Option<u64>,
     /// A commit's state updates; `payloads` is then its one event.
     commit: Option<Arc<[crate::commit::StateOp]>>,
-    /// A trim record's floor; `payloads` is then its headers, which no
-    /// reader is given.
-    trim: Option<u64>,
+    /// A trim record; `payloads` is then its headers, which no reader is
+    /// given.
+    trim: Option<crate::stream::TrimRecord>,
     durable: Option<ClaimedDurable>,
     sample: bool,
 }

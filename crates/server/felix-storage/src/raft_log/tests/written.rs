@@ -134,6 +134,7 @@ fn at(term: u64, index: u64) -> Option<LogPoint> {
 fn written_at(term: u64, index: u64) -> Option<WrittenPoint> {
     Some(WrittenPoint {
         point: LogPoint { term, index },
+        base_offset: index,
         next_offset: index + 1,
     })
 }

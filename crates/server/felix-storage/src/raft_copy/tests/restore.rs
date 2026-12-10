@@ -47,7 +47,7 @@ async fn committed_copy() -> TempDir {
 async fn a_cut_copy_vouches_for_exactly_the_entries_below_the_point() {
     let dir = committed_copy().await;
     for _ in 0..2 {
-        restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config())
+        restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
             .await
             .expect("restore");
         let kept = read_kept(dir.path(), SPACING).expect("read");
@@ -66,7 +66,7 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
         data: bytes::Bytes::new(),
     };
     snapshot::store_in(dir.path(), &stored).expect("store");
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
         .await
         .expect_err("refused");
     assert!(err.to_string().contains("snapshot covers index 7"), "{err}");
@@ -79,7 +79,7 @@ async fn a_snapshot_past_the_point_refuses_the_cut() {
         ..stored
     };
     snapshot::store_in(dir.path(), &below).expect("store");
-    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
         .await
         .expect("restore");
 }
@@ -96,7 +96,7 @@ async fn a_copy_re_formed_past_the_point_refuses_the_cut() {
         }],
     };
     epoch_file::store(dir.path(), &file).expect("store");
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
         .await
         .expect_err("refused");
     assert!(err.to_string().contains("re-formed at index 6"), "{err}");
@@ -126,7 +126,7 @@ async fn lagging_copy() -> TempDir {
 #[tokio::test]
 async fn a_point_above_the_saved_commit_plans_at_the_point() {
     let dir = lagging_copy().await;
-    restore_copy(dir.path(), "t/ns/raft/0", 8, Some(1), broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 8, Some(1), broker_config(), None)
         .await
         .expect("restore");
     let kept = read_kept(dir.path(), SPACING).expect("read");
@@ -202,7 +202,7 @@ async fn a_point_above_the_saved_commit_plans_at_the_point() {
 #[tokio::test]
 async fn a_copy_with_another_term_below_the_point_refuses_the_cut() {
     let dir = committed_copy().await;
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config(), None)
         .await
         .expect_err("refused");
     assert!(
@@ -212,7 +212,7 @@ async fn a_copy_with_another_term_below_the_point_refuses_the_cut() {
     let kept = read_kept(dir.path(), SPACING).expect("read");
     assert_eq!((kept.last, kept.committed), (Some(9), Some(9)));
 
-    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config(), None)
         .await
         .expect("the point's own term");
     let kept = read_kept(dir.path(), SPACING).expect("read");
@@ -250,14 +250,14 @@ async fn snapshotted_idle_copy(term: u64) -> TempDir {
 #[tokio::test]
 async fn a_copy_starting_at_the_point_is_checked_against_its_snapshot_id() {
     let dir = snapshotted_idle_copy(1).await;
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config(), None)
         .await
         .expect_err("refused");
     assert!(
         err.to_string().contains("another leader's entries"),
         "{err}"
     );
-    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config(), None)
         .await
         .expect("the snapshot's own term");
 }
@@ -270,14 +270,14 @@ async fn a_copy_that_lost_its_ids_reads_the_term_from_the_entry() {
     for name in [snapshot::FILE_NAME, crate::raft_log::purged::FILE_NAME] {
         std::fs::remove_file(dir.path().join(name)).ok();
     }
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 6, Some(2), broker_config(), None)
         .await
         .expect_err("another leader's entry");
     assert!(
         err.to_string().contains("another leader's entries"),
         "{err}"
     );
-    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 6, Some(1), broker_config(), None)
         .await
         .expect("the entry's own term");
 }
@@ -317,14 +317,14 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
         .expect("entries 6, 7");
     log.close().await.expect("close");
 
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 4, None, broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 4, None, broker_config(), None)
         .await
         .expect_err("inside an entry");
     assert!(
         err.to_string().contains("not where an entry starts"),
         "{err}"
     );
-    restore_copy(dir.path(), "t/ns/raft/0", 5, None, broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 5, None, broker_config(), None)
         .await
         .expect("restore");
 
@@ -383,7 +383,7 @@ async fn a_point_at_an_epochs_first_offset_is_where_its_entry_starts() {
     );
     assert_eq!(log.index_at_point(102).expect("the end"), 102);
     log.close().await.expect("close");
-    let err = restore_copy(dir.path(), "t/ns/raft/0", 100, None, broker_config())
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 100, None, broker_config(), None)
         .await
         .expect_err("re-formed at the point");
     assert!(err.to_string().contains("re-formed at index 100"), "{err}");
@@ -424,8 +424,119 @@ async fn a_refused_cut_writes_nothing_to_the_copy() {
             .collect()
     };
     let before = files();
-    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config())
+    restore_copy(dir.path(), "t/ns/raft/0", 6, None, broker_config(), None)
         .await
         .expect_err("refused");
     assert_eq!(files(), before);
+}
+
+/// A copy past the offset-rule marker: "a" at offset 0, the marker and "b"
+/// at 1 (the marker takes none), then blanks of terms 2 and 3 at offset 2
+/// that take none, and "c" of term 3 at offset 2. Entries 3, 4 and 5 all
+/// start at offset 2.
+async fn switched_copy() -> TempDir {
+    use crate::raft_log::tests::blank;
+    let dir = tempfile::tempdir().expect("dir");
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let mut raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    let entries = [
+        normal(1, 0, "a"),
+        normal(1, 1, "rule"),
+        normal(1, 2, "b"),
+        blank(2, 3),
+        blank(3, 4),
+        normal(3, 5, "c"),
+    ];
+    append_flushed(&mut raft, &entries).await;
+    raft.save_committed(Some(log_id(3, 5))).await.expect("save");
+    assert_eq!(
+        crate::raft_log::RaftStore::tail_offset_now(raft.frame_store()),
+        3
+    );
+    raft.frame_store().close().await.expect("close");
+    dir
+}
+
+/// **After the marker, a point is cut after the blanks that end at it, and
+/// checked against any entry ending there.** Offset 2 is where entries 3, 4
+/// and 5 start; the cut keeps the blanks, as a cut at the tail does. The
+/// point names the term of the last entry its leader acknowledged, which
+/// is "b" of term 1 or a blank of term 2 or 3, so each is accepted and term
+/// 4, which wrote nothing there, is refused.
+#[tokio::test]
+async fn a_point_after_the_marker_keeps_the_blanks_that_end_at_it() {
+    use crate::raft_log::RaftStore;
+    for term in [1, 2, 3] {
+        let dir = switched_copy().await;
+        restore_copy(
+            dir.path(),
+            "t/ns/raft/0",
+            2,
+            Some(term),
+            broker_config(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("restore at term {term}: {err}"));
+        let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("reopen");
+        assert_eq!(log.tail_index_now(), 5, "term {term}");
+        assert_eq!(log.tail_offset_now(), 2, "term {term}");
+        assert_eq!(RaftStore::committed(&log).0, 5, "term {term}");
+        log.close().await.expect("close");
+    }
+    let dir = switched_copy().await;
+    let err = restore_copy(dir.path(), "t/ns/raft/0", 2, Some(4), broker_config(), None)
+        .await
+        .expect_err("no entry of term 4 ends at the point");
+    assert!(err.to_string().contains("another leader"), "{err}");
+}
+
+/// **A snapshot of the blanks at the point does not refuse the cut**: its
+/// data says it ends at offset 2, though its index, 4, is past the offset.
+/// One that ends past the point refuses, before the copy is opened.
+#[tokio::test]
+async fn a_snapshot_after_the_marker_is_checked_by_the_offset_it_ends_at() {
+    use crate::raft_log::CarriedEnd;
+    fn ends(data: &[u8]) -> Option<CarriedEnd> {
+        Some(CarriedEnd {
+            end: u64::from(*data.first()?),
+            switched: true,
+        })
+    }
+    let stored = |index, end: u8| StoredSnapshot {
+        last: Some(SnapshotId { term: 3, index }),
+        meta: bytes::Bytes::new(),
+        data: bytes::Bytes::copy_from_slice(&[end]),
+    };
+    let dir = switched_copy().await;
+    snapshot::store_in(dir.path(), &stored(4, 2)).expect("store");
+    restore_copy(
+        dir.path(),
+        "t/ns/raft/0",
+        2,
+        Some(1),
+        broker_config(),
+        Some(ends),
+    )
+    .await
+    .expect("restore");
+
+    let dir = switched_copy().await;
+    snapshot::store_in(dir.path(), &stored(5, 3)).expect("store");
+    let err = restore_copy(
+        dir.path(),
+        "t/ns/raft/0",
+        2,
+        Some(1),
+        broker_config(),
+        Some(ends),
+    )
+    .await
+    .expect_err("refused");
+    assert!(err.to_string().contains("snapshot covers index 5"), "{err}");
 }

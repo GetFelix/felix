@@ -42,6 +42,7 @@ fn purged_seeds_are_what_the_code_writes() {
         (
             "first",
             Purged {
+                switched: false,
                 index: 0,
                 generation: 1,
                 end: None,
@@ -50,6 +51,7 @@ fn purged_seeds_are_what_the_code_writes() {
         (
             "later",
             Purged {
+                switched: false,
                 index: 41_000,
                 generation: 7,
                 end: None,
@@ -129,6 +131,7 @@ fn record_seeds_cover_every_kind_of_entry() {
 #[test]
 fn a_purged_file_with_reserved_bytes_set_is_refused() {
     let mut bytes = Purged {
+        switched: false,
         index: 5,
         generation: 2,
         end: None,
@@ -145,12 +148,12 @@ fn a_purged_file_with_reserved_bytes_set_is_refused() {
 /// 2 file spelling index + 1 is refused, so one end has one encoding.
 #[test]
 fn a_purged_end_is_written_only_when_it_is_not_the_next_index() {
-    let plain = Purged::ending_at(5, 2, 6);
+    let plain = Purged::ending_at(5, 2, 6, false);
     let bytes = plain.encode();
     assert_eq!((bytes.len(), &bytes[4..6]), (28, &[0, 1][..]));
     assert_eq!(Purged::decode(&bytes), Some(plain));
 
-    let ending = Purged::ending_at(5, 2, 9);
+    let ending = Purged::ending_at(5, 2, 9, false);
     let bytes = ending.encode();
     assert_eq!((bytes.len(), &bytes[4..6]), (36, &[0, 2][..]));
     let read = Purged::decode(&bytes).expect("decodes");
@@ -161,4 +164,19 @@ fn a_purged_end_is_written_only_when_it_is_not_the_next_index() {
     let crc = crate::segment::format::crc32(&[&spelled[..32]]);
     spelled[32..36].copy_from_slice(&crc.to_be_bytes());
     assert_eq!(Purged::decode(&spelled), None);
+}
+
+#[test]
+fn a_switched_purged_id_is_version_3_with_its_end_always_written() {
+    // Even an end at index + 1 is written, so the version alone says the
+    // rule; an older build refuses version 3.
+    for end in [6, 9] {
+        let switched = Purged::ending_at(5, 2, end, true);
+        let bytes = switched.encode();
+        assert_eq!((bytes.len(), &bytes[4..6]), (36, &[0, 3][..]));
+        let read = Purged::decode(&bytes).expect("decodes");
+        assert_eq!((read, read.end(), read.switched), (switched, end, true));
+    }
+    let plain = Purged::decode(&Purged::ending_at(5, 2, 9, false).encode()).expect("decodes");
+    assert!(!plain.switched);
 }

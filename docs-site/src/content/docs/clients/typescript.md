@@ -1418,8 +1418,8 @@ that advertises `FEATURE_EXPLICIT_SHARD`.
 `trimBefore` hides the records of one shard of a durable stream below an
 offset, for a single writer that owns the shard's history, such as a state
 machine that has snapshotted. It is conditional like `publishIf`: it writes
-only if the shard's next offset is the one you expect, and the trim is a record
-of its own that lands there.
+only if the shard's next offset is the one you expect. The trim takes no
+offset of its own, so the next write still expects that offset.
 
 ```ts
 import { Client, OutcomeUnknownError } from "felix-client";
@@ -1434,8 +1434,8 @@ async function trimHistory(client: Client, floor: bigint, next: bigint): Promise
       throw new Error(`another writer has the shard; its next offset is ${result.tail}`);
     }
     console.log(`reads now start at ${result.oldest}`);
-    // A trim that landed took an offset, so the next write expects the one after it.
-    return result.offset === null ? next : result.offset + 1n;
+    // The trim takes no offset, so the next write expects the same one.
+    return next;
   } catch (err) {
     if (err instanceof OutcomeUnknownError) {
       // The broker stopped waiting. The trim may have landed.
@@ -1449,8 +1449,8 @@ async function trimHistory(client: Client, floor: bigint, next: bigint): Promise
 `floor` can be at most `next`. A `ConditionalTrim` is
 `{ trimmed: true, offset, oldest, tail: null }` or
 `{ trimmed: false, offset: null, oldest: null, tail }`. `oldest` is the offset
-reads of the shard start at now, and `offset` is where the trim record landed,
-`null` when the floor already stood at or past `floor` and nothing was written.
+reads of the shard start at now, and `offset` is the expected offset the trim
+was written at, `null` when the floor already stood at or past `floor` and nothing was written.
 A stale tail is a result, not an error, and writes nothing. It is not retried.
 
 Every other refusal rejects with a `FelixError` carrying the broker's `code`:
@@ -1463,10 +1463,11 @@ Every other refusal rejects with a `FelixError` carrying the broker's `code`:
 | `forbidden` | the token lacks `stream.trim` (an `AuthError`) | never |
 | `unacknowledged` | the broker stopped waiting for the trim to commit (`trim_timed_out`), an `OutcomeUnknownError` | outcome unknown |
 
-Do not send a timed-out trim again as it is. If it landed, the same call is
-refused with a tail one past the trim, which looks like a lost race. Read the
-shard's earliest offset, or read below the floor you asked for, to tell the two
-apart. A read below the floor rejects with `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
+A timed-out trim can be sent again as it is. If it landed, the same call finds
+its floor in force and resolves `trimmed` with no `offset`; if it did not, it
+is written now. A stale tail then means another writer moved the shard. To tell
+whether the first one landed, read the shard's earliest offset, or read below
+the floor you asked for. A read below the floor rejects with `CursorError`, which carries the new floor and the trim's headers (see [When a start offset is refused](#when-a-start-offset-is-refused)). The call needs the
 `stream.trim` permission, which `stream.manage` includes.
 
 ## Multi-shard streams

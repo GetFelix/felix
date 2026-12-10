@@ -508,7 +508,6 @@ impl RaftEngine {
             None => term,
         };
         move |timestamp_micros| {
-            let count = records.len() as u64;
             let Attribution { publisher, headers } = attribution;
             let records = with_headers(records, headers, timestamp_micros);
             // Answered at the commit, which covers the flush
@@ -535,7 +534,6 @@ impl RaftEngine {
                 skips,
                 group,
                 term,
-                count,
                 timeout,
                 on_lease,
                 on_majority,
@@ -671,7 +669,6 @@ impl RaftEngine {
         producer: Sequenced,
         records: Vec<Record>,
     ) -> impl Future<Output = Result<ProposalCommitted, ProposalFailed<CommitError>>> + use<> {
-        let count = records.len() as u64;
         // The answer waits for the commit whatever this says. Written is
         // when the log knows the batch, so the producer's next one is not
         // held for the fsync.
@@ -703,7 +700,6 @@ impl RaftEngine {
             skips,
             group,
             term: Some(term),
-            count,
             timeout,
             on_lease: None,
             on_majority: None,
@@ -738,6 +734,7 @@ impl RaftEngine {
                     Ok(bound) if bound > last => None,
                     _ => {
                         let written = Written {
+                            first,
                             end: last + 1,
                             generation: term,
                             index: None,
@@ -894,8 +891,6 @@ pub(super) struct Proposed {
     /// The shard's group as the publish looked it up.
     pub(super) group: Option<Arc<Group>>,
     pub(super) term: Option<u64>,
-    /// How many records it holds.
-    pub(super) count: u64,
     pub(super) timeout: Duration,
     /// Told the batch's end if it may be acknowledged on the lease, and
     /// otherwise as `on_majority` is under [`AckAt::Written`].
@@ -918,7 +913,6 @@ pub(super) async fn settled(
         skips,
         group,
         term,
-        count,
         timeout,
         on_lease,
         on_majority,
@@ -987,10 +981,13 @@ pub(super) async fn settled(
     };
     committed.map_err(|err| ProposalFailed::written(err, written.end))?;
     // Everything below the batch is applied, and the claim, taken before
-    // the proposal, kept its count.
-    let first = written.end.saturating_sub(count);
+    // the proposal, kept its count. The batch starts where the engine says:
+    // past the offset-rule marker a trim takes no offset, so its end is not
+    // its record count above its start.
+    let first = written.first;
     let skipped_before = skips.map_or(0, |claim| claim.skipped_before(first));
     Ok(ProposalCommitted {
+        first,
         end: written.end,
         skipped_before,
     })
@@ -1033,11 +1030,13 @@ pub(super) fn mismatch_wait(has_log: bool, term: u64, after: u64) -> Option<Writ
     let index = after.checked_sub(1)?;
     Some(match has_log {
         true => Written {
+            first: 0,
             end: 0,
             generation: term,
             index: Some(index),
         },
         false => Written {
+            first: after,
             end: after,
             generation: term,
             index: None,

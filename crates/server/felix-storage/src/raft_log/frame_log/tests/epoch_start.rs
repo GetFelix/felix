@@ -39,8 +39,9 @@ fn append_from(log: &mut FrameLog, entries: &[TestEntry], offset: u64) -> Result
     let mut frames = Vec::new();
     let mut offset = offset;
     for entry in entries {
-        let frame = frame_from_entry::<Types, Codec>(&Codec, entry, offset, 7).expect("frame");
-        offset = offset_after(frame.base_offset, frame.count()).expect("offset");
+        let frame =
+            frame_from_entry::<Types, Codec>(&Codec, entry, offset, false, 7).expect("frame");
+        offset = offset_after(frame.base_offset, frame.count(), false).expect("offset");
         frames.push(frame);
     }
     log.append(&frames)
@@ -96,7 +97,9 @@ fn an_epoch_append_off_its_start_is_refused_and_changes_nothing() {
     // A frame after the first must follow it exactly.
     let mut frames = Vec::new();
     for (entry, offset) in history(20, 21).iter().zip([20, 22]) {
-        frames.push(frame_from_entry::<Types, Codec>(&Codec, entry, offset, 7).expect("frame"));
+        frames.push(
+            frame_from_entry::<Types, Codec>(&Codec, entry, offset, false, 7).expect("frame"),
+        );
     }
     log.append(&frames)
         .expect_err("second frame off its derived base");
@@ -160,6 +163,7 @@ fn an_entry_inside_a_segment_off_its_derived_base_fails_the_open() {
     // Written past the log's own checks: the segment format allows a frame
     // past its predecessor's end, and only the Raft log refuses it.
     let header = FrameSegmentHeader {
+        switched: false,
         base_offset: 1,
         first_index: 1,
         created_at_micros: 0,
@@ -177,7 +181,7 @@ fn an_entry_inside_a_segment_off_its_derived_base_fails_the_open() {
         .iter()
         .zip([1, 5])
         .map(|(entry, offset)| {
-            frame_from_entry::<Types, Codec>(&Codec, entry, offset, 7).expect("frame")
+            frame_from_entry::<Types, Codec>(&Codec, entry, offset, false, 7).expect("frame")
         })
         .collect();
     writer.append(&frames).expect("append");

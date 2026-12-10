@@ -48,6 +48,7 @@ async fn commit_time(
 ) -> (Duration, Option<String>) {
     let asked = Instant::now();
     let written = raft.client_write(Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload: Bytes::from_static(b"during"),
         producer: None,
@@ -195,6 +196,7 @@ async fn a_seal_held_at_the_ceiling_leaves_the_leader_answering() {
                 let mut failed = 0;
                 while writing.load(Ordering::Relaxed) {
                     let written = raft.client_write(Command {
+                        offset_rule: false,
                         timestamp_micros: 1_700_000_000,
                         payload: Bytes::from(vec![7u8; PAYLOAD]),
                         producer: None,
@@ -364,6 +366,7 @@ async fn a_follower_core_never_waits_on_a_pending_seal() {
             tokio::spawn(async move {
                 while writing.load(Ordering::Relaxed) {
                     let written = raft.client_write(Command {
+                        offset_rule: false,
                         timestamp_micros: 1_700_000_000,
                         payload: Bytes::from(vec![7u8; PAYLOAD]),
                         producer: None,

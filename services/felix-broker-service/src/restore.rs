@@ -20,6 +20,7 @@ use felix_broker::LogKind;
 use felix_storage::disk_log::engine_marker;
 use felix_storage::disk_log::layout::incarnation_dir;
 use felix_storage::raft_copy::restore_copy;
+use felix_storage::raft_log::SnapshotEnd;
 use serde::Deserialize;
 
 use crate::config::{BrokerConfig, DurableStorageConfig};
@@ -117,7 +118,10 @@ pub(crate) async fn restore(
             let term = matches!(cut.kind, LogKind::Stream | LogKind::Cache)
                 .then_some(shard.end_term)
                 .flatten();
-            restore_copy(&dir, &shard.label(), cut.offset, term, config)
+            // Only a stream group's snapshot carries the offset after it.
+            let ends = matches!(shard.kind, PointKind::Stream)
+                .then_some(felix_replication::raft::stream_snapshot_end as SnapshotEnd);
+            restore_copy(&dir, &shard.label(), cut.offset, term, config, ends)
                 .await
                 .with_context(|| format!("restore the Raft copy of {}", shard.label()))?;
             println!("{} {:?} (raft): -> {}", shard.label(), cut.kind, cut.offset);

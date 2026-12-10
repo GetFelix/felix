@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use felix_storage::raft_copy::{BaseCheck, EpochBase, EpochLogId, Staging, discard_staged};
-use felix_storage::raft_log::FrameStoreConfig;
 use felix_storage::raft_log::LogReader;
+use felix_storage::raft_log::{CarriedEnd, FrameStoreConfig};
 use openraft::type_config::alias::EntryOf;
 
 use super::codec::ShardCodec;
@@ -39,6 +39,11 @@ pub(crate) struct BaseChunk {
     /// keeping this as its floor so it never serves below it.
     pub(crate) floor: u64,
     pub(crate) entries: Vec<EntryOf<ShardTypes>>,
+    /// The offset the first entry starts at in the voter's log and the
+    /// offset rule it is under. The learner stages the base at these, never
+    /// at the index: a base with batches in it, or past the offset-rule
+    /// marker, numbers its entries apart from their indexes.
+    pub(crate) start: CarriedEnd,
 }
 
 /// Read the base entries from `start` that fit `max_bytes` and `max_count`,
@@ -48,9 +53,11 @@ pub(crate) struct BaseChunk {
 /// chunk's floor for a base ending at the index it is passed; it is read
 /// again after the read, so a purge that moves it under the read answers
 /// an empty chunk at the new floor instead of entries it may have cut.
+/// `start_of` reads where the entry at an index starts in the log.
 pub(crate) async fn serve(
     reader: &mut LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>,
     floor: impl Fn(u64) -> u64,
+    start_of: impl Fn(u64) -> Result<Option<CarriedEnd>, String>,
     base: Option<EpochBase>,
     start: u64,
     max_bytes: u32,
@@ -68,6 +75,10 @@ pub(crate) async fn serve(
     let empty = |floor| BaseChunk {
         floor,
         entries: Vec::new(),
+        start: CarriedEnd {
+            end: floor,
+            switched: false,
+        },
     };
     let moved = || Some(floor(last.index)).filter(|floor| *floor > start);
     if let Some(floor) = moved() {
@@ -111,12 +122,17 @@ pub(crate) async fn serve(
             }
         }
     }
+    // Read after the entries, so it is the start of the entry served: a
+    // purge that took it under the read is caught by the floor check below.
+    let first_at = start_of(start);
     if let Some(floor) = moved() {
         return Ok(empty(floor));
     }
+    let first_at = first_at?.ok_or_else(|| format!("the log holds no entry at {start}"))?;
     Ok(BaseChunk {
         floor: floor(last.index),
         entries,
+        start: first_at,
     })
 }
 
@@ -233,12 +249,31 @@ async fn pull_from(
     copy: &Path,
     config: &FrameStoreConfig,
 ) -> Result<Pulled, String> {
-    let (Some(last), Some(mut check)) = (base.base_last, BaseCheck::new(base, floor)) else {
-        return Ok(Pulled::BelowFloor { floor });
-    };
     // Begun at the first chunk, so a voter that serves nothing stages
     // nothing.
     let mut staging: Option<Staging> = None;
+    let pulled = pull_chunks(source, voter, base, floor, copy, config, &mut staging).await;
+    // Closed before the caller discards it: a log dropped open may still
+    // be writing into the directory being removed.
+    if let Some(staging) = staging {
+        staging.close().await.map_err(|err| err.to_string())?;
+    }
+    pulled
+}
+
+async fn pull_chunks(
+    source: &dyn ChunkSource,
+    voter: &MemberId,
+    base: &EpochBase,
+    floor: u64,
+    copy: &Path,
+    config: &FrameStoreConfig,
+    staging: &mut Option<Staging>,
+) -> Result<Pulled, String> {
+    let (Some(last), Some(mut check)) = (base.base_last, BaseCheck::new(base, floor)) else {
+        return Ok(Pulled::BelowFloor { floor });
+    };
+    let mut restart = false;
     loop {
         let chunk = source
             .chunk(voter, check.next(), MAX_BASE_BYTES, MAX_BASE_ENTRIES)
@@ -246,13 +281,10 @@ async fn pull_from(
         if chunk.floor > last.index {
             return Ok(Pulled::BelowFloor { floor: chunk.floor });
         }
+        // The staged log restarts at the next chunk, which says where the
+        // floor's entry starts.
         if check.raise_floor(chunk.floor) {
-            if let Some(staging) = staging.as_mut() {
-                staging
-                    .restart(chunk.floor)
-                    .await
-                    .map_err(|err| err.to_string())?;
-            }
+            restart = true;
             continue;
         }
         if chunk.entries.is_empty() {
@@ -263,17 +295,28 @@ async fn pull_from(
                 .take(entry.log_id.index, entry.log_id.leader_id.term)
                 .map_err(|mismatch| format!("{mismatch:?}"))?;
         }
+        let first = chunk.entries[0].log_id.index;
         let mut filling = match staging.take() {
-            Some(filling) => filling,
-            None => {
-                let start = chunk.entries[0].log_id.index;
-                Staging::begin(copy, start, config)
+            Some(mut filling) if restart => {
+                filling
+                    .restart(first, chunk.start)
                     .await
-                    .map_err(|err| err.to_string())?
+                    .map_err(|err| err.to_string())?;
+                filling
             }
+            Some(filling) => filling,
+            None => Staging::begin(copy, first, chunk.start, config)
+                .await
+                .map_err(|err| err.to_string())?,
         };
+        restart = false;
         filling
-            .append::<ShardTypes, ShardCodec>(&ShardCodec, &chunk.entries, wall_clock_micros())
+            .append::<ShardTypes, ShardCodec>(
+                &ShardCodec,
+                &chunk.entries,
+                chunk.start,
+                wall_clock_micros(),
+            )
             .await
             .map_err(|err| err.to_string())?;
         drop(chunk);
@@ -281,7 +324,7 @@ async fn pull_from(
             filling.finish(last).await.map_err(|err| err.to_string())?;
             return Ok(Pulled::Staged(last));
         }
-        staging = Some(filling);
+        *staging = Some(filling);
     }
 }
 
@@ -321,7 +364,15 @@ impl ChunkSource for TransportSource {
             },
         };
         match tokio::time::timeout(self.deadline, self.transport.send(request)).await {
-            Ok(Ok(RaftReply(Reply::Base { floor, entries }))) => Ok(BaseChunk { floor, entries }),
+            Ok(Ok(RaftReply(Reply::Base {
+                floor,
+                entries,
+                start,
+            }))) => Ok(BaseChunk {
+                floor,
+                entries,
+                start,
+            }),
             Ok(Ok(_)) => Err("it answered something other than a base chunk".into()),
             Ok(Err(refused)) => Err(format!("{refused:?}")),
             Err(_) => Err("it did not answer in time".into()),

@@ -7,6 +7,7 @@ fn written_ends_one_past_the_batch() {
     assert_eq!(
         super::Written::of(&outcome, 4),
         Some(super::Written {
+            first: 3,
             end: 7,
             generation: 4,
             index: None,

@@ -69,6 +69,7 @@ impl GroupRuntime {
 
 fn command(payload: Bytes, producer: Option<ProducerMark>, cond: Option<CondPlace>) -> Command {
     Command {
+        offset_rule: false,
         timestamp_micros: 1_700_000_000,
         payload,
         producer,
