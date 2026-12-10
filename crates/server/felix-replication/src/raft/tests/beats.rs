@@ -108,6 +108,42 @@ async fn the_lease_is_no_younger_than_the_heartbeat_wait() {
     cluster.stop().await;
 }
 
+/// A commit-only append goes at once, not in a heartbeat batch (#3687).
+/// The answers from a follower reach openraft in send order, so a write
+/// sent behind a batched commit waited out the window for its own commit.
+/// Writes spread over a broker's shards hit this on most commits, since a
+/// shard's next write rarely comes within the commit hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_after_a_commit_does_not_wait_out_the_heartbeat_window() {
+    // Far longer than any real window, so a write held behind it shows.
+    let window = Duration::from_millis(150);
+    let timers = RuntimeConfig {
+        beat_window: window,
+        ..timers()
+    };
+    let led = led_with(timers).await;
+    let mut slowest = Duration::ZERO;
+    for _ in 0..5 {
+        let first = led.propose(1).await;
+        let committed = led.engine.await_commit(&shard(0), first, PATIENCE);
+        assert_eq!(committed.await, Ok(()));
+        // Past the commit hold, so the commit-only append goes on its own,
+        // and well inside the window.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let began = std::time::Instant::now();
+        let second = led.propose(1).await;
+        let committed = led.engine.await_commit(&shard(0), second, PATIENCE);
+        assert_eq!(committed.await, Ok(()));
+        slowest = slowest.max(began.elapsed());
+    }
+    assert!(
+        slowest < window / 2,
+        "a write took {slowest:?} to commit behind a {window:?} heartbeat window"
+    );
+    let mut cluster = led.cluster;
+    cluster.stop().await;
+}
+
 /// A window as long as the heartbeat would hold every heartbeat past the
 /// next one, so the runtime refuses it.
 #[test]

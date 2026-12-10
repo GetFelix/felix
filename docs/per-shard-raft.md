@@ -3268,7 +3268,10 @@ answers about as many.
 The runtime wraps its transport (`raft/beats.rs`). A heartbeat, an append
 with no entries, waits up to `beat_window` (1 ms by default) for others to the
 same broker, and then all of them go as one message, answered with one result
-per heartbeat in order. This is the pattern openraft points to in
+per heartbeat in order. openraft sends a heartbeat through the same client as
+its appends, as a stream of one request; an append with no entries from a
+stream that goes on carries a commit, not a heartbeat, and is not held
+(`raft/network/client.rs`, and "A commit goes on the next append" below). This is the pattern openraft points to in
 openraft#2390 (`examples/multi-raft-kv`). Since the node ticker checks every
 group on the same tick, the heartbeats of all the groups due on a tick land in
 the same window. Everything else goes at once on its own: an append that
@@ -3364,10 +3367,25 @@ What waits on it. A follower learns a commit up to the hold later when no
 write follows it; tokio's timer fires on whole milliseconds, so the default
 hold lasts 1 to 2 ms. Applying on a follower, delivering to a follower's subscribers
 and serving a read on a follower wait for that. Under load the next append
-follows at once. The leader's acknowledgement to a publisher, written
-reports, lease reads, elections and heartbeats do not wait on it. Raft's
-safety never rests on how soon followers hear of a commit: in
-`docs/formal/FelixRaft.tla` a follower learns it in a step of its own.
+follows at once. Written reports, lease reads, elections and heartbeats do
+not wait on it. Raft's safety never rests on how soon followers hear of a
+commit: in `docs/formal/FelixRaft.tla` a follower learns it in a step of its
+own.
+
+A write can wait on a held append that went out alone. The answers from a
+follower reach openraft in send order, so a write sent while the held append
+is still out has its answer, and so its commit, wait for the held append's
+round trip. When writes are spread over many shards, a shard's next write
+rarely comes within the hold, so this is the usual case: in a one-box run of
+RF 3 `Quorum` on `periodic`, one publisher spread over 6 shards, all but a
+handful of a broker's 5,500 held appends in 5 s went out alone. A held
+append therefore goes at once when its hold ends, never in a heartbeat batch
+(see [Heartbeats sent together](#heartbeats-sent-together)). In a batch its
+round trip took the batch window as well, a median of 2.2 ms against 0.3 ms
+alone, and about a third of writes went out behind one. Their
+acknowledgements formed a second mode near 2.5 ms, the mode the GCP run in
+#3687 shows in the same cell (ack p50 0.49 ms, p99 2.6 ms, against v0.7.3's
+0.54 and 0.74 ms).
 
 ## Appends in flight to a follower
 

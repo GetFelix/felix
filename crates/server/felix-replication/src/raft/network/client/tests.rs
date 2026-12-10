@@ -12,9 +12,10 @@ use crate::raft::types::MemberId;
 
 const HOLD: Duration = Duration::from_millis(1);
 
-/// A follower that takes every append whole, and records when each came.
+/// A follower that takes every append whole, and records when each came
+/// and whether it was sent as a commit.
 #[derive(Clone, Default)]
-struct Follower(Arc<Mutex<Vec<(tokio::time::Instant, Append)>>>);
+struct Follower(Arc<Mutex<Vec<(tokio::time::Instant, Append, bool)>>>);
 
 impl Follower {
     /// What each append was, as `(term, prev, last, commit)`.
@@ -23,22 +24,36 @@ impl Follower {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, rpc)| shape(rpc))
+            .map(|(_, rpc, _)| shape(rpc))
             .collect()
     }
 
     fn sent_at(&self) -> Vec<tokio::time::Instant> {
-        self.0.lock().unwrap().iter().map(|(at, _)| *at).collect()
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(at, _, _)| *at)
+            .collect()
+    }
+
+    fn commits(&self) -> Vec<bool> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, commit)| *commit)
+            .collect()
     }
 }
 
 impl Appender for Follower {
-    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+    async fn append(&self, rpc: Append, _: RPCOption, commit: bool) -> Answer {
         let matched = last_of(&rpc);
         self.0
             .lock()
             .unwrap()
-            .push((tokio::time::Instant::now(), rpc));
+            .push((tokio::time::Instant::now(), rpc, commit));
         Ok(Ok(matched))
     }
 }
@@ -155,6 +170,37 @@ async fn a_commit_with_nothing_after_it_goes_after_the_hold() {
     assert!(waited >= HOLD && waited < HOLD * 2, "{waited:?}");
 }
 
+/// A commit-only append from a stream that goes on is sent as a commit,
+/// which the router keeps out of heartbeat batches. openraft's heartbeat is
+/// the one append of a stream that then ends, and is sent as a heartbeat
+/// (#3687).
+#[tokio::test(start_paused = true)]
+async fn a_commit_is_sent_as_a_commit_and_a_heartbeat_as_a_heartbeat() {
+    let mut follower = Follower::default();
+    run(
+        &mut follower,
+        vec![append(2, 5, 6, 5), append(2, 6, 6, 6)],
+        Duration::from_secs(1),
+    )
+    .await;
+    let heartbeat = futures::stream::iter([append(2, 6, 6, 6)]);
+    let answers = stream_append(
+        Arc::new(follower.clone()),
+        heartbeat,
+        option(),
+        HOLD,
+        WINDOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(answers.collect::<Vec<_>>().await.len(), 1);
+    assert_eq!(
+        follower.sent(),
+        vec![(2, 5, 6, 5), (2, 6, 6, 6), (2, 6, 6, 6)]
+    );
+    assert_eq!(follower.commits(), vec![false, true, false]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_held_append_goes_when_openraft_ends_the_stream() {
     let mut follower = Follower::default();
@@ -227,7 +273,7 @@ impl Gated {
 }
 
 impl Appender for Gated {
-    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+    async fn append(&self, rpc: Append, _: RPCOption, _: bool) -> Answer {
         let (tx, rx) = oneshot::channel();
         self.waiting.lock().unwrap().push((shape(&rpc), tx));
         rx.await
@@ -382,7 +428,7 @@ struct Reordering {
 }
 
 impl Appender for Reordering {
-    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+    async fn append(&self, rpc: Append, _: RPCOption, _: bool) -> Answer {
         let nth = {
             let mut seen = self.seen.lock().unwrap();
             *seen += 1;
@@ -510,7 +556,7 @@ impl Crashing {
 }
 
 impl Appender for Crashing {
-    async fn append(&self, rpc: Append, _: RPCOption) -> Answer {
+    async fn append(&self, rpc: Append, _: RPCOption, _: bool) -> Answer {
         let (_, prev, last, _) = shape(&rpc);
         let synced = {
             let mut log = self.log.lock().unwrap();
