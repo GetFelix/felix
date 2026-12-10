@@ -33,14 +33,8 @@ pub(crate) fn at(index: u64) -> Offset {
 
 /// The offset after the entry at `index`: its next entry's base offset, and
 /// one past a read that must include it.
-pub fn after(index: u64) -> Offset {
+pub(crate) fn after(index: u64) -> Offset {
     index + 1
-}
-
-/// The index of the entry whose last record sits just below `end`, or
-/// `None` for an `end` of 0, which has no entry below it.
-pub fn entry_below(end: Offset) -> Option<u64> {
-    end.checked_sub(1)
 }
 
 /// The base offset of the entry at `index` in a log that starts with no
@@ -73,7 +67,5 @@ mod tests {
     fn an_entry_takes_one_offset() {
         assert_eq!(after(0), 1);
         assert_eq!(after(41), 42);
-        assert_eq!(entry_below(after(41)), Some(41));
-        assert_eq!(entry_below(0), None);
     }
 }
