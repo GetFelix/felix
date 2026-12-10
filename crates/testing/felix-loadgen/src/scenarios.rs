@@ -92,6 +92,10 @@ pub enum Scenario {
         stream: String,
         binary: bool,
         via_entry: bool,
+        /// Publish this many records a second instead of as fast as the
+        /// client allows, so delivery latency measures the path and not how
+        /// far the publisher ran ahead.
+        rate: Option<u64>,
     },
     Cache {
         cache: String,
@@ -166,7 +170,8 @@ pub async fn run(common: &Common, scenario: &Scenario) -> Result<serde_json::Val
             stream,
             binary,
             via_entry,
-        } => pubsub::pubsub(common, stream, *binary, *via_entry).await,
+            rate,
+        } => pubsub::pubsub(common, stream, *binary, *via_entry, *rate).await,
         Scenario::Cache { cache } => cache::cache(common, cache).await,
         Scenario::Counter { cache } => cache::counter(common, cache).await,
         Scenario::Watch { cache } => watch::watch(common, cache).await,

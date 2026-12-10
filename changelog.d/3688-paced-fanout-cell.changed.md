@@ -1,0 +1,1 @@
+- felix-loadgen's pubsub scenario takes `--rate`, and the gate-perf workflow gains named-only `fanout-1k` and `fanout-1k-paced` cells (#3688). An unpaced fanout run reports how far the publisher got ahead of the subscribers, so the faster engine looked slower on delivery p99.

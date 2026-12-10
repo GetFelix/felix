@@ -36,7 +36,7 @@ on:
         type: string
         default: "30"
       cells:
-        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group)"
+        description: "Cells to run, comma-separated (empty runs the 8 durable cells and queue-p100, e.g. rf3-1k,rf3-1k-b1; mem-1k,mem-64k,mem-1k-b1 are in-memory; queue-p1,queue-p100,queue-p1000 drain a group; fanout-1k, fanout-1k-paced time delivery to 4 subscribers)"
         type: string
         default: ""
       rounds:
@@ -129,9 +129,10 @@ jobs:
           table="rf1-1k:1:1024:64 rf1-64k:1:65536:64 rf3-1k:3:1024:64 rf3-64k:3:65536:64
                  rf1-1k-b1:1:1024:1 rf1-64k-b1:1:65536:1 rf3-1k-b1:3:1024:1 rf3-64k-b1:3:65536:1
                  mem-1k:mem:1024:64 mem-64k:mem:65536:64 mem-1k-b1:mem:1024:1
-                 queue-p1:3:1024:1 queue-p100:3:1024:100 queue-p1000:3:1024:1000"
+                 queue-p1:3:1024:1 queue-p100:3:1024:100 queue-p1000:3:1024:1000
+                 fanout-1k:3:1024:16 fanout-1k-paced:3:1024:16"
           # Cells that run only when named.
-          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 "
+          named_only=" mem-1k mem-64k mem-1k-b1 queue-p1 queue-p1000 fanout-1k fanout-1k-paced "
           # Empty means every other cell. A name outside the table is an error.
           want=${CELLS// /}
           if [ -n "$want" ]; then
@@ -243,6 +244,8 @@ jobs:
           scripts/ci/gate-baseline-in-memory.sh /tmp/felix-gate-baseline
           # The queue cells need the head's queue scenario in the baseline's loadgen.
           scripts/ci/gate-baseline-queue.sh /tmp/felix-gate-baseline
+          # The paced fanout cell needs the head's pubsub --rate in it too.
+          scripts/ci/gate-baseline-fanout-rate.sh /tmp/felix-gate-baseline
           (cd /tmp/felix-gate-baseline && CARGO_TARGET_DIR="$CARGO_TARGET_DIR_BASELINE" \
             cargo build --locked --release -p felix-broker-service --bin felix-broker \
             -p felix-cluster --bin felix-cluster -p felix-loadgen --bin felix-loadgen)
@@ -312,13 +315,21 @@ jobs:
                 if [[ "$name" == queue-* ]]; then
                   queue_total=$((batch * 300)); [ "$queue_total" -ge 3000 ] || queue_total=3000; [ "$queue_total" -le 60000 ] || queue_total=60000
                 fi
+                # A fanout cell sends 200,000 records unacked to 4 subscribers. The
+                # paced one holds the publisher at 10,000 a second, under what both
+                # sides ingest, so its p99 is the delivery path and not the backlog.
+                fanout_total=; fanout_rate=
+                case "$name" in
+                  fanout-1k) fanout_total=200000 ;;
+                  fanout-1k-paced) fanout_total=200000; fanout_rate=10000 ;;
+                esac
                 for side in $sides; do
                   dir=/tmp/felix-gate/${side%_aa}
                   # Head's brokers run Raft. The baseline's own harness starts
                   # its brokers on its release default unless baseline_engine
                   # names one (a Raft-only baseline refuses an empty engine).
                   if [ "$dir" = /tmp/felix-gate/head ]; then side_engine=raft side_env=$HEAD_ENV; else side_engine=$BASELINE_ENGINE side_env=; fi
-                  QUEUE_TOTAL=$queue_total BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
+                  QUEUE_TOTAL=$queue_total FANOUT_TOTAL=$fanout_total FANOUT_RATE=$fanout_rate BROKER_ENV=$side_env ENGINE=$side_engine scripts/ci/gate-perf-cell.sh "$dir" "$side" "$name" "$rf" "$payload" "$batch" \
                     "$SECONDS_PER_TRIAL" "$round" "$results" \
                     || echo "::warning::$side $name round $round failed"
                 done
