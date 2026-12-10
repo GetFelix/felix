@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796881661923,
+  "lastUpdate": 1796883565576,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -84084,6 +84084,58 @@ window.BENCHMARK_DATA = {
             "range": "8898.78",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 842331.86\nmean: 844442.84\nstdev: 8898.78\ncv: 1.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9e94a4378db939ac7c8ad215da590a4d3bdc1a67",
+          "message": "perf(ipm): refresh the instructions-per-message baseline at 55e07b48d (#3788)\n\nFive dispatched runs of the Instructions per message workflow on main at\n55e07b48d (run ids in the file), each the median of five reps; every\nvalue is the median of the five runs. Against the 79aef9f0f baseline:\nx86_64 b1 -0.7%, b64 +0.9%; aarch64 b1 -1.2%, b64 +1.1%. The b64 rise\nis what main gained since, mostly the memory groups of #3778.\n\nThe values come from the compare step's table in each job's log, which\nprints every cell's median rep, rather than from the ipm-result.json\nartifacts, which could not be downloaded from where this was done. The\nfile is written with ipm_gate.py's own render, so its shape is what\nupdate writes.",
+          "timestamp": "2026-12-09T23:12:08-07:00",
+          "tree_id": "15c2e4c3002897ce5c2a18a152359fe9f4b37596",
+          "url": "https://github.com/GetFelix/felix/commit/9e94a4378db939ac7c8ad215da590a4d3bdc1a67"
+        },
+        "date": 1796883564804,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 358203.16,
+            "range": "13584.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358203.16\nmean: 363205.77\nstdev: 13584.41\ncv: 3.74%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 358203.16,
+            "range": "13584.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358203.16\nmean: 363205.77\nstdev: 13584.41\ncv: 3.74%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84773.42,
+            "range": "559.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84773.42\nmean: 84561.77\nstdev: 559.47\ncv: 0.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 847734.21,
+            "range": "5594.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 847734.21\nmean: 845617.74\nstdev: 5594.65\ncv: 0.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
