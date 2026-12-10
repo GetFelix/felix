@@ -24,15 +24,21 @@ pub use cache::{
     ProducerRequest,
 };
 
-const NO_GROUP: &str = "this broker holds no group for the shard";
+pub(super) const NO_GROUP: &str = "this broker holds no group for the shard";
 
 /// Writes to the Raft shards a [`GroupRuntime`] holds.
 ///
 /// Cheap to clone; every clone is the same engine.
 #[derive(Clone)]
 pub struct RaftEngine {
+    // One pointer, so the handle a publish clones costs one count more than
+    // the group it holds.
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     runtime: GroupRuntime,
-    anonymous: std::sync::Arc<cache::Anonymous>,
+    anonymous: cache::Anonymous,
 }
 
 /// Why [`RaftEngine::propose_group`] has no write to show.
@@ -49,8 +55,10 @@ pub struct GroupWriteError {
 impl RaftEngine {
     pub fn new(runtime: GroupRuntime) -> Self {
         Self {
-            runtime,
-            anonymous: std::sync::Arc::new(cache::Anonymous::new()),
+            inner: Arc::new(Inner {
+                runtime,
+                anonymous: cache::Anonymous::new(),
+            }),
         }
     }
 
@@ -88,20 +96,27 @@ impl RaftEngine {
         batch: Batch,
         heard: Heard,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-        propose_to(self.runtime.group(shard).as_ref(), batch, heard)
+        let proposed = self
+            .shard(shard)
+            .map(|shard| shard.propose_reaching(batch, heard))
+            .ok_or_else(|| propose::lost(NO_GROUP));
+        async move { proposed?.await }
     }
 
-    /// `shard`'s group, looked up once for a write that uses it at every
-    /// step. See [`held`].
-    pub(crate) fn looked_up(&self, shard: &ShardKey) -> Option<Arc<Group>> {
-        self.runtime.group(shard)
+    /// `shard`'s group on this broker, looked up once for the writes and
+    /// reads made through the [`RaftShard`]. `None` when it holds no member.
+    pub fn shard(&self, shard: &ShardKey) -> Option<RaftShard> {
+        Some(RaftShard {
+            engine: self.clone(),
+            group: self.inner.runtime.group(shard)?,
+        })
     }
 
     /// How many times a shard was looked up in this engine's registry.
     /// Not an API: tests count lookups per publish with it.
     #[cfg(any(test, feature = "testing"))]
     pub fn lookups(&self) -> u64 {
-        self.runtime.lookups()
+        self.inner.runtime.lookups()
     }
 
     /// Have this broker's member of `shard` snapshot what it has applied,
@@ -109,7 +124,7 @@ impl RaftEngine {
     /// compact a member's log with it.
     #[cfg(any(test, feature = "testing"))]
     pub async fn snapshot_applied(&self, shard: &ShardKey) -> Option<u64> {
-        self.runtime.group(shard)?.snapshot_applied().await
+        self.inner.runtime.group(shard)?.snapshot_applied().await
     }
 
     /// Every permit for a cache watch replay from the log on this broker's
@@ -119,14 +134,14 @@ impl RaftEngine {
         &self,
         shard: &ShardKey,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Some(self.runtime.group(shard)?.hold_log_replays().await)
+        Some(self.inner.runtime.group(shard)?.hold_log_replays().await)
     }
 
     /// How many stream batches `shard`'s group on this broker was handed.
     /// Not an API: tests count proposals with it.
     #[cfg(any(test, feature = "testing"))]
     pub fn proposals(&self, shard: &ShardKey) -> u64 {
-        self.runtime.group(shard).map_or(0, |group| {
+        self.inner.runtime.group(shard).map_or(0, |group| {
             group.proposed.load(std::sync::atomic::Ordering::Relaxed)
         })
     }
@@ -141,7 +156,7 @@ impl RaftEngine {
     /// On an error the write waits for its commit instead
     /// ([`Self::await_ack`]). A refusal never closes the shard.
     pub fn admit_local_ack(&self, shard: &ShardKey, generation: u64) -> Result<(), CommitError> {
-        let group = self.runtime.group(shard);
+        let group = self.inner.runtime.group(shard);
         group
             .ok_or_else(|| propose::lost(NO_GROUP))?
             .admit_local_ack(generation)
@@ -154,7 +169,9 @@ impl RaftEngine {
         shard: &ShardKey,
         written: Written,
     ) -> Result<(), CommitError> {
-        admit_local_ack_on(self.runtime.group(shard).as_ref(), written)
+        self.shard(shard)
+            .ok_or_else(|| propose::lost(NO_GROUP))?
+            .admit_local_ack_of(written)
     }
 
     /// The acknowledgement of a `Leader` write that [`Self::propose`]
@@ -194,6 +211,7 @@ impl RaftEngine {
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
         let committed = self
+            .inner
             .runtime
             .group(shard)
             .map(|group| group.await_commit(written, timeout))
@@ -226,7 +244,11 @@ impl RaftEngine {
         ack: AckAt,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
-        await_quorum_on(self.runtime.group(shard).as_ref(), written, ack, timeout)
+        let acked = self
+            .shard(shard)
+            .map(|shard| shard.await_quorum_ack(written, ack, timeout))
+            .ok_or_else(|| propose::lost(NO_GROUP));
+        async move { acked?.await }
     }
 
     /// One past the highest offset this broker knows committed, for every
@@ -236,7 +258,11 @@ impl RaftEngine {
     /// conditional batch: while one is undecided it stays at the batch's
     /// first record.
     pub fn read_bound(&self, shard: &ShardKey) -> Result<u64, Unreadable> {
-        let group = self.runtime.group(shard).ok_or(Unreadable::NotServed)?;
+        let group = self
+            .inner
+            .runtime
+            .group(shard)
+            .ok_or(Unreadable::NotServed)?;
         Ok(group.read_bound())
     }
 
@@ -244,7 +270,8 @@ impl RaftEngine {
     /// hold no record: a leader's blank entry or a membership change. `end`
     /// when the shard is not served here.
     pub fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
-        self.runtime
+        self.inner
+            .runtime
             .group(shard)
             .map_or(end, |group| group.records_end(end))
     }
@@ -261,7 +288,7 @@ impl RaftEngine {
     /// No answer from a majority is a timeout, not a lost leadership, and
     /// does not close the shard.
     pub async fn confirm_read(&self, shard: &ShardKey, term: u64) -> Result<(), CommitError> {
-        let Some(group) = self.runtime.group(shard) else {
+        let Some(group) = self.inner.runtime.group(shard) else {
             return Err(CommitError::LeadershipLost {
                 what: "read",
                 detail: NO_GROUP,
@@ -276,7 +303,7 @@ impl RaftEngine {
     /// broker still leads. For a reader whose own write, proposed in `term`
     /// and answered once applied, proves that instead.
     pub async fn applied_own_term(&self, shard: &ShardKey, term: u64) -> Result<(), CommitError> {
-        let Some(group) = self.runtime.group(shard) else {
+        let Some(group) = self.inner.runtime.group(shard) else {
             return Err(CommitError::LeadershipLost {
                 what: "read",
                 detail: NO_GROUP,
@@ -291,7 +318,7 @@ impl RaftEngine {
     /// later term. Returns the term that was closed, read from the group's
     /// core. `None` means this broker leads no term of the shard.
     pub async fn transfer_starting(&self, shard: &ShardKey) -> Option<u64> {
-        self.runtime.group(shard)?.transfer_starting().await
+        self.inner.runtime.group(shard)?.transfer_starting().await
     }
 
     /// Hand `shard`'s leadership to `to`: [`Self::transfer_starting`], then
@@ -299,23 +326,23 @@ impl RaftEngine {
     /// the term given up, or `None` if this broker leads none, and then
     /// nothing was asked. The transfer itself may still not go through.
     pub async fn transfer(&self, shard: &ShardKey, to: super::MemberId) -> Option<u64> {
-        self.runtime.group(shard)?.transfer(to).await
+        self.inner.runtime.group(shard)?.transfer(to).await
     }
 
     /// Tell this broker's member of `shard` the control plane's target.
     /// See [`GroupRuntime::retarget`].
     pub fn retarget(&self, shard: &ShardKey, target: super::Target, term: u64) -> bool {
-        self.runtime.retarget(shard, target, term)
+        self.inner.runtime.retarget(shard, target, term)
     }
 
     /// See [`GroupRuntime::untarget`].
     pub fn untarget(&self, shard: &ShardKey, term: u64) -> bool {
-        self.runtime.untarget(shard, term)
+        self.inner.runtime.untarget(shard, term)
     }
 
     /// See [`GroupRuntime::ack_incarnation`].
     pub fn ack_incarnation(&self, incarnation: u64) {
-        self.runtime.ack_incarnation(incarnation);
+        self.inner.runtime.ack_incarnation(incarnation);
     }
 
     /// The members a target on `brokers` names, by the copy each broker
@@ -327,14 +354,17 @@ impl RaftEngine {
         brokers: impl IntoIterator<Item = &str>,
         within: Duration,
     ) -> Result<std::collections::BTreeSet<super::MemberId>, super::NotBlank> {
-        self.runtime.target_members(shard, brokers, within).await
+        self.inner
+            .runtime
+            .target_members(shard, brokers, within)
+            .await
     }
 
     /// Where `shard`'s membership stands against its target, as this
     /// broker's member last saw. Only the leader's answer says anything:
     /// every other member is idle.
     pub fn membership(&self, shard: &ShardKey) -> Option<super::MembershipProgress> {
-        Some(self.runtime.group(shard)?.membership_progress())
+        Some(self.inner.runtime.group(shard)?.membership_progress())
     }
 
     /// Write one consumer-group write of `shard` while this broker leads
@@ -366,7 +396,7 @@ impl RaftEngine {
         timestamp_micros: u64,
         entries: &[felix_broker::GroupEntry],
     ) -> impl Future<Output = Result<Written, GroupWriteError>> + Send + use<> {
-        let group = self.runtime.group(shard);
+        let group = self.inner.runtime.group(shard);
         let encoded = entries
             .iter()
             .map(felix_broker::GroupEntry::encode)
@@ -401,19 +431,19 @@ impl RaftEngine {
 
     /// This broker's member of `shard`'s group as it last saw the group.
     pub fn status(&self, shard: &ShardKey) -> Option<super::GroupStatus> {
-        self.runtime.status(shard)
+        self.inner.runtime.status(shard)
     }
 
     /// Replication to every other member of `shard`'s group, while this
     /// broker's member leads it.
     pub fn followers(&self, shard: &ShardKey) -> Option<Vec<super::FollowerProgress>> {
-        self.runtime.followers(shard)
+        self.inner.runtime.followers(shard)
     }
 
     /// The members that vote in `shard`'s group, by the latest membership
     /// this broker's member holds. `None` without a member.
     pub fn voters(&self, shard: &ShardKey) -> Option<std::collections::BTreeSet<super::MemberId>> {
-        self.runtime.voters(shard)
+        self.inner.runtime.voters(shard)
     }
 
     /// `shard`'s consumer groups as this broker's member has applied them.
@@ -422,30 +452,12 @@ impl RaftEngine {
         &self,
         shard: &ShardKey,
     ) -> Option<std::sync::Arc<parking_lot::RwLock<felix_broker::ShardGroups>>> {
-        self.runtime.group(shard)?.groups()
-    }
-
-    /// Where `shard`'s group runs its tasks, or the current runtime when
-    /// this broker holds no member of it.
-    pub(crate) fn group_runtime(&self, shard: &ShardKey) -> tokio::runtime::Handle {
-        self.runtime
-            .group(shard)
-            .map_or_else(tokio::runtime::Handle::current, |group| {
-                group.runtime().clone()
-            })
+        self.inner.runtime.group(shard)?.groups()
     }
 
     /// The broker runtime, for work that must not hold up a group thread.
     pub(crate) fn home_runtime(&self) -> tokio::runtime::Handle {
-        self.runtime.home()
-    }
-
-    /// `shard`'s commit table on this broker, if it holds a member.
-    pub(crate) fn commits(
-        &self,
-        shard: &ShardKey,
-    ) -> Option<tokio::sync::watch::Receiver<super::commit::Commits>> {
-        Some(self.runtime.group(shard)?.commits())
+        self.inner.runtime.home()
     }
 
     /// Commit a cache write on this leader and return what it answered
@@ -461,7 +473,7 @@ impl RaftEngine {
         ttl: u64,
         timeout: Duration,
     ) -> Result<Answer, CommitError> {
-        let group = self.runtime.group(shard);
+        let group = self.inner.runtime.group(shard);
         let group = group.ok_or_else(|| propose::lost(NO_GROUP))?;
         group.cache_write(command, ttl, timeout).await
     }
@@ -474,7 +486,7 @@ impl RaftEngine {
         key: &str,
         timeout: Duration,
     ) -> Result<Option<(Bytes, u64)>, CommitError> {
-        let group = self.runtime.group(shard);
+        let group = self.inner.runtime.group(shard);
         let group = group.ok_or_else(|| propose::lost(NO_GROUP))?;
         group.cache_read(key, timeout).await
     }
@@ -488,7 +500,7 @@ impl RaftEngine {
         shard: &ShardKey,
         keep: &dyn Fn(&str) -> bool,
     ) -> Option<CacheWatchPoint> {
-        let group = self.runtime.group(shard)?;
+        let group = self.inner.runtime.group(shard)?;
         let (tail, entries) = group.cache_watch_point(keep)?;
         let mut entries: Vec<_> = entries
             .into_iter()
@@ -513,7 +525,7 @@ impl RaftEngine {
         from: u64,
         keep: &(dyn Fn(&str) -> bool + Sync),
     ) -> Option<CacheReplay> {
-        let group = self.runtime.group(shard)?;
+        let group = self.inner.runtime.group(shard)?;
         let (tail, recorded) = group.cache_replay(from, keep)?;
         // The edge was read under the state's lock, after the watch
         // registered, so every change from `tail` on is on its queue and
@@ -541,7 +553,7 @@ impl RaftEngine {
     /// recording the shard's changes for a while, so a resume can be
     /// replayed rather than resnapshotted.
     pub fn cache_watch_ended(&self, shard: &ShardKey) {
-        if let Some(group) = self.runtime.group(shard) {
+        if let Some(group) = self.inner.runtime.group(shard) {
             group.cache_watch_ended();
         }
     }
@@ -556,10 +568,10 @@ impl RaftEngine {
         shard: &ShardKey,
         keep: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Option<CacheWatchPoint>, &'static str> {
-        if self.runtime.group(shard).is_none() {
+        if self.inner.runtime.group(shard).is_none() {
             return Ok(None);
         }
-        self.runtime.read_barrier(shard).await?;
+        self.inner.runtime.read_barrier(shard).await?;
         Ok(self.cache_watch_point(shard, keep))
     }
 
@@ -567,7 +579,7 @@ impl RaftEngine {
     /// member's live edge, for a member that can no longer say its state is
     /// current. A no-op when no cache group of `shard` runs here.
     pub fn end_cache_watches(&self, shard: &ShardKey, observer: &dyn felix_storage::CacheObserver) {
-        if let Some(group) = self.runtime.group(shard) {
+        if let Some(group) = self.inner.runtime.group(shard) {
             group.end_cache_watches(observer);
         }
     }
@@ -579,7 +591,7 @@ impl RaftEngine {
         key: &str,
         timeout: Duration,
     ) -> Result<Option<i64>, CommitError> {
-        let group = self.runtime.group(shard);
+        let group = self.inner.runtime.group(shard);
         let group = group.ok_or_else(|| propose::lost(NO_GROUP))?;
         group.counter_read(key, timeout).await
     }
@@ -587,62 +599,98 @@ impl RaftEngine {
     /// The term this broker has `shard` open in, for a reader to take
     /// before it reads state and hand to [`Self::confirm_read`].
     pub fn open_term(&self, shard: &ShardKey) -> Option<u64> {
-        self.runtime.group(shard)?.open_term()
+        self.inner.runtime.group(shard)?.open_term()
     }
 }
 
-/// `group` as a write looked it up, while the registry still holds it
-/// open. A group closed or replaced since refuses here as a lookup finding
-/// none would, so a write that started on one member never reaches, or is
-/// answered by, another.
-fn held(group: Option<&Arc<Group>>) -> Result<&Arc<Group>, CommitError> {
-    group
-        .filter(|group| group.held())
-        .ok_or_else(|| propose::lost(NO_GROUP))
+/// A Raft shard's group on this broker, looked up once
+/// ([`RaftEngine::shard`]) so its writes and reads look it up no more.
+/// Cheap to clone. Held past a close or a re-form of the shard, it refuses
+/// as a broker holding no member would.
+#[derive(Clone)]
+pub struct RaftShard {
+    pub(super) engine: RaftEngine,
+    pub(super) group: Arc<Group>,
 }
 
-/// [`RaftEngine::propose_reaching`] on a group already looked up.
-pub(crate) fn propose_to(
-    group: Option<&Arc<Group>>,
-    batch: Batch,
-    heard: Heard,
-) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-    let proposed = held(group).map(|group| group.propose(batch, heard));
-    async move { proposed?.await }
-}
+impl RaftShard {
+    /// The group while the registry still holds it open. A group closed or
+    /// replaced since refuses here as a lookup finding none would, so a
+    /// write that started on one member never reaches, or is answered by,
+    /// another.
+    fn held(&self) -> Result<&Arc<Group>, CommitError> {
+        match self.group.held() {
+            true => Ok(&self.group),
+            false => Err(propose::lost(NO_GROUP)),
+        }
+    }
 
-/// [`RaftEngine::admit_local_ack_of`] on a group already looked up.
-pub(crate) fn admit_local_ack_on(
-    group: Option<&Arc<Group>>,
-    written: Written,
-) -> Result<(), CommitError> {
-    held(group)?.admit_local_ack_of(written)
-}
+    /// [`RaftEngine::read_bound`] of this shard.
+    pub fn read_bound(&self) -> u64 {
+        self.group.read_bound()
+    }
 
-/// [`RaftEngine::await_commit`] on a group already looked up, with no
-/// deadline. It still ends when the member stops leading the term that
-/// wrote `written`, or stops or closes.
-pub(crate) fn await_commit_on(
-    group: Option<&Arc<Group>>,
-    written: Written,
-) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
-    let committed = held(group).map(|group| group.await_commit_within(written, None));
-    async move { committed?.await }
-}
+    /// [`RaftEngine::propose_reaching`] to this shard.
+    pub(crate) fn propose_reaching(
+        &self,
+        batch: Batch,
+        heard: Heard,
+    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
+        let proposed = self.held().map(|group| group.propose(batch, heard));
+        async move { proposed?.await }
+    }
 
-/// [`RaftEngine::await_quorum_ack`] on a group already looked up.
-pub(crate) fn await_quorum_on(
-    group: Option<&Arc<Group>>,
-    written: Written,
-    ack: AckAt,
-    timeout: Duration,
-) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
-    let acked = held(group).map(|group| group.await_quorum(written, ack, timeout));
-    async move { acked?.await }
-}
+    /// [`RaftEngine::admit_local_ack_of`] on this shard.
+    pub(crate) fn admit_local_ack_of(&self, written: Written) -> Result<(), CommitError> {
+        self.held()?.admit_local_ack_of(written)
+    }
 
-/// Hold the group's skip counts for a batch about to be proposed, so its
-/// publisher can count the skips below it after the commit.
-pub(crate) fn claim_skips_on(group: Option<&Arc<Group>>) -> Option<super::commit::SkipClaim> {
-    held(group).ok().map(|group| group.claim_skips())
+    /// [`RaftEngine::await_commit`] on this shard.
+    pub fn await_commit(
+        &self,
+        written: Written,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
+        let committed = self
+            .held()
+            .map(|group| group.await_commit(written, timeout));
+        async move { committed?.await }
+    }
+
+    /// [`Self::await_commit`] with no deadline. It still ends when the
+    /// member stops leading the term that wrote `written`, or stops or
+    /// closes.
+    pub(crate) fn await_commit_unbounded(
+        &self,
+        written: Written,
+    ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
+        let committed = self
+            .held()
+            .map(|group| group.await_commit_within(written, None));
+        async move { committed?.await }
+    }
+
+    /// [`RaftEngine::await_quorum_ack`] on this shard.
+    pub fn await_quorum_ack(
+        &self,
+        written: Written,
+        ack: AckAt,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
+        let acked = self
+            .held()
+            .map(|group| group.await_quorum(written, ack, timeout));
+        async move { acked?.await }
+    }
+
+    /// Hold the group's skip counts for a batch about to be proposed, so its
+    /// publisher can count the skips below it after the commit.
+    pub(crate) fn claim_skips(&self) -> Option<super::commit::SkipClaim> {
+        self.held().ok().map(|group| group.claim_skips())
+    }
+
+    /// The shard's commit table, while the member is held.
+    pub(crate) fn commits(&self) -> Option<tokio::sync::watch::Receiver<super::commit::Commits>> {
+        Some(self.held().ok()?.commits())
+    }
 }

@@ -806,7 +806,9 @@ async fn serve(member: &mut Member, shard: u32) -> anyhow::Result<()> {
             .await?
     };
     handle.bound_every_level();
-    member.engine.follow_commits(&key(shard), handle.clone());
+    if let Some(raft) = member.engine.shard(&key(shard)) {
+        raft.follow_commits(handle.clone());
+    }
     member.streams.push(handle);
     Ok(())
 }
@@ -1295,18 +1297,19 @@ impl Sim {
         self.check_serving(shard);
         // The term the member leads in, as the broker's admission reads it.
         let term = at.engine.open_term(&key);
-        let proposed = at.engine.publish(
-            &at.broker,
-            &at.streams[shard as usize],
-            &key,
-            term,
-            vec![payload],
-            ack,
-            answer,
-            ANSWER,
-        );
+        let proposed = at.engine.shard(&key).map(|raft| {
+            raft.publish(
+                &at.broker,
+                &at.streams[shard as usize],
+                term,
+                vec![payload],
+                ack,
+                answer,
+                ANSWER,
+            )
+        });
         let outcome = match proposed {
-            Ok(proposed) => match proposed.complete().await {
+            Some(Ok(proposed)) => match proposed.complete().await {
                 // A member whose power went out answers no one.
                 Ok(_) if self.disks.power() && at.down.is_cancelled() => AppendOutcome::Info,
                 Ok(done) => {
@@ -1326,7 +1329,8 @@ impl Sim {
                 }
                 Err(_) => AppendOutcome::Info,
             },
-            Err(_) => AppendOutcome::Info,
+            // No member here refuses as a failed proposal would.
+            Some(Err(_)) | None => AppendOutcome::Info,
         };
         self.history.lock().ops.push(Op {
             process,

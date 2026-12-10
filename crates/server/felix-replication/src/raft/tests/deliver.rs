@@ -35,7 +35,9 @@ pub(super) async fn broker_on(engine: &RaftEngine) -> (Broker, StreamHandle) {
     let handle = handle.expect("handle");
     handle.bound_every_level();
     engine
-        .follow_commits(&shard(0), handle.clone())
+        .shard(&shard(0))
+        .expect("a member here")
+        .follow_commits(handle.clone())
         .expect("a member here");
     (broker, handle)
 }
@@ -116,10 +118,9 @@ fn publish_acked(
     answer: AnswerAt,
     timeout: Duration,
 ) -> Publishing {
-    let proposed = engine.publish(
+    let proposed = engine.shard(&shard(0)).expect("a member here").publish(
         broker,
         handle,
-        &shard(0),
         None,
         vec![payload],
         ack,
@@ -311,10 +312,9 @@ async fn publishes_dropped_on_a_leader_that_cannot_commit_end_when_the_shard_clo
     led.cut_followers();
     let mut publishing = Vec::new();
     for _ in 0..8 {
-        let proposed = led.engine.publish(
+        let proposed = led.engine.shard(&shard(0)).expect("a member here").publish(
             &broker,
             &handle,
-            &shard(0),
             None,
             vec![Bytes::from_static(b"never")],
             AckAt::Flushed,
@@ -387,10 +387,9 @@ async fn a_batch_admitted_at_another_term_is_not_written() {
     let term = led.status().term;
     let at = |term: u64, payload: &'static [u8]| {
         let payloads = vec![Bytes::from_static(payload)];
-        let proposed = led.engine.publish(
+        let proposed = led.engine.shard(&shard(0)).expect("a member here").publish(
             &broker,
             &handle,
-            &shard(0),
             Some(term),
             payloads,
             AckAt::Flushed,
@@ -426,10 +425,9 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
     let mut led = led().await;
     let (broker, handle) = broker_on(&led.engine).await;
     let term = led.status().term;
-    let before = led.engine.publish(
+    let before = led.engine.shard(&shard(0)).expect("a member here").publish(
         &broker,
         &handle,
-        &shard(0),
         Some(term),
         vec![Bytes::from_static(b"before")],
         AckAt::Flushed,
@@ -456,7 +454,7 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
         };
         let batch = Proposed {
             skips: None,
-            group: engine.looked_up(&shard(0)),
+            shard: engine.shard(&shard(0)).expect("a member here"),
             term: Some(term),
             timeout: PATIENCE,
             on_lease: None,
@@ -591,7 +589,7 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
         };
         let batch = Proposed {
             skips: None,
-            group: engine.looked_up(&shard(0)),
+            shard: engine.shard(&shard(0)).expect("a member here"),
             term,
             timeout: PATIENCE,
             on_lease: Some((AckAt::Flushed, on_lease)),
@@ -756,7 +754,7 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
     let (on_lease, mut answered) = oneshot::channel();
     let batch = Proposed {
         skips: None,
-        group: led.engine.looked_up(&shard(0)),
+        shard: led.engine.shard(&shard(0)).expect("a member here"),
         term: Some(written.generation + 1),
         timeout: PATIENCE,
         on_lease: Some((AckAt::Flushed, on_lease)),
@@ -873,7 +871,9 @@ async fn broker_on_log_of(led: &Led, member: &str) -> (Broker, StreamHandle) {
     let opened = broker.open_stream_on_engine_log("t", "ns", "orders", 0, log);
     let handle = opened.await.expect("open");
     engine
-        .follow_commits(&shard(0), handle.clone())
+        .shard(&shard(0))
+        .expect("a member here")
+        .follow_commits(handle.clone())
         .expect("a member here");
     (broker, handle)
 }
@@ -1123,17 +1123,20 @@ async fn a_refused_conditional_publish_appends_nothing() {
 
     let at = led.committed + 1;
     let publish_at = |payload: &'static [u8]| {
-        let proposed = led.engine.publish_at(
-            &broker,
-            &handle,
-            &shard(0),
-            Some(led.term),
-            vec![Bytes::from_static(payload)],
-            Default::default(),
-            at,
-            AckAt::Flushed,
-            PATIENCE,
-        );
+        let proposed = led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_at(
+                &broker,
+                &handle,
+                Some(led.term),
+                vec![Bytes::from_static(payload)],
+                Default::default(),
+                at,
+                AckAt::Flushed,
+                PATIENCE,
+            );
         tokio::spawn(proposed.expect("proposed").complete())
     };
     let landed = publish_at(b"first").await.expect("joined");
@@ -1180,17 +1183,20 @@ async fn a_stale_conditional_publish_past_the_marker_is_refused_and_the_group_go
     let again = again.await.expect("a second marker").log_id.index;
     eventually(|| (group.commits().borrow().applied()?.index >= again).then_some(())).await;
     let publish_at = |at: u64, payload: &'static [u8]| {
-        let proposed = led.engine.publish_at(
-            &broker,
-            &handle,
-            &shard(0),
-            Some(led.term),
-            vec![Bytes::from_static(payload)],
-            Default::default(),
-            at,
-            AckAt::Flushed,
-            PATIENCE,
-        );
+        let proposed = led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_at(
+                &broker,
+                &handle,
+                Some(led.term),
+                vec![Bytes::from_static(payload)],
+                Default::default(),
+                at,
+                AckAt::Flushed,
+                PATIENCE,
+            );
         tokio::spawn(proposed.expect("proposed").complete())
     };
     let at = led.engine.read_bound(&shard(0)).expect("bound");
@@ -1303,17 +1309,20 @@ fn publish_at_within(
     expected: u64,
     timeout: Duration,
 ) -> Publishing {
-    let proposed = led.engine.publish_at(
-        broker,
-        handle,
-        &shard(0),
-        Some(led.term),
-        vec![Bytes::from_static(payload)],
-        Default::default(),
-        expected,
-        AckAt::Flushed,
-        timeout,
-    );
+    let proposed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .publish_at(
+            broker,
+            handle,
+            Some(led.term),
+            vec![Bytes::from_static(payload)],
+            Default::default(),
+            expected,
+            AckAt::Flushed,
+            timeout,
+        );
     tokio::spawn(proposed.expect("proposed").complete())
 }
 
@@ -1384,17 +1393,20 @@ async fn a_conditional_publish_at_a_lost_term_is_not_appended() {
     let (broker, handle) = broker_on(&led.engine).await;
     let at = led.committed + 1;
     let at_term = |term: u64| {
-        let proposed = led.engine.publish_at(
-            &broker,
-            &handle,
-            &shard(0),
-            Some(term),
-            vec![Bytes::from_static(b"r")],
-            Default::default(),
-            at,
-            AckAt::Flushed,
-            PATIENCE,
-        );
+        let proposed = led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_at(
+                &broker,
+                &handle,
+                Some(term),
+                vec![Bytes::from_static(b"r")],
+                Default::default(),
+                at,
+                AckAt::Flushed,
+                PATIENCE,
+            );
         tokio::spawn(proposed.expect("proposed").complete())
     };
     let stale = at_term(led.term - 1).await.expect("joined");
@@ -1435,10 +1447,9 @@ async fn a_conditional_publish_behind_a_new_leaders_blank_is_refused() {
     assert!(last >= at, "the blank is at or past the offset");
     let (broker, handle) = broker_on(&engine).await;
     let publish_at = |expected: u64| {
-        let proposed = engine.publish_at(
+        let proposed = engine.shard(&shard(0)).expect("a member here").publish_at(
             &broker,
             &handle,
-            &shard(0),
             Some(status().term),
             vec![Bytes::from_static(b"r")],
             Default::default(),
@@ -1687,17 +1698,19 @@ async fn a_conditional_publish_of_other_than_one_record_is_refused() {
     let mut led = led().await;
     let (broker, handle) = broker_on(&led.engine).await;
     let publish_at = |payloads: Vec<Bytes>| {
-        led.engine.publish_at(
-            &broker,
-            &handle,
-            &shard(0),
-            None,
-            payloads,
-            Default::default(),
-            led.committed + 1,
-            AckAt::Flushed,
-            PATIENCE,
-        )
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_at(
+                &broker,
+                &handle,
+                None,
+                payloads,
+                Default::default(),
+                led.committed + 1,
+                AckAt::Flushed,
+                PATIENCE,
+            )
     };
     assert!(matches!(
         publish_at(Vec::new()),
@@ -1739,17 +1752,20 @@ async fn a_conditional_batch_is_kept_whole_or_refused_with_nothing_appended() {
     broker.allow_raft_conditional_batches_when(|| true);
     let at = led.committed + 1;
     let publish_at = |payloads: &[&'static [u8]], expected: u64| {
-        let proposed = led.engine.publish_at(
-            &broker,
-            &handle,
-            &shard(0),
-            Some(led.term),
-            payloads.iter().copied().map(Bytes::from_static).collect(),
-            Default::default(),
-            expected,
-            AckAt::Flushed,
-            PATIENCE,
-        );
+        let proposed = led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .publish_at(
+                &broker,
+                &handle,
+                Some(led.term),
+                payloads.iter().copied().map(Bytes::from_static).collect(),
+                Default::default(),
+                expected,
+                AckAt::Flushed,
+                PATIENCE,
+            );
         tokio::spawn(proposed.expect("proposed").complete())
     };
     let landed = publish_at(&[b"a", b"b", b"c"], at).await.expect("joined");
@@ -1831,11 +1847,10 @@ async fn a_trim_entry_is_counted_as_skipped() {
     let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
     let outcome = first.await.expect("joined").expect("committed");
     assert_eq!(outcome.offsets, Some((at, at)));
-    let shard = shard(0);
-    let proposed = led.engine.trim_at(
+    let raft = led.engine.shard(&shard(0)).expect("a member here");
+    let proposed = raft.trim_at(
         &broker,
         &handle,
-        &shard,
         None,
         at,
         at + 1,
@@ -1871,12 +1886,11 @@ async fn a_trim_past_the_marker_takes_no_offset() {
     let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
     let outcome = first.await.expect("joined").expect("committed");
     let (at, _) = outcome.offsets.expect("offsets");
-    let key = shard(0);
+    let raft = led.engine.shard(&shard(0)).expect("a member here");
     let trim = |before: u64, expected: u64| {
-        led.engine.trim_at(
+        raft.trim_at(
             &broker,
             &handle,
-            &key,
             None,
             before,
             expected,
@@ -1919,12 +1933,11 @@ async fn a_trim_to_the_tail_past_the_marker_hides_everything_and_the_group_goes_
     let outcome = first.await.expect("joined").expect("committed");
     let (at, _) = outcome.offsets.expect("offsets");
     let tail = at + 1;
-    let key = shard(0);
+    let raft = led.engine.shard(&shard(0)).expect("a member here");
     let trim = |before: u64, expected: u64| {
-        led.engine.trim_at(
+        raft.trim_at(
             &broker,
             &handle,
-            &key,
             None,
             before,
             expected,
@@ -1962,10 +1975,11 @@ async fn a_conditional_publish_behind_a_trim_in_flight_lands_at_the_tail() {
         let tail = last + 1;
         let trim = led
             .engine
+            .shard(&key)
+            .expect("a member here")
             .trim_below(
                 &broker,
                 &handle,
-                &key,
                 None,
                 tail,
                 Bytes::from_static(b"holder"),
@@ -1998,17 +2012,20 @@ async fn a_refused_batch_of_three_takes_no_offset() {
     let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
     let outcome = first.await.expect("joined").expect("committed");
     assert_eq!(outcome.offsets, Some((at, at)));
-    let proposed = led.engine.publish_at(
-        &broker,
-        &handle,
-        &shard(0),
-        Some(led.term),
-        vec![Bytes::from_static(b"x"); 3],
-        Default::default(),
-        at,
-        AckAt::Flushed,
-        PATIENCE,
-    );
+    let proposed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .publish_at(
+            &broker,
+            &handle,
+            Some(led.term),
+            vec![Bytes::from_static(b"x"); 3],
+            Default::default(),
+            at,
+            AckAt::Flushed,
+            PATIENCE,
+        );
     let refused = proposed.expect("proposed").complete().await;
     assert_eq!(refused, Err(CommitError::OffsetMismatch { tail: at + 1 }));
 
@@ -2035,17 +2052,20 @@ fn publish_attributed(
         publisher,
         headers: headers.map(|headers| vec![Some(headers)]),
     };
-    let proposed = led.engine.publish_with(
-        broker,
-        handle,
-        &shard(0),
-        None,
-        vec![payload],
-        attribution,
-        AckAt::Flushed,
-        AnswerAt::Commit,
-        PATIENCE,
-    )?;
+    let proposed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .publish_with(
+            broker,
+            handle,
+            None,
+            vec![payload],
+            attribution,
+            AckAt::Flushed,
+            AnswerAt::Commit,
+            PATIENCE,
+        )?;
     Ok(tokio::spawn(proposed.complete()))
 }
 
@@ -2201,21 +2221,24 @@ async fn an_atomic_commit_applies_whole_on_every_member() {
 
     let at = led.committed + 1;
     let commit = |event: &'static [u8], value: &'static [u8], expected| {
-        let proposed = led.engine.commit_at(
-            &broker,
-            &handle,
-            &shard(0),
-            None,
-            Bytes::from_static(event),
-            vec![StateOp::Put {
-                key: "order-42".into(),
-                value: Bytes::from_static(value),
-            }],
-            None,
-            expected,
-            AckAt::Flushed,
-            PATIENCE,
-        );
+        let proposed = led
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .commit_at(
+                &broker,
+                &handle,
+                None,
+                Bytes::from_static(event),
+                vec![StateOp::Put {
+                    key: "order-42".into(),
+                    value: Bytes::from_static(value),
+                }],
+                None,
+                expected,
+                AckAt::Flushed,
+                PATIENCE,
+            );
         tokio::spawn(proposed.expect("proposed").complete())
     };
     let landed = commit(b"placed", b"placed", None).await.expect("joined");
@@ -2363,10 +2386,9 @@ async fn a_publish_answered_at_its_commit_does_not_wait_for_the_flush_too() {
     const PUBLISHES: u64 = 50;
     let mut last = None;
     for _ in 0..PUBLISHES {
-        let proposed = engine.publish(
+        let proposed = engine.shard(&shard(0)).expect("a member here").publish(
             &broker,
             &handle,
-            &shard(0),
             None,
             vec![Bytes::from_static(b"w")],
             AckAt::Flushed,
@@ -2457,8 +2479,9 @@ async fn a_publish_looks_its_shards_group_up_once() {
 }
 
 /// **A publish to a shard's group looked up before the group closed, or
-/// before another member of the shard opened in its place, is refused as a
-/// publish finding no group is, and reaches neither.** Held past the close,
+/// before another member of the shard opened in its place, is refused as
+/// leadership lost, as a broker holding no member is, and reaches neither.**
+/// Held past the close,
 /// the old member would take a write no member of the shard serves, or
 /// answer one the new member never saw.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2483,22 +2506,11 @@ async fn a_publish_to_a_closed_or_replaced_group_is_refused_as_with_no_group() {
 
     let runtime = cluster.runtime("a");
     assert!(runtime.close(&shard(0)).await, "the shard was open");
-    let unheld = publish_acked(
-        &engine,
-        &broker,
-        &handle,
-        Bytes::from_static(b"none"),
-        AckAt::Written,
-        AnswerAt::Lease,
-        PATIENCE,
-    );
-    let refused = unheld.await.expect("joined").expect_err("no group");
-    assert!(
-        matches!(refused, CommitError::LeadershipLost { .. }),
-        "{refused:?}"
-    );
+    assert!(engine.shard(&shard(0)).is_none(), "no member here");
     let closed = publish_held().await.expect("joined");
-    assert_eq!(closed.expect_err("closed"), refused);
+    let refused = closed.expect_err("closed");
+    let no_group = crate::raft::propose::lost(crate::raft::engine::NO_GROUP);
+    assert_eq!(refused, no_group);
 
     // The shard's member opens again on the same log: another group.
     let log = cluster.logs[&("a".to_string(), 0)].clone();

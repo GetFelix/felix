@@ -110,7 +110,7 @@ followers, which store it at the leader's offsets.
 ### 2. Commit mark
 
 The commit mark is openraft's commit index. `RaftEngine::await_commit`
-(`raft/engine.rs:190` `await_commit`) waits on it, and the service calls it through
+(`raft/engine.rs:207` `await_commit`) waits on it, and the service calls it through
 `StreamEngine::await_commit`:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:756` `await_commit` and `:857` `await_commit`,
@@ -121,7 +121,7 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 - Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
-`RaftEngine::admit_local_ack` (`raft/engine.rs:143` `admit_local_ack`) says the lease holds;
+`RaftEngine::admit_local_ack` (`raft/engine.rs:158` `admit_local_ack`) says the lease holds;
 when it refuses, the write waits on the commit index like a `Quorum` write.
 Caches and counters are Raft state machines in the shard's group, so their
 writes wait on the same commit index (`raft/cache.rs`).
@@ -155,7 +155,7 @@ The broker learns of a change through the routing feed, so
 
 ### 5. Read bound
 
-`RaftEngine::read_bound` (`raft/engine.rs:238` `read_bound`) gives the highest offset a
+`RaftEngine::read_bound` (`raft/engine.rs:260` `read_bound`) gives the highest offset a
 reader may see: the commit index, at every consistency level. The broker
 core's readers take it through `StreamEngine::committed_bound`
 (`services/felix-broker-service/src/shards/engine.rs`), which

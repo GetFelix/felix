@@ -2252,7 +2252,7 @@ prefix of the call. openraft answers each discarded record with
 `LogEntryDiscarded`. The publisher is told only some of the batch was
 written, which is an unknown outcome like any other: the written records
 may commit. Only the broker core learns where the last of
-them ends: `RaftEngine::publish` hands it to the broker to move the stream's
+them ends: `RaftShard::publish` hands it to the broker to move the stream's
 offsets, and the publisher gets the bare error, as a `RaftEngine::propose`
 caller does. The batch is not delivered live on the leader, whose
 subscribers see its offsets as a drop. The stream's offsets move past the
@@ -2335,7 +2335,7 @@ openraft's answer.
 
 After `propose` returns, a `Leader` write is acknowledged at once if
 `admit_local_ack` passes and waits for commit if it does not. See
-"Acknowledging a write". `RaftEngine::publish` asks that check for a
+"Acknowledging a write". `RaftShard::publish` asks that check for a
 `Leader` stream and answers the publisher when it passes.
 
 An answer given on the lease is given before the commit outcome is known.
@@ -3529,7 +3529,7 @@ A `Quorum` write is acknowledged when `await_commit` returns: the commit
 index has passed it and the entry there has the term it was written at. On
 a `Periodic` stream it is acknowledged earlier if a majority has written
 it: `await_quorum_ack` is `await_commit` raced with the written count
-("Two signals from one append"). `RaftEngine::publish` does this for a
+("Two signals from one append"). `RaftShard::publish` does this for a
 `Quorum` stream that is not fsynced on commit (`AnswerAt::Majority`): the
 publisher is answered at the first of the two, and subscribers still get the
 batch at its commit. The early answer is paced like a `Leader` one ("A
@@ -3669,7 +3669,7 @@ membership is argued here and tested, not modelled.
 a `Leader` write: it returns at once when the check passes, and otherwise
 when the write is committed.
 
-`RaftEngine::publish` makes the same decision for a `Leader` stream
+`RaftShard::publish` makes the same decision for a `Leader` stream
 (`AnswerAt::Lease`). Once `propose` has returned, so the batch is on this
 leader's log as far as the stream's fsync policy asks, and written under
 the term the publish was routed at, it asks `admit_local_ack` once. If the
@@ -4130,7 +4130,7 @@ sequenceDiagram
     B->>S: one shared envelope of the publisher's bytes
 ```
 
-**As built.** `RaftEngine::publish` hands a batch to
+**As built.** `RaftShard::publish` hands a batch to
 `Broker::propose_publish`. The broker takes the batch's place in the
 stream's hand-over order and calls `propose` while it holds that place, so
 the order of hand-overs is the order openraft gives out indexes. The batch
@@ -4209,7 +4209,7 @@ been had it waited for the write.
   `RaftReads`). On a follower that bound is what the follower has applied,
   so its readers stop there. A failed flush that poisons the local log
   bounds them too, and until `RaftReads` is installed they see nothing.
-- `RaftEngine::follow_commits` kicks the stream each time the commit index
+- `RaftShard::follow_commits` kicks the stream each time the commit index
   moves here. Held batches the bound now covers are released, and readers
   waiting at the bound for the log look again.
 - On a broker that does not lead, the same kick makes the stream deliver

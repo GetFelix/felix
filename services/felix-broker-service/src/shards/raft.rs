@@ -975,7 +975,10 @@ impl RaftShards {
                         retention_interval,
                     )
                 });
-                member.follow = self.engine.follow_commits(key, handle);
+                member.follow = self
+                    .engine
+                    .shard(key)
+                    .and_then(|shard| shard.follow_commits(handle));
                 Ok(member)
             }
             Err(err) => {

@@ -1215,10 +1215,11 @@ async fn power_cut_keeps(acked: Acked) {
         Acked::Published => {
             let (broker, handle) = super::deliver::broker_on(&engine).await;
             let proposed = engine
+                .shard(&shard(0))
+                .expect("a member here")
                 .publish(
                     &broker,
                     &handle,
-                    &shard(0),
                     None,
                     vec![Bytes::from_static(b"R")],
                     AckAt::Written,

@@ -608,10 +608,10 @@ async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
     let dir = tempfile::tempdir().expect("dir");
     let log = behind_its_indexes(dir.path()).await;
     let none = Commits::default();
-    let wait = mismatch_wait(true, 3, 12).expect("met");
+    let wait = mismatch_wait(3, 12).expect("met");
     assert_eq!((wait.end, wait.index, wait.generation), (0, Some(11), 3));
     let end_of = |index| end_after(&log, &none, index);
-    let settled = settle_mismatch(async { Ok(()) }, Some(end_of), 12).await;
+    let settled = settle_mismatch(async { Ok(()) }, end_of, 12).await;
     assert_eq!(settled.expect("settled"), 6);
 
     assert_eq!(
@@ -632,17 +632,12 @@ async fn a_mismatch_names_the_offset_after_the_entry_it_met() {
             .expect("append");
         Ok(())
     };
-    let settled = settle_mismatch(commit, Some(end_of), 16).await;
+    let settled = settle_mismatch(commit, end_of, 16).await;
     assert_eq!(settled.expect("read after the commit"), 10);
 
     // A log that cannot say leaves the refusal unsettled.
-    let unread = settle_mismatch(async { Ok(()) }, Some(end_of), 31).await;
+    let unread = settle_mismatch(async { Ok(()) }, end_of, 31).await;
     assert!(matches!(unread, Err(CommitError::NotAppended { .. })));
-    // A memory group counts in indexes.
-    let memory = mismatch_wait(false, 3, 12).expect("met");
-    assert_eq!((memory.end, memory.index), (12, None));
-    let memory = settle_mismatch(async { Ok(()) }, None::<fn(u64) -> Option<u64>>, 12).await;
-    assert_eq!(memory.expect("settled"), 12);
     log.close().await.expect("close");
 }
 

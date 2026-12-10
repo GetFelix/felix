@@ -22,10 +22,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::commit::SkipClaim;
-use super::engine::{
-    RaftEngine, admit_local_ack_on, await_commit_on, await_quorum_on, claim_skips_on, propose_to,
-};
-use super::group::Group;
+use super::engine::RaftEngine;
+use super::engine::RaftShard;
 use super::propose::{AckAt, AnswerAt, Batch, Heard, Record, Sequenced, Unacknowledged};
 use crate::engine::{CommitError, Written};
 use crate::{ShardKey, ShardKind};
@@ -63,51 +61,8 @@ type Settling = BoxFuture<'static, Result<ProposalCommitted, ProposalFailed<Comm
 
 const OTHER_TERM: &str = "the batch was written at a later term than it was admitted at";
 
-/// A Raft shard's group on this broker, looked up once
-/// ([`RaftEngine::shard`]) so a publish to it does no further lookup.
-/// Cheap to clone. Held past a close or a re-form of the shard, it refuses
-/// every publish as a broker holding no member would.
-#[derive(Clone)]
-pub struct RaftShard {
-    engine: RaftEngine,
-    group: Arc<Group>,
-}
-
 impl RaftShard {
-    /// [`RaftEngine::read_bound`] of this shard.
-    pub fn read_bound(&self) -> u64 {
-        self.group.read_bound()
-    }
-
-    /// [`RaftEngine::publish_with`] to this shard.
-    #[allow(clippy::too_many_arguments)]
-    pub fn publish_with(
-        &self,
-        broker: &Broker,
-        stream: &StreamHandle,
-        term: Option<u64>,
-        payloads: Vec<Bytes>,
-        attribution: Attribution,
-        ack: AckAt,
-        answer: AnswerAt,
-        timeout: Duration,
-    ) -> Result<ProposedPublish<CommitError>, BrokerError> {
-        self.engine.publish_on(
-            Some(Arc::clone(&self.group)),
-            broker,
-            stream,
-            term,
-            payloads,
-            attribution,
-            ack,
-            answer,
-            timeout,
-        )
-    }
-}
-
-impl RaftEngine {
-    /// Publish `payloads` to `shard` through `broker`'s stream handle
+    /// Publish `payloads` to this shard through `broker`'s stream handle
     /// `stream`. The batch is proposed in the stream's delivery order and
     /// reaches its subscribers once it is committed under the term that
     /// wrote it, after every batch proposed before it.
@@ -143,7 +98,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: Option<u64>,
         payloads: Vec<Bytes>,
         ack: AckAt,
@@ -153,7 +107,6 @@ impl RaftEngine {
         self.publish_with(
             broker,
             stream,
-            shard,
             term,
             payloads,
             Attribution::default(),
@@ -172,45 +125,6 @@ impl RaftEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn publish_with(
         &self,
-        broker: &Broker,
-        stream: &StreamHandle,
-        shard: &ShardKey,
-        term: Option<u64>,
-        payloads: Vec<Bytes>,
-        attribution: Attribution,
-        ack: AckAt,
-        answer: AnswerAt,
-        timeout: Duration,
-    ) -> Result<ProposedPublish<CommitError>, BrokerError> {
-        self.publish_on(
-            self.looked_up(shard),
-            broker,
-            stream,
-            term,
-            payloads,
-            attribution,
-            ack,
-            answer,
-            timeout,
-        )
-    }
-
-    /// `shard`'s group on this broker, looked up once for the publishes
-    /// [`RaftShard::publish_with`] makes. `None` when it holds no member.
-    pub fn shard(&self, shard: &ShardKey) -> Option<RaftShard> {
-        Some(RaftShard {
-            engine: self.clone(),
-            group: self.looked_up(shard)?,
-        })
-    }
-
-    /// [`Self::publish_with`] on `group`, the shard's group as one lookup
-    /// found it. Every later step uses it, and refuses as a missing group
-    /// does once the registry no longer holds it open.
-    #[allow(clippy::too_many_arguments)]
-    fn publish_on(
-        &self,
-        group: Option<Arc<Group>>,
         broker: &Broker,
         stream: &StreamHandle,
         term: Option<u64>,
@@ -237,7 +151,6 @@ impl RaftEngine {
             attribution.clone(),
             timeout,
             self.proposer(
-                group,
                 term,
                 records,
                 attribution,
@@ -289,7 +202,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: Option<u64>,
         payloads: Vec<Bytes>,
         attribution: Attribution,
@@ -308,7 +220,6 @@ impl RaftEngine {
             timeout,
             |tail| CommitError::OffsetMismatch { tail },
             self.proposer(
-                self.looked_up(shard),
                 term,
                 records,
                 attribution,
@@ -340,7 +251,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: Option<u64>,
         event: Bytes,
         ops: Vec<StateOp>,
@@ -368,7 +278,6 @@ impl RaftEngine {
             timeout,
             |tail| CommitError::OffsetMismatch { tail },
             self.proposer(
-                self.looked_up(shard),
                 term,
                 vec![stored],
                 attribution,
@@ -401,7 +310,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: Option<u64>,
         before: u64,
         expected: u64,
@@ -419,7 +327,6 @@ impl RaftEngine {
                 timeout,
                 |tail| CommitError::OffsetMismatch { tail },
                 self.proposer(
-                    self.looked_up(shard),
                     term,
                     vec![headers],
                     Attribution::default(),
@@ -446,7 +353,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: Option<u64>,
         before: u64,
         headers: Bytes,
@@ -460,7 +366,6 @@ impl RaftEngine {
                 headers.clone(),
                 timeout,
                 self.proposer(
-                    self.looked_up(shard),
                     term,
                     vec![headers],
                     Attribution::default(),
@@ -487,7 +392,6 @@ impl RaftEngine {
     #[allow(clippy::too_many_arguments)]
     fn proposer(
         &self,
-        group: Option<Arc<Group>>,
         term: Option<u64>,
         records: Vec<Bytes>,
         attribution: Attribution,
@@ -504,9 +408,10 @@ impl RaftEngine {
         // which names a term: the one this member has the shard open in, when
         // the caller named none.
         let term = match expected {
-            Some(_) => term.or_else(|| group.as_ref().and_then(|group| group.open_term())),
+            Some(_) => term.or_else(|| self.group.open_term()),
             None => term,
         };
+        let shard = self.clone();
         move |timestamp_micros| {
             let Attribution { publisher, headers } = attribution;
             let records = with_headers(records, headers, timestamp_micros);
@@ -528,11 +433,11 @@ impl RaftEngine {
                 commit,
                 publisher,
             };
-            let skips = claim_skips_on(group.as_ref());
-            let written = propose_to(group.as_ref(), batch, heard);
+            let skips = shard.claim_skips();
+            let written = shard.propose_reaching(batch, heard);
             let batch = Proposed {
                 skips,
-                group,
+                shard,
                 term,
                 timeout,
                 on_lease,
@@ -574,7 +479,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: u64,
         turn: ProducerTurn,
         sequence: u64,
@@ -603,10 +507,10 @@ impl RaftEngine {
                     per_record: false,
                 };
                 let records = with_headers(owed.payloads, owed.headers, timestamp_micros);
-                self.propose_sequenced(shard, term, timeout, publisher, turn, producer, records)
+                self.propose_sequenced(term, timeout, publisher, turn, producer, records)
             },
         )?;
-        Ok(self.idempotent_answer(shard, term, timeout, proposal))
+        Ok(self.idempotent_answer(term, timeout, proposal))
     }
 
     /// [`Self::publish_idempotent`] for a producer that numbers records,
@@ -621,7 +525,6 @@ impl RaftEngine {
         &self,
         broker: &Broker,
         stream: &StreamHandle,
-        shard: &ShardKey,
         term: u64,
         turn: ProducerTurn,
         first_sequence: u64,
@@ -650,10 +553,10 @@ impl RaftEngine {
                     per_record: true,
                 };
                 let records = with_headers(owed.payloads, owed.headers, timestamp_micros);
-                self.propose_sequenced(shard, term, timeout, publisher, turn, producer, records)
+                self.propose_sequenced(term, timeout, publisher, turn, producer, records)
             },
         )?;
-        Ok(self.idempotent_answer(shard, term, timeout, proposal))
+        Ok(self.idempotent_answer(term, timeout, proposal))
     }
 
     /// Queue an idempotent producer's `records`, marked `producer`, and give
@@ -661,7 +564,6 @@ impl RaftEngine {
     #[allow(clippy::too_many_arguments)]
     fn propose_sequenced(
         &self,
-        shard: &ShardKey,
         term: u64,
         timeout: Duration,
         publisher: Option<Bytes>,
@@ -682,12 +584,11 @@ impl RaftEngine {
             commit: false,
             publisher,
         };
-        let group = self.looked_up(shard);
-        let skips = claim_skips_on(group.as_ref());
-        let written = propose_to(group.as_ref(), batch, Heard::Written);
+        let skips = self.claim_skips();
+        let written = self.propose_reaching(batch, Heard::Written);
         // On a task of its own, so the turn is given up when the batch is
         // written whether or not its publisher has started waiting.
-        let written = self.group_runtime(shard).spawn(async move {
+        let written = self.group.runtime().spawn(async move {
             let written = written.await;
             drop(turn);
             written
@@ -698,7 +599,7 @@ impl RaftEngine {
         };
         let batch = Proposed {
             skips,
-            group,
+            shard: self.clone(),
             term: Some(term),
             timeout,
             on_lease: None,
@@ -712,7 +613,6 @@ impl RaftEngine {
     /// or of what the log held.
     fn idempotent_answer(
         &self,
-        shard: &ShardKey,
         term: u64,
         timeout: Duration,
         proposal: IdempotentProposal<CommitError>,
@@ -730,8 +630,8 @@ impl RaftEngine {
                 // Below the bound it is committed, whoever wrote it.
                 // Above, this term wrote it: a term is served only once
                 // every earlier entry is applied.
-                let committed = match self.read_bound(shard) {
-                    Ok(bound) if bound > last => None,
+                let committed = match self.read_bound() {
+                    bound if bound > last => None,
                     _ => {
                         let written = Written {
                             first,
@@ -739,7 +639,7 @@ impl RaftEngine {
                             generation: term,
                             index: None,
                         };
-                        Some(self.await_commit(shard, written, timeout))
+                        Some(self.await_commit(written, timeout))
                     }
                 };
                 Answer::Held {
@@ -755,19 +655,19 @@ impl RaftEngine {
         })
     }
 
-    /// Serve `stream`'s readers each time `shard`'s commit index moves here:
+    /// Serve `stream`'s readers each time this shard's commit index moves here:
     /// held batches the bound now covers are released, a broker that does
     /// not lead the shard delivers the newly committed records to its
     /// subscribers from the log, and readers waiting at the bound (history
     /// reads) look again. Ends when the group stops or the stream closes.
-    /// `None` when this broker holds no member of the shard.
+    /// `None` once this broker no longer holds the member.
     ///
     /// Runs on the broker runtime, not the group's thread: one pass can fan
     /// out a page of records to many subscribers without yielding, and the
     /// releases it starts run where it does.
-    pub fn follow_commits(&self, shard: &ShardKey, stream: StreamHandle) -> Option<JoinHandle<()>> {
-        let mut commits = self.commits(shard)?;
-        Some(self.home_runtime().spawn(async move {
+    pub fn follow_commits(&self, stream: StreamHandle) -> Option<JoinHandle<()>> {
+        let mut commits = self.commits()?;
+        Some(self.engine.home_runtime().spawn(async move {
             let mut failures = 0u32;
             loop {
                 #[cfg(test)]
@@ -817,7 +717,7 @@ impl RaftEngine {
 }
 
 /// An idempotent batch on its way to an answer. See
-/// [`RaftEngine::publish_idempotent`].
+/// [`RaftShard::publish_idempotent`].
 #[must_use = "an idempotent publish reports its outcome only through `complete`"]
 pub struct IdempotentPublish(Answer);
 
@@ -889,7 +789,7 @@ pub(super) struct Proposed {
     /// Taken before the proposal, held until its skip count is read.
     pub(super) skips: Option<SkipClaim>,
     /// The shard's group as the publish looked it up.
-    pub(super) group: Option<Arc<Group>>,
+    pub(super) shard: RaftShard,
     pub(super) term: Option<u64>,
     pub(super) timeout: Duration,
     /// Told the batch's end if it may be acknowledged on the lease, and
@@ -911,7 +811,7 @@ pub(super) async fn settled(
 ) -> Result<ProposalCommitted, ProposalFailed<CommitError>> {
     let Proposed {
         skips,
-        group,
+        shard,
         term,
         timeout,
         on_lease,
@@ -928,7 +828,7 @@ pub(super) async fn settled(
                 Some(end) => ProposalFailed::written(unacked.error, end),
                 None => match unacked.told() {
                     CommitError::OffsetMismatch { tail } => {
-                        mismatched(group.as_ref(), term, tail, refused.as_deref()).await
+                        mismatched(&shard, term, tail, refused.as_deref()).await
                     }
                     // Nothing was appended, so the publisher hears at once, not
                     // behind an earlier batch that may never settle.
@@ -948,7 +848,7 @@ pub(super) async fn settled(
     // term it names. A refusal answers the publisher where a `Quorum` one
     // would be: a `Leader` write never waits longer than a `Quorum` one.
     let on_majority = match on_lease {
-        Some((_, on_lease)) if admit_local_ack_on(group.as_ref(), written).is_ok() => {
+        Some((_, on_lease)) if shard.admit_local_ack_of(written).is_ok() => {
             let _ = on_lease.send(written.end);
             None
         }
@@ -962,9 +862,7 @@ pub(super) async fn settled(
     // rev). See `docs/per-shard-raft.md`, "`Quorum` on a `Periodic` stream".
     let majority = async {
         if let Some((ack, on_majority)) = on_majority
-            && await_quorum_on(group.as_ref(), written, ack, timeout)
-                .await
-                .is_ok()
+            && shard.await_quorum_ack(written, ack, timeout).await.is_ok()
         {
             let _ = on_majority.send(written.end);
         }
@@ -973,7 +871,7 @@ pub(super) async fn settled(
     // No deadline: the publisher's own wait is bounded by `answer_within` or
     // by its caller. Delivery is not: a batch skipped here and committed
     // later would reach no live subscriber, while the one behind it did.
-    let committed = await_commit_on(group.as_ref(), written);
+    let committed = shard.await_commit_unbounded(written);
     let committed = tokio::select! {
         biased;
         committed = committed => committed,
@@ -1003,7 +901,7 @@ pub(super) async fn settled(
 /// the entry ends, it is [`CommitError::NotAppended`]: nothing was written
 /// either way.
 async fn mismatched(
-    group: Option<&Arc<Group>>,
+    shard: &RaftShard,
     term: Option<u64>,
     after: u64,
     refused: Option<&AtomicBool>,
@@ -1011,54 +909,42 @@ async fn mismatched(
     if let Some(refused) = refused {
         refused.store(true, Ordering::Release);
     }
-    let Some(met) = term.and_then(|term| mismatch_wait(group.is_some(), term, after)) else {
+    let Some(met) = term.and_then(|term| mismatch_wait(term, after)) else {
         return ProposalFailed::refused(unsettled(MISMATCH_UNSETTLED));
     };
-    let end_of = group.map(|group| move |index| group.offset_after_entry(index));
-    match settle_mismatch(await_commit_on(group, met), end_of, after).await {
+    let group = &shard.group;
+    let end_of = move |index| group.offset_after_entry(index);
+    match settle_mismatch(shard.await_commit_unbounded(met), end_of, after).await {
         Ok(tail) => ProposalFailed::refused(CommitError::OffsetMismatch { tail }),
         Err(error) => ProposalFailed::refused(error),
     }
 }
 
 /// The wait for the entry a mismatch met, one before `after`, in `term`.
-/// A group with a log waits by index: openraft checks the precondition
-/// against entries still queued for its log, so where the entry ends is
-/// read only once it commits. Without a log (a memory group) offsets are
-/// indexes.
-pub(super) fn mismatch_wait(has_log: bool, term: u64, after: u64) -> Option<Written> {
+/// It waits by index: openraft checks the precondition against entries
+/// still queued for the log, so where the entry ends is read only once it
+/// commits.
+pub(super) fn mismatch_wait(term: u64, after: u64) -> Option<Written> {
     let index = after.checked_sub(1)?;
-    Some(match has_log {
-        true => Written {
-            first: 0,
-            end: 0,
-            generation: term,
-            index: Some(index),
-        },
-        false => Written {
-            first: after,
-            end: after,
-            generation: term,
-            index: None,
-        },
+    Some(Written {
+        first: 0,
+        end: 0,
+        generation: term,
+        index: Some(index),
     })
 }
 
 /// The offset a mismatch names once `committed`, the wait for the entry
-/// before `after`, ends: where `end_of` reads that entry ending in the log,
-/// or `after` without a log.
+/// before `after`, ends: where `end_of` reads that entry ending in the log.
 pub(super) async fn settle_mismatch(
     committed: impl Future<Output = Result<(), CommitError>>,
-    end_of: Option<impl FnOnce(u64) -> Option<u64>>,
+    end_of: impl FnOnce(u64) -> Option<u64>,
     after: u64,
 ) -> Result<u64, CommitError> {
     // Committed, so the entry is in the log before its end is read.
     if committed.await.is_err() {
         return Err(unsettled(MISMATCH_UNSETTLED));
     }
-    let Some(end_of) = end_of else {
-        return Ok(after);
-    };
     after
         .checked_sub(1)
         .and_then(end_of)
@@ -1122,9 +1008,9 @@ impl felix_broker::ReadBounds for RaftReads {
             shard,
             kind: ShardKind::Stream,
         };
-        match self.engine.read_bound(&key) {
-            Ok(bound) => ReadBound::Committed(bound),
-            Err(_) => ReadBound::Refused,
+        match self.engine.shard(&key) {
+            Some(shard) => ReadBound::Committed(shard.read_bound()),
+            None => ReadBound::Refused,
         }
     }
 

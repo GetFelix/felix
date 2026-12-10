@@ -13,7 +13,7 @@
 //!
 //! A publish goes in through [`RaftEngine::propose`] and waits for its
 //! commit on [`RaftEngine::await_commit`]. Readers are bounded by
-//! [`RaftEngine::read_bound`]. [`RaftEngine::publish`] does both for a broker
+//! [`RaftEngine::read_bound`]. [`RaftShard::publish`] does both for a broker
 //! stream and hands the committed batch to its subscribers.
 //!
 //! This is the default shard engine. The broker service builds the runtime
@@ -67,12 +67,12 @@ mod withhold;
 mod write_hold;
 mod written;
 
-pub use deliver::{IdempotentPublish, RaftReads, RaftShard};
+pub use deliver::{IdempotentPublish, RaftReads};
 #[cfg(any(test, feature = "testing"))]
 pub use draws::{TimerSeed, seed_timers};
 pub use engine::{
     CacheCondition, CacheOp, CacheReplay, CacheReplayed, CacheReply, CacheWatchPoint,
-    GroupWriteError, ProducerRequest, RaftEngine,
+    GroupWriteError, ProducerRequest, RaftEngine, RaftShard,
 };
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;

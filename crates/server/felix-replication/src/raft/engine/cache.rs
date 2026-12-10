@@ -195,7 +195,7 @@ impl Anonymous {
 impl RaftEngine {
     /// The producer id this engine writes as when a write names none.
     pub(crate) fn anonymous_producer(&self) -> u64 {
-        self.anonymous.id
+        self.inner.anonymous.id
     }
 }
 
@@ -220,7 +220,7 @@ impl RaftEngine {
         let (request, waiting) = match producer {
             Some(ProducerRequest(request)) => (request, None),
             None => {
-                let (request, waiting) = self.anonymous.take(shard);
+                let (request, waiting) = self.inner.anonymous.take(shard);
                 (request, Some(waiting))
             }
         };

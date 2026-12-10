@@ -78,7 +78,7 @@ pub(crate) enum Heard {
     Applied,
 }
 
-/// When [`super::RaftEngine::publish`] answers the publisher. Subscribers
+/// When [`super::RaftShard::publish`] answers the publisher. Subscribers
 /// get the batch at its commit either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerAt {

@@ -682,7 +682,7 @@ impl StreamEngine {
         #[cfg(feature = "raft")]
         {
             use felix_replication::raft::AckAt;
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
@@ -693,7 +693,6 @@ impl StreamEngine {
             let proposed = raft.publish_at(
                 broker,
                 handle,
-                shard,
                 Some(term),
                 payloads,
                 attribution,
@@ -747,7 +746,7 @@ impl StreamEngine {
         #[cfg(feature = "raft")]
         {
             use felix_replication::raft::AckAt;
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
@@ -757,7 +756,6 @@ impl StreamEngine {
             let proposed = raft.commit_at(
                 broker,
                 handle,
-                shard,
                 Some(term),
                 event,
                 ops,
@@ -806,7 +804,7 @@ impl StreamEngine {
         #[cfg(feature = "raft")]
         {
             use felix_replication::raft::AckAt;
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
@@ -817,7 +815,6 @@ impl StreamEngine {
                 .trim_at(
                     broker,
                     handle,
-                    shard,
                     Some(term),
                     before,
                     expected,
@@ -862,7 +859,7 @@ impl StreamEngine {
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
         #[cfg(feature = "raft")]
         {
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             // As for a plain publish: only the term the write was routed at.
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
@@ -870,7 +867,6 @@ impl StreamEngine {
             let proposed = raft.publish_idempotent(
                 broker,
                 handle,
-                shard,
                 term,
                 turn,
                 sequence,
@@ -926,14 +922,13 @@ impl StreamEngine {
     ) -> Option<Result<RaftIdempotentPublish, RaftRefusal>> {
         #[cfg(feature = "raft")]
         {
-            let raft = self.raft(shard)?;
+            let raft = self.raft_shard(shard)?.0;
             if self.raft_term(shard) != Some(term) {
                 return Some(Err(RaftRefusal::NotLeading { term }));
             }
             let proposed = raft.publish_records_idempotent(
                 broker,
                 handle,
-                shard,
                 term,
                 turn,
                 first_sequence,
