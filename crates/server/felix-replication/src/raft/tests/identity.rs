@@ -832,10 +832,15 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
         .expect("group")
         .positions();
     let counted = || group.reports().from(&member_of(silent));
-    assert!(
-        counted().is_some(),
-        "the unmarked copy's answers were not counted"
-    );
+    // A commit index can reach the follower on a heartbeat before the
+    // leader has counted its answer to the append.
+    while counted().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unmarked copy's answers were not counted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let log = &logs[BROKERS
         .iter()
         .position(|broker| *broker == silent)
