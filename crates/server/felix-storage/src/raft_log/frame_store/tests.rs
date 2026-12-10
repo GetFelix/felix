@@ -305,9 +305,9 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     // step so a form that lags one move shows.
     let check = |tail: u64, base: u64, committed: u64, durable: u64| {
         assert_eq!(RaftStore::tail_index_now(&store), tail, "tail index");
-        assert_eq!(RaftStore::tail_offset_now(&store), tail, "tail offset");
+        assert_eq!(store.tail_offset_now(), tail, "tail offset");
         assert_eq!(RaftStore::base_index(&store), base, "base index");
-        assert_eq!(RaftStore::base_offset(&store), base, "base offset");
+        assert_eq!(store.base_offset(), base, "base offset");
         assert_eq!(store.committed_next_index(), committed, "committed index");
         assert_eq!(store.committed_offset(), committed, "committed offset");
         assert_eq!(store.durable_next_index(), durable, "durable index");
@@ -332,7 +332,7 @@ async fn positions_are_reported_as_indexes_and_as_offsets() {
     assert_eq!(RaftStore::next_offset_after(&store, 5).expect("offset"), 6);
 
     store.trim_before(2).await.expect("purge");
-    assert_eq!(RaftStore::tail_offset_now(&store), 6);
+    assert_eq!(store.tail_offset_now(), 6);
     assert_eq!(store.durable_offset(), 6);
 
     store.reset_to(100, 100, false).await.expect("reset");
@@ -469,7 +469,7 @@ async fn a_purge_during_a_lookup_leaves_the_index_below_the_log() {
         RaftStore::base_index(&store) > 12,
         "the purge dropped nothing"
     );
-    assert!(RaftStore::base_offset(&store) > 12);
+    assert!(store.base_offset() > 12);
     // The lookup's first look, from before the purge.
     *store.inner.tail_at.lock() = stale;
     assert_eq!(store.inner.exact_offset_at(12).expect("lookup"), None);
@@ -1266,7 +1266,7 @@ async fn a_reader_between_an_appends_stores_sees_one_tail() {
     // The state `moved` leaves for a moment: the new tail index is out, the
     // pair is not yet.
     store.inner.tail.store(5, Ordering::Release);
-    assert_eq!(RaftStore::tail_offset_now(&store), 3);
+    assert_eq!(store.tail_offset_now(), 3);
     store.inner.tail.store(3, Ordering::Release);
 }
 

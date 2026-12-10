@@ -316,7 +316,7 @@ async fn a_started_learner_opens_under_its_own_copy_id_in_the_new_epoch() {
     assert_eq!(opened.copy, copy);
     assert_eq!(group_epoch(&dir).expect("epoch"), Some(1));
     assert_eq!(
-        crate::raft_log::last_point(&opened.log)
+        crate::raft_log::last_point(&opened.log, opened.log.dir())
             .await
             .expect("last"),
         None

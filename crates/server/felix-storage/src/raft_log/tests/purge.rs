@@ -744,7 +744,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
             .expect("install")
     );
     raft.purge(log_id(3, 40)).await.expect("purge");
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 57);
+    assert_eq!(raft.frame_store().tail_offset_now(), 57);
     append_flushed(&mut raft, &[normal(3, 41, "next")]).await;
     assert_eq!(
         raft.frame_store().next_offset_after(41).expect("read"),
@@ -782,10 +782,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
     )
     .expect("open");
     assert_eq!(
-        (
-            RaftStore::tail_index_now(&store),
-            RaftStore::tail_offset_now(&store)
-        ),
+        (RaftStore::tail_index_now(&store), store.tail_offset_now()),
         (41, 57)
     );
     store.close().await.expect("close");
@@ -796,7 +793,7 @@ async fn a_purge_past_the_end_restarts_where_the_snapshot_ends() {
 /// last entry ends.
 #[tokio::test]
 async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
-    use crate::raft_log::{RaftStore, SnapshotStore};
+    use crate::raft_log::SnapshotStore;
 
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
@@ -821,7 +818,7 @@ async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
         raft.frame_store().next_offset_after(40).expect("read"),
         Some(57)
     );
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 58);
+    assert_eq!(raft.frame_store().tail_offset_now(), 58);
 }
 
 /// **A purge through the whole log past the offset-rule marker keeps the
@@ -829,8 +826,6 @@ async fn an_append_after_the_snapshot_starts_where_the_snapshot_ends() {
 /// reopen a blank takes no offset, as it would have in the log.
 #[tokio::test]
 async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
-    use crate::raft_log::RaftStore;
-
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
     append_flushed(
@@ -845,7 +840,7 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
         ],
     )
     .await;
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 5);
+    assert_eq!(raft.frame_store().tail_offset_now(), 5);
     raft.purge(log_id(1, 4)).await.expect("purge below the end");
     raft.purge(log_id(2, 6))
         .await
@@ -854,7 +849,7 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
     drop(raft);
 
     let mut raft = open_frames(&dir);
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 5);
+    assert_eq!(raft.frame_store().tail_offset_now(), 5);
     append_flushed(&mut raft, &[blank(3, 7), normal(3, 8, "e")]).await;
     assert_eq!(
         raft.frame_store().next_offset_after(7).expect("read"),
@@ -872,7 +867,7 @@ async fn a_purge_past_the_marker_keeps_the_rule_across_a_reopen() {
 /// the next blank takes no offset, as on the members that hold the marker.
 #[tokio::test]
 async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
-    use crate::raft_log::{RaftStore, SnapshotStore};
+    use crate::raft_log::SnapshotStore;
 
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
@@ -888,11 +883,11 @@ async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
         raft.frame_store().next_offset_after(41).expect("read"),
         Some(30)
     );
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 31);
+    assert_eq!(raft.frame_store().tail_offset_now(), 31);
     raft.frame_store().close().await.expect("close");
     drop(raft);
     let raft = open_frames(&dir);
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 31);
+    assert_eq!(raft.frame_store().tail_offset_now(), 31);
     raft.frame_store().close().await.expect("close");
 }
 
@@ -902,8 +897,6 @@ async fn a_snapshot_past_the_marker_restarts_a_log_below_it_switched() {
 /// goes to the segments and must step by index.
 #[tokio::test]
 async fn entries_past_the_marker_read_back_by_index_after_a_reopen() {
-    use crate::raft_log::RaftStore;
-
     let dir = tempdir().expect("dir");
     let mut raft = open_frames(&dir);
     let entries = vec![
@@ -919,7 +912,7 @@ async fn entries_past_the_marker_read_back_by_index_after_a_reopen() {
     ];
     append_flushed(&mut raft, &entries).await;
     // The marker and the four blanks after it took no offset.
-    assert_eq!(RaftStore::tail_offset_now(raft.frame_store()), 5);
+    assert_eq!(raft.frame_store().tail_offset_now(), 5);
     raft.frame_store().close().await.expect("close");
     drop(raft);
 
