@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796870822437,
+  "lastUpdate": 1796873767309,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -83928,6 +83928,58 @@ window.BENCHMARK_DATA = {
             "range": "46676.43",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 835903.84\nmean: 819748.34\nstdev: 46676.43\ncv: 5.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "da4a69cb6da28278e123e3ffd4a98c59d0158212",
+          "message": "perf(storage): align periodic flushes across logs on one grid (Refs #3452) (#3777)\n\n* perf(storage): align periodic flushes across logs on one grid\n\nUnder Periodic each log's flush timer started when the log opened, so a\nbroker with many groups spread its fdatasyncs across the interval and each\none paid for an ext4 journal commit of its own. Flush deadlines now sit on\none grid per runtime (the sweeper's start plus whole intervals), so every\nlog with a flush due syncs at the same moment and the syncs can share a\ncommit. Raft frame logs move off their task per log onto the same sweeper.\n\nThe Periodic promise is unchanged: a write is flushed within one interval\nplus the flush itself. A flush that overruns runs again at once and then\nreturns to the grid. Retention passes stay unaligned.\n\nPreallocating with the size changed was left out: it would put zeros past\nthe last record and break recovery's \"valid bytes end at EOF\".\n\nRefs #3452\n\nSpec-Unaffected: flush timing only; no model covers when a periodic flush runs.\n\n* changelog: aligned periodic flushes\n\nRefs #3452\n\nSpec-Unaffected: changelog only.\n\n* storage: allow the detached sweeper entry to go unused without raft\n\nRefs #3452\n\nSpec-Unaffected: lint attribute only.\n\n* storage: keep a log on the flush grid when its finished check panics (Refs #3452)\n\nA panic in a job's finished() ended the entry, taking the log off\nperiodic sync for good. Log it and treat the log as not finished, as a\npanic in start already does.\n\nSpec-Unaffected: periodic flush scheduling only\n\n* test(storage): let one paced admission take up to a third of the run\n\na_log_ahead_of_its_disk_spreads_the_wait_across_writes failed on two PRs\nwith one admission at 0.18 and 0.23 of the run, from a scheduler stall on\na loaded runner rather than the pacing. The bug it guards against is one\nwrite taking nearly the whole run, which a third still catches.",
+          "timestamp": "2026-12-09T20:30:49-07:00",
+          "tree_id": "e44d0c9f58614a301d4a2d07842d898145e71751",
+          "url": "https://github.com/GetFelix/felix/commit/da4a69cb6da28278e123e3ffd4a98c59d0158212"
+        },
+        "date": 1796873766762,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 514550.45,
+            "range": "16110.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 514550.45\nmean: 517161.27\nstdev: 16110.22\ncv: 3.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 514550.45,
+            "range": "16110.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 514550.45\nmean: 517161.27\nstdev: 16110.22\ncv: 3.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128896.13,
+            "range": "2793.28",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128896.13\nmean: 128083.47\nstdev: 2793.28\ncv: 2.18%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1288961.28,
+            "range": "27932.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1288961.28\nmean: 1280834.69\nstdev: 27932.80\ncv: 2.18%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
