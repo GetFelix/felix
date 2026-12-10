@@ -25,7 +25,8 @@ pub use cache::{
 
 pub(super) const NO_GROUP: &str = "this broker holds no group for the shard";
 
-/// Writes to the Raft shards a [`GroupRuntime`] holds.
+/// The Raft shards a [`GroupRuntime`] holds, handed out as the
+/// [`RaftShard`] each one is written and read through.
 ///
 /// Cheap to clone; every clone is the same engine.
 #[derive(Clone)]
@@ -128,7 +129,7 @@ impl RaftShard {
     }
 
     /// The key of the shard this is.
-    pub fn key(&self) -> &ShardKey {
+    pub(crate) fn key(&self) -> &ShardKey {
         &self.group.id.shard
     }
 
@@ -345,17 +346,6 @@ impl RaftShard {
     /// then nothing was asked. The transfer itself may still not go through.
     pub async fn transfer(&self, to: super::MemberId) -> Option<u64> {
         self.held().ok()?.transfer(to).await
-    }
-
-    /// Tell this broker's member the control plane's target. See
-    /// [`GroupRuntime::retarget`].
-    pub fn retarget(&self, target: super::Target, term: u64) -> bool {
-        self.held().is_ok_and(|group| group.retarget(target, term))
-    }
-
-    /// See [`GroupRuntime::untarget`].
-    pub fn untarget(&self, term: u64) -> bool {
-        self.held().is_ok_and(|group| group.untarget(term))
     }
 
     /// Where the shard's membership stands against its target, as this

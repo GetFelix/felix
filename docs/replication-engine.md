@@ -103,14 +103,14 @@ The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable. On a Raft shard the batch then
 goes to the group through `RaftShard::propose`
-(`raft/engine.rs:152` `propose`), which returns once the leader has written it or, for a
+(`raft/engine.rs:153` `propose`), which returns once the leader has written it or, for a
 `Quorum` write, the commit index has passed it. openraft replicates it to the
 followers, which store it at the leader's offsets.
 
 ### 2. Commit mark
 
 The commit mark is openraft's commit index. `RaftShard::await_commit`
-(`raft/engine.rs:225` `await_commit`) waits on it. A publish to a Raft shard
+(`raft/engine.rs:226` `await_commit`) waits on it. A publish to a Raft shard
 reaches it through the shard's `RaftShard`, which `StreamEngine::raft` looks
 up once (`StreamEngine::publish_to_raft` and the other `*_on_raft` writes in
 `services/felix-broker-service/src/shards/engine.rs`). Any other shard, in
@@ -125,7 +125,7 @@ wait on, and `StreamEngine::await_commit` only checks that it may answer:
 - Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
-`RaftShard::admit_local_ack` (`raft/engine.rs:186` `admit_local_ack`) says the lease holds;
+`RaftShard::admit_local_ack` (`raft/engine.rs:187` `admit_local_ack`) says the lease holds;
 when it refuses, the write waits on the commit index like a `Quorum` write.
 Caches and counters are Raft state machines in the shard's group, so their
 writes wait on the same commit index (`raft/cache.rs`).
@@ -159,7 +159,7 @@ The broker learns of a change through the routing feed, so
 
 ### 5. Read bound
 
-`RaftShard::read_bound` (`raft/engine.rs:285` `read_bound`) gives the highest offset a
+`RaftShard::read_bound` (`raft/engine.rs:286` `read_bound`) gives the highest offset a
 reader may see: the commit index, at every consistency level. The broker
 core's readers take it through `StreamEngine::committed_bound`
 (`services/felix-broker-service/src/shards/engine.rs`), which
