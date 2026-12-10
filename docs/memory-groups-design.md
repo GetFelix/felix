@@ -566,13 +566,17 @@ or returns offsets. Today's documented behaviour is kept for each one:
 | Consumer-group poll, ack and the rest | An empty poll: nothing to hand out (`serving/group_ops.rs:193-194` `None`) | `serving/group_ops/raft.rs:52` `raft_groups` | Keep the empty answer. `raft_groups` is `None` for a memory group |
 | Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:304-308` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
-| Trim | Not available without a log | `serving/commit_ops.rs:298` `trim_at_on_raft` | Refuse |
+| Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
+| Trim | Not available without a log | `serving/commit_ops.rs:300` `trim_at_on_raft` | Refuse |
 | Replay, bounded subscribe, `offset_for_time` | Refused: needs a durable stream (`docs/protocol.md`) | Raft log reads | Refuse |
 
 The engine gets one question for these, whether the shard has a durable log,
 asked before `on_raft`; `on_raft` keeps meaning "this engine runs it". A
 failing-first test, `a_memory_group_refuses_every_offset_bearing_request`,
-drives each row.
+drives each row. A conditional publish or commit that takes the path
+for shards not on Raft (`serving/commit_ops.rs` `leader_write`) is refused
+before its dispatch, which on a standalone broker would open the stream's
+memory group (`a_conditional_write_to_an_in_memory_stream_never_reaches_its_group`).
 
 ## The control plane
 

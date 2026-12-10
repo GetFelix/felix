@@ -106,6 +106,7 @@ pub(crate) async fn commit(
         &key,
         "commit not served",
         "commits",
+        BrokerError::CommitNeedsDurableStream,
         |handle| async move {
             broker
                 .commit_to_handle_at(&handle, event, ops, expected_offset, publisher)
@@ -217,6 +218,7 @@ pub(crate) async fn publish_at(
         &shard,
         "publish not served",
         "conditional publishes",
+        BrokerError::ExpectedOffsetNeedsDurableStream,
         |handle| async move {
             broker
                 .publish_batch_at(&handle, &payloads, expected_offset, publisher)
@@ -383,6 +385,7 @@ fn raft_trim_failed(failed: TrimFailed<CommitError>, expected_offset: u64) -> No
 
 /// Make `write` on the shard `key` names, if this broker leads it, and wait for the quorum its stream asks for. Returns
 /// the write's first offset.
+#[allow(clippy::too_many_arguments)]
 async fn leader_write<W, F>(
     broker: &Broker,
     publish_ctx: &PublishContext,
@@ -390,12 +393,20 @@ async fn leader_write<W, F>(
     context: &str,
     // What the write is, for a shard on Raft that reached the hybrid path.
     what: &'static str,
+    // The refusal for an in-memory stream, which takes neither write.
+    in_memory: BrokerError,
     write: W,
 ) -> Result<u64, NotWritten>
 where
     W: FnOnce(StreamHandle) -> F,
     F: Future<Output = felix_broker::Result<PublishOutcome>>,
 {
+    // Before the dispatch: an in-memory shard's writes go through its
+    // memory group, and this path does not, so it must not reach the
+    // group's shard at all, not even to be refused there.
+    if broker.stream_in_memory(&key.tenant_id, &key.namespace, &key.stream) {
+        return Err(NotWritten::from_broker(&in_memory, &in_memory.to_string()));
+    }
     publish_ctx
         .engine
         .refuse_on_raft(key, what)

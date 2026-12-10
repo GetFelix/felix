@@ -510,6 +510,65 @@ async fn a_standalone_write_dispatch_opens_the_group() {
     EngineShards::shutdown(&*shards).await;
 }
 
+/// **A conditional write to an in-memory stream is refused before it is
+/// dispatched**, so it never reaches the stream's memory group: on a
+/// standalone broker the dispatch alone would open the group.
+#[tokio::test]
+async fn a_conditional_write_to_an_in_memory_stream_never_reaches_its_group() {
+    let (broker, shards, engine) = alone_in_memory(3).await;
+    let ctx = crate::serving::quic::handlers::publish::build_publish_context(
+        Arc::clone(&broker),
+        &crate::config::BrokerConfig::default(),
+        crate::serving::quic::ClusterContext {
+            engine: Arc::clone(&engine),
+            ..Default::default()
+        },
+    );
+    let scratch = key("scratch", 0);
+
+    let published = crate::serving::commit_ops::publish_at(
+        &broker,
+        &ctx,
+        "t1",
+        "ns",
+        "scratch",
+        None,
+        Some(0),
+        vec![bytes::Bytes::from_static(b"tick")],
+        0,
+        None,
+    )
+    .await;
+    let committed = crate::serving::commit_ops::commit(
+        &broker,
+        &ctx,
+        "t1",
+        "ns",
+        "scratch",
+        b"entity",
+        Some(0),
+        bytes::Bytes::from_static(b"event"),
+        Vec::new(),
+        Some(0),
+        None,
+    )
+    .await;
+    for (what, refused) in [
+        ("conditional publish", format!("{published:?}")),
+        ("commit", format!("{committed:?}")),
+    ] {
+        assert!(
+            refused.contains("InvalidRequest") && refused.contains("Fatal"),
+            "the {what} was not refused as needing a durable stream: {refused}",
+        );
+    }
+    assert!(
+        !shards.memory().serves(&scratch),
+        "a refused write opened the memory group"
+    );
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// A broker without a disk cannot register a durable stream, but a durable
 /// shard that reached its feed anyway is dropped rather than left waiting
 /// for a data root, and logged once.
