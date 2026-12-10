@@ -304,7 +304,9 @@ impl super::sweeper::Job for FlushJob {
 
 impl PeriodicSyncer {
     /// Run `flush` every `interval` until shutdown, on ticks where `pending`
-    /// says there is something to flush.
+    /// says there is something to flush. The ticks are aligned with every
+    /// other periodic flush of the same interval on this runtime (see
+    /// `super::sweeper`).
     ///
     /// `pending` runs on the sweeper's driver, so it must not wait on a lock;
     /// when it cannot tell, it should answer true and let `flush` decide.
@@ -328,7 +330,7 @@ impl PeriodicSyncer {
             pending: Box::new(pending),
             flush: Arc::clone(&flush),
         };
-        let registration = Registration::register(interval, job).ok_or(
+        let registration = Registration::register_aligned(interval, job).ok_or(
             StorageError::InvalidConfig(
                 "FsyncMode::Periodic needs a Tokio runtime; open the log from async code or choose FsyncMode::None or OnCommit",
             ),
@@ -348,6 +350,37 @@ impl PeriodicSyncer {
             tracing::error!(error = %err, "final log flush failed");
         }
     }
+}
+
+/// Run `sync` every `interval`, aligned with every other periodic flush of
+/// that interval on this runtime, until `done` says the log is gone or
+/// stopped. For a Raft frame log, which keeps no handle to stop it by.
+/// False outside a Tokio runtime.
+#[cfg_attr(not(feature = "raft"), allow(dead_code))]
+pub(crate) fn sync_aligned<D, F, Fut>(interval: Duration, done: D, sync: F) -> bool
+where
+    D: Fn() -> bool + Send + Sync + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    struct SyncJob<D, F> {
+        done: D,
+        sync: F,
+    }
+    impl<D, F, Fut> super::sweeper::Job for SyncJob<D, F>
+    where
+        D: Fn() -> bool + Send + Sync + 'static,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        fn start(&self) -> Option<super::sweeper::Work> {
+            Some(Box::pin((self.sync)()))
+        }
+        fn finished(&self) -> bool {
+            (self.done)()
+        }
+    }
+    super::sweeper::detach_aligned(interval, SyncJob { done, sync })
 }
 
 #[cfg(test)]
