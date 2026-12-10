@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796873763806,
+  "lastUpdate": 1796874105762,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -106656,6 +106656,72 @@ window.BENCHMARK_DATA = {
             "range": "27.56",
             "unit": "us",
             "extra": "trials: 5\nmedian: 257.00\nmean: 256.40\nstdev: 27.56\ncv: 10.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "55e07b48df0ee8dd06a04a02b0724c512b2f63e7",
+          "message": "broker: standalone in-memory streams run as memory groups; memory-only runtime for a broker without a disk (#3361) (#3778)\n\n* broker: run standalone in-memory streams as memory groups, with a memory-only runtime for a broker without a disk\n\nA standalone broker now serves each in-memory stream shard as a memory\ngroup, fed off its own registrations at generation 1 under a lease that\nalways holds. One without durable storage starts the memory-only runtime,\nwhich opens no group on a disk and drops a durable shard with an error.\nA publish that finds no group yet opens it instead of being refused.\n\nRefs #3361\n\nSpec-Unaffected: a standalone memory group has one owner that is never placed elsewhere, so FelixRaftReplace's two-group cases do not arise; no model state changes.\n\n* changelog: standalone in-memory streams run as memory groups\n\nRefs #3361\n\nSpec-Unaffected: changelog only.\n\n* docs: move the memory-groups design's line citations\n\nRefs #3361\n\nSpec-Unaffected: docs only.\n\n* broker: a standalone stream's delete closes its memory group at once\n\nA stream deleted and created again within one standalone feed pass kept\nits old memory group: writes to the new incarnation passed through it and\nwere acknowledged, and the next pass closed the shard, dropping them and\nreusing their offsets.\n\n- Deleting or replacing an incarnation closes its memory groups through\n  the broker's engine-logs hook, before the next one can register.\n- A standalone memory group's generation is its incarnation plus one, so\n  a write routed to a deleted incarnation's group is refused.\n- The on-demand open reads the stream under the feed's lock, and the feed\n  reads the catalog under it, so neither acts on a stale view.\n- The on-demand open moves into the write dispatch every front-end shares.\n- resolve_publish takes the engine, so a standalone direct publish goes\n  through the group.\n\nRefs #3361\n\nSpec-Unaffected: standalone broker wiring only; the memory-group and Raft models are unchanged.",
+          "timestamp": "2026-12-09T20:31:06-07:00",
+          "tree_id": "8fe891a0bd33908139851993a9c2ef078e50038b",
+          "url": "https://github.com/GetFelix/felix/commit/55e07b48df0ee8dd06a04a02b0724c512b2f63e7"
+        },
+        "date": 1796874090581,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 63.80\nstdev: 0.84\ncv: 1.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 110,
+            "range": "1.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 110.00\nmean: 110.20\nstdev: 1.92\ncv: 1.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 135,
+            "range": "3.19",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 135.00\nmean: 135.80\nstdev: 3.19\ncv: 2.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.40\nstdev: 0.55\ncv: 0.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 173,
+            "range": "12.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 173.00\nmean: 178.20\nstdev: 12.95\ncv: 7.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 382,
+            "range": "227.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 382.00\nmean: 450.40\nstdev: 227.79\ncv: 50.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1018-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
