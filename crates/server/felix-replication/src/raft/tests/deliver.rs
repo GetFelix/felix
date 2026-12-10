@@ -1905,6 +1905,45 @@ async fn a_trim_past_the_marker_takes_no_offset() {
     led.cluster.stop().await;
 }
 
+/// **A trim whose floor is the tail hides every record and the group goes
+/// on.** Past the marker an earlier trim took no offset, so the tail is still
+/// where the last record ended, and the floor may sit there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trim_to_the_tail_past_the_marker_hides_everything_and_the_group_goes_on() {
+    let mut led = led_switched().await;
+    let leader = led.leader.broker.to_string();
+    let (broker, handle) = broker_on_log_of(&led, &leader).await;
+    broker.allow_raft_head_trims_when(|| true);
+
+    let first = publish(&led, &broker, &handle, Bytes::from_static(b"first"));
+    let outcome = first.await.expect("joined").expect("committed");
+    let (at, _) = outcome.offsets.expect("offsets");
+    let tail = at + 1;
+    let key = shard(0);
+    let trim = |before: u64, expected: u64| {
+        led.engine.trim_at(
+            &broker,
+            &handle,
+            &key,
+            None,
+            before,
+            expected,
+            Bytes::from_static(b"holder"),
+            AckAt::Flushed,
+            PATIENCE,
+        )
+    };
+    let below = trim(at, tail).await.expect("proposed").complete().await;
+    assert_eq!(below.expect("trimmed").oldest, at);
+    let all = trim(tail, tail).await.expect("proposed").complete().await;
+    assert_eq!(all.expect("trimmed to the tail").oldest, tail);
+
+    let after = publish(&led, &broker, &handle, Bytes::from_static(b"after"));
+    let outcome = after.await.expect("joined").expect("committed");
+    assert_eq!(outcome.offsets, Some((tail, tail)));
+    led.cluster.stop().await;
+}
+
 /// **A conditional publish queued right behind a trim lands at the tail
 /// the trim left.** Past the marker the trim takes no offset, so the tail
 /// is where the last record ended. The precondition must not count an

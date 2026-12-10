@@ -3781,7 +3781,7 @@ pub(super) fn base_floor(store: &FrameStore, last: u64) -> u64 {
     // From the entry's own frame: on a re-formed copy the index after the
     // base's last entry is a gap.
     let as_of = match store.end_offset_of(last) {
-        Ok(Some(end)) => end.checked_sub(1).map_or(0, |at| store.floor_as_of(at)),
+        Ok(Some(_)) => store.floor_as_of(last),
         // No floor is better known than the log's base, which a learner
         // must not pull below either.
         Ok(None) | Err(_) => 0,

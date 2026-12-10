@@ -885,7 +885,9 @@ impl FrameStore {
         head.pending_floor()
     }
 
-    pub fn floor_as_of(&self, index: Offset) -> Offset {
+    /// The floor the trims at or below the entry at `index` set, committed
+    /// or not.
+    pub fn floor_as_of(&self, index: u64) -> Offset {
         self.inner.head.lock().floor_as_of(index)
     }
 
@@ -1994,7 +1996,7 @@ impl Inner {
             .iter()
             .any(|record| matches!(record.mark, RecordMark::Trim { .. }));
         if holds_trim {
-            self.head.lock().observe(first_offset, records);
+            self.head.lock().observe(first, records);
             self.head_pending.store(true, Ordering::Release);
         }
         self.moved(log);
@@ -3519,14 +3521,15 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
         if let Some(last) = frames.last() {
             from = last.index + 1;
         }
-        let records = records_of(frames)?;
-        trims.extend(
-            records
-                .iter()
-                .filter(|record| record.mark.is_trim())
-                .cloned(),
-        );
-        Ok(records)
+        for frame in frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::Trim { .. }))
+        {
+            let index = frame.index;
+            let record = record_from_frame(frame.clone()).map_err(StorageError::Io)?;
+            trims.push((index, record));
+        }
+        records_of(frames)
     })?;
     Ok((producers, FrameHead::rebuild(dir, &trims)?))
 }

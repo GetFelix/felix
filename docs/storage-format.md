@@ -1767,7 +1767,7 @@ file: the highest floor it has served, with the trim that set it.
  0   4  magic        u32  "FLFR"
  4   2  version      u16  1
  6   2  reserved     u16  zero
- 8   8  offset       u64  where the trim record that set the floor sits
+ 8   8  offset       u64  the Raft index of the trim that set the floor
 16   8  floor        u64  reads below it are refused
 24   4  headers_len  u32
 28   n  headers      the trim's headers, returned with a refused read
@@ -1782,6 +1782,12 @@ that does not decode fails the open. A copy serves the higher of this floor
 and the one its trim records set; on a tie the carried floor's headers win.
 A different version is refused, never misread.
 
+A Raft copy places every trim, held or carried, by its entry's index.
+Past the offset-rule marker a trim takes no offset, so two trims with no
+record between them share one, while their indexes still order them and
+compare with the commit index a trim waits for. Below the marker the index
+is the offset, so a file or snapshot from an older build reads the same.
+
 ### The purge snapshot (`FLSP`)
 
 A stream snapshot written for a purge is laid out under its own magic, so
@@ -1794,7 +1800,7 @@ batches. It travels in the snapshot message and is stored in
  4   4  crc          u32  crc32 over the body
  8   4  cuts_len     u32
 12   c  cuts         the cut batches, as `producers.forgotten` lays them out
- .   8  offset       u64  the carried trim's offset
+ .   8  offset       u64  the carried trim's Raft index
  .   8  floor        u64  the carried floor (the one a member installs against)
  .   4  headers_len  u32
  .   n  headers      the carried trim's headers
@@ -1820,7 +1826,7 @@ build that predates the layout refuses it, as it refuses `FLSP`.
  4   4  crc          u32  crc32 over the body
  8   8  next_offset  u64  the offset after the snapshot's last entry
 16   1  has_floor    u8   1 when a carried floor follows, else 0
- .   8  offset       u64  the carried trim's offset    } only when
+ .   8  offset       u64  the carried trim's index     } only when
  .   8  floor        u64  the carried floor            } has_floor
  .   4  headers_len  u32                               } is 1
  .   n  headers      the carried trim's headers        }
