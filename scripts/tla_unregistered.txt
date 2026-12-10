@@ -57,5 +57,4 @@ FelixRaftGroupsTransferOps  runs past a CI runner's six hours (263M distinct, ru
 FelixRaftReplaceDrift  runs past a CI runner's six hours (710M distinct, 264M queued, run 47000830385)
 FelixRaftPlacementSameIdGhostUnrecordedTwoTerms  unfinished at seven hours on a 4-worker box (58.1M distinct, 21M queued, no violation); under LiveView still unfinished at 4 h 17 min on 4 workers (66.0M distinct, 11.3M queued and growing, no violation)
 FelixRaftPlacementSameIdGhostRetiredOnly  three-term scope of RetiredOnlyTwoTerms; no violation at 9M distinct after 27 minutes on a CI runner (run 47491559427), which overran the shard; the two-term scope shows the violation
-FelixRaftPlacementSameIdGhost  unfinished at seven hours on a 4-worker box (97.2M distinct, 12.8M queued, no violation; CI run 47456588769 reached 65.8M); LiveView does not bring its unrecorded two-term sibling inside a CI job, so this larger scope was not run again
-FelixRaftPlacementSameIdGhostUnrecorded  unfinished at seven hours on a 4-worker box (144M distinct, 65.8M queued, no violation; CI run 47456588769 reached 86M); its two-term scope does not finish under LiveView either
+FelixRaftPlacementSameIdGhostUnrecorded  unfinished at seven hours on a 4-worker box (144M distinct, 65.8M queued, no violation; CI run 47456588769 reached 86M); under LiveView its two-term scope does not finish either

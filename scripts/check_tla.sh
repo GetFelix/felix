@@ -486,8 +486,10 @@ expectations=(
   "FelixRaftPlacementSameIdCounted violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostUnchecked violates AckedSurvive"
   "FelixRaftPlacementSameIdGhostClaimCounts violates AckedSurvive"
+  "FelixRaftPlacementSameIdGhost pass"
   "FelixRaftPlacementSameIdGhostTwoTerms pass"
   "FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms violates AckedSurvive"
+  "FelixRaftPlacementSameIdGhostReachVotes violates NeverVotesBesideGhost"
   "FelixRaftPlacementSameIdGhostUnrecordedReachVotes violates NeverVotesBesideGhostUnrecorded"
   "FelixRaftPlacementSameIdFive violates OneLeaderPerTerm"
   "FelixRaftPlacementTwoWipesFloor pass"
@@ -996,15 +998,17 @@ fi
 # states and queues of 52M to 90M left. Each is registered once a run gives
 # it an outcome.
 # FelixRaftPlacementSameIdGhost, SameIdGhostUnrecorded, SameIdGhostUnrecordedTwoTerms
-# (expected to pass) and SameIdGhostRetiredOnly (violates AckedSurvive) are not
+# (expected to pass) and SameIdGhostRetiredOnly (violates AckedSurvive) were not
 # registered: none finished on a hosted runner (run 47456588769, six hours, at
 # least 65.8M and 86M distinct states for the first two; run 47491559427, no
 # violation at 9M distinct in 27 minutes for RetiredOnly). A box run on 4
 # workers got 97.2M, 144M and 58.1M distinct at seven hours with no outcome.
 # Under the view LiveView (issue 3662) SameIdGhostUnrecordedTwoTerms still did
 # not finish: 66.0M distinct, 11.3M queued and growing at 4 h 17 min on 4
-# workers. The three-term ones are larger and were not run again.
-# The two-term scopes are what CI checks, under LiveView: SameIdGhostTwoTerms
+# workers, and SameIdGhostUnrecorded is larger and was not run again.
+# SameIdGhost itself passes under the view (10.7M distinct, depth 39, 39
+# minutes on 4 workers) and is registered.
+# The two-term scopes are checked too, under LiveView: SameIdGhostTwoTerms
 # (pass, 432K distinct, 2 minutes on 4 workers, 3.2M without the view) and
 # SameIdGhostRetiredOnlyTwoTerms (violates AckedSurvive at depth 20, 1.9M
 # distinct, 5 minutes, 6.7M without it).
@@ -1084,6 +1088,7 @@ weights=(
   "FelixRaftPlacementStaleWipeNoVersion 60"
   "FelixRaftPlacementTransferMove 51"
   "FelixRaftPlacementRewindSpareCommitted 114"
+  "FelixRaftPlacementSameIdGhost 45"
   "FelixRaftPlacementSameIdGhostTwoTerms 3"
   "FelixRaftPlacementSameIdGhostRetiredOnlyTwoTerms 6"
   "FelixRaftPlacementSameIdGhostUnrecordedReachVotes 3"
