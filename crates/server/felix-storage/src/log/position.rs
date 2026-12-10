@@ -27,6 +27,8 @@ use super::Offset;
 
 #[cfg(feature = "raft")]
 mod runs;
+#[cfg(test)]
+mod tests;
 
 #[cfg(feature = "raft")]
 pub(crate) use runs::OffsetRuns;
