@@ -117,7 +117,7 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
   `serving/quic/handlers/publish/direct.rs:248` `await_commit`
 - MQTT: `serving/mqtt/writes.rs:458` `await_commit`
 - Kafka: `serving/kafka.rs:324` `await_commit`
-- Atomic commits: `serving/commit_ops.rs:418` `await_commit`
+- Atomic commits: `serving/commit_ops.rs:429` `await_commit`
 - Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
@@ -165,7 +165,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:347` `read_bound`,
-`serving/group_ops.rs:282` `confirm_read_leader` and `:436` `confirm_read_leader`, `serving/commit_ops.rs:471` `confirm_read_leader`,
+`serving/group_ops.rs:282` `confirm_read_leader` and `:436` `confirm_read_leader`, `serving/commit_ops.rs:482` `confirm_read_leader`,
 `serving/quic/handlers/cache_watch.rs:675` `confirm_read`.
 
 ## The interface
