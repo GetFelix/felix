@@ -29,7 +29,7 @@ into the same `GroupTable` (`queue/table.rs`).
 
 A poll does three things in order. It confirms the term with a read index and
 waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:50` `OnRaft::fresh`, which runs
-`felix-replication/src/raft/group.rs:3662` `ReadPolicy::ReadIndex`). A poll on
+`felix-replication/src/raft/group.rs:3668` `ReadPolicy::ReadIndex`). A poll on
 a tracker current in the term this member serves skips the round and only
 waits for this member's own applies, as described under acks below. On a
 new incarnation's first hand-out it writes the creation `Advance`
