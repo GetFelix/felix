@@ -11,7 +11,7 @@ publishes are shed at ingress and the subscribers overflow their own client-side
 p99 is then set by how long the subscriber takes to drain what was stored, through repeated
 lag, resubscribe and replay cycles. Run at a rate the cluster sustains, or with the client-side
 overflow taken away, Raft's delivery p99 is lower than v0.7.3's in every run measured. Nothing
-was changed in the broker. Changing the cell is left to the owner (see the end).
+was changed in the broker. The end of this note says what the paced cells already on this branch cover.
 
 ## What the cell runs
 
@@ -111,14 +111,18 @@ so it does not apply to this cell.
 
 ## What would make the cell measure delivery
 
-These are proposals for the owner, not implemented here.
+The pubsub scenario takes `--rate` (#3688), and the gate-perf workflow has named-only
+`fanout-1k` and `fanout-1k-paced` cells, the paced one at 10,000 records a second. The local
+runs above used an equivalent pacing patch, and they support that design: at 20,000 records a
+second Raft neither shed nor resubscribed. The rest is left to the owner.
 
-- Pace the pubsub publisher (the `--rate` that ingest and MQTT already take) at a rate both
-  engines sustain without shedding on the gate machines, and gate delivery p99 only there.
-  Without a rate, the cell measures throughput, and its delivered throughput (Raft 1.91) is the
-  number worth gating.
+- `rf3-fanout` in `scripts/perf/raft-parity/run.sh` still runs unpaced, so the parity matrix
+  will keep reporting the backlog. Pacing it as gate-perf does, or gating only its delivered
+  throughput (Raft 1.91), would stop that.
 - Report the shed publishes (from the brokers' `felix_publish_requests_total{result="dropped"}`)
   and each subscriber's resubscribes (`ClusterSubscription::reconnects`) in the cell's result,
-  and refuse to judge a latency from a run that had either.
+  and refuse to judge a latency from a run that had either. A paced rate that is safe on one
+  machine is not safe on every machine.
 - Decide whether the loadgen's subscriber should use a larger `client_sub_queue_capacity`. The
-  default is right for applications, but in this cell it makes the instrument lag itself.
+  default is right for applications, but at 50,000 records a second it made the instrument lag
+  itself on both engines.
