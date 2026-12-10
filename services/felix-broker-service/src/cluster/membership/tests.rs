@@ -1486,7 +1486,8 @@ async fn the_startup_lookup_waits_for_an_answer() {
     // port stays bound, never listening, so no other test can take it and
     // answer.
     let held = tokio::net::TcpSocket::new_v4().expect("socket");
-    held.bind("127.0.0.1:0".parse().expect("addr")).expect("bind");
+    held.bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind");
     let addr = held.local_addr().expect("addr");
     let client = build_test_client().expect("client");
     let credential = crate::cluster::credential::NodeCredential::new("a-node-token");
