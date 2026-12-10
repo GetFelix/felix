@@ -1514,7 +1514,8 @@ OffsetNeverReused ==
 NoOffsetReuse == OffsetNeverReused
 
 \* With Switch, an entry with no record takes one offset unless a marker is
-\* below it in the same log; a gap keeps one per index. Every copy and
+\* below it in the same log, and the marker takes none; a gap keeps one per
+\* index. Every copy and
 \* every epoch's base agree, since each is a function of its own prefix.
 RuleIsPrefixFunction ==
     Switch =>
@@ -1522,6 +1523,8 @@ RuleIsPrefixFunction ==
             \A j \in 1..Len(l) :
                 CASE l[j].k = "rec" -> l[j].n \in 1..MaxBatch
                   [] l[j].k = "gap" -> l[j].n = GapN(SubSeq(l, 1, j - 1))
+                  \* The marker counts under the rule it starts.
+                  [] l[j].k = "marker" -> l[j].n = 0
                   [] OTHER -> l[j].n = NoRecN(SubSeq(l, 1, j - 1))
 
 \* The jump in offsets at an epoch's start, from its base's next offset to
