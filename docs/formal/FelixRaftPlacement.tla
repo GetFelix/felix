@@ -363,6 +363,9 @@ Symm == Permutations(InitBrokers \ (Waived \cup Absent \cup
 
 MaxCopy == MaxWipes + MaxTargets
 Ids == Brokers \X (0..MaxCopy)
+\* A constant, so TLC builds it once: under LiveView a row nothing reads is
+\* never fingerprinted, and TLC cannot write an unevaluated one to its queue.
+NoMatch == [m \in Ids |-> 0]
 
 Min(a, b) == IF a <= b THEN a ELSE b
 Max(a, b) == IF a >= b THEN a ELSE b
@@ -466,7 +469,7 @@ Init ==
     /\ elected = {}
     /\ log = [s \in Brokers |-> <<>>]
     /\ commitIdx = [s \in Brokers |-> 0]
-    /\ match = [s \in Brokers |-> [m \in Ids |-> 0]]
+    /\ match = [s \in Brokers |-> NoMatch]
     /\ committed = <<>>
     /\ copy = [s \in Brokers |-> 0]
     /\ hold = [s \in Brokers |-> IF FirstBoot THEN 1 ELSE 0]
@@ -530,7 +533,7 @@ BecomeLeader(c) ==
     /\ role' = [role EXCEPT ![c] = "leader"]
     /\ elected' = elected \cup {<<term[c], Me(c), c>>}
     /\ log' = [log EXCEPT ![c] = Append(@, Blank(term[c]))]
-    /\ match' = [match EXCEPT ![c] = [m \in Ids |-> 0]]
+    /\ match' = [match EXCEPT ![c] = NoMatch]
     /\ UNCHANGED <<term, votedFor, granted, xfer, commitIdx, committed, ident, plane, delivered, used>>
 
 \* Whether j answers leader i. With Floor, a member whose vote is withheld
@@ -1312,6 +1315,33 @@ DeliveredAgree ==
 CommitNeverLowers ==
     [][\A s \in Brokers : commitIdx'[s] >= commitIdx[s] \/ log'[s] = <<>>]_vars
 
+\* A VIEW that folds states differing only in what no step and no check
+\* reads. votedFor is never read: a vote is granted only to a higher term.
+\* match is read only for a leader, and BecomeLeader resets it. granted is
+\* read only for a candidate, and Campaign resets it. A wipe moves all three
+\* to the stale process together with the role, so the same holds there.
+\* floor is read only while the vote is withheld, and a wipe resets it
+\* before the vote is withheld again. A withheld vote waiting for index n
+\* (hold = n + 2) reads only whether the commit index has reached n, and the
+\* commit index does not fall without a CommitNeverLowers violation.
+\* With MaxCalls = 0 a leader's membership changes only by a claim, which
+\* swaps an id out for good and copies its progress to the new one, so a
+\* leader reads match only for the members it holds.
+LiveMatch(s) ==
+    IF role[s] # "leader" THEN {}
+    ELSE IF MaxCalls = 0 THEN {<<m, match[s][m]>> : m \in Members(Cfg(s))}
+    ELSE match[s]
+
+LiveView ==
+    <<role, term,
+      [s \in Brokers |-> IF role[s] = "candidate" THEN granted[s] ELSE {}],
+      elected, xfer, log, commitIdx,
+      [s \in Brokers |-> LiveMatch(s)],
+      committed, copy,
+      [s \in Brokers |-> IF hold[s] >= 2 /\ commitIdx[s] >= hold[s] - 2 THEN 2 ELSE hold[s]],
+      [s \in Brokers |-> IF hold[s] = 0 THEN -1 ELSE floor[s]],
+      mark, rec, reached, who, claimed, plane, delivered, used>>
+
 ----------------------------------------------------------------------------
 \* Witnesses. Each says something never happens, and TLC must find it does.
 
@@ -1352,6 +1382,20 @@ NeverReseats == \A c \in FinalCfgs : \A m \in c.new : m[2] = 0
 
 \* A member that kept its id through a wipe votes again.
 NeverVotesAgain == ~(~Rotate /\ used.wiped # Nobody /\ hold[used.wiped] = 0)
+
+\* The wiped member claimed its slot and votes again while its old process
+\* still runs, and a write is acknowledged.
+NeverVotesBesideGhost ==
+    ~(/\ used.wiped # Nobody
+      /\ who[GhostSlot] = used.wiped
+      /\ claimed[used.wiped]
+      /\ hold[used.wiped] = 0
+      /\ Acked # {})
+
+\* The same, from a slot no membership in the member's log ever recorded:
+\* its claim retired nothing.
+NeverVotesBesideGhostUnrecorded ==
+    NeverVotesBesideGhost \/ EverRecorded(used.wiped, <<used.wiped, 0>>)
 
 \* A member that lost its volume before the group committed anything votes
 \* again, and a write is acknowledged.
