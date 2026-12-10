@@ -1328,8 +1328,10 @@ async fn frame_log_of(dir: &Path, entries: &[crate::raft_log::tests::TestEntry])
 /// Entries `0..len` of a frame log in `dir`, read back through a fresh open.
 async fn frame_entries(dir: &Path) -> Vec<u64> {
     let log = super::frame_open(dir, "t/ns/raft/0").expect("open");
-    let tail = RaftStore::tail_offset(&log).await.expect("tail");
-    let records = RaftStore::read_range_with_trims(
+    let tail = crate::log::AppendOnlyLog::tail_offset(&log)
+        .await
+        .expect("tail");
+    let records = crate::log::AppendOnlyLog::read_range_with_trims(
         &log,
         ReadRange {
             start: 0,
@@ -1621,10 +1623,7 @@ async fn a_purged_id_that_disagrees_with_the_bases_end_is_refused() {
         "{refused}"
     );
     // Refused before the gap opens: the log still ends at the base.
-    assert_eq!(
-        crate::raft_log::RaftStore::tail_offset_now(raft.frame_store()),
-        6
-    );
+    assert_eq!(raft.frame_store().tail_offset_now(), 6);
     raft.frame_store().close().await.expect("close");
 }
 

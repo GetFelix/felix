@@ -3,7 +3,7 @@ use std::cell::Cell;
 use tempfile::{TempDir, tempdir};
 
 use super::*;
-use crate::log::{FsyncMode, LogRecord, ReadRange, RecordMark};
+use crate::log::{AppendOnlyLog, FsyncMode, LogRecord, ReadRange, RecordMark};
 use crate::raft_copy::start::{ADOPTING, adopt_staged};
 use crate::raft_log::RaftLog;
 use crate::raft_log::frame_log::FrameLogConfig;
@@ -34,7 +34,7 @@ on_frames!(
 );
 
 /// A store a source and a staging log are kept in.
-trait Store: StagingStore {
+trait Store: StagingStore + AppendOnlyLog {
     /// Whether a blank entry's record keeps the time it was written. A
     /// frame keeps none, so a staged blank is the voter's byte for byte.
     const BLANK_TIME: bool;

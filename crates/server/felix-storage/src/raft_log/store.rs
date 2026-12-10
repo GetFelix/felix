@@ -4,13 +4,15 @@
 //! of records: one record per entry, at the offset that is the entry's
 //! index. [`DiskLog`] implements it by handing each call to its own method
 //! of the same name. [`FrameStore`](super::frame_store::FrameStore) keeps the
-//! same records as batch frames.
+//! same records as batch frames. What the adapter needs to know of how its
+//! log was set up it takes once, as a [`Setup`], when it is built.
 
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::frame_store::FrameStore;
 use crate::disk_log::Refused;
 use crate::disk_log::{PendingAppend, WriteClock, WriterAt};
 use crate::log::{
@@ -21,6 +23,45 @@ use crate::{DiskLog, Result};
 /// What an append returns: the pending flush and the records back, `None`
 /// when the append does not start at the tail, or the refusal.
 pub(crate) type Appended<P> = std::result::Result<Option<(P, Vec<AppendRecord>)>, Refused>;
+
+/// How a store was opened, read once when a Raft log is built over it.
+pub(crate) struct Setup {
+    pub(crate) label: Arc<str>,
+    pub(crate) dir: PathBuf,
+    pub(crate) fsync_mode: FsyncMode,
+    pub(crate) segment_bytes: u64,
+}
+
+impl Setup {
+    /// Refused unless `log` was opened with
+    /// [`LogConfig::raft_log`](crate::log::LogConfig::raft_log).
+    pub(crate) fn of_disk_log(log: &DiskLog) -> io::Result<Self> {
+        let config = log.config();
+        if !config.raft_log {
+            return Err(super::invalid(format!(
+                "{} was not opened as a Raft log",
+                log.label()
+            )));
+        }
+        Ok(Self {
+            label: log.label().into(),
+            dir: log.dir().to_path_buf(),
+            fsync_mode: config.fsync_mode,
+            segment_bytes: config.segment_size_bytes,
+        })
+    }
+
+    /// A frame store only ever holds a Raft log.
+    pub(crate) fn of_frames(store: &FrameStore) -> Self {
+        let config = store.config();
+        Self {
+            label: store.label().into(),
+            dir: store.dir().to_path_buf(),
+            fsync_mode: config.fsync_mode,
+            segment_bytes: config.frames.segment_bytes,
+        }
+    }
+}
 
 /// A log of records that a Raft log can live in.
 ///
@@ -33,25 +74,11 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// An append that was written and not yet known to be durable.
     type Pending: Send + Sync + 'static;
 
-    fn label(&self) -> &str;
-    fn dir(&self) -> &Path;
-    /// Whether the log was opened to hold a Raft log.
-    fn is_raft_log(&self) -> bool;
-    fn fsync_mode(&self) -> FsyncMode;
-    fn segment_size_bytes(&self) -> u64;
-
     /// The index the oldest segment starts at.
     fn base_index(&self) -> u64;
-    /// The offset the oldest segment starts at. Equal to
-    /// [`Self::base_index`] while every entry takes one offset.
-    fn base_offset(&self) -> Offset;
     /// The index the next entry gets.
     fn tail_index_now(&self) -> u64;
     fn tail_index(&self) -> impl Future<Output = Result<u64>> + Send;
-    /// The offset the next record gets. Equal to [`Self::tail_index_now`]
-    /// while every entry takes one offset.
-    fn tail_offset_now(&self) -> Offset;
-    fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send;
     /// The offset after the entry at `index`, which the log holds and has
     /// not cut. Equal to `index + 1` while every entry takes one offset.
     /// An error when the log cannot say, never a guess: a writer derives the
@@ -88,10 +115,6 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     fn writer_at(&self, index: u64) -> impl Future<Output = Result<WriterAt>> + Send;
     /// The last entry's index and who wrote it.
     fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send;
-    fn read_range_with_trims(
-        &self,
-        range: ReadRange,
-    ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send;
     /// Entries from index `start` on, each as its index and the record it
     /// holds, about `max_bytes` of payload and at least one if the log
     /// holds any. Stepped by index, not offset: after the offset-rule
@@ -175,33 +198,9 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
 impl RaftStore for DiskLog {
     type Pending = PendingAppend;
 
-    fn label(&self) -> &str {
-        DiskLog::label(self)
-    }
-
-    fn dir(&self) -> &Path {
-        DiskLog::dir(self)
-    }
-
-    fn is_raft_log(&self) -> bool {
-        self.config().raft_log
-    }
-
-    fn fsync_mode(&self) -> FsyncMode {
-        self.config().fsync_mode
-    }
-
-    fn segment_size_bytes(&self) -> u64 {
-        self.config().segment_size_bytes
-    }
-
     // A record log is one record per entry at offset = index: only the
     // control plane's metadata log, which never separates the two.
     fn base_index(&self) -> u64 {
-        DiskLog::base_offset(self)
-    }
-
-    fn base_offset(&self) -> Offset {
         DiskLog::base_offset(self)
     }
 
@@ -210,14 +209,6 @@ impl RaftStore for DiskLog {
     }
 
     fn tail_index(&self) -> impl Future<Output = Result<u64>> + Send {
-        AppendOnlyLog::tail_offset(self)
-    }
-
-    fn tail_offset_now(&self) -> Offset {
-        DiskLog::tail_now(self)
-    }
-
-    fn tail_offset(&self) -> impl Future<Output = Result<Offset>> + Send {
         AppendOnlyLog::tail_offset(self)
     }
 
@@ -274,13 +265,6 @@ impl RaftStore for DiskLog {
 
     fn last_writer(&self) -> impl Future<Output = Result<Option<(u64, WriterAt)>>> + Send {
         DiskLog::last_writer(self)
-    }
-
-    fn read_range_with_trims(
-        &self,
-        range: ReadRange,
-    ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
-        AppendOnlyLog::read_range_with_trims(self, range)
     }
 
     async fn read_entries(&self, start: u64, max_bytes: usize) -> Result<Vec<(u64, LogRecord)>> {

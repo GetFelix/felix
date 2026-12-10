@@ -43,7 +43,7 @@ async fn a_retried_write_counts_its_backoff_apart() {
     let clock = Arc::new(WriteClock::default());
     let mut backed_off = Duration::ZERO;
     let began = std::time::Instant::now();
-    let written = write_until_taken(&log, &stopping, &mut batch(), &clock, &mut backed_off)
+    let written = write_until_taken(&log, "t", &stopping, &mut batch(), &clock, &mut backed_off)
         .await
         .expect("written after a retry");
     assert!(written.is_some());

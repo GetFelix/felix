@@ -868,7 +868,7 @@ impl FrameStore {
     /// The oldest offset a read is served from: the log's base, or the head
     /// floor when that is higher.
     pub fn readable_base(&self) -> Offset {
-        RaftStore::base_offset(self).max(self.inner.head_floor())
+        self.base_offset().max(self.inner.head_floor())
     }
 
     pub fn head_trim(&self) -> Option<HeadTrim> {
@@ -959,7 +959,13 @@ impl FrameStore {
 impl FrameStore {
     /// Where the oldest segment starts.
     pub fn base_offset(&self) -> Offset {
-        RaftStore::base_offset(self)
+        self.inner.base_offset.load(Ordering::Acquire)
+    }
+
+    /// The offset the next record gets.
+    pub(crate) fn tail_offset_now(&self) -> Offset {
+        // From `tail_at`, which a move sets whole with the log held.
+        self.inner.tail_at.lock().offsets.next().1
     }
 
     /// The offset after the entry at `index`, or `None` when the log
@@ -2729,32 +2735,8 @@ impl FrameStore {
 impl RaftStore for FrameStore {
     type Pending = FramePending;
 
-    fn label(&self) -> &str {
-        &self.inner.label
-    }
-
-    fn dir(&self) -> &Path {
-        &self.inner.dir
-    }
-
-    fn is_raft_log(&self) -> bool {
-        true
-    }
-
-    fn fsync_mode(&self) -> FsyncMode {
-        self.inner.config.fsync_mode
-    }
-
-    fn segment_size_bytes(&self) -> u64 {
-        self.inner.config.frames.segment_bytes
-    }
-
     fn base_index(&self) -> u64 {
         self.inner.base.load(Ordering::Acquire)
-    }
-
-    fn base_offset(&self) -> Offset {
-        self.inner.base_offset.load(Ordering::Acquire)
     }
 
     fn tail_index_now(&self) -> u64 {
@@ -2764,16 +2746,6 @@ impl RaftStore for FrameStore {
     async fn tail_index(&self) -> Result<u64> {
         self.inner.check_usable()?;
         Ok(self.tail_index_now())
-    }
-
-    fn tail_offset_now(&self) -> Offset {
-        // From `tail_at`, which a move sets whole with the log held.
-        self.inner.tail_at.lock().offsets.next().1
-    }
-
-    async fn tail_offset(&self) -> Result<Offset> {
-        self.inner.check_usable()?;
-        Ok(self.tail_offset_now())
     }
 
     fn switched_at(&self, index: u64) -> Result<bool> {
@@ -2885,18 +2857,6 @@ impl RaftStore for FrameStore {
                 .read()
                 .last_held()
                 .map(|last| (last.index, WriterAt::Generation(last.generation))))
-        })
-    }
-
-    fn read_range_with_trims(
-        &self,
-        range: ReadRange,
-    ) -> impl Future<Output = Result<Vec<LogRecord>>> + Send {
-        self.blocking(move |inner| {
-            inner.check_open()?;
-            inner
-                .read_records(range, TrimRecords::Include)
-                .map(|(records, _)| records)
         })
     }
 
@@ -3261,11 +3221,19 @@ impl crate::log::AppendOnlyLog for FrameStore {
     }
 
     fn read_range_with_trims(&self, range: ReadRange) -> BoxFuture<'_, Result<Vec<LogRecord>>> {
-        Box::pin(RaftStore::read_range_with_trims(self, range))
+        Box::pin(self.blocking(move |inner| {
+            inner.check_open()?;
+            inner
+                .read_records(range, TrimRecords::Include)
+                .map(|(records, _)| records)
+        }))
     }
 
     fn tail_offset(&self) -> BoxFuture<'_, Result<Offset>> {
-        Box::pin(RaftStore::tail_offset(self))
+        Box::pin(async move {
+            self.inner.check_usable()?;
+            Ok(self.tail_offset_now())
+        })
     }
 
     fn truncate(&self, _offset: Offset) -> BoxFuture<'_, Result<()>> {
