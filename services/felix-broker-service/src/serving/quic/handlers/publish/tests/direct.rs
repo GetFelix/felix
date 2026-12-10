@@ -42,6 +42,7 @@ async fn local(broker: &Broker, ingress: &IngressRouter) -> LocalTarget {
         broker,
         Some(ingress),
         None,
+        None,
         "t1",
         "ns",
         "stream",
@@ -106,6 +107,7 @@ async fn a_shard_owned_elsewhere_resolves_to_its_owner() {
     match resolve_publish(
         &broker,
         Some(&ingress),
+        None,
         None,
         "t1",
         "ns",

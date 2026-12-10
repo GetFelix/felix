@@ -1,6 +1,6 @@
 //! A broker with a node id and no durable storage in a Raft cluster.
 //!
-//! It runs no Raft group. The control plane gives it no durable stream's or
+//! It runs no Raft group on a disk. The control plane gives it no durable stream's or
 //! cache's shard, and may give it an in-memory stream's, which it serves
 //! (#3067, `docs/hybrid-retirement.md`, "In-memory shards").
 //!

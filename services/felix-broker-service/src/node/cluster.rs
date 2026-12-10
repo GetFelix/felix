@@ -248,8 +248,52 @@ pub(super) fn start_standalone_raft_shards(
             }
         };
         members.set_root(root);
-        standalone::run(members, broker, stop).await;
+        standalone::run(members, broker, standalone::Disk::Root, stop).await;
     });
+    Ok(RaftShards {
+        engine_shards: Some(Arc::clone(&shards) as Arc<dyn shard_routing::EngineShards>),
+        handler: None,
+        members: Some(shards),
+    })
+}
+
+/// Start the memory-only runtime of a standalone broker without durable
+/// storage: each in-memory stream shard runs as a memory group of one, fed
+/// by [`standalone::run`], and no member ever opens on a disk. Call it
+/// before any stream registers.
+///
+/// [`standalone::run`]: crate::shards::raft::standalone::run
+#[cfg(feature = "raft")]
+pub(super) fn start_memory_only_shards(
+    settings: crate::config::RaftSettings,
+    broker: &Arc<Broker>,
+    engine: &Arc<shard_routing::StreamEngine>,
+    fleet: &Arc<felix_common::fleet::FleetGate>,
+    stop: &CancellationToken,
+    writers: &tokio_util::task::TaskTracker,
+) -> Result<RaftShards> {
+    use crate::shards::raft::standalone::{self, LOCAL_MEMBER, NoPeers};
+    use replication::raft::GroupRuntime;
+
+    anyhow::ensure!(
+        broker.durable_storage().is_none(),
+        "the memory-only runtime is for a broker without durable storage"
+    );
+    let runtime = GroupRuntime::start(LOCAL_MEMBER, timers(settings), Arc::new(NoPeers))
+        .map_err(|err| anyhow::anyhow!("start the Raft group runtime: {err}"))?;
+    let shards = crate::shards::raft::RaftShards::new(
+        Arc::clone(broker),
+        runtime,
+        LOCAL_MEMBER.to_string(),
+        Arc::clone(fleet),
+    );
+    engine.set_raft(Arc::clone(&shards));
+    writers.spawn(standalone::run(
+        Arc::clone(&shards),
+        Arc::clone(broker),
+        standalone::Disk::None,
+        stop.clone(),
+    ));
     Ok(RaftShards {
         engine_shards: Some(Arc::clone(&shards) as Arc<dyn shard_routing::EngineShards>),
         handler: None,

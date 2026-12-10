@@ -107,6 +107,7 @@ async fn a_direct_publish_to_an_in_memory_shard_without_a_group_is_not_written()
         &leader.broker,
         Some(&leader.ingress),
         None,
+        None,
         TENANT,
         NAMESPACE,
         EPHEMERAL,

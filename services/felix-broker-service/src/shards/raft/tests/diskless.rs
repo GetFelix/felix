@@ -1,4 +1,4 @@
-//! A cluster member without durable storage runs no Raft group, and still
+//! A cluster member without durable storage runs no Raft member on a disk, and still
 //! leaves no durable stream's or cache's shard to the hybrid.
 
 use super::*;

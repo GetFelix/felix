@@ -38,6 +38,12 @@ pub(crate) struct EngineMemory {
     /// Shards released from this broker and closed here, by the release's
     /// generation. The heartbeat reports them.
     released: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+    /// Held by each feed pass, by [`Self::serve_now`] and while
+    /// [`Self::close_through`] picks its shards, so a shard is never opened
+    /// and closed at once. A pass holds it through its closes, so an
+    /// on-demand open can wait up to [`QUIESCE_BOUND`] behind another
+    /// shard's close. A standalone broker's deletes close outside it.
+    applying: tokio::sync::Mutex<()>,
 }
 
 /// The applied entries a memory group's log keeps. Nothing reads them back:
@@ -54,6 +60,7 @@ impl EngineMemory {
             readers: std::sync::OnceLock::new(),
             served: parking_lot::Mutex::default(),
             released: parking_lot::Mutex::default(),
+            applying: tokio::sync::Mutex::default(),
         }
     }
 
@@ -122,6 +129,22 @@ impl EngineMemory {
     /// Bring the shards served here in line with `assignments`: every
     /// in-memory stream shard of this pass's feed.
     pub(super) async fn apply(&self, assignments: &HashMap<ShardKey, ShardAssignment>) {
+        let applying = self.applying.lock().await;
+        self.apply_locked(assignments, &applying).await;
+    }
+
+    /// Take the lock a feed pass holds, for a caller that builds the pass's
+    /// assignments under it and then calls [`Self::apply_locked`].
+    pub(super) async fn lock_applying(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.applying.lock().await
+    }
+
+    /// [`Self::apply`], with the lock already held.
+    pub(super) async fn apply_locked(
+        &self,
+        assignments: &HashMap<ShardKey, ShardAssignment>,
+        _applying: &tokio::sync::MutexGuard<'_, ()>,
+    ) {
         let mut keys: Vec<&ShardKey> = assignments.keys().collect();
         keys.sort();
         let mut closes = Vec::new();
@@ -202,6 +225,88 @@ impl EngineMemory {
             .map(|(key, assignment)| (key.clone(), assignment.generation))
             .collect();
         *self.released.lock() = released;
+    }
+
+    /// Serve `key` now, ahead of the feed, if it is a shard of a stream
+    /// registered here in memory, at the generation `generation_of` gives
+    /// its incarnation. Returns the generation it serves at, `None` if it is
+    /// not served. For a standalone broker, whose feed would open the same
+    /// group at the same generation.
+    pub(super) async fn serve_now(
+        &self,
+        key: &ShardKey,
+        generation_of: fn(u64) -> u64,
+    ) -> Option<u64> {
+        let _applying = self.applying.lock().await;
+        // Read under the lock, so a delete or a recreate that lands first
+        // is seen and no group opens for an incarnation already gone.
+        let metadata = self
+            .broker
+            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
+            .await
+            .filter(|metadata| !metadata.durable && key.shard < metadata.shards.max(1))?;
+        let current = self.served.lock().get(key).copied();
+        if let Some(served) = current {
+            return (served.incarnation == metadata.incarnation).then_some(served.generation);
+        }
+        self.open(
+            key,
+            Served {
+                generation: generation_of(metadata.incarnation),
+                incarnation: metadata.incarnation,
+            },
+        )
+        .await;
+        self.served.lock().get(key).map(|served| served.generation)
+    }
+
+    /// Close the memory group of every shard of `stream` served at
+    /// incarnation `through` or an earlier one, as that incarnation is
+    /// deleted or replaced. For a standalone broker: its feed would see the
+    /// change only on its next pass, and a write to the new incarnation could
+    /// meanwhile pass through the old group, whose close would then drop it.
+    pub(super) async fn close_through(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        through: u64,
+    ) {
+        let closing: Vec<ShardKey> = {
+            let _applying = self.applying.lock().await;
+            let mut served = self.served.lock();
+            let closing: Vec<ShardKey> = served
+                .iter()
+                .filter(|(key, served)| {
+                    key.tenant_id == tenant_id
+                        && key.namespace == namespace
+                        && key.stream == stream
+                        && served.incarnation <= through
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in &closing {
+                served.remove(key);
+            }
+            closing
+        };
+        // Outside the lock: the stream is unregistered by now, so nothing
+        // reopens these until the next incarnation registers, which waits
+        // for this. Its readers were ended when it was unregistered.
+        let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
+        futures::future::join_all(closing.iter().map(|key| async move {
+            if tokio::time::timeout_at(deadline, self.runtime.close(key))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    stream = %key.stream,
+                    shard = key.shard,
+                    "closing a deleted in-memory shard with writes still fanning out",
+                );
+            }
+        }))
+        .await;
     }
 
     /// Whether `key` is a shard of a stream registered here in memory, at
