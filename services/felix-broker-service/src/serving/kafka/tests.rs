@@ -426,8 +426,8 @@ impl OnRaft {
 
     /// Stream batches handed to the group so far.
     fn proposals(&self) -> u64 {
-        let engine = self.shards.engine_for(&self.key).expect("a member here");
-        engine.proposals(&self.key)
+        let engine = self.shards.shard_for(&self.key).expect("a member here");
+        engine.proposals()
     }
 
     /// Hand `values` to the group, without waiting for the answer.

@@ -1234,7 +1234,12 @@ impl Sim {
             .filter_map(|member| {
                 let at = self.at(member);
                 let status = at.runtime.status(&key)?;
-                let leads = status.role == Role::Leader && at.engine.open_term(&key).is_some();
+                let leads = status.role == Role::Leader
+                    && at
+                        .engine
+                        .shard(&key)
+                        .and_then(|raft| raft.open_term())
+                        .is_some();
                 leads.then_some((status.term, member))
             })
             .max()
@@ -1252,7 +1257,11 @@ impl Sim {
                     .runtime
                     .status(&key)
                     .is_some_and(|s| s.role == Role::Leader)
-                && at.engine.open_term(&key).is_some()
+                && at
+                    .engine
+                    .shard(&key)
+                    .and_then(|raft| raft.open_term())
+                    .is_some()
         })
     }
 
@@ -1269,7 +1278,7 @@ impl Sim {
                         name(member),
                         status.role,
                         status.term,
-                        at.engine.open_term(&key)
+                        at.engine.shard(&key).and_then(|raft| raft.open_term())
                     ),
                     None => format!("{} no group", name(member)),
                 }
@@ -1296,8 +1305,9 @@ impl Sim {
         };
         self.check_serving(shard);
         // The term the member leads in, as the broker's admission reads it.
-        let term = at.engine.open_term(&key);
-        let proposed = at.engine.shard(&key).map(|raft| {
+        let raft = at.engine.shard(&key);
+        let term = raft.as_ref().and_then(|raft| raft.open_term());
+        let proposed = raft.map(|raft| {
             raft.publish(
                 &at.broker,
                 &at.streams[shard as usize],
@@ -1367,7 +1377,7 @@ impl Sim {
         let key = key(shard);
         // A member stopped since it answered has closed its log.
         let stopped = at.down.is_cancelled();
-        let bound = at.engine.read_bound(&key).unwrap_or(0);
+        let bound = at.engine.shard(&key).map_or(0, |raft| raft.read_bound());
         // Answered on a written majority, a record may be neither committed
         // nor flushed yet. Only the leader's own log must hold it.
         let relaxed = self.disks.relaxed();
@@ -1504,7 +1514,7 @@ impl Sim {
                 ));
                 continue;
             };
-            let bound = at.engine.read_bound(&key).unwrap_or(0);
+            let bound = at.engine.shard(&key).map_or(0, |raft| raft.read_bound());
             for (offset, payload) in (base..).zip(envelope.payloads()) {
                 if offset < next {
                     self.finding(format!(
@@ -1549,7 +1559,10 @@ impl Sim {
                 !at.down.is_cancelled()
                     && at.runtime.status(&key).is_some_and(|status| {
                         status.role == Role::Leader
-                            && at.engine.admit_local_ack(&key, status.term).is_ok()
+                            && at
+                                .engine
+                                .shard(&key)
+                                .is_some_and(|raft| raft.admit_local_ack(status.term).is_ok())
                     })
             })
             .collect();
@@ -1568,7 +1581,7 @@ impl Sim {
         let mut logs = Vec::new();
         for &member in running {
             let at = self.at(member);
-            let Ok(bound) = at.engine.read_bound(&key(shard)) else {
+            let Some(bound) = at.engine.shard(&key(shard)).map(|raft| raft.read_bound()) else {
                 continue;
             };
             let records = match records_below(member, &at, shard, bound).await {
@@ -1670,7 +1683,10 @@ impl Sim {
             // On clocks further apart than the lease is sized for, two
             // leaders can both pass it, so a lease read promises nothing.
             // A round does not lean on the clocks.
-            Some(term) if !self.lease_judged => at.engine.confirm_read(&key, term).await.is_ok(),
+            Some(term) if !self.lease_judged => match at.engine.shard(&key) {
+                Some(raft) => raft.confirm_read(term).await.is_ok(),
+                None => false,
+            },
             _ => at.runtime.read_barrier(&key).await.is_ok(),
         };
         if !confirmed {
@@ -1709,7 +1725,7 @@ impl Sim {
     /// `at`'s log of `shard` below its read bound, from the first record.
     /// `None` when it refuses reads or the log cannot be read.
     async fn read_below_bound(at: &Member, shard: u32) -> Option<Vec<Element>> {
-        let bound = at.engine.read_bound(&key(shard)).ok()?;
+        let bound = at.engine.shard(&key(shard))?.read_bound();
         let log = &at.logs[shard as usize];
         let (mut elements, mut skipped, mut start) = (Vec::new(), 0, 0);
         while start < bound {
@@ -1944,7 +1960,12 @@ impl Sim {
                         name(member)
                     ));
                 }
-                if at.engine.open_term(&key(shard)).is_some() {
+                if at
+                    .engine
+                    .shard(&key(shard))
+                    .and_then(|raft| raft.open_term())
+                    .is_some()
+                {
                     self.finding(format!(
                         "{}: {} still has the shard open on a poisoned log",
                         list(shard),
@@ -1992,7 +2013,7 @@ impl Sim {
                     if member == 0 {
                         self.check_serving(shard);
                     }
-                    let Ok(bound) = at.engine.read_bound(&key) else {
+                    let Some(bound) = at.engine.shard(&key).map(|raft| raft.read_bound()) else {
                         continue;
                     };
                     let start = self.starts[member].load(Ordering::Relaxed);
@@ -2753,7 +2774,10 @@ impl Sim {
     async fn record_final_log(&self, shard: u32, leader: usize) {
         let at = self.at(leader);
         let opens_before = self.opens.len();
-        let bound = at.engine.read_bound(&key(shard)).unwrap_or(0);
+        let bound = at
+            .engine
+            .shard(&key(shard))
+            .map_or(0, |raft| raft.read_bound());
         let term = at.runtime.status(&key(shard)).map_or(0, |s| s.term);
         let terms = match records_below(leader, &at, shard, bound).await {
             Ok(records) => records

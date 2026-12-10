@@ -404,13 +404,20 @@ impl Led {
             producer: None,
             publisher: None,
         };
-        let written = self.engine.propose(&shard(0), batch).await;
+        let written = self
+            .engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch)
+            .await;
         written.expect("written")
     }
 
     fn acked(&self, written: Written, ack: AckAt) -> impl Future<Output = Result<(), CommitError>> {
         self.engine
-            .await_quorum_ack(&shard(0), written, ack, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_quorum_ack(written, ack, PATIENCE)
     }
 
     /// A `Quorum` write that waits on the written count, which makes the
@@ -420,7 +427,9 @@ impl Led {
         let acked = self.acked(written, AckAt::Written).await;
         acked.expect("acknowledged");
         self.engine
-            .await_commit(&shard(0), written, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE)
             .await
             .expect("committed");
         written
@@ -651,7 +660,13 @@ async fn a_quorum_write_is_acknowledged_once_a_majority_has_written_it() {
     let index = written.end - 1;
     let leader = led.status(&led.leader.broker);
     assert_eq!(leader.committed, Some(before.end - 1), "it committed");
-    assert_eq!(led.engine.read_bound(&shard(0)), Ok(before.end));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        before.end
+    );
     for broker in &others {
         let flushed = led.status(broker).flushed;
         assert!(
@@ -667,7 +682,12 @@ async fn a_quorum_write_is_acknowledged_once_a_majority_has_written_it() {
     );
 
     drop(held);
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     committed.expect("committed");
     led.cluster.stop().await;
 }
@@ -706,7 +726,12 @@ async fn a_written_majority_is_counted_at_the_entrys_index_not_its_offset() {
     );
 
     drop(held);
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     committed.expect("committed");
     // Committed and applied through `index`, but a read still waits for the
     // offset the write was answered at.
@@ -918,12 +943,21 @@ async fn a_relaxed_leader_acknowledges_on_relaxed_followers_reports() {
 
     let applied = tokio::time::timeout(
         SETTLE,
-        led.engine.await_commit(&shard(0), written, PATIENCE),
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE),
     );
     assert!(applied.await.is_err(), "applied while held");
     let term = written.generation;
     let engine = led.engine.clone();
-    let read = tokio::spawn(async move { engine.confirm_read(&shard(0), term).await });
+    let read = tokio::spawn(async move {
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .confirm_read(term)
+            .await
+    });
     tokio::time::sleep(SETTLE).await;
     assert!(
         !read.is_finished(),
@@ -932,7 +966,12 @@ async fn a_relaxed_leader_acknowledges_on_relaxed_followers_reports() {
 
     drop(held);
     read.await.expect("the read ran").expect("read");
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     committed.expect("committed");
     led.cluster.stop().await;
 }
@@ -952,7 +991,13 @@ async fn an_own_term_read_waits_for_an_acknowledged_write_to_apply() {
     acked.expect("acknowledged in time").expect("acknowledged");
     let term = written.generation;
     let engine = led.engine.clone();
-    let read = tokio::spawn(async move { engine.applied_own_term(&shard(0), term).await });
+    let read = tokio::spawn(async move {
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .applied_own_term(term)
+            .await
+    });
     tokio::time::sleep(SETTLE).await;
     assert!(
         !read.is_finished(),
@@ -961,7 +1006,12 @@ async fn an_own_term_read_waits_for_an_acknowledged_write_to_apply() {
 
     drop(held);
     read.await.expect("the read ran").expect("read");
-    let stale = led.engine.applied_own_term(&shard(0), term + 1).await;
+    let stale = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .applied_own_term(term + 1)
+        .await;
     assert!(
         matches!(stale, Err(CommitError::LeadershipLost { .. })),
         "a read in a term this broker does not have open: {stale:?}"
@@ -979,7 +1029,12 @@ async fn a_wait_on_a_committed_write_still_makes_the_leader_ask() {
     let mut led = led_relaxed(&BROKERS).await;
     assert_eq!(led.group().reports().ask(), Ask::Nothing, "nothing waited");
     let written = led.propose().await;
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     committed.expect("committed");
 
     let acked = led.acked(written, AckAt::Written).await;
@@ -1053,7 +1108,12 @@ async fn a_relaxed_leader_acknowledges_on_strict_followers_reports() {
     );
 
     drop(held);
-    let committed = led.engine.await_commit(&shard(0), written, PATIENCE).await;
+    let committed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
+        .await;
     committed.expect("committed");
     led.cluster.stop().await;
 }

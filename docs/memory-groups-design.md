@@ -63,7 +63,7 @@ engine takes the durable stream shards and every cache shard first. For a
 stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1022` `durable_rf`,
 `shards/raft.rs:1041` `Durable`), and `take` skips it
-(`shards/raft.rs:1689` `Durable`). The in-memory path then takes every stream
+(`shards/raft.rs:1690` `Durable`). The in-memory path then takes every stream
 shard left (`shards/routing.rs:1132` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
@@ -142,7 +142,7 @@ one is seeded from the restore incarnation and the change sequence
 | --- | --- | --- |
 | `ShardFence` gates and phases | Nothing. No gate was ever opened on a cluster member, so every guard was empty and `admit` always refused | Deleted |
 | The lease gate (`check_lease`, `require_lease`, `lease_valid`) | In-memory shards, through the non-Raft branches of publish, forwarded publish (`forward/owner.rs:145-150` `on_raft`) and group ops (`serving/group_ops.rs:140-141` `reader_and_log`, `serving/group_ops.rs:729` `require_lease`). The cache and counter branches read it too (`serving/cache_routing.rs` `lease_valid`) | Moved into the engine for memory groups (see "The fence"); the gate code is deleted, and each non-Raft branch is unreachable after PR 5 |
-| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2357` `head`, `shards/raft.rs:2375` `placement`) | Kept, reduced (see "The fence") |
+| `LeaseState` heartbeat clock | In-memory shards, and the Raft engine, which reads the control plane's log head and placement incarnation off the same heartbeat (`shards/raft.rs:2358` `head`, `shards/raft.rs:2376` `placement`) | Kept, reduced (see "The fence") |
 | `ShardReaders::watch_leadership` | In-memory shards | Kept: it ends a memory group's readers on a lapse, which nothing in the engine does yet |
 | `ShardLifecycle` open path, generation start included | Nothing in a cluster: the engine takes every stream and cache shard before it, in-memory ones included, as #3362's review suspected | Deleted, with the lifecycle's tests and its phase metrics |
 | `placement/in_memory.rs` and the generation bump | In-memory shards only once #2262 lands | Kept as the placement rule; see "The control plane" |
@@ -326,7 +326,7 @@ that carry offsets" says how the paths that would show one are kept shut.
 ### The ordering key is the generation, not the term
 
 Clients order owners by generation. A Raft shard's dispatch reports its term
-as the generation (`shards/raft.rs:2211` `generation`), and the client keeps a
+as the generation (`shards/raft.rs:2212` `generation`), and the client keeps a
 cached owner unless a newer answer has a higher generation
 (`felix-client/src/cluster/routing.rs:164-171` `replaces`). A new memory group
 on another broker starts again at term 1, so its term would lose to a dead
@@ -378,9 +378,9 @@ admission into `propose` (next to the term check) and the answer
 
 Reads follow the lease too. Today a new read on a lapsed lease is refused
 (`handlers/redirect.rs:195` `lease_valid`). A lapsed memory group would still
-answer `Leads` and so `Local` (`shards/raft.rs:2211` `Leads`) and report that
+answer `Leads` and so `Local` (`shards/raft.rs:2212` `Leads`) and report that
 it serves reads while it hears its own leader
-(`shards/raft.rs:2242-2243` `serves_reads`), so a new subscribe would be
+(`shards/raft.rs:2243-2244` `serves_reads`), so a new subscribe would be
 accepted and then hang. For a memory group both answers read the lease: on a
 lapse dispatch answers unavailable with the lease reason, `serves_reads` is
 false, and a new subscribe gets the same `LeaseLapsed` refusal it gets today.

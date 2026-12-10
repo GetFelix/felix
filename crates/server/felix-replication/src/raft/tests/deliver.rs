@@ -499,7 +499,14 @@ async fn a_reader_resuming_in_a_batch_written_in_part_goes_to_the_log() {
 
 /// The leader's lease holds: a majority answered it a moment ago.
 async fn leased(led: &Led) {
-    eventually(|| led.engine.admit_local_ack(&shard(0), led.term).ok()).await;
+    eventually(|| {
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(led.term)
+            .ok()
+    })
+    .await;
 }
 
 async fn unanswered(published: &Publishing) {
@@ -580,7 +587,10 @@ fn publish_held(led: &Led, broker: &Broker, handle: &StreamHandle, payload: &'st
             producer: None,
             publisher: None,
         };
-        let written = engine.propose_reaching(&shard(0), batch, Heard::Written);
+        let written = engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose_reaching(batch, Heard::Written);
         let written = async move {
             let written = written.await;
             let _ = landing.send(());
@@ -761,7 +771,11 @@ async fn a_batch_written_at_another_term_is_not_answered_on_the_lease() {
         on_majority: None,
         refused: None,
     };
-    let admitted = led.engine.admit_local_ack(&shard(0), written.generation);
+    let admitted = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .admit_local_ack(written.generation);
     admitted.expect("the lease holds");
     let landed = async move { Ok::<_, Unacknowledged>(written) };
     let outcome = settled(batch, landed).await;
@@ -832,7 +846,7 @@ async fn a_leader_publisher_ahead_of_slow_followers_waits_for_its_commit() {
             tokio::spawn(async move {
                 let outcome = answered.await.expect("joined").expect("not refused");
                 let (_, last) = outcome.offsets.expect("offsets");
-                engine.read_bound(&shard(0)).expect("served") > last
+                engine.shard(&shard(0)).expect("served").read_bound() > last
             })
         })
         .collect();
@@ -1086,20 +1100,41 @@ async fn a_read_confirmed_after_a_leader_answer_sees_the_write_or_is_refused() {
     assert_eq!(outcome.offsets, Some((offset, offset)));
     // Committed, and not applied on the leader.
     eventually(|| (led.status().committed? >= offset).then_some(())).await;
-    assert_eq!(led.engine.read_bound(&shard(0)), Ok(offset));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        offset
+    );
 
-    let term = led.engine.open_term(&shard(0)).expect("open");
-    let confirmed = led.engine.confirm_read(&shard(0), term).await;
-    let bound = led.engine.read_bound(&shard(0)).expect("bound");
+    let term = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .open_term()
+        .expect("open");
+    let confirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(term)
+        .await;
+    let bound = led.engine.shard(&shard(0)).expect("bound").read_bound();
     assert!(
         confirmed.is_err() || bound > offset,
         "a read confirmed below an answered write: {confirmed:?}, bound {bound}"
     );
 
     drop(held);
-    let confirmed = led.engine.confirm_read(&shard(0), term).await;
+    let confirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(term)
+        .await;
     assert_eq!(confirmed, Ok(()));
-    assert!(led.engine.read_bound(&shard(0)).expect("bound") > offset);
+    assert!(led.engine.shard(&shard(0)).expect("bound").read_bound() > offset);
     led.cluster.stop().await;
 }
 
@@ -1199,7 +1234,7 @@ async fn a_stale_conditional_publish_past_the_marker_is_refused_and_the_group_go
             );
         tokio::spawn(proposed.expect("proposed").complete())
     };
-    let at = led.engine.read_bound(&shard(0)).expect("bound");
+    let at = led.engine.shard(&shard(0)).expect("bound").read_bound();
     let never = publish_at(u64::MAX, b"never").await.expect("joined");
     assert_eq!(never, Err(CommitError::OffsetMismatch { tail: at }));
     let landed = publish_at(at, b"first").await.expect("joined");
@@ -1438,7 +1473,7 @@ async fn a_conditional_publish_behind_a_new_leaders_blank_is_refused() {
     let next = led.cluster.elected(0).await;
     assert_ne!(next, led.leader);
     let engine = RaftEngine::new(led.cluster.runtime(&next.broker));
-    eventually(|| (engine.read_bound(&shard(0)).ok()? >= at).then_some(())).await;
+    eventually(|| (engine.shard(&shard(0))?.read_bound() >= at).then_some(())).await;
     let status = || {
         let status = led.cluster.runtime(&next.broker).status(&shard(0));
         status.expect("status")
@@ -1537,8 +1572,11 @@ async fn sole_voter(cluster: &mut Cluster) -> (RaftEngine, u64) {
     let engine = RaftEngine::new(runtime.clone());
     let term = eventually(|| {
         let status = runtime.status(&shard(0))?;
-        let ready =
-            status.role == Role::Leader && engine.read_bound(&shard(0)).is_ok_and(|b| b > 0);
+        let ready = status.role == Role::Leader
+            && engine
+                .shard(&shard(0))
+                .map(|raft| raft.read_bound())
+                .is_some_and(|b| b > 0);
         ready.then_some(status.term)
     })
     .await;
@@ -1592,9 +1630,21 @@ async fn a_sole_voter_answers_a_leader_publish_on_its_lease() {
     let (engine, term) = sole_voter(&mut cluster).await;
     // Past openraft's first answer, which counts as a majority's.
     tokio::time::sleep(timers().lease + Duration::from_millis(100)).await;
-    assert_eq!(engine.admit_local_ack(&shard(0), term), Ok(()));
+    assert_eq!(
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(term),
+        Ok(())
+    );
     sole_voter_answers_before_its_commit(&cluster, &engine, b"sole").await;
-    assert_eq!(engine.admit_local_ack(&shard(0), term), Ok(()));
+    assert_eq!(
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(term),
+        Ok(())
+    );
     cluster.stop().await;
 }
 
@@ -1610,7 +1660,10 @@ async fn a_sole_voter_with_no_lease_answers_a_leader_publish_once_written() {
     };
     let mut cluster = Cluster::with(off, true);
     let (engine, term) = sole_voter(&mut cluster).await;
-    let refused = engine.admit_local_ack(&shard(0), term);
+    let refused = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .admit_local_ack(term);
     assert_eq!(lost(&refused), lease::LAPSED);
     sole_voter_answers_before_its_commit(&cluster, &engine, b"sole").await;
     cluster.stop().await;
@@ -1637,18 +1690,33 @@ async fn a_read_confirmed_after_a_majority_answer_sees_the_write_or_is_refused()
     let offset = primed + 1;
     assert_eq!(outcome.expect("answered").offsets, Some((offset, offset)));
 
-    let term = led.engine.open_term(&shard(0)).expect("open");
-    let confirmed = led.engine.confirm_read(&shard(0), term).await;
-    let bound = led.engine.read_bound(&shard(0)).expect("bound");
+    let term = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .open_term()
+        .expect("open");
+    let confirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(term)
+        .await;
+    let bound = led.engine.shard(&shard(0)).expect("bound").read_bound();
     assert!(
         confirmed.is_err() || bound > offset,
         "a read confirmed below an answered write: {confirmed:?}, bound {bound}"
     );
 
     drop(held);
-    let confirmed = led.engine.confirm_read(&shard(0), term).await;
+    let confirmed = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .confirm_read(term)
+        .await;
     assert_eq!(confirmed, Ok(()));
-    assert!(led.engine.read_bound(&shard(0)).expect("bound") > offset);
+    assert!(led.engine.shard(&shard(0)).expect("bound").read_bound() > offset);
     led.cluster.stop().await;
 }
 
@@ -1673,13 +1741,31 @@ async fn a_read_is_refused_if_the_shard_closes_while_it_waits_for_the_apply() {
         .expect("joined");
     assert!(outcome.expect("answered").offsets.is_some());
 
-    let term = led.engine.open_term(&shard(0)).expect("open");
+    let term = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .open_term()
+        .expect("open");
     let engine = led.engine.clone();
-    let read = tokio::spawn(async move { engine.confirm_read(&shard(0), term).await });
+    let read = tokio::spawn(async move {
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .confirm_read(term)
+            .await
+    });
     // Past its read-index round, waiting on the unsynced write's apply.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!read.is_finished(), "the read did not wait for the apply");
-    assert_eq!(led.engine.transfer_starting(&shard(0)).await, Some(term));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .transfer_starting()
+            .await,
+        Some(term)
+    );
 
     drop(held);
     let confirmed = read.await.expect("joined");
@@ -2317,7 +2403,9 @@ async fn records_between_group_entries_in_one_apply_run_count_no_drop() {
             },
         };
         led.engine
-            .propose_group(&shard(0), led.term, 1_700_000_000, &write)
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose_group(led.term, 1_700_000_000, &write)
             .await
             .expect("written");
     }
@@ -2442,7 +2530,13 @@ async fn a_publish_looks_its_shards_group_up_once() {
     let mut cluster = Cluster::new(true);
     let (engine, term) = sole_voter(&mut cluster).await;
     tokio::time::sleep(timers().lease + Duration::from_millis(100)).await;
-    assert_eq!(engine.admit_local_ack(&shard(0), term), Ok(()));
+    assert_eq!(
+        engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .admit_local_ack(term),
+        Ok(())
+    );
     let (broker, handle) = broker_on(&engine).await;
     let (mut receiver, _guard) = subscriber(&broker).await;
 
@@ -2519,9 +2613,17 @@ async fn a_publish_to_a_closed_or_replaced_group_is_refused_as_with_no_group() {
     cluster.logs.insert(("a".into(), 0), log.clone());
     runtime.open(group(0), 1, log).await.expect("reopen");
     assert!(engine.shard(&shard(0)).is_some(), "a member again");
-    assert_eq!(engine.proposals(&shard(0)), 0, "a new member");
+    assert_eq!(
+        engine.shard(&shard(0)).expect("a member here").proposals(),
+        0,
+        "a new member"
+    );
     let replaced = publish_held().await.expect("joined");
     assert_eq!(replaced.expect_err("replaced"), refused);
-    assert_eq!(engine.proposals(&shard(0)), 0, "reached the new member");
+    assert_eq!(
+        engine.shard(&shard(0)).expect("a member here").proposals(),
+        0,
+        "reached the new member"
+    );
     cluster.stop().await;
 }

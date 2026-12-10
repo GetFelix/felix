@@ -89,7 +89,11 @@ fn writes() -> Vec<GroupEntry> {
 /// What `broker`'s member of shard 0 has folded.
 fn table_on(cluster: &Cluster, broker: &str) -> GroupTable {
     let engine = RaftEngine::new(cluster.runtime(broker));
-    let groups = engine.groups(&shard(0)).expect("a stream shard's groups");
+    let groups = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .groups()
+        .expect("a stream shard's groups");
     groups.read().table().clone()
 }
 
@@ -104,11 +108,15 @@ async fn every_member_folds_the_same_group_table_and_keeps_it_across_a_restart()
     for write in &writes {
         let written = led
             .engine
-            .propose_group(&shard(0), led.term, 1_700_000_000, write)
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose_group(led.term, 1_700_000_000, write)
             .await
             .expect("written");
         led.engine
-            .await_commit(&shard(0), written, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE)
             .await
             .expect("committed");
         last = written.end - 1;
@@ -343,7 +351,9 @@ async fn a_group_write_outside_its_term_is_refused_and_appends_nothing() {
     let write = entry("a", GroupOp::Advance { cre: CRE, to: 1 });
     let propose = |term| {
         led.engine
-            .propose_group(&shard(0), term, 1_700_000_000, &write)
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose_group(term, 1_700_000_000, &write)
     };
     let first = propose(led.term).await.expect("written");
     for other in [led.term + 1, led.term - 1] {
@@ -363,7 +373,9 @@ async fn a_group_write_outside_its_term_is_refused_and_appends_nothing() {
     assert_eq!(next.generation, led.term);
     assert_eq!(next.end, first.end + 1, "a refused write took an index");
     led.engine
-        .await_commit(&shard(0), next, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(next, PATIENCE)
         .await
         .expect("committed");
     let mut cluster = led.cluster;
@@ -384,7 +396,9 @@ async fn an_ambiguous_group_write_steps_the_leader_down() {
     group.gate.unknown_groups.store(true, Relaxed);
     let unknown = led
         .engine
-        .propose_group(&shard(0), led.term, 1_700_000_000, &write)
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose_group(led.term, 1_700_000_000, &write)
         .await;
     assert!(unknown.is_err(), "{unknown:?}");
     group.gate.unknown_groups.store(false, Relaxed);
@@ -398,11 +412,15 @@ async fn an_ambiguous_group_write_steps_the_leader_down() {
     assert!(term > led.term, "term {term} after {}", led.term);
     let engine = RaftEngine::new(runtime);
     let written = engine
-        .propose_group(&shard(0), term, 1_700_000_000, &write)
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose_group(term, 1_700_000_000, &write)
         .await
         .expect("the next leader takes group writes");
     engine
-        .await_commit(&shard(0), written, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
         .await
         .expect("committed");
     let mut cluster = led.cluster;
@@ -410,32 +428,20 @@ async fn an_ambiguous_group_write_steps_the_leader_down() {
 }
 
 /// **A group write refused before anything was appended says it cannot
-/// commit**: one with no group to go to, and one openraft refused on a
-/// lapsed lease. The broker answers both retryable.
+/// commit**: one through a member closed since it was looked up, and one
+/// openraft refused on a lapsed lease. The broker answers both retryable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_write_refused_before_its_append_cannot_commit() {
     let mut led = led().await;
     let write = entry("a", GroupOp::Advance { cre: CRE, to: 1 });
-    let no_group = led
-        .engine
-        .propose_group(&shard(1), led.term, 1_700_000_000, &write)
-        .await;
-    assert!(
-        matches!(
-            no_group,
-            Err(GroupWriteError {
-                may_commit: false,
-                ..
-            })
-        ),
-        "{no_group:?}"
-    );
 
     led.cluster.net.cut.lock().extend(BROKERS.map(String::from));
     tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
     let lapsed = led
         .engine
-        .propose_group(&shard(0), led.term, 1_700_000_000, &write)
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose_group(led.term, 1_700_000_000, &write)
         .await
         .expect_err("refused");
     assert!(!lapsed.may_commit, "{lapsed:?}");
@@ -450,6 +456,16 @@ async fn a_group_write_refused_before_its_append_cannot_commit() {
         "{lapsed:?}"
     );
     led.heal();
+
+    let held = led.engine.shard(&shard(0)).expect("a member here");
+    // As a close does first: the registry no longer holds it open.
+    held.group.release();
+    let no_group = held.propose_group(led.term, 1_700_000_000, &write).await;
+    let refused = GroupWriteError {
+        error: crate::raft::propose::lost(crate::raft::engine::NO_GROUP),
+        may_commit: false,
+    };
+    assert_eq!(no_group, Err(refused));
     led.cluster.stop().await;
 }
 
@@ -472,7 +488,9 @@ async fn a_group_write_stopped_after_it_was_queued_may_commit() {
     tokio::time::sleep(timers().election_max + Duration::from_millis(100)).await;
     let held = led
         .engine
-        .propose_group(&shard(0), led.term, 1_700_000_000, &write);
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose_group(led.term, 1_700_000_000, &write);
     group.stopped().cancel();
     let stopped = held.await;
     assert!(
@@ -500,11 +518,15 @@ async fn a_re_forms_gap_snapshot_folds_the_group_table_through_the_base() {
     for write in &writes() {
         let written = led
             .engine
-            .propose_group(&shard(0), led.term, 1_700_000_000, write)
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose_group(led.term, 1_700_000_000, write)
             .await
             .expect("written");
         led.engine
-            .await_commit(&shard(0), written, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(written, PATIENCE)
             .await
             .expect("committed");
         last = written.end - 1;
@@ -573,15 +595,24 @@ async fn a_re_forms_gap_snapshot_folds_the_group_table_through_the_base() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn group_writes_proposed_together_fold_in_order() {
     let led = led().await;
-    let groups = led.engine.groups(&shard(0)).expect("groups");
+    let groups = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .groups()
+        .expect("groups");
     let writes = writes();
     let written = led
         .engine
-        .propose_groups(&shard(0), led.term, 1_700_000_000, &writes)
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose_groups(led.term, 1_700_000_000, &writes)
         .await
         .expect("written");
     led.engine
-        .await_commit(&shard(0), written, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(written, PATIENCE)
         .await
         .expect("committed");
     let last = written.end - 1;

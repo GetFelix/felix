@@ -28,7 +28,7 @@ A group on a Raft stream shard is served by `RaftGroups`
 into the same `GroupTable` (`queue/table.rs`).
 
 A poll does three things in order. It confirms the term with a read index and
-waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:50` `OnRaft::fresh`, which runs
+waits for this member to apply up to it (`services/felix-broker-service/src/shards/raft/groups.rs:58` `OnRaft::fresh`, which runs
 `felix-replication/src/raft/group.rs:3729` `ReadPolicy::ReadIndex`). A poll on
 a tracker current in the term this member serves skips the round and only
 waits for this member's own applies, as described under acks below. On a
@@ -109,7 +109,7 @@ records until it lapses.
 
 A settle's entries (the finish of a redriven record, an ack above a gap, the
 advance it closes) go out as one proposal, appended at consecutive indexes
-in that order or not at all (`RaftEngine::propose_groups`). The ack waits
+in that order or not at all (`RaftShard::propose_groups`). The ack waits
 for one local write instead of up to three in a row. A change of leader can
 still commit a prefix of them, exactly as when they were proposed one by
 one; the ack is answered only once the last has applied.
@@ -476,7 +476,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 
 | Site | When | Leader-held rule |
 |---|---|---|
-| `write_held`, `queue/raft.rs:1461` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:169` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
+| `write_held`, `queue/raft.rs:1461` `propose_held` | proposal refused | Unsafe today. A `!may_commit` refusal (`shards/raft/groups.rs:178` `may_commit`) can come while this member still leads. Keep the tracker. A failed hand-out unclaims only what it handed out; a failed settle rolls the settle back (see "Ack, nack, dead letter"). Drop only when the term is over. |
 | `write_held`, `queue/raft.rs:1487` `applied_kept` | fold dropped our entry | Safe: only after a seek or delete of the group, which voids its claims, or before the creation committed, when no claim was answered. |
 | `seek`, `queue/raft.rs:1533` `write_all` | any write error | Unsafe today, same as `write_held`. On a refusal keep the tracker. On an unsettled write keep it too: the next operation's `ready` waits for the seek's outcome in this term, and `locked` drops the tracker if the seek applied, which voids the claims anyway. That needs the fold change below. |
 | `seek`, `queue/raft.rs:1022` `seek` | a delete applied after the seek | Safe: the delete voids the claims. |
@@ -485,7 +485,7 @@ term lasts**. Every place on `main` that drops a tracker or forgets it:
 | `ShardGroups::apply`, `queue/table.rs:590` `apply` | a dropped entry carried our token | Safe: the fold-dropped case, seen through `locked`. |
 | `ShardGroups::reset`, `raft/machine.rs:170` `reset`, `:1507` `reset` | open, snapshot install | A leader must not reset its live table mid-term. Open precedes leading, and openraft installs a snapshot (a purge snapshot, for a stream) only on a follower, so the trackers a reset forgets are of a term this member no longer leads, even before its deposition is handled. |
 | `ShardGroups::end_term`, `queue/table.rs:627` `end_term` | `deposed`, through `RaftGroups::step_down` | Safe: it forgets the trackers of the deposed term and earlier ones only, so a later term's, from leading again since, stay. An entry the deposed leader proposed can still commit under its successor. Once it applies, the table's token decides the answer (`queue/raft.rs:1506` `kept`), so a write that took effect is answered OK. A lapsed answer would tell the consumer the record comes back, and a settled record never does. A retried ack with nothing to write falls back to the table only after waiting for its term's last entry: if the term moved on before that wait, the first ack's entry may have been cut, and the retry is answered lapsed. |
-| `step_down` from `deposed`, `shards/raft.rs:2738` `step_down` | term over | Safe. |
+| `step_down` from `deposed`, `shards/raft.rs:2739` `step_down` | term over | Safe. |
 | `saw_term`, `queue/raft.rs:1788` `saw_term` | trackers of an older term | Safe. |
 | `evict_idle`, `queue/raft.rs:1766` `evict_idle` | idle | Safe: keeps any tracker with a standing claim. |
 
@@ -518,7 +518,7 @@ gone. The snapshot-build fold at `raft/machine.rs:951` `reset` resets a private
 `ShardGroups`, not the live one. Any new drop site needs the same review, and
 the model's `KeepTrackerInTerm` knob covers all three unsafe rows.
 
-The comment at `shards/raft.rs:2735-2738` `step_down` says which claims a
+The comment at `shards/raft.rs:2739-2742` `step_down` says which claims a
 successor holds in each setting.
 
 Across terms there is no such promise in `leader` mode. In `durable` mode a

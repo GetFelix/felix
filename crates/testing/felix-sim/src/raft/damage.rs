@@ -146,13 +146,13 @@ async fn purge_every_member(sim: &Arc<Sim>) -> u64 {
         );
     }
     let at = sim.at(leader);
-    let tail = at.engine.read_bound(&shard).expect("a read bound");
-    let floor = tail - 5;
     let raft = at.engine.shard(&shard).expect("a member here");
+    let tail = raft.read_bound();
+    let floor = tail - 5;
     raft.trim_at(
         &at.broker,
         &at.streams[0],
-        at.engine.open_term(&shard),
+        raft.open_term(),
         floor,
         tail,
         Bytes::from_static(b"damage"),

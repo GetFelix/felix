@@ -10,7 +10,7 @@ use felix_broker::{
 };
 use felix_common::random::HashMap;
 use felix_replication::engine::{CommitError, Written};
-use felix_replication::raft::{GroupWriteError, RaftEngine};
+use felix_replication::raft::{GroupWriteError, RaftEngine, RaftShard};
 use parking_lot::RwLock;
 
 use super::Lead;
@@ -34,6 +34,14 @@ impl OnRaft {
         Self { engine, terms }
     }
 
+    /// `shard`'s member here, looked up once for the steps of one call. A
+    /// shard with none is refused as a read the member refused would be.
+    fn member(&self, shard: &ShardKey) -> Result<RaftShard, BrokerError> {
+        self.engine
+            .shard(shard)
+            .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))
+    }
+
     /// The term this broker serves `shard` in: led, and its stream at the
     /// committed tail.
     fn serving(&self, shard: &ShardKey) -> Result<u64, BrokerError> {
@@ -50,11 +58,11 @@ impl GroupConsensus for OnRaft {
     async fn fresh(&self, key: &GroupKey, deadline: Instant) -> felix_broker::Result<FreshGroups> {
         let shard = shard_of(key);
         let term = self.serving(&shard)?;
+        let member = self.member(&shard)?;
         // A read-index round, then this member's apply up to it.
-        within(deadline, self.engine.confirm_read(&shard, term)).await?;
-        let groups = self
-            .engine
-            .groups(&shard)
+        within(deadline, member.confirm_read(term)).await?;
+        let groups = member
+            .groups()
             .ok_or(BrokerError::StateNotReadable(NotReadable::Refused))?;
         Ok(FreshGroups { term, groups })
     }
@@ -62,12 +70,12 @@ impl GroupConsensus for OnRaft {
     fn leading(&self, key: &GroupKey) -> Option<FreshGroups> {
         let shard = shard_of(key);
         let term = self.serving(&shard).ok()?;
-        let groups = self.engine.groups(&shard)?;
+        let groups = self.engine.shard(&shard)?.groups()?;
         Some(FreshGroups { term, groups })
     }
 
     fn folded(&self, key: &GroupKey) -> Option<Arc<RwLock<ShardGroups>>> {
-        self.engine.groups(&shard_of(key))
+        self.engine.shard(&shard_of(key))?.groups()
     }
 
     async fn caught_up(
@@ -80,7 +88,8 @@ impl GroupConsensus for OnRaft {
         if self.serving(&shard)? != term {
             return Err(BrokerError::StateNotReadable(NotReadable::Refused));
         }
-        within(deadline, self.engine.applied_own_term(&shard, term)).await
+        let member = self.member(&shard)?;
+        within(deadline, member.applied_own_term(term)).await
     }
 
     async fn propose(
@@ -92,8 +101,8 @@ impl GroupConsensus for OnRaft {
         // Refused by openraft unless this member leads `term`; an append
         // that may have happened closes the term before the error returns.
         let written = self
-            .engine
-            .propose_groups(&shard_of(key), term, now_micros(), entries)
+            .member(&shard_of(key))?
+            .propose_groups(term, now_micros(), entries)
             .await
             .map_err(proposal_error)?;
         Ok(proposed_of(written))
@@ -109,8 +118,8 @@ impl GroupConsensus for OnRaft {
         let timeout = deadline.saturating_duration_since(Instant::now());
         // Returns once applied: the machine folds a group entry before the
         // commit table moves past it.
-        self.engine
-            .await_commit(&shard_of(key), written, timeout)
+        self.member(&shard_of(key))?
+            .await_commit(written, timeout)
             .await
             .map_err(broker_error)
     }

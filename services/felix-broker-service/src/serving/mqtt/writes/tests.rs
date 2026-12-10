@@ -292,8 +292,8 @@ async fn a_batch_for_a_raft_shard_takes_a_sequence_per_record() {
     };
 
     let proposals = || {
-        let engine = shards.engine_for(&orders).expect("a member here");
-        engine.proposals(&orders)
+        let engine = shards.shard_for(&orders).expect("a member here");
+        engine.proposals()
     };
 
     let first = ["plant/a", "plant/b", "plant/c"];

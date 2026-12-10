@@ -64,10 +64,11 @@ impl StreamEngine {
         let _ = self.raft.set(raft);
     }
 
-    /// The Raft engine, when a Raft group runs `shard` on this broker.
+    /// `shard`'s Raft group on this broker, looked up once: what its writes
+    /// and reads go through. `None` when no Raft member runs it here.
     #[cfg(feature = "raft")]
-    pub fn raft(&self, shard: &ShardKey) -> Option<&felix_replication::raft::RaftEngine> {
-        self.raft.get()?.engine_for(shard)
+    pub fn raft(&self, shard: &ShardKey) -> Option<felix_replication::raft::RaftShard> {
+        self.raft.get()?.shard_for(shard)
     }
 
     /// The term this broker leads `shard`'s Raft group in and may take its
@@ -91,10 +92,10 @@ impl StreamEngine {
                     error: stopped.error,
                 });
             // A stopped copy is closed until it reopens, and still reported.
-            let Some((engine, status)) = self
-                .raft(shard)
-                .and_then(|engine| Some((engine, engine.status(shard)?)))
-            else {
+            let Some((raft, status)) = self.raft(shard).and_then(|raft| {
+                let status = raft.status()?;
+                Some((raft, status))
+            }) else {
                 let stopped = stopped?;
                 return Some(felix_wire::InspectedRaft {
                     role: "stopped".to_string(),
@@ -106,7 +107,7 @@ impl StreamEngine {
                     stopped: Some(stopped),
                 });
             };
-            let voters = engine.voters(shard).unwrap_or_default();
+            let voters = raft.voters().unwrap_or_default();
             Some(felix_wire::InspectedRaft {
                 role: match status.role {
                     Role::Leader => "leader",
@@ -142,7 +143,7 @@ impl StreamEngine {
     ) -> Option<Vec<felix_wire::InspectedReplica>> {
         #[cfg(feature = "raft")]
         {
-            let followers = self.raft(shard)?.followers(shard)?;
+            let followers = self.raft(shard)?.followers()?;
             Some(
                 followers
                     .into_iter()
@@ -188,8 +189,7 @@ impl StreamEngine {
     #[cfg(feature = "raft")]
     pub(crate) fn raft_groups(&self, shard: &ShardKey) -> Option<&Arc<super::raft::RaftGroups>> {
         let raft = self.raft.get()?;
-        raft.engine_for(shard)?;
-        Some(raft.groups())
+        raft.holds(shard).then(|| raft.groups())
     }
 }
 
@@ -205,7 +205,7 @@ impl StreamEngine {
         #[cfg(feature = "raft")]
         {
             let raft = self.raft(shard)?;
-            Some(raft.confirm_read(shard, term).await)
+            Some(raft.confirm_read(term).await)
         }
         #[cfg(not(feature = "raft"))]
         {
@@ -397,7 +397,7 @@ impl StreamEngine {
     /// Whether a Raft group runs `shard` on this broker.
     pub fn on_raft(&self, shard: &ShardKey) -> bool {
         #[cfg(feature = "raft")]
-        return self.raft(shard).is_some();
+        return self.raft.get().is_some_and(|raft| raft.holds(shard));
         #[cfg(not(feature = "raft"))]
         {
             let _ = shard;
@@ -552,7 +552,7 @@ impl StreamEngine {
     /// when no Raft member runs it here.
     pub(crate) fn raft_shard(&self, shard: &ShardKey) -> Option<RaftShard> {
         #[cfg(feature = "raft")]
-        return self.raft.get()?.shard_for(shard).map(RaftShard);
+        return self.raft(shard).map(RaftShard);
         #[cfg(not(feature = "raft"))]
         {
             let _ = shard;
@@ -1030,7 +1030,7 @@ impl StreamEngine {
     pub fn records_end(&self, shard: &ShardKey, end: u64) -> u64 {
         #[cfg(feature = "raft")]
         if let Some(raft) = self.raft(shard) {
-            return raft.records_end(shard, end);
+            return raft.records_end(end);
         }
         end
     }

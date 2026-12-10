@@ -764,7 +764,7 @@ mod on_raft {
             .subscribe("t1", "ns", "orders", 0)
             .await?
             .into_parts();
-        let raft = shards.engine_for(&orders).expect("a member here").clone();
+        let raft = shards.shard_for(&orders).expect("a member here").clone();
         let before = raft.lookups();
         let _ = handle.read_bound();
         let per_read = raft.lookups() - before;
@@ -1372,9 +1372,9 @@ mod on_raft {
         impl Leading {
             /// Batches handed to the group, and openraft writes made, so far.
             fn counts(&self) -> (u64, u64) {
-                let engine = self.shards.engine_for(&self.orders).expect("a member");
-                let status = engine.status(&self.orders).expect("a group");
-                (engine.proposals(&self.orders), status.client_writes)
+                let engine = self.shards.shard_for(&self.orders).expect("a member");
+                let status = engine.status().expect("a group");
+                (engine.proposals(), status.client_writes)
             }
 
             fn job_of(&self, records: usize) -> (PublishJob, Answer) {
@@ -1474,7 +1474,7 @@ mod on_raft {
         async fn a_merged_proposal_looks_its_group_up_once() -> Result<()> {
             let at = Leading::new().await?;
             let mut receiver = at.subscribe().await;
-            let raft = at.shards.engine_for(&at.orders).expect("a member");
+            let raft = at.shards.shard_for(&at.orders).expect("a member");
             let before = raft.lookups();
             let _ = at.handle.read_bound();
             let per_read = raft.lookups() - before;
@@ -1675,8 +1675,8 @@ mod on_raft {
             publish_ctx.scheduler.send(before).await;
             let before = offset(answer.await);
 
-            let raft = leading.shards.engine_for(&orders).expect("a member");
-            let proposed = raft.proposals(&orders);
+            let raft = leading.shards.shard_for(&orders).expect("a member");
+            let proposed = raft.proposals();
             for (at, member) in members.iter().enumerate() {
                 if at != leader {
                     net.starved.lock().insert(member.name.to_string());
@@ -1699,7 +1699,7 @@ mod on_raft {
                     "a batch on the leader's log was told {err:?}"
                 );
             }
-            assert_eq!(raft.proposals(&orders) - proposed, 1, "not one proposal");
+            assert_eq!(raft.proposals() - proposed, 1, "not one proposal");
 
             net.starved.lock().clear();
             // Its commit commits everything below it. Refused as stalled
@@ -1926,8 +1926,8 @@ mod on_raft {
                 outs.push((out_tx, out_rx));
                 conns.push(acks);
             }
-            let raft = leading.shards.engine_for(&orders).expect("a member");
-            let proposed = raft.proposals(&orders);
+            let raft = leading.shards.shard_for(&orders).expect("a member");
+            let proposed = raft.proposals();
             for (at, member) in members.iter().enumerate() {
                 if at != leader {
                     net.starved.lock().insert(member.name.to_string());
@@ -1960,7 +1960,7 @@ mod on_raft {
                 ))
             };
             assert_eq!(answered, [(1, unknown()), (2, unknown()), (3, unknown())]);
-            assert_eq!(raft.proposals(&orders) - proposed, 1, "not one proposal");
+            assert_eq!(raft.proposals() - proposed, 1, "not one proposal");
             // The one is the proposal's wait for a majority to have written
             // it; an engine deadline would be a second.
             assert_eq!(

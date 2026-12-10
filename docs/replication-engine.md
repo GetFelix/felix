@@ -102,15 +102,15 @@ through the same service code
 The broker's publish path takes offsets before it waits on durability
 (`crates/server/felix-broker/src/broker/publish.rs:269`, `begin_append`), then
 `Completion::commit` makes the batch durable. On a Raft shard the batch then
-goes to the group through `RaftEngine::propose`
-(`raft/engine.rs:74`), which returns once the leader has written it or, for a
+goes to the group through `RaftShard::propose`
+(`raft/engine.rs:152` `propose`), which returns once the leader has written it or, for a
 `Quorum` write, the commit index has passed it. openraft replicates it to the
 followers, which store it at the leader's offsets.
 
 ### 2. Commit mark
 
-The commit mark is openraft's commit index. `RaftEngine::await_commit`
-(`raft/engine.rs:207` `await_commit`) waits on it, and the service calls it through
+The commit mark is openraft's commit index. `RaftShard::await_commit`
+(`raft/engine.rs:225` `await_commit`) waits on it, and the service calls it through
 `StreamEngine::await_commit`:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:756` `await_commit` and `:857` `await_commit`,
@@ -121,7 +121,7 @@ The commit mark is openraft's commit index. `RaftEngine::await_commit`
 - Forwarded writes: `serving/forward/owner.rs:281` `await_commit`
 
 A `Leader` write is acknowledged on its own log once
-`RaftEngine::admit_local_ack` (`raft/engine.rs:158` `admit_local_ack`) says the lease holds;
+`RaftShard::admit_local_ack` (`raft/engine.rs:186` `admit_local_ack`) says the lease holds;
 when it refuses, the write waits on the commit index like a `Quorum` write.
 Caches and counters are Raft state machines in the shard's group, so their
 writes wait on the same commit index (`raft/cache.rs`).
@@ -155,14 +155,14 @@ The broker learns of a change through the routing feed, so
 
 ### 5. Read bound
 
-`RaftEngine::read_bound` (`raft/engine.rs:260` `read_bound`) gives the highest offset a
+`RaftShard::read_bound` (`raft/engine.rs:285` `read_bound`) gives the highest offset a
 reader may see: the commit index, at every consistency level. The broker
 core's readers take it through `StreamEngine::committed_bound`
 (`services/felix-broker-service/src/shards/engine.rs`), which
 `CommittedReads` hands to the broker's `ReadBounds` trait
 (`crates/server/felix-broker/src/stream/committed.rs:66` `ReadBounds`). A
 reader of a Raft shard's state confirms the broker still leads with one
-read-index round (`RaftEngine::confirm_read`, `raft/engine.rs:263`
+read-index round (`RaftShard::confirm_read`, `raft/engine.rs:306`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease, which only an in-memory shard's reader reaches. Callers: `serving/kafka.rs:347` `read_bound`,
 `serving/group_ops.rs:286` `confirm_read_leader` and `:445` `confirm_read_leader`, `serving/commit_ops.rs:471` `confirm_read_leader`,
@@ -214,7 +214,7 @@ Reads use a Raft read index or the leader lease.
 - `opened` and `deposed` come from Raft's role changes.
 - A placement change turns into a Raft membership change toward the new set
   (`raft/membership.rs`), one entry at a time.
-- A read-index round confirms a reader's leadership (`RaftEngine::confirm_read`).
+- A read-index round confirms a reader's leadership (`RaftShard::confirm_read`).
 - Raft messages (AppendEntries, Vote and InstallSnapshot) go over the peer
   transport. Heartbeats are batched per broker pair, since a broker can hold
   thousands of groups.

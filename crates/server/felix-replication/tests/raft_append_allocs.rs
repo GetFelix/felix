@@ -84,13 +84,23 @@ fn batch(payload: &Bytes) -> Batch {
 /// Write `writes` batches, `in_flight` at a time.
 async fn write(engine: &RaftEngine, writes: usize, in_flight: usize, payload: &Bytes) {
     let mut flying: FuturesUnordered<_> = (0..in_flight.min(writes))
-        .map(|_| engine.propose(&shard(), batch(payload)))
+        .map(|_| {
+            engine
+                .shard(&shard())
+                .expect("a member here")
+                .propose(batch(payload))
+        })
         .collect();
     let mut started = flying.len();
     while let Some(written) = flying.next().await {
         written.expect("written");
         if started < writes {
-            flying.push(engine.propose(&shard(), batch(payload)));
+            flying.push(
+                engine
+                    .shard(&shard())
+                    .expect("a member here")
+                    .propose(batch(payload)),
+            );
             started += 1;
         }
     }

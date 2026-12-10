@@ -561,9 +561,9 @@ async fn raft_join(
         // member may be a follower that has not applied it yet. A live-only
         // watch hands out none.
         let point = if entries {
-            raft.cache_retained_point(key, &keep).await?
+            raft.cache_retained_point(&keep).await?
         } else {
-            raft.cache_watch_point(key, &keep)
+            raft.cache_watch_point(&keep)
         };
         Ok(point.map(|point| RaftJoin {
             tail: point.tail,
@@ -589,7 +589,7 @@ async fn raft_replay(
     {
         let replay = engine
             .raft(key)?
-            .cache_replay(key, from, &|name| filter.matches(name))
+            .cache_replay(from, &|name| filter.matches(name))
             .await?;
         Some(RaftReplay {
             tail: replay.tail,
@@ -607,7 +607,7 @@ async fn raft_replay(
 fn raft_watch_ended(engine: &crate::shards::routing::StreamEngine, key: &crate::shards::ShardKey) {
     #[cfg(feature = "raft")]
     if let Some(raft) = engine.raft(key) {
-        raft.cache_watch_ended(key);
+        raft.cache_watch_ended();
     }
     #[cfg(not(feature = "raft"))]
     let _ = (engine, key);
@@ -662,7 +662,7 @@ async fn raft_reaches(
         loop {
             let tail = engine
                 .raft(key)
-                .and_then(|raft| raft.cache_watch_point(key, &|_| false))
+                .and_then(|raft| raft.cache_watch_point(&|_| false))
                 .map(|point| point.tail);
             match tail {
                 Some(tail) if tail >= from => return true,
@@ -700,13 +700,13 @@ async fn raft_never_reaches(
             return false;
         };
         if !matches!(
-            tokio::time::timeout(timeout, raft.confirm_read(key, term)).await,
+            tokio::time::timeout(timeout, raft.confirm_read(term)).await,
             Ok(Ok(()))
         ) {
             return false;
         }
         // Read after the round, so it covers every entry committed before it.
-        raft.status(key)
+        raft.status()
             .is_some_and(|status| from > status.last_index.map_or(0, |last| last + 1))
     }
     #[cfg(not(feature = "raft"))]

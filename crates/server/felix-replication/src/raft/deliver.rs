@@ -974,7 +974,7 @@ fn timed_out(refused: &AtomicBool, what: &'static str, timeout: Duration) -> Com
     }
 }
 
-/// [`RaftEngine::read_bound`] as the broker core asks for it, for streams
+/// [`RaftShard::read_bound`] as the broker core asks for it, for streams
 /// whose handles are [`StreamHandle::bound_every_level`].
 #[derive(Clone)]
 pub struct RaftReads {
@@ -1029,6 +1029,8 @@ impl felix_broker::ReadBounds for RaftReads {
             shard,
             kind: ShardKind::Stream,
         };
-        self.engine.records_end(&key, end)
+        self.engine
+            .shard(&key)
+            .map_or(end, |shard| shard.records_end(end))
     }
 }

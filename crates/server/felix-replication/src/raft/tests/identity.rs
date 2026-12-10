@@ -577,27 +577,28 @@ async fn a_wiped_voter_never_votes_under_its_old_id_and_its_record_survives() {
     cluster.net.muted.lock().insert(c.into());
     let engine = RaftEngine::new(cluster.runtime(a));
     let r = engine
-        .propose(
-            &shard(0),
-            Batch {
-                expected: None,
-                trim: None,
-                commit: false,
-                records: vec![Record {
-                    timestamp_micros: 1_700_000_000,
-                    payload: Bytes::from_static(b"R"),
-                    headers: None,
-                }],
-                ack: AckAt::Flushed,
-                term: None,
-                producer: None,
-                publisher: None,
-            },
-        )
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(Batch {
+            expected: None,
+            trim: None,
+            commit: false,
+            records: vec![Record {
+                timestamp_micros: 1_700_000_000,
+                payload: Bytes::from_static(b"R"),
+                headers: None,
+            }],
+            ack: AckAt::Flushed,
+            term: None,
+            producer: None,
+            publisher: None,
+        })
         .await
         .expect("written");
     engine
-        .await_commit(&shard(0), r, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(r, PATIENCE)
         .await
         .expect("R acknowledged");
     let r_at = r.end - 1;
@@ -807,9 +808,16 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
             producer: None,
             publisher: None,
         };
-        let written = engine.propose(&shard(0), batch).await.expect("written");
+        let written = engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch)
+            .await
+            .expect("written");
         engine
-            .await_quorum_ack(&shard(0), written, AckAt::Written, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_quorum_ack(written, AckAt::Written, PATIENCE)
             .await
             .expect("acknowledged");
         cluster.committed_everywhere(0, written.end - 1).await;
@@ -861,9 +869,16 @@ async fn a_written_report_leaves_only_after_the_roots_marker_is_synced() {
         producer: None,
         publisher: None,
     };
-    let written = engine.propose(&shard(0), batch).await.expect("written");
+    let written = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch)
+        .await
+        .expect("written");
     engine
-        .await_quorum_ack(&shard(0), written, AckAt::Written, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_quorum_ack(written, AckAt::Written, PATIENCE)
         .await
         .expect("acknowledged by the leader and the marked copy");
     let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -941,10 +956,15 @@ async fn a_slow_marker_sync_does_not_hold_the_commit_or_the_timeout() {
     // fails here.
     let soon = Duration::from_secs(20);
     let written = engine
-        .propose(&shard(0), batch(b"commits"))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(b"commits"))
         .await
         .expect("written");
-    let acked = engine.await_quorum_ack(&shard(0), written, AckAt::Written, PATIENCE);
+    let acked = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_quorum_ack(written, AckAt::Written, PATIENCE);
     tokio::time::timeout(soon, acked)
         .await
         .expect("the commit waited on the marker")
@@ -955,11 +975,16 @@ async fn a_slow_marker_sync_does_not_hold_the_commit_or_the_timeout() {
         cluster.net.cut.lock().insert((*broker).into());
     }
     let stuck = engine
-        .propose(&shard(0), batch(b"stuck"))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(b"stuck"))
         .await
         .expect("written");
     let brief = Duration::from_millis(200);
-    let timed_out = engine.await_quorum_ack(&shard(0), stuck, AckAt::Written, brief);
+    let timed_out = engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_quorum_ack(stuck, AckAt::Written, brief);
     let timed_out = tokio::time::timeout(soon, timed_out)
         .await
         .expect("the timeout waited on the marker");
@@ -1123,15 +1148,21 @@ async fn power_cut_keeps(acked: Acked) {
     // what makes it ask for reports; a commit already there never does.
     let count_one = async || {
         let again = engine
-            .propose(&shard(0), batch(b"primed"))
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch(b"primed"))
             .await
             .expect("written");
         engine
-            .await_quorum_ack(&shard(0), again, AckAt::Written, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_quorum_ack(again, AckAt::Written, PATIENCE)
             .await
             .expect("acknowledged");
         engine
-            .await_commit(&shard(0), again, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_commit(again, PATIENCE)
             .await
             .expect("committed");
         cluster.committed_everywhere(0, again.end - 1).await;
@@ -1203,11 +1234,15 @@ async fn power_cut_keeps(acked: Acked) {
     let r_at = match acked {
         Acked::Counted => {
             let r = engine
-                .propose(&shard(0), batch(b"R"))
+                .shard(&shard(0))
+                .expect("a member here")
+                .propose(batch(b"R"))
                 .await
                 .expect("written");
             engine
-                .await_quorum_ack(&shard(0), r, AckAt::Written, PATIENCE)
+                .shard(&shard(0))
+                .expect("a member here")
+                .await_quorum_ack(r, AckAt::Written, PATIENCE)
                 .await
                 .expect("R acknowledged on the written count");
             r.end - 1
@@ -1444,15 +1479,21 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     };
     // A wait on the written count makes the leader ask for reports.
     let primed = engine
-        .propose(&shard(0), batch(b"primed"))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(b"primed"))
         .await
         .expect("written");
     engine
-        .await_quorum_ack(&shard(0), primed, AckAt::Written, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_quorum_ack(primed, AckAt::Written, PATIENCE)
         .await
         .expect("acknowledged");
     engine
-        .await_commit(&shard(0), primed, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_commit(primed, PATIENCE)
         .await
         .expect("committed");
     cluster.committed_everywhere(0, primed.end - 1).await;
@@ -1472,13 +1513,17 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
             "the follower never vouched"
         );
         let again = engine
-            .propose(&shard(0), batch(b"primed"))
+            .shard(&shard(0))
+            .expect("a member here")
+            .propose(batch(b"primed"))
             .await
             .expect("written");
         // The leader asks for reports only once a wait has had to count
         // them, which a commit that is already there never does.
         engine
-            .await_quorum_ack(&shard(0), again, AckAt::Written, PATIENCE)
+            .shard(&shard(0))
+            .expect("a member here")
+            .await_quorum_ack(again, AckAt::Written, PATIENCE)
             .await
             .expect("acknowledged");
         cluster.committed_everywhere(0, again.end - 1).await;
@@ -1520,7 +1565,9 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     let before_r = reported(&cluster.net);
     let held = log.hold_flushes().await;
     let r = engine
-        .propose(&shard(0), batch(b"R"))
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose(batch(b"R"))
         .await
         .expect("written");
     let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -1533,7 +1580,9 @@ async fn flush_failed_copy(name: &str, marker_fails: bool) {
     }
     drop(held);
     engine
-        .await_quorum_ack(&shard(0), r, AckAt::Written, PATIENCE)
+        .shard(&shard(0))
+        .expect("a member here")
+        .await_quorum_ack(r, AckAt::Written, PATIENCE)
         .await
         .expect("R acknowledged on the written count");
     let committed = cluster

@@ -121,7 +121,7 @@ async fn the_raft_root_opens_after_the_restore_check_and_reaches_the_heartbeat()
     tokio::time::sleep(Duration::from_millis(200)).await;
     members.take(&mut fed()).await;
     assert_eq!(slot.read(), None, "the gate ran before the restore check");
-    assert!(members.engine_for(&orders).is_none());
+    assert!(members.shard_for(&orders).is_none());
     assert!(
         !root.path().join("raft-marks").exists(),
         "the mark log was opened before the restore check"
@@ -133,7 +133,7 @@ async fn the_raft_root_opens_after_the_restore_check_and_reaches_the_heartbeat()
         .expect("the feed was not woken");
     assert_eq!(slot.read(), Some((storage_id, 0)));
     members.take(&mut fed()).await;
-    assert!(members.engine_for(&orders).is_some());
+    assert!(members.shard_for(&orders).is_some());
     raft::until("the heartbeat to report the member's marks", || {
         slot.read().is_some_and(|(_, sequence)| sequence > 0)
     })
@@ -202,7 +202,7 @@ async fn a_view_start_under_the_pin_rule_opens_its_raft_root_before_the_restore_
     assert!(!restore_checked.is_cancelled());
     assert_eq!(slot.read(), Some((storage_id, 0)));
     members.take(&mut fed()).await;
-    assert!(members.engine_for(&orders).is_some());
+    assert!(members.shard_for(&orders).is_some());
 
     // Once the broker registers the member may lead, so its group forms.
     registered.cancel();
@@ -288,7 +288,7 @@ async fn a_raft_root_behind_the_control_plane_rotates_and_stops_the_broker() {
             raft::INCARNATION,
         )]))
         .await;
-    assert!(members.engine_for(&orders).is_none(), "a member opened");
+    assert!(members.shard_for(&orders).is_none(), "a member opened");
     stop.cancel();
     members.shutdown().await;
 }
@@ -359,7 +359,7 @@ async fn a_raft_root_under_an_unregistered_storage_id_stops_the_broker() {
             raft::INCARNATION,
         )]))
         .await;
-    assert!(members.engine_for(&orders).is_none(), "a member opened");
+    assert!(members.shard_for(&orders).is_none(), "a member opened");
     stop.cancel();
     members.shutdown().await;
 }

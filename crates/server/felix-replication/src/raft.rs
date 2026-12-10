@@ -11,9 +11,11 @@
 //! ones that arrive there. Each passes one admission check, which refuses a
 //! sender outside the group, before a member sees it (`runtime/admission.rs`).
 //!
-//! A publish goes in through [`RaftEngine::propose`] and waits for its
-//! commit on [`RaftEngine::await_commit`]. Readers are bounded by
-//! [`RaftEngine::read_bound`]. [`RaftShard::publish`] does both for a broker
+//! A shard is written and read through the [`RaftShard`] that
+//! [`RaftEngine::shard`] looks up once. A publish goes in through
+//! [`RaftShard::propose`] and waits for its commit on
+//! [`RaftShard::await_commit`]. Readers are bounded by
+//! [`RaftShard::read_bound`]. [`RaftShard::publish`] does both for a broker
 //! stream and hands the committed batch to its subscribers.
 //!
 //! This is the default shard engine. The broker service builds the runtime

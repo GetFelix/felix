@@ -473,7 +473,10 @@ async fn a_batch_cut_by_a_leader_change_is_finished_by_its_resend() {
     let runtime = led.cluster.runtime(&leader.broker);
     let term = runtime.status(&shard(0)).expect("status").term;
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(theirs + 1)).then_some(())).await;
+    eventually(|| {
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(theirs + 1)).then_some(())
+    })
+    .await;
 
     let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
     let producer = Producer {
@@ -664,7 +667,10 @@ async fn numbered_records_cut_by_a_leader_change_are_finished_by_the_resend() {
     let term = runtime.status(&shard(0)).expect("status").term;
     let group = runtime.group(&shard(0)).expect("group");
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(theirs + 1)).then_some(())).await;
+    eventually(|| {
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(theirs + 1)).then_some(())
+    })
+    .await;
 
     let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
     let records: [&'static [u8]; 4] = [b"b", b"c", b"d", b"e"];
@@ -807,7 +813,10 @@ async fn a_batch_resent_to_the_next_leader_is_not_written_again() {
     let term = runtime.status(&shard(0)).expect("status").term;
     assert!(term > led.term);
     let engine = RaftEngine::new(runtime);
-    eventually(|| (engine.read_bound(&shard(0)) == Ok(blank + 1)).then_some(())).await;
+    eventually(|| {
+        (engine.shard(&shard(0)).map(|raft| raft.read_bound()) == Some(blank + 1)).then_some(())
+    })
+    .await;
 
     let (broker, handle, _root) = broker_over(&led.cluster, &leader, &engine).await;
     let producer = Producer {
@@ -936,8 +945,8 @@ async fn a_member_installed_past_a_cut_batch_refuses_its_resend() {
     let engine = RaftEngine::new(runtime.clone());
     eventually(|| {
         engine
-            .read_bound(&shard(0))
-            .ok()
+            .shard(&shard(0))
+            .map(|raft| raft.read_bound())
             .filter(|bound| *bound > last + 1)
     })
     .await;

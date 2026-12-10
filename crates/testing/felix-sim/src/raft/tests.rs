@@ -146,9 +146,8 @@ fn a_follower_stopped_before_it_learns_a_commit_is_credited_with_it() {
             let Some(last) = sim
                 .at(leader)
                 .engine
-                .read_bound(&shard)
-                .ok()
-                .and_then(|bound| bound.checked_sub(1))
+                .shard(&shard)
+                .and_then(|raft| raft.read_bound().checked_sub(1))
                 // Past the group's first entries, among the client writes.
                 .filter(|last| *last >= 50)
             else {
@@ -166,8 +165,8 @@ fn a_follower_stopped_before_it_learns_a_commit_is_credited_with_it() {
                     && flushed.is_some_and(|point| point.index >= last)
                     && at
                         .engine
-                        .read_bound(&shard)
-                        .is_ok_and(|bound| bound <= last)
+                        .shard(&shard)
+                        .is_some_and(|raft| raft.read_bound() <= last)
             });
             if let Some(follower) = behind {
                 break (follower, last, record);
