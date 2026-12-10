@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
+use crate::raft_log::frame_store::writer::APPEND_WAIT;
 use crate::raft_log::tests::TestEntry;
 use crate::segment::frame::{FRAME_SEGMENT_HEADER_LEN, FRAME_SEGMENT_SUFFIX, FrameSegmentHeader};
 use crate::sim_fs;
@@ -329,7 +330,7 @@ async fn a_cut_at_each_step_of_a_seal_keeps_the_durable_prefix() {
                 append_flushed(&mut raft, &written[..2]).await;
                 spare_ready(&store).await;
                 let appended = 2 + roll_to(&mut raft, &written[2..], stop).await;
-                let durable = store.durable_through() as usize;
+                let durable = store.durable_next_index() as usize;
                 store.poison("cut".to_owned());
                 sim_fs::crash(&sim.0, seed).expect("crash");
                 release(&store);
@@ -459,7 +460,7 @@ async fn a_flush_from_before_the_roll_leaves_the_seal_alone() {
         store.release_seal(SealStep::Synced);
         let _ = tokio::time::timeout(BOUND, f0).await.expect("F0 finished");
         assert!(store.sealing().is_some(), "{at}: F0 finished the seal");
-        let durable = store.durable_through() as usize;
+        let durable = store.durable_next_index() as usize;
         store.poison("cut".to_owned());
         sim_fs::crash(&sim.0, seed).expect("crash");
         release(&store);
@@ -499,7 +500,7 @@ async fn a_failed_seal_sync_poisons_the_log_and_renames_nothing() {
                 .any(|path| sim_fs::file_len(&sim.0, path).expect("len") > Some(0)),
             "{at}: the new segment lost its provisional name"
         );
-        let durable = store.durable_through() as usize;
+        let durable = store.durable_next_index() as usize;
         sim_fs::crash(&sim.0, seed).expect("crash");
         drop((raft, store));
 
@@ -821,7 +822,7 @@ async fn a_cut_past_the_ceiling_with_the_seal_unsynced_keeps_the_durable_prefix(
             let _release = Releasing(store.clone());
             let written = history(0..120);
             let (appended, turn, waiting) = past_the_ceiling(&mut raft, &store, &written).await;
-            let durable = store.durable_through() as usize;
+            let durable = store.durable_next_index() as usize;
             let landed = arm(&sim, seed);
             let torn = append(&mut raft, &written[appended..appended + 10])
                 .await
