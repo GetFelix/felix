@@ -16,8 +16,8 @@
 //! it is being enabled.
 //!
 //! A feature brokers use only alongside others is finalized after them
-//! ([`check_prerequisites`]). A new cluster finalizes [`NEW_CLUSTER`] itself
-//! ([`finalize_new_cluster`]).
+//! ([`check_prerequisites`]). The control plane finalizes [`NEW_CLUSTER`],
+//! the 0.8 baseline, itself ([`finalize_new_cluster`]).
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -238,10 +238,11 @@ where
 /// the feature stand for election. `joint_fence` must be finalized first.
 pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 
-/// The features a cluster created on this release starts with. A finalize
-/// is one-way so that an upgraded fleet can still roll back before it, and a
-/// cluster that never ran an older build has nothing to roll back to. Each
-/// comes after the features it needs ([`felix_common::fleet::prerequisites`]).
+/// The features every 0.8 cluster runs with, finalized at the first
+/// registration and before the first placement, restored or not: a broker
+/// below the 0.8 baseline cannot register, so there is no older build to
+/// roll back to. Each comes after the features it needs
+/// ([`felix_common::fleet::prerequisites`]).
 ///
 /// Every implemented feature but `publisher_principal`, which stays the
 /// operator's: it grows every record by its publisher's id and keeps
@@ -273,62 +274,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 23] = [
     felix_common::fleet::RAFT_SNAPSHOT_OFFSETS,
 ];
 
-/// Whether no broker has served `store` yet: no stream or cache shard was
-/// ever placed, the store was never restored from a backup, and its group
-/// did not adopt brokers' existing data when it formed. Streams and
-/// caches created before any broker registered do not count, since no
-/// broker holds anything of theirs until one of their shards is placed.
-///
-/// Read before a registration lands, so the placement pass that the
-/// registration wakes, which may place a shard on the registering broker at
-/// once, cannot make the cluster's first registration read as not new.
-pub(crate) async fn never_placed(
-    store: &dyn crate::store::ControlPlaneStore,
-) -> Result<bool, StoreError> {
-    // On Raft these read this member's applied state, which may lag the
-    // leader. That is safe because the finalize checks every node record
-    // under the registration lock, and a broker missing a finalized feature
-    // is refused. Keep those checks; a linearizable read is not needed here.
-    //
-    // A restore raises the placement incarnation, and a restored store's
-    // brokers may hold data its backup does not name.
-    if store.placement_incarnation().await? != 0 {
-        return Ok(false);
-    }
-    // A group formed over a store that already had a catalog took brokers'
-    // existing data as its own.
-    if let crate::store::identity::GroupIdentity::Recorded(identity) =
-        store.group_identity().await?
-        && identity.adopts_existing
-    {
-        return Ok(false);
-    }
-    // `next_seq` counts every assignment write, including ones the feed's
-    // retention has dropped and ones whose shard is gone.
-    let changes = store.shard_assignment_changes(0).await?;
-    Ok(changes.items.is_empty()
-        && changes.next_seq == 0
-        && store.shard_assignment_snapshot().await?.items.is_empty())
-}
-
-/// Whether `store` is a cluster created on this release, so far unserved:
-/// `never_placed` held before the registration ([`never_placed`]), and every
-/// broker it knows has registered once. A broker re-registering takes the
-/// next node incarnation, so a store whose brokers ran before, as every
-/// upgraded one's did, never reads as new.
-pub(crate) async fn is_new_cluster(
-    store: &dyn crate::store::ControlPlaneStore,
-    never_placed: bool,
-) -> Result<bool, StoreError> {
-    Ok(never_placed
-        && store
-            .list_nodes()
-            .await?
-            .iter()
-            .all(|node| node.status.incarnation == 0))
-}
-
-/// A new cluster's finalize that could not finish at a registration, retried
+/// A baseline finalize that could not finish at a registration, retried
 /// in the background. One per control-plane instance, shared by its handlers.
 #[derive(Debug)]
 pub struct NewClusterFinalize {
@@ -371,44 +317,25 @@ impl Default for NewClusterFinalize {
 /// The first retry's delay; each later one doubles, up to [`RETRY_MAX`].
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// How long after the first held attempt the retry gives up. Much later the
-/// cluster holds data, and its operator may want the rollback window an
-/// upgraded cluster keeps.
+/// How long after the first held attempt the retry gives up; placement
+/// passes keep trying ([`settle_before_first_placement`]).
 const GIVE_UP_AFTER: Duration = Duration::from_secs(600);
 
 type Store = Arc<dyn crate::store::ControlPlaneStore + Send + Sync>;
 
-/// Finalize [`NEW_CLUSTER`] after a registration if the cluster is new, and
-/// answer with the enabled set after. `never_placed` is [`never_placed`],
-/// read before the registration landed.
+/// Finalize [`NEW_CLUSTER`] after a registration, and answer with the
+/// enabled set after.
 ///
 /// When something that passes held it back, a control-plane member below
 /// this build or a store error, the finalize is retried in the background
-/// until it gets past them. The retry does not ask again whether the cluster
-/// is new: its brokers re-registering, or shards placed meanwhile, change
-/// nothing about the rollback the check is for, and an operator could
-/// finalize just the same with them. Once anything makes the cluster not new
-/// before a first attempt, finalizing is the operator's again.
+/// until it gets past them.
 pub(crate) async fn finalize_new_cluster(
     store: &Store,
     pending: &Arc<NewClusterFinalize>,
-    never_placed: Result<bool, StoreError>,
     enabled: BTreeSet<String>,
 ) -> BTreeSet<String> {
     if all_enabled(&enabled) || pending.retrying.load(Ordering::Acquire) {
         return enabled;
-    }
-    let is_new = match never_placed {
-        Ok(never_placed) => is_new_cluster(store.as_ref(), never_placed).await,
-        Err(err) => Err(err),
-    };
-    match is_new {
-        Ok(true) => {}
-        Ok(false) => return enabled,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not tell whether this is a new cluster");
-            return enabled;
-        }
     }
     let (enabled, again) = finalize_in_order(store.as_ref(), enabled).await;
     if again {
@@ -417,11 +344,11 @@ pub(crate) async fn finalize_new_cluster(
     enabled
 }
 
-/// What placement does about a new cluster's features before a pass
+/// What placement does about the cluster's features before a pass
 /// ([`settle_before_first_placement`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirstPlacement {
-    /// Finalized, or the cluster is not new: placement need not ask again.
+    /// Finalized: placement need not ask again.
     Settled,
     /// Not finalized yet, and the pass may place anyway: no broker serves,
     /// so nothing can be placed, or a control-plane member is older, which
@@ -431,8 +358,8 @@ pub(crate) enum FirstPlacement {
     Hold,
 }
 
-/// Finalize [`NEW_CLUSTER`] before a new cluster's first placement, as its
-/// registrations would.
+/// Finalize [`NEW_CLUSTER`] before the first placement, as registrations
+/// would.
 ///
 /// A registration wakes placement before its own finalize finishes, so
 /// without this a shard could be placed while the features are still
@@ -448,21 +375,11 @@ pub(crate) async fn settle_before_first_placement(
     if all_enabled(&enabled) {
         return FirstPlacement::Settled;
     }
-    match never_placed(store).await {
-        Ok(true) => {}
-        Ok(false) => return FirstPlacement::Settled,
-        Err(_) => return FirstPlacement::Hold,
-    }
     let Ok(nodes) = store.list_nodes().await else {
         return FirstPlacement::Hold;
     };
     if !nodes.iter().any(|node| node.status.lifecycle.is_serving()) {
         return FirstPlacement::Place;
-    }
-    match is_new_cluster(store, true).await {
-        Ok(true) => {}
-        Ok(false) => return FirstPlacement::Settled,
-        Err(_) => return FirstPlacement::Hold,
     }
     if !store.every_member_current().await {
         return FirstPlacement::Place;
@@ -491,7 +408,7 @@ fn retry(store: &Store, pending: &Arc<NewClusterFinalize>) {
     {
         return;
     }
-    tracing::info!("new cluster: finalizing fleet features once every control-plane member can");
+    tracing::info!("0.8 baseline: finalizing fleet features once every control-plane member can");
     let store = Arc::clone(store);
     let pending = Arc::clone(pending);
     drop(tokio::spawn(async move {
@@ -504,7 +421,7 @@ fn retry(store: &Store, pending: &Arc<NewClusterFinalize>) {
             }
             if tokio::time::Instant::now() >= give_up_at {
                 tracing::warn!(
-                    "new cluster: gave up finalizing fleet features; finalize them with \
+                    "0.8 baseline: gave up finalizing fleet features; finalize them with \
                      `felixctl features finalize <feature>` \
                      (POST /v1/fleet/features/{{feature}}/finalize) once every \
                      control-plane member runs this release"
@@ -515,7 +432,7 @@ fn retry(store: &Store, pending: &Arc<NewClusterFinalize>) {
             let enabled = match store.enabled_fleet_features().await {
                 Ok(enabled) => enabled,
                 Err(err) => {
-                    tracing::warn!(error = %err, "new cluster: could not read the enabled features");
+                    tracing::warn!(error = %err, "0.8 baseline: could not read the enabled features");
                     continue;
                 }
             };
@@ -552,7 +469,7 @@ async fn finalize_in_order(
         }
         match store.finalize_fleet_feature(name).await {
             Ok(now) => {
-                tracing::info!(feature = name, "fleet feature finalized for a new cluster");
+                tracing::info!(feature = name, "0.8 baseline feature finalized");
                 enabled = now;
             }
             // A broker without it, or a Raft member below the level it needs:
@@ -560,10 +477,10 @@ async fn finalize_in_order(
             Err(StoreError::Conflict(message)) => tracing::info!(
                 feature = name,
                 error = %message,
-                "not finalizing a fleet feature for a new cluster",
+                "not finalizing a 0.8 baseline feature yet",
             ),
             Err(err) => {
-                tracing::warn!(feature = name, error = %err, "new cluster: finalize failed");
+                tracing::warn!(feature = name, error = %err, "0.8 baseline: finalize failed");
                 again = true;
             }
         }

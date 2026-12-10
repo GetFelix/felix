@@ -431,24 +431,17 @@ fn current(id: &str, port: u16) -> Node {
     crate::store::contract::nodes::with_features(node(id, port), &all)
 }
 
-/// What the registration handler does, in its order: check placement,
-/// register, then finalize. `between` runs after the registration landed,
+/// What the registration handler does, in its order: register, then
+/// finalize. `between` runs after the registration landed,
 /// where the placement pass it wakes may place a shard.
 async fn register<F, Fut>(store: &Shared, node: Node, between: F) -> BTreeSet<String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let never_placed = never_placed(store.as_ref()).await;
     let (_, enabled) = store.register_node_in_fleet(node).await.expect("register");
     between().await;
-    finalize_new_cluster(
-        store,
-        &Arc::new(NewClusterFinalize::default()),
-        never_placed,
-        enabled,
-    )
-    .await
+    finalize_new_cluster(store, &Arc::new(NewClusterFinalize::default()), enabled).await
 }
 
 fn new_cluster_names() -> BTreeSet<String> {
@@ -578,11 +571,11 @@ async fn a_store_error_in_the_first_placements_finalize_holds_the_pass() {
     );
 }
 
-/// **A restored store is not new**, though its backup named no broker and
-/// no placement: brokers that ran after the backup hold data it does not
-/// know of.
+/// **A restored store finalizes the baseline at its first registration**,
+/// like a new one: every broker that can register reports it, so there is
+/// no older build to keep a rollback window for.
 #[tokio::test]
-async fn a_restored_store_is_not_new() {
+async fn a_restored_store_finalizes_the_baseline_at_its_first_registration() {
     let store = memory();
     seed_job(store.as_ref()).await;
     let backup = store.export_state().await;
@@ -593,75 +586,5 @@ async fn a_restored_store_is_not_new() {
         .expect("an operator's restore");
 
     let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-}
-
-/// **A store that ever placed a shard is not new**, even once the shard,
-/// its stream and the broker's record are gone: that broker, here one that
-/// predates every feature, may still hold the shard's data and come back.
-#[tokio::test]
-async fn a_store_that_placed_a_shard_on_a_broker_since_gone_is_not_new() {
-    let store = memory();
-    seed_job(store.as_ref()).await;
-    let shared = Arc::clone(&store) as Shared;
-
-    let enabled = register(&shared, node("broker-old", 7000), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-    shared
-        .put_shard_assignment(crate::store::contract::shards::assignment(0, "broker-old"))
-        .await
-        .expect("placed");
-    shared
-        .delete_stream(&crate::model::StreamKey {
-            tenant_id: "shard-t".to_string(),
-            namespace: "shard-ns".to_string(),
-            stream: "orders".to_string(),
-        })
-        .await
-        .expect("delete stream");
-    crate::store::contract::shards::stop_deleted_groups(shared.as_ref()).await;
-    shared
-        .set_node_lifecycle("broker-old", NodeLifecycle::Down)
-        .await
-        .expect("expired");
-    shared.delete_node("broker-old").await.expect("forgotten");
-    assert!(shared.list_nodes().await.expect("nodes").is_empty());
-
-    assert!(!never_placed(shared.as_ref()).await.expect("placed"));
-    let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-}
-
-/// **A broker that registered before and expired is not new** when it comes
-/// back: it takes the next node incarnation.
-#[tokio::test]
-async fn a_broker_that_registers_again_is_not_new() {
-    let store = memory();
-    seed_job(store.as_ref()).await;
-    let shared = Arc::clone(&store) as Shared;
-    shared
-        .register_node(current("broker-a", 7001))
-        .await
-        .expect("earlier run");
-    shared
-        .set_node_lifecycle("broker-a", NodeLifecycle::Down)
-        .await
-        .expect("expired");
-
-    let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-}
-
-/// **An older broker registering first keeps what it lacks off**, streams
-/// or not, and a current broker after it does not turn them on over it.
-#[tokio::test]
-async fn an_older_first_broker_keeps_a_seeded_cluster_unfinalized() {
-    let store = memory();
-    seed_job(store.as_ref()).await;
-    let shared = Arc::clone(&store) as Shared;
-
-    let enabled = register(&shared, node("broker-old", 7000), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
-    let enabled = register(&shared, current("broker-a", 7001), || async {}).await;
-    assert!(enabled.is_empty(), "{enabled:?}");
+    assert_eq!(enabled, new_cluster_names());
 }

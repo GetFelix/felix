@@ -1382,47 +1382,6 @@ async fn a_short_placement_acknowledges_nothing() {
     );
 }
 
-/// **Until the fleet finalizes `raft_consumer_groups`, a group on a Raft
-/// shard is refused by name** by the leader, which alone serves groups. The
-/// refusal names the fleet feature so an operator knows what to finalize; a
-/// follower redirects to the leader.
-#[tokio::test]
-#[serial]
-async fn a_consumer_group_on_a_raft_shard_is_refused_until_the_fleet_finalizes_it() {
-    if !opted_in() {
-        return;
-    }
-    // A new cluster finalizes the feature itself.
-    let cluster = Cluster::start(ClusterConfig {
-        upgraded_fleet: true,
-        ..raft_cluster()
-    })
-    .await
-    .expect("start cluster");
-    let nodes = cluster.node_ids();
-    let leader = leader_among(&cluster, &nodes).await;
-    publish_acked(&cluster, &leader, b"work").await;
-
-    let err = cluster
-        .group_poll_via(&leader, STREAM, 0, "workers", 10)
-        .await
-        .expect_err("a group was served before the fleet finalized the feature");
-    assert!(
-        format!("{err:#}").contains("raft_consumer_groups"),
-        "the leader's refusal does not name the fleet feature: {err:#}"
-    );
-    for node in nodes.iter().filter(|node| **node != leader) {
-        let err = cluster
-            .group_poll_via(node, STREAM, 0, "workers", 10)
-            .await
-            .expect_err("a follower served a group");
-        assert!(
-            format!("{err:#}").contains(&format!("owned by {leader}")),
-            "{node} does not redirect to the leader {leader}: {err:#}"
-        );
-    }
-}
-
 /// **A consumer group on a Raft shard works once the fleet finalizes
 /// `raft_consumer_groups`.** Records are claimed and acknowledged through
 /// the leader, an acknowledged record is not handed out again, and a

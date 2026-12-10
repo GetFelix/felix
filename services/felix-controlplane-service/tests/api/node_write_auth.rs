@@ -99,6 +99,7 @@ fn registration(node_id: &str, port: u16) -> serde_json::Value {
         "node_id": node_id,
         "advertise_addr": format!("10.0.0.4:{port}"),
         "region": "us-west-2",
+        "features": crate::common::baseline_with(&[]),
     })
 }
 

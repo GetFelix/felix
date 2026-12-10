@@ -175,7 +175,7 @@ Details:
   lost leader) any prefix of it may exist. `felix_client::outcome_unknown` tells
   that from a refusal that wrote nothing. On the Raft engine a conditional
   batch is written whole or not at all once the cluster finalizes
-  `raft_conditional_batches`, as a new cluster does. Use a
+  `raft_conditional_batches`, as every 0.8 cluster does. Use a
   [commit](/features/atomic-commits/) when the batch must be all or nothing.
 - If the answer is lost, do not resend: the retry would be refused by your own
   write. Read the shard at the expected offset and check both that the record you

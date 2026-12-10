@@ -167,7 +167,11 @@ fn config(node_id: &str, port: u16) -> MembershipConfig {
         internal: false,
         durable_storage: true,
         region_bridges: Vec::new(),
-        features: Default::default(),
+        // Below the 0.8 baseline the control plane refuses the registration.
+        features: felix_common::fleet::BASELINE
+            .iter()
+            .map(|feature| feature.name().to_string())
+            .collect(),
     }
 }
 

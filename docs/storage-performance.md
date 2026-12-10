@@ -283,7 +283,7 @@ covered by the copy's synced reservation, and leaves the fsync to the periodic
 flusher, so one flush serves every commit since the last
 (`docs/per-shard-raft.md`, "Proposal: commit on a written majority on relaxed
 brokers"). Votes and terms are still synced before a vote is answered. It is
-on once the fleet finalizes `raft_written_commit`, which a new cluster does.
+on once the fleet finalizes `raft_written_commit`, which every 0.8 cluster does.
 The log's flushed position, which a `Flushed` acknowledgement and the
 root's log mark wait on, is raised by the sync that covers the entry, on the
 thread that ran it, so an append wakes no flush task (a trim, or an exact

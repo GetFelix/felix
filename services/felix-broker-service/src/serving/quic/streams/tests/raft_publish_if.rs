@@ -368,9 +368,9 @@ fn state_get(request_id: u64) -> Result<Option<Frame>> {
 }
 
 /// **A commit to a Raft shard is written whole, read back by `state_get`,
-/// and refused off its expected offset, once the fleet takes commits on
-/// Raft.** Before the fleet finalizes `raft_atomic_commit` it is refused by
-/// name, since an older member would refuse the entry.
+/// and refused off its expected offset.** `raft_atomic_commit` is in the 0.8
+/// baseline, so a broker that reports it takes commits before the control
+/// plane answers.
 #[tokio::test]
 async fn a_commit_to_a_raft_shard_is_answered_as_on_the_hybrid() -> Result<()> {
     use felix_common::fleet::{ATOMIC_COMMIT, FleetGate, RAFT_ATOMIC_COMMIT};
@@ -393,7 +393,6 @@ async fn a_commit_to_a_raft_shard_is_answered_as_on_the_hybrid() -> Result<()> {
         ATOMIC_COMMIT.name(),
         RAFT_ATOMIC_COMMIT.name(),
     ]));
-    gate.observe([ATOMIC_COMMIT.name()]);
     let engine =
         Arc::new(StreamEngine::new(Some(fixture::ingress(&shards))).with_fleet(Arc::clone(&gate)));
     engine.set_raft(Arc::clone(&shards));
@@ -419,13 +418,6 @@ async fn a_commit_to_a_raft_shard_is_answered_as_on_the_hybrid() -> Result<()> {
         )
     };
 
-    let (_, gated) = run(vec![commit(1, b"early", None)]).await?;
-    assert!(
-        format!("{gated:?}").contains("raft_atomic_commit"),
-        "not refused by name: {gated:?}"
-    );
-
-    gate.observe([ATOMIC_COMMIT.name(), RAFT_ATOMIC_COMMIT.name()]);
     let (_, written) = run(vec![commit(2, b"placed", None)]).await?;
     let Message::CommitOk { offset, .. } = answer(&written, 2) else {
         panic!("the commit was not written: {written:?}");

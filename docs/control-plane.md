@@ -291,18 +291,15 @@ that alone. `GET /v1/fleet/features` (`node.view` on `cluster:*`) shows both:
 
 The names are opaque to the control plane, so it can gate a feature it has never heard of. The exception is a feature that declares prerequisites: it is refused with 409 until they are enabled, and the dry run lists what is still needed as `requires`. The check runs when the operator
 asks rather than when a store applies the finalize: the enabled set only grows, so a prerequisite once seen enabled stays enabled, and a Raft member applying the command never decides differently from one on an older release. An older control plane sends no `fleet_features`, which leaves every
-broker with nothing enabled.
+broker with only the 0.8 baseline enabled.
 
 `raft_written_commit` lets a Raft shard on a `periodic` or `none` broker
 commit on a written majority (`per-shard-raft.md`, "Proposal: commit on a
 written majority on relaxed brokers"), so its log fsyncs on the broker's
 periodic schedule, or once a second under `none`, rather than on every
-commit. Every build reports it and a new
-cluster finalizes it, at its first registration whether its streams were
-created before the brokers or after. Brokers act on it only when they open a
-member, so a member opened before the finalize, on an upgraded cluster or
-one whose new-cluster finalize was held back, fsyncs on commit until it opens
-again.
+commit. It is in the 0.8 baseline: a broker of this build opens its members
+on it from its own start, and the control plane finalizes it with the rest
+of the baseline.
 Once it is finalized, no broker may be downgraded to a build without the
 reservation file, since that build would rotate or reclaim a copy without
 carrying it.
@@ -324,54 +321,35 @@ explicit operator step rather than automatic once every broker reports the
 feature: an automatic switch would make the last broker's upgrade the point
 of no return, and a rollback after it would fail.
 
-**A new cluster starts with its features finalized.** A cluster that never
-ran an older release has nothing to roll back to, so at its first broker
-registration it finalizes every feature its brokers report except
-`publisher_principal` (`cluster::fleet::NEW_CLUSTER`). 
+**Every 0.8 cluster runs the baseline.** The 0.8 baseline
+(`felix_common::fleet::BASELINE`) is every implemented feature but
+`publisher_principal`, which stays the operator's. A broker that does not
+report all of it is refused at registration with 409 `below_baseline`, so
+no serving broker can lack it and there is no older build to roll back to.
+A broker of this build uses the baseline from its own start, without
+waiting for its registration's answer.
 
-The registration handler checks that the cluster is new: no broker has
-served it yet, and every node record is at node incarnation 0, which a
-broker leaves when it registers again, as every broker of an upgraded
-cluster does. No broker has served it when no stream or cache shard was
-ever placed (the assignment feed has never written anything), the store was
-never restored (its placement incarnation is 0), and under Raft its group
-did not adopt brokers' existing data when it formed. Streams and caches
-created before any broker registers, as a seed job does, do not count: no
-broker holds anything of theirs until a shard is placed. The handler reads
-placement before it registers the broker, since the registration wakes a
-placement pass that can put a shard on that broker before the finalize
-runs (`cluster::fleet::never_placed`). Under Raft it also waits
-for every member to report this build's metadata level, since the upgrade runbook finalizes features only once every
-control-plane member is upgraded. It then finalizes each feature in the
-order above, prerequisites first, through the same store call as
-`POST /v1/fleet/features/{feature}/finalize`, so the same checks hold: every
-serving broker reported it, a Raft member below the level it needs refuses
-it, and a broker without it is refused from then on. A refusal leaves the
-feature, and any that need it, to the operator. The decision is the
-proposer's, as for an operator's finalize, so every Raft member applies the
-same commands.
+The control plane finalizes the baseline (`cluster::fleet::NEW_CLUSTER`)
+after each registration until all of it is enabled, and placement does the
+same before a pass (`settle_before_first_placement`), whether the store is
+new, restored from a backup, or held shards before. Under Raft it first
+waits for every member to report this build's metadata level. It finalizes
+each feature in order, prerequisites first, through the same store call as
+`POST /v1/fleet/features/{feature}/finalize`, so the same checks hold:
+every serving broker reported it, and a Raft member below the level it needs
+refuses it.
 
 When the member check or a store error holds the finalize back, the
 instance that took the registration retries it in the background, from one
 second apart up to thirty, until nothing that passes holds it
-(`cluster::fleet::NewClusterFinalize`). The retry does not check again that
-the cluster is new. Brokers re-registering or shards placed meanwhile do
-not make it one that could roll back to an older build, and an operator's
-finalize at that point passes the same checks. Members starting together
+(`cluster::fleet::NewClusterFinalize`). Members starting together
 with their brokers, as a Kubernetes rollout does, would otherwise leave
-every registration held and the cluster unfinalized
+every registration held
 (`a_held_new_cluster_finalize_is_retried_once_every_member_can`). It gives
 up ten minutes after the first held attempt, with a warning naming the
-manual finalize (`a_held_new_cluster_finalize_gives_up`): by then the cluster
-may hold data, and its operator may want the rollback window an upgraded
-cluster keeps. The retry lives in that instance's memory and stops with it:
-if it shuts down first, the features are the operator's.
-
-A broker configured out of a feature does not report it, so the feature
-stays off. The first broker's configuration wins: a later broker
-that lacks a feature it finalized is refused, and the refusal names the
-setting to unset. `docs-site/src/content/docs/deployment/upgrades.md` has
-what the operator sees and how to recover.
+manual finalize (`a_held_new_cluster_finalize_gives_up`); placement passes
+keep trying. `docs-site/src/content/docs/deployment/upgrades.md` has
+what the operator sees.
 
 `publisher_principal` stays the operator's. It stores each record's
 publisher, which grows every record by the principal id's length plus a

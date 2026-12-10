@@ -157,33 +157,27 @@ offsets. Do not start an older build on a data directory after that: it
 cannot read the log, and it may delete the newest segment, acknowledged
 records included, before it refuses to start.
 
-**A new cluster starts with them finalized.** A cluster that never ran an
-older release has nothing to roll back to, so its first broker registration
-finalizes every feature its brokers report, in order, except
-`publisher_principal`, which stays an opt-in because it grows every record by
-its publisher's id. `joint_fence` and `replica_election` belonged to the 0.7
-replica election, which is gone with the 0.7 replication protocol: no broker
-reports them, so neither can be finalized. The control plane treats a cluster as new when no shard
-of a stream or cache was ever placed on a broker, the control plane was never
-restored from a backup, and no broker has registered twice. Streams and
-caches created before the first broker registers, as a seed job does, still
-leave it new, and, under the
-Raft backend, only once every member runs this release. It finalizes
-through the same checks as the command below, so a feature some broker does
-not report stays off, along with the features that need it. If a
-control-plane member is still starting when the brokers register, the
-control plane retries the finalize in the background until every member
-answers, for up to ten minutes. If it gives up, it logs a warning, and the
-features are finalized as on an upgraded cluster, with the runbook below. Everything below applies to a cluster upgraded from an older
-release, and to `publisher_principal`.
+**Every 0.8 cluster starts with them finalized.** There is no older build to
+roll back to, so the control plane finalizes every feature its brokers
+report, in order, except `publisher_principal`, which stays an opt-in
+because it grows every record by its publisher's id. It does this at the
+first broker registration, whether the cluster is new, restored from a
+backup, or served brokers before, and under the Raft backend once every
+member runs this release. `joint_fence` and `replica_election` belonged to
+the 0.7 replica election, which is gone with the 0.7 replication protocol:
+no broker reports them, so neither can be finalized. If a control-plane
+member is still starting when the brokers register, the control plane
+retries in the background for up to ten minutes and then logs a warning;
+its placement passes keep trying after that. The runbook below applies to
+`publisher_principal` and to features added after 0.8.
 
 #### The 0.8 baseline
 
 Every 0.8 broker reports the same baseline of fleet features: everything it
-implements except `publisher_principal`. No setting removes one. The control
-plane refuses a broker that does not report the whole baseline at
-registration with 409 (`below_baseline`), whether or not the feature is
-finalized yet, because such a broker predates 0.8:
+implements except `publisher_principal`, and uses them from its own start.
+No setting removes one. The control plane refuses a broker that does not
+report the whole baseline at registration with 409 (`below_baseline`),
+because such a broker predates 0.8:
 
 ```text
 node broker-2 does not report the 0.8 baseline fleet feature(s)

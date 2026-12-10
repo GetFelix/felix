@@ -232,7 +232,10 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in() {
     let implemented: BTreeSet<&str> = IMPLEMENTED.iter().map(|f| f.name()).collect();
     assert_eq!(baseline.len(), BASELINE.len(), "listed twice");
     assert_eq!(
-        implemented.difference(&baseline).copied().collect::<Vec<_>>(),
+        implemented
+            .difference(&baseline)
+            .copied()
+            .collect::<Vec<_>>(),
         vec![PUBLISHER_PRINCIPAL.name()],
     );
     assert!(baseline.is_subset(&implemented));

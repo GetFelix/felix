@@ -282,7 +282,6 @@ async fn start_raft(record_headers: bool) -> Felix {
             ..Default::default()
         },
         StreamSpec::new(STREAM, SHARDS),
-        record_headers,
     )
     .await;
     Felix {

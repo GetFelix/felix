@@ -77,11 +77,6 @@ pub struct ClusterConfig {
     /// serves and stays it (#3157). Only a test about the hand-over itself
     /// wants it pending.
     pub pending_raft_hand_overs: bool,
-    /// Start as a fleet upgraded from a release before its features existed,
-    /// so the control plane finalizes none of them at the first registration
-    /// and every one is the test's to finalize. Off by default: a new cluster
-    /// has the new-cluster features finalized (#1774).
-    pub upgraded_fleet: bool,
 }
 
 impl Default for ClusterConfig {
@@ -107,7 +102,6 @@ impl Default for ClusterConfig {
             power_loss: false,
             node_expiry: Duration::from_secs(1),
             pending_raft_hand_overs: false,
-            upgraded_fleet: false,
         }
     }
 }

@@ -692,17 +692,18 @@ resolve by sending it again.
 ### Fleet feature
 
 Cluster-wide behavior that stays off until it is [finalized](#finalize).
-Brokers report which fleet features they support when they register. On an
-upgraded cluster an operator finalizes each feature, which is refused unless
-every serving broker supports it. A new cluster finalizes them for itself. Examples are `jump_hash_routing`,
-`stream_incarnations` and `atomic_commit`. See [Upgrades & Compatibility](/deployment/upgrades/).
+Brokers report which fleet features they support when they register. Every
+0.8 broker reports the 0.8 baseline, such as `jump_hash_routing`,
+`stream_incarnations` and `atomic_commit`, and the control plane finalizes
+it for itself. An operator finalizes anything else, which is refused unless
+every serving broker supports it. See [Upgrades & Compatibility](/deployment/upgrades/).
 
 ### Finalize
 
 The one-way step that turns a fleet feature on. Afterwards, a broker that does
-not support the feature is refused when it registers. A new cluster finalizes
-every feature its brokers report at the first registration, except the opt-in
-`publisher_principal`.
+not support the feature is refused when it registers. The control plane
+finalizes every feature its brokers report at the first registration, except
+the opt-in `publisher_principal`.
 
 ### Readiness and liveness
 

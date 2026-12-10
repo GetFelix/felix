@@ -232,15 +232,10 @@ answered, so a held root does not keep the broker from serving its other
 shards. Until the root passes, no Raft member opens, a request for a Raft
 shard placed here is answered "not ready", and the log says once why the
 root is held. When it passes, the routing feed is woken and the members
-open. They also wait for the broker's registration to say which fleet
-features are enabled, because a member reads `raft_written_commit` (its
-fsync mode) and `raft_alone_reform` once, at its open. Opened before the
-answer, a member on a relaxed broker would fsync on commit until it next
-opened. A start from the saved view whose features already decide both
-does not wait, nor does a standalone broker, which is its own fleet, nor a
-start whose members vote before the restore check (below). If no answer
-comes within 10 s, the members open on what is known, the strict side of
-both, and the log says so. A broker that started from its saved
+open. A member reads `raft_written_commit` (its fsync mode) and
+`raft_alone_reform` once, at its open; both are in the 0.8 baseline, which
+a broker uses from its own start, so a member never waits for the broker's
+registration to answer. A broker that started from its saved
 control-plane view, with the control plane down, has not had its restore
 check answered yet. The unified fence is always on, so its Raft
 members wait for the control plane too, even with a witness: a restarted broker counts for nothing until the
@@ -4591,7 +4586,7 @@ never ends a subscriber of the new term.
 
 Consumer-group operations on a Raft shard go to the shard's own groups
 ("Consumer groups", below), and are refused by name until the fleet
-finalizes `raft_consumer_groups`, as a new cluster does. A head trim and an atomic commit
+finalizes `raft_consumer_groups`, as every 0.8 cluster does. A head trim and an atomic commit
 go to the shard's engine ("Head trims" and "Atomic commits", above).
 
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_groups.rs`,
@@ -4980,7 +4975,7 @@ of a record off its offset, logging an error and counting it in
 zero. Followers copy what the leader stored.
 
 A conditional publish may carry several records. A cluster takes such a
-batch once its fleet finalizes `raft_conditional_batches`, as a new cluster
+batch once its fleet finalizes `raft_conditional_batches`, as every 0.8 cluster
 does; until then it is refused by name. A lone broker takes it from the
 start. Each record of such a batch is its own entry, a
 conditional piece that names its place in the batch, and the leader keeps a
@@ -7829,11 +7824,9 @@ broker append at an old term lands after the vote for a newer one.
 
 ## Proposal: commit on a written majority on relaxed brokers
 
-> **Built, on in a new cluster.** Every build reports the fleet
-> feature `raft_written_commit` and a new cluster finalizes it, so a relaxed
-> broker's Raft logs count an entry once it is written and fsync on the
-> broker's own schedule. A cluster that has not finalized it keeps
-> fsyncing on commit. Reservations are taken in every fsync
+> **Built, on in every 0.8 cluster.** `raft_written_commit` is in the 0.8
+> baseline, so a relaxed broker's Raft logs count an entry once it is
+> written and fsync on the broker's own schedule. Reservations are taken in every fsync
 > mode with no gate. "What is built" lists the parts, and "Why it can be on before
 > the re-form" says why it did not wait for the re-form command.
 
