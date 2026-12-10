@@ -808,7 +808,6 @@ async fn dead_letters_here(
 /// **A poll waiting on a Raft shard is woken by a commit, not by its
 /// recheck.** The recheck is an hour, so an answer in seconds was a wake-up
 /// from the stream's `appended` signal.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_waiting_raft_poll_is_woken_by_a_commit() {
     use crate::shards::raft::tests as fixture;
@@ -861,7 +860,6 @@ async fn a_waiting_raft_poll_is_woken_by_a_commit() {
 /// **On Raft, a settle aimed at one of the group's own entries is refused**
 /// (#2784). Group entries take log indices; a poll passes over them, which
 /// moves the tracker's high water past them, and they were never handed out.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_settle_for_a_group_entry_is_refused() {
     use crate::shards::raft::tests as fixture;
@@ -940,7 +938,6 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
 /// whole conditional batch reads the log from that piece, and the rule must
 /// still find the batch whole; a producer batch's later records carry `Piece`
 /// marks. The cut batch's pieces are skipped by the poll and never handed out.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
     use crate::shards::raft::tests as fixture;
@@ -1039,7 +1036,6 @@ async fn a_raft_settle_takes_every_record_of_a_whole_batch() {
 /// **A Raft group that settled everything reports no lag.** A poll claims
 /// past the group's own entries trailing the last record, so its ack moves
 /// the cursor above the records' end; the tail is never below the cursor.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
     use crate::shards::raft::tests as fixture;
@@ -1135,7 +1131,6 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
 /// **A waiting Raft poll swallows only a leadership move.** Any other failure
 /// after the first read reaches the consumer instead of passing as an empty
 /// answer.
-#[cfg(feature = "raft")]
 #[test]
 fn a_later_poll_failure_is_swallowed_only_for_a_leadership_move() {
     use felix_broker::{BrokerError, NotReadable};
@@ -1167,7 +1162,6 @@ fn a_later_poll_failure_is_swallowed_only_for_a_leadership_move() {
 /// **An ack the broker cannot say committed is retryable**, with the codes a
 /// failed read index before it gives: acking again is harmless. Other group
 /// writes stay outcome unknown.
-#[cfg(feature = "raft")]
 #[test]
 fn an_unsettled_ack_is_retryable() {
     use felix_broker::BrokerError;

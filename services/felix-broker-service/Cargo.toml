@@ -75,7 +75,8 @@ felix-mqtt = { path = "../../crates/server/felix-mqtt", version = "0.8.0-preview
 felix-transport = { path = "../../crates/protocol/felix-transport", version = "0.8.0-preview.3" }
 felix-wire = { path = "../../crates/protocol/felix-wire", version = "0.8.0-preview.3" }
 felix-storage = { path = "../../crates/server/felix-storage", version = "0.8.0-preview.3" }
-felix-replication = { path = "../../crates/server/felix-replication", version = "0.8.0-preview.3" }
+# The per-shard Raft engine is the only shard engine; see docs/per-shard-raft.md.
+felix-replication = { path = "../../crates/server/felix-replication", version = "0.8.0-preview.3", features = ["raft"] }
 bytes = { workspace = true }
 dashmap = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -133,7 +134,7 @@ rustls = { workspace = true }
 # The tests use the demo signing key; see the `demo` feature. The broker a
 # `cargo test` builds is the one the cluster harness spawns, so it gets the
 # fault hooks in every profile, not only through `debug_assertions`.
-felix-broker-service = { path = ".", version = "0.8.0-preview.3", features = ["demo", "raft", "fault-injection"] }
+felix-broker-service = { path = ".", version = "0.8.0-preview.3", features = ["demo", "fault-injection"] }
 felix-broker = { path = "../../crates/server/felix-broker", version = "0.8.0-preview.3", features = ["fault-injection", "test-support"] }
 # Some unit tests slow the fsync through `felix_storage::fault`, which a
 # release build (`cargo bench`) only has with this feature.
@@ -154,17 +155,16 @@ felix-cluster = { path = "../../crates/testing/felix-cluster" }
 felix-loadgen = { path = "../../crates/testing/felix-loadgen", version = "0.8.0-preview.3" }
 
 [features]
-default = ["raft", "mimalloc"]
+default = ["mimalloc"]
 # mimalloc as the felix-broker binary's global allocator. Only the binary
 # sets it; the library crates keep the system allocator.
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # `serving::auth::demo`: a fixed signing key and a token minted with it, so a
 # demo broker needs no control plane. Never for a deployed broker.
 demo = []
-# The per-shard Raft engine, the default shard engine; see
-# docs/per-shard-raft.md. A build without it is standalone and in-memory
-# only: a broker with a node id or durable storage refuses to start.
-raft = ["felix-replication/raft"]
+# Does nothing: the Raft engine is always built in. Kept so a build command
+# that also builds an older release with `--features raft` works on both.
+raft = []
 telemetry = ["felix-client/telemetry", "felix-broker/telemetry"]
 perf_debug = ["felix-broker/perf_debug"]
 # Peer-partition, storage and clock fault injection in an optimised broker, for

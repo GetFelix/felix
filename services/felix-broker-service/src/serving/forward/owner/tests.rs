@@ -25,7 +25,6 @@ use tempfile::TempDir;
 use super::*;
 
 mod client_certs;
-#[cfg(feature = "raft")]
 mod memory_group;
 
 const TENANT: &str = "t1";
@@ -935,7 +934,6 @@ async fn a_forward_for_another_incarnation_is_refused_and_writes_nothing() {
     assert_eq!(tail().await, 2);
 }
 
-#[cfg(feature = "raft")]
 mod on_raft {
     use super::*;
     use crate::shards::raft::tests as fixture;
@@ -1819,7 +1817,6 @@ mod on_raft {
 /// but has no member of the shard open yet is refused as retryable**, which
 /// the requester's client sees as not ready, and the hybrid's stores take
 /// nothing.
-#[cfg(feature = "raft")]
 #[tokio::test]
 async fn a_forwarded_cache_op_with_no_raft_member_open_is_not_ready() {
     let root = tempfile::tempdir().expect("tempdir");
