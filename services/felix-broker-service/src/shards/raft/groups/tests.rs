@@ -65,7 +65,31 @@ fn a_group_write_keeps_its_entry_and_its_end() {
         generation: 4,
         index: Some(7),
     };
-    let proposed = proposed_of(written);
+    let proposed = proposed_of(written).expect("names its entry");
     assert_eq!((proposed.term, proposed.index, proposed.end), (4, 7, 3));
     assert_eq!(written_of(proposed), written);
+}
+
+/// **A group write that names no entry is unsettled, not waited for at an
+/// entry guessed from its offset.** Past the offset-rule marker the entry
+/// below offset 3 need not be entry 2.
+#[test]
+fn a_group_write_without_its_entry_is_unsettled() {
+    let written = Written {
+        first: 3,
+        end: 3,
+        generation: 4,
+        index: None,
+    };
+    let unsettled = proposed_of(written).expect_err("no entry to wait on");
+    assert!(
+        matches!(
+            unsettled,
+            BrokerError::WriteUnsettled {
+                timed_out: false,
+                ..
+            }
+        ),
+        "{unsettled:?}"
+    );
 }
