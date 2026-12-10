@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796908862470,
+  "lastUpdate": 1796909395319,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -106920,6 +106920,72 @@ window.BENCHMARK_DATA = {
             "range": "681.26",
             "unit": "us",
             "extra": "trials: 5\nmedian: 653.00\nmean: 965.60\nstdev: 681.26\ncv: 70.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03b33e1f928c835e1f6a8fdf046b06cb03f36097",
+          "message": "test(membership): hold the unused port while the startup lookup waits (#3787)\n\n* test(membership): hold the unused port while the startup lookup waits\n\nThe test dropped its listener and expected the port to stay unanswered,\nbut another test could bind it in between and answer the lookup. Keep\nthe socket bound and not listening, so connects are refused and nothing\nelse can take the port.\n\n* test(membership): rustfmt",
+          "timestamp": "2026-12-10T06:14:53-07:00",
+          "tree_id": "184be3ab351a59eb97c0f2c7b8203c5888ac1a01",
+          "url": "https://github.com/GetFelix/felix/commit/03b33e1f928c835e1f6a8fdf046b06cb03f36097"
+        },
+        "date": 1796909377127,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 88,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 88.00\nmean: 88.60\nstdev: 0.89\ncv: 1.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 123,
+            "range": "11.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 129.80\nstdev: 11.86\ncv: 9.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 446,
+            "range": "168.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 446.00\nmean: 352.60\nstdev: 168.10\ncv: 47.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 121,
+            "range": "4.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 122.20\nstdev: 4.55\ncv: 3.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 283,
+            "range": "248.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 283.00\nmean: 439.40\nstdev: 248.39\ncv: 56.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1955,
+            "range": "1030.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1955.00\nmean: 1652.00\nstdev: 1030.36\ncv: 62.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1020-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
