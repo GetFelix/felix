@@ -33,7 +33,7 @@ command ever reaches it unstored
 (`crates/server/felix-replication/src/raft/machine.rs:1259` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
-(`crates/server/felix-replication/src/raft/propose.rs:855` `WriteOption::expect_leader`).
+(`crates/server/felix-replication/src/raft/propose.rs:862` `WriteOption::expect_leader`).
 
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
@@ -204,7 +204,7 @@ one and reports a paired A/B before claiming anything.
 
 **Telling the outcomes apart.** Today an openraft error other than
 `ForwardToLeader` is read as a discarded entry, an unknown outcome
-(`crates/server/felix-replication/src/raft/propose.rs:1113` `DISCARDED`).
+(`crates/server/felix-replication/src/raft/propose.rs:1120` `DISCARDED`).
 `PreconditionFailed` gets its own arm before that one and becomes a known
 refusal. The client then sees three distinct answers, all already on the
 wire:

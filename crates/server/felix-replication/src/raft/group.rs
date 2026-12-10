@@ -315,6 +315,10 @@ pub(crate) struct Pace {
     asked_term: AtomicU64,
     /// Vote saves of this member under way.
     saving: Arc<AtomicU64>,
+    /// The shard, for a test's write hold. Here rather than an argument to
+    /// the publish task, whose future every member keeps.
+    #[cfg(feature = "testing")]
+    pub(super) shard: Arc<crate::ShardKey>,
 }
 
 /// A vote or pre-vote request on its way, counted in [`Pace`] until it is
@@ -366,6 +370,8 @@ impl Pace {
             asks_out: AtomicU64::new(0),
             asked_term: AtomicU64::new(0),
             saving: Arc::default(),
+            #[cfg(feature = "testing")]
+            shard: Arc::clone(&group.shard),
         }
     }
 

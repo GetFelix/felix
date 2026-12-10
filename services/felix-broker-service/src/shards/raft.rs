@@ -2418,21 +2418,30 @@ impl felix_broker::EngineLogs for RaftShards {
         through: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let mut open = self.open.lock().await;
-            let closing: Vec<ShardKey> = open
-                .iter()
-                .filter(|(key, member)| {
-                    key.tenant_id == tenant_id
-                        && key.namespace == namespace
-                        && key.stream == stream
-                        && member.incarnation <= through
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in closing {
-                if let Some(member) = open.remove(&key) {
-                    self.close_member(&key, member).await;
+            {
+                let mut open = self.open.lock().await;
+                let closing: Vec<ShardKey> = open
+                    .iter()
+                    .filter(|(key, member)| {
+                        key.tenant_id == tenant_id
+                            && key.namespace == namespace
+                            && key.stream == stream
+                            && member.incarnation <= through
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in closing {
+                    if let Some(member) = open.remove(&key) {
+                        self.close_member(&key, member).await;
+                    }
                 }
+            }
+            // A cluster member's memory groups follow the control plane's
+            // assignments; a standalone broker's have only this to go by.
+            if self.alone.load(Ordering::Acquire) {
+                self.memory
+                    .close_through(tenant_id, namespace, stream, through)
+                    .await;
             }
         })
     }

@@ -425,6 +425,46 @@ impl StreamEngine {
         }
     }
 
+    /// Whether a memory group serves `shard` on this broker.
+    pub(crate) fn serves_in_memory(&self, shard: &ShardKey) -> bool {
+        #[cfg(feature = "raft")]
+        return self
+            .raft
+            .get()
+            .is_some_and(|raft| raft.memory().serves(shard));
+        #[cfg(not(feature = "raft"))]
+        {
+            let _ = shard;
+            false
+        }
+    }
+
+    /// [`Self::standalone_dispatch`] for a write: an in-memory stream
+    /// registered since the feed's last pass has its memory group opened
+    /// here, so its first write is served rather than refused. Every
+    /// front-end's standalone write goes through this.
+    pub(crate) async fn standalone_dispatch_write(
+        &self,
+        key: &ShardKey,
+    ) -> Option<super::routing::Dispatch> {
+        if self.serving().is_some() {
+            return None;
+        }
+        if let Some(dispatch) = self.standalone_dispatch(key) {
+            return Some(dispatch);
+        }
+        #[cfg(feature = "raft")]
+        {
+            let generation = self.raft.get()?.serve_alone_in_memory(key).await?;
+            Some(super::routing::Dispatch::Local { generation })
+        }
+        #[cfg(not(feature = "raft"))]
+        {
+            let _ = key;
+            None
+        }
+    }
+
     /// Pass a write to an in-memory shard through the shard's memory group,
     /// routed at `generation`. The group refuses it unless it serves the
     /// shard at that generation and the broker's lease holds.
@@ -433,9 +473,10 @@ impl StreamEngine {
     /// write's fanout is done, so subscribers see writes in log order, and
     /// pass the answer through [`MemoryTurn::answer`].
     ///
-    /// Only a cluster member running the Raft engine has memory groups;
-    /// anywhere else there is nothing to pass and this is `Ok`. On such a
-    /// member a shard with no group here is refused.
+    /// A broker with no Raft engine has no memory groups, and neither has a
+    /// standalone one for a write that names no shard (its stream has no
+    /// group here): there is nothing to pass and this is `Ok`. Anywhere else
+    /// a shard with no group here is refused.
     pub(crate) async fn write_in_memory(
         &self,
         shard: Option<&ShardKey>,
@@ -443,11 +484,10 @@ impl StreamEngine {
         payloads: &[bytes::Bytes],
         headers: Option<&[Option<bytes::Bytes>]>,
     ) -> Result<MemoryTurn, CommitError> {
-        if self.serving().is_none() {
-            return Ok(MemoryTurn::fenced());
-        }
         #[cfg(feature = "raft")]
-        if let Some(raft) = self.raft.get() {
+        if let Some(raft) = self.raft.get()
+            && (self.serving().is_some() || shard.is_some())
+        {
             let Some(shard) = shard else {
                 return Err(CommitError::NotAppended {
                     what: "write",
@@ -1072,7 +1112,8 @@ pub(crate) struct MemoryTurn {
 }
 
 impl MemoryTurn {
-    /// A write with no memory group to pass: on a broker outside a cluster.
+    /// A write with no memory group to pass: on a broker without the Raft
+    /// engine, or a standalone one whose stream has no group.
     fn fenced() -> Self {
         Self {
             #[cfg(feature = "raft")]
