@@ -77,13 +77,16 @@ publisher fills the pipeline within its first few milliseconds.
 
 | rate (records/s) | client queue | Raft p99 | v0.7.3 p99 | resubscribes per subscriber, Raft / v0.7.3 |
 |---|---|---|---|---|
+| 10,000 | 256 | 5.5 / 5.7 ms | 278 / 8.9 ms | not counted |
 | 20,000 | 256 | 6.2 ms | 135 ms | 0 / 6 to 14 |
 | 20,000 | 65,536 | 7.5 ms | 172 ms | 0 / 0 |
 | 50,000 | 256 | 86 / 522 ms | 48 / 469 ms | 35 to 65 / 58 to 94 |
 | 50,000 | 65,536 | 46 / 35 ms | 666 / 62 ms | 0 / 0 |
 | 100,000 | 256 | 2,242 ms | 861 ms | 4 / 7 (both shed) |
 
-No paced run up to 50,000 records/s shed a publish. At 50,000 with the default client queue
+No paced run up to 50,000 records/s shed a publish. The 10,000 records/s runs used the
+loadgen's own `--rate` without the tracing patch, so they have no resubscribe counts; every
+subscriber received all 202,000 records. At 50,000 with the default client queue
 both engines still resubscribe dozens of times per subscriber, and the p99 follows those cycles
 on both engines. With the client queue out of the way, Raft's p99 was 35 to 46 ms against
 v0.7.3's 62 to 666 ms, and at 20,000 it was 7.5 ms against 172 ms. At 100,000 records/s both
@@ -109,16 +112,19 @@ numbers, not measured.
 `felix_storage::hops` traces the ack path of one publish at a time and has no delivery stage,
 so it does not apply to this cell.
 
-## What would make the cell measure delivery
+## The paced cells
 
-The pubsub scenario takes `--rate` (#3688), and the gate-perf workflow has named-only
-`fanout-1k` and `fanout-1k-paced` cells, the paced one at 10,000 records a second. The local
-runs above used an equivalent pacing patch, and they support that design: at 20,000 records a
-second Raft neither shed nor resubscribed. The rest is left to the owner.
+The pubsub scenario takes `--rate` (#3688). The gate-perf workflow has named-only `fanout-1k`
+and `fanout-1k-paced` cells, the paced one at 10,000 records a second. In the parity matrix,
+`rf3-fanout` now holds its publisher at `FANOUT_RATE` (10,000 records a second) and gates
+delivery p50 and p99, and `rf3-fanout-tput` keeps the unpaced run for delivered throughput, with
+its delivery p99 reported but not gated. 10,000 is the gate-perf rate. On this 4 vCPU box it shed
+nothing and delivered every record on both engines, and the c2d-standard-16 machines the matrix
+runs on have four times the cores. `build.sh` gives a release baseline's loadgen `--rate` with
+`scripts/ci/gate-baseline-fanout-rate.sh`.
 
-- `rf3-fanout` in `scripts/perf/raft-parity/run.sh` still runs unpaced, so the parity matrix
-  will keep reporting the backlog. Pacing it as gate-perf does, or gating only its delivered
-  throughput (Raft 1.91), would stop that.
+Two questions are left to the owner:
+
 - Report the shed publishes (from the brokers' `felix_publish_requests_total{result="dropped"}`)
   and each subscriber's resubscribes (`ClusterSubscription::reconnects`) in the cell's result,
   and refuse to judge a latency from a run that had either. A paced rate that is safe on one

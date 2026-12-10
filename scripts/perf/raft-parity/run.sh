@@ -23,13 +23,18 @@
 #   ROUNDS=3 (6 balances order)
 #   CELLS="..."   cell ids, default all (see summarize.py); names are
 #                 <single|rf3>-<oncommit|quorum|leader>-<lat|tput>, rf3-failover,
-#                 rf3-kafka, rf3-mqtt, rf3-mqtt-lat, rf3-fanout, and the read cells
+#                 rf3-kafka, rf3-mqtt, rf3-mqtt-lat, rf3-fanout, rf3-fanout-tput, and the read cells
 #                 rf3-kafka-tail, rf3-mqtt-tail, rf3-resume, rf3-follower-tail, and
 #                 rf3-idle-tput (rf3-oncommit-tput plus IDLE_GROUPS idle groups; single-resume
 #                 is a one-node check of the resume loop; it is not in the default list)
 #   BOXES="1 2 3" the first holds the control plane. A smoke run uses one.
 #   SECS=60 LAT_SECS=30 FAIL_SECS=40 PAYLOAD=1024 BATCH=16 PUBLISHERS=8 IN_FLIGHT=4
-#   LAT_PUBLISHERS=1 SHARDS=6 KEYS=$((SHARDS*8)) FANOUT=4 FANOUT_TOTAL=200000
+#   LAT_PUBLISHERS=1 SHARDS=6 KEYS=$((SHARDS*8)) FANOUT=4 FANOUT_TOTAL=200000 FANOUT_RATE=10000
+#   rf3-fanout holds its publisher at FANOUT_RATE records/s and gates delivery latency.
+#   Unpaced, the publisher outruns both engines: they shed most publishes at ingress and the
+#   subscribers lag and replay, so the delivery p99 measures the backlog, not the delivery path
+#   (docs/perf-investigation-fanout-p99.md). rf3-fanout-tput is the unpaced run and gates
+#   delivered throughput only. A baseline needs build.sh to give its loadgen --rate.
 #   KAFKA_RECORDS=1000000 MQTT_CONNS=8 MQTT_WINDOW=64
 #   rf3-mqtt: MQTT 3.1.1 QoS 1, MQTT_WINDOW unacknowledged per connection, each connection
 #   authenticated (tenant as username, the client token as password) so a publish for a
@@ -83,7 +88,7 @@ fi
 : "${BOXES:=1 2 3}" "${ROUNDS:=3}"
 : "${SECS:=60}" "${LAT_SECS:=30}" "${FAIL_SECS:=40}"
 : "${PAYLOAD:=1024}" "${BATCH:=16}" "${PUBLISHERS:=8}" "${IN_FLIGHT:=4}" "${LAT_PUBLISHERS:=1}" "${SHARDS:=6}"
-: "${KEYS:=$((SHARDS * 8))}" "${FANOUT:=4}" "${FANOUT_TOTAL:=200000}"
+: "${KEYS:=$((SHARDS * 8))}" "${FANOUT:=4}" "${FANOUT_TOTAL:=200000}" "${FANOUT_RATE:=10000}"
 : "${KAFKA_RECORDS:=1000000}" "${MQTT_CONNS:=8}" "${MQTT_WINDOW:=64}"
 : "${TAIL_SECS:=30}" "${TAIL_PUBLISHERS:=4}" "${TAIL_IN_FLIGHT:=4}" "${KAFKA_TAIL_RATE:=15000}" "${MQTT_TAIL_RATE:=15000}" "${RESUME_HISTORY:=20000}" "${RESUME_SPAN:=100}" "${RESUME_WORKERS:=4}" "${TAIL_SUBS:=4}"
 : "${SIDES:=raft baseline}" "${BASELINE_REF:=v0.7.2}" "${BASELINE_NA:=}"
@@ -98,7 +103,7 @@ if [ -z "${CELLS:-}" ]; then
   for topo in single rf3; do for mode in oncommit quorum leader; do
     CELLS="$CELLS $topo-$mode-lat $topo-$mode-tput"
   done; done
-  CELLS="$CELLS rf3-failover rf3-kafka rf3-mqtt rf3-mqtt-lat rf3-fanout rf3-kafka-tail rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-idle-tput"
+  CELLS="$CELLS rf3-failover rf3-kafka rf3-mqtt rf3-mqtt-lat rf3-fanout rf3-fanout-tput rf3-kafka-tail rf3-mqtt-tail rf3-resume rf3-follower-tail rf3-idle-tput"
 fi
 MAX_HOLD_SECS=$(( 3600 + ROUNDS * 40 * 600 ))
 
@@ -191,7 +196,7 @@ case " $CELLS " in *-kafka*)
     echo "box$b ${IP[$b]} ${MT[$b]} $(on "$b" sysinfo)"
   done
   echo "control plane on $(host_name "$CP_BOX")"
-  echo "config SIDES=\"${ONLY_SIDE:-$SIDES}\" ROUNDS=$ROUNDS CELLS=\"$(echo $CELLS)\" SECS=$SECS LAT_SECS=$LAT_SECS FAIL_SECS=$FAIL_SECS PAYLOAD=$PAYLOAD BATCH=$BATCH PUBLISHERS=$PUBLISHERS IN_FLIGHT=$IN_FLIGHT LAT_PUBLISHERS=$LAT_PUBLISHERS SHARDS=$SHARDS KEYS=$KEYS FANOUT=$FANOUT FANOUT_TOTAL=$FANOUT_TOTAL KAFKA_RECORDS=$KAFKA_RECORDS MQTT_CONNS=$MQTT_CONNS MQTT_WINDOW=$MQTT_WINDOW TAIL_SECS=$TAIL_SECS TAIL_PUBLISHERS=$TAIL_PUBLISHERS TAIL_IN_FLIGHT=$TAIL_IN_FLIGHT KAFKA_TAIL_RATE=$KAFKA_TAIL_RATE MQTT_TAIL_RATE=$MQTT_TAIL_RATE RESUME_HISTORY=$RESUME_HISTORY RESUME_SPAN=$RESUME_SPAN RESUME_WORKERS=$RESUME_WORKERS TAIL_SUBS=$TAIL_SUBS IDLE_GROUPS=$IDLE_GROUPS IDLE_SHARDS=$IDLE_SHARDS IDLE_BATCH=$IDLE_BATCH IDLE_BATCH_WAIT_SECS=$IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS=$IDLE_SETTLE_SECS"
+  echo "config SIDES=\"${ONLY_SIDE:-$SIDES}\" ROUNDS=$ROUNDS CELLS=\"$(echo $CELLS)\" SECS=$SECS LAT_SECS=$LAT_SECS FAIL_SECS=$FAIL_SECS PAYLOAD=$PAYLOAD BATCH=$BATCH PUBLISHERS=$PUBLISHERS IN_FLIGHT=$IN_FLIGHT LAT_PUBLISHERS=$LAT_PUBLISHERS SHARDS=$SHARDS KEYS=$KEYS FANOUT=$FANOUT FANOUT_TOTAL=$FANOUT_TOTAL FANOUT_RATE=$FANOUT_RATE KAFKA_RECORDS=$KAFKA_RECORDS MQTT_CONNS=$MQTT_CONNS MQTT_WINDOW=$MQTT_WINDOW TAIL_SECS=$TAIL_SECS TAIL_PUBLISHERS=$TAIL_PUBLISHERS TAIL_IN_FLIGHT=$TAIL_IN_FLIGHT KAFKA_TAIL_RATE=$KAFKA_TAIL_RATE MQTT_TAIL_RATE=$MQTT_TAIL_RATE RESUME_HISTORY=$RESUME_HISTORY RESUME_SPAN=$RESUME_SPAN RESUME_WORKERS=$RESUME_WORKERS TAIL_SUBS=$TAIL_SUBS IDLE_GROUPS=$IDLE_GROUPS IDLE_SHARDS=$IDLE_SHARDS IDLE_BATCH=$IDLE_BATCH IDLE_BATCH_WAIT_SECS=$IDLE_BATCH_WAIT_SECS IDLE_SETTLE_SECS=$IDLE_SETTLE_SECS"
 } | tee "$OUT/run.env"
 
 # --- reservation -----------------------------------------------------------------
@@ -263,6 +268,8 @@ cell_shape() {
     rf3-mqtt-tail) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=mqtt-tail STREAM_NAME=mbench MOUNT="bench/" NSHARDS=1 ;;
     rf3-mqtt-lat) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=mqtt-lat STREAM_NAME=mbench MOUNT="bench/" NSHARDS=1 ;;
     rf3-kafka-tail) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=kafka-tail STREAM_NAME=kbench NSHARDS=1 ;;
+    # Ahead of the rf3-*-tput pattern below, which would read "fanout" as a mode.
+    rf3-fanout|rf3-fanout-tput) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=pubsub ;;
     single-*|rf3-*-lat|rf3-*-tput) TOPO=${1%%-*}; local rest=${1#*-}; local mode=${rest%%-*} prof=${rest#*-}
       case "$mode" in
         oncommit) CONS=Quorum FSYNC=on_commit ;;
@@ -274,7 +281,6 @@ cell_shape() {
     rf3-failover) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=failover NSHARDS=1 ;;
     rf3-kafka) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=kafka STREAM_NAME=kbench ;;
     rf3-mqtt) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=mqtt STREAM_NAME=mbench MOUNT="bench/" ;;
-    rf3-fanout) TOPO=rf3 CONS=Quorum FSYNC=on_commit KIND=pubsub ;;
     *) echo "!! unknown cell $1" >&2; exit 2 ;;
   esac
   if [ "$TOPO" = single ]; then RF=1; else RF=3; fi
@@ -457,6 +463,7 @@ run_cell() {
         limit=$((LAT_SECS + 240)) ;;
       pubsub)
         args="--scenario pubsub --payload-bytes $PAYLOAD --batch $BATCH --fanout $FANOUT --warmup 2000 --total $FANOUT_TOTAL"
+        [ "$cell" = rf3-fanout ] && args="$args --rate $FANOUT_RATE"
         limit=900 ;;
       mqtt)
         args="--scenario mqtt-publish --payload-bytes $PAYLOAD --concurrency $MQTT_CONNS --in-flight $MQTT_WINDOW --duration-secs $SECS --mqtt-addrs $mqtt_addrs --mqtt-topic-prefix bench/"

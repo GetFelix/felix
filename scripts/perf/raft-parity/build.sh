@@ -26,6 +26,7 @@ BOXES=${BOXES:-"1 2 3"}
 on() { host_raw "$@"; }
 
 BIN=/mnt/build/raft-parity/bin
+head_lane=$lane
 if [ -n "${BASELINE_REF:-}" ]; then
   BIN=/mnt/build/raft-parity/bin-baseline
   # The tag gets its own worktree, and so its own box build dir (remote.sh names it after the lane).
@@ -40,9 +41,12 @@ fi
 rev="$(git -C "$top" rev-parse HEAD)"
 if [ -n "${BASELINE_REF:-}" ]; then
   if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    host_build "$top" cargo build --release \
+    # rf3-fanout paces its publisher with pubsub --rate, which a release loadgen may lack. The
+    # head tree's script (already on box 3 from the head build) adds it to the baseline's copy.
+    # Patch and build in one invocation, so a re-sync of the tree cannot undo the patch.
+    host_build "$top" bash -c "/mnt/build/$head_lane/scripts/ci/gate-baseline-fanout-rate.sh . && cargo build --release \
       -p felix-controlplane-service --bin felix-controlplane -p felix-broker-service --bin felix-broker \
-      -p felix-loadgen --bin felix-loadgen
+      -p felix-loadgen --bin felix-loadgen"
   fi
 elif [ "${SKIP_BUILD:-0}" != 1 ]; then
   # The broker gets its own invocation: next to the other packages,
