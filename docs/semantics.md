@@ -385,12 +385,12 @@ frame under `FLAG_BINARY_PUBLISH_KEYED` (`0x0040`), negotiated on the handshake.
   which is what makes routing keys safe to add to an existing stream: the
   guarantee only weakens when the shard count does the widening.
 
-  An in-memory stream is the exception: fanout runs after the append with
-  nothing ordering it across concurrent publishes, so two publishers racing
-  can append in one order and fan out in the other, and two subscribers of the
-  same in-memory stream can see that pair in different orders. A durable
-  stream does not have this gap: fanout happens after the commit, on the
-  order the commit settled.
+  An in-memory stream's shard is a memory group, and a write holds the
+  group's order from its append until its fanout is done, so every subscriber
+  sees the group's log order, on a standalone broker as in a cluster. A durable
+  stream's fanout happens after the commit, on the order the commit settled.
+  A broker built without the `raft` feature has no memory groups: there two
+  publishers racing on an in-memory stream can fan out in either order.
 
   There is no ordering across streams.
 

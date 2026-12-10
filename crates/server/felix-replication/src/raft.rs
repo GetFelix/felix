@@ -63,6 +63,8 @@ mod wire;
 // has no way to be told to withhold a voter change.
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
 mod withhold;
+#[cfg(feature = "testing")]
+mod write_hold;
 mod written;
 
 pub use deliver::{IdempotentPublish, RaftReads, RaftShard};
@@ -89,6 +91,8 @@ pub use runtime::{
 #[cfg(any(test, feature = "testing"))]
 pub use testing::UncheckedRecord;
 pub(crate) use wire::order_key;
+#[cfg(feature = "testing")]
+pub use write_hold::{WriteHold, hold_writes};
 
 /// The name `shard`'s marks go by at its data root.
 pub fn mark_name(shard: &crate::ShardKey) -> String {

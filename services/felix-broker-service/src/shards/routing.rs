@@ -716,7 +716,10 @@ pub(crate) async fn dispatch_write(
     key: &ShardKey,
 ) -> Dispatch {
     match ingress {
-        None => dispatch(None, engine, key),
+        None => engine
+            .standalone_dispatch_write(key)
+            .await
+            .unwrap_or(Dispatch::Local { generation: 0 }),
         Some(ingress) => ingress.dispatch_write(key).await,
     }
 }

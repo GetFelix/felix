@@ -61,12 +61,14 @@ pub enum DirectPublishError {
 /// Resolve where a publish for `stream` goes, as the control stream does.
 ///
 /// `named` is an explicit shard; otherwise `key` picks one. A stream cache is
-/// not kept between calls.
+/// not kept between calls. A standalone broker passes its `engine`, so the
+/// write goes through the shard's group there.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_publish(
     broker: &Broker,
     ingress: Option<&IngressRouter>,
     lease: Option<&LeaseState>,
+    engine: Option<&StreamEngine>,
     tenant_id: &str,
     namespace: &str,
     stream: &str,
@@ -84,11 +86,10 @@ pub async fn resolve_publish(
     let mut scratch = String::new();
     let route = resolve_route(
         broker,
-        // Its callers are cluster members, which route through `ingress`.
         Authority {
             ingress,
             lease,
-            engine: None,
+            engine,
         },
         &mut cache,
         &mut scratch,
@@ -101,7 +102,7 @@ pub async fn resolve_publish(
     match route {
         PublishRoute::Local { handle, generation } => Ok(Resolution::Local(LocalTarget {
             handle,
-            shard: shard_key_at(ingress, None, tenant_id, namespace, stream, shard),
+            shard: shard_key_at(ingress, engine, tenant_id, namespace, stream, shard),
             generation,
         })),
         PublishRoute::Forward(owner) => Ok(Resolution::Forward(owner)),

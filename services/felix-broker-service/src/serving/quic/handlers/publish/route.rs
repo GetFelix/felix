@@ -116,8 +116,9 @@ pub(crate) async fn resolve_route(
         && engine.runs_raft()
     {
         // A standalone broker's durable shard is a Raft group of one, written
-        // at the term it leads. Nothing else answers for it.
-        match engine.standalone_dispatch(key) {
+        // at the term it leads, and its in-memory shard a memory group.
+        // Nothing else answers for them.
+        match engine.standalone_dispatch_write(key).await {
             Some(Dispatch::Local { generation: term }) => generation = term,
             Some(Dispatch::Unavailable(reason)) => {
                 count_publish("unroutable");
@@ -605,8 +606,8 @@ pub(crate) fn local_shard_key(
 
 /// [`local_shard_key`] against a router, for callers with no publish context.
 ///
-/// A standalone broker has a key only for a shard a Raft group runs, which
-/// is written through the group.
+/// A standalone broker has a key only for a shard a Raft group or a memory
+/// group runs, which is written through the group.
 pub(crate) fn shard_key_at(
     ingress: Option<&IngressRouter>,
     engine: Option<&StreamEngine>,
@@ -622,5 +623,7 @@ pub(crate) fn shard_key_at(
         shard,
         kind: ShardKind::Stream,
     };
-    (ingress.is_some() || engine.is_some_and(|engine| engine.on_raft(&key))).then_some(key)
+    (ingress.is_some()
+        || engine.is_some_and(|engine| engine.on_raft(&key) || engine.serves_in_memory(&key)))
+    .then_some(key)
 }

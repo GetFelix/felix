@@ -1298,7 +1298,7 @@ so a leader that would ignore the label never sees an internal node. A restore (
 
 A broker with a node id and no `FELIX_DURABLE_STORAGE_DIR` registers the label
 `felix.dev/node-storage=none` in the request that creates its incarnation. It
-runs on the Raft engine but holds no Raft group. Placement treats the label
+runs on the Raft engine but holds no Raft group on a disk, only memory groups. Placement treats the label
 as a hard constraint for every durable stream shard and every cache shard,
 the way it treats a region the shard may not use:
 

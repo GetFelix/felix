@@ -481,7 +481,16 @@ where
             &config, shard_raft, &cluster, &peers, &broker, &engine, &fleet,
         )?
     } else {
-        cluster::RaftShards::default()
+        // A standalone broker without a disk: its in-memory streams run as
+        // memory groups, the same as on any other broker.
+        cluster::start_memory_only_shards(
+            shard_raft,
+            &broker,
+            &engine,
+            &fleet,
+            &sync_shutdown,
+            run.writers(),
+        )?
     };
     cluster::route_engine_shards(&engine, &raft_shards);
     run.engine_shards(raft_shards.engine_shards.clone());
@@ -912,11 +921,12 @@ fn log_shard_engine(engine: crate::config::ShardEngine, durable: bool) {
         // in-memory stream shards.
         ShardEngine::Raft if !durable => tracing::info!(
             "no durable storage (FELIX_DURABLE_STORAGE_DIR): this broker serves only in-memory \
-             stream shards and runs no Raft group"
+             stream shards, each as a memory group"
         ),
         ShardEngine::Raft => tracing::info!("durable stream shards run on Raft"),
         ShardEngine::InMemory => tracing::info!(
-            "no durable storage (FELIX_DURABLE_STORAGE_DIR): streams and caches are kept in memory"
+            "no durable storage (FELIX_DURABLE_STORAGE_DIR): streams run as memory groups and \
+             caches are kept in memory"
         ),
     }
 }

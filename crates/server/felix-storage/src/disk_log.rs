@@ -73,7 +73,7 @@ mod rewind;
 mod sealed;
 mod segments;
 mod sweeper;
-mod sync;
+pub(crate) mod sync;
 
 #[cfg(feature = "raft")]
 pub(crate) use append::{InlineWrites, WriteClock};

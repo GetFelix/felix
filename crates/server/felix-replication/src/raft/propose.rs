@@ -811,6 +811,13 @@ pub(crate) async fn run(
             stamper.gate.stamped.fetch_add(1, Ordering::Relaxed);
             drop(stamper.gate.shut.lock().await);
         }
+        #[cfg(feature = "testing")]
+        if until_stopped(super::write_hold::until_released(&pace.shard), &stop)
+            .await
+            .is_none()
+        {
+            return;
+        }
         calls.fetch_add(1, Ordering::Relaxed);
         let responders = respond(answers, term.is_some());
         // A write cut short by `stop` drops its responders, which answer
